@@ -501,7 +501,30 @@ fn is_scheme(bytes: &[u8]) -> bool {
 
 /// The leading field text, including spaces, tabs, and bytes above DEL (RFC 9110, section 5.5).
 pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
-    byte_position(bytes, |byte| ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f))
+    let mut rest = bytes;
+    // Short field values often end in the first few words. Longer runs use the bulk scan below.
+    for _ in 0..4 {
+        let Some((word, tail)) = rest.split_first_chunk::<8>() else {
+            break;
+        };
+        let lanes = u64::from_le_bytes(*word);
+        let del = lanes ^ u64::from_le_bytes([0x7f; 8]);
+        // Subtraction marks a low control byte or DEL. A borrow can mark a later lane.
+        // Little-endian order makes the first marked lane exact.
+        let marks = ((lanes.wrapping_sub(u64::from_le_bytes([0x20; 8])) & !lanes)
+            | (del.wrapping_sub(u64::from_le_bytes([1; 8])) & !del))
+            & u64::from_le_bytes([0x80; 8]);
+        if marks != 0 {
+            let at = marks.trailing_zeros() as usize / 8;
+            if word[at] != b'\t' {
+                return bytes.len() - rest.len() + at;
+            }
+            rest = &rest[at + 1..];
+            break;
+        }
+        rest = tail;
+    }
+    bytes.len() - rest.len() + byte_position(rest, |byte| ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f))
 }
 
 /// The position of the first matching byte, or the length if no byte matches.

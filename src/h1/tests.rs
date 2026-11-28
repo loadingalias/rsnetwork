@@ -131,9 +131,9 @@ fn a_head_over_its_limit_refuses_before_it_ends() {
 /// A binary body starts at the empty line. A CR at the end of a receive waits for exactly one LF.
 #[test]
 fn a_line_end_at_any_offset_leaves_the_binary_body_intact() {
-    for padding in 0..=65 {
+    for value_len in 0..=129 {
         let mut wire = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nX: ".to_vec();
-        wire.extend(core::iter::repeat_n(0xff, 64 + padding));
+        wire.extend(core::iter::repeat_n(0xff, value_len));
         let field_end = wire.len();
         wire.extend_from_slice(b"\r\n\r\n");
         let body = b"\n\r\0\x7f";
@@ -145,7 +145,7 @@ fn a_line_end_at_any_offset_leaves_the_binary_body_intact() {
             assert_eq!(&wire[head.consumed()..], body);
             assert_eq!(
                 head.fields().last().unwrap().value(),
-                &wire[field_end - 64 - padding..field_end]
+                &wire[field_end - value_len..field_end]
             );
         }
         let mut parser = parser();
@@ -403,7 +403,9 @@ fn fields_keep_their_order_and_name_case_from_parse_to_write() {
     let input = b"GET / HTTP/1.1\r\nHost: a\r\nX-Tag: a\r\nx-tag: b\r\nX-TAG: c\r\n\r\n";
     let head = parser().parse(input).unwrap().unwrap();
     let mut remaining = head.fields();
+    assert_eq!(remaining.size_hint(), (4, Some(4)));
     assert_eq!(remaining.nth(1).unwrap().value(), b"a");
+    assert_eq!(remaining.size_hint(), (2, Some(2)));
     assert_eq!(remaining.count(), 2);
     let fields: Vec<Field<'_>> = head.fields().collect();
     let mut out = WriteLoan::new(Vec::with_capacity(256));

@@ -56,16 +56,28 @@ pub struct Fields<'a> {
     /// The field lines that remain, each as `name: value` and CR LF. The parser or the decoder
     /// checked each of them.
     pub(crate) block: &'a [u8],
+    /// The checked count. Zero with a nonempty block means the decoder did not supply a count.
+    pub(crate) known_remaining: usize,
 }
 
 impl<'a> Iterator for Fields<'a> {
     type Item = Field<'a>;
 
     fn next(&mut self) -> Option<Field<'a>> {
-        h1::next_field(&mut self.block)
+        let field = h1::next_field(&mut self.block)?;
+        self.known_remaining = self.known_remaining.saturating_sub(1);
+        Some(field)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let count = self.known_remaining;
+        (count, (count != 0 || self.block.is_empty()).then_some(count))
     }
 
     fn count(self) -> usize {
+        if self.known_remaining != 0 {
+            return self.known_remaining;
+        }
         // Each checked line has one LF. The count cannot exceed the length of the remaining block.
         self.block
             .iter()

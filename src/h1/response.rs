@@ -69,14 +69,15 @@ fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) -> Result<Res
         return Err(ParseError::Malformed);
     }
 
-    let (facts, rest) = scan(block, limits)?;
-    let head = &input[..input.len() - rest.len()];
+    let (facts, remaining) = scan(block, limits)?;
+    let head = &input[..input.len() - remaining];
     let framing = framing(version, status, method, &facts)?;
     Ok(ResponseHead {
         bytes: head,
         layout: Layout {
             status,
-            reason: (offset(head, reason), offset(head, reason) + reason.len()),
+            reason_start: offset(head, reason),
+            field_count: facts.field_count,
             fields: input.len() - block.len(),
             framing,
             version,
@@ -124,8 +125,9 @@ pub struct ResponseHead<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Layout {
     status: Status,
-    /// The start and the end of the reason phrase.
-    reason: (usize, usize),
+    /// The reason ends at the CR LF before the field block.
+    reason_start: usize,
+    field_count: usize,
     /// The start of the field lines.
     fields: usize,
     framing: Framing,
@@ -141,8 +143,7 @@ impl<'a> ResponseHead<'a> {
 
     /// The reason phrase, as bytes. It can be empty. A client ignores it (RFC 9112, section 4).
     pub fn reason(&self) -> &'a [u8] {
-        let (start, end) = self.layout.reason;
-        &self.bytes[start..end]
+        &self.bytes[self.layout.reason_start..self.layout.fields - 2]
     }
 
     /// The version of the response.
@@ -154,6 +155,7 @@ impl<'a> ResponseHead<'a> {
     pub fn fields(&self) -> Fields<'a> {
         Fields {
             block: &self.bytes[self.layout.fields..self.bytes.len() - 2],
+            known_remaining: self.layout.field_count,
         }
     }
 

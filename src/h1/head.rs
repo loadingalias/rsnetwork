@@ -146,6 +146,8 @@ pub(super) enum Coding {
 /// The facts that the field lines of a head give.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Facts<'a> {
+    /// The number of field lines, including repeated names.
+    pub(super) field_count: usize,
     /// The value of the one Content-Length field.
     pub(super) length: Option<u64>,
     pub(super) coding: Option<Coding>,
@@ -161,18 +163,17 @@ pub(super) struct Facts<'a> {
     pub(super) expect_continue: bool,
 }
 
-/// Checks the fields through the empty line. Gives their facts and the bytes after the head.
+/// Checks the fields through the empty line. Gives their facts and the number of bytes after the head.
 ///
 /// Refuses a second Content-Length field, a length that is not a `u64`, and a second Host field.
-pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>, &'a [u8]), ParseError> {
+pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>, usize), ParseError> {
     let mut facts = Facts::default();
-    let mut count = 0_usize;
     // The codings of each Transfer-Encoding field line, as one list (RFC 9110, section 5.3).
     let (mut coded, mut codings, mut last) = (false, 0_usize, None);
     let (mut upgrade_option, mut upgrade_field) = (false, false);
     while !rest.starts_with(b"\r\n") {
-        count += 1;
-        if count > limits.fields {
+        facts.field_count += 1;
+        if facts.field_count > limits.fields {
             return Err(ParseError::TooManyFields);
         }
         let (Field { name, value }, next) = field_line(rest, limits)?;
@@ -211,7 +212,7 @@ pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>
         Some(last) if last.eq_ignore_ascii_case(b"chunked") => Coding::ChunkedLast,
         _ => Coding::Other,
     });
-    Ok((facts, &rest[2..]))
+    Ok((facts, rest.len() - 2))
 }
 
 /// The elements of a comma-separated list, with no whitespace around them and no empty element

@@ -69,8 +69,8 @@ fn check<'a>(input: &'a [u8], limits: &Limits) -> Result<RequestHead<'a>, ParseE
         return Err(ParseError::Malformed);
     }
 
-    let (facts, rest) = scan(block, limits)?;
-    let head = &input[..input.len() - rest.len()];
+    let (facts, remaining) = scan(block, limits)?;
+    let head = &input[..input.len() - remaining];
     let framing = framing(version, &facts)?;
     // The Host point. An HTTP/1.1 request has one Host field, and an HTTP/1.0 request has one or
     // none (RFC 9112, section 3.2, and appendix C.2). Its value is an authority. A target with an
@@ -85,12 +85,15 @@ fn check<'a>(input: &'a [u8], limits: &Limits) -> Result<RequestHead<'a>, ParseE
         TargetParts::Absolute { authority, .. } | TargetParts::Authority(authority) => Some(authority),
         TargetParts::Origin | TargetParts::Asterisk => host,
     };
-    let span = |part: &[u8]| (offset(head, part), offset(head, part) + part.len());
+    let span = |part: &[u8]| {
+        let start = offset(head, part);
+        (start, start + part.len())
+    };
     Ok(RequestHead {
         bytes: head,
         layout: Layout {
             method: method.as_bytes().len(),
-            target: span(target),
+            field_count: facts.field_count,
             fields: input.len() - block.len(),
             authority: authority.map(|authority| span(authority.as_bytes())),
             framing,
@@ -136,8 +139,8 @@ pub struct RequestHead<'a> {
 struct Layout {
     /// The end of the method, which starts at the first byte.
     method: usize,
-    /// The start and the end of the target.
-    target: (usize, usize),
+    /// The number of checked field lines.
+    field_count: usize,
     /// The start of the field lines.
     fields: usize,
     /// The start and the end of the authority: in the target, or in the Host field.
@@ -157,8 +160,8 @@ impl<'a> RequestHead<'a> {
 
     /// The request target, in its exact bytes.
     pub fn target(&self) -> Target<'a> {
-        let (start, end) = self.layout.target;
-        Target(&self.bytes[start..end])
+        // One space follows the method. A space, the eight-byte version, and CR LF follow the target.
+        Target(&self.bytes[self.layout.method + 1..self.layout.fields - 11])
     }
 
     /// The version of the request.
@@ -180,10 +183,11 @@ impl<'a> RequestHead<'a> {
 
     /// The field lines, in their received order. Repeated names stay as separate fields.
     ///
-    /// Each call reads the checked field lines again. It allocates nothing.
+    /// Iteration borrows the field bytes. Counting the remaining fields takes constant time.
     pub fn fields(&self) -> Fields<'a> {
         Fields {
             block: &self.bytes[self.layout.fields..self.bytes.len() - 2],
+            known_remaining: self.layout.field_count,
         }
     }
 

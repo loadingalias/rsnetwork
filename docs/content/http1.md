@@ -266,7 +266,8 @@ The engines use these parts, which are public for a host that needs only a part:
 A complete head in one receive needs no allocation. The parser checks each field name up to the colon and each value up to the line end.
 If `parse` returns `Ok(None)`, append more bytes and call the same parser with the full prefix.
 After success, `&input[head.consumed()..]` holds the body or the next message. A field iterator borrows the received bytes.
-Use `head.fields().count()` to count field lines, including repeated names. Counting a partially read iterator scans only its remaining bytes.
+Use `head.fields().count()` to count field lines, including repeated names. HTTP/1 request and response heads retain the count from validation.
+After reading some fields, `count()` gives the number still to read in constant time.
 
 ## Debug output
 

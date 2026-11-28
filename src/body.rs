@@ -68,6 +68,7 @@ impl Trailers {
     pub fn fields(&self) -> Fields<'_> {
         Fields {
             block: self.lines.bytes(),
+            known_remaining: 0,
         }
     }
 }

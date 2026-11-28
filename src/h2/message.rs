@@ -102,6 +102,7 @@ impl Request {
     pub(crate) fn fields(&self) -> Fields<'_> {
         Fields {
             block: self.part(self.fields),
+            known_remaining: 0,
         }
     }
 
@@ -126,6 +127,7 @@ impl Response {
     pub(crate) fn fields(&self) -> Fields<'_> {
         Fields {
             block: self.bytes.bytes(),
+            known_remaining: 0,
         }
     }
 
