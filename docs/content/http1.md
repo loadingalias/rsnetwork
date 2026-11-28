@@ -166,7 +166,7 @@ For a request with a deadline over TCP or TLS, and body reads that drive the con
 | `head_bytes` | The bytes of the head, from the first byte of the start line to the end of the empty line. For the server, the empty lines before a request line count too |
 | `fields` | The number of field lines |
 | `name_bytes` | The bytes of each field name |
-| `value_bytes` | The bytes of each field value, with no whitespace at its start or end |
+| `value_bytes` | Bytes per field value after removing leading and trailing spaces and tabs. Interior spaces and tabs count. |
 
 `BodyLimits` bounds each body and the drain:
 

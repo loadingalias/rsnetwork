@@ -176,14 +176,13 @@ pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>
         if facts.field_count > limits.fields {
             return Err(ParseError::TooManyFields);
         }
-        let (Field { name, value }, next) = field_line(rest, limits)?;
-        rest = next;
+        let (name, value) = field_line(&mut rest, limits)?;
         let named = |known: &[u8]| name.eq_ignore_ascii_case(known);
         if named(b"content-length") {
             if facts.length.is_some() {
                 return Err(ParseError::Framing);
             }
-            facts.length = Some(decimal(value).ok_or(ParseError::Framing)?);
+            facts.length = Some(decimal(trim_whitespace(value)).ok_or(ParseError::Framing)?);
         } else if named(b"transfer-encoding") {
             coded = true;
             for coding in list(value) {
@@ -191,7 +190,7 @@ pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>
                 last = Some(coding);
             }
         } else if named(b"host") {
-            if facts.host.replace(value).is_some() {
+            if facts.host.replace(trim_whitespace(value)).is_some() {
                 return Err(ParseError::Malformed);
             }
         } else if named(b"connection") {
@@ -203,7 +202,7 @@ pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>
         } else if named(b"upgrade") {
             upgrade_field = true;
         } else if named(b"expect") {
-            facts.expect_continue |= value.eq_ignore_ascii_case(b"100-continue");
+            facts.expect_continue |= trim_whitespace(value).eq_ignore_ascii_case(b"100-continue");
         }
     }
     facts.upgrade = upgrade_option && upgrade_field;
@@ -235,8 +234,9 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
     })
 }
 
-/// Checks the name up to the colon and the value up to CR LF.
-fn field_line<'a>(input: &'a [u8], limits: &Limits) -> Result<(Field<'a>, &'a [u8]), ParseError> {
+/// Checks and consumes one field line. The value can still have leading and trailing spaces or tabs.
+fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<(&'a [u8], &'a [u8]), ParseError> {
+    let input = *rest;
     let name_end = input
         .iter()
         .position(|&byte| !is_tchar(byte))
@@ -247,7 +247,7 @@ fn field_line<'a>(input: &'a [u8], limits: &Limits) -> Result<(Field<'a>, &'a [u
         Some((name, value, end.strip_prefix(b"\r\n")?))
     });
     // Even malformed text gets a size refusal when its complete field exceeds a limit.
-    let (name, value, next) = match checked {
+    let (name, mut value, next) = match checked {
         Some(parts) => parts,
         None => {
             let (line, next) = raw_line(input).ok_or(ParseError::Malformed)?;
@@ -255,14 +255,20 @@ fn field_line<'a>(input: &'a [u8], limits: &Limits) -> Result<(Field<'a>, &'a [u
             (name, value, next)
         }
     };
-    let value = trim_whitespace(value);
-    if name.len() > limits.name_bytes || value.len() > limits.value_bytes {
+    if name.len() > limits.name_bytes {
         return Err(ParseError::FieldTooLarge);
+    }
+    if value.len() > limits.value_bytes {
+        value = trim_whitespace(value);
+        if value.len() > limits.value_bytes {
+            return Err(ParseError::FieldTooLarge);
+        }
     }
     if checked.is_none() || name.is_empty() {
         return Err(ParseError::Malformed);
     }
-    Ok((Field { name, value }, next))
+    *rest = next;
+    Ok((name, value))
 }
 
 /// Removes the spaces and HTABs at the start and at the end of `bytes`.

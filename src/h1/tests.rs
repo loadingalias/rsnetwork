@@ -43,10 +43,10 @@ fn parse<'a>(parser: &mut RequestParser, input: &'a [u8]) -> Option<Summary<'a>>
 /// A head with an extension method, a repeated field, edge whitespace, and bytes above 0x7F,
 /// then its body of 5 bytes.
 const LENGTH_HEAD: &[u8] =
-    b"PURGE /cache/item?x=1 HTTP/1.1\r\nHost: example.com\r\nX-Tag: a\r\nx-tag:\t b \r\nX-Name: caf\xc3\xa9\r\nContent-Length: 5\r\n\r\n";
+    b"PURGE /cache/item?x=1 HTTP/1.1\r\nHost:\t example.com \t\r\nX-Tag: \t \r\nx-tag:\t b\t c \r\nX-Name: caf\xc3\xa9\r\nContent-Length:\t5 \t\r\n\r\n";
 
 /// A head with a chunked body, then its body and the start of the next request.
-const CHUNKED_HEAD: &[u8] = b"POST /upload HTTP/1.1\r\nhost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+const CHUNKED_HEAD: &[u8] = b"POST /upload HTTP/1.1\r\nhost: example.com\r\nTransfer-Encoding:\t chunked \t\r\n\r\n";
 
 /// The bytes of a head can arrive in any pieces: whole, in two parts that split at each position,
 /// or one byte at a time. Each way gives the same head and consumed count, and none gives a head
@@ -62,8 +62,8 @@ fn split_and_byte_at_a_time_input_give_the_same_head() {
                 b"/cache/item?x=1",
                 vec![
                     (b"Host", b"example.com"),
-                    (b"X-Tag", b"a"),
-                    (b"x-tag", b"b"),
+                    (b"X-Tag", b""),
+                    (b"x-tag", b"b\t c"),
                     (b"X-Name", b"caf\xc3\xa9"),
                     (b"Content-Length", b"5"),
                 ],
@@ -163,15 +163,29 @@ fn field_limits_keep_their_error_when_a_name_or_value_is_malformed() {
         value_bytes: 3,
         ..LIMITS
     };
-    for input in [
-        &b"GET / HTTP/1.1\r\nHost: a\r\nX: ab\0c\r\n\r\n"[..],
-        b"GET / HTTP/1.1\r\nHost: a\r\nX Bad: v\r\n\r\n",
-        b"GET / HTTP/1.1\r\nHost: a\r\nX Y: long\r\n\r\n",
+    for (input, error) in [
+        (
+            &b"GET / HTTP/1.1\r\nHost: a\r\nX: ab\0c\r\n\r\n"[..],
+            ParseError::FieldTooLarge,
+        ),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nX Bad: v\r\n\r\n",
+            ParseError::FieldTooLarge,
+        ),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nX Y: long\r\n\r\n",
+            ParseError::FieldTooLarge,
+        ),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nX:\t a\0b \t\r\n\r\n",
+            ParseError::Malformed,
+        ),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nX:\0\r\n\r\n", ParseError::Malformed),
     ] {
         for split in 0..input.len() {
             let mut parser = RequestParser::new(limits);
             assert_eq!(parser.parse(&input[..split]), Ok(None));
-            assert_eq!(parser.parse(input), Err(ParseError::FieldTooLarge));
+            assert_eq!(parser.parse(input), Err(error));
         }
     }
     let malformed = b"GET / HTTP/1.1\r\nHost: a\r\nX: ab\0c\r\nY\n";
@@ -571,11 +585,11 @@ fn each_version_has_its_host_framing_and_persistence_rules() {
             Ok((Version::Http11, Some(b"a"), true, false, false, none)),
         ),
         (
-            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection:\t keep-alive ,\tClose \t\r\n\r\n",
             Ok((Version::Http11, Some(b"a"), false, false, false, none)),
         ),
         (
-            b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 1\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nHost:\t a \t\r\nExpect:\t100-Continue \t\r\nContent-Length:\t1 \t\r\n\r\n",
             Ok((Version::Http11, Some(b"a"), true, true, false, Framing::Length(1))),
         ),
         (
