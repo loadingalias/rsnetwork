@@ -95,10 +95,6 @@ const WASI_TARGET: &str = "wasm32-wasip1";
 /// dependencies. None builds C, and only rscrypto does cryptography (N101). A new crate here needs
 /// the approval of the user.
 const TLS_CLOSURE: &[&str] = &[
-    "cfg-if",
-    "getrandom",
-    "libc",
-    "r-efi",
     "rscrypto",
     "rscrypto-rustls",
     "rustls",
@@ -108,6 +104,9 @@ const TLS_CLOSURE: &[&str] = &[
     "untrusted",
     "zeroize",
 ];
+
+/// The generator of the operating system that `os-entropy` adds to TLS (N122).
+const OS_ENTROPY_CLOSURE: &[&str] = &["cfg-if", "getrandom", "libc", "r-efi"];
 
 /// The optional HTTP type conversions and their dependencies (N701).
 const HTTP_CLOSURE: &[&str] = &["http", "bytes", "itoa"];
@@ -295,6 +294,20 @@ impl Repo {
             ]),
         )?;
         step(
+            "clippy tls without os-entropy",
+            &mut self.cargo(&[
+                "clippy",
+                "--locked",
+                "--package",
+                "rsnetwork",
+                "--lib",
+                "--no-default-features",
+                "--features",
+                "tls",
+                "--quiet",
+            ]),
+        )?;
+        step(
             "clippy wasm32-wasip1",
             &mut self.cargo(&[
                 "clippy",
@@ -327,7 +340,18 @@ impl Repo {
                 &["--no-default-features"][..],
                 &[][..],
             ),
-            ("rsnetwork", "the default build", &[][..], &[TLS_CLOSURE][..]),
+            (
+                "rsnetwork",
+                "the default build",
+                &[][..],
+                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE][..],
+            ),
+            (
+                "rsnetwork",
+                "TLS with the caller's entropy only",
+                &["--no-default-features", "--features", "tls"][..],
+                &[TLS_CLOSURE][..],
+            ),
             (
                 "rsnetwork",
                 "the HTTP conversions",
@@ -344,19 +368,25 @@ impl Repo {
                 "rsnetwork-tokio",
                 "the default build",
                 &[][..],
-                &[TLS_CLOSURE, TOKIO_CLOSURE][..],
+                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, TOKIO_CLOSURE][..],
             ),
             (
                 "rsnetwork",
                 "a build with all features",
                 &["--all-features"][..],
-                &[TLS_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE][..],
+                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE][..],
             ),
             (
                 "rsnetwork-tokio",
                 "a build with all features",
                 &["--all-features"][..],
-                &[TLS_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE, TOKIO_CLOSURE][..],
+                &[
+                    TLS_CLOSURE,
+                    OS_ENTROPY_CLOSURE,
+                    HTTP_CLOSURE,
+                    TOWER_CLOSURE,
+                    TOKIO_CLOSURE,
+                ][..],
             ),
         ] {
             let mut args = vec![

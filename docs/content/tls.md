@@ -50,7 +50,7 @@ and rustls 0.24 has no default provider of the process.
 | `resumption` | `Resumption::Off`, or `Resumption::Process(n)` (see [Resumption](#resumption)) |
 | `budget` | The budget that the stored sessions are charged to |
 | `clock` | The wall clock that checks the validity of each certificate |
-| `entropy` | `Entropy::System`, or `Entropy::Seeded(generator)` (see [Replay a run](#replay-a-run)) |
+| `entropy` | `Entropy::System` (the `os-entropy` feature), or `Entropy::Seeded(generator)` (see [Replay a run](#replay-a-run)) |
 
 | `ServerOptions` field | Meaning |
 | --- | --- |
@@ -60,7 +60,7 @@ and rustls 0.24 has no default provider of the process.
 | `resumption` | `Resumption::Off`, or `Resumption::Process(n)` |
 | `budget` | The budget that the stored sessions are charged to |
 | `clock` | The wall clock that checks each client certificate and session |
-| `entropy` | `Entropy::System`, or `Entropy::Seeded(generator)` |
+| `entropy` | `Entropy::System` (the `os-entropy` feature), or `Entropy::Seeded(generator)` |
 
 `ClientConfig::new` and `ServerConfig::new` refuse with `Kind::Misuse` when a configuration
 cannot work: no root, a certificate that does not parse, a key that does not match its
@@ -311,8 +311,11 @@ connection. When that budget cannot pay for it, the handshake is full.
 
 ## Replay a run
 
-`Entropy::System` reads the randomness of each handshake from the operating system.
-`Entropy::Seeded(generator)` takes it from a seeded `ChaCha20Rng` instead. Each connection, and each
+`Entropy::System` reads the randomness of each handshake from the operating system. It needs the
+`os-entropy` feature, which is on by default. `Entropy::Seeded(generator)` takes the randomness
+from a seeded `ChaCha20Rng` instead. A build with `default-features = false` and the `tls` feature
+alone has no generator of the operating system in its dependencies, and each configuration takes
+`Entropy::Seeded`. Use it when your process owns its entropy, for example through its own seam. Each connection, and each
 key that the configuration loads, draws from its own child of the generator, in the order of the
 calls that make them. A run with the same seed, the same configurations, and the same calls in
 the same order sends the same bytes, so a recorded run replays byte for byte.

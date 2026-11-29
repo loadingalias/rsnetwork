@@ -58,14 +58,16 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
 use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Violation};
-use rscrypto_rustls::kx_group::{X25519, X25519Group, X25519MLKEM768, X25519MlKem768Group};
+#[cfg(feature = "os-entropy")]
+use rscrypto_rustls::kx_group::{X25519, X25519MLKEM768};
+use rscrypto_rustls::kx_group::{X25519Group, X25519MlKem768Group};
 use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
 use rustls::client::ClientSessionStore;
-use rustls::crypto::CryptoProvider;
 use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{Credentials, Identity as Chain, SelectedCredential, SingleCredential};
+use rustls::crypto::{CryptoProvider, KeyProvider, SecureRandom, TicketProducer, TicketerFactory};
 use rustls::enums::ApplicationProtocol;
 use rustls::error::{AlertDescription, CertificateError, InvalidMessage, PeerMisbehaved};
 use rustls::kernel::KernelConnection;
@@ -171,12 +173,17 @@ pub struct ServerOptions<'a> {
 }
 
 /// Where the randomness of a configuration comes from.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a configuration takes one value by move, one time, so a box would add an allocation and save nothing"
+#[cfg_attr(
+    feature = "os-entropy",
+    expect(
+        clippy::large_enum_variant,
+        reason = "a configuration takes one value by move, one time, so a box would add an allocation and save nothing"
+    )
 )]
 pub enum Entropy {
-    /// The operating system, which the provider reads at each draw.
+    /// The operating system, which the provider reads at each draw. Only the `os-entropy`
+    /// feature has it.
+    #[cfg(feature = "os-entropy")]
     System,
     /// A seeded generator. Each connection, and each key that the configuration loads, draws from
     /// its own child of it, in the order of the calls that make them. So a run with the same seed,
@@ -188,6 +195,7 @@ pub enum Entropy {
 impl fmt::Debug for Entropy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            #[cfg(feature = "os-entropy")]
             Self::System => "System",
             Self::Seeded(_) => "Seeded",
         })
@@ -203,52 +211,78 @@ static SCOPED_KEYS: rscrypto_rustls::sign::Provider = rscrypto_rustls::sign::Pro
 static SCOPED_HYBRID: X25519MlKem768Group = X25519MlKem768Group::new(&SCOPED);
 static SCOPED_X25519: X25519Group = X25519Group::new(&SCOPED);
 static SCOPED_GROUPS: [&dyn SupportedKxGroup; 2] = [&SCOPED_HYBRID, &SCOPED_X25519];
+#[cfg(feature = "os-entropy")]
 static SYSTEM_GROUPS: [&dyn SupportedKxGroup; 2] = [X25519MLKEM768, X25519];
 
-/// The randomness of a configuration: the root generator of each stream, or `None` for the
-/// system, and the index of the next stream.
+/// The ticket keys of a provider: none. A server resumes from its own session store, so rustls
+/// asks for no stateless ticket.
+#[derive(Debug)]
+struct NoTickets;
+
+impl TicketerFactory for NoTickets {
+    fn ticketer(&self) -> Result<Arc<dyn TicketProducer>, rustls::Error> {
+        Err(rustls::Error::General(
+            "the configuration issues no stateless ticket".into(),
+        ))
+    }
+}
+
+/// The randomness of a configuration, and the index of the next stream of a seeded one.
 pub(crate) struct Source {
-    root: Option<ChaCha20Rng>,
+    entropy: Entropy,
     next: AtomicU64,
 }
 
 impl Source {
     fn new(entropy: Entropy) -> Self {
         Self {
-            root: match entropy {
-                Entropy::System => None,
-                Entropy::Seeded(root) => Some(root),
-            },
+            entropy,
             next: AtomicU64::new(0),
         }
     }
 
-    /// The provider whose draws come from this source.
+    /// The provider whose draws come from this source: the TLS 1.3 suites, the signature checks,
+    /// and the key-exchange groups of `profile`, from rscrypto.
     fn provider(&self, profile: KeyExchangeProfile) -> CryptoProvider {
-        let mut provider = rscrypto_rustls::default_provider();
-        let groups = if self.root.is_some() {
-            provider.secure_random = &SCOPED;
-            provider.key_provider = &SCOPED_KEYS;
-            &SCOPED_GROUPS
-        } else {
-            &SYSTEM_GROUPS
+        let (secure_random, key_provider, groups): (
+            &'static dyn SecureRandom,
+            &'static dyn KeyProvider,
+            &'static [&'static dyn SupportedKxGroup; 2],
+        ) = match self.entropy {
+            Entropy::Seeded(_) => (&SCOPED, &SCOPED_KEYS, &SCOPED_GROUPS),
+            #[cfg(feature = "os-entropy")]
+            Entropy::System => (
+                rscrypto_rustls::random::SECURE_RANDOM,
+                rscrypto_rustls::sign::KEY_PROVIDER,
+                &SYSTEM_GROUPS,
+            ),
         };
-        // The offer stays fixed even when another crate enables more provider groups.
-        provider.kx_groups = Cow::Borrowed(match profile {
-            KeyExchangeProfile::Default => groups,
-            KeyExchangeProfile::Strict => &groups[..1],
-            KeyExchangeProfile::Classical => &groups[1..],
-        });
-        provider
+        CryptoProvider {
+            tls12_cipher_suites: Cow::Borrowed(&[]),
+            tls13_cipher_suites: Cow::Borrowed(rscrypto_rustls::cipher_suite::ALL_CIPHER_SUITES),
+            // The offer stays fixed even when another crate enables more provider groups.
+            kx_groups: Cow::Borrowed(match profile {
+                KeyExchangeProfile::Default => groups,
+                KeyExchangeProfile::Strict => &groups[..1],
+                KeyExchangeProfile::Classical => &groups[1..],
+            }),
+            signature_verification_algorithms: rscrypto_rustls::verify::SUPPORTED_ALGORITHMS,
+            secure_random,
+            key_provider,
+            ticketer_factory: &NoTickets,
+        }
     }
 
     /// The stream of the next owner that `label` names, or `None` for the system.
     pub(crate) fn stream(&self, label: &[u8; 8]) -> Option<replay::Stream> {
         // Ordering: each call takes its own index; nothing else depends on the order.
-        let root = self.root.as_ref()?;
-        Some(replay::Stream::new(
-            root.child(label, self.next.fetch_add(1, Ordering::Relaxed)),
-        ))
+        match &self.entropy {
+            Entropy::Seeded(root) => Some(replay::Stream::new(
+                root.child(label, self.next.fetch_add(1, Ordering::Relaxed)),
+            )),
+            #[cfg(feature = "os-entropy")]
+            Entropy::System => None,
+        }
     }
 }
 

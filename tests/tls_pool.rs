@@ -25,8 +25,8 @@ use rsnetwork::h1::{BodyLimits, Client, Limits as HeadLimits};
 use rsnetwork::host::{Connection, Io as _, Next, Socket, Tcp};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer, RECORD_BYTES_MAX,
-    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
+    CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer,
+    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
 };
 
 mod counting;
@@ -35,6 +35,9 @@ use counting::allocations;
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
+
+/// The label of the child stream of each configuration.
+const LABEL: &[u8; 8] = b"tlspool\0";
 
 /// 2027-01-01, inside the validity of each test certificate.
 const VALID: u64 = 1_798_761_600;
@@ -195,6 +198,9 @@ fn small_slots() -> Pool {
 
 /// The configuration of each end.
 fn configs() -> (ClientConfig, ServerConfig) {
+    // A seeded generator, so each run replays, and the test needs no generator of the operating
+    // system: it runs also in a build with `tls` and no `os-entropy`.
+    let root = ChaCha20Rng::from_seed([7; ChaCha20Rng::SEED_SIZE]);
     let roots = [CertificateDer::from(CA.to_vec())];
     let server = ServerConfig::new(ServerOptions {
         identity: Identity {
@@ -206,7 +212,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
+        entropy: Entropy::Seeded(root.child(LABEL, 0)),
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
@@ -216,7 +222,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
+        entropy: Entropy::Seeded(root.child(LABEL, 1)),
     })
     .unwrap();
     (client, server)
