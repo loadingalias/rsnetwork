@@ -158,23 +158,25 @@ Prerequisites:
 - The `tcp` feature. It is off by default, and it adds no dependency. Until `Read::read_buf` and
   `TcpStream::set_linger` are stable in std, it needs the nightly toolchain that rsnetwork pins.
 - A connected `TcpStream`, for example from `TcpStream::connect` or `TcpListener::accept`.
-- A `Pool` of receive regions, charged to the budget of the connection: see [receive regions](#receive-regions).
+- One `Pool` of receive regions for the loop, which each of its sockets uses. Charge it to the
+  budget of the loop: see [receive regions](#receive-regions).
 
 To run a connection over the socket:
 
-1. Make the socket with `Tcp::new(stream, pool)`. It sets the stream to nonblocking mode and sets
+1. Make the socket with `Tcp::new(stream)`. It sets the stream to nonblocking mode and sets
    `TCP_NODELAY`, because each output region is its own write. It refuses with the `io::Error` of
    the stream.
 2. In each turn, call the connection, for example `client.response(now)` or `server.request(now)`.
    Only these calls drive it.
-3. Call `tcp.pump(&mut connection)`, and do what its `Next` says.
+3. Call `tcp.pump(&mut connection, &mut pool)` with the pool of the loop, and do what its `Next`
+   says.
 4. At `Next::Released`, read the end of the connection with `connection.release()`. Then call
    `tcp.close(&connection)`.
 
 | `Next` | Next action |
 | --- | --- |
 | `Now` | Call the connection again, and pump again: bytes moved, or the connection has more work |
-| `Wait { read, write, deadline }` | Wait in your poller until the socket can read (`read`) or write (`write`), or until `deadline`. With neither, no event of the socket can help: the connection waits for capacity, for example for your code to drop the views of received bytes. Call it again after that |
+| `Wait { read, write, deadline }` | Wait in your poller until the socket can read (`read`) or write (`write`), or until `deadline`. With neither, no event of the socket can help: the connection waits for capacity, for example for your code to drop the views of received bytes, or for a free slot of the pool. Call it again after that, for example after the pump of another socket of the pool |
 | `Released` | The connection can drop: close the socket |
 
 Register `tcp.socket()` with your poller. Do not read or write it yourself.
@@ -202,14 +204,18 @@ writes the output first. Release capacity, and pump again.
 
 ### Receive regions
 
-A connection over TCP lends no input region, so the pump reads into a slot of the pool. The reads
-fill each slot one after the other, so a short read keeps no slot for itself. A slot comes back
-when the last view of its bytes drops. When each slot is in use, the pump gives `Wait` with
-neither `read` nor `write`.
+The sockets of one loop share one pool. A slot comes back when the last view of its bytes drops.
+A read that gives no byte gives back the rest of its slot, so an idle connection holds no slot.
+When each slot is in use, the pump gives `Wait` with neither `read` nor `write`.
 
-A TLS connection lends its own input region, and the pump reads into it: see
-[TLS over the socket](#tls-over-the-socket). Its pool serves only the linger of a server, which
-discards the bytes, so one slot of a few KiB is enough.
+| Connection | Where a read goes |
+| --- | --- |
+| Over TCP | Into a slot of the pool. The reads fill the slot one after the other, so a short read keeps no slot for itself |
+| Over TLS | Into a slot of the pool that the connection lends. TLS decrypts each record there, and the connection keeps the slot only while received bytes wait in it. See [TLS over the socket](#tls-over-the-socket) |
+
+To size the pool, count the slots that your connections hold at one time: a slot for each read
+whose bytes your code has not dropped, and a slot for each TLS connection that holds part of a
+record.
 
 ### Close
 
@@ -267,12 +273,12 @@ let clock = ClockDomain::new(1, Suspend::Pauses);
 let start = std::time::Instant::now();
 let now = || Instant::new(clock, u64::try_from(start.elapsed().as_nanos()).expect("in range"));
 
-// Each socket has 4 receive regions of 16 KiB, charged to the budget.
+// The loop has 4 receive regions of 16 KiB for all its sockets, charged to the budget.
 let slot = Layout::array::<u8>(16 * 1024)?;
-let pool = || Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot);
+let mut pool = Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot)?;
 let listener = TcpListener::bind("127.0.0.1:0")?;
-let mut near = Tcp::new(TcpStream::connect(listener.local_addr()?)?, pool()?)?;
-let mut far = Tcp::new(listener.accept()?.0, pool()?)?;
+let mut near = Tcp::new(TcpStream::connect(listener.local_addr()?)?)?;
+let mut far = Tcp::new(listener.accept()?.0)?;
 
 let mut client = client::Http1::plain(client::Limits { head, h2, body, turn, queue }, clock, &budget)?;
 let head_timeout = Some(Duration::from_secs(30));
@@ -312,7 +318,8 @@ loop {
         }
     }
     // Then pump each socket.
-    if (near.pump(&mut client)?, far.pump(&mut server)?) == (Next::Released, Next::Released) {
+    let next = (near.pump(&mut client, &mut pool)?, far.pump(&mut server, &mut pool)?);
+    if next == (Next::Released, Next::Released) {
         break;
     }
 }
@@ -326,19 +333,29 @@ assert!(near.close(&client).is_empty() && far.close(&server).is_empty());
 ## TLS over the socket
 
 A TLS connection runs over `host::Tcp` with the same loop. Make it with `client::Http1::tls`,
-`client::Http2::tls`, `server::Http::tls`, `tls::Stream::connect`, or `tls::Stream::accept`, and
-give its socket a pool of one small slot. In the example, the client over TLS is:
+`client::Http2::tls`, `server::Http::tls`, `tls::Stream::connect`, or `tls::Stream::accept`.
+Give the loop a pool whose slots hold a whole record: at least `tls::RECORD_BYTES_MAX`
+(16 645 bytes). In the example, the client over TLS is:
 
 ```rust
 // `config` is a `tls::ClientConfig`, and `tls` is the `tls::Limits` of the connection.
-let slot = Layout::array::<u8>(4096)?;
-let mut near = Tcp::new(TcpStream::connect(address)?, Pool::new(&budget, NonZeroU32::MIN, slot)?)?;
+let slot = Layout::array::<u8>(tls::RECORD_BYTES_MAX)?;
+let mut pool = Pool::new(&budget, NonZeroU32::new(64).expect("not zero"), slot)?;
+let mut near = Tcp::new(TcpStream::connect(address)?)?;
 let limits = client::Limits { head, h2, body, turn, queue };
 let mut client = client::Http1::tls(&config, "example.com", (limits, tls), clock, &budget)?;
+// In each turn: near.pump(&mut client, &mut pool)?
 ```
 
-- The pump reads into the tail of the input region that the connection lends, and TLS decrypts
-  each record there. No received byte is copied: `Copies::received` stays 0.
+- The connection lends a slot of the pool, the pump reads into it, and TLS decrypts each record
+  there. No received byte is copied: `Copies::received` stays 0. After a steady exchange, the
+  receive path allocates nothing.
+- When a slot is full and its last record is partial, that part moves into a free slot of the
+  pool, and `Copies::partial` counts it. With no free slot, the part moves into a region that the
+  connection allocates, so a connection that holds a slot never waits for another one.
+- A connection that holds no received byte and finds no free slot waits: the pump gives `Wait`
+  with neither `read` nor `write`. A pool with slots smaller than a record is not used for TLS:
+  the connection then allocates its own input region of `input_bytes` for each receive.
 - The connection runs the handshake, sends `close_notify`, and tells a `close_notify` of the peer
   from an end of the stream with no `close_notify`. The pump moves only ciphertext.
 - A write of the application that meets a full plaintext queue drives the connection one time,

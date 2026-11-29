@@ -72,11 +72,14 @@ impl Socket for TcpStream {
 /// connection, for example `client.response(now)`, then [`pump`](Self::pump), and does what
 /// [`Next`] says. The socket spawns no task, starts no thread, and needs no runtime.
 ///
-/// - **Receive.** A pump reads one time when the connection waits for input or lingers. It reads
-///   into the region that the connection lends, which a TLS connection decrypts in place, or else
-///   into a slot of its pool. Its reads fill each slot one after the other, so a short read keeps
-///   no slot for itself. The end of input goes to [`Io::end_input`], and a failure of the socket
-///   goes to [`Io::reset`].
+/// - **Receive.** A pump reads one time when the connection waits for input or lingers. Each pump
+///   takes the receive pool of the loop, which all its connections share. A TLS connection lends
+///   a slot of the pool, which it decrypts in place, and it keeps the slot only while received
+///   bytes wait in it. Another connection lends none, and the socket reads into a slot of the
+///   pool: its reads fill the slot one after the other, so a short read keeps no slot for itself.
+///   A read that gives no byte gives back the rest of its slot, so an idle connection holds no
+///   slot. The end of input goes to [`Io::end_input`], and a failure of the socket goes to
+///   [`Io::reset`].
 /// - **Send.** A pump writes each output until the socket takes only part of one, and acknowledges
 ///   the exact bytes. [`new`](Self::new) sets `TCP_NODELAY`, because each output region is its own
 ///   write.
@@ -128,12 +131,12 @@ impl Socket for TcpStream {
 /// let start = std::time::Instant::now();
 /// let now = || Instant::new(clock, u64::try_from(start.elapsed().as_nanos()).expect("in range"));
 ///
-/// // Each socket has 4 receive regions of 16 KiB, charged to the budget.
+/// // The loop has 4 receive regions of 16 KiB for all its sockets, charged to the budget.
 /// let slot = Layout::array::<u8>(16 * 1024)?;
-/// let pool = || Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot);
+/// let mut pool = Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot)?;
 /// let listener = TcpListener::bind("127.0.0.1:0")?;
-/// let mut near = Tcp::new(TcpStream::connect(listener.local_addr()?)?, pool()?)?;
-/// let mut far = Tcp::new(listener.accept()?.0, pool()?)?;
+/// let mut near = Tcp::new(TcpStream::connect(listener.local_addr()?)?)?;
+/// let mut far = Tcp::new(listener.accept()?.0)?;
 ///
 /// let mut client = client::Http1::plain(client::Limits { head, h2, body, turn, queue }, clock, &budget)?;
 /// let head_timeout = Some(Duration::from_secs(30));
@@ -173,7 +176,8 @@ impl Socket for TcpStream {
 ///         }
 ///     }
 ///     // Then pump each socket.
-///     if (near.pump(&mut client)?, far.pump(&mut server)?) == (Next::Released, Next::Released) {
+///     let next = (near.pump(&mut client, &mut pool)?, far.pump(&mut server, &mut pool)?);
+///     if next == (Next::Released, Next::Released) {
 ///         break;
 ///     }
 /// }
@@ -188,8 +192,6 @@ impl Socket for TcpStream {
 pub struct Tcp<S = TcpStream> {
     socket: S,
     endpoint: Endpoint,
-    /// The receive regions of a connection that lends none.
-    pool: Pool,
     /// The rest of the current slot of the pool, which the next read fills.
     rest: Option<Backing>,
     /// A received region that the connection gave back. The next pump gives it first.
@@ -211,8 +213,9 @@ pub enum Next {
     Now,
     /// Call the connection, and then pump, when the socket can read (`read`) or write (`write`),
     /// or at `deadline`. With neither, no event of the socket can help: the connection waits for
-    /// capacity, for example for your code to drop the views of received bytes. Call again after
-    /// that.
+    /// capacity, for example for your code to drop the views of received bytes, or for a free
+    /// slot of the receive pool. Call again after that, for example after a pump of another
+    /// connection of the pool.
     Wait {
         /// Wait until the socket can read.
         read: bool,
@@ -249,13 +252,9 @@ enum Read {
 
 impl<S: Socket> Tcp<S> {
     /// Takes a connected socket, and opens it with [`Socket::open`]: nonblocking, with
-    /// `TCP_NODELAY`.
-    ///
-    /// `pool` gives the receive regions when the connection lends none: over TCP, and during the
-    /// linger of a server, which discards the bytes. Charge it to the budget of the connection. A
-    /// TLS connection lends its own input region, so one small slot is enough for it. Refuses with
-    /// the error of the socket when it cannot set the mode or read the two addresses.
-    pub fn new(mut socket: S, pool: Pool) -> io::Result<Self> {
+    /// `TCP_NODELAY`. Refuses with the error of the socket when it cannot set the mode or read the
+    /// two addresses.
+    pub fn new(mut socket: S) -> io::Result<Self> {
         let (peer, local) = socket.open()?;
         let endpoint = Endpoint {
             peer,
@@ -266,7 +265,6 @@ impl<S: Socket> Tcp<S> {
         Ok(Self {
             socket,
             endpoint,
-            pool,
             rest: None,
             held: None,
             reading: true,
@@ -289,9 +287,15 @@ impl<S: Socket> Tcp<S> {
     /// failure of the socket resets the connection, so the connection reports it. Call the
     /// connection after each pump: only its calls drive it.
     ///
+    /// `pool` is the receive pool of the loop. Its slots are the receive regions of each
+    /// connection that pumps with it. For TLS, give slots of at least
+    /// [`tls::RECORD_BYTES_MAX`](crate::tls::RECORD_BYTES_MAX) bytes: a TLS connection does not
+    /// use a smaller slot, and it allocates a region of its own instead. Charge the pool to the
+    /// budget of the loop.
+    ///
     /// Refuses with [`Kind::Overload`](crate::drive::Kind::Overload) when the connection cannot
     /// pay for its input region, after it wrote the output: release capacity, and pump again.
-    pub fn pump<C: Io>(&mut self, connection: &mut C) -> Result<Next, Error> {
+    pub fn pump<C: Io>(&mut self, connection: &mut C, pool: &mut Pool) -> Result<Next, Error> {
         if let Some(released) = self.released(connection) {
             return Ok(released);
         }
@@ -308,7 +312,7 @@ impl<S: Socket> Tcp<S> {
             } | Wait::Linger { .. }
         );
         let (mut again, mut starved) = (false, false);
-        let read = (input && self.reading && self.held.is_none()).then(|| self.read(connection));
+        let read = (input && self.reading && self.held.is_none()).then(|| self.read(connection, pool));
         // The output goes also when the connection refused its input region: a sent output can
         // give its capacity back.
         if !self.failed {
@@ -371,11 +375,11 @@ impl<S: Socket> Tcp<S> {
         Some(Next::Released)
     }
 
-    /// Reads one time into the region that the connection lends, or into the pool.
-    fn read<C: Io>(&mut self, connection: &mut C) -> Result<Read, Error> {
-        let (region, lent) = match connection.region()? {
+    /// Reads one time into the region that the connection lends, or into `pool`.
+    fn read<C: Io>(&mut self, connection: &mut C, pool: &mut Pool) -> Result<Read, Error> {
+        let (region, lent) = match connection.region(pool)? {
             Some(region) => (region, true),
-            None => match self.slot() {
+            None => match self.slot(pool) {
                 Some(region) => (region, false),
                 None => return Ok(Read::Starved),
             },
@@ -418,9 +422,9 @@ impl<S: Socket> Tcp<S> {
                 capacity,
             };
             self.give(connection, Held::Pool(received));
-        } else {
-            self.rest = Some(region);
         }
+        // A read that gave no byte drops the rest of its slot, so an idle connection holds no
+        // slot of the pool.
         if end {
             self.reading = false;
             connection.end_input();
@@ -431,9 +435,9 @@ impl<S: Socket> Tcp<S> {
         Ok(read)
     }
 
-    /// The rest of the current slot of the pool, or the next free slot. Gives `None` when each slot
+    /// The rest of the current slot of `pool`, or its next free slot. Gives `None` when each slot
     /// is in use.
-    fn slot(&mut self) -> Option<Backing> {
+    fn slot(&mut self, pool: &mut Pool) -> Option<Backing> {
         if let Some(rest) = self.rest.take() {
             if rest.capacity() > rest.initialized() {
                 return Some(rest);
@@ -441,7 +445,7 @@ impl<S: Socket> Tcp<S> {
             // A full rest keeps its slot in use: drop it, so that the slot can come back.
             drop(rest);
         }
-        self.pool.acquire().ok()
+        pool.acquire().ok()
     }
 
     /// Gives `held` to the connection, or keeps it when the connection cannot take it now.

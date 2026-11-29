@@ -4,7 +4,7 @@
 
 use core::num::NonZeroUsize;
 
-use rstypes::buffer::Backing;
+use rstypes::buffer::{Backing, Pool};
 use rstypes::capacity::Budget;
 use rstypes::time::{Deadline, Instant};
 
@@ -103,8 +103,8 @@ impl<E: Engine> Link<E> {
         each!(self, connection => connection.receive(received))
     }
 
-    pub(crate) fn region(&mut self) -> Result<Option<Backing>, Error> {
-        each!(self, connection => connection.region())
+    pub(crate) fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
+        each!(self, connection => connection.region(pool))
     }
 
     pub(crate) fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {

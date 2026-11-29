@@ -5,14 +5,15 @@
 //! for the stored sessions. The profiles are the shapes that make rustls allocate the most: a
 //! chain of many one-byte certificates, a chain larger than a record, mTLS, and resumption.
 
+use core::alloc::Layout;
 use core::cell::{Cell, RefCell};
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimits, Server, ServerEvent};
@@ -397,10 +398,15 @@ fn take<E: Engine>(owner: usize, from: &mut Connection<E>, to: &mut VecDeque<Vec
 }
 
 /// Gives `bytes` to `to` of `owner`, in the input region that it lends.
+///
+/// The pool of the host has one slot that holds no TLS record, so each region is one of the
+/// connection, which its budget charges.
 fn give<E: Engine>(owner: usize, to: &mut Connection<E>, mut bytes: &[u8]) {
+    let budget = Budget::new(NonZeroU64::new(1 << 10).unwrap());
+    let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<u8>()).unwrap();
     while !bytes.is_empty() {
         let added = owned(owner, || {
-            let mut loan = WriteLoan::new(to.region().unwrap().unwrap());
+            let mut loan = WriteLoan::new(to.region(&mut pool).unwrap().unwrap());
             let added = loan.fill_from(bytes);
             to.received(loan.into_inner(), ENDPOINT, 1 << 20).unwrap();
             added

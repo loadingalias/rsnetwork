@@ -81,7 +81,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use rstypes::buffer::{Backing, Lease};
+use rstypes::buffer::{Backing, Lease, Pool};
 
 use crate::drive::{
     AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress, Received,
@@ -117,10 +117,11 @@ pub trait Engine: sealed::Sealed {
     /// Whether the engine has a timer, which needs the clock of the host.
     fn timed(&self) -> bool;
 
-    /// Lends the input region of the engine for one receive, or gives `None` when the engine has
-    /// none. The host receives into the capacity after the initialized bytes of the region, and
-    /// gives it back with [`received`](Self::received).
-    fn region(&mut self) -> Result<Option<Backing>, Error> {
+    /// Lends the input region of the engine for one receive, or gives `None`: then the host
+    /// receives into a region of its own. An engine that needs a region and holds none takes a
+    /// slot of `pool`, the receive pool of the host. The host receives into the capacity after
+    /// the initialized bytes of the region, and gives it back with [`received`](Self::received).
+    fn region(&mut self, _pool: &mut Pool) -> Result<Option<Backing>, Error> {
         Ok(None)
     }
 
@@ -279,10 +280,12 @@ pub trait Io: sealed::Sealed {
     )]
     fn receive(&mut self, received: Received) -> Result<(), Received>;
 
-    /// Lends the input region of the connection for one receive, or gives `None` when it has
-    /// none: then receive into a region of the host. Receive into the capacity after the
-    /// initialized bytes, and give the region back with [`received`](Self::received).
-    fn region(&mut self) -> Result<Option<Backing>, Error>;
+    /// Lends the input region of the connection for one receive, or gives `None`: then receive
+    /// into a region of the host. A TLS connection that holds no region takes a slot of `pool`,
+    /// the receive pool of the host, and keeps it only while received bytes wait in it. Receive
+    /// into the capacity after the initialized bytes, and give the region back with
+    /// [`received`](Self::received).
+    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error>;
 
     /// Gives the connection a received region that the host owns: the region that
     /// [`region`](Self::region) lent, or a region of the host, for example one that the kernel
@@ -433,11 +436,12 @@ impl<E: Engine> Io for Connection<E> {
     }
 
     /// A TLS engine lends the tail of its input region, so a record that continues after a
-    /// receive joins its first bytes in place. Refuses with [`Kind::Overload`] when the budget
-    /// cannot pay for a new region, and with [`Kind::Misuse`] while a lent region has not come
-    /// back.
-    fn region(&mut self) -> Result<Option<Backing>, Error> {
-        self.engine.region()
+    /// receive joins its first bytes in place. With no region, it lends a slot of `pool`, and it
+    /// gives `None` while `pool` has no free slot: wait until a slot returns. Refuses with
+    /// [`Kind::Overload`] when the budget cannot pay for a region of its own, and with
+    /// [`Kind::Misuse`] while a lent region has not come back.
+    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
+        self.engine.region(pool)
     }
 
     fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {

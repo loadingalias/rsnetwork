@@ -126,8 +126,11 @@ runtime.block_on(async {
 ```
 
 Over TLS, make the core connection with `client::Http1::tls` or `server::Http::tls`. The rest
-does not change. A TLS connection lends its own input region, so one small slot in its pool is
-enough: see [receive regions](caller-driven.md#receive-regions).
+does not change. Give each TLS connection a pool with slots of at least `tls::RECORD_BYTES_MAX`
+(16 645 bytes): TLS decrypts each record in place in a slot. With smaller slots, the connection
+allocates an input region for each receive. Each connection of the Tokio binding has its own pool,
+which it keeps while it is idle. See
+[input regions from the pool of the host](tls.md#input-regions-from-the-pool-of-the-host).
 
 ## The calls
 

@@ -60,7 +60,7 @@ use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
 use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Violation};
 use rscrypto_rustls::kx_group::{X25519, X25519Group, X25519MLKEM768, X25519MlKem768Group};
 use rscrypto_rustls::replay::{self, ScopedRandom};
-use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolRefused, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
 use rustls::client::ClientSessionStore;
 use rustls::crypto::CryptoProvider;
@@ -531,7 +531,10 @@ fn configuration(error: &rustls::Error) -> Error {
 pub struct Limits {
     /// The capacity of each input region that the connection allocates, at least
     /// [`RECORD_BYTES_MAX`]. It also bounds the largest handshake message, for example a
-    /// certificate chain, because rustls joins a message in the input region.
+    /// certificate chain, because rustls joins a message in the input region. The connection
+    /// allocates a region only when the receive pool of the host has no slot of at least
+    /// [`RECORD_BYTES_MAX`], for a partial record that the pool has no free slot for, during
+    /// the handshake, and for read-only received bytes.
     pub input_bytes: usize,
     /// The most records that this end seals under one key, at least 2. The last of them is a
     /// KeyUpdate, and the next records use a new key. The connection uses the smaller of this
@@ -1176,13 +1179,18 @@ impl Region {
             .map_err(refused)?
             .acquire()
             .map_err(|_| refused(PoolRefused::Allocation))?;
+        Ok(Self::filled(backing, bytes))
+    }
+
+    /// A region in `backing` that starts with `bytes`.
+    fn filled(backing: Backing, bytes: &[u8]) -> Self {
         let mut region = Self {
             backing,
             start: 0,
             seen: 0,
         };
         region.append(bytes);
-        Ok(region)
+        region
     }
 
     /// The bytes after the done ones: a partial record, or records that the engine has not read.
@@ -1724,7 +1732,7 @@ impl<E: Engine> Tls<E> {
                 // partial record moves.
                 Some(region) if region.pending().len() >= record_end(region.pending(), &[]) => break,
                 Some(_) => {
-                    self.relocate()?;
+                    self.relocate(None)?;
                     let Some(region) = &mut self.region else { break };
                     region
                 }
@@ -1745,8 +1753,9 @@ impl<E: Engine> Tls<E> {
     }
 
     /// Moves the pending bytes of a full input region to a new one, which has room for the rest of
-    /// their record. Refuses when no region of the limit can hold them.
-    fn relocate(&mut self) -> Result<(), Error> {
+    /// their record: `slot`, a slot of the host that holds a record, or else a region of the
+    /// connection. Refuses when no region of the limit can hold them.
+    fn relocate(&mut self, slot: Option<Backing>) -> Result<(), Error> {
         // A refusal keeps the region, so no received byte is lost.
         let Some(region) = &self.region else {
             return Ok(());
@@ -1758,7 +1767,10 @@ impl<E: Engine> Tls<E> {
                 "a TLS message is larger than the input region",
             ));
         }
-        let mut moved = Region::new(&self.budget, pending, self.limits.input_bytes)?;
+        let mut moved = match slot {
+            Some(slot) => Region::filled(slot, pending),
+            None => Region::new(&self.budget, pending, self.limits.input_bytes)?,
+        };
         moved.seen = region.seen.saturating_sub(region.start);
         self.copies.partial += pending.len() as u64;
         self.region = Some(moved);
@@ -1784,7 +1796,7 @@ impl<E: Engine> Tls<E> {
                 return Ok(());
             }
             if region.room() < take {
-                self.relocate()?;
+                self.relocate(None)?;
             }
             let (Some(region), Some(next)) = (&mut self.region, &mut self.next) else {
                 return Ok(());
@@ -2115,6 +2127,13 @@ impl<E: Engine> Tls<E> {
     }
 }
 
+/// A free slot of the receive pool of the host that holds a whole record, or `None` when its slots
+/// are smaller: such a slot goes back at once.
+fn record_slot(pool: &mut Pool) -> Result<Option<Backing>, PoolEmpty> {
+    pool.acquire()
+        .map(|slot| (slot.capacity() >= RECORD_BYTES_MAX).then_some(slot))
+}
+
 /// Refuses `limits` that cannot work.
 fn check(limits: &Limits) -> Result<(), Error> {
     if limits.input_bytes < RECORD_BYTES_MAX {
@@ -2205,7 +2224,7 @@ impl<E: Engine> Engine for Tls<E> {
         self.engine.timed()
     }
 
-    fn region(&mut self) -> Result<Option<Backing>, Error> {
+    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
         if self.lent.is_some() {
             return Err(Error::new(Kind::Misuse, "the lent TLS input region has not come back"));
         }
@@ -2220,16 +2239,24 @@ impl<E: Engine> Engine for Tls<E> {
             if region.room() < end.saturating_sub(pending.len()).max(1) {
                 // A complete record that waits for a place in the inbound queue opens first, as
                 // in `take_queued`: the bytes after it go into a region of the host. Only the rest
-                // of a partial record moves.
+                // of a partial record moves. After the handshake, a record that its header bounds
+                // to a slot moves into a free slot. A connection that holds a slot never waits for
+                // another one: with no free slot, the rest moves into a region of its own.
                 if pending.len() >= end {
                     return Ok(None);
                 }
-                self.relocate()?;
+                let slot = matches!(self.phase, Phase::Records(_)) && end <= RECORD_BYTES_MAX;
+                self.relocate(slot.then(|| record_slot(pool).ok().flatten()).flatten())?;
             }
         }
         let region = match self.region.take() {
             Some(region) => region,
-            None => Region::new(&self.budget, &[], self.limits.input_bytes)?,
+            None => match record_slot(pool) {
+                Ok(Some(slot)) => Region::filled(slot, &[]),
+                Ok(None) => Region::new(&self.budget, &[], self.limits.input_bytes)?,
+                // The connection holds no received byte, so it waits for a slot to return.
+                Err(PoolEmpty) => return Ok(None),
+            },
         };
         self.lent = Some(Lent {
             address: region.backing.as_ptr().addr(),
@@ -2272,11 +2299,14 @@ impl<E: Engine> Engine for Tls<E> {
     fn received(&mut self, _: &mut Inbound, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
         match self.lent.take() {
             Some(lent) if lent.address == region.as_ptr().addr() => {
-                self.region = Some(Region {
+                let region = Region {
                     backing: region,
                     start: lent.start,
                     seen: lent.seen,
-                });
+                };
+                // A region with no pending byte goes back to its pool at once: a receive that gave
+                // no byte leaves no region with an idle connection.
+                self.region = (!region.pending().is_empty()).then_some(region);
             }
             Some(lent) => {
                 self.lent = Some(lent);

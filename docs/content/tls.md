@@ -84,19 +84,20 @@ A TLS connection has three layers:
    [drive a connection from your own event loop](caller-driven.md).
 
 ```rust
+use core::alloc::Layout;
 use core::net::SocketAddr;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use rsnetwork::buffer::{Backing, Lease, WriteLoan};
+use rsnetwork::buffer::{Backing, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Framing, Limits as HeadLimits, Server, ServerEvent};
 use rsnetwork::host::{Connection, Io as _};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, DefaultTimeProvider, Entropy, Identity, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
-    Tls,
+    CertificateDer, DefaultTimeProvider, Entropy, Identity, Limits, PrivateKeyDer, RECORD_BYTES_MAX, Resumption,
+    ServerConfig, ServerOptions, Tls,
 };
 use rsnetwork::value::Status;
 
@@ -141,9 +142,13 @@ fn serve(
     let clock = ClockDomain::new(1, Suspend::Pauses);
     let mut connection = Connection::new(tls, inbound, outbound, Some(clock))?;
 
-    // Receive into the tail of the input region that the connection lends. A real host reads
-    // its socket into the loan.
-    if let Some(region) = connection.region()? {
+    // The receive pool of the host, which all its connections share. Each slot holds a record.
+    let slot = Layout::array::<u8>(RECORD_BYTES_MAX)?;
+    let mut pool = Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot)?;
+
+    // Receive into the slot that the connection lends. A real host reads its socket into the
+    // loan.
+    if let Some(region) = connection.region(&mut pool)? {
         let mut loan = WriteLoan::new(region);
         loan.fill_from(received);
         let endpoint = Endpoint { peer, local, ecn: Ecn::NotEct, segment: None };
@@ -187,7 +192,7 @@ host uses decides the copies of received bytes:
 
 | Receive form | Calls | Copies |
 | --- | --- | --- |
-| The tail of the input region | `Connection::region()`, then `Connection::received(region, ..)` with the same region | None. A record that continues after a receive joins its first bytes in place |
+| The tail of the input region | `Connection::region(&mut pool)`, then `Connection::received(region, ..)` with the same region | None. A record that continues after a receive joins its first bytes in place |
 | A region of the host, for example one that the kernel selected | `Connection::received(region, ..)` with that region | None after the handshake when a record that continues into it ends in it: the record opens across both regions in place. A record in three or more regions, or a record of the handshake in two, copies its bytes before its last region (`partial`) |
 | A read-only region | `Connection::receive(Received)` | Each byte, into a writable region (`received`). A region larger than `input_bytes` copies in parts: the records of each part open before the next part |
 
@@ -196,13 +201,31 @@ connection freezes the region up to the end of the record, and the rest of the r
 writable for the next receive. A record that does not fit in the rest of its region moves to a new
 region (`partial`).
 
+### Input regions from the pool of the host
+
+`Connection::region(&mut pool)` takes the input region from `pool`, the receive pool of the host:
+
+- A connection that holds no region lends a free slot of the pool. It keeps the slot only while
+  received bytes wait in it, so a receive that gives no byte, and an idle connection, hold no slot.
+- After the handshake, the partial record at the end of a full slot moves into a free slot of the
+  pool (`partial`). With no free slot, it moves into a region of `input_bytes` that the connection
+  allocates, so a connection that holds a slot never waits for another one.
+- A connection that holds no received byte and finds no free slot gives `None`: wait until a slot
+  of the pool returns, and call again.
+- A slot smaller than `RECORD_BYTES_MAX` (16 645 bytes) cannot hold a record, so the connection
+  does not use it. It allocates a region of `input_bytes` for each receive, and it drops the region
+  when no received byte waits in it.
+
+The pool charges its slots to the budget that you give `Pool::new`. During the handshake, a
+message larger than the rest of a slot moves into a region of `input_bytes`.
+
 A record in two regions of the host reaches the engine as two plaintext regions, one in each
 received region. The record opens only after its tag passes, so no byte of a refused record
 reaches the engine. While a region of the host waits after a partial record,
-`Connection::region()` gives `None`, and `Connection::received` gives the next region back. Drive
+`Connection::region(&mut pool)` gives `None`, and `Connection::received` gives the next region back. Drive
 the connection, and then give that region again.
 
-`Connection::region()` also gives `None` while its full input region holds a complete record that
+`Connection::region(&mut pool)` also gives `None` while its full input region holds a complete record that
 waits for a place in the inbound queue of the engine, for example while the application reads
 nothing. Receive into a region of the host: its bytes follow that record, and no record moves.
 
@@ -235,7 +258,7 @@ counts the plaintext that encryption wrote into ciphertext, which each sent byte
 and its response, received into the lent tail of the input region, copy no received byte.
 
 An idle connection keeps no input region and no ciphertext output: after its last view drops, the
-budget has each of their bytes back.
+pool has its slot back, and the budget has each other byte back.
 
 ## Negotiated facts
 
@@ -373,7 +396,7 @@ When the engine ends, the connection sends `close_notify` before its terminal tu
 
 | `tls::Limits` field | Bounds |
 | --- | --- |
-| `input_bytes` | The capacity of each input region that the connection allocates, at least `RECORD_BYTES_MAX` (16 645 bytes). It also bounds the largest handshake message: rustls joins a message of the handshake in the input region, and the record layer joins a message after the handshake in a buffer of at most this size |
+| `input_bytes` | The capacity of each input region that the connection allocates, at least `RECORD_BYTES_MAX` (16 645 bytes). A connection allocates one only when the receive pool of the host cannot give a slot: see [input regions from the pool of the host](#input-regions-from-the-pool-of-the-host). It also bounds the largest handshake message: rustls joins a message of the handshake in the input region, and the record layer joins a message after the handshake in a buffer of at most this size |
 | `key_records_max` | The most records that one key of this end encrypts, at least 2: the last of them is a KeyUpdate. `u64::MAX` gives the confidentiality limit of the suite. A smaller value changes the key more often |
 | `turn` | The bytes and records that one drive decrypts and encrypts |
 

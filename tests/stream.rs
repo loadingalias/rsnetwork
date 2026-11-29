@@ -3,13 +3,14 @@
 //! early reports the bytes whose records went, and the evidence names the key exchange and the
 //! authentication of the peer.
 
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::alloc::Layout;
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
+use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::host::Io as _;
@@ -67,6 +68,12 @@ fn clock() -> ClockDomain {
 /// The time `ms` milliseconds after the start of a test.
 fn at(ms: u64) -> Instant {
     Instant::new(clock(), ms * 1_000_000)
+}
+
+/// A receive pool whose one slot holds no TLS record, so a TLS connection lends input regions of
+/// its own, of `input_bytes`.
+fn own_regions() -> Pool {
+    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
 }
 
 fn budget() -> Budget {
@@ -324,7 +331,7 @@ fn a_full_input_region_whose_records_wait_for_the_inbound_queue_lends_nothing_an
     // server lends none: its region is full of records that wait.
     let mut sent = 0;
     while sent < wire.len()
-        && let Some(region) = server.region().unwrap()
+        && let Some(region) = server.region(&mut own_regions()).unwrap()
     {
         let mut loan = WriteLoan::new(region);
         sent += loan.fill_from(&wire[sent..]);

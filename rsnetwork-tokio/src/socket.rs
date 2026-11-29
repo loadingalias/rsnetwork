@@ -39,6 +39,8 @@ pub struct Socket<C: Io> {
     connection: C,
     /// The socket, until the close.
     tcp: Option<Tcp<Stream>>,
+    /// The receive regions of the connection.
+    pool: Pool,
     clock: Clock,
 }
 
@@ -77,14 +79,16 @@ impl<C: Io> Socket<C> {
     /// Binds `connection`, a connection of the core on the domain of the [`Clock`], to `stream`, a
     /// connected Tokio TCP socket, with `TCP_NODELAY`.
     ///
-    /// `pool` gives the receive regions when the connection lends none: over TCP, and during the
-    /// linger of a server. Charge it to the budget of the connection. A TLS connection lends its
-    /// own input region, so one small slot is enough for it. Refuses with the error of the socket
+    /// `pool` gives the receive regions of the connection. Charge it to the budget of the
+    /// connection. A TLS connection decrypts in place in a slot of at least
+    /// [`tls::RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes, and it allocates a
+    /// region of its own while the pool has smaller slots. Refuses with the error of the socket
     /// when it cannot set the option or read the two addresses.
     pub fn new(connection: C, stream: TcpStream, pool: Pool) -> io::Result<Self> {
         Ok(Self {
             connection,
-            tcp: Some(Tcp::new(Stream(stream), pool)?),
+            tcp: Some(Tcp::new(Stream(stream))?),
+            pool,
             clock: Clock,
         })
     }
@@ -144,13 +148,13 @@ impl<C: Io> Socket<C> {
         if let Some(value) = call(&mut self.connection, self.clock.now())? {
             // The output of the call goes now, also when the next call comes late. A pump
             // refuses only an input region, after its writes, and the next call meets that.
-            let after = match tcp.pump(&mut self.connection) {
+            let after = match tcp.pump(&mut self.connection, &mut self.pool) {
                 Ok(Next::Wait { read, write, deadline }) => Some(Interest { read, write, deadline }),
                 Ok(Next::Now | Next::Released) | Err(_) => None,
             };
             return Ok(Turn::Done(Some(value), after));
         }
-        Ok(match tcp.pump(&mut self.connection)? {
+        Ok(match tcp.pump(&mut self.connection, &mut self.pool)? {
             Next::Now => Turn::Now,
             Next::Wait {
                 read: false,

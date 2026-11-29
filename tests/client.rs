@@ -3,15 +3,16 @@
 //! of the exchange. The rules: one deadline over the head and the whole body, reuse only of a clean
 //! connection, and a body that the close delimits that ends with no `close_notify` is not complete.
 
+use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{Http1, Limits, Request};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
@@ -333,10 +334,16 @@ impl Pair {
     }
 }
 
+/// A receive pool whose one slot holds no TLS record, so a TLS connection lends input regions of
+/// its own, of `input_bytes`.
+fn own_regions() -> Pool {
+    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
+}
+
 /// Gives `bytes` to the client in the input region that it lends, or as a read-only region.
 /// Gives them back when the client cannot take them now.
 fn give_client(client: &mut Http1, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
-    let Some(region) = client.region().unwrap() else {
+    let Some(region) = client.region(&mut own_regions()).unwrap() else {
         let received = Received {
             region: Lease::from(bytes),
             endpoint: ENDPOINT,
@@ -358,7 +365,7 @@ fn give_client(client: &mut Http1, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
 /// Gives `bytes` to the server, as the client gives them.
 fn give<E: Engine>(to: &mut Connection<E>, mut bytes: &[u8]) {
     while !bytes.is_empty() {
-        match to.region().unwrap() {
+        match to.region(&mut own_regions()).unwrap() {
             Some(region) => {
                 let mut loan = WriteLoan::new(region);
                 let added = loan.fill_from(bytes);
@@ -789,17 +796,17 @@ fn one_deadline_expires_in_the_body_after_the_second_family_connects() {
     losing_peer.set_read_timeout(Some(socket_timeout)).unwrap();
     assert_eq!(losing_peer.read(&mut [0; 1]).unwrap(), 0);
     assert_eq!(op.occupied(), 0);
-    let pool = Pool::new(&mem, NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 1024]>()).unwrap();
-    let mut tcp = Tcp::new(winner, pool).unwrap();
+    let mut pool = Pool::new(&mem, NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 1024]>()).unwrap();
+    let mut tcp = Tcp::new(winner).unwrap();
     let mut client = Http1::plain(LIMITS, clock(), &mem).unwrap();
     assert!(client.send(&get(), &op, at(290)).unwrap());
-    tcp.pump(&mut client).unwrap();
+    tcp.pump(&mut client, &mut pool).unwrap();
     let mut reply = [&b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na"[..], b"bc"].into_iter();
     let until = std::time::Instant::now() + socket_timeout;
     let mut drive = |client: &mut Http1| {
         let remaining = until.saturating_duration_since(std::time::Instant::now());
         assert!(!remaining.is_zero(), "the loopback response did not arrive");
-        if let Next::Wait { read: true, .. } = tcp.pump(client).unwrap() {
+        if let Next::Wait { read: true, .. } = tcp.pump(client, &mut pool).unwrap() {
             if let Some(part) = reply.next() {
                 serving_peer.write_all(part).unwrap();
             }

@@ -5,7 +5,7 @@
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::Budget;
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
@@ -311,8 +311,8 @@ impl Io for Stream {
         self.connection.receive(received)
     }
 
-    fn region(&mut self) -> Result<Option<Backing>, Error> {
-        self.connection.region()
+    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
+        self.connection.region(pool)
     }
 
     fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {

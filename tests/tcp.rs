@@ -21,6 +21,7 @@ use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
+use rsnetwork::drive::Outstanding;
 use rsnetwork::drive::{Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::h2;
@@ -30,7 +31,7 @@ use rsnetwork::server::{self, Cleartext, Delivery, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Copies, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
+    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -166,10 +167,34 @@ fn pool(budget: &Budget) -> Pool {
     .unwrap()
 }
 
-/// The pool of a TLS connection, which lends its own input region: one region of 4 KiB, for the
-/// linger of a server.
+/// The pool of a TLS connection: 4 regions that each hold a whole record, which the connection
+/// decrypts in place.
 fn tls_pool(budget: &Budget) -> Pool {
-    Pool::new(budget, NonZeroU32::MIN, Layout::array::<u8>(4096).unwrap()).unwrap()
+    Pool::new(
+        budget,
+        NonZeroU32::new(4).unwrap(),
+        Layout::array::<u8>(RECORD_BYTES_MAX).unwrap(),
+    )
+    .unwrap()
+}
+
+/// One socket and the receive pool of its end.
+struct Socket {
+    tcp: Tcp,
+    pool: Pool,
+}
+
+impl Socket {
+    fn new(stream: TcpStream, pool: Pool) -> Self {
+        Self {
+            tcp: Tcp::new(stream).unwrap(),
+            pool,
+        }
+    }
+
+    fn close<C: Io>(self, connection: &C) -> Outstanding {
+        self.tcp.close(connection)
+    }
 }
 
 /// Two ends of one loopback TCP connection.
@@ -275,7 +300,7 @@ impl Client {
         }
     }
 
-    fn pump(&mut self, socket: &mut Tcp) -> Next {
+    fn pump(&mut self, socket: &mut Socket) -> Next {
         match self {
             Self::H1(client) => pump(socket, client),
             Self::H2(client, _) => pump(socket, client),
@@ -289,7 +314,7 @@ impl Client {
         }
     }
 
-    fn close_socket(&self, socket: Tcp) -> bool {
+    fn close_socket(&self, socket: Socket) -> bool {
         match self {
             Self::H1(client) => socket.close(client).is_empty(),
             Self::H2(client, _) => socket.close(client).is_empty(),
@@ -299,8 +324,8 @@ impl Client {
 
 /// A client and a server of `version`, each with its socket. Over TCP, each socket has a receive
 /// pool. Over TLS, the server offers `h2` and `http/1.1` and the client the one of its version,
-/// and each socket has a pool of one region: TLS lends its input region.
-fn pair(tls: bool, version: Version) -> ((Client, Tcp), (server::Http, Tcp)) {
+/// and each socket has a pool of regions that each hold a record: TLS decrypts in them in place.
+fn pair(tls: bool, version: Version) -> ((Client, Socket), (server::Http, Socket)) {
     let (near, far) = sockets();
     let budget = budget();
     let h2 = version == Version::Http2;
@@ -332,13 +357,13 @@ fn pair(tls: bool, version: Version) -> ((Client, Tcp), (server::Http, Tcp)) {
     };
     let pool = if tls { tls_pool } else { pool };
     (
-        (client, Tcp::new(near, pool(&budget)).unwrap()),
-        (server, Tcp::new(far, pool(&budget)).unwrap()),
+        (client, Socket::new(near, pool(&budget))),
+        (server, Socket::new(far, pool(&budget))),
     )
 }
 
-fn pump<C: Io>(socket: &mut Tcp, connection: &mut C) -> Next {
-    socket.pump(connection).unwrap()
+fn pump<C: Io>(socket: &mut Socket, connection: &mut C) -> Next {
+    socket.tcp.pump(connection, &mut socket.pool).unwrap()
 }
 
 /// Whether a write took its bytes. A full output queue refuses with `Overload`: send the output,
@@ -503,8 +528,8 @@ fn over_tls_a_connection_through_its_socket_copies_no_received_byte() {
     let (inbound, outbound) = queues(&server_budget);
     let mut server = Connection::new(tls, inbound, outbound, Some(CLOCK)).unwrap();
     let (mut near, mut far) = (
-        Tcp::new(near, tls_pool(&client_budget)).unwrap(),
-        Tcp::new(far, tls_pool(&server_budget)).unwrap(),
+        Socket::new(near, tls_pool(&client_budget)),
+        Socket::new(far, tls_pool(&server_budget)),
     );
 
     let (tls, _) = client.parts();
@@ -571,8 +596,8 @@ fn a_tls_stream_through_its_sockets_carries_bytes_each_way_and_ends_complete() {
     let mut client = Stream::connect(&client_config, "server.test", limits, CLOCK, &budget()).unwrap();
     let mut server = Stream::accept(&server_config, limits, CLOCK, &budget()).unwrap();
     let (mut near, mut far) = (
-        Tcp::new(near, tls_pool(&budget())).unwrap(),
-        Tcp::new(far, tls_pool(&budget())).unwrap(),
+        Socket::new(near, tls_pool(&budget())),
+        Socket::new(far, tls_pool(&budget())),
     );
     let clock = Clock::new();
     // The query: 128000 bytes in parts of 4000 bytes, more parts than the output queue holds.
@@ -624,7 +649,7 @@ fn a_tls_stream_through_its_sockets_carries_bytes_each_way_and_ends_complete() {
 /// peer sent a request with `connection: close`, and the server queued a response of 64 MiB and
 /// ended. The peer read nothing, so the socket is full and waits to write. Gives the bytes of the
 /// response.
-fn filled(clock: &Clock) -> (Connection<Server>, Tcp, TcpStream, usize) {
+fn filled(clock: &Clock) -> (Connection<Server>, Socket, TcpStream, usize) {
     let (near, mut peer) = sockets();
     let budget = budget();
     let (inbound, outbound) = (
@@ -633,7 +658,7 @@ fn filled(clock: &Clock) -> (Connection<Server>, Tcp, TcpStream, usize) {
     );
     let engine = Server::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
     let mut server = Connection::new(engine, inbound, outbound, Some(CLOCK)).unwrap();
-    let mut socket = Tcp::new(near, pool(&budget)).unwrap();
+    let mut socket = Socket::new(near, pool(&budget));
     peer.write_all(b"GET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
         .unwrap();
     peer.set_nonblocking(true).unwrap();
@@ -751,7 +776,7 @@ fn the_end_of_the_stream_ends_a_body_truncated_and_a_reset_ends_it_reset() {
         let (near, mut peer) = sockets();
         let budget = budget();
         let mut client = client::Http1::plain(CLIENT, CLOCK, &budget).unwrap();
-        let mut socket = Tcp::new(near, pool(&budget)).unwrap();
+        let mut socket = Socket::new(near, pool(&budget));
         let request = Request {
             method: Method::GET,
             target: Target::new(b"/").unwrap(),
@@ -802,7 +827,7 @@ fn at_the_linger_the_socket_half_closes_so_the_peer_reads_the_response_and_its_e
     let (near, mut peer) = sockets();
     let budget = budget();
     let mut server = server::Http::plain(SERVER, CLOCK, &budget).unwrap();
-    let mut socket = Tcp::new(near, pool(&budget)).unwrap();
+    let mut socket = Socket::new(near, pool(&budget));
     peer.write_all(b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 100000\r\n\r\nfirst bytes")
         .unwrap();
     peer.set_nonblocking(true).unwrap();
@@ -857,7 +882,7 @@ fn a_socket_whose_pool_is_in_use_waits_for_no_event_until_the_views_drop() {
     let mut client = client::Http1::plain(CLIENT, CLOCK, &budget).unwrap();
     let slot = Layout::array::<u8>(64).unwrap();
     let pool = Pool::new(&budget, NonZeroU32::new(2).unwrap(), slot).unwrap();
-    let mut socket = Tcp::new(near, pool).unwrap();
+    let mut socket = Socket::new(near, pool);
     let request = Request {
         method: Method::GET,
         target: Target::new(b"/").unwrap(),

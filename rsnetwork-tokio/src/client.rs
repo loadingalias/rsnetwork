@@ -38,8 +38,9 @@ pub struct Http1 {
 impl Http1 {
     /// Binds `client`, a client of the core made with [`Clock::domain`], to `stream`, a TCP
     /// socket connected to the server. `pool` gives the receive regions over TCP: charge it to
-    /// the budget of the client. Over TLS, one small slot is enough. Refuses with the error of the
-    /// socket, as [`Socket::new`] does.
+    /// the budget of the client. Over TLS, slots of at least
+    /// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes are the regions that TLS
+    /// decrypts in place. Refuses with the error of the socket, as [`Socket::new`] does.
     pub fn new(client: Core, stream: TcpStream, pool: Pool) -> io::Result<Self> {
         Ok(Self {
             socket: Socket::new(client, stream, pool)?,
@@ -178,8 +179,9 @@ pub struct Http2 {
 impl Http2 {
     /// Binds `client`, a client of the core made with [`Clock::domain`], to `stream`, a TCP
     /// socket connected to the server. `pool` gives the receive regions over TCP: charge it to
-    /// the budget of the client. Over TLS, one small slot is enough. Refuses with the error of the
-    /// socket, as [`Socket::new`] does.
+    /// the budget of the client. Over TLS, slots of at least
+    /// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes are the regions that TLS
+    /// decrypts in place. Refuses with the error of the socket, as [`Socket::new`] does.
     pub fn new(client: Core2, stream: TcpStream, pool: Pool) -> io::Result<Self> {
         Ok(Self {
             shared: Arc::new(Shared::new(Socket::new(client, stream, pool)?)),

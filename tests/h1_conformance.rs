@@ -192,8 +192,8 @@ mod tcp {
         };
         let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
         let slot = Layout::array::<u8>(size).unwrap();
-        let pool = Pool::new(&budget, NonZeroU32::new(64).unwrap(), slot).unwrap();
-        let mut socket = Tcp::new(near, pool).unwrap();
+        let mut pool = Pool::new(&budget, NonZeroU32::new(64).unwrap(), slot).unwrap();
+        let mut socket = Tcp::new(near).unwrap();
         let start = std::time::Instant::now();
         let (mut written, mut ended, mut released) = (0, false, false);
         let (mut sent, mut steps) = (Vec::new(), Vec::new());
@@ -224,7 +224,7 @@ mod tcp {
             if !released {
                 let now = u64::try_from(start.elapsed().as_nanos()).unwrap();
                 turns(&mut connection, Instant::new(CLOCK, now), &mut answer, &mut steps);
-                match socket.pump(&mut connection).unwrap() {
+                match socket.pump(&mut connection, &mut pool).unwrap() {
                     Next::Released => released = true,
                     Next::Wait { read: true, .. } => read.set(written),
                     Next::Now | Next::Wait { .. } => {}

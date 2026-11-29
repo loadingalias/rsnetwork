@@ -578,8 +578,8 @@ impl Io for Http1 {
         self.link.receive(received)
     }
 
-    fn region(&mut self) -> Result<Option<Backing>, Error> {
-        self.link.region()
+    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
+        self.link.region(pool)
     }
 
     fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {

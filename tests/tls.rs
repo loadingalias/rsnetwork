@@ -156,6 +156,12 @@ fn queues(budget: &Budget) -> (Inbound, Outbound) {
     )
 }
 
+/// A receive pool whose one slot holds no TLS record, so a TLS connection lends input regions of
+/// its own, of `input_bytes`.
+fn own_regions() -> Pool {
+    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
+}
+
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 22).unwrap())
 }
@@ -366,7 +372,7 @@ fn give<B: Engine>(to: &mut Connection<B>, mut bytes: &[u8], receive: Receive) {
     match receive {
         Receive::Lent => {
             while !bytes.is_empty() {
-                let mut loan = WriteLoan::new(to.region().unwrap().unwrap());
+                let mut loan = WriteLoan::new(to.region(&mut own_regions()).unwrap().unwrap());
                 let added = loan.fill_from(bytes);
                 to.received(loan.into_inner(), ENDPOINT, 1 << 20).unwrap();
                 bytes = &bytes[added..];

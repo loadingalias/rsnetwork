@@ -909,11 +909,11 @@ impl Io for Http {
     }
 
     /// During the linger and after the end, it lends none.
-    fn region(&mut self) -> Result<Option<Backing>, Error> {
+    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
         if self.lingering.is_some() || self.closed {
             return Ok(None);
         }
-        self.link.region()
+        self.link.region(pool)
     }
 
     /// During the linger, it discards the region.

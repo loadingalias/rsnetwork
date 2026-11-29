@@ -62,8 +62,10 @@ pub struct Http {
 
 impl Http {
     /// Binds `server`, a server of the core made with [`Clock::domain`], to `stream`, an accepted
-    /// TCP socket. `pool` gives the receive regions over TCP and during the linger: charge it to
-    /// the budget of the server. Refuses with the error of the socket, as [`Socket::new`] does.
+    /// TCP socket. `pool` gives the receive regions: charge it to the budget of the server. Over
+    /// TLS, slots of at least [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes are the
+    /// regions that TLS decrypts in place. Refuses with the error of the socket, as
+    /// [`Socket::new`] does.
     pub fn new(server: Core, stream: TcpStream, pool: Pool) -> io::Result<Self> {
         Ok(Self::bind(Socket::new(server, stream, pool)?))
     }

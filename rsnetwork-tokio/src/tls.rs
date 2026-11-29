@@ -26,9 +26,11 @@ pub struct Stream {
 
 impl Stream {
     /// Binds `stream`, a TLS stream of the core made with [`Clock::domain`], to `tcp`, a
-    /// connected TCP socket. The stream lends its own input region, so `pool` needs only one
-    /// small slot, charged to the budget of the stream. Refuses with the error of the socket, as
-    /// [`Socket::new`] does.
+    /// connected TCP socket. `pool` gives its receive regions: charge it to the budget of the
+    /// stream. The stream decrypts in place in a slot of at least
+    /// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes, and it allocates a region of
+    /// its own for each receive while the slots are smaller. Refuses with the error of the socket,
+    /// as [`Socket::new`] does.
     pub fn new(stream: Core, tcp: TcpStream, pool: Pool) -> io::Result<Self> {
         Ok(Self {
             socket: Socket::new(stream, tcp, pool)?,

@@ -51,7 +51,7 @@ with `use rsnetwork::host::Io as _;`.
 | Effect | Interface | Contract |
 | --- | --- | --- |
 | Received bytes | `Io::receive(Received)`, `Io::end_input()`, `Io::reset()` | Any region: a buffer of the binding, a pool slot through `Lease::from_owner`, or a buffer that the kernel selected. The engine reads it in place, with no copy |
-| Received bytes into a region of the engine | `Io::region()`, then `Io::received(region, endpoint, capacity)` | `region()` lends the input region of the engine, or gives `None` when the engine has none. A TLS engine also gives `None` while a region of the host waits after a partial record, and while its full input region holds a record that waits for a place in the inbound queue. Receive into its capacity after its initialized bytes, and give it back. `received` also takes a writable region of the host. A TLS engine decrypts in place only in a writable region: see [receive forms](tls.md#receive-forms-and-their-copies) |
+| Received bytes into a region of the engine | `Io::region(&mut pool)`, then `Io::received(region, endpoint, capacity)` | `region(&mut pool)` lends the input region of the engine, or gives `None` when the engine takes none. `pool` is the receive pool of the binding: a TLS engine that holds no region lends a slot of it that holds a whole record, and keeps the slot only while received bytes wait in it. It gives `None` while the pool has no free slot: wait until a slot returns. A TLS engine also gives `None` while a region of the host waits after a partial record, and while its full input region holds a record that waits for a place in the inbound queue. Receive into its capacity after its initialized bytes, and give it back. `received` also takes a writable region of the host. A TLS engine decrypts in place only in a writable region: see [receive forms](tls.md#receive-forms-and-their-copies) |
 | Direct socket output | `Io::output()`, `Io::ack(id, accepted)` | Write the region and report the exact byte count from the socket |
 | Ordered driver output | `Io::output()`, `Io::admit(id)`, `Io::accept_through(end)` | Give regions to the driver in order. Report the cumulative kernel-accepted byte count when it becomes available |
 | Output into a region of the host | `Io::output_region(region)`, `Io::take_output_region()` | A TLS connection seals its next records into a writable region that the host selects, for example a registered buffer, and gives it back as an output. A region with no record comes back with `take_output_region`. See [output regions of the host](tls.md#output-regions-of-the-host) |
@@ -90,9 +90,12 @@ that while the engine waits for input wakes again and again with no work.
 
 A readiness host, for example epoll, kqueue, or Tokio, tells when a socket can read or write:
 
-- Read when the engine waits for input. When `region()` lends a region, read into it, and give it
-  back to `received`. Otherwise read into a region of the binding, and give it to `receive`. When
-  the engine cannot take a region now, `receive` and `received` give it back: drive first.
+- Read when the engine waits for input, and only then take a region: an idle connection then holds
+  none. When `region(&mut pool)` lends a region, read into it, and give it back to `received`, also
+  when the read gave no byte. Otherwise read into a region of the binding, and give it to
+  `receive`. When the engine cannot take a region now, `receive` and `received` give it back: drive
+  first. A TLS engine lends slots of `pool`, so give it the pool from which your reads take their
+  regions.
 - Write each output when it comes. Wait for the socket to be writable only after it accepted a part
   of an output.
 
@@ -106,7 +109,7 @@ waits for readiness between pumps. The Tokio binding does so: see [run the engin
 
 A completion host, for example io_uring, owns each buffer until its operation completes:
 
-- Submit a receive into the region that `region()` lends, into an owned buffer, or a receive that
+- Submit a receive into the region that `region(&mut pool)` lends, into an owned buffer, or a receive that
   selects a buffer of the kernel. At its completion, give a lent region or a writable buffer, as a
   `Backing`, to `received`. A TLS engine decrypts it in place. Give a read-only buffer, as a
   `Lease`, to `receive`.
