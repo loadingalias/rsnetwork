@@ -35,8 +35,9 @@ pub struct StreamLimits {
 /// A binding, or the application in a [caller-driven host](crate::host), moves the ciphertext
 /// with the same calls as a [`Connection`]: [`received`](Self::received) or
 /// [`receive`](Self::receive), [`output`](Self::output) and [`ack`](Self::ack), and
-/// [`wait`](Self::wait) to know when to call [`drive`](Self::drive) again. Each read and write
-/// also drives the stream. The application makes the calls of the stream:
+/// [`wait`](Self::wait) to know when to call [`drive`](Self::drive) again. Each read also drives
+/// the stream, and each [`output`](Self::output) seals the written bytes into records. The
+/// application makes the calls of the stream:
 ///
 /// - **Read.** [`read_into`](Self::read_into) copies the received bytes into regions that the
 ///   application admits, and [`next`](Self::next) gives them as views of the received regions,
@@ -123,10 +124,10 @@ impl Stream {
         })
     }
 
-    /// Drives the stream at `now`: the handshake, the encryption of the bytes that wait, and the
-    /// close. Call it each time that [`wait`](Self::wait) says. A received part waits for a read,
-    /// so the drive gives no part that nothing reads. Refuses as [`read_into`](Self::read_into)
-    /// does.
+    /// Drives the stream at `now`: the handshake and the close. Call it each time that
+    /// [`wait`](Self::wait) says. A received part waits for a read, so the drive gives no part that
+    /// nothing reads. [`output`](Io::output) seals the written bytes. Refuses as
+    /// [`read_into`](Self::read_into) does.
     pub fn drive(&mut self, now: Instant) -> Result<(), Error> {
         self.live(now)?;
         while self.pump(now)? {}
@@ -155,26 +156,21 @@ impl Stream {
     }
 
     /// Queues `data` as the next bytes of the stream, with no copy: the stream takes a view of
-    /// its own. Before the handshake completes, the bytes wait for it. Refuses with
-    /// [`Kind::Overload`], and takes nothing, when the queue is full also after a drive: send the
-    /// output, and write again. Refuses with [`Kind::Misuse`] after [`close`](Self::close).
+    /// its own. Before the handshake completes, the bytes wait for it. The next
+    /// [`output`](Io::output) seals them into records. Refuses with [`Kind::Overload`], and takes
+    /// nothing, when the queue is full: send the output, and write again. Refuses with
+    /// [`Kind::Misuse`] after [`close`](Self::close).
     pub fn write(&mut self, data: &Lease, now: Instant) -> Result<(), Error> {
         self.live(now)?;
         if self.closed {
             return Err(misuse("the stream is closed"));
-        }
-        // Only a drive seals the plaintext into records and frees its queue: drive one time when
-        // the queue is full.
-        if self.connection.parts().0.parts().1.free() == 0 {
-            self.pump(now)?;
         }
         let plaintext = self.connection.parts().0.parts().1;
         plaintext
             .push_payload(data.clone())
             .map_err(|_| Error::new(Kind::Overload, "the output queue of the stream is full"))?;
         self.written = self.written.strict_add(data.initialized() as u64);
-        // The drive encrypts the bytes.
-        self.pump(now).map(drop)
+        Ok(())
     }
 
     /// The bytes that [`write`](Self::write) took.
@@ -330,16 +326,8 @@ impl Io for Stream {
         self.connection.reset();
     }
 
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        self.connection.output_region(region)
-    }
-
-    fn take_output_region(&mut self) -> Option<Backing> {
-        self.connection.take_output_region()
-    }
-
-    fn output(&mut self) -> Option<Output> {
-        self.connection.output()
+    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
+        self.connection.output(pool)
     }
 
     fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {

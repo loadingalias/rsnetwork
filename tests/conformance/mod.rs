@@ -10,13 +10,14 @@
 //! under test. Where the RFC gives a choice, the vector lists each outcome that it permits. Where
 //! it recommends one outcome, the vector permits only that one.
 
+use core::alloc::Layout;
 use core::cell::Cell;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use rsnetwork::body::Outcome as BodyOutcome;
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Error, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
@@ -949,7 +950,7 @@ pub(crate) fn run<E: Engine>(
             steps.push(Step::End);
         }
         turns(&mut connection, Instant::new(CLOCK, now), &mut answer, &mut steps);
-        if let Some(output) = connection.output() {
+        if let Some(output) = connection.output(&mut own_regions()) {
             let size = schedule.write(sent.len()).min(output.region.initialized());
             let accepted = &output.region.bytes()[..size];
             sent.extend_from_slice(accepted);
@@ -1195,4 +1196,15 @@ pub(crate) fn same(whole: &Run, run: &Run, schedule: &str) -> Result<(), String>
             String::from_utf8_lossy(&whole.sent),
         ))
     }
+}
+
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn own_regions() -> Pool {
+    Pool::new(
+        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
+        NonZeroU32::MIN,
+        Layout::new::<u8>(),
+    )
+    .unwrap()
 }

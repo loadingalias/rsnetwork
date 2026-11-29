@@ -7,14 +7,15 @@
 #[cfg(feature = "http")]
 mod counting;
 
+use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Read};
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
@@ -217,7 +218,7 @@ fn give(server: &mut Http, bytes: &[u8]) {
 /// The transport accepts each output of the server: gives its bytes.
 fn take(server: &mut Http) -> Vec<u8> {
     let mut bytes = Vec::new();
-    while let Some(output) = server.output() {
+    while let Some(output) = server.output(&mut own_regions()) {
         bytes.extend_from_slice(output.region.bytes());
         server.ack(output.id, output.region.initialized()).unwrap();
     }
@@ -239,7 +240,7 @@ fn give_client(client: &mut client::Http1, bytes: &[u8]) {
 fn handshake(client: &mut client::Http1, server: &mut Http) -> (Stream, RequestHead) {
     assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
     for _ in 0..16 {
-        while let Some(output) = client.output() {
+        while let Some(output) = client.output(&mut own_regions()) {
             give(server, output.region.bytes());
             client.ack(output.id, output.region.initialized()).unwrap();
         }
@@ -270,6 +271,17 @@ fn full_record(record: &[u8]) -> bool {
     record.len() == 5 + RECORD + 1 + 16
 }
 
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn own_regions() -> Pool {
+    Pool::new(
+        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
+        NonZeroU32::MIN,
+        Layout::new::<u8>(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_finish() {
     // Over TCP the count is exact: the transport accepts the head and 20,000 bytes of the body.
@@ -288,12 +300,12 @@ fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_fi
             accepted: 0
         })
     );
-    let head = server.output().unwrap();
+    let head = server.output(&mut own_regions()).unwrap();
     assert!(head.region.bytes().starts_with(b"HTTP/1.1 200 "));
     server.ack(head.id, head.region.initialized()).unwrap();
-    let first = server.output().unwrap();
+    let first = server.output(&mut own_regions()).unwrap();
     server.ack(first.id, RECORD).unwrap();
-    let second = server.output().unwrap();
+    let second = server.output(&mut own_regions()).unwrap();
     server.ack(second.id, 20_000 - RECORD).unwrap();
     assert_eq!(
         server.delivery(stream),
@@ -321,7 +333,9 @@ fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_fi
     server.finish(stream, at(0)).unwrap();
     let mut whole = 0;
     let prefix = 'send: loop {
-        let output = server.output().expect("the four written records have output");
+        let output = server
+            .output(&mut own_regions())
+            .expect("the four written records have output");
         let end = server.admit(output.id).unwrap();
         let mut start = end - output.region.initialized() as u64;
         for record in records(output.region.bytes()) {
@@ -359,7 +373,7 @@ fn a_complete_delivery_needs_each_byte_of_the_response() {
     server.write(stream, &Lease::from(&b"hello"[..]), at(0)).unwrap();
     server.finish(stream, at(0)).unwrap();
     let mut bytes = Vec::new();
-    while let Some(output) = server.output() {
+    while let Some(output) = server.output(&mut own_regions()) {
         bytes.extend_from_slice(output.region.bytes());
         assert_eq!(server.admit(output.id), Ok(bytes.len() as u64));
     }
@@ -524,7 +538,7 @@ fn over_tls_a_shutdown_sends_close_notify_before_the_linger() {
     let mut server = tls(&[b"http/1.1"]);
     let exchange = |peer: &mut Connection<Tls<h1::Client>>, server: &mut Http| {
         while peer.drive(Some(at(0))).unwrap().is_some() {}
-        while let Some(output) = peer.output() {
+        while let Some(output) = peer.output(&mut own_regions()) {
             give(server, output.region.bytes());
             peer.ack(output.id, output.region.initialized()).unwrap();
         }
@@ -778,7 +792,7 @@ fn over_tls_a_client_that_selects_another_protocol_ends_the_server() {
     let mut server = tls(&[b"spdy/3.1", b"http/1.1"]);
     assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
     for _ in 0..8 {
-        while let Some(output) = client.output() {
+        while let Some(output) = client.output(&mut own_regions()) {
             give(&mut server, output.region.bytes());
             client.ack(output.id, output.region.initialized()).unwrap();
         }

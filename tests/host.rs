@@ -4,13 +4,14 @@
 //! over loopback sockets through `host::Tcp`.
 //! Each expected byte, deadline, and outcome comes from the test's own input and clock.
 
+use core::alloc::Layout;
 use core::assert_matches;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 
 use rsnetwork::body::Outcome;
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
@@ -95,7 +96,7 @@ fn input(deadline: Option<Instant>) -> Wait {
 
 /// Sends each output of `from` into `to`, as a transport that accepts all of it does.
 fn wire<A: Engine, B: Engine>(from: &mut Connection<A>, to: &mut Connection<B>) {
-    while let Some(output) = from.output() {
+    while let Some(output) = from.output(&mut own_regions()) {
         to.receive(received(output.region.bytes())).unwrap();
         from.ack(output.id, output.region.initialized()).unwrap();
     }
@@ -113,6 +114,17 @@ fn drive<E: Engine>(connection: &mut Connection<E>, now: Instant) -> Vec<E::Even
 /// A client and a server connection exchange a request and a response through memory, with the
 /// time that the test gives. Each side then waits for its next input, and the server's wait has
 /// the deadline of its next head.
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn own_regions() -> Pool {
+    Pool::new(
+        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
+        NonZeroU32::MIN,
+        Layout::new::<u8>(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn a_client_and_a_server_exchange_through_memory_with_injected_time() {
     let (mut client, mut server) = (open_client(), open_server(Some(Duration::from_secs(5))));
@@ -198,7 +210,7 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
     drive(&mut server, at(5));
     assert_matches!(server.wait(), Wait::Ended(Err(error)) if error.kind() == Kind::Deadline);
     assert_eq!(server.release(), None);
-    let response = server.output().unwrap();
+    let response = server.output(&mut own_regions()).unwrap();
     assert_eq!(
         response.region.bytes(),
         b"HTTP/1.1 408 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
@@ -232,12 +244,12 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
             deadline: None
         }
     );
-    let response = server.output().unwrap();
+    let response = server.output(&mut own_regions()).unwrap();
     assert_eq!(response.region.bytes(), b"HTTP/1.1 200 \r\ncontent-length: 0\r\n\r\n");
     server.ack(response.id, response.region.initialized()).unwrap();
     drive(&mut server, at(6));
     assert_matches!(server.wait(), Wait::Ended(Err(error)) if error.kind() == Kind::Deadline);
-    let response = server.output().unwrap();
+    let response = server.output(&mut own_regions()).unwrap();
     assert_eq!(
         response.region.bytes(),
         b"HTTP/1.1 408 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
@@ -298,11 +310,11 @@ fn a_connection_that_drops_before_its_release_reports_the_outstanding_output() {
     assert_eq!(server.wait(), Wait::Ended(Ok(())));
     assert_eq!(server.release(), None);
 
-    let first = server.output().unwrap();
+    let first = server.output(&mut own_regions()).unwrap();
     let first_len = first.region.initialized() as u64;
     assert_eq!(server.admit(first.id), Ok(first_len));
     assert_eq!(server.release(), None);
-    let submitted = server.output().unwrap();
+    let submitted = server.output(&mut own_regions()).unwrap();
     let outstanding = server.abandon();
     assert_eq!(outstanding.submitted, Some(submitted.id));
     assert_eq!(

@@ -264,7 +264,7 @@ impl Pair {
     fn transport(&mut self) {
         for _ in 0..256 {
             self.serve();
-            while let Some(output) = each!(&mut self.server, connection => connection.output()) {
+            while let Some(output) = each!(&mut self.server, connection => connection.output(&mut own_regions())) {
                 self.to_client.push_back(output.region.bytes().to_vec());
                 let accepted = output.region.initialized();
                 each!(&mut self.server, connection => connection.ack(output.id, accepted)).unwrap();
@@ -278,7 +278,7 @@ impl Pair {
                 last.truncate(last.len() - ALERT_RECORD);
                 self.to_client.push_back(Vec::new());
             }
-            while let Some(output) = self.client.output() {
+            while let Some(output) = self.client.output(&mut own_regions()) {
                 self.to_server.push_back(output.region.bytes().to_vec());
                 self.client.ack(output.id, output.region.initialized()).unwrap();
             }
@@ -334,8 +334,8 @@ impl Pair {
     }
 }
 
-/// A receive pool whose one slot holds no TLS record, so a TLS connection lends input regions of
-/// its own, of `input_bytes`.
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
 fn own_regions() -> Pool {
     Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
 }
@@ -709,7 +709,7 @@ fn over_http1_request_trailers_wait_for_a_place_in_a_full_output_queue() {
     let mut client = Http1::plain(limits, clock(), &budget()).unwrap();
     let mut sent = Vec::new();
     let mut accept = |client: &mut Http1| {
-        while let Some(output) = client.output() {
+        while let Some(output) = client.output(&mut own_regions()) {
             sent.extend_from_slice(output.region.bytes());
             client.ack(output.id, output.region.initialized()).unwrap();
         }
@@ -877,7 +877,7 @@ fn a_complete_early_response_ends_its_idle_timer_while_the_upload_continues() {
     assert_matches!(client.next(at(10)).unwrap(), Some(Part::End(Outcome::Complete(None))));
     client.write(&Lease::from(&b"x"[..]), at(70)).unwrap();
     client.finish(at(70)).unwrap();
-    while let Some(output) = client.output() {
+    while let Some(output) = client.output(&mut own_regions()) {
         client.ack(output.id, output.region.initialized()).unwrap();
     }
     assert_matches!(client.wait(), Wait::Until { deadline: None, .. });

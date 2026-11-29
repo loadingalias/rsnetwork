@@ -386,7 +386,8 @@ fn drive<E: Engine>(owner: usize, connection: &mut Connection<E>, mut on: impl F
 
 /// Takes each output of `from` in `parts` received regions for its peer, and acknowledges it.
 fn take<E: Engine>(owner: usize, from: &mut Connection<E>, to: &mut VecDeque<Vec<u8>>, parts: usize) {
-    while let Some(output) = owned(owner, || from.output()) {
+    let mut pool = own_regions();
+    while let Some(output) = owned(owner, || from.output(&mut pool)) {
         let bytes = output.region.bytes();
         to.extend(bytes.chunks(bytes.len().div_ceil(parts)).map(<[u8]>::to_vec));
         let (id, len) = (output.id, bytes.len());
@@ -399,11 +400,10 @@ fn take<E: Engine>(owner: usize, from: &mut Connection<E>, to: &mut VecDeque<Vec
 
 /// Gives `bytes` to `to` of `owner`, in the input region that it lends.
 ///
-/// The pool of the host has one slot that holds no TLS record, so each region is one of the
-/// connection, which its budget charges.
+/// The pool of the host holds no TLS record, so each region is one of the connection, which its
+/// budget charges.
 fn give<E: Engine>(owner: usize, to: &mut Connection<E>, mut bytes: &[u8]) {
-    let budget = Budget::new(NonZeroU64::new(1 << 10).unwrap());
-    let mut pool = Pool::new(&budget, NonZeroU32::MIN, Layout::new::<u8>()).unwrap();
+    let mut pool = own_regions();
     while !bytes.is_empty() {
         let added = owned(owner, || {
             let mut loan = WriteLoan::new(to.region(&mut pool).unwrap().unwrap());
@@ -445,6 +445,17 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>) {
         pair.close();
     }
     (EXCESS.get(), handshakes)
+}
+
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn own_regions() -> Pool {
+    Pool::new(
+        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
+        NonZeroU32::MIN,
+        Layout::new::<u8>(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -645,7 +656,8 @@ fn the_charge_of_each_output_is_the_memory_that_it_frees() {
     // transport accepts it, its bytes and the lease that owns them drop, and the budget gets back
     // exactly that memory.
     owned(CLIENT_END, || pair.client.drive(now())).unwrap();
-    let output = owned(CLIENT_END, || pair.client.output()).unwrap();
+    let mut pool = own_regions();
+    let output = owned(CLIENT_END, || pair.client.output(&mut pool)).unwrap();
     let (id, len) = (output.id, output.region.initialized());
     drop(output);
     let (free, live) = (budgets.0.available(), counting::LIVE.get()[CLIENT_END]);

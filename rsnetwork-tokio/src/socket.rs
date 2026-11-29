@@ -39,7 +39,7 @@ pub struct Socket<C: Io> {
     connection: C,
     /// The socket, until the close.
     tcp: Option<Tcp<Stream>>,
-    /// The receive regions of the connection.
+    /// The receive regions of the connection, and the regions that TLS seals its records into.
     pool: Pool,
     clock: Clock,
 }
@@ -79,8 +79,9 @@ impl<C: Io> Socket<C> {
     /// Binds `connection`, a connection of the core on the domain of the [`Clock`], to `stream`, a
     /// connected Tokio TCP socket, with `TCP_NODELAY`.
     ///
-    /// `pool` gives the receive regions of the connection. Charge it to the budget of the
-    /// connection. A TLS connection decrypts in place in a slot of at least
+    /// `pool` gives the receive regions of the connection, and the regions that TLS seals its
+    /// records into. Charge it to the budget of the connection. A TLS connection decrypts in place
+    /// in a slot of at least
     /// [`tls::RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes, and it allocates a
     /// region of its own while the pool has smaller slots. Refuses with the error of the socket
     /// when it cannot set the option or read the two addresses.

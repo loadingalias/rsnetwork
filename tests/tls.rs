@@ -22,7 +22,7 @@ use rustls::crypto::cipher::OutboundPlain;
 use rustls::crypto::{CryptoProvider, Identity as Chain};
 use rustls::{ConnectionTrafficSecrets, ExtractedSecrets, ServerSide, Tcp, Tls13CipherSuite, VecInput};
 
-use rsnetwork::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Error, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimits, Server, ServerEvent};
@@ -156,8 +156,8 @@ fn queues(budget: &Budget) -> (Inbound, Outbound) {
     )
 }
 
-/// A receive pool whose one slot holds no TLS record, so a TLS connection lends input regions of
-/// its own, of `input_bytes`.
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
 fn own_regions() -> Pool {
     Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
 }
@@ -360,7 +360,7 @@ fn drive<E: Engine>(connection: &mut Connection<E>, mut on: impl FnMut(&mut Conn
 
 /// Takes each output of `from` in `parts` received regions for its peer, and acknowledges it.
 fn take<A: Engine>(from: &mut Connection<A>, to: &mut VecDeque<Vec<u8>>, parts: usize) {
-    while let Some(output) = from.output() {
+    while let Some(output) = from.output(&mut own_regions()) {
         let bytes = output.region.bytes();
         to.extend(bytes.chunks(bytes.len().div_ceil(parts)).map(<[u8]>::to_vec));
         from.ack(output.id, bytes.len()).unwrap();
@@ -433,11 +433,10 @@ fn a_response_sealed_into_a_pool_slot_of_the_host_is_at_its_address_with_no_copy
     );
     let mut pair = Pair::new(&client, "server.test", &server);
     pair.run();
-    // A pool of the host on the budget of the server, with one slot of 4 KiB.
+    // A pool of the host on the budget of the server, with one slot of 4 KiB. The slot goes back
+    // to the pool when its backing drops, so the output takes it at this address.
     let mut pool = Pool::new(&pair.server_budget, NonZeroU32::MIN, Layout::array::<u8>(4096).unwrap()).unwrap();
-    let slot = pool.acquire().unwrap();
-    let address = slot.as_ptr().addr();
-    pair.server.output_region(slot).unwrap();
+    let address = pool.acquire().unwrap().as_ptr().addr();
     pair.request(&[]);
     drive(&mut pair.client, |_, _| {});
     take(&mut pair.client, &mut pair.to_server, 1);
@@ -445,13 +444,16 @@ fn a_response_sealed_into_a_pool_slot_of_the_host_is_at_its_address_with_no_copy
         give(&mut pair.server, &part, Receive::Lent);
     }
     drive(&mut pair.server, answer);
-    let output = pair.server.output().unwrap();
+    let output = pair.server.output(&mut pool).unwrap();
     assert_eq!(
         output.region.bytes().as_ptr().addr(),
         address,
         "the records are in the slot"
     );
-    assert!(pair.server.output().is_none(), "the slot holds the whole response");
+    assert!(
+        pair.server.output(&mut pool).is_none(),
+        "the slot holds the whole response"
+    );
     pair.to_client.push_back(output.region.bytes().to_vec());
     pair.server.ack(output.id, output.region.initialized()).unwrap();
     drop(output);
@@ -462,7 +464,8 @@ fn a_response_sealed_into_a_pool_slot_of_the_host_is_at_its_address_with_no_copy
     assert_eq!(Copies { encrypted: 0, ..copies }, Copies::default());
     assert!(copies.encrypted > 0);
 
-    // With no region of the host, the engine seals into its own output.
+    // With no free slot, the engine seals into its own output.
+    let held = pool.acquire().unwrap();
     pair.body.clear();
     pair.request(&[]);
     drive(&mut pair.client, |_, _| {});
@@ -471,32 +474,9 @@ fn a_response_sealed_into_a_pool_slot_of_the_host_is_at_its_address_with_no_copy
         give(&mut pair.server, &part, Receive::Lent);
     }
     drive(&mut pair.server, answer);
-    let output = pair.server.output().unwrap();
+    let output = pair.server.output(&mut pool).unwrap();
     assert_ne!(output.region.bytes().as_ptr().addr(), address);
-}
-
-#[test]
-fn a_region_of_the_host_too_small_for_a_record_of_one_byte_refuses_and_comes_back() {
-    let (client, server) = (
-        client_config(CA, None, VALID, Resumption::Off),
-        server_config(None, Resumption::Off),
-    );
-    let mut pair = Pair::new(&client, "server.test", &server);
-    // A record of one byte of data takes its 5-byte header, the byte, its content type, and a
-    // 16-byte tag: 23 bytes.
-    let (error, region) = pair
-        .server
-        .output_region(Backing::from(Vec::with_capacity(22)))
-        .unwrap_err();
-    assert_eq!(error.kind(), Kind::Misuse);
-    assert_eq!(region.capacity(), 22);
-    pair.server
-        .output_region(Backing::from(Vec::with_capacity(23)))
-        .unwrap();
-    assert_eq!(
-        pair.server.take_output_region().map(|region| region.capacity()),
-        Some(23)
-    );
+    drop(held);
 }
 
 #[test]
@@ -772,7 +752,7 @@ fn the_end_of_input_tells_a_close_notify_from_a_transport_end_without_one() {
             server.finish(outbound).unwrap();
         }
     });
-    let output = pair.server.output().unwrap();
+    let output = pair.server.output(&mut own_regions()).unwrap();
     let bytes = output.region.bytes();
     give(&mut pair.client, &bytes[..bytes.len() / 2], Receive::Lent);
     pair.client.end_input();
@@ -842,7 +822,7 @@ fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_orde
         let mut connection = client(&config, "server.test", LIMITS);
         drive(&mut connection, |_, _| {});
         let mut input = VecInput::default();
-        while let Some(output) = connection.output() {
+        while let Some(output) = connection.output(&mut own_regions()) {
             let mut bytes = output.region.bytes();
             while !bytes.is_empty() {
                 input.read(&mut bytes).unwrap();

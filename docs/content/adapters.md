@@ -52,9 +52,9 @@ with `use rsnetwork::host::Io as _;`.
 | --- | --- | --- |
 | Received bytes | `Io::receive(Received)`, `Io::end_input()`, `Io::reset()` | Any region: a buffer of the binding, a pool slot through `Lease::from_owner`, or a buffer that the kernel selected. The engine reads it in place, with no copy |
 | Received bytes into a region of the engine | `Io::region(&mut pool)`, then `Io::received(region, endpoint, capacity)` | `region(&mut pool)` lends the input region of the engine, or gives `None` when the engine takes none. `pool` is the receive pool of the binding: a TLS engine that holds no region lends a slot of it that holds a whole record, and keeps the slot only while received bytes wait in it. It gives `None` while the pool has no free slot: wait until a slot returns. A TLS engine also gives `None` while a region of the host waits after a partial record, and while its full input region holds a record that waits for a place in the inbound queue. Receive into its capacity after its initialized bytes, and give it back. `received` also takes a writable region of the host. A TLS engine decrypts in place only in a writable region: see [receive forms](tls.md#receive-forms-and-their-copies) |
-| Direct socket output | `Io::output()`, `Io::ack(id, accepted)` | Write the region and report the exact byte count from the socket |
-| Ordered driver output | `Io::output()`, `Io::admit(id)`, `Io::accept_through(end)` | Give regions to the driver in order. Report the cumulative kernel-accepted byte count when it becomes available |
-| Output into a region of the host | `Io::output_region(region)`, `Io::take_output_region()` | A TLS connection seals its next records into a writable region that the host selects, for example a registered buffer, and gives it back as an output. A region with no record comes back with `take_output_region`. See [output regions of the host](tls.md#output-regions-of-the-host) |
+| Direct socket output | `Io::output(&mut pool)`, `Io::ack(id, accepted)` | Write the region and report the exact byte count from the socket |
+| Ordered driver output | `Io::output(&mut pool)`, `Io::admit(id)`, `Io::accept_through(end)` | Give regions to the driver in order. Report the cumulative kernel-accepted byte count when it becomes available |
+| Output in slots of the host | `Io::output(&mut pool)` | A TLS connection seals its waiting records into a free slot of `pool` when you take the output, for example a pool slot or a registered buffer. Several records share one slot. A slot with no record goes back at once. With no free slot, the records go into the own output of the connection. See [output into slots of the pool of the host](tls.md#output-into-slots-of-the-pool-of-the-host) |
 | Time | The `ClockDomain` of `Connection::new`, and an `Instant` at each drive | A monotonic clock. A host with no clock gives `None` |
 | Transport failure | `Io::reset()` | A reset or a failed write: no byte comes or goes after it. A body that did not end ends `Outcome::Reset(None)`, and `release()` does not wait for the output |
 | Wait and wake | `Io::wait()` | `Now`, `Until { blocked, deadline }`, `Linger { deadline }`, or `Ended(result)`, from the last turn |
@@ -114,14 +114,14 @@ A completion host, for example io_uring, owns each buffer until its operation co
   `Backing`, to `received`. A TLS engine decrypts it in place. Give a read-only buffer, as a
   `Lease`, to `receive`.
 - Submit a send of the region of an output. The transport keeps its own view of the region. At the
-  completion, acknowledge the count that the send gives. To send from registered buffers, give a
-  TLS connection one with `output_region` before the drive: its records are then in that buffer.
+  completion, acknowledge the count that the send gives. To send from registered buffers, give
+  `output` a pool of registered buffers: a TLS connection seals its records into them.
 
 ### Give output to an ordered driver
 
 Use this path when the driver owns admitted regions and sends their bytes in stream order across short writes.
 
-1. Take the next region with `output()`. Give it to the driver within its byte and region limits.
+1. Take the next region with `output(&mut pool)`. Give it to the driver within its byte and region limits.
 2. On admission, call `admit(id)`. Save the returned ending byte offset if you need to wait for that region.
 3. On refusal, call `ack(id, 0)`. Wait for capacity or return the driver's terminal error.
 4. Continue taking regions while the driver has room.

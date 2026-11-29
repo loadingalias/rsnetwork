@@ -339,7 +339,6 @@ impl Http2 {
             left: false,
             changed: false,
         });
-        // Over TLS, the drive encrypts the request.
         self.pump(now)?;
         Ok(Some(Stream(u64::from(id))))
     }
@@ -1042,16 +1041,8 @@ impl Io for Http2 {
         self.link.reset();
     }
 
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        self.link.output_region(region)
-    }
-
-    fn take_output_region(&mut self) -> Option<Backing> {
-        self.link.take_output_region()
-    }
-
-    fn output(&mut self) -> Option<Output> {
-        self.link.output()
+    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
+        self.link.output(pool)
     }
 
     fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {

@@ -172,8 +172,9 @@ fn serve(
 }
 ```
 
-Send each output of the connection, and acknowledge it, as without TLS. The engine encrypts its
-plaintext output in the next drive, so drive again after you answer an event.
+Send each output of the connection, and acknowledge it, as without TLS. `output(&mut pool)` seals
+the plaintext of the engine into records when you take the output: see
+[output into slots of the pool of the host](#output-into-slots-of-the-pool-of-the-host).
 
 For requests over TLS, `client::Http1::tls` and `client::Http2::tls` make these layers for you:
 see [send HTTP/1.1 and HTTP/2 requests with a deadline](client.md). For a server, `server::Http::tls`
@@ -229,27 +230,26 @@ the connection, and then give that region again.
 waits for a place in the inbound queue of the engine, for example while the application reads
 nothing. Receive into a region of the host: its bytes follow that record, and no record moves.
 
-## Output regions of the host
+## Output into slots of the pool of the host
 
-By default, the connection seals its records into its own output, charged to its budget. To send
-from memory that your host selects, for example a slot of a pool or a registered buffer of
-io_uring, give the connection a writable region before you drive it:
+A drive queues the plaintext of the engine. The connection seals it into records when the
+transport asks for output, with `Connection::output(&mut pool)`. `pool` is the pool of the host,
+for example the receive pool of the loop, or a pool of registered buffers of io_uring:
 
-1. Call `Connection::output_region(region)` with an empty `Backing`. The connection seals its next
-   records into it, so a sent byte costs only its encryption also there.
-2. Drive the connection. At the end of the turn that sealed into the region, the region comes back
-   as an `Output`, at its address, and its view returns to your pool when the transport releases
-   it.
-3. Call `Connection::take_output_region()` to get back a region with no record in it, for example
-   when the connection is idle.
+1. `output(&mut pool)` takes a free slot of the pool, and seals each waiting record into it. Several
+   records share one slot, so they go out in one write. A sent byte costs only its encryption.
+2. The slot comes back as an `Output`, at its address. It returns to the pool when the transport
+   releases its last view.
+3. A slot that holds no record goes back at once, so an idle connection holds no slot.
 
-The connection holds one region at a time. When the next record does not fit in the rest of the
-region, the region ends, and the records after it go into the own output of the connection, in
-their order. A record of data can end early to fill the region. `output_region` refuses with
-`Kind::Misuse`, and gives the region back, when the connection holds a region already, when the
-region holds bytes, or when it is smaller than a record of one byte: 23 bytes. A connection with no
-TLS refuses with `Kind::Unsupported`. `client::Http1`, `client::Http2`, `server::Http`, and
-`tls::Stream` have the same two calls.
+When the next record does not fit in the rest of a slot, the slot ends, and the records after it go
+into the own output of the connection, in their order. A record of data can end early to fill the
+slot. With no free slot, or with slots smaller than a record of one byte (23 bytes), the records go
+into the own output of the connection, which its budget charges, so a send never waits for a slot.
+The handshake flights and the alerts go into the own output too. A record never goes out before
+bytes of the own output that waited ahead of it. `close_notify` goes after the last plaintext that
+the engine queued. `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` take the
+pool in the same call.
 
 `handshake` counts the bytes of a handshake message after the handshake, for example a session
 ticket, that arrives in two or more records or received regions. These parts join in a buffer of
@@ -258,7 +258,7 @@ counts the plaintext that encryption wrote into ciphertext, which each sent byte
 and its response, received into the lent tail of the input region, copy no received byte.
 
 An idle connection keeps no input region and no ciphertext output: after its last view drops, the
-pool has its slot back, and the budget has each other byte back.
+pool has each slot back, and the budget has each other byte back.
 
 ## Negotiated facts
 

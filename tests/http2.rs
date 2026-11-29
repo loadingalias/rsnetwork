@@ -5,14 +5,15 @@
 //! drains the accepted streams and refuses new ones, the cancel of one stream ends only that
 //! stream, and a message that breaks RFC 9113, section 8, resets only its stream.
 
+use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
@@ -204,7 +205,7 @@ fn give(connection: &mut impl Io, bytes: Vec<u8>) {
 /// The transport accepts each output of `connection`: gives its bytes.
 fn take(connection: &mut impl Io) -> Vec<u8> {
     let mut bytes = Vec::new();
-    while let Some(output) = connection.output() {
+    while let Some(output) = connection.output(&mut own_regions()) {
         bytes.extend_from_slice(output.region.bytes());
         connection.ack(output.id, output.region.initialized()).unwrap();
     }
@@ -311,6 +312,17 @@ impl Pair {
 }
 
 #[cfg(feature = "tower")]
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn own_regions() -> Pool {
+    Pool::new(
+        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
+        NonZeroU32::MIN,
+        Layout::new::<u8>(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn tower_serves_a_caller_driven_http2_upload_without_a_runtime() {
     use core::pin::pin;
@@ -445,7 +457,10 @@ fn a_complete_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_par
     );
     let mut payload = 20_000;
     let prefix = loop {
-        let output = pair.server.output().expect("the server has three DATA frames");
+        let output = pair
+            .server
+            .output(&mut own_regions())
+            .expect("the server has three DATA frames");
         let len = output.region.initialized();
         let end = pair.server.admit(output.id).unwrap();
         // A frame header has 9 bytes, and each DATA payload of the body has 16,384.

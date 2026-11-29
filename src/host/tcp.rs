@@ -81,8 +81,9 @@ impl Socket for TcpStream {
 ///   slot. The end of input goes to [`Io::end_input`], and a failure of the socket goes to
 ///   [`Io::reset`].
 /// - **Send.** A pump writes each output until the socket takes only part of one, and acknowledges
-///   the exact bytes. [`new`](Self::new) sets `TCP_NODELAY`, because each output region is its own
-///   write.
+///   the exact bytes. A TLS connection seals its waiting records into a slot of the pool when the
+///   pump takes the output, so several records go out in one write. [`new`](Self::new) sets
+///   `TCP_NODELAY`, because each output region is its own write.
 /// - **Linger.** At [`Wait::Linger`], after the last output, a pump shuts down the write side of
 ///   the socket one time.
 /// - **Close.** At the release of the connection, a pump shuts down the write side after the
@@ -287,8 +288,9 @@ impl<S: Socket> Tcp<S> {
     /// failure of the socket resets the connection, so the connection reports it. Call the
     /// connection after each pump: only its calls drive it.
     ///
-    /// `pool` is the receive pool of the loop. Its slots are the receive regions of each
-    /// connection that pumps with it. For TLS, give slots of at least
+    /// `pool` is the pool of the loop. Its slots are the receive regions of each connection that
+    /// pumps with it, and the regions that a TLS connection seals its records into. For TLS, give
+    /// slots of at least
     /// [`tls::RECORD_BYTES_MAX`](crate::tls::RECORD_BYTES_MAX) bytes: a TLS connection does not
     /// use a smaller slot, and it allocates a region of its own instead. Charge the pool to the
     /// budget of the loop.
@@ -316,7 +318,7 @@ impl<S: Socket> Tcp<S> {
         // The output goes also when the connection refused its input region: a sent output can
         // give its capacity back.
         if !self.failed {
-            let (wrote, interrupted) = self.write(connection);
+            let (wrote, interrupted) = self.write(connection, pool);
             moved |= wrote;
             again |= interrupted;
         }
@@ -462,10 +464,10 @@ impl<S: Socket> Tcp<S> {
     /// Writes each output until the socket takes only part of one. The output queue bounds the
     /// writes. Gives whether the socket took a byte or failed, and whether a signal interrupted a
     /// write.
-    fn write<C: Io>(&mut self, connection: &mut C) -> (bool, bool) {
+    fn write<C: Io>(&mut self, connection: &mut C, pool: &mut Pool) -> (bool, bool) {
         self.short = false;
         let (mut moved, mut interrupted) = (false, false);
-        while let Some(output) = connection.output() {
+        while let Some(output) = connection.output(pool) {
             let bytes = output.region.bytes();
             let (accepted, failed) = match self.socket.write(bytes) {
                 Ok(0) if !bytes.is_empty() => (0, true),

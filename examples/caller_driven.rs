@@ -5,14 +5,15 @@
 //! Run it with `cargo run --example caller_driven`. Each case checks its outcome and prints one
 //! line. The page `docs/content/caller-driven-example.md` tells what each case shows.
 
+use core::alloc::Layout;
 use core::error::Error as StdError;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 
 use rsnetwork::body::{Body, Outcome};
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
@@ -484,6 +485,9 @@ impl Clock {
 struct Peer<E> {
     socket: TcpStream,
     connection: Connection<E>,
+    /// The pool that `output` takes. A TLS connection seals its records into its slots. This
+    /// HTTP/1.1 connection over TCP seals none, so its one slot is small.
+    pool: Pool,
     endpoint: Endpoint,
     /// The bytes of each read.
     read_size: usize,
@@ -523,9 +527,11 @@ impl<E: Engine> Peer<E> {
             ecn: Ecn::NotEct,
             segment: None,
         };
+        let pool = Pool::new(&budget()?, NonZeroU32::MIN, Layout::new::<[u8; 64]>())?;
         Ok(Self {
             socket,
             connection: Connection::new(engine, inbound, outbound, Some(CLOCK))?,
+            pool,
             endpoint,
             read_size,
             reading: true,
@@ -567,7 +573,7 @@ impl<E: Engine> Peer<E> {
                 Err(error) => return Err(error),
             }
         }
-        while let Some(output) = self.connection.output() {
+        while let Some(output) = self.connection.output(&mut self.pool) {
             let accepted = match self.socket.write(output.region.bytes()) {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => 0,

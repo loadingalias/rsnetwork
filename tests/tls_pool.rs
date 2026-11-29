@@ -20,12 +20,13 @@ use std::sync::Arc;
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::TurnLimits;
-use rsnetwork::host::{Next, Socket, Tcp};
+use rsnetwork::drive::{Inbound, Outbound, TurnLimits};
+use rsnetwork::h1::{BodyLimits, Client, Limits as HeadLimits};
+use rsnetwork::host::{Connection, Io as _, Next, Socket, Tcp};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer, RECORD_BYTES_MAX,
-    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
+    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
 };
 
 mod counting;
@@ -50,6 +51,21 @@ const LIMITS: StreamLimits = StreamLimits {
     },
     queue: NonZeroUsize::new(16).unwrap(),
     handshake_timeout: None,
+};
+
+const HEAD: HeadLimits = HeadLimits {
+    head_bytes: 1024,
+    fields: 16,
+    name_bytes: 64,
+    value_bytes: 256,
+};
+
+const BODY: BodyLimits = BodyLimits {
+    body_bytes: 1 << 20,
+    drain_bytes: 1024,
+    extension_bytes: 64,
+    trailer_bytes: 256,
+    trailer_fields: 4,
 };
 
 /// The query and the answer of one exchange, as in a database protocol.
@@ -171,8 +187,14 @@ fn pool(slots: u32) -> Pool {
     .unwrap()
 }
 
-/// A client and a server stream after their handshake, on one loop with `pool`.
-fn connected(pool: &mut Pool) -> (End, End) {
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn small_slots() -> Pool {
+    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
+}
+
+/// The configuration of each end.
+fn configs() -> (ClientConfig, ServerConfig) {
     let roots = [CertificateDer::from(CA.to_vec())];
     let server = ServerConfig::new(ServerOptions {
         identity: Identity {
@@ -197,6 +219,12 @@ fn connected(pool: &mut Pool) -> (End, End) {
         entropy: Entropy::System,
     })
     .unwrap();
+    (client, server)
+}
+
+/// A client and a server stream after their handshake, on one loop with `pool`.
+fn connected(pool: &mut Pool) -> (End, End) {
+    let (client, server) = configs();
     let clock = now().domain();
     let (near, far) = Pipe::pair();
     let mut client = End {
@@ -224,31 +252,117 @@ fn each_slot_free(pool: &mut Pool, slots: usize) -> bool {
 }
 
 #[test]
-fn a_steady_exchange_receives_into_slots_of_the_pool_with_no_allocation() {
+fn a_steady_exchange_sends_and_receives_in_slots_of_the_pool_with_no_allocation() {
     let mut pool = pool(4);
     let (mut client, mut server) = connected(&mut pool);
     let (query, answer) = (Lease::from(&QUERY[..]), Lease::from(&ANSWER[..]));
     let mut buffer = Vec::with_capacity(4096);
-    let mut received = 0;
-    for _ in 0..200 {
-        client.stream.write(&query, now()).unwrap();
-        client.pump(&mut pool);
-        let (read, count) = allocations(|| {
-            server.pump(&mut pool);
-            server.receive(&mut buffer)
-        });
-        assert_eq!((read, &buffer[..]), (QUERY.len(), &QUERY[..]));
-        received += count;
-        server.stream.write(&answer, now()).unwrap();
-        server.pump(&mut pool);
-        let (read, count) = allocations(|| {
+    let ((), count) = allocations(|| {
+        for _ in 0..200 {
+            client.stream.write(&query, now()).unwrap();
             client.pump(&mut pool);
-            client.receive(&mut buffer)
-        });
-        assert_eq!((read, &buffer[..]), (ANSWER.len(), &ANSWER[..]));
-        received += count;
+            server.pump(&mut pool);
+            assert_eq!(server.receive(&mut buffer), QUERY.len());
+            assert_eq!(buffer, QUERY);
+            server.stream.write(&answer, now()).unwrap();
+            server.pump(&mut pool);
+            client.pump(&mut pool);
+            assert_eq!(client.receive(&mut buffer), ANSWER.len());
+            assert_eq!(buffer, ANSWER);
+        }
+    });
+    assert_eq!(count, 0, "a steady exchange allocated");
+}
+
+#[test]
+fn writes_before_one_output_seal_into_one_slot_as_one_output() {
+    let mut pool = pool(4);
+    let (mut client, _server) = connected(&mut pool);
+    for _ in 0..3 {
+        client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
     }
-    assert_eq!(received, 0, "the receive of a steady exchange allocated");
+    // A TLS 1.3 record adds a 5-byte header, its content type, and a 16-byte tag.
+    let output = client.stream.output(&mut pool).unwrap();
+    assert_eq!(output.region.initialized(), 3 * (5 + QUERY.len() + 1 + 16));
+    assert!(
+        client.stream.output(&mut pool).is_none(),
+        "one output holds the three records"
+    );
+}
+
+#[test]
+fn a_record_after_own_output_that_waits_goes_after_it() {
+    let mut pool = pool(2);
+    let (client_config, server_config) = configs();
+    let (budget, clock, queue) = (budget(), now().domain(), LIMITS.queue);
+    // A client of the low-level calls: a plaintext queue of 16 regions, and a ciphertext queue of
+    // 2, so its own output can wait behind a full queue while the record layer still seals.
+    let plaintext = (
+        Inbound::new(queue, &budget).unwrap(),
+        Outbound::new(queue, &budget).unwrap(),
+    );
+    let engine = Client::new(HEAD, BODY, LIMITS.tls.turn, &plaintext.1, &budget).unwrap();
+    let tls = Tls::client(&client_config, "server.test", engine, plaintext, LIMITS.tls, &budget).unwrap();
+    let two = NonZeroUsize::new(2).unwrap();
+    let ciphertext = (
+        Inbound::new(two, &budget).unwrap(),
+        Outbound::new(two, &budget).unwrap(),
+    );
+    let mut client = Connection::new(tls, ciphertext.0, ciphertext.1, Some(clock)).unwrap();
+    let (near, far) = Pipe::pair();
+    let wire = Rc::clone(&near.outbox);
+    let mut near = Tcp::new(near).unwrap();
+    let mut server = End {
+        stream: Stream::accept(&server_config, LIMITS, clock, &budget).unwrap(),
+        tcp: Tcp::new(far).unwrap(),
+    };
+    let mut turn = |client: &mut Connection<Tls<Client>>, server: &mut End, pool: &mut Pool| {
+        client.drive(Some(now())).unwrap();
+        near.pump(client, pool).unwrap();
+        server.pump(pool);
+    };
+    for _ in 0..64 {
+        turn(&mut client, &mut server, &mut pool);
+    }
+    assert!(server.stream.negotiated().is_some(), "the handshake did not complete");
+    let write = |client: &mut Connection<Tls<Client>>, bytes: &'static [u8]| {
+        let pushed = client.parts().0.parts().1.push(Lease::from(bytes));
+        assert!(pushed.is_ok(), "the plaintext queue has a place");
+    };
+    // With no free slot, each write seals into the own output. An ordered driver admits each
+    // output, and the kernel accepts none of them yet, so the ciphertext queue fills.
+    let held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
+    let (mut queries, mut admitted) = (0, 0);
+    loop {
+        write(&mut client, &QUERY);
+        queries += 1;
+        let Some(output) = client.output(&mut pool) else { break };
+        wire.borrow_mut().extend(output.region.bytes());
+        admitted = client.admit(output.id).unwrap();
+    }
+    // The last query waits in the own output, behind the full queue. A free slot is there for the
+    // answer, which must go after the query.
+    drop(held);
+    write(&mut client, &ANSWER);
+    assert!(client.output(&mut pool).is_none(), "the queue is full");
+    // The kernel accepts each admitted byte, and the driver takes the next outputs at once, with
+    // no drive between, as a write loop does.
+    client.accept_through(admitted).unwrap();
+    while let Some(output) = client.output(&mut pool) {
+        wire.borrow_mut().extend(output.region.bytes());
+        client.ack(output.id, output.region.initialized()).unwrap();
+    }
+    let (mut received, mut buffer) = (Vec::new(), Vec::with_capacity(4096));
+    for _ in 0..64 {
+        turn(&mut client, &mut server, &mut pool);
+        while server.receive(&mut buffer) > 0 {
+            received.extend_from_slice(&buffer);
+        }
+    }
+    let mut expected = QUERY.repeat(queries);
+    expected.extend_from_slice(&ANSWER);
+    assert_eq!(queries, 3, "the queue took two queries, and the third waits");
+    assert_eq!(received, expected, "the records came out of their order");
 }
 
 #[test]
@@ -298,7 +412,9 @@ fn a_partial_record_completes_while_the_reader_keeps_the_first(slots: u32) -> u6
     let record = Lease::from(vec![b'r'; 10_000]);
     client.stream.write(&record, now()).unwrap();
     client.stream.write(&record, now()).unwrap();
-    client.pump(&mut pool);
+    // The client seals into its own output, as a peer with no pool does, so each record stays
+    // whole: a slot of the pool would end the second record at its own end.
+    client.pump(&mut small_slots());
     server.pump(&mut pool);
     let Some(Part::Data(first)) = server.stream.next(now()).unwrap() else {
         panic!("the first record did not open");

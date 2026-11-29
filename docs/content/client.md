@@ -127,8 +127,8 @@ decoded lines of their exact size on HTTP/2.
 | Call | Result |
 | --- | --- |
 | `send(&request, deadline, now)` | `true`: the request went out. `false`: the connection cannot take it yet, for example while it drains a body before it. A request with the length `Some(0)` is complete at once |
-| `write(&data, now)`, `finish(now)` | The request body, with no copy, and its end, for the length `Some(n)`, or in chunks for `None`. A full output queue makes the call drive the connection one time: over TLS, only a drive seals the plaintext that waits. When the queue is still full, the call refuses with `Kind::Overload`: send the output, and call again |
-| `finish_with_trailers(&fields, now)` | Ends a body in chunks (the length `None`) with a trailer section. `true`: the end is in the output queue. `false`: the queue is still full after one drive, or the transport still holds the region of the request head: send the output, and call again. A request with a length refuses with `Kind::Misuse`, because only chunks carry trailers |
+| `write(&data, now)`, `finish(now)` | The request body, with no copy, and its end, for the length `Some(n)`, or in chunks for `None`. When the output queue is full, the call refuses with `Kind::Overload`: send the output, and call again. Over TLS, `output(&mut pool)` seals the plaintext that waits |
+| `finish_with_trailers(&fields, now)` | Ends a body in chunks (the length `None`) with a trailer section. `true`: the end is in the output queue. `false`: the output queue is full, or the transport still holds the region of the request head: send the output, and call again. A request with a length refuses with `Kind::Misuse`, because only chunks carry trailers |
 | `response(now)` | The response head, or `None` before it. An informational (1xx) response does not count |
 | `read_into(now, &mut region)` | Copies the next body bytes into the free capacity of the region, or gives `Read::Done(outcome)` after the last byte |
 | `next(now)` | `body::Part::Data(view)`: the next body bytes as a view of the received region, with no copy. `Part::End(outcome)` at the end |

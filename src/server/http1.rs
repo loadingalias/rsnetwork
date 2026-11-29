@@ -228,26 +228,21 @@ impl Http {
         if empty {
             self.h1_finished();
         }
-        // Over TLS, the drive encrypts the head.
         self.pump(now)?;
         Ok(true)
     }
 
     pub(super) fn h1_write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.h1_responding(stream)?;
-        self.queue(now, |server| {
-            let (engine, outbound) = server.h1_parts();
-            engine.send(outbound, data)
-        })?;
+        let (engine, outbound) = self.h1_parts();
+        engine.send(outbound, data)?;
         self.pump(now).map(drop)
     }
 
     pub(super) fn h1_finish(&mut self, stream: Stream, now: Instant) -> Result<(), Error> {
         self.h1_responding(stream)?;
-        self.queue(now, |server| {
-            let (engine, outbound) = server.h1_parts();
-            engine.finish(outbound)
-        })?;
+        let (engine, outbound) = self.h1_parts();
+        engine.finish(outbound)?;
         self.h1_finished();
         self.pump(now).map(drop)
     }
@@ -260,11 +255,7 @@ impl Http {
     ) -> Result<bool, Error> {
         self.h1_responding(stream)?;
         if self.h1_parts().1.free() == 0 {
-            // Over TLS, only a drive seals the plaintext into records and frees its queue.
-            self.pump(now)?;
-            if self.h1_parts().1.free() == 0 {
-                return Ok(false);
-            }
+            return Ok(false);
         }
         let Ok(region) = self.heads.acquire() else {
             return Ok(false);

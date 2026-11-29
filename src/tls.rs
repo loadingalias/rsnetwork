@@ -1443,6 +1443,8 @@ pub struct Tls<E> {
     closure: Option<Closure>,
     /// The end of the connection, after this end wrote its last bytes.
     end: Option<Result<(), Error>>,
+    /// The inner engine ended: `close_notify` goes after the last plaintext that it queued.
+    notify: bool,
 }
 
 impl<E: Engine> Tls<E> {
@@ -1565,6 +1567,7 @@ impl<E: Engine> Tls<E> {
             notified: false,
             closure: None,
             end: None,
+            notify: false,
         }
     }
 
@@ -1659,19 +1662,14 @@ impl<E: Engine> Tls<E> {
             let (event, turn) = self.engine.drive(&mut self.inbound, &mut self.outbound, now);
             (event, Some(turn))
         };
-        self.encrypt(outbound, &mut work)?;
+        // The plaintext of the engine waits for the transport: `Io::output` seals it.
         if let Some(Turn {
             progress: Progress::Terminal(end),
             ..
         }) = inner
         {
-            if let Phase::Records(records) = &mut self.phase {
-                let mut out = Out {
-                    own: &mut self.written,
-                    host: &mut self.host,
-                };
-                records.seal(Content::Alert, &[&[WARNING, 0]], &mut out)?;
-            }
+            // `close_notify` goes after the last plaintext of the engine.
+            self.notify = true;
             self.end = Some(end);
         }
         self.flush(outbound);
@@ -1698,7 +1696,7 @@ impl<E: Engine> Tls<E> {
 
     /// The progress of an engine that ended: it waits until its last bytes are in the queue.
     fn ending(&self, end: Result<(), Error>) -> Progress {
-        if waiting(&self.host, &self.written) == 0 {
+        if waiting(&self.host, &self.written) == 0 && !self.notify {
             Progress::Terminal(end)
         } else {
             Progress::Blocked(Blocked::Output)
@@ -2101,6 +2099,39 @@ impl<E: Engine> Tls<E> {
         Ok(())
     }
 
+    /// Seals the plaintext that waits, and then the `close_notify` that the connection owes: into
+    /// a free slot of `pool` when the connection owes no bytes of its own before them, and else
+    /// into its own output.
+    fn seal_waiting(&mut self, outbound: &Outbound, pool: &mut Pool) -> Result<(), Error> {
+        if !matches!(self.phase, Phase::Records(_)) {
+            return Ok(());
+        }
+        if self.host.is_none()
+            && self.written.bytes.is_empty()
+            && !self.outbound.outstanding().is_empty()
+            && let Ok(slot) = pool.acquire()
+            && slot.capacity() >= HOST_MIN
+        {
+            self.host = Some(Host {
+                loan: WriteLoan::new(slot),
+                full: false,
+            });
+        }
+        self.encrypt(outbound, &mut Work::default())?;
+        if self.notify
+            && self.outbound.outstanding().is_empty()
+            && let Phase::Records(records) = &mut self.phase
+        {
+            let mut out = Out {
+                own: &mut self.written,
+                host: &mut self.host,
+            };
+            records.seal(Content::Alert, &[&[WARNING, 0]], &mut out)?;
+            self.notify = false;
+        }
+        Ok(())
+    }
+
     /// Gives the written ciphertext to the output queue, when it has a place: the region of the
     /// host first, and then the own bytes.
     fn flush(&mut self, outbound: &mut Outbound) {
@@ -2206,7 +2237,8 @@ impl<E: Engine> Engine for Tls<E> {
             Ok(result) => result,
             Err(fault) => {
                 let error = self.fail(fault);
-                // The alert goes out before the end.
+                // The alert goes out before the end, and no `close_notify` follows it.
+                self.notify = false;
                 self.end = Some(Err(error));
                 self.flush(outbound);
                 (
@@ -2266,34 +2298,22 @@ impl<E: Engine> Engine for Tls<E> {
         Ok(Some(region.backing))
     }
 
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        let refusal = if self.host.is_some() {
-            Some("the TLS engine holds an output region of the host")
-        } else if region.initialized() > 0 {
-            Some("the TLS output region of the host holds bytes")
-        } else {
-            None
-        };
-        if let Some(reason) = refusal {
-            return Err((Error::new(Kind::Misuse, reason), region));
+    fn seal(&mut self, outbound: &mut Outbound, pool: &mut Pool) -> Option<Progress> {
+        let encrypted = self.copies.encrypted;
+        // After a fault, only its alert goes.
+        if (self.end.is_none() || self.notify)
+            && let Err(error) = self.seal_waiting(outbound, pool)
+        {
+            self.notify = false;
+            self.end = Some(Err(error));
         }
-        let loan = WriteLoan::new(region);
-        if loan.capacity() < HOST_MIN {
-            return Err((
-                Error::new(
-                    Kind::Misuse,
-                    "the TLS output region is smaller than a record of one byte",
-                ),
-                loan.into_inner(),
-            ));
+        self.flush(outbound);
+        // A slot that holds no record goes back to its pool at once.
+        drop(self.host.take_if(|host| host.loan.filled().is_empty()));
+        match self.end {
+            Some(end) => Some(self.ending(end)).filter(|progress| matches!(progress, Progress::Terminal(_))),
+            None => (self.copies.encrypted > encrypted).then_some(Progress::Pending),
         }
-        self.host = Some(Host { loan, full: false });
-        Ok(())
-    }
-
-    fn take_output_region(&mut self) -> Option<Backing> {
-        let host = self.host.take_if(|host| host.loan.filled().is_empty())?;
-        Some(host.loan.into_inner())
     }
 
     fn received(&mut self, _: &mut Inbound, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {

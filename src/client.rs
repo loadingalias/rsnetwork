@@ -238,21 +238,18 @@ impl Http1 {
         self.state = State::Head;
         self.head = None;
         self.body = Consumer::new();
-        // Over TLS, the drive encrypts the request.
         self.pump(now)?;
         Ok(true)
     }
 
     /// Queues `data` as the next bytes of the request body, with no copy. Refuses as
-    /// [`h1::Client::send`] does: with [`Kind::Overload`] when the output queue is full also after
-    /// a drive, so send the output first.
+    /// [`h1::Client::send`] does: with [`Kind::Overload`] when the output queue is full, so send
+    /// the output first.
     pub fn write(&mut self, data: &Lease, now: Instant) -> Result<(), Error> {
         self.live(now)?;
         self.expire(now)?;
-        self.queue(now, |client| {
-            let (engine, outbound) = client.link.engine();
-            engine.send(outbound, data)
-        })?;
+        let (engine, outbound) = self.link.engine();
+        engine.send(outbound, data)?;
         self.pump(now).map(drop)
     }
 
@@ -260,10 +257,8 @@ impl Http1 {
     pub fn finish(&mut self, now: Instant) -> Result<(), Error> {
         self.live(now)?;
         self.expire(now)?;
-        self.queue(now, |client| {
-            let (engine, outbound) = client.link.engine();
-            engine.finish(outbound)
-        })?;
+        let (engine, outbound) = self.link.engine();
+        engine.finish(outbound)?;
         self.pump(now).map(drop)
     }
 
@@ -276,11 +271,7 @@ impl Http1 {
         self.live(now)?;
         self.expire(now)?;
         if self.link.engine().1.free() == 0 {
-            // Over TLS, only a drive seals the plaintext into records and frees its queue.
-            self.pump(now)?;
-            if self.link.engine().1.free() == 0 {
-                return Ok(false);
-            }
+            return Ok(false);
         }
         let Ok(region) = self.heads.acquire() else {
             return Ok(false);
@@ -290,19 +281,6 @@ impl Http1 {
         engine.finish_with_trailers(outbound, trailers, region)?;
         self.pump(now)?;
         Ok(true)
-    }
-
-    /// Runs `queue`, which queues plaintext output and changes nothing when it refuses. Over TLS,
-    /// only a drive seals the plaintext into records and frees its queue. So when `queue` refuses
-    /// with [`Kind::Overload`], the connection drives one time, and `queue` runs again.
-    fn queue(&mut self, now: Instant, mut queue: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        match queue(self) {
-            Err(error) if error.kind() == Kind::Overload => {
-                self.pump(now)?;
-                queue(self)
-            }
-            result => result,
-        }
     }
 
     /// Gives the response head of the request in flight, or `None` when it has not arrived:
@@ -595,16 +573,8 @@ impl Io for Http1 {
         self.link.reset();
     }
 
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        self.link.output_region(region)
-    }
-
-    fn take_output_region(&mut self) -> Option<Backing> {
-        self.link.take_output_region()
-    }
-
-    fn output(&mut self) -> Option<Output> {
-        self.link.output()
+    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
+        self.link.output(pool)
     }
 
     fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {

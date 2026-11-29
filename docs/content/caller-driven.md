@@ -22,7 +22,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 2. Call `connection.drive(now)` until it gives no event, with the time of your host as `now`.
    Answer each event, for example a request, with the engine and the output queue that
    `connection.parts()` gives.
-3. Write each output that `connection.output()` gives to the socket, and acknowledge the bytes
+3. Write each output that `connection.output(&mut pool)` gives to the socket, and acknowledge the bytes
    that the socket accepted with `connection.ack(id, accepted)`. Give `0` when the socket accepted
    no byte.
 4. Wait as `connection.wait()` tells, then go to step 1.
@@ -43,7 +43,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 
 Wait only for the cause that `blocked` names. A socket can almost always take output, so a loop
 that also waits for that while the engine waits for input wakes at once, again and again. Write
-each output that `connection.output()` gives in any wait. Wait for the socket to take more output
+each output that `connection.output(&mut pool)` gives in any wait. Wait for the socket to take more output
 only when it accepted part of an output.
 
 The wait comes from the last turn. A deadline that the engine starts on a turn, also with no new
@@ -82,10 +82,11 @@ program over loopback sockets, with partial I/O, backpressure, a timeout, cancel
 shutdown.
 
 ```rust
+use core::alloc::Layout;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Framing, Limits, Server, ServerEvent};
@@ -134,9 +135,11 @@ while let Some(event) = connection.drive(now)? {
 }
 assert_eq!(connection.wait(), Wait::Ended(Ok(())));
 
-// Write each output to the socket, and acknowledge the bytes that it accepted.
+// Write each output to the socket, and acknowledge the bytes that it accepted. `output` takes
+// the pool of the host: a TLS connection seals its records into its slots.
+let mut pool = Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), Layout::array::<u8>(16 * 1024)?)?;
 let mut sent = Vec::new();
-while let Some(output) = connection.output() {
+while let Some(output) = connection.output(&mut pool) {
     sent.extend_from_slice(output.region.bytes());
     connection.ack(output.id, output.region.initialized())?;
 }
@@ -358,9 +361,12 @@ let mut client = client::Http1::tls(&config, "example.com", (limits, tls), clock
   the connection then allocates its own input region of `input_bytes` for each receive.
 - The connection runs the handshake, sends `close_notify`, and tells a `close_notify` of the peer
   from an end of the stream with no `close_notify`. The pump moves only ciphertext.
-- A write of the application that meets a full plaintext queue drives the connection one time,
-  because only a drive seals plaintext into records. When the queue is still full, the write
-  refuses with `Kind::Overload`: pump, and write again.
+- The pump gives the same pool to each output: the connection seals the waiting plaintext into
+  a free slot, several records in one slot, so they go out in one write. After a steady exchange,
+  the send path allocates nothing too. With no free slot, the records go into the own output of
+  the connection, so a send never waits.
+- A write of the application that meets a full plaintext queue refuses with `Kind::Overload`:
+  pump, so that the queue goes out, and write again.
 
 [Run a connection over TLS 1.3](tls.md) gives the configuration of each end, and
 [Send a byte stream over TLS](tls-stream.md) gives the stream.

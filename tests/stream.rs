@@ -70,8 +70,8 @@ fn at(ms: u64) -> Instant {
     Instant::new(clock(), ms * 1_000_000)
 }
 
-/// A receive pool whose one slot holds no TLS record, so a TLS connection lends input regions of
-/// its own, of `input_bytes`.
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
 fn own_regions() -> Pool {
     Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
 }
@@ -125,7 +125,7 @@ fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
 /// The transport accepts each output of `from`, and gives it to `to`. Gives whether a byte moved.
 fn carry(from: &mut Stream, to: &mut Stream) -> bool {
     let mut moved = false;
-    while let Some(output) = from.output() {
+    while let Some(output) = from.output(&mut own_regions()) {
         let received = Received {
             region: Lease::from(output.region.bytes().to_vec()),
             endpoint: ENDPOINT,
@@ -193,7 +193,7 @@ fn a_write_that_ends_early_reports_the_bytes_whose_records_went() {
     assert!(client.negotiated().is_some(), "the handshake completed");
     // 40,000 bytes are two full records and one record of 7,232 bytes.
     client.write(&Lease::from(vec![b'x'; 40_000]), at(0)).unwrap();
-    let output = client.output().unwrap();
+    let output = client.output(&mut own_regions()).unwrap();
     let full = 5 + RECORD + 1 + 16;
     assert!(
         output.region.initialized() > 2 * full,
@@ -245,18 +245,18 @@ fn an_accepted_stream_ends_at_its_handshake_timeout() {
 }
 
 #[test]
-fn a_write_that_crosses_the_end_of_a_region_of_the_host_goes_on_in_order_and_counts_whole_records() {
+fn a_write_that_crosses_the_end_of_a_slot_of_the_host_goes_on_in_order_and_counts_whole_records() {
     let (mut client, mut server) = pair(false);
     run(&mut client, &mut server);
-    // A region of 20,000 bytes takes one full record of 16,384 bytes and one record that fills
-    // its rest: 20,000 - 16,406 - 22 = 3,572 bytes. The rest of the write goes into the output of
-    // the engine.
-    let region = rsnetwork::buffer::Backing::from(Vec::with_capacity(20_000));
-    let address = region.as_ptr().addr();
-    client.output_region(region).unwrap();
+    // A slot of 20,000 bytes takes one full record of 16,384 bytes and one record that fills its
+    // rest: 20,000 - 16,406 - 22 = 3,572 bytes. The rest of the write goes into the output of the
+    // engine. The slot goes back to the pool when its backing drops, so the output takes it at
+    // this address.
+    let mut pool = Pool::new(&budget(), NonZeroU32::MIN, Layout::array::<u8>(20_000).unwrap()).unwrap();
+    let address = pool.acquire().unwrap().as_ptr().addr();
     let data: Vec<u8> = (0..40_000_u32).map(|index| (index % 251) as u8).collect();
     client.write(&Lease::from(data.clone()), at(0)).unwrap();
-    let first = client.output().unwrap();
+    let first = client.output(&mut pool).unwrap();
     assert_eq!(first.region.bytes().as_ptr().addr(), address);
     assert_eq!(first.region.initialized(), 20_000);
     let received = Received {
@@ -283,7 +283,7 @@ fn a_received_region_larger_than_the_input_region_opens_in_turns() {
     // The transport gives the server all 40,000 bytes of records in one read-only region, more
     // than its input region of 32 KiB.
     let mut records = Vec::new();
-    while let Some(output) = client.output() {
+    while let Some(output) = client.output(&mut own_regions()) {
         records.extend_from_slice(output.region.bytes());
         client.ack(output.id, output.region.initialized()).unwrap();
     }
@@ -318,7 +318,7 @@ fn a_full_input_region_whose_records_wait_for_the_inbound_queue_lends_nothing_an
     loop {
         client.drive(at(0)).unwrap();
         let before = wire.len();
-        while let Some(output) = client.output() {
+        while let Some(output) = client.output(&mut own_regions()) {
             wire.extend_from_slice(output.region.bytes());
             client.ack(output.id, output.region.initialized()).unwrap();
         }

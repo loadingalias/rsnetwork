@@ -18,10 +18,11 @@
 //! TCP socket: a std socket, or the socket of a runtime through [`Socket`].
 //!
 //! ```
+//! use core::alloc::Layout;
 //! use core::net::{Ipv4Addr, SocketAddr};
-//! use core::num::{NonZeroU64, NonZeroUsize};
+//! use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 //!
-//! use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+//! use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 //! use rsnetwork::capacity::Budget;
 //! use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
 //! use rsnetwork::h1::{BodyLimits, Framing, Limits, Server, ServerEvent};
@@ -70,9 +71,11 @@
 //! }
 //! assert_eq!(connection.wait(), Wait::Ended(Ok(())));
 //!
-//! // Write each output to the socket, and acknowledge the bytes that it accepted.
+//! // Write each output to the socket, and acknowledge the bytes that it accepted. `output` takes
+//! // the pool of the host: a TLS connection seals its records into its slots.
+//! let mut pool = Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), Layout::array::<u8>(16 * 1024)?)?;
 //! let mut sent = Vec::new();
-//! while let Some(output) = connection.output() {
+//! while let Some(output) = connection.output(&mut pool) {
 //!     sent.extend_from_slice(output.region.bytes());
 //!     connection.ack(output.id, output.region.initialized())?;
 //! }
@@ -149,22 +152,12 @@ pub trait Engine: sealed::Sealed {
         Ok(())
     }
 
-    /// Takes a writable region of the host, for example a pool slot or a registered buffer, for
-    /// the next records of the engine. The default refuses with [`Kind::Unsupported`]: only a TLS
-    /// engine seals records. Gives the region back with the refusal.
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        Err((
-            Error::new(
-                Kind::Unsupported,
-                "the engine seals no records into a region of the host",
-            ),
-            region,
-        ))
-    }
-
-    /// Gives back the region of the host that [`output_region`](Self::output_region) took, when
-    /// no record went into it.
-    fn take_output_region(&mut self) -> Option<Backing> {
+    /// Seals the output that waits for the transport into a slot of `pool`, the pool of the host,
+    /// and queues it in `outbound`, when the host asks for output. Gives the progress that the
+    /// seal made: [`Progress::Pending`] after it took plaintext, so the engine can go on, and
+    /// [`Progress::Terminal`] when the end of the engine is in the queue. The default seals
+    /// nothing: only a TLS engine seals records.
+    fn seal(&mut self, _outbound: &mut Outbound, _pool: &mut Pool) -> Option<Progress> {
         None
     }
 }
@@ -299,19 +292,11 @@ pub trait Io: sealed::Sealed {
     /// comes or goes after this.
     fn reset(&mut self);
 
-    /// Gives the connection a writable region of the host, for example a pool slot or a
-    /// registered buffer, for its next TLS records. When the region cannot take the next record,
-    /// the records after it go into the own output of the connection. Refuses, and gives the
-    /// region back, when the connection seals no records, holds a region already, or the region
-    /// has bytes or less room than a record of one byte.
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)>;
-
-    /// Gives back the region of the host that the connection holds with no record in it, for
-    /// example when the connection is idle.
-    fn take_output_region(&mut self) -> Option<Backing>;
-
-    /// The next region to give to the transport. Report each offer with [`ack`](Self::ack) or [`admit`](Self::admit).
-    fn output(&mut self) -> Option<Output>;
+    /// The next region to give to the transport. Report each offer with [`ack`](Self::ack) or
+    /// [`admit`](Self::admit). A TLS connection seals the plaintext that waits into a slot of
+    /// `pool`, the pool of the host, now: several records share one slot. Give the pool from
+    /// which your sends take their regions, for example a pool slot or a registered buffer.
+    fn output(&mut self, pool: &mut Pool) -> Option<Output>;
 
     /// Acknowledges that the transport accepted the first `accepted` bytes of output `id`.
     fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError>;
@@ -462,17 +447,18 @@ impl<E: Engine> Io for Connection<E> {
         self.reset = true;
     }
 
-    /// A TLS engine seals its next records into the region, as [`Engine::output_region`] says,
-    /// and gives it to the output queue at the end of the turn that sealed into it.
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        self.engine.output_region(region)
-    }
-
-    fn take_output_region(&mut self) -> Option<Backing> {
-        self.engine.take_output_region()
-    }
-
-    fn output(&mut self) -> Option<Output> {
+    /// A TLS engine seals its waiting plaintext into a slot of `pool` first. A slot that holds
+    /// no record goes back at once. When the pool has no slot that holds a record, the records go
+    /// into the own output of the connection. After the seal took plaintext, the connection waits
+    /// for nothing: drive it again.
+    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
+        if !matches!(self.wait, Wait::Ended(_)) {
+            match self.engine.seal(&mut self.outbound, pool) {
+                Some(Progress::Terminal(end)) => self.wait = Wait::Ended(end),
+                Some(_) => self.wait = Wait::Now,
+                None => {}
+            }
+        }
         self.outbound.submit()
     }
 

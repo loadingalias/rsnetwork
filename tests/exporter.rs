@@ -3,13 +3,14 @@
 //! session profile does: the client derives the proof and sends it over the connection, and the
 //! server derives the proof that it expects on its own end. The test is the binding of both ends.
 
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::alloc::Layout;
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::Part;
-use rsnetwork::buffer::{Buffer as _, Lease};
+use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Http1};
 use rsnetwork::drive::{Ecn, Endpoint, Received, TurnLimits};
@@ -122,7 +123,7 @@ fn connect((client, server): &(ClientConfig, ServerConfig)) -> (Stream, Stream) 
 /// The transport accepts each output of `from`, and gives it to `to`. Gives whether a byte moved.
 fn carry(from: &mut Stream, to: &mut Stream) -> bool {
     let mut moved = false;
-    while let Some(output) = from.output() {
+    while let Some(output) = from.output(&mut own_regions()) {
         let received = Received {
             region: Lease::from(output.region.bytes().to_vec()),
             endpoint: ENDPOINT,
@@ -169,6 +170,17 @@ fn send(pair: &mut (Stream, Stream), proof: Proof) -> Vec<u8> {
         received.extend_from_slice(data.bytes());
     }
     received
+}
+
+/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
+/// of its own.
+fn own_regions() -> Pool {
+    Pool::new(
+        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
+        NonZeroU32::MIN,
+        Layout::new::<u8>(),
+    )
+    .unwrap()
 }
 
 #[test]

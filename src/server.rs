@@ -710,19 +710,6 @@ impl Http {
         }
     }
 
-    /// Runs `queue`, which queues plaintext output and changes nothing when it refuses. Over TLS,
-    /// only a drive seals the plaintext into records and frees its queue. So when `queue` refuses
-    /// with [`Kind::Overload`], the connection drives one time, and `queue` runs again.
-    fn queue<T>(&mut self, now: Instant, mut queue: impl FnMut(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
-        match queue(self) {
-            Err(error) if error.kind() == Kind::Overload => {
-                self.pump(now)?;
-                queue(self)
-            }
-            result => result,
-        }
-    }
-
     /// Drives the connection one time, and takes its event. Gives whether it made progress: an
     /// event, the selection of the version, or a turn that has more work behind it.
     fn pump(&mut self, now: Instant) -> Result<bool, Error> {
@@ -965,16 +952,8 @@ impl Io for Http {
         self.closed = true;
     }
 
-    fn output_region(&mut self, region: Backing) -> Result<(), (Error, Backing)> {
-        self.link.output_region(region)
-    }
-
-    fn take_output_region(&mut self) -> Option<Backing> {
-        self.link.take_output_region()
-    }
-
-    fn output(&mut self) -> Option<Output> {
-        self.link.output()
+    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
+        self.link.output(pool)
     }
 
     /// On HTTP/2, it counts the accepted bytes into the delivery of each stream.
