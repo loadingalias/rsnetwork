@@ -1,9 +1,10 @@
 //! The Huffman code of RFC 7541, Appendix B, for string literals. QPACK uses the same code
 //! (RFC 9204, section 4.1.2).
 //!
-//! The code is canonical: in the order of length and then symbol, each code is the next value.
-//! Thus the decoder needs only the limit of the codes of each length, which the compiler
-//! calculates from [`CODES`].
+//! The decoder reads 12 bits at a time through a table, which gives one or two bytes. A longer
+//! code and the end of a piece use a search of the code lengths. The code is canonical: in the
+//! order of length and then symbol, each code is the next value. Thus the search needs only the
+//! limit of the codes of each length. The compiler makes both tables from [`CODES`].
 
 /// The code of each symbol, aligned to its least significant bit, and its length in bits: the
 /// bytes 0 to 255, and then EOS (256). The rows are the rows of RFC 7541, Appendix B, which a
@@ -271,8 +272,21 @@ pub(crate) const CODES: [(u32, u8); 257] = [
 /// The longest code, in bits.
 const LONGEST: usize = 30;
 
-/// The decode tables of the canonical code.
-struct Canonical {
+/// The bits of each lookup in [`Tables::used`]. Most strings use codes of 5 to 8 bits, so one
+/// lookup gives two bytes for most windows.
+const FAST_BITS: usize = 12;
+
+/// The decode tables, which the compiler makes from [`CODES`]. On a 64-bit target, `used` is
+/// 4,096 bytes, `bytes` 8,192, and the tables of the canonical search 1,167. `used` is first:
+/// each lookup waits for its load, and at the address of the tables the load needs no addition.
+#[repr(C)]
+struct Tables {
+    /// For each window of [`FAST_BITS`] bits: the bits of its first one or two codes, or `u8::MAX`
+    /// when the first code is longer than the window.
+    used: [u8; 1 << FAST_BITS],
+    /// The bytes of these codes, the first in the low byte. The high byte is zero for no second
+    /// code: the code of zero is longer than the window.
+    bytes: [u16; 1 << FAST_BITS],
     /// The symbols in the order of their codes.
     symbols: [u16; 257],
     /// The first code of each length.
@@ -282,35 +296,46 @@ struct Canonical {
     /// The end of the codes of each length, aligned to bit 31: a window of 32 bits that is less
     /// than it starts with a code of this length or a shorter one.
     end: [u64; LONGEST + 1],
-    /// The shortest length.
-    shortest: usize,
+    /// For each number of leading one bits of a window: the shortest length of its code.
+    from: [u8; 33],
 }
 
-const TABLES: Canonical = canonical();
+static TABLES: Tables = tables();
+
+impl Tables {
+    /// The symbol and the length of the code at the start of `window`, by a search of the lengths
+    /// from `len`.
+    const fn code(&self, window: u32, mut len: usize) -> (u16, usize) {
+        while window as u64 >= self.end[len] {
+            len += 1;
+        }
+        let index = self.start[len] + ((window >> (32 - len)) - self.first[len]) as usize;
+        (self.symbols[index], len)
+    }
+}
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "a symbol is at most 256, so it fits in a u16"
+    reason = "a symbol is at most 256, a length at most 30, and a table entry holds bytes and lengths of at most 12"
 )]
-const fn canonical() -> Canonical {
+const fn tables() -> Tables {
     let mut count = [0_u32; LONGEST + 1];
     let mut symbol = 0;
     while symbol < CODES.len() {
         count[CODES[symbol].1 as usize] += 1;
         symbol += 1;
     }
-    let mut tables = Canonical {
+    let mut tables = Tables {
+        used: [0; 1 << FAST_BITS],
+        bytes: [0; 1 << FAST_BITS],
         symbols: [0; 257],
         first: [0; LONGEST + 1],
         start: [0; LONGEST + 1],
         end: [0; LONGEST + 1],
-        shortest: 0,
+        from: [0; 33],
     };
     let (mut code, mut position, mut len) = (0_u32, 0, 1);
     while len <= LONGEST {
-        if tables.shortest == 0 && count[len] > 0 {
-            tables.shortest = len;
-        }
         tables.first[len] = code;
         tables.start[len] = position;
         tables.end[len] = ((code + count[len]) as u64) << (32 - len);
@@ -325,6 +350,26 @@ const fn canonical() -> Canonical {
         tables.symbols[next[len]] = symbol as u16;
         next[len] += 1;
         symbol += 1;
+    }
+    // A window with more leading one bits holds a larger code, and a larger code is not shorter.
+    let mut ones = 0;
+    while ones < tables.from.len() {
+        tables.from[ones] = tables.code(!u32::MAX.unbounded_shr(ones as u32), 1).1 as u8;
+        ones += 1;
+    }
+    let mut index = 0;
+    while index < tables.used.len() {
+        let window = (index as u32) << (32 - FAST_BITS);
+        let (symbol, len) = tables.code(window, 1);
+        let (second, more) = tables.code(window << len, 1);
+        (tables.used[index], tables.bytes[index]) = if len > FAST_BITS {
+            (u8::MAX, 0)
+        } else if len + more > FAST_BITS {
+            (len as u8, symbol)
+        } else {
+            ((len + more) as u8, symbol | second << 8)
+        };
+        index += 1;
     }
     tables
 }
@@ -349,9 +394,9 @@ pub(crate) fn decode(code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usi
 /// code. QPACK reads the strings of the encoder stream in the pieces that the transport gives.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Partial {
-    /// The low `bits` bits are the bits to decode, in order from the most significant.
+    /// The top `bits` bits are the bits to decode, and the bits under them are zero.
     acc: u64,
-    bits: u32,
+    bits: usize,
 }
 
 impl Partial {
@@ -360,57 +405,139 @@ impl Partial {
     /// piece.
     ///
     /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the window is the 32 bits after the read bits, and a code is at most 30 bits"
-    )]
     pub(crate) fn decode(&mut self, code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Invalid> {
-        let (mut acc, mut bits, mut decoded) = (self.acc, self.bits, 0_usize);
-        let mut input = code.iter();
-        loop {
-            while bits <= 56 {
-                let Some(&byte) = input.next() else { break };
-                acc = (acc << 8) | u64::from(byte);
-                bits += 8;
+        // The last eight bytes of the piece, with zero bytes before a shorter piece.
+        let last = code.last_chunk().copied().unwrap_or_else(|| {
+            let mut last = [0; 8];
+            last[8 - code.len()..].copy_from_slice(code);
+            last
+        });
+        let mut chain = Chain {
+            acc: self.acc,
+            bits: self.bits,
+            rest: code,
+            last: u64::from_be_bytes(last),
+        };
+        let (mut held, mut len, mut decoded, mut end) = ([0; HELD], 0, 0, Ok(true));
+        while let Ok(true) = end {
+            while len <= HELD - 8 && chain.round(&mut held, &mut len) {}
+            if len > HELD - 8 {
+                decoded += append(out, &held[..len], limit);
+                len = 0;
+                continue;
             }
-            // The next 32 bits, with zero bits after the end of the piece. A code that the bits
-            // complete has the same first bits, so the zero bits do not change its length.
-            let window = if bits >= 32 {
-                (acc >> (bits - 32)) as u32
-            } else {
-                (acc << (32 - bits)) as u32
-            };
-            let mut len = TABLES.shortest;
-            while u64::from(window) >= TABLES.end[len] {
-                len += 1;
-            }
-            // The refill stops before 57 bits only at the end of the piece, so a longer code than
-            // the rest continues in the next piece, or the rest is the padding.
-            if len as u32 > bits {
-                (self.acc, self.bits) = (acc, bits);
-                return Ok(decoded);
-            }
-            let index = TABLES.start[len] + ((window >> (32 - len)) - TABLES.first[len]) as usize;
-            // Each symbol is a byte, except EOS.
-            let byte = u8::try_from(TABLES.symbols[index]).map_err(|_| Invalid)?;
-            bits -= len as u32;
-            if out.len() < limit {
-                out.push(byte);
-            }
-            decoded += 1;
+            end = chain.step(&mut held, &mut len);
         }
+        decoded += append(out, &held[..len], limit);
+        end?;
+        (self.acc, self.bits) = (chain.acc, chain.bits);
+        Ok(decoded)
     }
 
     /// Checks the end of the string: the bits after the last code are the padding, at most 7
     /// bits, all of them one (RFC 7541, section 5.2).
     pub(crate) fn finish(self) -> Result<(), Invalid> {
-        let ones = (1_u64 << self.bits) - 1;
-        if self.bits < 8 && self.acc & ones == ones {
+        if self.bits < 8 && self.acc.leading_ones() as usize >= self.bits {
             Ok(())
         } else {
             Err(Invalid)
         }
     }
+}
+
+/// The decoded bytes that wait for one copy to `out`. A typical value fits in one copy.
+const HELD: usize = 128;
+
+/// A position in a piece: the next bits, and the bytes after them.
+struct Chain<'a> {
+    /// The top `bits` bits are the next bits. The bits under them are zero, or the next bits of
+    /// `rest`.
+    acc: u64,
+    bits: usize,
+    rest: &'a [u8],
+    /// The last eight bytes of the piece, which end at the end of `rest`.
+    last: u64,
+}
+
+impl Chain<'_> {
+    /// Gives at least 56 bits, or all bits of the piece, with no branch on the number of bytes.
+    fn refill(&mut self) {
+        let next = match self.rest.first_chunk() {
+            Some(next) => u64::from_be_bytes(*next),
+            None if self.rest.is_empty() => 0,
+            None => self.last << (64 - 8 * self.rest.len()),
+        };
+        // The bits after the last whole byte enter `acc` again at the next refill.
+        self.acc |= next >> self.bits;
+        let whole = ((63 - self.bits) / 8).min(self.rest.len());
+        self.rest = &self.rest[whole..];
+        self.bits += 8 * whole;
+    }
+
+    /// Decodes four lookups after a refill, which gives 4 × 12 bits before the end of the piece.
+    /// Gives false, maybe after some of the lookups, for a code longer than [`FAST_BITS`] or a
+    /// code past the end of the bits.
+    fn round(&mut self, held: &mut [u8; HELD], len: &mut usize) -> bool {
+        self.refill();
+        // The bytes of the round go to `held` in one store, so no branch depends on their number.
+        let (mut bytes, mut count, mut fast) = (0_u64, 0, true);
+        for _ in 0..4 {
+            let index = (self.acc >> (64 - FAST_BITS)) as usize;
+            let (used, pair) = (TABLES.used[index], TABLES.bytes[index]);
+            if usize::from(used) > self.bits {
+                fast = false;
+                break;
+            }
+            bytes |= u64::from(pair) << (8 * count);
+            count += 1 + usize::from(pair > 0xff);
+            self.acc <<= used;
+            self.bits -= usize::from(used);
+        }
+        held[*len..*len + 8].copy_from_slice(&bytes.to_le_bytes());
+        *len += count;
+        fast
+    }
+
+    /// Decodes one or two codes: a code longer than [`FAST_BITS`], or the codes at the end of the
+    /// piece. Gives false at the end of the piece. `held` has room for two bytes after `len`.
+    fn step(&mut self, held: &mut [u8; HELD], len: &mut usize) -> Result<bool, Invalid> {
+        if self.bits < LONGEST {
+            self.refill();
+        }
+        // The bits now hold a code of LONGEST bits, or they are the last bits of the piece.
+        let index = (self.acc >> (64 - FAST_BITS)) as usize;
+        let (used, pair) = (TABLES.used[index], TABLES.bytes[index]);
+        if usize::from(used) <= self.bits {
+            held[*len..*len + 2].copy_from_slice(&pair.to_le_bytes());
+            *len += 1 + usize::from(pair > 0xff);
+            self.acc <<= used;
+            self.bits -= usize::from(used);
+            return Ok(true);
+        }
+        let (symbol, used) = if used < u8::MAX {
+            let first = pair & 0xff;
+            (first, usize::from(CODES[usize::from(first)].1))
+        } else {
+            let window = (self.acc >> 32) as u32;
+            TABLES.code(window, usize::from(TABLES.from[window.leading_ones() as usize]))
+        };
+        // The bits continue in the next piece, or they are the padding.
+        if used > self.bits {
+            return Ok(false);
+        }
+        // Each symbol is a byte, except EOS.
+        held[*len] = u8::try_from(symbol).map_err(|_| Invalid)?;
+        *len += 1;
+        self.acc <<= used;
+        self.bits -= used;
+        Ok(true)
+    }
+}
+
+/// Appends `held` to `out` while `out` holds fewer than `limit` bytes, and gives its length.
+fn append(out: &mut Vec<u8>, held: &[u8], limit: usize) -> usize {
+    out.extend_from_slice(&held[..held.len().min(limit.saturating_sub(out.len()))]);
+    held.len()
 }
 
 /// The length in bytes of the Huffman string of `bytes`, with its padding.

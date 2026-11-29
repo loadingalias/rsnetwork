@@ -1,4 +1,46 @@
-use super::{CODES, decode, encode, encoded_len};
+use super::{CODES, Invalid, decode, encode, encoded_len};
+
+fn encoded(string: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    encode(string.iter().copied(), |piece| code.extend_from_slice(piece));
+    code
+}
+
+/// RFC 7541, section 5.2: the padding after the last code is at most 7 bits, all of them one,
+/// and EOS in a string refuses. A decoder that reads the padding as a code, or that accepts a
+/// zero bit or a byte of padding, takes a string that the RFC forbids.
+#[test]
+fn the_padding_is_at_most_seven_one_bits_and_eos_refuses() {
+    // The code of `a` has 5 bits, so 1 to 8 of them leave each padding of 0 to 7 bits. The 16
+    // `x` (7 bits each) are whole bytes, so the end follows a refill of eight bytes.
+    for prefix in [&[][..], &[b'x'; 16]] {
+        for count in 1..=8 {
+            let string = [prefix, &vec![b'a'; count]].concat();
+            let mut code = encoded(&string);
+            let padding = code.len() * 8 - 7 * prefix.len() - 5 * count;
+            let mut out = Vec::new();
+            assert_eq!(
+                decode(&code, &mut out, usize::MAX),
+                Ok(string.len()),
+                "padding {padding}"
+            );
+            assert_eq!(out, string, "padding {padding}");
+            // A zero bit makes the padding a code or a refusal, never the end of the same string.
+            for bit in 0..padding {
+                let mut zero = code.clone();
+                *zero.last_mut().unwrap() ^= 1 << bit;
+                let decoded = decode(&zero, &mut Vec::new(), usize::MAX);
+                assert_ne!(decoded, Ok(string.len()), "padding {padding}, bit {bit}");
+            }
+            code.push(0xff);
+            let decoded = decode(&code, &mut Vec::new(), usize::MAX);
+            assert_eq!(decoded, Err(Invalid), "padding {}", padding + 8);
+        }
+    }
+    let x = encoded(&[b'x'; 16]);
+    let eos = [&x[..], &[0xff; 4], &x].concat();
+    assert_eq!(decode(&eos, &mut Vec::new(), usize::MAX), Err(Invalid), "EOS");
+}
 
 /// RFC 7541, Appendix B, gives a canonical code: in the order of length and then symbol, each
 /// code is the code before it plus one, shifted left by the change of length. The code is
