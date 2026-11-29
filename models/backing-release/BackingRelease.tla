@@ -18,6 +18,11 @@
 (* accepted output until its terminal event: the send result, or the     *)
 (* notice that follows a result with a notice armed.                      *)
 (*                                                                         *)
+(* Path "stream" checks the output of a TCP stream instead: an ordered     *)
+(* driver admits consecutive outputs before the kernel accepts a byte, and *)
+(* one cumulative report of the kernel can end inside a later output       *)
+(* (networking.md, "TCP sends on rsasync"). It has no retransmit store.    *)
+(*                                                                         *)
 (* Each holder keeps its own view of each backing that it uses. The       *)
 (* release hook of a backing runs in the step that drops its last view.   *)
 (* The properties compare the views of each backing with the obligations  *)
@@ -31,15 +36,17 @@ EXTENDS Integers, FiniteSets
 CONSTANTS
     Slices,  \* The slices of the writer's region, in stream order.
     Copies,  \* The datagrams that can carry one slice: the first one and each retransmission.
+    Path,    \* "datagram", or "stream": the output of a TCP stream to an ordered driver.
     Bug      \* "none", or the known-bad variant.
 
 Bugs == {"none", "ReleaseAtAck", "WholeRelease", "DeadlineRelease",
          "ChargePerCopy", "RefusalLeak", "UnknownAck", "DoubleRelease",
-         "GatherOneView", "SpanRelease"}
+         "GatherOneView", "SpanRelease", "AdmitAccepts"}
 
 ASSUME
     /\ Slices \in Nat \ {0}
     /\ Copies \in Nat \ {0}
+    /\ Path \in {"datagram", "stream"}
     /\ Bug \in Bugs
 
 S == 1 .. Slices
@@ -47,7 +54,7 @@ C == 1 .. Copies
 B == S  \* The names of the backings: a layout has at most one backing for each slice.
 Ends == {"cancel", "deadline", "close"}
 Events == {"init", "accept", "drop", "send", "retry", "refuse", "result",
-           "notice", "ack", "repeat", "unknown", "end"}
+           "notice", "ack", "repeat", "unknown", "end", "admit"}
 
 Max(X) == CHOOSE m \in X : \A x \in X : x <= m
 Min(X) == CHOOSE m \in X : \A x \in X : m <= x
@@ -62,6 +69,7 @@ Layouts == {f \in [S -> B] :
 VARIABLES
     of,      \* of[s]: the backing of slice s. It does not change.
     wr,      \* The stable offset: the first slice that the protocol has not accepted.
+    ad,      \* On the stream path, the first slice that the driver has not admitted.
     wgone,   \* The writer dropped its unaccepted suffix.
     st,      \* st[s]: "wait" (not accepted), "store" (accepted, not acknowledged),
              \* "acked" (the peer acknowledged it), or "dropped" (the stream ended first).
@@ -79,10 +87,10 @@ VARIABLES
     charge,  \* charge[b]: how many charges of backing b the budget holds.
     ev       \* The kind of the last step. No action reads it.
 
-vars == <<of, wr, wgone, st, k, fl, end, wv, sv, dv, xv, rel, charge, ev>>
+vars == <<of, wr, ad, wgone, st, k, fl, end, wv, sv, dv, xv, rel, charge, ev>>
 
 \* Everything except the history variable ev.
-Own == <<of, wr, wgone, st, k, fl, end, wv, sv, dv, xv, rel, charge>>
+Own == <<of, wr, ad, wgone, st, k, fl, end, wv, sv, dv, xv, rel, charge>>
 
 \* The backings that the layout uses.
 Used == {of[s] : s \in S}
@@ -124,6 +132,7 @@ Settle(extra, charged) ==
 Init ==
     /\ of \in Layouts
     /\ wr = 1
+    /\ ad = 1
     /\ wgone = FALSE
     /\ st = [s \in S |-> "wait"]
     /\ k = [s \in S |-> [c \in C |-> "none"]]
@@ -151,10 +160,11 @@ FrontEnd ==
 \* SpanRelease: a partial acceptance that covers the first region drops each
 \* view of the writer, also the view of the next backing.
 Accept(j) ==
+    /\ Path = "datagram"
     /\ end = "none"
     /\ ~wgone
     /\ wr <= j
-    /\ UNCHANGED <<of, wgone, k, fl, end, dv, xv>>
+    /\ UNCHANGED <<of, ad, wgone, k, fl, end, dv, xv>>
     /\ wr' = j + 1
     /\ st' = [s \in S |-> IF s \in wr .. j THEN "store" ELSE st[s]]
     /\ sv' = sv \cup (wr .. j)
@@ -169,7 +179,7 @@ Accept(j) ==
 WriterDrop ==
     /\ ~wgone
     /\ wr <= Slices
-    /\ UNCHANGED <<of, wr, st, k, fl, end, sv, dv, xv>>
+    /\ UNCHANGED <<of, wr, ad, st, k, fl, end, sv, dv, xv>>
     /\ wgone' = TRUE
     /\ wv' = {}
     /\ ev' = "drop"
@@ -192,9 +202,10 @@ Sendable(s) == st[s] = "store" /\ \E c \in C : k[s][c] \in {"none", "ref"}
 Send(G) ==
     LET o == {<<s, NextCopy(s)>> : s \in G}
         held == IF Bug = "GatherOneView" THEN {of[Min(G)]} ELSE Out(o)
-    IN /\ end = "none"
+    IN /\ Path = "datagram"
+       /\ end = "none"
        /\ \A s \in G : Sendable(s)
-       /\ UNCHANGED <<of, wr, wgone, st, end, wv, sv>>
+       /\ UNCHANGED <<of, wr, ad, wgone, st, end, wv, sv>>
        /\ \/ /\ k' = [s \in S |-> [c \in C |-> IF <<s, c>> \in o THEN "fly" ELSE k[s][c]]]
              /\ fl' = fl \cup {o}
              /\ dv' = dv \cup {<<o, b>> : b \in held}
@@ -214,7 +225,7 @@ Send(G) ==
 \* views for the notice. Without one, the result is terminal and the views drop.
 Result(o) ==
     /\ \A p \in o : k[p[1]][p[2]] = "fly"
-    /\ UNCHANGED <<of, wr, wgone, st, end, wv, sv, xv>>
+    /\ UNCHANGED <<of, wr, ad, wgone, st, end, wv, sv, xv>>
     /\ \/ /\ k' = [s \in S |-> [c \in C |-> IF <<s, c>> \in o THEN "zc" ELSE k[s][c]]]
           /\ UNCHANGED <<fl, dv>>
           /\ ev' = "result"
@@ -229,7 +240,7 @@ Result(o) ==
 \* and the driver drops its views.
 Notice(o) ==
     /\ \A p \in o : k[p[1]][p[2]] = "zc"
-    /\ UNCHANGED <<of, wr, wgone, st, end, wv, sv, xv>>
+    /\ UNCHANGED <<of, wr, ad, wgone, st, end, wv, sv, xv>>
     /\ k' = [s \in S |-> [c \in C |-> IF <<s, c>> \in o THEN "ntc" ELSE k[s][c]]]
     /\ fl' = fl \ {o}
     /\ dv' = {v \in dv : v[1] # o}
@@ -245,7 +256,8 @@ Notice(o) ==
 PeerAck(s, c) ==
     LET known == k[s][c] \notin {"none", "ref"}
         first == st[s] = "store" /\ (known \/ Bug = "UnknownAck")
-    IN /\ UNCHANGED <<of, wr, wgone, k, fl, end, wv, xv>>
+    IN /\ Path = "datagram"
+       /\ UNCHANGED <<of, wr, ad, wgone, k, fl, end, wv, xv>>
        /\ st' = IF first THEN [st EXCEPT ![s] = "acked"] ELSE st
        /\ sv' = IF first THEN sv \ {s} ELSE sv
        /\ dv' = IF first /\ Bug = "ReleaseAtAck"
@@ -263,7 +275,7 @@ PeerAck(s, c) ==
 \* DoubleRelease: the close runs the hook again for each backing that no view holds.
 End(why) ==
     /\ end = "none"
-    /\ UNCHANGED <<of, wr, wgone, k, fl, wv, xv>>
+    /\ UNCHANGED <<of, wr, ad, wgone, k, fl, wv, xv>>
     /\ end' = why
     /\ st' = [s \in S |-> IF st[s] = "store" THEN "dropped" ELSE st[s]]
     /\ sv' = {}
@@ -273,8 +285,46 @@ End(why) ==
                            THEN 1 ELSE 0],
               Zero)
 
+\* The ordered driver of a stream admits the slices ad .. j as one output.
+\* It keeps a view of each backing of the output until its terminal event, and
+\* the writer keeps its views until the kernel accepts the bytes.
+\* AdmitAccepts: the admission drops the writer's views of the admitted
+\* slices, as if the kernel had accepted them.
+Admit(j) ==
+    LET o == {<<s, 1>> : s \in ad .. j}
+    IN /\ Path = "stream"
+       /\ end = "none"
+       /\ ~wgone
+       /\ ad <= j
+       /\ UNCHANGED <<of, wr, wgone, st, end, sv, xv>>
+       /\ ad' = j + 1
+       /\ k' = [s \in S |-> [c \in C |-> IF <<s, c>> \in o THEN "fly" ELSE k[s][c]]]
+       /\ fl' = fl \cup {o}
+       /\ dv' = dv \cup {<<o, b>> : b \in Out(o)}
+       /\ wv' = IF Bug = "AdmitAccepts" THEN wv \cap BackingsIn(j + 1, Slices) ELSE wv
+       /\ ev' = "admit"
+       /\ Settle(Zero, Zero)
+
+\* The kernel reports that it accepted each slice through j: one prefix of
+\* the admitted slices, which can end inside an admitted output. The writer
+\* keeps its view of each backing of the rest. A repeated or older report
+\* changes nothing, and a report past the admitted slices refuses and
+\* changes nothing.
+AcceptThrough(j) ==
+    /\ Path = "stream"
+    /\ UNCHANGED <<of, ad, wgone, st, k, fl, end, sv, dv, xv>>
+    /\ IF wr <= j /\ j < ad
+       THEN /\ wr' = j + 1
+            /\ wv' = wv \cap BackingsIn(j + 1, Slices)
+            /\ ev' = "accept"
+       ELSE /\ UNCHANGED <<wr, wv>>
+            /\ ev' = IF j < wr THEN "repeat" ELSE "unknown"
+    /\ Settle(Zero, Zero)
+
 Next ==
     \/ \E j \in S : Accept(j)
+    \/ \E j \in S : Admit(j)
+    \/ \E j \in 0 .. Slices : AcceptThrough(j)
     \/ WriterDrop
     \/ \E G \in (SUBSET S) \ {{}} : Send(G)
     \/ \E o \in fl : Result(o) \/ Notice(o)
@@ -289,6 +339,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ of \in Layouts
     /\ wr \in 1 .. Slices + 1
+    /\ ad \in 1 .. Slices + 1
     /\ wgone \in BOOLEAN
     /\ st \in [S -> {"wait", "store", "acked", "dropped"}]
     /\ k \in [S -> [C -> {"none", "ref", "fly", "zc", "res", "ntc"}]]
@@ -367,5 +418,10 @@ NotGatherWait ==
 \* acceptance ended at the end of the first backing, and the backings release
 \* apart.
 NotSplitRelease == ~\E b, d \in Used : b # d /\ rel[b] = 1 /\ d \in wv
+
+\* On the stream path, the kernel accepts a prefix that ends inside an
+\* output that the driver still holds.
+NotAcceptInsideOutput ==
+    ~(ev = "accept" /\ \E o \in fl : \E p, q \in o : p[1] < wr /\ wr <= q[1])
 
 =============================================================================

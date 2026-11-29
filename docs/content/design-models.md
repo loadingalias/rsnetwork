@@ -16,7 +16,9 @@ when you change one of its rules or the wire format that the rules constrain.
   checks that each retained view and each kernel use keeps its backing alive and charged once,
   and that the release of each backing runs once, when its last obligation ends. It also checks
   that a partial acceptance keeps the suffix of each backing with its writer, and that a
-  repeated or unknown acknowledgement changes no ownership. The
+  repeated or unknown acknowledgement changes no ownership. Its stream path checks the output of
+  a TCP stream to an ordered driver: the driver admits consecutive outputs before the kernel
+  accepts a byte, and one report of the kernel can end inside a later output. The
   [boundary assumptions](#backing-release-boundary-assumptions) below state what it takes from
   the runtime.
 

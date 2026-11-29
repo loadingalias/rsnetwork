@@ -53,11 +53,14 @@ what the command prints, and what a failure means.
 | `BackingRelease.tla` | The module: the state, the actions, the properties, and the reachability targets |
 | `BackingRelease.cfg` | The main profile at the declared bounds: every property |
 | `BackingRelease.Slices3.cfg`, `BackingRelease.Copies3.cfg` | One argued bound raised by one: a third slice, in each layout, or a second retransmission |
+| `BackingRelease.Stream.cfg`, `BackingRelease.StreamSlices3.cfg` | The stream path (N118) at the declared bounds, and with a third slice: ordered admission and the cumulative report of the kernel, with every property |
 | `BackingRelease.<Name>_bad.cfg` | The known-bad variants: each must violate its one property |
 | `BackingRelease.<Name>_reach.cfg` | The reachability witnesses: each must violate its `Not<Name>` property, which shows a trace to the target |
 
 Each profile is a TLC configuration of `BackingRelease.tla`. The constant `Bug` selects a
-known-bad variant; `"none"` is the design. Each profile checks each layout of its slices in
+known-bad variant; `"none"` is the design. The constant `Path` selects the path: `"datagram"`
+(acceptance, the retransmit store, and datagram copies) or `"stream"` (the output of a TCP stream
+to an ordered driver, with no retransmit store and one copy of each slice). Each profile checks each layout of its slices in
 backings, because `Init` chooses the layout.
 
 ## What the model contains
@@ -70,6 +73,7 @@ backings, because `Init` chooses the layout.
 | Outputs | Each slice goes out in up to `Copies` datagrams: the first one and each retransmission, each with a new packet number. One datagram is one output. It gathers the next copy of each slice in a set of stored slices, so it can hold views of two backings. `fl` holds the outputs in the kernel |
 | Driver | `k[s][c]`: `none` (not submitted), `ref` (refused), `fly` (accepted, result pending), `zc` (the result came, and a notice follows), `res` (the result was terminal), or `ntc` (the notice came). All copies of one output change together. The driver keeps one view of each backing of each output in the kernel (`dv`) |
 | End | `end`: `none`, or the end of the stream: `cancel`, `deadline`, or `close` |
+| Stream | On the stream path, `ad` is the first slice that the driver has not admitted. `Admit(j)` makes the slices `ad .. j` one output in the kernel. `wr` is the first slice that the kernel has not accepted, and `AcceptThrough(j)` moves it. The writer keeps its views until that report |
 | Release | The release hook of a backing runs in the step that drops its last view. `rel[b]` counts its runs, and `charge[b]` counts the charges that the budget holds for backing `b`. `xv[b]` counts views of `b` that no holder owns |
 | History | `ev`: the kind of the last step. No action reads it. The acknowledgement property and the witnesses read it |
 
@@ -167,6 +171,8 @@ pool.
 | `Notice(o)` | Terminal-event table: the zero-copy notice releases the backings of its own request | — | A payload region stays owned until the zero-copy notice of each datagram that carried it | `Notice(g)` |
 | `PeerAck(s, c)` | Datagram Form: acknowledgements name packet numbers; an acknowledgement of a number that the sender never sent shows a faulty peer | `AckError::Duplicate` and `AckError::Unknown`: the acknowledgement refuses and changes no state | RFC 9002 acknowledgement processing; the end of a range's retention at its acknowledgement | — |
 | `End(why)` | Backing and Completion Ownership: cancellation, a dropped future, close, and a request deadline prove no release; final completion releases the remaining ownership | `Progress::Terminal`, and the errors of `Kind::Cancelled` and `Kind::Deadline`. The host keeps each `Output` until its terminal event | Reset, the end of the parent, and the integrity outcome | `CloseDone`, and `EndTask` for a close at shutdown |
+| `Admit(j)` | TCP sends on rsasync (N118): an ordered driver takes consecutive outputs before the kernel accepts a byte; admission releases no capacity and counts no delivery | `Outbound::admit(id)`: the driver owns the whole offered region, and the queue keeps its view until the kernel accepts it. Path `stream` only | — | — |
+| `AcceptThrough(j)` | TCP sends on rsasync (N118): one cumulative report of the kernel releases only the accepted prefix, also inside a later output; a repeated report adds no bytes, and a report past the admitted bytes changes no state | `Outbound::accept_through(end)`: the queue retires each region that the prefix covers, and keeps a view of the suffix of the region in which it ends. `AckError::TooLarge` for a report past the admitted bytes. Path `stream` only | — | — |
 
 ## Properties
 
@@ -196,6 +202,11 @@ the acknowledgement of the other. These two bounds are argued, not proved, so ea
 profile with that bound raised by one. `Slices3` checks the five layouts of three slices, and
 `Copies3` the two layouts of two slices.
 
+The stream path has one copy of each slice, because the kernel, not the protocol, sends a TCP
+byte again. Two slices give an admitted output of two backings and a report that ends inside it.
+`StreamSlices3` raises the slices by one: two admitted outputs, and a report that ends inside the
+second.
+
 The faults and free choices: the protocol accepts any prefix, gathers any set of stored slices
 in one datagram, declares any submitted copy lost, and sends its next copy. The driver accepts
 each output, and it can refuse each output that has a first submission of a copy. The kernel
@@ -219,6 +230,7 @@ property, at the declared bounds.
 | `DoubleRelease_bad` | A close runs the release hook again for each backing that no view holds | `ReleaseAtMostOnce` |
 | `UnknownAck_bad` | An acknowledgement of a number that the sender never sent ends the store's retention of its slice | `AckKeepsOwnership` |
 | `GatherOneView_bad` | The driver keeps a view of the backing of the first slice of an output only. So the other backing of a gathered output is released while the kernel reads it | `AliveWhileHeld` |
+| `AdmitAccepts_bad` | On the stream path, the admission of an output drops the writer's views of its slices, as if the kernel had accepted them. So a backing is released at the result of the driver while the kernel has not reported its bytes | `AliveWhileHeld` |
 | `SpanRelease_bad` | A partial acceptance that covers the first region of the output, the run of slices of one backing, drops each view of the writer. So the next backing is released while the protocol has not accepted its bytes | `AliveWhileHeld` |
 
 `SpanRelease_bad` stays for its own defect: a release of the next backing at a partial acceptance
@@ -244,6 +256,7 @@ Each witness profile must reach its target at the declared bounds.
 | `RefusedRelease_reach` | A backing is released while a refused copy of its slice was never sent | Refusal, then the end of the stream |
 | `SuffixLater_reach` | The protocol accepts the last slice after the peer acknowledged the first slice | Partial acceptance keeps the suffix for a later acceptance |
 | `GatherWait_reach` | An output that gathers two backings waits for its notice, and no other holder keeps either backing | The kernel use of one output keeps both backings |
+| `AcceptInsideOutput_reach` | On the stream path, the kernel accepts a prefix that ends inside an output that the driver still holds | The cumulative report inside a later output |
 | `SplitRelease_reach` | One backing is released while the writer still holds the next backing | Partial acceptance at the end of a backing, and the release of backing 1 at its own last obligation while backing 2 is held |
 
 No submission follows the end of the stream, so a release at a notice after an end shows that
@@ -291,50 +304,43 @@ The shortest counterexamples, as actions and observations, with the layout of ea
 
 ## Evidence record
 
-Each profile ran one time, at the model digest
-`sha256:b55e2778a85da14e3d2fff6205e4a61270c49d7b6e9c0fb4350fe29adefd7a74` (25 files) that the
-command printed. The tools were temurin-jre `21.0.13+9`, tla2tools
-`1.8.0+bc1b506bdcad`, and Apalache `0.62.4`. TLC ran each profile with `-workers auto`.
+Each profile ran one time on this Mac on 2026-11-28, at the model digest
+`sha256:8b757a92e0e1605929a912e03a2bd52a886b900438c7636e9455cc9832dbc1d6` (29 files) that the
+command printed (N121). Only this README changed after the run, and the source copy of each
+profile equals the current module and its configuration. The tools were temurin-jre
+`21.0.13.1+2`, tla2tools `1.8.0+bc1b506bdcad`, and Apalache `0.63.0`. TLC ran each profile with
+`-workers auto` and the default memory settings.
 
 ```sh
-cargo xtask model backing-release/<profile>
+cargo xtask model backing-release
 ```
 
-Two hosts ran the profiles:
+The host: macOS 27.2.1, Darwin 27.2.0 arm64, MacBookPro18,3, 10 CPUs, 16 GiB. Another session
+ran a test suite on the Mac during part of the run, so the times are functional evidence only.
 
-- This Mac, on 2026-11-16: macOS 27.2.1 (26B131), Darwin 27.2.0 arm64, MacBookPro18,3, 10 CPUs,
-  16 GiB. TLC used the default memory settings. Other sessions loaded the Mac to a load average
-  of 47 to 60, so its times are functional evidence only.
-- EC2 `aws-linux-arm64-debian12`, from 2026-11-17T03:17:03Z to 03:22:51Z: c8g.4xlarge
-  (`ami-06bcda7571e75165c`), 16 vCPUs, 32 GiB, Debian 12, Linux 6.1.0-54-cloud-arm64. The host
-  was created for dev-machine run `20261117T031314Z-81397` and deleted after it. TLC used
-  `--tlc-heap-mib=20480 --tlc-fp-mib=4096` and a cap of 3,600 seconds.
+| Profile | Verdict | Distinct states | Depth | Time |
+| --- | --- | ---: | ---: | ---: |
+| `BackingRelease.cfg` | ok: complete, 0 states left on the queue | 107,482 | 16 | 2.23 s |
+| `BackingRelease.Copies3.cfg` | ok: complete, 0 states left on the queue | 2,760,450 | 21 | 154.22 s |
+| `BackingRelease.Slices3.cfg` | ok: complete, 0 states left on the queue | 25,161,615 | 21 | 746.46 s |
+| `BackingRelease.Stream.cfg` | ok: complete, 0 states left on the queue | 3,986 | 11 | 0.80 s |
+| `BackingRelease.StreamSlices3.cfg` | ok: complete, 0 states left on the queue | 68,120 | 13 | 1.76 s |
 
-| Profile | Host | Verdict | Distinct states | Depth | Time |
-| --- | --- | --- | ---: | ---: | ---: |
-| `BackingRelease.cfg` | this Mac | ok: complete, 0 states left on the queue | 107,482 | 16 | 13.37 s |
-| `BackingRelease.Copies3.cfg` | this Mac | ok: complete, 0 states left on the queue | 2,760,450 | 21 | 243.66 s |
-| `BackingRelease.Slices3.cfg` | EC2 | ok: complete, 0 states left on the queue | 25,161,615 | 22 | 335.02 s |
+The datagram profiles found the same distinct states as the record of N014 (`b55e2778`, on
+2026-11-16 and 2026-11-17), so the stream path left the datagram path unchanged. The depth of
+`Slices3` was 22 in that record, on 16 workers. TLC reports the depth of a search with several
+workers only approximately, and the distinct states are equal.
 
-Each known-bad profile checks one property, and on this Mac it violated that property, in 1.45
-to 5.89 seconds:
+Each known-bad profile checks one property, and it violated that property, in 0.45 to 1.03
+seconds:
 
-- `AliveWhileHeld`: `ReleaseAtAck_bad`, `DeadlineRelease_bad`, `GatherOneView_bad`, and
-  `SpanRelease_bad`.
+- `AliveWhileHeld`: `ReleaseAtAck_bad`, `DeadlineRelease_bad`, `GatherOneView_bad`,
+  `SpanRelease_bad`, and `AdmitAccepts_bad`.
 - `SuffixKept`: `WholeRelease_bad`.
 - `ChargedOnce`: `ChargePerCopy_bad`.
 - `ReleasedAfterLast`: `RefusalLeak_bad`.
 - `ReleaseAtMostOnce`: `DoubleRelease_bad`.
 - `AckKeepsOwnership`: `UnknownAck_bad`.
 
-Each of the twelve witnesses reached its target on this Mac, in 1.74 to 15.74 seconds.
-A first run of `Slices3` on this Mac stopped after its 10-minute sample, at 7,191,954 distinct
-states with work on the queue, because it could not finish within its cap there. It is not
-evidence.
-
-The EC2 run reported exit, collection, and teardown 0, and `dev-machine status rsnetwork
-aws-linux-arm64-debian12` then showed no AWS instance or EBS volume. The archive
-`~/.local/state/model-evidence/rsnetwork/N014/20261116-backing-release-evidence.tar.gz` (SHA-256
-`68c186be4e71956852907acc7a5809c01f88e4fd144eed7f9538a6e54b2e3994`) keeps the output, source
-copy, and traces of each profile, and the remote run record. This is a complete bounded model
-result under the assumptions and reductions above. It proves no Rust code.
+Each of the thirteen witnesses reached its target, in 0.50 to 1.71 seconds. This is a complete
+bounded model result under the assumptions and reductions above. It proves no Rust code.
