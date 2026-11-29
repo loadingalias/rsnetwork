@@ -16,6 +16,7 @@
 
 use core::net::SocketAddr;
 use core::ops::Range;
+use core::time::Duration;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -60,6 +61,23 @@ const EXCHANGES: [(&[u8], &[u8]); 3] = [
 /// The number of connections that each client run makes: `curl`, then each fixed request.
 const CONNECTIONS: usize = 1 + EXCHANGES.len();
 
+const PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Sends one fixed request and reads its response, including the end of the stream.
+fn exchange(address: SocketAddr, request: &[u8], response_len: usize) -> Vec<u8> {
+    let mut stream = TcpStream::connect_timeout(&address, PEER_TIMEOUT).expect("the peer connects");
+    stream.set_write_timeout(Some(PEER_TIMEOUT)).unwrap();
+    stream.set_read_timeout(Some(PEER_TIMEOUT)).unwrap();
+    stream.write_all(request).expect("the peer sends its request");
+    let mut response = vec![0; response_len];
+    stream
+        .read_exact(&mut response)
+        .expect("the peer receives the full response");
+    let count = stream.read(&mut [0]).expect("the peer receives EOF after the response");
+    assert_eq!(count, 0, "the server sent bytes after the expected response");
+    response
+}
+
 /// Runs each client against the server at `address`, and gives each response.
 fn clients(address: SocketAddr) -> Vec<Vec<u8>> {
     let curl = Command::new("curl")
@@ -69,12 +87,8 @@ fn clients(address: SocketAddr) -> Vec<Vec<u8>> {
         .expect("the host has `curl`");
     assert!(curl.status.success(), "curl: {}", String::from_utf8_lossy(&curl.stderr));
     let mut responses = vec![curl.stdout];
-    for (request, _) in EXCHANGES {
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.write_all(request).unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).unwrap();
-        responses.push(response);
+    for (request, expected) in EXCHANGES {
+        responses.push(exchange(address, request, expected.len()));
     }
     responses
 }
@@ -205,16 +219,16 @@ mod uring {
     use core::ops::Range;
     use core::pin::Pin;
     use core::task::{Context, Poll, Waker};
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpStream as StdStream;
     use std::sync::mpsc;
     use std::thread;
 
     use rsasync::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
     use rsasync::capacity::Budget;
-    use rsasync::driver::{Config, Driver, TcpListener, TcpOptions, TcpStream};
+    use rsasync::driver::{Backend, Config, Driver, TcpListener, TcpOptions, TcpStream};
 
-    use super::{CONNECTIONS, EXCHANGES, LIMITS, RequestParser, allocations, clients, expected, respond};
+    use super::{
+        CONNECTIONS, EXCHANGES, LIMITS, PEER_TIMEOUT, RequestParser, allocations, clients, exchange, expected, respond,
+    };
 
     /// Turns the driver and polls `future` on this thread until it gives its output, as the
     /// driver-only guide of rsasync shows.
@@ -296,7 +310,8 @@ mod uring {
         let (received, count) = allocations(|| Lease::from(received));
         assert_eq!(count, 0);
         reply(driver, &mut stream, out, received, body);
-        driver.close(stream).unwrap();
+        let close = driver.close(stream).unwrap();
+        drive(driver, close).unwrap();
     }
 
     /// The driver serves `curl` and each fixed request with the expected bytes. Each request
@@ -304,7 +319,7 @@ mod uring {
     /// buffer that the serializer wrote, with no allocation, copy, or conversion between them.
     #[test]
     fn the_io_uring_driver_serves_curl_and_each_request_with_no_copy_at_either_boundary() {
-        let mut driver = Driver::new(Config::new()).unwrap();
+        let mut driver = Driver::new(Config::new().backend(Backend::IoUring)).unwrap();
         let mut listener = listen(&mut driver);
         let address = listener.local_addr();
         let client = thread::spawn(move || clients(address));
@@ -321,20 +336,17 @@ mod uring {
     /// one slot, and the next request arrives in the same slot.
     #[test]
     fn a_kernel_selected_buffer_is_parsed_in_place_and_returns_to_its_ring_after_its_last_view_drops_elsewhere() {
-        let mut driver = Driver::new(Config::new()).unwrap();
+        let mut driver = Driver::new(Config::new().backend(Backend::IoUring)).unwrap();
         driver.provide(pool(1)).unwrap();
         let mut listener = listen(&mut driver);
         let address = listener.local_addr();
         let (next, wait) = mpsc::channel::<()>();
         let client = thread::spawn(move || {
             let mut responses = Vec::new();
-            for (request, _) in &EXCHANGES[..2] {
-                wait.recv().unwrap();
-                let mut stream = StdStream::connect(address).unwrap();
-                stream.write_all(request).unwrap();
-                let mut response = Vec::new();
-                stream.read_to_end(&mut response).unwrap();
-                responses.push(response);
+            for (request, expected) in &EXCHANGES[..2] {
+                wait.recv_timeout(PEER_TIMEOUT)
+                    .expect("the driver requests the next connection");
+                responses.push(exchange(address, request, expected.len()));
             }
             responses
         });
@@ -358,7 +370,8 @@ mod uring {
             let received = Lease::from(received);
             let last = received.view(..).unwrap();
             reply(&mut driver, &mut stream, out, received, body);
-            driver.close(stream).unwrap();
+            let close = driver.close(stream).unwrap();
+            drive(&mut driver, close).unwrap();
             thread::spawn(move || drop(last)).join().unwrap();
         }
         let fixed: Vec<Vec<u8>> = EXCHANGES[..2].iter().map(|(_, response)| response.to_vec()).collect();

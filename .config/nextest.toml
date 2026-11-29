@@ -9,6 +9,11 @@ success-output = "never"
 failure-output = "immediate-final"
 fail-fast = true
 
+# Bound the whole exchange, including driver waits and thread joins.
+[[profile.default.overrides]]
+filter = 'binary(cross_boundary)'
+slow-timeout = { period = "10s", terminate-after = 3 }
+
 # The CI gate: the same test semantics, reporting every failure.
 [profile.ci]
 inherits = "default"
