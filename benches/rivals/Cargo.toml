@@ -1,0 +1,52 @@
+[package]
+name = "rsnetwork-rivals"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# A workspace of its own, as `fuzz/` is: the rivals and their build closure never enter the lock
+# file of rsnetwork, and no library depends on this package. `run.py` fetches the rival sources.
+[workspace]
+members = [".", "h2"]
+
+# The program has no tests. Built as a test or a Cargo benchmark, the `#[path]` module of
+# rsnetwork's Huffman codec would look for its test module beside this program.
+[[bin]]
+name = "rsnetwork-rivals"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Counts the bytes that each codec holds after a pass, through each allocation call of the program.
+# `run.py` uses this build for the byte counts only: the counting calls stay out of the timed build.
+[features]
+count = []
+
+[dependencies]
+rsnetwork = { path = "../..", default-features = false }
+rstypes = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# The Rust HTTP/2 baseline.
+rivals-h2 = { path = "h2" }
+bytes = "=1.12.2"
+
+[build-dependencies]
+# The version of the lock file of rsnetwork.
+cc = "=1.11.2"
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+default = { level = "deny", priority = -1 }
+
+# rsnetwork ships with overflow checks, so it is measured with them. The rivals keep their own
+# fastest settings: C has no such checks, and h2 has the Cargo default.
+[profile.release]
+overflow-checks = true
+debug = "line-tables-only"
+
+[profile.release.package.rivals-h2]
+overflow-checks = false

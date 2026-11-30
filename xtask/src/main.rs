@@ -201,15 +201,24 @@ impl Repo {
         self.tool("cargo", args)
     }
 
-    /// `rustfmt` with the root `rustfmt.toml` on the sources of `fuzz/`: the
-    /// harness and each target. `fuzz/` is a workspace of its own, so
-    /// `cargo fmt --all` does not reach it. `rustfmt` on the files resolves no
-    /// dependency of the fuzz workspace.
-    fn fuzz_fmt(&self, args: &[&str]) -> Result<Command, Failure> {
+    /// `rustfmt` with the root `rustfmt.toml` on the sources of `fuzz/` (the
+    /// harness and each target) and of `benches/rivals/`. Each is a workspace of
+    /// its own, so `cargo fmt --all` does not reach it. `rustfmt` on the files
+    /// resolves no dependency of these workspaces. `skip_children` keeps it out
+    /// of each `#[path]` module: `cargo fmt --all` formats the modules of this
+    /// workspace, and the rival sources in `benches/rivals/target/` are not ours.
+    fn own_workspaces_fmt(&self, args: &[&str]) -> Result<Command, Failure> {
         let targets = self.root.join("fuzz/fuzz_targets");
         let unreadable =
             |error: io::Error| Failure::new(format!("fmt fuzz: cannot read {}: {error}", targets.display()));
-        let mut files = vec![self.root.join("fuzz/src/lib.rs")];
+        let mut files = [
+            "fuzz/src/lib.rs",
+            "benches/rivals/build.rs",
+            "benches/rivals/src/main.rs",
+            "benches/rivals/h2/src/lib.rs",
+        ]
+        .map(|file| self.root.join(file))
+        .to_vec();
         for entry in fs::read_dir(&targets).map_err(unreadable)? {
             let path = entry.map_err(unreadable)?.path();
             if path.extension() == Some(OsStr::new("rs")) {
@@ -217,7 +226,10 @@ impl Repo {
             }
         }
         files.sort();
-        let mut command = self.tool("rustfmt", &["--config-path", "rustfmt.toml"]);
+        let mut command = self.tool(
+            "rustfmt",
+            &["--config-path", "rustfmt.toml", "--config", "skip_children=true"],
+        );
         command.args(args).args(files);
         Ok(command)
     }
@@ -243,7 +255,7 @@ impl Repo {
     }
 
     /// Applies the machine-applicable Clippy fixes, then formats the code and the
-    /// sources of `fuzz/`.
+    /// sources of `fuzz/` and `benches/rivals/`.
     /// `clippy --fix` reports each lint that it cannot fix as a warning and
     /// still succeeds. Thus a last pass that changes nothing fails on them.
     fn fix(&self, args: &[String]) -> Result<(), Failure> {
@@ -261,7 +273,7 @@ impl Repo {
             .args(&scope),
         )?;
         step("fmt", &mut self.cargo(&["fmt", "--all"]))?;
-        step("fmt fuzz", &mut self.fuzz_fmt(&[])?)?;
+        step("fmt fuzz and rivals", &mut self.own_workspaces_fmt(&[])?)?;
         step(
             "clippy",
             self.cargo(&["clippy", "--locked", "--all-targets", "--quiet"])
@@ -275,7 +287,10 @@ impl Repo {
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
         step("fmt --check", &mut self.cargo(&["fmt", "--all", "--check"]))?;
-        step("fmt --check fuzz", &mut self.fuzz_fmt(&["--check"])?)?;
+        step(
+            "fmt --check fuzz and rivals",
+            &mut self.own_workspaces_fmt(&["--check"])?,
+        )?;
         step(
             "clippy",
             self.cargo(&["clippy", "--locked", "--all-targets", "--quiet"])
