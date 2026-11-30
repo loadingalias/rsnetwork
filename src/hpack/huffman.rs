@@ -583,6 +583,34 @@ const fn join(first: u64, second: u64) -> u64 {
     first | second.wrapping_shr(len(first))
 }
 
+cfg_select! {
+    target_arch = "x86_64" => {
+        /// `value`, which the compiler cannot see through. For x86_64 with AVX-512, LLVM makes
+        /// the 8 table loads of a group one gather (`vpgatherqq`) and then extracts each lane: on
+        /// Zen 5, the encoder then took 1.7 times the time of 8 scalar loads. An empty assembly
+        /// block keeps each load scalar, and adds no instruction.
+        #[inline(always)]
+        #[expect(
+            unsafe_code,
+            reason = "the assembly block is empty: it reads and writes no memory, changes no flag, and keeps the value"
+        )]
+        fn opaque(mut value: u64) -> u64 {
+            // SAFETY: the block holds only a comment, so it keeps `value` and changes nothing else.
+            unsafe {
+                core::arch::asm!("/* {0} */", inout(reg) value, options(pure, nomem, nostack, preserves_flags));
+            }
+            value
+        }
+    }
+    _ => {
+        /// `value`: no other target makes the loads of a group one gather.
+        #[inline(always)]
+        const fn opaque(value: u64) -> u64 {
+            value
+        }
+    }
+}
+
 /// The length of the code of an entry, or of a sum of entries: its low 8 bits.
 const fn len(entry: u64) -> u32 {
     (entry & 0xff) as u32
@@ -609,7 +637,7 @@ pub(crate) fn encode(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limi
         && let Some((group, after)) = rest.split_first_chunk::<GROUP>()
     {
         rest = after;
-        let [a, b, c, d, e, f, g, h] = group.map(entry);
+        let [a, b, c, d, e, f, g, h] = group.map(|byte| opaque(entry(byte)));
         // The low 8 bits of a sum of entries are the sum of their lengths: at most 8 × 30.
         let (ab, cd, ef, gh) = (
             a.wrapping_add(b),
