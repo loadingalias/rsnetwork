@@ -5,7 +5,7 @@ use core::fmt;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
-use super::index::{self, Entries, Entry, FOLDED, Keys};
+use super::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
 use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table};
 use super::{Case, EncodeError, FieldLine, integer, sensitive, string};
 use crate::drive::{Error, Kind};
@@ -162,12 +162,13 @@ impl Encoder {
         // A sender often sends the lines of the last block again in the same order. Each entry of
         // the prediction was for a line neither marked nor sensitive, and the rule depends only on
         // its name and value. A name with an uppercase letter misses the prediction.
+        let predicted = self.entries.predicted(&self.table, index);
         if !line.never_indexed {
-            match self.entries.predicted(&self.table, index) {
-                Some(Entry::Static(entry)) if index::is(STATIC[entry], line.name, line.value) => {
+            match predicted {
+                Some(Prediction::Line(Entry::Static(entry))) if index::is(STATIC[entry], line.name, line.value) => {
                     return integer::write(entry as u64 + 1, 7, 0x80, out);
                 }
-                Some(Entry::Dynamic(position))
+                Some(Prediction::Line(Entry::Dynamic(position)))
                     if self
                         .table
                         .get(position)
@@ -179,31 +180,65 @@ impl Encoder {
                 _ => {}
             }
         }
-        self.miss(index, line, lower, out)
+        // A line with the name of its prediction, but another value, needs no search of its name.
+        let known = match predicted {
+            Some(Prediction::Name(Entry::Static(entry)) | Prediction::Line(Entry::Static(entry))) => {
+                STATIC_INDEX.named(entry, line.name).map(Entry::Static)
+            }
+            Some(Prediction::Name(Entry::Dynamic(position))) => self
+                .table
+                .get(position)
+                .is_some_and(|(name, _)| name.is(line.name))
+                .then_some(Entry::Dynamic(position)),
+            _ => None,
+        };
+        self.miss(index, line, known, lower, out)
     }
 
     /// Writes line `index`, which the prediction missed, as [`line`](Self::line) does. Out of line,
     /// so that the lines that the prediction finds stay in the loop of the lines.
     #[inline(never)]
-    fn miss(&mut self, index: usize, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> usize {
-        let (len, entry) = self.search(line, lower, out);
-        self.entries.predict(index, entry);
+    fn miss(
+        &mut self,
+        index: usize,
+        line: FieldLine<'_>,
+        known: Option<Entry>,
+        lower: &mut [u8; FOLDED],
+        out: &mut [u8],
+    ) -> usize {
+        let (len, found) = self.search(line, known, lower, out);
+        self.entries.predict(index, found);
         len
     }
 
-    /// Writes `line` at the start of `out`. Gives its length, and the position of the entry of the
-    /// dynamic table that it indexed or inserted.
-    fn search(&mut self, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> (usize, Option<Entry>) {
-        let Some(name) = index::lower(line.name, lower) else {
-            return (self.scan(line, out), None);
+    /// Writes `line` at the start of `out`. `known` is the first static entry with its name, or the
+    /// newest entry of the dynamic table with it, when the prediction gave it. Gives its length,
+    /// and the entry that it indexed or inserted, or the entry of its name.
+    fn search(
+        &mut self,
+        line: FieldLine<'_>,
+        known: Option<Entry>,
+        lower: &mut [u8; FOLDED],
+        out: &mut [u8],
+    ) -> (usize, Option<Prediction>) {
+        // The name of an entry is in lowercase. The name of an entry of the dynamic table that a
+        // literal named is not a static name.
+        let (name, first) = match known {
+            Some(Entry::Static(first)) => (line.name, Some(first)),
+            Some(Entry::Dynamic(_)) => (line.name, None),
+            None => {
+                let Some(name) = index::lower(line.name, lower) else {
+                    return (self.scan(line, out), None);
+                };
+                (name, STATIC_INDEX.name(name))
+            }
         };
         let value = line.value;
         let never_indexed = line.never_indexed || sensitive(name, value);
-        let first = STATIC_INDEX.name(name);
         if !never_indexed && let Some(entry) = first.and_then(|first| STATIC_INDEX.value(first, value)) {
             return (
                 integer::write(entry as u64 + 1, 7, 0x80, out),
-                Some(Entry::Static(entry)),
+                Some(Prediction::Line(Entry::Static(entry))),
             );
         }
         // The dynamic table holds no entry larger than its maximum size.
@@ -219,20 +254,31 @@ impl Encoder {
             self.entries.hit(keys);
             return (
                 integer::write(dynamic(position) as u64, 7, 0x80, out),
-                Some(Entry::Dynamic(position)),
+                Some(Prediction::Line(Entry::Dynamic(position))),
             );
         }
         let insert = insert && keys.is_some_and(|keys| self.entries.admit(keys));
-        let named = first.map(|first| first + 1).or_else(|| {
-            let keys = keys?;
-            self.entries.name(&self.table, keys, |n| n.is(name)).map(dynamic)
-        });
+        // The newest entry of the dynamic table with a name that is not static.
+        let entry = match (first, known) {
+            (Some(_), _) => None,
+            (None, Some(Entry::Dynamic(position))) => Some(position),
+            (None, _) => keys.and_then(|keys| self.entries.name(&self.table, keys, |n| n.is(name))),
+        };
+        let named = first.map(|first| first + 1).or_else(|| entry.map(dynamic));
         let len = literal(named, name, Case::Same, value, insert, never_indexed, out);
         if insert {
             self.table.insert(name, value);
             self.entries.insert(&self.table, keys);
         }
-        (len, insert.then_some(Entry::Dynamic(0)))
+        let found = if insert {
+            Some(Prediction::Line(Entry::Dynamic(0)))
+        } else {
+            first
+                .map(Entry::Static)
+                .or_else(|| entry.map(Entry::Dynamic))
+                .map(Prediction::Name)
+        };
+        (len, found)
     }
 
     /// Writes `line`, whose name has an uppercase letter and is too long to fold on the stack, at

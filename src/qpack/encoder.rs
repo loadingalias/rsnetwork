@@ -10,7 +10,7 @@ use rstypes::capacity::{Budget, Permit};
 use super::table::{Dynamic, STATIC, STATIC_INDEX};
 use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys};
+use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
 use crate::hpack::table::{OVERHEAD, Table};
 use crate::hpack::{Case, integer, sensitive, string};
 
@@ -313,12 +313,13 @@ impl Encoder {
         // the prediction was for a line neither marked nor sensitive, and the rule depends only on
         // its name and value.
         let ring = &self.table.ring;
+        let predicted = self.entries.predicted(ring, index);
         if !line.never_indexed {
-            match self.entries.predicted(ring, index) {
-                Some(Entry::Static(entry)) if index::is(STATIC[entry], line.name, line.value) => {
+            match predicted {
+                Some(Prediction::Line(Entry::Static(entry))) if index::is(STATIC[entry], line.name, line.value) => {
                     return integer::write(entry as u64, 6, 0xc0, out);
                 }
-                Some(Entry::Dynamic(position))
+                Some(Prediction::Line(Entry::Dynamic(position)))
                     if let absolute = self.table.inserted - 1 - position as u64
                         && absolute < encode.below
                         && ring
@@ -331,42 +332,64 @@ impl Encoder {
                 _ => {}
             }
         }
-        self.miss(index, line, encode, lower, out, instructions)
+        // A line with the static name of its prediction, but another value, needs no search of
+        // its name.
+        let known = match predicted {
+            Some(Prediction::Name(Entry::Static(entry)) | Prediction::Line(Entry::Static(entry))) => {
+                STATIC_INDEX.named(entry, line.name)
+            }
+            _ => None,
+        };
+        self.miss(index, line, known, encode, lower, out, instructions)
     }
 
     /// Writes line `index`, which the prediction missed, as [`line`](Self::line) does. Out of line,
     /// so that the lines that the prediction finds stay in the loop of the lines.
     #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`line` calls it with its own state, out of line"
+    )]
     fn miss<C: BufferMut>(
         &mut self,
         index: usize,
         line: FieldLine<'_>,
+        known: Option<usize>,
         encode: &mut Encode,
         lower: &mut [u8; FOLDED],
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
     ) -> usize {
-        let (len, entry) = self.search(line, encode, lower, out, instructions);
-        self.entries.predict(index, entry);
+        let (len, found) = self.search(line, known, encode, lower, out, instructions);
+        self.entries.predict(index, found);
         len
     }
 
-    /// Writes `line` as [`line`](Self::line) does. Gives its length, and the position of the entry
-    /// of the dynamic table that it names or inserted.
+    /// Writes `line` as [`line`](Self::line) does. `known` is the first static entry with its name,
+    /// when the prediction gave it. Gives its length, and the entry of the dynamic table that it
+    /// names or inserted, or the static entry that it indexed or of its name.
     fn search<C: BufferMut>(
         &mut self,
         line: FieldLine<'_>,
+        known: Option<usize>,
         encode: &mut Encode,
         lower: &mut [u8; FOLDED],
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
-    ) -> (usize, Option<Entry>) {
-        // Each sensitive name is shorter than a name that does not fold on the stack.
-        let never_indexed =
-            line.never_indexed || index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value));
-        let named_static = STATIC_INDEX.name(line.name);
+    ) -> (usize, Option<Prediction>) {
+        // Each sensitive name is shorter than a name that does not fold on the stack. A static name
+        // is in lowercase.
+        let sensitive = match known {
+            Some(_) => sensitive(line.name, line.value),
+            None => index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value)),
+        };
+        let never_indexed = line.never_indexed || sensitive;
+        let named_static = known.or_else(|| STATIC_INDEX.name(line.name));
         if !never_indexed && let Some(index) = named_static.and_then(|first| STATIC_INDEX.value(first, line.value)) {
-            return (integer::write(index as u64, 6, 0xc0, out), Some(Entry::Static(index)));
+            return (
+                integer::write(index as u64, 6, 0xc0, out),
+                Some(Prediction::Line(Entry::Static(index))),
+            );
         }
         // The dynamic table holds no entry larger than its capacity.
         let size = line
@@ -389,7 +412,7 @@ impl Encoder {
         }
         let entry = named_entry
             .and_then(|index| usize::try_from(self.table.inserted - 1 - index).ok())
-            .map(Entry::Dynamic);
+            .map(|position| Prediction::Line(Entry::Dynamic(position)));
         if let Some(index) = named_entry.filter(|&index| index < encode.below) {
             return (reference(encode, index, out), entry);
         }
@@ -414,7 +437,7 @@ impl Encoder {
         };
         (
             at + string(line.value, Case::Same, 7, 0x00, &mut out[at..]).expect(room),
-            entry,
+            entry.or_else(|| named_static.map(|first| Prediction::Name(Entry::Static(first)))),
         )
     }
 

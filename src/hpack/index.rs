@@ -123,15 +123,19 @@ pub(crate) struct Static<const N: usize> {
     names: [u8; N],
     /// The index of the next entry with the same name, `N` after the last.
     next: [u8; N],
+    /// The first entry with the name of each entry.
+    first: [u8; N],
 }
 
 impl<const N: usize> Static<N> {
     /// Indexes `table`, whose names are in lowercase.
     #[expect(clippy::cast_possible_truncation, reason = "the assertion keeps each index in a u8")]
     pub(crate) const fn new(table: &'static [(&'static [u8], &'static [u8]); N]) -> Self {
-        // `Keys::class` keeps the first entry of a name below 128.
-        assert!(N <= 128);
+        // `Keys::class` keeps the first entry of a name below 128, and `Predicted::fixed` keeps
+        // each index + 1 in 7 bits.
+        assert!(N < 128);
         let mut next = [N as u8; N];
+        let mut first = [0; N];
         let mut names = [0; N];
         let mut ends = [0; NAME_MAX + 1];
         let mut entry = 0;
@@ -143,6 +147,11 @@ impl<const N: usize> Static<N> {
                 later += 1;
             }
             next[entry] = later as u8;
+            let mut earlier = 0;
+            while !equal(table[earlier].0, name) {
+                earlier += 1;
+            }
+            first[entry] = earlier as u8;
             entry += 1;
         }
         let mut count = 0;
@@ -169,7 +178,15 @@ impl<const N: usize> Static<N> {
             ends,
             names,
             next,
+            first,
         }
+    }
+
+    /// The first entry with the name of `entry`, if `name` is that name.
+    pub(crate) fn named(&self, entry: usize, name: &[u8]) -> Option<usize> {
+        let first = usize::from(self.first[entry]);
+        let known = self.table[first].0;
+        (known.len() == name.len() && same(known, name)).then_some(first)
     }
 
     /// The first entry with `name`.
@@ -197,15 +214,32 @@ impl<const N: usize> Static<N> {
     }
 }
 
-/// The entry that a line of the last block indexed or inserted.
+/// The entry that a line of the last block indexed or inserted, or the entry of its name.
 #[derive(Clone, Copy, Default)]
 struct Predicted {
     /// The slot + 1 of an entry of the dynamic table, or 0 for none.
     slot: u16,
     /// The class of the name of the entry of the dynamic table.
     class: u8,
-    /// The index + 1 of an entry of the static table, or 0 for none.
+    /// In the low 7 bits, the index + 1 of an entry of the static table, or 0 for none. Bit 7 is
+    /// [`NAME`].
     fixed: u8,
+}
+
+/// The bit of [`Predicted::fixed`] for an entry that is only an entry with the name of the line,
+/// which was a literal: the first static entry, or the newest entry of the dynamic table.
+const NAME: u8 = 0x80;
+
+/// What a line of the last block found: the entry of its name and value, or only an entry with its
+/// name.
+#[derive(Clone, Copy)]
+pub(crate) enum Prediction {
+    /// The entry of the name and the value of the line.
+    Line(Entry),
+    /// The first static entry with the name of the line, or the newest entry of the dynamic table
+    /// with it. An insertion of an entry of the same class ends a prediction of the dynamic table,
+    /// so the entry stays the newest with its name.
+    Name(Entry),
 }
 
 /// An entry of a table that a line indexed or inserted.
@@ -322,40 +356,51 @@ impl Entries {
         (position < table.len()).then_some(position)
     }
 
-    /// The entry that line `line` of the last block indexed or inserted, if it is live.
+    /// What line `line` of the last block found, if its entry is live.
     #[inline(always)]
-    pub(crate) fn predicted(&self, table: &Table, line: usize) -> Option<Entry> {
+    pub(crate) fn predicted(&self, table: &Table, line: usize) -> Option<Prediction> {
         let predicted = self.predicted.get(line)?;
-        if let Some(entry) = usize::from(predicted.fixed).checked_sub(1) {
-            return Some(Entry::Static(entry));
-        }
-        let slot = usize::from(predicted.slot).checked_sub(1)?;
-        self.live(table, slot).map(Entry::Dynamic)
+        let entry = match usize::from(predicted.fixed & !NAME).checked_sub(1) {
+            Some(entry) => Entry::Static(entry),
+            None => Entry::Dynamic(self.live(table, usize::from(predicted.slot).checked_sub(1)?)?),
+        };
+        Some(if predicted.fixed & NAME != 0 {
+            Prediction::Name(entry)
+        } else {
+            Prediction::Line(entry)
+        })
     }
 
-    /// Keeps the entry at `position`, or none, as the entry of line `line` of this block. It runs
-    /// for each line that the prediction misses, and is inlined there.
+    /// Keeps what line `line` of this block found, or nothing. It runs for each line that the
+    /// prediction misses, and is inlined there.
     #[inline(always)]
     #[expect(
         clippy::cast_possible_truncation,
         reason = "`Entries::sizes` keeps each slot below u16::MAX, and a static table has at most 128 entries"
     )]
-    pub(crate) fn predict(&mut self, line: usize, entry: Option<Entry>) {
+    pub(crate) fn predict(&mut self, line: usize, found: Option<Prediction>) {
         if line >= self.predicted.len() {
             return;
         }
+        let (entry, name) = match found {
+            None => {
+                self.predicted[line] = Predicted::default();
+                return;
+            }
+            Some(Prediction::Line(entry)) => (entry, 0),
+            Some(Prediction::Name(entry)) => (entry, NAME),
+        };
         self.predicted[line] = match entry {
-            None => Predicted::default(),
-            Some(Entry::Static(entry)) => Predicted {
-                fixed: entry as u8 + 1,
+            Entry::Static(entry) => Predicted {
+                fixed: (entry as u8 + 1) | name,
                 ..Predicted::default()
             },
-            Some(Entry::Dynamic(position)) => {
+            Entry::Dynamic(position) => {
                 let slot = self.turn(position);
                 Predicted {
                     slot: slot as u16 + 1,
                     class: self.classes[slot],
-                    fixed: 0,
+                    fixed: name,
                 }
             }
         };
@@ -457,6 +502,16 @@ impl Entries {
         }
         let slot = self.next;
         self.next = if slot + 1 == slots { 0 } else { slot + 1 };
+        // The new entry is the newest with its name: a prediction of a name of its class ends, and
+        // an entry with no keys ends each.
+        for predicted in &mut self.predicted {
+            if predicted.fixed & NAME != 0
+                && predicted.slot != 0
+                && keys.is_none_or(|keys| keys.class == predicted.class)
+            {
+                *predicted = Predicted::default();
+            }
+        }
         let keys = keys.unwrap_or(Keys {
             field: 0,
             name: 0,

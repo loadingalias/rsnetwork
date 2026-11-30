@@ -756,6 +756,32 @@ fn a_name_with_a_new_value_in_each_block_stops_entering_the_table() {
     assert_eq!(kinds, [0x44, 0x44, 0x44, 0x04, 0x04, 0x04, 0x44, 0xbe]);
 }
 
+/// A literal names the newest entry with its name, also when the line at its place in the block
+/// before named an older entry: a later line of that block inserted an entry with the name. An
+/// older entry has a larger index, which can take more bytes (N221).
+#[test]
+fn a_literal_names_the_newest_entry_with_its_name() {
+    let budget = budget();
+    let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
+    let mut decoder = decoder(4096, &budget);
+    // The first 3 values enter the table, and then the name stops entering it. `d` comes again
+    // in the second line of the fifth block, so it enters as the newest entry of the name.
+    let blocks: [&[&[u8]]; 6] = [&[b"a"], &[b"b"], &[b"c"], &[b"d"], &[b"f", b"d"], &[b"g"]];
+    let mut last = Vec::new();
+    for values in blocks {
+        let fields: Vec<_> = values.iter().map(|value| line(b"x-trace", value)).collect();
+        last = encode(&mut encoder, fields.iter().copied());
+        let decoded = decoder.decode(&last).expect("the block decodes");
+        let values: Vec<_> = decoded.lines().map(|line| line.value.to_vec()).collect();
+        assert_eq!(
+            values,
+            fields.iter().map(|line| line.value.to_vec()).collect::<Vec<_>>()
+        );
+    }
+    // A literal with incremental indexing of the name of index 62: the newest dynamic entry.
+    assert_eq!(last[0], 0x7e);
+}
+
 /// A cookie of 20 bytes or more has the entropy of a long value, so the rule indexes it, and the
 /// second block names it with one byte.
 #[test]
