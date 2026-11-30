@@ -1,7 +1,9 @@
 """Fetch, check, and measure the HPACK, QPACK, and Huffman rivals against rsnetwork on this host.
 
 `quick` gives a direction in a few minutes: one pair of processes with short cases. `measure` gives
-the six pairs of the protocol-kernel rule, for the lead claim of a kernel.
+the six pairs of the protocol-kernel rule, for the lead claim of a kernel. `quick --cycles` times
+each case in the CPU cycles of its process, which the load of other processes does not change, so
+it gives a direction on a loaded macOS host.
 """
 
 import argparse
@@ -60,11 +62,12 @@ def fetch():
         print(name, commit[:12], flush=True)
 
 
-def build(count=False):
-    """The timed program, or the program that counts the bytes that each codec holds."""
-    target = HERE / "target" / "count" if count else HERE / "target"
+def build(feature=None):
+    """The timed program; with the feature `count`, the program that counts the bytes that each codec
+    holds; with the feature `cycles`, the program that times in cycles."""
+    target = HERE / "target" / feature if feature else HERE / "target"
     env = dict(os.environ, RUSTUP_AUTO_INSTALL="0", RUSTFLAGS="-Ctarget-cpu=native", CARGO_TARGET_DIR=str(target))
-    command = ["cargo", "build", "--locked", "--release", *(["--features", "count"] if count else [])]
+    command = ["cargo", "build", "--locked", "--release", *(["--features", feature] if feature else [])]
     subprocess.run(command, cwd=HERE, env=env, check=True)
     return target / "release" / "rsnetwork-rivals"
 
@@ -105,17 +108,17 @@ def run(binary, home, first, filter_, cpu, quick=False):
 
 def check(cpu):
     """Each field check and byte count, with no time."""
-    _, notes = run(build(count=True), HERE / "target" / "check", "rsnetwork", "^$", cpu)
+    _, notes = run(build("count"), HERE / "target" / "check", "rsnetwork", "^$", cpu)
     print(*notes, sep="\n", flush=True)
     return notes
 
 
-def quick(filter_, cpu):
+def quick(filter_, cpu, cycles):
     """One pair with short cases, at once: a direction, not a claim."""
-    binary = build()
+    binary = build("cycles" if cycles else None)
     work = HERE / "target" / "quick" / time.strftime("%Y%m%dT%H%M%S")
     pair = [run(binary, work / first, first, filter_, cpu, quick=True) for first in ("rsnetwork", "rivals")]
-    report([[medians_ for medians_, _ in pair]], pair[0][1])
+    report([[medians_ for medians_, _ in pair]], pair[0][1], "cycles" if cycles else "ns")
 
 
 def measure(filter_, cpu):
@@ -147,11 +150,11 @@ def verdict(low):
     return "win" if low > 1.0 else "within 3%" if low >= 0.97 else "loss"
 
 
-def report(pairs, notes):
+def report(pairs, notes, unit="ns"):
     """With six pairs, the ratio, its 95% interval, and the verdict of the rule. With one pair, the
-    ratio and the ratios of its two processes."""
+    ratio and the ratios of its two processes. Each time is in `unit` for each element."""
     gm = lambda xs: math.exp(statistics.mean(math.log(x) for x in xs))
-    print(f"{'case':30} {'rival':8} {'rsnetwork ns':>13} {'rival ns':>11} {'rival/ours':>10}")
+    print(f"{'case':30} {'rival':8} {'rsnetwork ' + unit:>17} {'rival ' + unit:>13} {'rival/ours':>10}")
     for case, rival in sorted({(g, n) for run in pairs[0] for (g, n) in run if n != "rsnetwork"}):
         logs = [statistics.mean(math.log(run[(case, rival)] / run[(case, "rsnetwork")]) for run in pair) for pair in pairs]
         ours = gm([run[(case, "rsnetwork")] for pair in pairs for run in pair])
@@ -164,7 +167,7 @@ def report(pairs, notes):
         else:
             each = sorted(run[(case, rival)] / run[(case, "rsnetwork")] for run in pairs[0])
             tail = f"({each[0]:.3f} to {each[1]:.3f})"
-        print(f"{case:30} {rival:8} {ours:13.2f} {theirs:11.2f} {math.exp(mean):10.3f} {tail}")
+        print(f"{case:30} {rival:8} {ours:17.2f} {theirs:13.2f} {math.exp(mean):10.3f} {tail}")
     metrics = {}
     for line in notes:
         if line.startswith("SKIP"):
@@ -182,13 +185,16 @@ def main():
     parser.add_argument("mode", choices=("fetch", "check", "quick", "measure"))
     parser.add_argument("--filter", default="", help="Criterion case filter (regular expression)")
     parser.add_argument("--cpu", type=int, help="the logical CPU of each process, with taskset (Linux)")
+    parser.add_argument("--cycles", action="store_true", help="quick only: time in CPU cycles of the process (macOS)")
     args = parser.parse_args()
+    if args.cycles and args.mode != "quick":
+        parser.error("--cycles is for quick only")
     if args.mode == "fetch":
         fetch()
     elif args.mode == "check":
         check(args.cpu)
     elif args.mode == "quick":
-        quick(args.filter, args.cpu)
+        quick(args.filter, args.cpu, args.cycles)
     else:
         measure(args.filter, args.cpu)
 

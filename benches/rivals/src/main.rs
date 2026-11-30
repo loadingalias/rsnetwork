@@ -2,7 +2,8 @@
 //! rivals of each kernel (N217, N224). `run.py` fetches the rivals and the corpus, builds this
 //! program, and runs it. `rivals <first>` times rsnetwork and the rivals of each case. `<first>` is
 //! `rsnetwork` or `rivals`: the side that each case times first. With `RIVALS_QUICK` set, each case
-//! has a short warm-up and measurement, for a direction only (N223).
+//! has a short warm-up and measurement, for a direction only (N223). A build with the `cycles`
+//! feature gives each case in CPU cycles of the process, not in nanoseconds.
 //!
 //! Before the times, each decoder gives the fields of the corpus, and nghttp2 or nghttp3 decodes the
 //! output of each encoder to them. The program prints `SKIP <case> <rival>: <cause>` for a rival
@@ -19,6 +20,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(feature = "cycles")]
+use criterion::measurement::{Measurement, ValueFormatter};
 use criterion::{Bencher, Criterion, Throughput};
 use rsnetwork::hpack::{self, Block, FieldLine};
 use rsnetwork::qpack;
@@ -207,6 +210,8 @@ mod c {
         static rv_counting: c_int;
         fn rv_count_start();
         fn rv_count_stop() -> usize;
+        #[cfg(feature = "cycles")]
+        fn rv_cycles() -> u64;
         #[cfg(feature = "count")]
         fn rv_note(p: *mut u8, sign: c_int);
         fn rv_huffman_decode(rival: c_int, src: *const u8, n: usize, dst: *mut u8, cap: usize) -> c_long;
@@ -342,6 +347,13 @@ mod c {
     pub fn count_stop() -> usize {
         // SAFETY: as `count_start`.
         unsafe { rv_count_stop() }
+    }
+
+    /// The CPU cycles of this process so far, or zero where the system gives no count.
+    #[cfg(feature = "cycles")]
+    pub fn cycles() -> u64 {
+        // SAFETY: `rv_cycles` reads the usage of this process and takes no argument.
+        unsafe { rv_cycles() }
     }
 
     /// Counts the block `p` of the system allocator as allocated (`sign` 1) or freed (-1).
@@ -486,12 +498,75 @@ const HPACK_DECODE: [Rival; 2] = [Rival::Bun, Rival::Cursed];
 const HPACK_ENCODE: [Rival; 2] = [Rival::Bun, Rival::Nghttp];
 const QPACK: [Rival; 2] = [Rival::Cursed, Rival::Ls];
 
+/// What each case measures: nanoseconds, or the CPU cycles of the process.
+#[cfg(not(feature = "cycles"))]
+type Measured = criterion::measurement::WallTime;
+#[cfg(feature = "cycles")]
+type Measured = Cycles;
+
+/// The CPU cycles of the process, from `c::cycles`.
+#[cfg(feature = "cycles")]
+struct Cycles;
+
+#[cfg(feature = "cycles")]
+impl Measurement for Cycles {
+    type Intermediate = u64;
+    type Value = u64;
+
+    fn start(&self) -> u64 {
+        c::cycles()
+    }
+
+    fn end(&self, start: u64) -> u64 {
+        c::cycles() - start
+    }
+
+    fn add(&self, a: &u64, b: &u64) -> u64 {
+        a + b
+    }
+
+    fn zero(&self) -> u64 {
+        0
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a count of cycles of one sample is below 2^52"
+    )]
+    fn to_f64(&self, value: &u64) -> f64 {
+        *value as f64
+    }
+
+    fn formatter(&self) -> &dyn ValueFormatter {
+        self
+    }
+}
+
+#[cfg(feature = "cycles")]
+impl ValueFormatter for Cycles {
+    fn scale_values(&self, _typical: f64, _values: &mut [f64]) -> &'static str {
+        "cycles"
+    }
+
+    fn scale_throughputs(&self, _typical: f64, throughput: &Throughput, values: &mut [f64]) -> &'static str {
+        if let Throughput::Elements(n) | Throughput::Bytes(n) | Throughput::BytesDecimal(n) = *throughput {
+            #[expect(clippy::cast_precision_loss, reason = "a count of elements is below 2^52")]
+            values.iter_mut().for_each(|value| *value = n as f64 / *value);
+        }
+        "elements/cycle"
+    }
+
+    fn scale_for_machines(&self, _values: &mut [f64]) -> &'static str {
+        "cycles"
+    }
+}
+
 /// A timed routine of one implementation.
-type Timed<'a> = Box<dyn FnMut(&mut Bencher<'_>) + 'a>;
+type Timed<'a> = Box<dyn FnMut(&mut Bencher<'_, Measured>) + 'a>;
 /// The routine of a rival, or the cause that the rival has no time.
 type Routine<'a> = Result<Timed<'a>, String>;
 
-fn checked<'a>(check: Result<(), String>, routine: impl FnMut(&mut Bencher<'_>) + 'a) -> Routine<'a> {
+fn checked<'a>(check: Result<(), String>, routine: impl FnMut(&mut Bencher<'_, Measured>) + 'a) -> Routine<'a> {
     check.map(|()| Box::new(routine) as Timed<'a>)
 }
 
@@ -577,7 +652,7 @@ fn held_c(case: &str, name: &str, call: impl FnOnce(&mut usize) -> core::ffi::c_
 /// Times rsnetwork and each rival of `case`, with rsnetwork first if `ours_first`, and names each
 /// rival with no time.
 fn group<'a>(
-    c: &mut Criterion,
+    c: &mut Criterion<Measured>,
     case: &str,
     unit: u64,
     ours_first: bool,
@@ -707,7 +782,7 @@ fn nghttp2_decodes(blocks: &[Vec<u8>], set: &Set) -> Result<(), String> {
     same(&sink.fields, &set.fields).map_err(|cause| format!("after nghttp2 decodes them, {cause}"))
 }
 
-fn huffman_cases(c: &mut Criterion, ours_first: bool) {
+fn huffman_cases(c: &mut Criterion<Measured>, ours_first: bool) {
     let octets: Vec<u8> = (0..=255).collect();
     for (name, input) in [
         ("short", b"www.example.com".as_slice()),
@@ -737,7 +812,7 @@ fn huffman_cases(c: &mut Criterion, ours_first: bool) {
     }
 }
 
-fn huffman_decode(c: &mut Criterion, name: &str, input: &[u8], code: &[u8], ours_first: bool) {
+fn huffman_decode(c: &mut Criterion<Measured>, name: &str, input: &[u8], code: &[u8], ours_first: bool) {
     let mut out = Vec::with_capacity(input.len().max(code.len()));
     assert_eq!(huffman::decode(code, &mut out, input.len()), Ok(input.len()));
     assert_eq!(out, input);
@@ -770,7 +845,7 @@ fn huffman_decode(c: &mut Criterion, name: &str, input: &[u8], code: &[u8], ours
 }
 
 fn huffman_encode(
-    c: &mut Criterion,
+    c: &mut Criterion<Measured>,
     name: &str,
     input: &[u8],
     ours_first: bool,
@@ -811,7 +886,7 @@ fn hpack_pass(
     decoder
 }
 
-fn hpack_decode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget) {
+fn hpack_decode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget: &Budget) {
     let case = format!("hpack/decode_{}", set.name);
     let blocks = &records(&format!("hpack_{}", set.name));
     let mut lines = hpack::Lines::new(HPACK, budget).unwrap();
@@ -870,7 +945,7 @@ fn hpack_send(
     }
 }
 
-fn hpack_encode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget) {
+fn hpack_encode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget: &Budget) {
     let case = format!("hpack/encode_{}", set.name);
     let requests = &set.lines();
     let encoder = || hpack::Encoder::new(TABLE, budget).unwrap();
@@ -1042,7 +1117,7 @@ fn qpack_mode(table: usize) -> &'static str {
     if table == 0 { "static" } else { "dynamic" }
 }
 
-fn qpack_decode(c: &mut Criterion, set: &Set, table: usize, ours_first: bool, budget: &Budget) {
+fn qpack_decode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first: bool, budget: &Budget) {
     let mode = qpack_mode(table);
     let case = format!("qpack/decode_{mode}_{}", set.name);
     let wire = records(&format!("qpack_{mode}_{}", set.name));
@@ -1096,7 +1171,7 @@ fn qpack_decode(c: &mut Criterion, set: &Set, table: usize, ours_first: bool, bu
                 c::qpack_decode(id, encoder, sections, None, Some(bytes))
             });
         }
-        let routine = move |b: &mut Bencher<'_>| {
+        let routine = move |b: &mut Bencher<'_, Measured>| {
             b.iter(|| black_box(c::qpack_decode(id, black_box(encoder), black_box(sections), None, None)))
         };
         (rival, checked(check, routine))
@@ -1125,7 +1200,7 @@ fn qpack_send(
     }
 }
 
-fn qpack_encode(c: &mut Criterion, set: &Set, table: usize, ours_first: bool, budget: &Budget) {
+fn qpack_encode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first: bool, budget: &Budget) {
     let case = format!("qpack/encode_{}_{}", qpack_mode(table), set.name);
     let requests = &set.lines();
     let encoder = || {
@@ -1201,7 +1276,7 @@ fn qpack_encode(c: &mut Criterion, set: &Set, table: usize, ours_first: bool, bu
             });
             Ok(())
         });
-        let routine = move |b: &mut Bencher<'_>| {
+        let routine = move |b: &mut Bencher<'_, Measured>| {
             let feedback: Vec<_> = recorded.iter().map(|bytes| c::Blob::new(bytes)).collect();
             b.iter(|| black_box(c::qpack_encode(id, table, black_box(&set.c), &feedback, None, None)))
         };
@@ -1223,7 +1298,13 @@ fn main() {
     } else {
         (Duration::from_secs(1), Duration::from_secs(3), 100)
     };
-    let mut c = Criterion::default()
+    let c = Criterion::default();
+    #[cfg(feature = "cycles")]
+    let c = {
+        assert!(c::cycles() > 0, "this system gives no count of the cycles of a process");
+        c.with_measurement(Cycles)
+    };
+    let mut c = c
         .without_plots()
         .warm_up_time(warm_up)
         .measurement_time(measurement)

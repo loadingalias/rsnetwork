@@ -402,3 +402,17 @@ long rv_check_section(rv_check *c, size_t request, const uint8_t *ins, size_t in
   *fb = c->fb;
   return (long)nghttp3_buf_len(&buf);
 }
+
+/* The CPU cycles of this process so far, for a build with the `cycles` feature (N221). The load of
+ * other processes adds no cycles to them. Zero where the system gives no count. */
+#ifdef __APPLE__
+#include <libproc.h>
+#include <unistd.h>
+uint64_t rv_cycles(void) {
+  struct rusage_info_v4 info;
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&info) != 0) return 0;
+  return info.ri_cycles;
+}
+#else
+uint64_t rv_cycles(void) { return 0; }
+#endif

@@ -21,6 +21,10 @@ bench = false
 # `run.py` uses this build for the byte counts only: the counting calls stay out of the timed build.
 [features]
 count = []
+# Times each case in the CPU cycles of the process, not in nanoseconds (N221), for `run.py quick
+# --cycles`: the load of other processes adds no cycles, so a loaded host still gives a direction.
+# macOS only.
+cycles = []
 
 [dependencies]
 rsnetwork = { path = "../..", default-features = false }
