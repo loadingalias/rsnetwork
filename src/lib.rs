@@ -43,6 +43,8 @@
 #![cfg_attr(feature = "tls", feature(allocator_ext))]
 // The HPACK and QPACK encoders zero the free bytes of a block, and then write it in place.
 #![feature(maybe_uninit_fill)]
+// The AVX-512 Huffman encoder loads and stores its registers with no unsafe code.
+#![cfg_attr(target_arch = "x86_64", feature(portable_simd))]
 
 pub use rstypes::{buffer, capacity, time};
 

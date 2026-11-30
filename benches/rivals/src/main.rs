@@ -11,7 +11,9 @@
 //! in a build with the `count` feature), and `OUTPUT <case> <name> <bytes>` for the bytes that an
 //! encoder writes in its pass.
 
-use core::convert::identity;
+// The AVX-512 Huffman encoder of `huffman` uses portable SIMD.
+#![cfg_attr(target_arch = "x86_64", feature(portable_simd))]
+
 use core::hint::black_box;
 use core::mem::{self, size_of_val};
 use core::num::NonZeroU64;
@@ -804,7 +806,7 @@ fn huffman_cases(c: &mut Criterion<Measured>, ours_first: bool) {
         };
         let mut space = vec![0; 4 * input.len() + 1];
         let limit = space.len();
-        let len = huffman::encode(input, identity, &mut space, limit).unwrap();
+        let len = huffman::encode(input, huffman::Case::Same, &mut space, limit).unwrap();
         let code = &space[..len];
         decodes(code).unwrap_or_else(|cause| panic!("rsnetwork's Huffman code of {name}: {cause}"));
         huffman_decode(c, name, input, code, ours_first);
@@ -854,7 +856,7 @@ fn huffman_encode(
     let room = 4 * input.len() + 8;
     let mut out = vec![0; room];
     let ours: Timed<'_> =
-        Box::new(move |b| b.iter(|| black_box(huffman::encode(black_box(input), identity, &mut out, room))));
+        Box::new(move |b| b.iter(|| black_box(huffman::encode(black_box(input), huffman::Case::Same, &mut out, room))));
     let theirs = HUFFMAN.map(|rival| {
         let id = rival.id();
         let mut space = vec![0; room];

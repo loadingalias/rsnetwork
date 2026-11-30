@@ -1,13 +1,11 @@
-use core::convert::identity;
-
-use super::{CODES, Invalid, decode, encode, encoded_len};
+use super::{CODES, Case, Invalid, decode, encode, encoded_len};
 
 /// The Huffman string of `string`, also when it is longer: a code has at most 30 bits, so the
 /// string has at most 4 bytes for each byte, and 1 for the padding.
 fn encoded(string: &[u8]) -> Vec<u8> {
     let mut code = vec![0; 4 * string.len() + 1];
     let limit = code.len();
-    let len = encode(string, identity, &mut code, limit).expect("the string fits");
+    let len = encode(string, Case::Same, &mut code, limit).expect("the string fits");
     code.truncate(len);
     code
 }
@@ -85,5 +83,74 @@ fn each_byte_value_survives_a_round_trip() {
         let mut out = Vec::new();
         assert_eq!(decode(&code, &mut out, usize::MAX), Ok(string.len()));
         assert_eq!(out, string);
+    }
+}
+
+/// The Huffman string of `string` in `case`, one bit at a time from [`CODES`], with no part of
+/// the encoder.
+fn reference(string: &[u8], case: Case) -> Vec<u8> {
+    let mut bits: Vec<bool> = Vec::new();
+    for &byte in string {
+        let byte = if case == Case::Lower {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        };
+        let (code, len) = CODES[usize::from(byte)];
+        bits.extend((0..len).rev().map(|bit| code >> bit & 1 == 1));
+    }
+    bits.resize(bits.len().next_multiple_of(8), true);
+    bits.chunks(8)
+        .map(|byte| byte.iter().fold(0, |acc, &bit| acc << 1 | u8::from(bit)))
+        .collect()
+}
+
+/// Each encoder, the scalar one and on x86_64 with AVX-512 the vector one, gives the string of
+/// the bit-by-bit code for each length, alphabet, case, limit, and room. Its strings cross the
+/// steps of 64 bytes and the groups of 8, and long codes force the pairs. A vector encoder that
+/// loses the bits of the code before a step, a window, or the last byte fails here.
+#[test]
+fn each_encoder_gives_the_bit_by_bit_string_or_refuses_a_longer_one() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    let text = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/.-_;:=, ";
+    for _ in 0..20_000 {
+        let len = if next(4) == 0 { next(300) } else { next(140) };
+        let alphabet = next(3);
+        let string: Vec<u8> = (0..len)
+            .map(|_| match alphabet {
+                0 => text[next(text.len())],
+                1 => u8::try_from(next(128)).unwrap(),
+                _ => u8::try_from(next(256)).unwrap(),
+            })
+            .collect();
+        let case = if next(2) == 0 { Case::Same } else { Case::Lower };
+        let expected = reference(&string, case);
+        let room = next(expected.len() + 16);
+        let limit = if next(2) == 0 { room } else { next(room + 1) };
+        let want = (expected.len() <= limit).then_some(expected.len());
+        let mut out = vec![0; room];
+        let got = match case {
+            Case::Same => super::scalar(&string, |byte| Case::Same.fold(byte), &mut out, limit),
+            Case::Lower => super::scalar(&string, |byte| Case::Lower.fold(byte), &mut out, limit),
+        };
+        assert_eq!(got, want, "scalar: {string:?} {case:?} room {room} limit {limit}");
+        if let Some(len) = got {
+            assert_eq!(out[..len], expected, "scalar: {string:?} {case:?}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(features) = super::avx512::Features::detect() {
+            let mut out = vec![0; room];
+            let got = features.encode(&string, case, &mut out, limit);
+            assert_eq!(got, want, "AVX-512: {string:?} {case:?} room {room} limit {limit}");
+            if let Some(len) = got {
+                assert_eq!(out[..len], expected, "AVX-512: {string:?} {case:?}");
+            }
+        }
     }
 }

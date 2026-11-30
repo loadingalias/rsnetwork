@@ -569,6 +569,9 @@ pub(crate) fn encoded_len(bytes: impl IntoIterator<Item = u8>) -> usize {
 /// accumulator. Eight codes of 7 bits fill [`JOINED`]: most letters of text have 5 to 7 bits.
 const GROUP: usize = 8;
 
+/// The fewest bytes after the last group that join in the tree of a group.
+const TREE: usize = 4;
+
 /// The most bits of a group that join into one code: with the 7 bits that wait, they fill one
 /// store of 8 bytes.
 const JOINED: u64 = 56;
@@ -616,17 +619,94 @@ const fn len(entry: u64) -> u32 {
     (entry & 0xff) as u32
 }
 
-/// Writes the Huffman string of `bytes`, each byte after `fold`, padded with one bits to a byte
-/// (RFC 7541, section 5.2), at the start of `out`, if it has at most `limit` bytes. Gives its
-/// length, or `None` for a longer string. The bytes of `out` after the string can change. `limit`
-/// is at most the length of `out`.
+/// The code of the 8 entries of `group`, one after the other, from the most significant bit, and
+/// its length. The code is right only when the length is at most [`JOINED`].
+#[inline(always)]
+fn joined([a, b, c, d, e, f, g, h]: [u64; GROUP]) -> (u64, u32) {
+    // The low 8 bits of a sum of entries are the sum of their lengths: at most 8 × 30.
+    let (ab, cd, ef, gh) = (
+        a.wrapping_add(b),
+        c.wrapping_add(d),
+        e.wrapping_add(f),
+        g.wrapping_add(h),
+    );
+    let (abcd, efgh) = (ab.wrapping_add(cd), ef.wrapping_add(gh));
+    let left = join(a, b) | join(c, d).wrapping_shr(len(ab));
+    let right = join(e, f) | join(g, h).wrapping_shr(len(ef));
+    (
+        (left | right.wrapping_shr(len(abcd))) & !0xff,
+        len(abcd.wrapping_add(efgh)),
+    )
+}
+
+/// The bytes of `bytes`, fewer than 8, from the low byte of a word, with no read past them.
+fn word(bytes: &[u8]) -> u64 {
+    match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        // Two loads that overlap, unless the string has 8 bytes.
+        (Some(low), Some(high)) => {
+            u64::from(u32::from_le_bytes(*low)) | u64::from(u32::from_le_bytes(*high)) << (8 * (bytes.len() - 4))
+        }
+        _ => bytes.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte)),
+    }
+}
+
+/// The case of the letters of a string literal on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Case {
+    /// The bytes as the caller gives them.
+    Same,
+    /// Each uppercase letter in lowercase.
+    Lower,
+}
+
+impl Case {
+    /// `byte` in this case.
+    const fn fold(self, byte: u8) -> u8 {
+        match self {
+            Self::Same => byte,
+            Self::Lower => byte.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// Writes the Huffman string of `bytes` in `case`, padded with one bits to a byte (RFC 7541,
+/// section 5.2), at the start of `out`, if it has at most `limit` bytes. Gives its length, or
+/// `None` for a longer string. The bytes of `out` after the string can change. `limit` is at most
+/// the length of `out`.
+///
+/// On x86_64 with AVX-512 (VBMI and VBMI2), the vector encoder writes the string. Each other CPU uses
+/// [`scalar`].
+pub(crate) fn encode(bytes: &[u8], case: Case, out: &mut [u8], limit: usize) -> Option<usize> {
+    assert!(limit <= out.len(), "the string can fill its limit");
+    // Each code has at least 5 bits: a string of 1 or 2 bytes never fits in a limit of 1 less.
+    if bytes.len().saturating_mul(5).div_ceil(8) > limit {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= VECTOR
+        && let Some(features) = avx512::Features::detect()
+    {
+        return features.encode(bytes, case, out, limit);
+    }
+    // One loop for each case, with its fold inlined.
+    match case {
+        Case::Same => scalar(bytes, |byte| Case::Same.fold(byte), out, limit),
+        Case::Lower => scalar(bytes, |byte| Case::Lower.fold(byte), out, limit),
+    }
+}
+
+/// The shortest string that the AVX-512 encoder writes. On Zen 5, the scalar encoder was faster up
+/// to 24 bytes, and the vector encoder from 32 bytes.
+#[cfg(target_arch = "x86_64")]
+const VECTOR: usize = 28;
+
+/// [`encode`] with no vector instruction, for the bytes after `fold`.
 ///
 /// The codes of each group of 8 bytes join into one code, which does not wait for the bytes before
 /// it. The joined code goes into a 64-bit accumulator after the bits that wait, and the
 /// accumulator goes out in one store of 8 bytes. Its whole bytes stay in `out`, and the bits of
 /// the last byte wait. The bytes after the last group join into one code in the same way.
-pub(crate) fn encode(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limit: usize) -> Option<usize> {
-    assert!(limit <= out.len(), "the string can fill its limit");
+fn scalar(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limit: usize) -> Option<usize> {
     let entry = |byte: u8| ENCODE[usize::from(fold(byte))];
     let mut bits = Bits { acc: 0, held: 0, at: 0 };
     // A group goes in one store while 8 bytes of `out` stay after the string, and while the string
@@ -637,21 +717,11 @@ pub(crate) fn encode(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limi
         && let Some((group, after)) = rest.split_first_chunk::<GROUP>()
     {
         rest = after;
-        let [a, b, c, d, e, f, g, h] = group.map(|byte| opaque(entry(byte)));
-        // The low 8 bits of a sum of entries are the sum of their lengths: at most 8 × 30.
-        let (ab, cd, ef, gh) = (
-            a.wrapping_add(b),
-            c.wrapping_add(d),
-            e.wrapping_add(f),
-            g.wrapping_add(h),
-        );
-        let (abcd, efgh) = (ab.wrapping_add(cd), ef.wrapping_add(gh));
-        let joined = len(abcd.wrapping_add(efgh));
-        if u64::from(joined) <= JOINED {
-            let left = join(a, b) | join(c, d).wrapping_shr(len(ab));
-            let right = join(e, f) | join(g, h).wrapping_shr(len(ef));
-            let code = (left | right.wrapping_shr(len(abcd))) & !0xff;
-            bits.add(code, joined, out);
+        let group = group.map(|byte| opaque(entry(byte)));
+        let [a, b, c, d, e, f, g, h] = group;
+        let (code, code_len) = joined(group);
+        if u64::from(code_len) <= JOINED {
+            bits.add(code, code_len, out);
         } else if bits.at + 4 * GROUP + 8 <= out.len() {
             // A code of more than 8 bits: two codes go in one store when they fit. A code adds at
             // most 4 whole bytes, so each store of the group fits in `out`.
@@ -670,14 +740,30 @@ pub(crate) fn encode(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limi
             }
         }
     }
-    // The bytes after the last group join into one code when it has at most 56 bits, one code after
-    // the other.
+    // The bytes after the last group join into one code when it has at most 56 bits. From 4 bytes,
+    // they join in the tree of a group, where a place past the end of the string has no code: the
+    // tree loads 8 entries, and was slower than one byte after the other for 1 to 3 bytes.
+    let count = rest.len();
+    if (TREE..GROUP).contains(&count) && bits.at + 8 <= end {
+        let word = match bytes.last_chunk::<GROUP>() {
+            // The last 8 bytes of the string end with these bytes.
+            Some(last) => u64::from_le_bytes(*last) >> (8 * (GROUP - count)),
+            None => word(rest),
+        };
+        let (code, code_len) = joined(core::array::from_fn(|at| {
+            let entry = opaque(entry(word.to_le_bytes()[at]));
+            if at < count { entry } else { 0 }
+        }));
+        if u64::from(code_len) <= JOINED {
+            bits.add(code, code_len, out);
+            rest = &[];
+        }
+    }
     if rest.len() < GROUP && bits.at + 8 <= end {
         // The sum has at most 7 × 30 bits in its low 8 bits.
         let (mut code, mut sum) = (0_u64, 0_u64);
         for &byte in rest {
             let entry = entry(byte);
-            // A shift past 63 bits wraps, and then the code is too long to join, so it is not used.
             code |= (entry & !0xff).wrapping_shr(len(sum));
             sum += entry & 0xff;
         }
@@ -715,11 +801,13 @@ impl Bits {
     /// 8 bytes. `out` holds at least 8 bytes after the bytes of the string.
     #[inline(always)]
     fn add(&mut self, code: u64, len: u32, out: &mut [u8]) {
-        self.acc |= code >> self.held;
+        // `held` is at most 7, and then at most 63: each shift is less than 64, and the wrapping
+        // shifts need no check.
+        self.acc |= code.wrapping_shr(self.held);
         self.held += len;
         out[self.at..self.at + 8].copy_from_slice(&self.acc.to_be_bytes());
         self.at += (self.held / 8) as usize;
-        self.acc <<= self.held & !7;
+        self.acc = self.acc.wrapping_shl(self.held & 0x38);
         self.held &= 7;
     }
 
@@ -742,6 +830,386 @@ impl Bits {
             self.held -= 8;
         }
         Some(())
+    }
+}
+
+/// The encoder for x86_64 with AVX-512: 64 bytes in each step, with short chains of dependent
+/// instructions, so the steps of one string and of the next string overlap.
+///
+/// 1. Lookups of 64 bytes each (`vpermi2b`) give the length of the code of each byte, and the
+///    low 16 bits of its code, as one 16-bit word for each byte. Each byte of text except `\` has
+///    a code of at most 16 bits. A step with a longer code also looks up its high 16 bits.
+/// 2. Prefix sums of the lengths in each group of 8 bytes give the end of each code in its group.
+///    One word permute (`vpermi2w`) moves the code of byte `j` of each group to the lane of its
+///    group, and one shift moves it to its place in the lane. The 8 lanes of each group then join
+///    in one OR, so no code waits for the code before it. A group of 8 bytes of text has at most
+///    64 bits. A step with a longer group uses groups of 2 bytes, which have at most 60 bits.
+/// 3. A prefix sum of the lengths of the 8 groups of a register gives the bit of each. Each group
+///    then makes a window of 8 bytes from the byte of its first bit: the last bits of the group
+///    before it, and then its own bits. The whole bytes of each window before the byte of the next
+///    group are its bytes of the string, so one compress (`vpcompressb`) and one store write them
+///    all.
+#[cfg(target_arch = "x86_64")]
+#[expect(
+    clippy::missing_safety_doc,
+    reason = "each function enables the features of `Features`, and only `Features::encode` calls one from code without them"
+)]
+mod avx512 {
+    use core::arch::x86_64::{
+        __m512i, _mm_cvtsi128_si64, _mm512_add_epi8, _mm512_add_epi64, _mm512_alignr_epi64, _mm512_and_si512,
+        _mm512_castsi512_si128, _mm512_cmplt_epu8_mask, _mm512_mask_add_epi8, _mm512_mask_blend_epi8,
+        _mm512_mask_cmpgt_epu8_mask, _mm512_mask_sub_epi8, _mm512_maskz_compress_epi8, _mm512_maskz_mov_epi8,
+        _mm512_maskz_permutex2var_epi16, _mm512_maskz_permutexvar_epi8, _mm512_movepi8_mask, _mm512_or_si512,
+        _mm512_permutex2var_epi8, _mm512_permutexvar_epi64, _mm512_set1_epi8, _mm512_set1_epi64, _mm512_setzero_si512,
+        _mm512_shuffle_epi8, _mm512_slli_epi16, _mm512_slli_epi64, _mm512_sllv_epi64, _mm512_srli_epi64,
+        _mm512_srlv_epi64, _mm512_sub_epi8, _mm512_sub_epi64, _mm512_ternarylogic_epi64,
+    };
+    use core::mem;
+    use core::simd::{Mask, Simd};
+
+    use super::{CODES, Case};
+
+    /// The code of each byte, from bit 0, in four planes of its bytes, and then its length: plane
+    /// `p` holds byte `p` of each code, in four registers of 64 bytes.
+    static PLANES: [[[u8; 64]; 4]; 5] = planes();
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each value is one byte of a code of at most 30 bits, or a length of at most 30"
+    )]
+    const fn planes() -> [[[u8; 64]; 4]; 5] {
+        let mut planes = [[[0; 64]; 4]; 5];
+        let mut byte = 0;
+        while byte < 256 {
+            let (code, len) = CODES[byte];
+            let mut plane = 0;
+            while plane < 4 {
+                planes[plane][byte / 64][byte % 64] = (code >> (8 * plane)) as u8;
+                plane += 1;
+            }
+            planes[4][byte / 64][byte % 64] = len;
+            byte += 1;
+        }
+        planes
+    }
+
+    /// For each byte `j` of a group of 8 bytes, the indexes of [`gather`] that move byte `j` of each
+    /// group `g` to lane `g`.
+    static EIGHTS: [[u8; 64]; 8] = {
+        let mut tables = [[0; 64]; 8];
+        let mut j = 0;
+        while j < 8 {
+            tables[j] = indexes(j, 8);
+            j += 1;
+        }
+        tables
+    };
+    /// For each quarter `q` of a step and each group of 2 bytes, the indexes that move byte `j` of
+    /// group `g` of the quarter to lane `g`.
+    static PAIRS: [[[u8; 64]; 2]; 4] = {
+        let mut tables = [[[0; 64]; 2]; 4];
+        let mut q = 0;
+        while q < 4 {
+            tables[q] = [indexes(16 * q, 2), indexes(16 * q + 1, 2)];
+            q += 1;
+        }
+        tables
+    };
+
+    /// The indexes of the bytes `first + step × g`, for each lane `g`: in its words 0 and 1, for
+    /// the low and the high 16 bits of the code of the byte, and so also in its byte 0, for the
+    /// end of the code.
+    #[expect(clippy::cast_possible_truncation, reason = "each index is less than 64")]
+    const fn indexes(first: usize, step: usize) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        let mut lane = 0;
+        while lane < 8 {
+            let byte = (first + step * lane) as u8;
+            bytes[8 * lane] = byte;
+            bytes[8 * lane + 2] = byte;
+            lane += 1;
+        }
+        bytes
+    }
+
+    /// The indexes that join two planes of 64 bytes into 64 words, the first plane in the low
+    /// byte: the words of the bytes 0 to 31, and of the bytes 32 to 63.
+    static WORDS: [[u8; 64]; 2] = [words(0), words(32)];
+
+    #[expect(clippy::cast_possible_truncation, reason = "each index is less than 128")]
+    const fn words(first: usize) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        let mut word = 0;
+        while word < 32 {
+            bytes[2 * word] = (first + word) as u8;
+            bytes[2 * word + 1] = (64 + first + word) as u8;
+            word += 1;
+        }
+        bytes
+    }
+
+    /// The masks of word 0 and of word 1 of each lane of 8 bytes, and of its byte 0 and byte 7.
+    const LOW_WORD: u32 = 0x1111_1111;
+    const HIGH_WORD: u32 = 0x2222_2222;
+    const FIRST_BYTE: u64 = 0x0101_0101_0101_0101;
+    const LAST_BYTE: u64 = 0x8080_8080_8080_8080;
+
+    /// For each lane of 8 bytes: its bytes in the reverse order, so the most significant byte of
+    /// a window is first in memory.
+    static REVERSE: [u8; 64] = lanes([7, 6, 5, 4, 3, 2, 1, 0], 8);
+    /// For each lane of 8 bytes: its first byte in each of its bytes.
+    static FIRST: [u8; 64] = lanes([0; 8], 8);
+    /// The position of each byte in its lane of 8 bytes.
+    static POSITION: [u8; 64] = lanes([0, 1, 2, 3, 4, 5, 6, 7], 0);
+
+    /// `lane` in each lane of 8 bytes, plus `step` in each second lane: with a `step` of 8, the
+    /// indexes of `vpshufb`, which reads only the 16 bytes of its own 128 bits.
+    const fn lanes(lane: [u8; 8], step: u8) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        let mut at = 0;
+        while at < 64 {
+            bytes[at] = lane[at % 8] + if at % 16 < 8 { 0 } else { step };
+            at += 1;
+        }
+        bytes
+    }
+
+    /// The AVX-512 features of [`run`], which the CPU has. Only [`Features::detect`] makes one.
+    #[derive(Clone, Copy)]
+    pub(super) struct Features(());
+
+    impl Features {
+        /// The features, when the CPU has each of them. The standard library keeps the answer, so
+        /// a second call costs one load.
+        pub(super) fn detect() -> Option<Self> {
+            (std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vbmi")
+                && std::arch::is_x86_feature_detected!("avx512vbmi2"))
+            .then_some(Self(()))
+        }
+
+        /// [`super::encode`] with these features.
+        #[expect(
+            unsafe_code,
+            reason = "a `Features` exists only after the CPU reports each feature that `run` enables"
+        )]
+        pub(super) fn encode(self, bytes: &[u8], case: Case, out: &mut [u8], limit: usize) -> Option<usize> {
+            // SAFETY: `self` proves that the CPU has each feature that `run` enables.
+            unsafe { run(bytes, case, out, limit) }
+        }
+    }
+
+    /// The string so far: the bytes in `out`, and the last register of groups, whose last lane has
+    /// the bits of the byte that waits.
+    struct Stream {
+        /// The bytes of the string in `out`: at most the limit.
+        at: usize,
+        /// The bits of the next byte that are written: 0 to 7.
+        held: u64,
+        /// The codes of the last groups, from the most significant bit, and their lengths. The last
+        /// lane has at least `held` bits.
+        code: __m512i,
+        len: __m512i,
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+    fn run(bytes: &[u8], case: Case, out: &mut [u8], limit: usize) -> Option<usize> {
+        let mut stream = Stream {
+            at: 0,
+            held: 0,
+            code: _mm512_setzero_si512(),
+            len: _mm512_setzero_si512(),
+        };
+        // One call of `step`, so that it is inlined and the stream stays in registers.
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (chunk, valid) = match rest.split_first_chunk::<64>() {
+                Some((chunk, after)) => {
+                    rest = after;
+                    (Simd::from_array(*chunk), u64::MAX)
+                }
+                None => (
+                    Simd::load_or_default(rest),
+                    u64::MAX >> (64 - mem::take(&mut rest).len()),
+                ),
+            };
+            stream.step(chunk.into(), valid, case, out, limit)?;
+        }
+        if stream.held == 0 {
+            return Some(stream.at);
+        }
+        // The bits of the last byte are the last bits of the codes of the last two bytes, which
+        // have at least 10 bits, or of the only byte. The padding is the most significant bits of
+        // EOS: ones.
+        let code = bytes[bytes.len().saturating_sub(2)..]
+            .iter()
+            .fold(0_u64, |code, &byte| {
+                let (bits, len) = CODES[usize::from(case.fold(byte))];
+                code << len | u64::from(bits)
+            });
+        let last = (code << (8 - stream.held)).to_le_bytes()[0] | 0xff >> stream.held;
+        *out.get_mut(stream.at).filter(|_| stream.at < limit)? = last;
+        Some(stream.at + 1)
+    }
+
+    impl Stream {
+        /// Writes the codes of `bytes`, the bytes of `valid`. The bytes of a step after the first
+        /// byte that is not valid are not valid.
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+        fn step(&mut self, bytes: __m512i, valid: u64, case: Case, out: &mut [u8], limit: usize) -> Option<()> {
+            let bytes = match case {
+                Case::Same => bytes,
+                Case::Lower => {
+                    let upper =
+                        _mm512_cmplt_epu8_mask(_mm512_sub_epi8(bytes, _mm512_set1_epi8(0x41)), _mm512_set1_epi8(26));
+                    _mm512_mask_add_epi8(bytes, upper, bytes, _mm512_set1_epi8(0x20))
+                }
+            };
+            let high = _mm512_movepi8_mask(bytes);
+            // A byte that is not valid has no length, and its code moves out of its lane.
+            let len = _mm512_maskz_mov_epi8(valid, lookup(4, bytes, high));
+            let low = join(lookup(0, bytes, high), lookup(1, bytes, high));
+            let long = _mm512_mask_cmpgt_epu8_mask(valid, len, _mm512_set1_epi8(16)) != 0;
+            let codes = Codes {
+                low,
+                high: if long {
+                    join(lookup(2, bytes, high), lookup(3, bytes, high))
+                } else {
+                    [_mm512_setzero_si512(); 2]
+                },
+            };
+            let sixty_four = _mm512_set1_epi8(64);
+            // The end of each code in its group of 8 bytes: at most 8 × 30.
+            let mut end = _mm512_add_epi8(len, _mm512_slli_epi64::<8>(len));
+            end = _mm512_add_epi8(end, _mm512_slli_epi64::<16>(end));
+            end = _mm512_add_epi8(end, _mm512_slli_epi64::<32>(end));
+            if _mm512_mask_cmpgt_epu8_mask(LAST_BYTE, end, sixty_four) == 0 {
+                let shift = _mm512_mask_sub_epi8(sixty_four, valid, sixty_four, end);
+                let code = if long {
+                    codes.eights::<true>(shift)
+                } else {
+                    codes.eights::<false>(shift)
+                };
+                return self.write(code, _mm512_srli_epi64::<56>(end), out, limit);
+            }
+            // A group of more than 64 bits: groups of 2 bytes, each a quarter of the step in turn.
+            let end = _mm512_add_epi8(len, _mm512_slli_epi16::<8>(len));
+            let shift = _mm512_mask_sub_epi8(sixty_four, valid, sixty_four, end);
+            for [first, second] in &PAIRS {
+                let code = _mm512_or_si512(codes.gather::<true>(shift, first), codes.gather::<true>(shift, second));
+                let len = _mm512_maskz_permutexvar_epi8(FIRST_BYTE, simd(second), end);
+                self.write(code, len, out, limit)?;
+            }
+            Some(())
+        }
+
+        /// Writes the 8 groups of `code`, in the order of the string, each from the most significant
+        /// bit, with their lengths in `len`: 7 to 64 bits. Only the last group of the string can be
+        /// shorter than 7 bits, and an empty group can only follow it.
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+        fn write(&mut self, code: __m512i, len: __m512i, out: &mut [u8], limit: usize) -> Option<()> {
+            // The end of each group, in bits from the byte at `self.at`.
+            let none = _mm512_setzero_si512();
+            let mut end = _mm512_add_epi64(len, _mm512_alignr_epi64::<7>(len, none));
+            end = _mm512_add_epi64(end, _mm512_alignr_epi64::<6>(end, none));
+            end = _mm512_add_epi64(end, _mm512_alignr_epi64::<4>(end, none));
+            end = _mm512_add_epi64(end, _mm512_set1_epi64(self.held.cast_signed()));
+            let start = _mm512_sub_epi64(end, len);
+            let (byte, bit) = (
+                _mm512_srli_epi64::<3>(start),
+                _mm512_and_si512(start, _mm512_set1_epi64(7)),
+            );
+            // The window of each group: the last `bit` bits of the group before it, which has at
+            // least `bit` bits, and then its own bits. The bits of a group past its window are in
+            // the window of the next group.
+            let before = _mm512_alignr_epi64::<7>(code, self.code);
+            let before_len = _mm512_alignr_epi64::<7>(len, self.len);
+            let window = _mm512_or_si512(
+                _mm512_sllv_epi64(before, _mm512_sub_epi64(before_len, bit)),
+                _mm512_srlv_epi64(code, bit),
+            );
+            let window = _mm512_shuffle_epi8(window, simd(&REVERSE));
+            // Each window keeps its bytes before the byte of the next group: at most 8. The last
+            // keeps the whole bytes of the register.
+            let last = _mm512_permutexvar_epi64(_mm512_set1_epi64(7), end);
+            let next = _mm512_alignr_epi64::<1>(_mm512_srli_epi64::<3>(last), byte);
+            let kept = _mm512_shuffle_epi8(_mm512_sub_epi64(next, byte), simd(&FIRST));
+            let packed = _mm512_maskz_compress_epi8(_mm512_cmplt_epu8_mask(simd(&POSITION), kept), window);
+            // At most 7 + 8 × 64 bits, so at most 64 whole bytes.
+            let bits = _mm_cvtsi128_si64(_mm512_castsi512_si128(last)).cast_unsigned();
+            let whole = usize::try_from(bits / 8).ok()?;
+            let at = self.at + whole;
+            if at > limit {
+                return None;
+            }
+            let keep = u64::MAX.checked_shr(u32::try_from(64 - whole).ok()?).unwrap_or(0);
+            Simd::<u8, 64>::from(packed).store_select(&mut out[self.at..], Mask::from_bitmask(keep));
+            *self = Self {
+                at,
+                held: bits % 8,
+                code,
+                len,
+            };
+            Some(())
+        }
+    }
+
+    /// The register of `bytes`.
+    #[target_feature(enable = "avx512f")]
+    fn simd(bytes: &[u8; 64]) -> __m512i {
+        Simd::from_array(*bytes).into()
+    }
+
+    /// Byte `plane` of the [`PLANES`] of each byte of `bytes`; `high` has the bytes of 128 or more.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    fn lookup(plane: usize, bytes: __m512i, high: u64) -> __m512i {
+        let [a, b, c, d] = PLANES[plane].each_ref().map(|quarter| simd(quarter));
+        _mm512_mask_blend_epi8(
+            high,
+            _mm512_permutex2var_epi8(a, bytes, b),
+            _mm512_permutex2var_epi8(c, bytes, d),
+        )
+    }
+
+    /// The two planes `low` and `high` of 64 bytes as 64 words, `low` in the low byte of each.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    fn join(low: __m512i, high: __m512i) -> [__m512i; 2] {
+        WORDS
+            .each_ref()
+            .map(|index| _mm512_permutex2var_epi8(low, simd(index), high))
+    }
+
+    /// The codes of the bytes of a step as words: their low 16 bits, and their high 16 bits.
+    struct Codes {
+        low: [__m512i; 2],
+        high: [__m512i; 2],
+    }
+
+    impl Codes {
+        /// The 8 groups of 8 bytes, each from the most significant bit. `shift` has, for each byte,
+        /// 64 minus the end of its code in its group. `LONG` reads the high 16 bits of the codes.
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn eights<const LONG: bool>(&self, shift: __m512i) -> __m512i {
+            let [a, b, c, d, e, f, g, h] = EIGHTS.each_ref().map(|index| self.gather::<LONG>(shift, index));
+            let abc = _mm512_ternarylogic_epi64::<0xfe>(a, b, c);
+            let def = _mm512_ternarylogic_epi64::<0xfe>(d, e, f);
+            _mm512_ternarylogic_epi64::<0xfe>(abc, def, _mm512_or_si512(g, h))
+        }
+
+        /// The code of the byte that `index` moves to each lane, shifted left by the byte of
+        /// `shift` of the same byte.
+        #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+        fn gather<const LONG: bool>(&self, shift: __m512i, index: &[u8; 64]) -> __m512i {
+            let index = simd(index);
+            let mut code = _mm512_maskz_permutex2var_epi16(LOW_WORD, self.low[0], index, self.low[1]);
+            if LONG {
+                let high = _mm512_maskz_permutex2var_epi16(HIGH_WORD, self.high[0], index, self.high[1]);
+                code = _mm512_or_si512(code, high);
+            }
+            let shift = _mm512_maskz_permutexvar_epi8(FIRST_BYTE, index, shift);
+            _mm512_sllv_epi64(code, shift)
+        }
     }
 }
 

@@ -56,8 +56,8 @@ pub(crate) mod index;
 pub(crate) mod integer;
 pub(crate) mod table;
 
-use core::convert::identity;
 use core::fmt;
+pub(crate) use huffman::Case;
 
 pub use decoder::{Block, Decoder, Lines};
 pub use encoder::Encoder;
@@ -104,25 +104,13 @@ pub(crate) fn sensitive(name: &[u8], value: &[u8]) -> bool {
     }
 }
 
-/// The case of the letters of a string literal on the wire.
-#[derive(Clone, Copy)]
-pub(crate) enum Case {
-    /// The bytes as the caller gives them.
-    Same,
-    /// Each uppercase letter in lowercase.
-    Lower,
-}
-
 /// Writes `bytes` as a string literal (RFC 7541, section 5.2, and RFC 9204, section 4.1.2) at the
 /// start of `out`: its length with a prefix of `prefix` bits after the `flags` bits, and its
 /// bytes, as a Huffman string with the H bit `1 << prefix` when that is shorter. Gives the number
 /// of its bytes, or `None` when it does not fit in `out`. The bytes of `out` after the literal can
 /// change.
 pub(crate) fn string(bytes: &[u8], case: Case, prefix: u32, flags: u8, out: &mut [u8]) -> Option<usize> {
-    let huffman = |out: &mut [u8], limit| match case {
-        Case::Same => huffman::encode(bytes, identity, out, limit),
-        Case::Lower => huffman::encode(bytes, |byte: u8| byte.to_ascii_lowercase(), out, limit),
-    };
+    let huffman = |out: &mut [u8], limit| huffman::encode(bytes, case, out, limit);
     let encoded_len = || match case {
         Case::Same => huffman::encoded_len(bytes.iter().copied()),
         Case::Lower => huffman::encoded_len(bytes.iter().map(u8::to_ascii_lowercase)),
