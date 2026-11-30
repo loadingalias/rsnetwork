@@ -535,6 +535,33 @@ fn a_sensitive_line_never_enters_the_dynamic_table() {
     }
 }
 
+/// A line that the caller marks is a literal that is never indexed, also when the table has an
+/// entry with its name and value because an earlier section sent the line with no mark (RFC 9204,
+/// section 7.1.3). The marked line has the place of the unmarked line in the section before it.
+#[test]
+fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
+    let budget = budget();
+    let mut encoder = encoder(4096, 8, &budget);
+    let mut peer = Peer::new(limits(4096, 8), &budget);
+    let unmarked = line(b"x-request-token", b"6b1c3f0e");
+    let marked = FieldLine {
+        never_indexed: true,
+        ..unmarked
+    };
+    for (stream, line, mark) in [(0, unmarked, false), (4, marked, true)] {
+        let (prefix, section, instructions) = encode(&mut encoder, stream, &[line]);
+        peer.receive(&instructions);
+        let bytes = [prefix, section].concat();
+        let block = peer
+            .decoder
+            .decode(stream, &bytes, &mut peer.lines, &mut peer.stream)
+            .expect("the section decodes");
+        let marks: Vec<_> = block.lines().map(|line| line.never_indexed).collect();
+        assert_eq!(marks, [mark], "the peer reads the mark of each section");
+        encoder.receive(&peer.written()).expect("the decoder stream is valid");
+    }
+}
+
 #[test]
 fn the_encoder_names_unacknowledged_entries_only_within_the_blocked_limit() {
     let budget = budget();

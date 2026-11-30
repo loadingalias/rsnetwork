@@ -10,6 +10,7 @@
 //! in a build with the `count` feature), and `OUTPUT <case> <name> <bytes>` for the bytes that an
 //! encoder writes in its pass.
 
+use core::convert::identity;
 use core::hint::black_box;
 use core::mem::{self, size_of_val};
 use core::num::NonZeroU64;
@@ -726,10 +727,12 @@ fn huffman_cases(c: &mut Criterion, ours_first: bool) {
                 Err(String::from("nghttp2 does not decode its output to the input"))
             }
         };
-        let mut code = Vec::new();
-        huffman::encode(input.iter().copied(), |part| code.extend_from_slice(part));
-        decodes(&code).unwrap_or_else(|cause| panic!("rsnetwork's Huffman code of {name}: {cause}"));
-        huffman_decode(c, name, input, &code, ours_first);
+        let mut space = vec![0; 4 * input.len() + 1];
+        let limit = space.len();
+        let len = huffman::encode(input, identity, &mut space, limit).unwrap();
+        let code = &space[..len];
+        decodes(code).unwrap_or_else(|cause| panic!("rsnetwork's Huffman code of {name}: {cause}"));
+        huffman_decode(c, name, input, code, ours_first);
         huffman_encode(c, name, input, ours_first, decodes);
     }
 }
@@ -774,14 +777,9 @@ fn huffman_encode(
     decodes: impl Fn(&[u8]) -> Result<(), String>,
 ) {
     let room = 4 * input.len() + 8;
-    let mut out = Vec::with_capacity(room);
-    let ours: Timed<'_> = Box::new(move |b| {
-        b.iter(|| {
-            out.clear();
-            huffman::encode(black_box(input).iter().copied(), |part| out.extend_from_slice(part));
-            black_box(&out);
-        })
-    });
+    let mut out = vec![0; room];
+    let ours: Timed<'_> =
+        Box::new(move |b| b.iter(|| black_box(huffman::encode(black_box(input), identity, &mut out, room))));
     let theirs = HUFFMAN.map(|rival| {
         let id = rival.id();
         let mut space = vec![0; room];

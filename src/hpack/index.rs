@@ -1,80 +1,88 @@
-//! The indexes of an encoder (N221): a static table by the hash of each name, and the dynamic
-//! table by the hash of the name, and of the name and the value, of each entry. A field line
-//! hashes its name once for both.
+//! The indexes of an encoder (N221): a static table by the length and the last byte of each name,
+//! and the dynamic table by the hash of the name, and of the name and the value, of each entry.
 //!
-//! An entry of the dynamic table goes in the slot of its insertion count modulo the slots, which
-//! are as many as the entries that the table can hold. The live entries are the newest ones, so a
-//! slot is live when its count falls in their range, and an eviction changes no index. Each map
-//! keeps the slot of the newest entry of each hash, and the maps are made again from the live
-//! entries after half as many insertions as slots. So each map holds at most one and a half times
-//! as many slots as the table can hold, in twice as much room, and each probe ends.
+//! An entry of the dynamic table goes in the slot after the slot of the entry before it, in a ring
+//! of as many slots as the entries that the table can hold. The live entries are the newest ones,
+//! so the slot of an entry gives its position, and an eviction changes no index. Each map keeps
+//! the slot of the newest entry of each hash, and the maps are made again from the live entries
+//! after half as many insertions as slots. So each map holds at most one and a half times as many
+//! slots as the table can hold, in twice as much room, and each probe ends.
 
 use rscrypto::RapidHash64;
 
-use super::table::{Bytes, OVERHEAD, Table};
+use super::table::{Bytes, OVERHEAD, Table, same};
 
-/// The longest name with an uppercase letter that a lookup puts into lowercase on the stack. A
-/// longer one has no keys, and its lookup scans the tables.
-const FOLDED: usize = 256;
+/// The longest name with an uppercase letter that an encoder puts into lowercase on the stack.
+pub(crate) const FOLDED: usize = 256;
 
-/// The slots of a static index: more than twice as many as the names of a static table.
-const STATIC_SLOTS: usize = 256;
+/// The longest name of a static table.
+const NAME_MAX: usize = 32;
 
-/// The hashes of one field line.
+/// The lines of a block whose entries the index keeps for the next block, which a sender often
+/// sends with the same lines in the same order.
+const PREDICTED: usize = 32;
+
+/// `name` in lowercase: `name` itself, or a copy in `buffer`. `None` for a name with an uppercase
+/// letter that is longer than `buffer`.
+pub(crate) fn lower<'a>(name: &'a [u8], buffer: &'a mut [u8; FOLDED]) -> Option<&'a [u8]> {
+    if !has_upper(name) {
+        return Some(name);
+    }
+    let lower = buffer.get_mut(..name.len())?;
+    lower.copy_from_slice(name);
+    lower.make_ascii_lowercase();
+    Some(lower)
+}
+
+/// Whether `bytes` holds an ASCII uppercase letter. It tests 8 bytes at a time, and the last 8
+/// bytes overlap the bytes before them.
+fn has_upper(bytes: &[u8]) -> bool {
+    const ONES: u64 = u64::MAX / 0xff;
+    // For a byte below 0x80, the high bit of the byte plus 0x3f is set from 0x41, and of the byte
+    // plus 0x25 from 0x5b. No sum carries into the next byte.
+    let upper = |word: u64| {
+        let low = word & (0x7f * ONES);
+        (low + 0x3f * ONES) & !(low + 0x25 * ONES) & !word & (0x80 * ONES) != 0
+    };
+    if let Some(&last) = bytes.last_chunk::<8>() {
+        let (words, _) = bytes.as_chunks::<8>();
+        return upper(u64::from_le_bytes(last)) || words.iter().any(|&word| upper(u64::from_le_bytes(word)));
+    }
+    if let (Some(&first), Some(&last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        return upper(u64::from(u32::from_le_bytes(first)) | u64::from(u32::from_le_bytes(last)) << 32);
+    }
+    bytes.iter().any(u8::is_ascii_uppercase)
+}
+
+/// The hashes of a field line for the index of a dynamic table.
 #[derive(Clone, Copy)]
 pub(crate) struct Keys {
-    /// The hash of the name, in lowercase.
-    name: u64,
-    /// The hash of the name and the value.
+    /// The hash of the name and the value, odd.
     field: u32,
-    /// The name has an uppercase letter, so a match needs a comparison with no regard to case.
-    upper: bool,
+    /// The hash of the name, odd, or 0 for a name of the static table: a lookup of such a name
+    /// gives its static entry, so the name map never holds it.
+    name: u32,
 }
 
 impl Keys {
-    /// The hashes of `name` and `value`, for a table whose names match exactly.
-    pub(crate) fn exact(name: &[u8], value: &[u8]) -> Self {
-        Self::with(RapidHash64::hash(name), value, false)
-    }
-
-    /// The hashes of `name` in lowercase and `value`, for a table whose names match with no
-    /// regard to case. `None` for a name with an uppercase letter that is longer than [`FOLDED`].
-    pub(crate) fn folded(name: &[u8], value: &[u8]) -> Option<Self> {
-        if !name.iter().any(u8::is_ascii_uppercase) {
-            return Some(Self::exact(name, value));
-        }
-        let mut lower = [0; FOLDED];
-        let lower = lower.get_mut(..name.len())?;
-        lower.copy_from_slice(name);
-        lower.make_ascii_lowercase();
-        Some(Self::with(RapidHash64::hash(lower), value, true))
-    }
-
-    fn with(name: u64, value: &[u8], upper: bool) -> Self {
+    /// The keys of `name` and `value`. `first` is the first entry of the static table with
+    /// `name`: it takes the place of the hash of the name.
+    pub(crate) fn new(first: Option<usize>, name: &[u8], value: &[u8]) -> Self {
+        let name_hash = first.map_or_else(|| RapidHash64::hash(name), |first| first as u64);
         Self {
-            name,
-            field: low(RapidHash64::hash_with_seed(name, value)),
-            upper,
-        }
-    }
-
-    /// Whether the bytes of a name in lowercase are `name`, the name of these keys.
-    pub(crate) fn named(&self, bytes: Bytes<'_>, name: &[u8]) -> bool {
-        if self.upper {
-            bytes.is_folded(name)
-        } else {
-            bytes.is(name)
+            field: odd(RapidHash64::hash_with_seed(name_hash, value)),
+            name: if first.is_some() { 0 } else { odd(name_hash) },
         }
     }
 }
 
-/// The low 32 bits of a hash.
+/// The low 32 bits of a hash, with the lowest bit set, so that no key is 0.
 #[expect(clippy::cast_possible_truncation, reason = "an index keeps 32 bits of each hash")]
-const fn low(hash: u64) -> u32 {
-    hash as u32
+const fn odd(hash: u64) -> u32 {
+    hash as u32 | 1
 }
 
-const fn same(a: &[u8], b: &[u8]) -> bool {
+const fn equal(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -88,12 +96,15 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// The index of a static table, made at compile time: the first entry of each name by the hash of
-/// the name, and for each entry the next entry with its name.
+/// The index of a static table, made at compile time: the first entry of each name by the length
+/// of the name, and for each entry the next entry with its name.
 pub(crate) struct Static<const N: usize> {
     table: &'static [(&'static [u8], &'static [u8]); N],
-    /// Open addressing: the index + 1 of the first entry of a name, 0 for an empty slot.
-    slots: [u8; STATIC_SLOTS],
+    /// The end in `names` of the names of each length: the names of length `len` are
+    /// `names[ends[len - 1]..ends[len]]`.
+    ends: [u8; NAME_MAX + 1],
+    /// The first entry of each name, in the order of the lengths of the names.
+    names: [u8; N],
     /// The index of the next entry with the same name, `N` after the last.
     next: [u8; N],
 }
@@ -102,71 +113,87 @@ impl<const N: usize> Static<N> {
     /// Indexes `table`, whose names are in lowercase.
     #[expect(clippy::cast_possible_truncation, reason = "the assertion keeps each index in a u8")]
     pub(crate) const fn new(table: &'static [(&'static [u8], &'static [u8]); N]) -> Self {
-        assert!(2 * N < STATIC_SLOTS);
-        let mut slots = [0; STATIC_SLOTS];
+        assert!(N < u8::MAX as usize);
         let mut next = [N as u8; N];
+        let mut names = [0; N];
+        let mut ends = [0; NAME_MAX + 1];
         let mut entry = 0;
         while entry < N {
             let name = table[entry].0;
+            assert!(!name.is_empty() && name.len() <= NAME_MAX);
             let mut later = entry + 1;
-            while later < N && !same(table[later].0, name) {
+            while later < N && !equal(table[later].0, name) {
                 later += 1;
             }
             next[entry] = later as u8;
-            let mut earlier = 0;
-            while earlier < entry && !same(table[earlier].0, name) {
-                earlier += 1;
-            }
-            if earlier == entry {
-                let mut at = RapidHash64::hash(name).to_le_bytes()[0] as usize;
-                while slots[at] != 0 {
-                    at = (at + 1) % STATIC_SLOTS;
-                }
-                slots[at] = entry as u8 + 1;
-            }
             entry += 1;
         }
-        Self { table, slots, next }
+        let mut count = 0;
+        let mut len = 1;
+        while len <= NAME_MAX {
+            let mut entry = 0;
+            while entry < N {
+                let name = table[entry].0;
+                let mut earlier = 0;
+                while earlier < entry && !equal(table[earlier].0, name) {
+                    earlier += 1;
+                }
+                if name.len() == len && earlier == entry {
+                    names[count] = entry as u8;
+                    count += 1;
+                }
+                entry += 1;
+            }
+            ends[len] = count as u8;
+            len += 1;
+        }
+        Self {
+            table,
+            ends,
+            names,
+            next,
+        }
     }
 
-    /// The index of the entry with `name` and `value`, and of the first entry with `name`, the
-    /// name of `keys`.
-    pub(crate) fn find(&self, keys: Keys, name: &[u8], value: &[u8]) -> (Option<usize>, Option<usize>) {
-        let named = |entry: &[u8]| keys.named(Bytes(entry, &[]), name);
-        let mut at = usize::from(keys.name.to_le_bytes()[0]);
-        for _ in 0..STATIC_SLOTS {
-            let Some(first) = usize::from(self.slots[at]).checked_sub(1) else {
-                break;
-            };
-            if named(self.table[first].0) {
-                let mut entry = first;
-                while let Some(&(_, entry_value)) = self.table.get(entry) {
-                    if entry_value == value {
-                        return (Some(entry), Some(first));
-                    }
-                    entry = usize::from(self.next[entry]);
-                }
-                return (None, Some(first));
+    /// The first entry with `name`.
+    pub(crate) fn name(&self, name: &[u8]) -> Option<usize> {
+        let end = *self.ends.get(name.len())?;
+        let start = self.ends[name.len().checked_sub(1)?];
+        for &entry in &self.names[usize::from(start)..usize::from(end)] {
+            if same(self.table[usize::from(entry)].0, name) {
+                return Some(usize::from(entry));
             }
-            at = (at + 1) % STATIC_SLOTS;
         }
-        (None, None)
+        None
+    }
+
+    /// The entry with `value` and the name of the entry `first`.
+    pub(crate) fn value(&self, first: usize, value: &[u8]) -> Option<usize> {
+        let mut entry = first;
+        while let Some(&(_, entry_value)) = self.table.get(entry) {
+            if entry_value.len() == value.len() && same(entry_value, value) {
+                return Some(entry);
+            }
+            entry = usize::from(self.next[entry]);
+        }
+        None
     }
 }
 
 /// The index of the dynamic table of an encoder.
 pub(crate) struct Entries {
-    /// The low bits of the hash of the name of the entry in each slot, odd, or 0 for an entry with
-    /// no keys.
-    names: Vec<u32>,
-    /// The hash of the name and the value of the entry in each slot, odd, or 0.
+    /// The field key of the entry in each slot, or 0 for an entry with no keys.
     fields: Vec<u32>,
+    /// The name key of the entry in each slot, or 0.
+    names: Vec<u32>,
     /// Open addressing over a power of two of at least twice the slots: the slot + 1 of the newest
-    /// entry of a hash, 0 for an empty place.
-    name_map: Vec<u16>,
+    /// entry of a key, 0 for an empty place.
     field_map: Vec<u16>,
-    /// The entries that the table took since the index was made.
-    inserted: u64,
+    name_map: Vec<u16>,
+    /// The slot + 1 of the entry that each line of the last block indexed or inserted, or 0.
+    predicted: Vec<u16>,
+    /// The slot of the next entry.
+    next: usize,
     /// The insertions since the maps were made.
     puts: usize,
 }
@@ -184,7 +211,8 @@ impl Entries {
         let (slots, room) = Self::sizes(limit)?;
         slots
             .checked_mul(2 * size_of::<u32>())?
-            .checked_add(room.checked_mul(2 * size_of::<u16>())?)
+            .checked_add(room.checked_mul(2 * size_of::<u16>())?)?
+            .checked_add(if slots == 0 { 0 } else { PREDICTED * size_of::<u16>() })
     }
 
     /// Makes the index of an empty table, with its memory, or `None` if the memory is not
@@ -192,50 +220,68 @@ impl Entries {
     pub(crate) fn new(limit: usize) -> Option<Self> {
         let (slots, room) = Self::sizes(limit)?;
         Some(Self {
-            names: zeros(slots)?,
             fields: zeros(slots)?,
-            name_map: zeros(room)?,
+            names: zeros(slots)?,
             field_map: zeros(room)?,
-            inserted: 0,
+            name_map: zeros(room)?,
+            predicted: zeros(if slots == 0 { 0 } else { PREDICTED })?,
+            next: 0,
             puts: 0,
         })
     }
 
-    /// The slot of the entry with the insertion count `count`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the remainder is less than the slots, a usize"
-    )]
-    fn slot(&self, count: u64) -> usize {
-        (count % self.names.len() as u64) as usize
-    }
-
     /// The position in `table` of the entry in `slot`, 0 for the newest, if the entry is live.
     fn live(&self, table: &Table, slot: usize) -> Option<usize> {
-        let len = table.len();
-        assert!(
-            len as u64 <= self.inserted && len <= self.names.len(),
-            "the index counts each entry of the table"
-        );
-        let oldest = self.slot(self.inserted - len as u64);
-        let offset = (slot + self.names.len() - oldest) % self.names.len();
-        (offset < len).then(|| len - 1 - offset)
+        let slots = self.fields.len();
+        assert!(table.len() <= slots, "the index has a slot for each entry of the table");
+        let back = if slot < self.next {
+            self.next - 1 - slot
+        } else {
+            self.next + slots - 1 - slot
+        };
+        (back < table.len()).then_some(back)
     }
 
-    /// The position of the newest entry whose hashes give `hash` in `map` and that `matches`.
+    /// The position of the live entry that line `line` of the last block indexed or inserted.
+    pub(crate) fn predicted(&self, table: &Table, line: usize) -> Option<usize> {
+        let slot = usize::from(*self.predicted.get(line)?).checked_sub(1)?;
+        self.live(table, slot)
+    }
+
+    /// Keeps the entry at `position`, or none, as the entry of line `line` of this block.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`Entries::sizes` keeps each slot below u16::MAX"
+    )]
+    pub(crate) fn predict(&mut self, line: usize, position: Option<usize>) {
+        let slots = self.fields.len();
+        let next = self.next;
+        if let Some(predicted) = self.predicted.get_mut(line) {
+            *predicted = position.map_or(0, |position| {
+                let slot = if position < next {
+                    next - 1 - position
+                } else {
+                    next + slots - 1 - position
+                };
+                slot as u16 + 1
+            });
+        }
+    }
+
+    /// The position of the newest entry whose key in `keys` is `key`, and that `matches`.
     fn find(
         &self,
         table: &Table,
         map: &[u16],
-        hashes: &[u32],
-        hash: u32,
+        keys: &[u32],
+        key: u32,
         matches: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         let mask = map.len() - 1;
-        let mut at = hash as usize & mask;
+        let mut at = key as usize & mask;
         for _ in 0..map.len() {
             let slot = usize::from(map[at]).checked_sub(1)?;
-            if hashes[slot] == hash
+            if keys[slot] == key
                 && let Some(position) = self.live(table, slot)
                 && matches(position)
             {
@@ -255,44 +301,56 @@ impl Entries {
         matches: impl Fn(Bytes<'_>, Bytes<'_>) -> bool,
     ) -> Option<usize> {
         let get = |position| table.get(position).is_some_and(|(name, value)| matches(name, value));
-        self.find(table, &self.field_map, &self.fields, keys.field | 1, get)
+        self.find(table, &self.field_map, &self.fields, keys.field, get)
     }
 
-    /// The position of the newest entry of `table` with the name of `keys` that `matches`.
+    /// The position of the newest entry of `table` with the name of `keys` that `matches`. A name
+    /// of the static table finds none.
     pub(crate) fn name(&self, table: &Table, keys: Keys, matches: impl Fn(Bytes<'_>) -> bool) -> Option<usize> {
+        if keys.name == 0 {
+            return None;
+        }
         let get = |position| table.get(position).is_some_and(|(name, _)| matches(name));
-        self.find(table, &self.name_map, &self.names, low(keys.name) | 1, get)
+        self.find(table, &self.name_map, &self.names, keys.name, get)
     }
 
     /// Indexes the entry that `table` took last, with `keys`. An entry with no keys is in no map.
     pub(crate) fn insert(&mut self, table: &Table, keys: Option<Keys>) {
-        let slots = self.names.len();
+        let slots = self.fields.len();
         if slots == 0 {
             return;
         }
-        let slot = self.slot(self.inserted);
-        self.inserted += 1;
-        (self.names[slot], self.fields[slot]) = keys.map_or((0, 0), |keys| (low(keys.name) | 1, keys.field | 1));
+        let slot = self.next;
+        self.next = if slot + 1 == slots { 0 } else { slot + 1 };
+        let keys = keys.unwrap_or(Keys { field: 0, name: 0 });
+        (self.fields[slot], self.names[slot]) = (keys.field, keys.name);
         self.puts += 1;
         if self.puts >= (slots / 2).max(1) {
             self.rebuild(table);
-        } else if self.names[slot] != 0 {
-            put(&mut self.name_map, &self.names, slot);
-            put(&mut self.field_map, &self.fields, slot);
+        } else {
+            self.put(slot);
         }
     }
 
-    /// Makes the maps again from the live entries, oldest first, so that the newest of a hash
+    /// Puts `slot` in the map of each of its keys.
+    fn put(&mut self, slot: usize) {
+        if self.fields[slot] != 0 {
+            put(&mut self.field_map, &self.fields, slot);
+        }
+        if self.names[slot] != 0 {
+            put(&mut self.name_map, &self.names, slot);
+        }
+    }
+
+    /// Makes the maps again from the live entries, oldest first, so that the newest of a key
     /// stays.
     fn rebuild(&mut self, table: &Table) {
-        self.name_map.fill(0);
         self.field_map.fill(0);
-        for count in self.inserted - table.len() as u64..self.inserted {
-            let slot = self.slot(count);
-            if self.names[slot] != 0 {
-                put(&mut self.name_map, &self.names, slot);
-                put(&mut self.field_map, &self.fields, slot);
-            }
+        self.name_map.fill(0);
+        let slots = self.fields.len();
+        for back in (0..table.len()).rev() {
+            let slot = (self.next + slots - 1 - back) % slots;
+            self.put(slot);
         }
         self.puts = 0;
     }
@@ -306,20 +364,20 @@ fn zeros<T: Clone + Default>(len: usize) -> Option<Vec<T>> {
     Some(values)
 }
 
-/// Puts `slot` in `map` at the place of its hash: an empty place, or one of an entry with the same
-/// hash or in the same slot, which the newer entry replaces.
+/// Puts `slot` in `map` at the place of its key: an empty place, or one of an entry with the same
+/// key or in the same slot, which the newer entry replaces.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "`Entries::sizes` keeps each slot below u16::MAX"
 )]
-fn put(map: &mut [u16], hashes: &[u32], slot: usize) {
+fn put(map: &mut [u16], keys: &[u32], slot: usize) {
     let mask = map.len() - 1;
-    let hash = hashes[slot];
-    let mut at = hash as usize & mask;
+    let key = keys[slot];
+    let mut at = key as usize & mask;
     let mut probes = 0;
     loop {
         let held = usize::from(map[at]);
-        if held == 0 || held - 1 == slot || hashes[held - 1] == hash {
+        if held == 0 || held - 1 == slot || keys[held - 1] == key {
             map[at] = slot as u16 + 1;
             return;
         }

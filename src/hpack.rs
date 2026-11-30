@@ -56,6 +56,7 @@ pub(crate) mod index;
 pub(crate) mod integer;
 pub(crate) mod table;
 
+use core::convert::identity;
 use core::fmt;
 
 pub use decoder::{Block, Decoder, Lines};
@@ -93,9 +94,72 @@ impl fmt::Debug for FieldLine<'_> {
 /// lines to the same connection can find it by the size of a block (RFC 7541, section 7.1.3).
 /// A long cookie is indexed. An HTTP/2 sender splits a `cookie` into its crumbs (RFC 9113,
 /// section 8.2.3), and the rule applies to each crumb. The QPACK encoder uses the same rule.
+///
+/// `name` is in lowercase.
 pub(crate) fn sensitive(name: &[u8], value: &[u8]) -> bool {
-    let is = |sensitive: &[u8]| name.eq_ignore_ascii_case(sensitive);
-    is(b"authorization") || is(b"proxy-authorization") || ((is(b"cookie") || is(b"set-cookie")) && value.len() < 20)
+    match name {
+        b"authorization" | b"proxy-authorization" => true,
+        b"cookie" | b"set-cookie" => value.len() < 20,
+        _ => false,
+    }
+}
+
+/// The case of the letters of a string literal on the wire.
+#[derive(Clone, Copy)]
+pub(crate) enum Case {
+    /// The bytes as the caller gives them.
+    Same,
+    /// Each uppercase letter in lowercase.
+    Lower,
+}
+
+/// Writes `bytes` as a string literal (RFC 7541, section 5.2, and RFC 9204, section 4.1.2) at the
+/// start of `out`: its length with a prefix of `prefix` bits after the `flags` bits, and its
+/// bytes, as a Huffman string with the H bit `1 << prefix` when that is shorter. Gives the number
+/// of its bytes, or `None` when it does not fit in `out`. The bytes of `out` after the literal can
+/// change.
+pub(crate) fn string(bytes: &[u8], case: Case, prefix: u32, flags: u8, out: &mut [u8]) -> Option<usize> {
+    let huffman = |out: &mut [u8], limit| match case {
+        Case::Same => huffman::encode(bytes, identity, out, limit),
+        Case::Lower => huffman::encode(bytes, |byte: u8| byte.to_ascii_lowercase(), out, limit),
+    };
+    let encoded_len = || match case {
+        Case::Same => huffman::encoded_len(bytes.iter().copied()),
+        Case::Lower => huffman::encoded_len(bytes.iter().map(u8::to_ascii_lowercase)),
+    };
+    let head = integer::len(bytes.len() as u64, prefix);
+    let raw = head + bytes.len();
+    if raw > out.len() {
+        // Only a shorter Huffman string can fit.
+        let len = encoded_len();
+        let short = integer::len(len as u64, prefix);
+        if len >= bytes.len() || short + len > out.len() {
+            return None;
+        }
+        huffman(&mut out[short..], len)?;
+        integer::write(len as u64, prefix, flags | 1 << prefix, out);
+        return Some(short + len);
+    }
+    // The Huffman string goes after the head of the raw literal, and moves when its own head is
+    // shorter.
+    if let Some(len) = bytes
+        .len()
+        .checked_sub(1)
+        .and_then(|limit| huffman(&mut out[head..], limit))
+    {
+        let short = integer::len(len as u64, prefix);
+        if short < head {
+            out.copy_within(head..head + len, short);
+        }
+        integer::write(len as u64, prefix, flags | 1 << prefix, out);
+        return Some(short + len);
+    }
+    integer::write(bytes.len() as u64, prefix, flags, out);
+    out[head..raw].copy_from_slice(bytes);
+    if let Case::Lower = case {
+        out[head..raw].make_ascii_lowercase();
+    }
+    Some(raw)
 }
 
 /// The limits of a [`Decoder`], which the caller sets.

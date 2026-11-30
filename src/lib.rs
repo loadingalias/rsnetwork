@@ -41,6 +41,8 @@
 #![cfg_attr(feature = "tcp", feature(read_buf, core_io_borrowed_buf, tcp_linger))]
 // The QUIC listener can refuse the allocation of a connection.
 #![cfg_attr(feature = "tls", feature(allocator_ext))]
+// The HPACK and QPACK encoders zero the free bytes of a block, and then write it in place.
+#![feature(maybe_uninit_fill)]
 
 pub use rstypes::{buffer, capacity, time};
 

@@ -285,7 +285,8 @@ fn free<B: BufferMut>(out: &WriteLoan<B>) -> usize {
 
 /// Writes `value` as an integer with a prefix of `prefix` bits after the `flags` bits.
 fn put<B: BufferMut>(out: &mut WriteLoan<B>, value: u64, prefix: u32, flags: u8) {
-    integer::encode(value, prefix, flags, |bytes| {
-        out.fill_from(bytes);
-    });
+    // An integer of 64 bits has at most 10 continuation bytes.
+    let mut bytes = [0; 11];
+    let len = integer::write(value, prefix, flags, &mut bytes);
+    out.fill_from(&bytes[..len]);
 }

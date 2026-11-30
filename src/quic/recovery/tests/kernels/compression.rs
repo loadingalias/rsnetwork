@@ -1,5 +1,6 @@
 //! NET-K-3 to NET-K-5. Each pass starts a connection and uses its table for 256 requests.
 
+use core::convert::identity;
 use core::hint::black_box;
 use criterion::{Criterion, Throughput};
 use rstypes::buffer::WriteLoan;
@@ -242,8 +243,12 @@ pub(super) fn huffman(c: &mut Criterion) {
         ),
         ("octets", octets.as_slice()),
     ] {
-        let mut code = Vec::new();
-        huffman::encode(input.iter().copied(), |part| code.extend_from_slice(part));
+        // A code has at most 30 bits, so a string has at most 4 bytes for each byte, and 1 for the
+        // padding.
+        let mut space = vec![0; 4 * input.len() + 1];
+        let limit = space.len();
+        let len = huffman::encode(input, identity, &mut space, limit).unwrap();
+        let code = space[..len].to_vec();
         if name == "short" {
             assert_eq!(
                 code,
@@ -261,11 +266,7 @@ pub(super) fn huffman(c: &mut Criterion) {
             })
         });
         group.bench_function(format!("encode_{name}"), |b| {
-            b.iter(|| {
-                out.clear();
-                huffman::encode(black_box(input).iter().copied(), |part| out.extend_from_slice(part));
-                black_box(&out);
-            })
+            b.iter(|| black_box(huffman::encode(black_box(input), identity, &mut space, limit)))
         });
     }
 }

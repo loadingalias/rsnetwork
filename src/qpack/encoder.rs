@@ -10,9 +10,9 @@ use rstypes::capacity::{Budget, Permit};
 use super::table::{Dynamic, STATIC, STATIC_INDEX};
 use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack::index::{Entries, Keys};
+use crate::hpack::index::{self, Entries, FOLDED, Keys};
 use crate::hpack::table::{OVERHEAD, Table};
-use crate::hpack::{huffman, integer, sensitive};
+use crate::hpack::{Case, integer, sensitive, string};
 
 /// The QPACK encoder of one connection: the one owner of its dynamic table.
 ///
@@ -230,25 +230,36 @@ impl Encoder {
             required: 0,
             oldest: u64::MAX,
         };
-        for line in lines {
-            self.line(line, &mut encode, section, instructions);
-        }
+        let mut len = 0;
+        let filled = section.fill_with(|free| {
+            let lines_bytes = free[..needed].write_filled(0);
+            let mut lower = [0; FOLDED];
+            for (index, line) in lines.enumerate() {
+                len += self.line(
+                    index,
+                    line,
+                    &mut encode,
+                    &mut lower,
+                    &mut lines_bytes[len..],
+                    instructions,
+                );
+            }
+            &mut lines_bytes[..len]
+        });
+        assert_eq!(filled, len, "the lines start at the first free byte");
         let mut prefix = Prefix { bytes: [0; 22], len: 0 };
-        let mut write = |bytes: &[u8]| {
-            prefix.bytes[prefix.len..prefix.len + bytes.len()].copy_from_slice(bytes);
-            prefix.len += bytes.len();
-        };
         let Encode { base, required, .. } = encode;
         if required == 0 {
-            write(&[0, 0]);
+            prefix.len = 2;
         } else {
             // A reference needs a capacity of at least one entry, so `entries` is not zero.
-            integer::encode(required % (2 * entries) + 1, 8, 0x00, &mut write);
-            if base >= required {
-                integer::encode(base - required, 7, 0x00, &mut write);
+            prefix.len = integer::write(required % (2 * entries) + 1, 8, 0x00, &mut prefix.bytes);
+            let delta = &mut prefix.bytes[prefix.len..];
+            prefix.len += if base >= required {
+                integer::write(base - required, 7, 0x00, delta)
             } else {
-                integer::encode(required - base - 1, 7, 0x80, &mut write);
-            }
+                integer::write(required - base - 1, 7, 0x80, delta)
+            };
             // The list has the capacity of `sections`, and `below` was zero when it was full.
             self.sections.push_back(Section {
                 stream,
@@ -259,55 +270,98 @@ impl Encoder {
         Ok(prefix)
     }
 
-    /// Encodes one line of a section (RFC 9204, section 4.5).
-    fn line<B: BufferMut, C: BufferMut>(
+    /// Writes line `index` of a section (RFC 9204, section 4.5) at the start of `out`, which
+    /// holds its longest form, and gives its length. `lower` is the room for its name in
+    /// lowercase.
+    fn line<C: BufferMut>(
+        &mut self,
+        index: usize,
+        line: FieldLine<'_>,
+        encode: &mut Encode,
+        lower: &mut [u8; FOLDED],
+        out: &mut [u8],
+        instructions: &mut WriteLoan<C>,
+    ) -> usize {
+        // A sender often sends the lines of the last section again in the same order. An entry
+        // went in neither marked nor sensitive, and the rule depends only on its name and value.
+        let ring = &self.table.ring;
+        if !line.never_indexed
+            && let Some(position) = self.entries.predicted(ring, index)
+            && let absolute = self.table.inserted - 1 - position as u64
+            && absolute < encode.below
+            && ring
+                .get(position)
+                .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name))
+        {
+            return reference(encode, absolute, out);
+        }
+        let (len, entry) = self.search(line, encode, lower, out, instructions);
+        self.entries.predict(index, entry);
+        len
+    }
+
+    /// Writes `line` as [`line`](Self::line) does. Gives its length, and the position of the entry
+    /// of the dynamic table that it names or inserted.
+    fn search<C: BufferMut>(
         &mut self,
         line: FieldLine<'_>,
         encode: &mut Encode,
-        section: &mut WriteLoan<B>,
+        lower: &mut [u8; FOLDED],
+        out: &mut [u8],
         instructions: &mut WriteLoan<C>,
-    ) {
-        let never_indexed = line.never_indexed || sensitive(line.name, line.value);
-        let keys = Keys::exact(line.name, line.value);
-        let (exact_static, named_static) = STATIC_INDEX.find(keys, line.name, line.value);
-        if let Some(index) = exact_static.filter(|_| !never_indexed) {
-            put(section, index as u64, 6, 0xc0);
-            return;
+    ) -> (usize, Option<usize>) {
+        // Each sensitive name is shorter than a name that does not fold on the stack.
+        let never_indexed =
+            line.never_indexed || index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value));
+        let named_static = STATIC_INDEX.name(line.name);
+        if !never_indexed && let Some(index) = named_static.and_then(|first| STATIC_INDEX.value(first, line.value)) {
+            return (integer::write(index as u64, 6, 0xc0, out), None);
         }
-        let (exact, mut named) = self.find(keys, line, encode.below);
-        let mut reference = exact.filter(|&index| !never_indexed && index < encode.below);
-        if !never_indexed && exact.is_none() && self.insert(line, keys, named_static, encode, instructions) {
-            let index = self.table.inserted - 1;
-            if index < encode.below {
-                reference = Some(index);
-            } else {
-                // The insertion can evict the entry of the name.
-                named = self.find(keys, line, encode.below).1;
-            }
+        // The dynamic table holds no entry larger than its capacity.
+        let size = line
+            .name
+            .len()
+            .saturating_add(line.value.len())
+            .saturating_add(OVERHEAD);
+        let indexed = !never_indexed && size <= self.table.ring.max();
+        // An empty table has no entry of the name.
+        let keys = (indexed || (named_static.is_none() && self.table.ring.len() > 0))
+            .then(|| Keys::new(named_static, line.name, line.value));
+        let exact = keys.filter(|_| indexed).and_then(|keys| self.exact(keys, line));
+        let mut named_entry = exact;
+        if exact.is_none()
+            && let Some(keys) = keys.filter(|_| indexed)
+            && self.insert(line, keys, named_static, encode, instructions)
+        {
+            named_entry = Some(self.table.inserted - 1);
         }
-        if let Some(index) = reference {
-            if index < encode.base {
-                put(section, encode.base - 1 - index, 6, 0x80);
-            } else {
-                put(section, index - encode.base, 4, 0x10);
-            }
-            encode.refer(index);
-            return;
+        let entry = named_entry.and_then(|index| usize::try_from(self.table.inserted - 1 - index).ok());
+        if let Some(index) = named_entry.filter(|&index| index < encode.below) {
+            return (reference(encode, index, out), entry);
         }
         let flag = |set: u8| if never_indexed { set } else { 0 };
-        match (named_static, named) {
-            (Some(index), _) => put(section, index as u64, 4, 0x50 | flag(0x20)),
+        let room = "the section has the room of the longest line";
+        // The insertion can evict the entry of the name, so the name is found after it.
+        let named = named_static
+            .is_none()
+            .then(|| self.named(keys?, line, encode.below))
+            .flatten();
+        let at = match (named_static, named) {
+            (Some(index), _) => integer::write(index as u64, 4, 0x50 | flag(0x20), out),
             (None, Some(index)) => {
-                if index < encode.base {
-                    put(section, encode.base - 1 - index, 4, 0x40 | flag(0x20));
-                } else {
-                    put(section, index - encode.base, 3, flag(0x08));
-                }
                 encode.refer(index);
+                if index < encode.base {
+                    integer::write(encode.base - 1 - index, 4, 0x40 | flag(0x20), out)
+                } else {
+                    integer::write(index - encode.base, 3, flag(0x08), out)
+                }
             }
-            (None, None) => string(section, line.name, 3, 0x20 | flag(0x10)),
-        }
-        string(section, line.value, 7, 0x00);
+            (None, None) => string(line.name, Case::Same, 3, 0x20 | flag(0x10), out).expect(room),
+        };
+        (
+            at + string(line.value, Case::Same, 7, 0x00, &mut out[at..]).expect(room),
+            entry,
+        )
     }
 
     /// Inserts `line` into the dynamic table (RFC 9204, section 4.3) when the table has room
@@ -349,43 +403,64 @@ impl Encoder {
         // The decoder reads a name reference before the insertion evicts its entry.
         let named = named_static
             .is_none()
-            .then(|| self.find(keys, line, u64::MAX).1)
-            .flatten();
-        let relative = |index: u64| self.table.inserted - 1 - index;
-        let len = match (named_static, named) {
+            .then(|| self.named(keys, line, u64::MAX))
+            .flatten()
+            .map(|index| self.table.inserted - 1 - index);
+        let reference = |index: u64, flags: u8, region: &mut [u8]| {
+            (integer::len(index, 6) <= region.len()).then(|| integer::write(index, 6, flags, region))
+        };
+        let raw = match (named_static, named) {
             (Some(index), _) => integer::len(index as u64, 6),
-            (None, Some(index)) => integer::len(relative(index), 6),
-            (None, None) => string_len(line.name, 5),
-        } + string_len(line.value, 7);
-        if len > encode.instruction_end - out.filled().len() {
-            return false;
+            (None, Some(relative)) => integer::len(relative, 6),
+            (None, None) => integer::len(line.name.len() as u64, 5) + line.name.len(),
+        } + integer::len(line.value.len() as u64, 7)
+            + line.value.len();
+        let left = encode.instruction_end - out.filled().len();
+        let mut written = None;
+        let filled = out.fill_with(|free| {
+            let region = free[..raw.min(left)].write_filled(0);
+            let len = match (named_static, named) {
+                (Some(index), _) => reference(index as u64, 0xc0, region),
+                (None, Some(relative)) => reference(relative, 0x80, region),
+                (None, None) => string(line.name, Case::Same, 5, 0x40, region),
+            }
+            .and_then(|at| Some(at + string(line.value, Case::Same, 7, 0x00, &mut region[at..])?));
+            written = len;
+            &mut region[..len.unwrap_or(0)]
+        });
+        assert_eq!(
+            filled,
+            written.unwrap_or(0),
+            "the instruction starts at the first free byte"
+        );
+        if written.is_some() {
+            self.table.insert(line.name, line.value);
+            self.entries.insert(&self.table.ring, Some(keys));
         }
-        match (named_static, named) {
-            (Some(index), _) => put(out, index as u64, 6, 0xc0),
-            (None, Some(index)) => put(out, relative(index), 6, 0x80),
-            (None, None) => string(out, line.name, 5, 0x40),
-        }
-        string(out, line.value, 7, 0x00);
-        self.table.insert(line.name, line.value);
-        self.entries.insert(&self.table.ring, Some(keys));
-        true
+        written.is_some()
     }
 
-    /// The absolute index of the newest entry with the name and the value of `line`, and of the
-    /// newest entry with its name whose absolute index is less than `below`. When the newest entry
-    /// of the name is not below, an older one can be, and the table scans for it.
-    fn find(&self, keys: Keys, line: FieldLine<'_>, below: u64) -> (Option<u64>, Option<u64>) {
+    /// The absolute index of the newest entry with the name and the value of `line`.
+    fn exact(&self, keys: Keys, line: FieldLine<'_>) -> Option<u64> {
         let ring = &self.table.ring;
-        let absolute = |position: usize| self.table.inserted - 1 - position as u64;
-        let exact = self
-            .entries
+        self.entries
             .field(ring, keys, |name, value| name.is(line.name) && value.is(line.value))
-            .map(absolute);
-        let named = match self.entries.name(ring, keys, |name| name.is(line.name)).map(absolute) {
+            .map(|position| self.table.inserted - 1 - position as u64)
+    }
+
+    /// The absolute index of the newest entry with the name of `line` whose absolute index is less
+    /// than `below`. When the newest entry of the name is not below, an older one can be, and the
+    /// table scans for it.
+    fn named(&self, keys: Keys, line: FieldLine<'_>, below: u64) -> Option<u64> {
+        let ring = &self.table.ring;
+        match self
+            .entries
+            .name(ring, keys, |name| name.is(line.name))
+            .map(|position| self.table.inserted - 1 - position as u64)
+        {
             Some(index) if index >= below => self.table.find(line.name, line.value, below).1,
             named => named,
-        };
-        (exact, named)
+        }
     }
 
     /// Reads the next bytes of the decoder stream (RFC 9204, section 4.4). An instruction can end
@@ -487,33 +562,23 @@ impl Encoder {
     }
 }
 
+/// Writes an indexed field line (RFC 9204, section 4.5.2 or 4.5.3) for the entry with absolute
+/// index `index`, which the section can name, at the start of `out`. Gives its length.
+fn reference(encode: &mut Encode, index: u64, out: &mut [u8]) -> usize {
+    encode.refer(index);
+    if index < encode.base {
+        integer::write(encode.base - 1 - index, 6, 0x80, out)
+    } else {
+        integer::write(index - encode.base, 4, 0x10, out)
+    }
+}
+
 impl Encode {
     /// Records a reference of the section to the entry with absolute index `index`.
     fn refer(&mut self, index: u64) {
         self.required = self.required.max(index + 1);
         self.oldest = self.oldest.min(index);
         self.pinned = self.pinned.min(index);
-    }
-}
-
-/// The length of the string literal of `bytes` with a length prefix of `prefix` bits.
-fn string_len(bytes: &[u8], prefix: u32) -> usize {
-    let len = huffman::encoded_len(bytes.iter().copied()).min(bytes.len());
-    integer::len(len as u64, prefix) + len
-}
-
-/// Writes `bytes` as a string literal (RFC 9204, section 4.1.2) with a length prefix of `prefix`
-/// bits after the `flags` bits: a Huffman string when it is shorter.
-fn string<B: BufferMut>(out: &mut WriteLoan<B>, bytes: &[u8], prefix: u32, flags: u8) {
-    let huffman = huffman::encoded_len(bytes.iter().copied());
-    if huffman < bytes.len() {
-        put(out, huffman as u64, prefix, flags | 1 << prefix);
-        huffman::encode(bytes.iter().copied(), |piece| {
-            out.fill_from(piece);
-        });
-    } else {
-        put(out, bytes.len() as u64, prefix, flags);
-        out.fill_from(bytes);
     }
 }
 

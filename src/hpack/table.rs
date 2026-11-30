@@ -88,7 +88,9 @@ impl Bytes<'_> {
 
     /// Whether the bytes are `other`.
     pub(crate) fn is(&self, other: &[u8]) -> bool {
-        other.len() == self.len() && other.starts_with(self.0) && other.ends_with(self.1)
+        other
+            .split_at_checked(self.0.len())
+            .is_some_and(|(front, back)| back.len() == self.1.len() && same(front, self.0) && same(back, self.1))
     }
 
     /// Whether the bytes are `other`, with no regard to the case of ASCII letters.
@@ -97,6 +99,25 @@ impl Bytes<'_> {
             && other[..self.0.len()].eq_ignore_ascii_case(self.0)
             && other[self.0.len()..].eq_ignore_ascii_case(self.1)
     }
+}
+
+/// Whether `a` and `b`, of the same length, hold the same bytes. A string of at most 16 bytes
+/// compares in two loads from each, with no call to `memcmp`.
+#[inline]
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    assert_eq!(a.len(), b.len(), "the caller compares the lengths");
+    let len = a.len();
+    if len > 16 {
+        return a == b;
+    }
+    // Two loads that overlap when the string is shorter than twice their width.
+    if let (Some(front), Some(back)) = (a.first_chunk::<8>(), a.last_chunk::<8>()) {
+        return b.first_chunk::<8>() == Some(front) && b.last_chunk::<8>() == Some(back);
+    }
+    if let (Some(front), Some(back)) = (a.first_chunk::<4>(), a.last_chunk::<4>()) {
+        return b.first_chunk::<4>() == Some(front) && b.last_chunk::<4>() == Some(back);
+    }
+    len == 0 || (a[0] == b[0] && a[len / 2] == b[len / 2] && a[len - 1] == b[len - 1])
 }
 
 /// One entry: where its name starts in the ring, and the lengths of its name and value. The value
@@ -173,8 +194,13 @@ impl Table {
     /// The name and the value of entry `index`, where 0 is the newest.
     pub(crate) fn get(&self, index: usize) -> Option<(Bytes<'_>, Bytes<'_>)> {
         let entry = self.entries.get(index)?;
-        let value = (entry.start + entry.name) % self.ring.len();
+        let value = self.wrap(entry.start + entry.name);
         Some((self.span(entry.start, entry.name), self.span(value, entry.value)))
+    }
+
+    /// The position in the ring of `at`, a position that is less than twice the length of the ring.
+    fn wrap(&self, at: usize) -> usize {
+        at.checked_sub(self.ring.len()).unwrap_or(at)
     }
 
     fn span(&self, start: usize, len: usize) -> Bytes<'_> {
@@ -212,7 +238,7 @@ impl Table {
         }
         // The entries hold at most `max - OVERHEAD` bytes with the new one, so it fits in the
         // ring, and the count stays in the capacity of `entries`.
-        let start = (self.head + self.used) % self.ring.len();
+        let start = self.wrap(self.head + self.used);
         self.write(name, fold);
         self.write(value, false);
         self.entries.push_front(Entry {
@@ -226,7 +252,7 @@ impl Table {
     /// Writes `bytes` after the entries, in lowercase when `fold` is true.
     fn write(&mut self, bytes: &[u8], fold: bool) {
         let len = self.ring.len();
-        let at = (self.head + self.used) % len;
+        let at = self.wrap(self.head + self.used);
         let first = bytes.len().min(len - at);
         let (front, back) = bytes.split_at(first);
         self.ring[at..at + first].copy_from_slice(front);
@@ -253,7 +279,7 @@ impl Table {
         self.head = if self.entries.is_empty() {
             0
         } else {
-            (self.head + bytes) % self.ring.len()
+            self.wrap(self.head + bytes)
         };
     }
 

@@ -28,41 +28,32 @@ pub(crate) fn decode(bytes: &[u8], prefix: u32) -> Option<(u64, usize)> {
 
 /// The number of bytes of `value` as an integer with a prefix of `prefix` bits.
 pub(crate) fn len(value: u64, prefix: u32) -> usize {
-    let max = (1_u64 << prefix) - 1;
-    let mut len = 1;
-    if value >= max {
-        let mut rest = value - max;
-        len += 1;
-        while rest >= 0x80 {
-            rest >>= 7;
-            len += 1;
-        }
+    match value.checked_sub((1_u64 << prefix) - 1) {
+        None => 1,
+        // The first byte, and one continuation byte for each 7 bits of the rest, at least one.
+        Some(rest) => 2 + (rest | 1).ilog2() as usize / 7,
     }
-    len
 }
 
-/// Encodes `value` as an integer with a prefix of `prefix` bits, after the `flags` bits of the
-/// first byte above the prefix, and gives its bytes to `put`.
+/// Writes `value` as an integer with a prefix of `prefix` bits, after the `flags` bits of the
+/// first byte above the prefix, at the start of `out`. Gives the number of its bytes.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "each byte holds a value that is less than its prefix or less than 0x80"
 )]
-pub(crate) fn encode(value: u64, prefix: u32, flags: u8, mut put: impl FnMut(&[u8])) {
+pub(crate) fn write(value: u64, prefix: u32, flags: u8, out: &mut [u8]) -> usize {
     let max = (1_u64 << prefix) - 1;
-    let mut bytes = [0_u8; 11];
-    if value < max {
-        bytes[0] = flags | value as u8;
-        put(&bytes[..1]);
-        return;
-    }
-    bytes[0] = flags | max as u8;
-    let mut rest = value - max;
+    let Some(mut rest) = value.checked_sub(max) else {
+        out[0] = flags | value as u8;
+        return 1;
+    };
+    out[0] = flags | max as u8;
     let mut used = 1;
     while rest >= 0x80 {
-        bytes[used] = (rest & 0x7f) as u8 | 0x80;
+        out[used] = (rest & 0x7f) as u8 | 0x80;
         rest >>= 7;
         used += 1;
     }
-    bytes[used] = rest as u8;
-    put(&bytes[..=used]);
+    out[used] = rest as u8;
+    used + 1
 }

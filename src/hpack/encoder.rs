@@ -5,9 +5,9 @@ use core::fmt;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
-use super::index::{Entries, Keys};
+use super::index::{self, Entries, FOLDED, Keys};
 use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table};
-use super::{EncodeError, FieldLine, huffman, integer, sensitive};
+use super::{Case, EncodeError, FieldLine, integer, sensitive, string};
 use crate::drive::{Error, Kind};
 
 /// The maximum size of a dynamic table when an HTTP/2 connection starts: the initial value of
@@ -102,119 +102,150 @@ impl Encoder {
         lines: impl Iterator<Item = FieldLine<'a>> + Clone,
         out: &mut WriteLoan<B>,
     ) -> Result<(), EncodeError> {
-        let max = self.table.max();
         let needed = self.needed(lines.clone());
         let available = out.capacity() - out.filled().len();
         if needed > available {
             return Err(EncodeError::Full { needed, available });
         }
-        let mut put = |bytes: &[u8]| {
-            out.fill_from(bytes);
-        };
-        if let Some(low) = self.low.take() {
-            integer::encode(low as u64, 5, 0x20, &mut put);
-            if low != max {
-                integer::encode(max as u64, 5, 0x20, &mut put);
-            }
-        }
-        for line in lines {
-            let never_indexed = line.never_indexed || sensitive(line.name, line.value);
-            let keys = Keys::folded(line.name, line.value);
-            let (exact, named) = self.find(line, keys);
-            if let Some(index) = exact.filter(|_| !never_indexed) {
-                integer::encode(index as u64, 7, 0x80, &mut put);
-                continue;
-            }
-            let size = line
-                .name
-                .len()
-                .saturating_add(line.value.len())
-                .saturating_add(OVERHEAD);
-            let insert = !never_indexed && size <= self.table.max();
-            let (prefix, flags) = match (insert, never_indexed) {
-                (true, _) => (6, 0x40),
-                (false, true) => (4, 0x10),
-                (false, false) => (4, 0x00),
-            };
-            match named {
-                Some(index) => integer::encode(index as u64, prefix, flags, &mut put),
-                None => {
-                    put(&[flags]);
-                    name(line.name, &mut put);
-                }
-            }
-            string(line.value, &mut put);
-            if insert {
-                self.table.insert_folded(line.name, line.value);
-                self.entries.insert(&self.table, keys);
-            }
-        }
+        let mut len = 0;
+        let filled = out.fill_with(|free| {
+            let block = free[..needed].write_filled(0);
+            len = self.block(lines, block);
+            &mut block[..len]
+        });
+        assert_eq!(filled, len, "the block starts at the first free byte");
         Ok(())
     }
 
-    /// The index of the entry with the name and the value of `line`, and of the first entry with
-    /// its name: of the static table first, then of the newest entry of the dynamic table. A line
-    /// with no keys scans the tables.
-    fn find(&self, line: FieldLine<'_>, keys: Option<Keys>) -> (Option<usize>, Option<usize>) {
-        let Some(keys) = keys else {
-            return self.table.find(line.name, line.value);
-        };
-        let (exact, named) = STATIC_INDEX.find(keys, line.name, line.value);
-        let (exact, named) = (exact.map(|entry| entry + 1), named.map(|entry| entry + 1));
-        if exact.is_some() {
-            return (exact, named);
+    /// Writes the block of `lines` at the start of `out`, which holds the longest block. Gives its
+    /// length.
+    fn block<'a>(&mut self, lines: impl Iterator<Item = FieldLine<'a>>, out: &mut [u8]) -> usize {
+        let mut at = 0;
+        if let Some(low) = self.low.take() {
+            let max = self.table.max();
+            at += integer::write(low as u64, 5, 0x20, out);
+            if low != max {
+                at += integer::write(max as u64, 5, 0x20, &mut out[at..]);
+            }
         }
-        let dynamic = |position: usize| STATIC.len() + 1 + position;
-        let exact = self
-            .entries
-            .field(&self.table, keys, |name, value| {
-                keys.named(name, line.name) && value.is(line.value)
-            })
-            .map(dynamic);
-        let named = named.or_else(|| {
-            self.entries
-                .name(&self.table, keys, |name| keys.named(name, line.name))
-                .map(dynamic)
-        });
-        (exact, named)
+        let mut lower = [0; FOLDED];
+        for (index, line) in lines.enumerate() {
+            at += self.line(index, line, &mut lower, &mut out[at..]);
+        }
+        at
     }
+
+    /// Writes line `index` of the block at the start of `out`, and gives its length. `lower` is
+    /// the room for its name in lowercase.
+    fn line(&mut self, index: usize, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> usize {
+        // A sender often sends the lines of the last block again in the same order. An entry went
+        // in neither marked nor sensitive, and the rule depends only on its name and value.
+        if !line.never_indexed
+            && let Some(position) = self.entries.predicted(&self.table, index)
+            && self
+                .table
+                .get(position)
+                .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name))
+        {
+            return integer::write((STATIC.len() + 1 + position) as u64, 7, 0x80, out);
+        }
+        let (len, entry) = self.search(line, lower, out);
+        self.entries.predict(index, entry);
+        len
+    }
+
+    /// Writes `line` at the start of `out`. Gives its length, and the position of the entry of the
+    /// dynamic table that it indexed or inserted.
+    fn search(&mut self, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> (usize, Option<usize>) {
+        let Some(name) = index::lower(line.name, lower) else {
+            return (self.scan(line, out), None);
+        };
+        let value = line.value;
+        let never_indexed = line.never_indexed || sensitive(name, value);
+        let first = STATIC_INDEX.name(name);
+        if !never_indexed && let Some(entry) = first.and_then(|first| STATIC_INDEX.value(first, value)) {
+            return (integer::write(entry as u64 + 1, 7, 0x80, out), None);
+        }
+        // The dynamic table holds no entry larger than its maximum size.
+        let insert =
+            !never_indexed && name.len().saturating_add(value.len()).saturating_add(OVERHEAD) <= self.table.max();
+        // An empty table has no entry of the name.
+        let keys = (insert || (first.is_none() && self.table.len() > 0)).then(|| Keys::new(first, name, value));
+        let dynamic = |position: usize| STATIC.len() + 1 + position;
+        if insert
+            && let Some(keys) = keys
+            && let Some(position) = self.entries.field(&self.table, keys, |n, v| n.is(name) && v.is(value))
+        {
+            return (integer::write(dynamic(position) as u64, 7, 0x80, out), Some(position));
+        }
+        let named = first.map(|first| first + 1).or_else(|| {
+            let keys = keys?;
+            self.entries.name(&self.table, keys, |n| n.is(name)).map(dynamic)
+        });
+        let len = literal(named, name, Case::Same, value, insert, never_indexed, out);
+        if insert {
+            self.table.insert(name, value);
+            self.entries.insert(&self.table, keys);
+        }
+        (len, insert.then_some(0))
+    }
+
+    /// Writes `line`, whose name has an uppercase letter and is too long to fold on the stack, at
+    /// the start of `out`, as [`line`](Self::line) does, with a scan of the tables. Gives its
+    /// length.
+    fn scan(&mut self, line: FieldLine<'_>, out: &mut [u8]) -> usize {
+        // Each sensitive name is shorter than such a name.
+        let never_indexed = line.never_indexed;
+        let (exact, named) = self.table.find(line.name, line.value);
+        if let Some(index) = exact.filter(|_| !never_indexed) {
+            return integer::write(index as u64, 7, 0x80, out);
+        }
+        let size = line
+            .name
+            .len()
+            .saturating_add(line.value.len())
+            .saturating_add(OVERHEAD);
+        let insert = !never_indexed && size <= self.table.max();
+        let len = literal(named, line.name, Case::Lower, line.value, insert, never_indexed, out);
+        if insert {
+            self.table.insert_folded(line.name, line.value);
+            self.entries.insert(&self.table, None);
+        }
+        len
+    }
+}
+
+/// Writes a literal at the start of `out` (RFC 7541, section 6.2): the index `named` of its name,
+/// or its name in `case`, and its value. It is a literal with incremental indexing for `insert`,
+/// else a literal that is `never_indexed`, or else one without indexing. Gives its length.
+fn literal(
+    named: Option<usize>,
+    name: &[u8],
+    case: Case,
+    value: &[u8],
+    insert: bool,
+    never_indexed: bool,
+    out: &mut [u8],
+) -> usize {
+    let (prefix, flags) = match (insert, never_indexed) {
+        (true, _) => (6, 0x40),
+        (false, true) => (4, 0x10),
+        (false, false) => (4, 0x00),
+    };
+    let room = "the block has the room of the longest literal";
+    let at = match named {
+        Some(index) => integer::write(index as u64, prefix, flags, out),
+        None => {
+            out[0] = flags;
+            1 + string(name, case, 7, 0x00, &mut out[1..]).expect(room)
+        }
+    };
+    at + string(value, Case::Same, 7, 0x00, &mut out[at..]).expect(room)
 }
 
 /// The longest string literal of `bytes`: its length and its bytes, with no Huffman coding.
 fn string_len(bytes: &[u8]) -> usize {
     integer::len(bytes.len() as u64, 7).saturating_add(bytes.len())
-}
-
-/// Writes `bytes` as a string literal (RFC 7541, section 5.2): a Huffman string when it is
-/// shorter.
-fn string(bytes: &[u8], put: &mut impl FnMut(&[u8])) {
-    let huffman = huffman::encoded_len(bytes.iter().copied());
-    if huffman < bytes.len() {
-        integer::encode(huffman as u64, 7, 0x80, &mut *put);
-        huffman::encode(bytes.iter().copied(), put);
-    } else {
-        integer::encode(bytes.len() as u64, 7, 0x00, &mut *put);
-        put(bytes);
-    }
-}
-
-/// Writes the name `bytes` in lowercase as a string literal, as [`string`] does.
-fn name(bytes: &[u8], put: &mut impl FnMut(&[u8])) {
-    let folded = || bytes.iter().map(u8::to_ascii_lowercase);
-    let huffman = huffman::encoded_len(folded());
-    if huffman < bytes.len() {
-        integer::encode(huffman as u64, 7, 0x80, &mut *put);
-        huffman::encode(folded(), put);
-    } else {
-        integer::encode(bytes.len() as u64, 7, 0x00, &mut *put);
-        let mut piece = [0_u8; 64];
-        for chunk in bytes.chunks(piece.len()) {
-            let piece = &mut piece[..chunk.len()];
-            piece.copy_from_slice(chunk);
-            piece.make_ascii_lowercase();
-            put(piece);
-        }
-    }
 }
 
 impl fmt::Debug for Encoder {

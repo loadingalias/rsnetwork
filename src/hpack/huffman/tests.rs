@@ -1,8 +1,14 @@
+use core::convert::identity;
+
 use super::{CODES, Invalid, decode, encode, encoded_len};
 
+/// The Huffman string of `string`, also when it is longer: a code has at most 30 bits, so the
+/// string has at most 4 bytes for each byte, and 1 for the padding.
 fn encoded(string: &[u8]) -> Vec<u8> {
-    let mut code = Vec::new();
-    encode(string.iter().copied(), |piece| code.extend_from_slice(piece));
+    let mut code = vec![0; 4 * string.len() + 1];
+    let limit = code.len();
+    let len = encode(string, identity, &mut code, limit).expect("the string fits");
+    code.truncate(len);
     code
 }
 
@@ -74,8 +80,7 @@ fn each_byte_value_survives_a_round_trip() {
     strings.push(all.clone());
     strings.push(all.iter().rev().copied().collect());
     for string in strings {
-        let mut code = Vec::new();
-        encode(string.iter().copied(), |piece| code.extend_from_slice(piece));
+        let code = encoded(&string);
         assert_eq!(code.len(), encoded_len(string.iter().copied()));
         let mut out = Vec::new();
         assert_eq!(decode(&code, &mut out, usize::MAX), Ok(string.len()));
