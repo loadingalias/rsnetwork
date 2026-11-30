@@ -14,6 +14,11 @@ use crate::drive::{Error, Kind};
 /// `SETTINGS_HEADER_TABLE_SIZE` (RFC 9113, section 6.5.2).
 const INITIAL: usize = 4096;
 
+/// The lines of a name in a row with no entry that still go into the dynamic table. A literal
+/// with incremental indexing costs as many bytes as one without, so a line that does not come
+/// again costs only the entries that it evicts.
+const ALLOWED: u8 = 3;
+
 /// The HPACK encoder of one connection: the one owner of its dynamic table.
 ///
 /// [`new`](Self::new) charges and allocates its dynamic table. [`encode`](Self::encode) never
@@ -46,7 +51,7 @@ impl Encoder {
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
         let unavailable = || Error::new(Kind::Overload, "the memory for the encoder is not available");
         let mut table = Table::new(table_bytes).ok_or_else(unavailable)?;
-        let entries = Entries::new(table_bytes).ok_or_else(unavailable)?;
+        let entries = Entries::new(table_bytes, ALLOWED).ok_or_else(unavailable)?;
         let max = table_bytes.min(INITIAL);
         table.set_max(max);
         Ok(Self {
@@ -94,6 +99,10 @@ impl Encoder {
     /// [`never_indexed`](FieldLine::never_indexed), or that the sensitive-field rule selects, is
     /// a literal that is never indexed: it never goes into the table and is never sent as an
     /// index.
+    ///
+    /// A line also stays out of the table when each of the last 3 lines of its name found no
+    /// entry: such a name has a new value in each line. Such a line still goes in when its name
+    /// and value came in one of the recent lines with no entry.
     ///
     /// Refuses, and writes and changes nothing, if `out` has fewer free bytes than the longest
     /// block that `lines` can give.
@@ -158,6 +167,7 @@ impl Encoder {
                 .get(position)
                 .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name))
         {
+            self.entries.hit_predicted(index);
             return integer::write((STATIC.len() + 1 + position) as u64, 7, 0x80, out);
         }
         let (len, entry) = self.search(line, lower, out);
@@ -187,8 +197,10 @@ impl Encoder {
             && let Some(keys) = keys
             && let Some(position) = self.entries.field(&self.table, keys, |n, v| n.is(name) && v.is(value))
         {
+            self.entries.hit(keys);
             return (integer::write(dynamic(position) as u64, 7, 0x80, out), Some(position));
         }
+        let insert = insert && keys.is_some_and(|keys| self.entries.admit(keys));
         let named = first.map(|first| first + 1).or_else(|| {
             let keys = keys?;
             self.entries.name(&self.table, keys, |n| n.is(name)).map(dynamic)

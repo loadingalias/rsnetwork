@@ -62,6 +62,10 @@ entry:
 - A line that a table entry has, with its name and value, is one index.
 - Another line is a literal. It names the entry of its name when an entry has the name, and it
   goes into the dynamic table when it fits there.
+- A line stays out of the dynamic table when each of the last 3 lines of its name found no entry.
+  Such a name has a new value in each block, for example `:path` or a request ID, and its entries
+  would evict entries that come again. The line still goes in when the same name and value came
+  in one of the recent lines with no entry.
 - A string is Huffman coded only when that makes it shorter.
 - When the size of the table changed, the next block starts with the size updates of RFC 7541,
   section 4.2.
@@ -109,8 +113,8 @@ large table entry again and again, for example one literal after another that ea
 entry. A block decodes in one call, so `work` also bounds that call.
 
 `Encoder::new(table_bytes, &budget)` charges `table_bytes`, the positions of at most
-`table_bytes / 32` entries, and the index that finds them: 16 to 24 bytes for each of those
-entries, and 64 bytes for a table of 32 bytes or more. A `table_bytes` of 2,097,120 or more
+`table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those
+entries, and 512 bytes for a table of 32 bytes or more. A `table_bytes` of 2,097,120 or more
 refuses with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or
 `Lines::new` with `Kind::Overload`, and nothing is allocated.
 

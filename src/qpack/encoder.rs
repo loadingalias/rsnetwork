@@ -14,6 +14,24 @@ use crate::hpack::index::{self, Entries, FOLDED, Keys};
 use crate::hpack::table::{OVERHEAD, Table};
 use crate::hpack::{Case, integer, sensitive, string};
 
+/// The lines of a name in a row with no entry that still go into the dynamic table. An insertion
+/// costs its bytes on the encoder stream, and also in the section when the section cannot name
+/// the new entry, so QPACK lets fewer lines in than HPACK.
+const ALLOWED: u8 = 1;
+
+/// The names whose values seldom come again, the list of nghttp2. A line of such a name goes into
+/// the table only when it came again, until a line of the name finds its entry.
+const NEW_VALUES: [&[u8]; 8] = [
+    b":path",
+    b"age",
+    b"content-length",
+    b"etag",
+    b"if-modified-since",
+    b"if-none-match",
+    b"location",
+    b"set-cookie",
+];
+
 /// The QPACK encoder of one connection: the one owner of its dynamic table.
 ///
 /// [`new`](Self::new) charges and allocates all of its memory: the dynamic table and the list of
@@ -102,7 +120,10 @@ impl Encoder {
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
         let unavailable = Error::new(Kind::Overload, "the memory for the encoder is not available");
         let table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
-        let entries = Entries::new(limits.table_bytes).ok_or(unavailable)?;
+        let mut entries = Entries::new(limits.table_bytes, ALLOWED).ok_or(unavailable)?;
+        for first in NEW_VALUES.iter().filter_map(|name| STATIC_INDEX.name(name)) {
+            entries.expect_new_values(first);
+        }
         let mut sections = VecDeque::new();
         sections.try_reserve_exact(limits.sections).map_err(|_| unavailable)?;
         Ok(Self {
@@ -157,11 +178,16 @@ impl Encoder {
     ///
     /// A line is an index when a table entry has its name and value. Otherwise, it goes into the
     /// dynamic table when the table and `instructions` have room for it, and then it is an index
-    /// when the section can name the new entry. Else it is a literal, with the index of its
-    /// name when an entry has the name. A string is a Huffman string when that is shorter. A
-    /// line that the caller marks [`never_indexed`](FieldLine::never_indexed), or that the
-    /// sensitive-field rule selects, is a literal that is never indexed: it never goes into the
-    /// table.
+    /// when the section can name the new entry. Else it is a literal, with the index of its name
+    /// when an entry has the name. A string is a Huffman string when that is shorter. A line that
+    /// the caller marks [`never_indexed`](FieldLine::never_indexed), or that the sensitive-field
+    /// rule selects, is a literal that is never indexed: it never goes into the table.
+    ///
+    /// A line also stays out of the table when the last line of its name found no entry. The
+    /// same holds for a line of `:path`, `age`, `content-length`, `etag`, `if-modified-since`,
+    /// `if-none-match`, `location`, or `set-cookie` until a line of the name finds its entry.
+    /// Such a line still goes in when its name and value came in one of the recent lines with no
+    /// entry.
     ///
     /// A section names entries that the decoder did not acknowledge only while the peer permits
     /// one more blocked stream (RFC 9204, section 2.1.2). An insertion evicts only entries that
@@ -293,6 +319,7 @@ impl Encoder {
                 .get(position)
                 .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name))
         {
+            self.entries.hit_predicted(index);
             return reference(encode, absolute, out);
         }
         let (len, entry) = self.search(line, encode, lower, out, instructions);
@@ -331,6 +358,7 @@ impl Encoder {
         let mut named_entry = exact;
         if exact.is_none()
             && let Some(keys) = keys.filter(|_| indexed)
+            && self.entries.admit(keys)
             && self.insert(line, keys, named_static, encode, instructions)
         {
             named_entry = Some(self.table.inserted - 1);
@@ -440,12 +468,15 @@ impl Encoder {
         written.is_some()
     }
 
-    /// The absolute index of the newest entry with the name and the value of `line`.
-    fn exact(&self, keys: Keys, line: FieldLine<'_>) -> Option<u64> {
+    /// The absolute index of the newest entry with the name and the value of `line`, which the
+    /// index then counts as a hit.
+    fn exact(&mut self, keys: Keys, line: FieldLine<'_>) -> Option<u64> {
         let ring = &self.table.ring;
-        self.entries
-            .field(ring, keys, |name, value| name.is(line.name) && value.is(line.value))
-            .map(|position| self.table.inserted - 1 - position as u64)
+        let position = self
+            .entries
+            .field(ring, keys, |name, value| name.is(line.name) && value.is(line.value))?;
+        self.entries.hit(keys);
+        Some(self.table.inserted - 1 - position as u64)
     }
 
     /// The absolute index of the newest entry with the name of `line` whose absolute index is less

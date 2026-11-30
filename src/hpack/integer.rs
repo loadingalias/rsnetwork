@@ -37,17 +37,32 @@ pub(crate) fn len(value: u64, prefix: u32) -> usize {
 
 /// Writes `value` as an integer with a prefix of `prefix` bits, after the `flags` bits of the
 /// first byte above the prefix, at the start of `out`. Gives the number of its bytes.
+///
+/// Most integers of a block fit in their prefix, so that byte is written at each caller.
+#[inline(always)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "each byte holds a value that is less than its prefix or less than 0x80"
 )]
 pub(crate) fn write(value: u64, prefix: u32, flags: u8, out: &mut [u8]) -> usize {
     let max = (1_u64 << prefix) - 1;
-    let Some(mut rest) = value.checked_sub(max) else {
-        out[0] = flags | value as u8;
-        return 1;
-    };
-    out[0] = flags | max as u8;
+    match value.checked_sub(max) {
+        None => {
+            out[0] = flags | value as u8;
+            1
+        }
+        Some(rest) => write_long(rest, flags | max as u8, out),
+    }
+}
+
+/// Writes the integer whose first byte is `first`, with a full prefix, and whose value is `rest`
+/// above the prefix. Gives the number of its bytes.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "each continuation byte holds a value that is less than 0x80"
+)]
+fn write_long(mut rest: u64, first: u8, out: &mut [u8]) -> usize {
+    out[0] = first;
     let mut used = 1;
     while rest >= 0x80 {
         out[used] = (rest & 0x7f) as u8 | 0x80;

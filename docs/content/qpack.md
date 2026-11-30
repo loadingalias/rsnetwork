@@ -80,6 +80,11 @@ The encoder writes each line in its shortest form that the state of the connecti
 - Another line goes into the dynamic table when the table has room and `encoder_stream` has room
   for the whole instruction. The section then names the new entry, if the peer permits one more
   blocked stream.
+- An insertion costs its bytes on the encoder stream, so a line stays out of the table when the
+  last line of its name found no entry. A line of `:path`, `age`, `content-length`, `etag`,
+  `if-modified-since`, `if-none-match`, `location`, or `set-cookie` also stays out until a line of
+  the name finds its entry. The line still goes in when the same name and value came in one of the
+  recent lines with no entry.
 - Else the line is a literal. It names the entry of its name when an entry has the name.
 - A string is Huffman coded only when that makes it shorter.
 
@@ -138,7 +143,7 @@ allocates. A budget that cannot pay refuses `Decoder::new`, `Lines::new`, or `En
 | `Limits::blocked_streams` | The streams that wait for insertions at one time. Send it as your `SETTINGS_QPACK_BLOCKED_STREAMS`. One stream more is a connection error | `Decoder::new` charges 16 bytes for each blocked stream |
 | `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | `Lines::new` charges `list_bytes`, and the positions of at most `list_bytes / 32` lines |
 | `Limits::work` | The work of one call to `receive`: the bytes that it reads, and each byte that it copies to the dynamic table | None |
-| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 16 to 24 bytes for each of those entries, and 64 bytes for a table of 32 bytes or more |
+| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, and 512 bytes for a table of 32 bytes or more |
 | `EncoderLimits::sections` | The sections with references to the dynamic table that wait for their acknowledgement. When this many wait, the next sections use only the static table and literals | `Encoder::new` charges 24 bytes for each section |
 
 A call to `receive` stops at the first step after its work reaches `work`, and then it read fewer

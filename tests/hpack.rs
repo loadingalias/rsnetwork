@@ -731,6 +731,30 @@ fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
     }
 }
 
+/// A name with a new value in each block, as `:path` often has, stops entering the dynamic table
+/// after 3 lines, so that its entries evict no entry that comes again (N221). A value of the name
+/// that comes again enters the table, and the next block names it with one byte.
+#[test]
+fn a_name_with_a_new_value_in_each_block_stops_entering_the_table() {
+    let budget = budget();
+    let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
+    let mut decoder = decoder(4096, &budget);
+    let paths = [
+        "/notes/0", "/notes/1", "/notes/2", "/notes/3", "/notes/4", "/notes/5", "/notes/5", "/notes/5",
+    ];
+    let mut kinds = Vec::new();
+    for path in paths {
+        let fields = [line(b":path", path.as_bytes()), line(b"accept", b"text/html")];
+        let block = encode(&mut encoder, fields.iter().copied());
+        let decoded = decoder.decode(&block).expect("the block decodes");
+        assert_eq!(lines(decoded), expected(&[(":path", path), ("accept", "text/html")]));
+        kinds.push(block[0]);
+    }
+    // 0x44 is a literal with incremental indexing of the name `:path`, 0x04 a literal without
+    // indexing, and 0xbe the newest entry of the dynamic table.
+    assert_eq!(kinds, [0x44, 0x44, 0x44, 0x04, 0x04, 0x04, 0x44, 0xbe]);
+}
+
 /// A cookie of 20 bytes or more has the entropy of a long value, so the rule indexes it, and the
 /// second block names it with one byte.
 #[test]

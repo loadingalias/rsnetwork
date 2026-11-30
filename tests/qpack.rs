@@ -562,6 +562,34 @@ fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
     }
 }
 
+/// A QPACK insertion costs its bytes on the encoder stream, so the rule asks for more than HPACK
+/// does (N221). A name with a new value in each section goes into the table only with its first
+/// line. A line of `:path`, whose values seldom come again, goes in only when its value came
+/// again.
+#[test]
+fn a_line_whose_value_does_not_come_again_stays_out_of_the_table() {
+    let budget = budget();
+    let mut encoder = encoder(4096, 0, &budget);
+    let mut peer = Peer::new(limits(4096, 0), &budget);
+    let mut inserted = Vec::new();
+    for (stream, id) in [(0, "7f3a"), (4, "91c2"), (8, "0b5e"), (12, "d4a8")] {
+        let fields = [line(b":path", b"/notes"), line(b"x-request-id", id.as_bytes())];
+        let (prefix, section, instructions) = encode(&mut encoder, stream, &fields);
+        peer.receive(&instructions);
+        let decoded = peer
+            .decode(stream, &[prefix, section].concat())
+            .expect("the section decodes");
+        assert_eq!(decoded, owned(&[(":path", "/notes"), ("x-request-id", id)]));
+        encoder.receive(&peer.written()).expect("the decoder stream is valid");
+        // The first section also sets the capacity of the table.
+        let insertions = instructions.get(if stream == 0 { 3 } else { 0 }..).unwrap_or_default();
+        // 0xc1 inserts with the name of static entry 1, `:path`, and 0x4_ or 0x6_ with a literal
+        // name.
+        inserted.push(insertions.first().map(|&first| first & 0xe0));
+    }
+    assert_eq!(inserted, [Some(0x60), Some(0xc0), None, None]);
+}
+
 #[test]
 fn the_encoder_names_unacknowledged_entries_only_within_the_blocked_limit() {
     let budget = budget();
