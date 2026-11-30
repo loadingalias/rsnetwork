@@ -27,6 +27,7 @@ pub(crate) fn decode(bytes: &[u8], prefix: u32) -> Option<(u64, usize)> {
 }
 
 /// The number of bytes of `value` as an integer with a prefix of `prefix` bits.
+#[inline]
 pub(crate) fn len(value: u64, prefix: u32) -> usize {
     match value.checked_sub((1_u64 << prefix) - 1) {
         None => 1,

@@ -710,24 +710,25 @@ fn a_sensitive_line_never_enters_the_dynamic_table() {
     }
 }
 
-/// A line that the caller marks is a literal that is never indexed, also when the table has an
-/// entry with its name and value because an earlier block sent the line with no mark (RFC 7541,
-/// section 6.2.3). The marked line has the place of the unmarked line in the block before it.
+/// A line that the caller marks is a literal that is never indexed, also when a table has an
+/// entry with its name and value: the dynamic table, because an earlier block sent the line with
+/// no mark, or the static table (RFC 7541, section 6.2.3). The marked line has the place of the
+/// unmarked line in the block before it.
 #[test]
 fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
     let budget = budget();
     let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
     let mut decoder = decoder(4096, &budget);
-    let unmarked = line(b"x-request-token", b"6b1c3f0e");
-    let marked = FieldLine {
+    let unmarked = [line(b"x-request-token", b"6b1c3f0e"), line(b":method", b"GET")];
+    let marked = unmarked.map(|line| FieldLine {
         never_indexed: true,
-        ..unmarked
-    };
-    for (line, mark) in [(unmarked, false), (marked, true)] {
-        let block = encode(&mut encoder, [line].into_iter());
+        ..line
+    });
+    for (lines, mark) in [(unmarked, false), (marked, true)] {
+        let block = encode(&mut encoder, lines.into_iter());
         let decoded = decoder.decode(&block).expect("the block decodes");
         let marks: Vec<_> = decoded.lines().map(|line| line.never_indexed).collect();
-        assert_eq!(marks, [mark], "the peer reads the mark of each block");
+        assert_eq!(marks, [mark, mark], "the peer reads the mark of each block");
     }
 }
 

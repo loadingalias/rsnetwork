@@ -5,7 +5,7 @@ use core::fmt;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
-use super::index::{self, Entries, FOLDED, Keys};
+use super::index::{self, Entries, Entry, FOLDED, Keys};
 use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table};
 use super::{Case, EncodeError, FieldLine, integer, sensitive, string};
 use crate::drive::{Error, Kind};
@@ -157,19 +157,35 @@ impl Encoder {
 
     /// Writes line `index` of the block at the start of `out`, and gives its length. `lower` is
     /// the room for its name in lowercase.
+    #[inline(always)]
     fn line(&mut self, index: usize, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> usize {
-        // A sender often sends the lines of the last block again in the same order. An entry went
-        // in neither marked nor sensitive, and the rule depends only on its name and value.
-        if !line.never_indexed
-            && let Some(position) = self.entries.predicted(&self.table, index)
-            && self
-                .table
-                .get(position)
-                .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name))
-        {
-            self.entries.hit_predicted(index);
-            return integer::write((STATIC.len() + 1 + position) as u64, 7, 0x80, out);
+        // A sender often sends the lines of the last block again in the same order. Each entry of
+        // the prediction was for a line neither marked nor sensitive, and the rule depends only on
+        // its name and value. A name with an uppercase letter misses the prediction.
+        if !line.never_indexed {
+            match self.entries.predicted(&self.table, index) {
+                Some(Entry::Static(entry)) if index::is(STATIC[entry], line.name, line.value) => {
+                    return integer::write(entry as u64 + 1, 7, 0x80, out);
+                }
+                Some(Entry::Dynamic(position))
+                    if self
+                        .table
+                        .get(position)
+                        .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name)) =>
+                {
+                    self.entries.hit_predicted(index);
+                    return integer::write((STATIC.len() + 1 + position) as u64, 7, 0x80, out);
+                }
+                _ => {}
+            }
         }
+        self.miss(index, line, lower, out)
+    }
+
+    /// Writes line `index`, which the prediction missed, as [`line`](Self::line) does. Out of line,
+    /// so that the lines that the prediction finds stay in the loop of the lines.
+    #[inline(never)]
+    fn miss(&mut self, index: usize, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> usize {
         let (len, entry) = self.search(line, lower, out);
         self.entries.predict(index, entry);
         len
@@ -177,7 +193,7 @@ impl Encoder {
 
     /// Writes `line` at the start of `out`. Gives its length, and the position of the entry of the
     /// dynamic table that it indexed or inserted.
-    fn search(&mut self, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> (usize, Option<usize>) {
+    fn search(&mut self, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> (usize, Option<Entry>) {
         let Some(name) = index::lower(line.name, lower) else {
             return (self.scan(line, out), None);
         };
@@ -185,7 +201,10 @@ impl Encoder {
         let never_indexed = line.never_indexed || sensitive(name, value);
         let first = STATIC_INDEX.name(name);
         if !never_indexed && let Some(entry) = first.and_then(|first| STATIC_INDEX.value(first, value)) {
-            return (integer::write(entry as u64 + 1, 7, 0x80, out), None);
+            return (
+                integer::write(entry as u64 + 1, 7, 0x80, out),
+                Some(Entry::Static(entry)),
+            );
         }
         // The dynamic table holds no entry larger than its maximum size.
         let insert =
@@ -198,7 +217,10 @@ impl Encoder {
             && let Some(position) = self.entries.field(&self.table, keys, |n, v| n.is(name) && v.is(value))
         {
             self.entries.hit(keys);
-            return (integer::write(dynamic(position) as u64, 7, 0x80, out), Some(position));
+            return (
+                integer::write(dynamic(position) as u64, 7, 0x80, out),
+                Some(Entry::Dynamic(position)),
+            );
         }
         let insert = insert && keys.is_some_and(|keys| self.entries.admit(keys));
         let named = first.map(|first| first + 1).or_else(|| {
@@ -210,7 +232,7 @@ impl Encoder {
             self.table.insert(name, value);
             self.entries.insert(&self.table, keys);
         }
-        (len, insert.then_some(0))
+        (len, insert.then_some(Entry::Dynamic(0)))
     }
 
     /// Writes `line`, whose name has an uppercase letter and is too long to fold on the stack, at
@@ -267,6 +289,7 @@ fn literal(
 }
 
 /// The longest string literal of `bytes`: its length and its bytes, with no Huffman coding.
+#[inline]
 fn string_len(bytes: &[u8]) -> usize {
     integer::len(bytes.len() as u64, 7).saturating_add(bytes.len())
 }

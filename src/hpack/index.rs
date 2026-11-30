@@ -200,10 +200,21 @@ impl<const N: usize> Static<N> {
 /// The entry that a line of the last block indexed or inserted.
 #[derive(Clone, Copy, Default)]
 struct Predicted {
-    /// The slot + 1 of the entry, or 0 for none.
+    /// The slot + 1 of an entry of the dynamic table, or 0 for none.
     slot: u16,
-    /// The class of the name of the entry.
+    /// The class of the name of the entry of the dynamic table.
     class: u8,
+    /// The index + 1 of an entry of the static table, or 0 for none.
+    fixed: u8,
+}
+
+/// An entry of a table that a line indexed or inserted.
+#[derive(Clone, Copy)]
+pub(crate) enum Entry {
+    /// The index of an entry of the static table.
+    Static(usize),
+    /// The position of an entry of the dynamic table, 0 for the newest.
+    Dynamic(usize),
 }
 
 /// The state of the rule for a table that can hold an entry.
@@ -214,6 +225,12 @@ struct Rule {
     /// The lines in a row of each class that missed the table, at most the allowed lines: one
     /// place for each `u8`, so that a class needs no bounds check.
     misses: [u8; 256],
+}
+
+/// Whether the static entry `(name, value)` has the name and the value of a line.
+#[inline(always)]
+pub(crate) fn is((name, value): (&[u8], &[u8]), line_name: &[u8], line_value: &[u8]) -> bool {
+    name.len() == line_name.len() && value.len() == line_value.len() && same(value, line_value) && same(name, line_name)
 }
 
 /// The index of the dynamic table of an encoder.
@@ -254,11 +271,8 @@ impl Entries {
         slots
             .checked_mul(2 * size_of::<u32>() + size_of::<u8>())?
             .checked_add(room.checked_mul(2 * size_of::<u16>())?)?
-            .checked_add(if slots == 0 {
-                0
-            } else {
-                PREDICTED * size_of::<Predicted>() + size_of::<Rule>()
-            })
+            .checked_add(PREDICTED * size_of::<Predicted>())?
+            .checked_add(if slots == 0 { 0 } else { size_of::<Rule>() })
     }
 
     /// Makes the index of an empty table, with its memory, or `None` if the memory is not
@@ -280,7 +294,7 @@ impl Entries {
             classes: zeros(slots)?,
             field_map: zeros(room)?,
             name_map: zeros(room)?,
-            predicted: zeros(if slots == 0 { 0 } else { PREDICTED })?,
+            predicted: zeros(PREDICTED)?,
             next: 0,
             puts: 0,
             rule,
@@ -308,10 +322,15 @@ impl Entries {
         (position < table.len()).then_some(position)
     }
 
-    /// The position of the live entry that line `line` of the last block indexed or inserted.
-    pub(crate) fn predicted(&self, table: &Table, line: usize) -> Option<usize> {
-        let slot = usize::from(self.predicted.get(line)?.slot).checked_sub(1)?;
-        self.live(table, slot)
+    /// The entry that line `line` of the last block indexed or inserted, if it is live.
+    #[inline(always)]
+    pub(crate) fn predicted(&self, table: &Table, line: usize) -> Option<Entry> {
+        let predicted = self.predicted.get(line)?;
+        if let Some(entry) = usize::from(predicted.fixed).checked_sub(1) {
+            return Some(Entry::Static(entry));
+        }
+        let slot = usize::from(predicted.slot).checked_sub(1)?;
+        self.live(table, slot).map(Entry::Dynamic)
     }
 
     /// Keeps the entry at `position`, or none, as the entry of line `line` of this block. It runs
@@ -319,19 +338,27 @@ impl Entries {
     #[inline(always)]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "`Entries::sizes` keeps each slot below u16::MAX"
+        reason = "`Entries::sizes` keeps each slot below u16::MAX, and a static table has at most 128 entries"
     )]
-    pub(crate) fn predict(&mut self, line: usize, position: Option<usize>) {
+    pub(crate) fn predict(&mut self, line: usize, entry: Option<Entry>) {
         if line >= self.predicted.len() {
             return;
         }
-        self.predicted[line] = position.map_or_else(Predicted::default, |position| {
-            let slot = self.turn(position);
-            Predicted {
-                slot: slot as u16 + 1,
-                class: self.classes[slot],
+        self.predicted[line] = match entry {
+            None => Predicted::default(),
+            Some(Entry::Static(entry)) => Predicted {
+                fixed: entry as u8 + 1,
+                ..Predicted::default()
+            },
+            Some(Entry::Dynamic(position)) => {
+                let slot = self.turn(position);
+                Predicted {
+                    slot: slot as u16 + 1,
+                    class: self.classes[slot],
+                    fixed: 0,
+                }
             }
-        });
+        };
     }
 
     /// Ends the count of the misses of `class`: the values of its name come again.

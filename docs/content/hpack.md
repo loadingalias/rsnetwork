@@ -114,7 +114,7 @@ entry. A block decodes in one call, so `work` also bounds that call.
 
 `Encoder::new(table_bytes, &budget)` charges `table_bytes`, the positions of at most
 `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those
-entries, and 512 bytes for a table of 32 bytes or more. A `table_bytes` of 2,097,120 or more
+entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. A `table_bytes` of 2,097,120 or more
 refuses with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or
 `Lines::new` with `Kind::Overload`, and nothing is allocated.
 

@@ -10,7 +10,7 @@ use rstypes::capacity::{Budget, Permit};
 use super::table::{Dynamic, STATIC, STATIC_INDEX};
 use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack::index::{self, Entries, FOLDED, Keys};
+use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys};
 use crate::hpack::table::{OVERHEAD, Table};
 use crate::hpack::{Case, integer, sensitive, string};
 
@@ -299,6 +299,7 @@ impl Encoder {
     /// Writes line `index` of a section (RFC 9204, section 4.5) at the start of `out`, which
     /// holds its longest form, and gives its length. `lower` is the room for its name in
     /// lowercase.
+    #[inline(always)]
     fn line<C: BufferMut>(
         &mut self,
         index: usize,
@@ -308,20 +309,43 @@ impl Encoder {
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
     ) -> usize {
-        // A sender often sends the lines of the last section again in the same order. An entry
-        // went in neither marked nor sensitive, and the rule depends only on its name and value.
+        // A sender often sends the lines of the last section again in the same order. Each entry of
+        // the prediction was for a line neither marked nor sensitive, and the rule depends only on
+        // its name and value.
         let ring = &self.table.ring;
-        if !line.never_indexed
-            && let Some(position) = self.entries.predicted(ring, index)
-            && let absolute = self.table.inserted - 1 - position as u64
-            && absolute < encode.below
-            && ring
-                .get(position)
-                .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name))
-        {
-            self.entries.hit_predicted(index);
-            return reference(encode, absolute, out);
+        if !line.never_indexed {
+            match self.entries.predicted(ring, index) {
+                Some(Entry::Static(entry)) if index::is(STATIC[entry], line.name, line.value) => {
+                    return integer::write(entry as u64, 6, 0xc0, out);
+                }
+                Some(Entry::Dynamic(position))
+                    if let absolute = self.table.inserted - 1 - position as u64
+                        && absolute < encode.below
+                        && ring
+                            .get(position)
+                            .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name)) =>
+                {
+                    self.entries.hit_predicted(index);
+                    return reference(encode, absolute, out);
+                }
+                _ => {}
+            }
         }
+        self.miss(index, line, encode, lower, out, instructions)
+    }
+
+    /// Writes line `index`, which the prediction missed, as [`line`](Self::line) does. Out of line,
+    /// so that the lines that the prediction finds stay in the loop of the lines.
+    #[inline(never)]
+    fn miss<C: BufferMut>(
+        &mut self,
+        index: usize,
+        line: FieldLine<'_>,
+        encode: &mut Encode,
+        lower: &mut [u8; FOLDED],
+        out: &mut [u8],
+        instructions: &mut WriteLoan<C>,
+    ) -> usize {
         let (len, entry) = self.search(line, encode, lower, out, instructions);
         self.entries.predict(index, entry);
         len
@@ -336,13 +360,13 @@ impl Encoder {
         lower: &mut [u8; FOLDED],
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
-    ) -> (usize, Option<usize>) {
+    ) -> (usize, Option<Entry>) {
         // Each sensitive name is shorter than a name that does not fold on the stack.
         let never_indexed =
             line.never_indexed || index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value));
         let named_static = STATIC_INDEX.name(line.name);
         if !never_indexed && let Some(index) = named_static.and_then(|first| STATIC_INDEX.value(first, line.value)) {
-            return (integer::write(index as u64, 6, 0xc0, out), None);
+            return (integer::write(index as u64, 6, 0xc0, out), Some(Entry::Static(index)));
         }
         // The dynamic table holds no entry larger than its capacity.
         let size = line
@@ -363,7 +387,9 @@ impl Encoder {
         {
             named_entry = Some(self.table.inserted - 1);
         }
-        let entry = named_entry.and_then(|index| usize::try_from(self.table.inserted - 1 - index).ok());
+        let entry = named_entry
+            .and_then(|index| usize::try_from(self.table.inserted - 1 - index).ok())
+            .map(Entry::Dynamic);
         if let Some(index) = named_entry.filter(|&index| index < encode.below) {
             return (reference(encode, index, out), entry);
         }
