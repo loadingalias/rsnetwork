@@ -540,99 +540,129 @@ fn append(out: &mut Vec<u8>, held: &[u8], limit: usize) -> usize {
     held.len()
 }
 
-/// The tables of the encoder, which the compiler makes from [`CODES`]: 2,304 bytes.
-struct Encode {
-    /// The code of each byte, from the most significant bit of a `u64`.
-    codes: [u64; 256],
-    /// The length of the code of each byte, in bits.
-    lens: [u8; 256],
-}
+/// The table of the encoder, which the compiler makes from [`CODES`]: 2,048 bytes. The entry of
+/// each byte has its code from the most significant bit, and the length of the code in bits in the
+/// low 8 bits. No code reaches the low 8 bits.
+static ENCODE: [u64; 256] = encode_table();
 
-static ENCODE: Encode = encode_tables();
-
-const fn encode_tables() -> Encode {
-    let mut tables = Encode {
-        codes: [0; 256],
-        lens: [0; 256],
-    };
+const fn encode_table() -> [u64; 256] {
+    let mut table = [0; 256];
     let mut byte = 0;
     while byte < 256 {
         let (code, len) = CODES[byte];
-        tables.codes[byte] = (code as u64) << (64 - len as u32);
-        tables.lens[byte] = len;
+        table[byte] = (code as u64) << (64 - len as u32) | len as u64;
         byte += 1;
     }
-    tables
+    table
 }
 
 /// The length in bytes of the Huffman string of `bytes`, with its padding.
 pub(crate) fn encoded_len(bytes: impl IntoIterator<Item = u8>) -> usize {
     let bits: u64 = bytes
         .into_iter()
-        .map(|byte| u64::from(ENCODE.lens[usize::from(byte)]))
+        .map(|byte| u64::from(len(ENCODE[usize::from(byte)])))
         .sum();
     usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
 }
 
-/// The bytes that the encoder joins into one code before it adds them to its accumulator. Seven
-/// codes of 8 bits, the longest of most text, fill [`JOINED`].
-const GROUP: usize = 7;
+/// The bytes that the encoder reads in one load and joins into one code before it adds them to its
+/// accumulator. Eight codes of 7 bits fill [`JOINED`]: most letters of text have 5 to 7 bits.
+const GROUP: usize = 8;
 
 /// The most bits of a group that join into one code: with the 7 bits that wait, they fill one
 /// store of 8 bytes.
-const JOINED: u32 = 56;
+const JOINED: u64 = 56;
+
+/// Joins the code of the entry `second` after the code of `first`, the entry of one byte. The code
+/// of the result is right only when the two lengths are at most 56 bits together. Its low 8 bits
+/// keep the length of `first` and none of `second`: the length of `second` is less than 32, and a
+/// shift of 5 bits or more removes it.
+#[inline(always)]
+const fn join(first: u64, second: u64) -> u64 {
+    // The shift uses the low 6 bits of `first`, which are its length.
+    first | second.wrapping_shr(len(first))
+}
+
+/// The length of the code of an entry, or of a sum of entries: its low 8 bits.
+const fn len(entry: u64) -> u32 {
+    (entry & 0xff) as u32
+}
 
 /// Writes the Huffman string of `bytes`, each byte after `fold`, padded with one bits to a byte
 /// (RFC 7541, section 5.2), at the start of `out`, if it has at most `limit` bytes. Gives its
 /// length, or `None` for a longer string. The bytes of `out` after the string can change. `limit`
 /// is at most the length of `out`.
 ///
-/// The codes of each group of bytes join into one code, which does not wait for the bytes before
+/// The codes of each group of 8 bytes join into one code, which does not wait for the bytes before
 /// it. The joined code goes into a 64-bit accumulator after the bits that wait, and the
 /// accumulator goes out in one store of 8 bytes. Its whole bytes stay in `out`, and the bits of
-/// the last byte wait.
+/// the last byte wait. The bytes after the last group join into one code in the same way.
 pub(crate) fn encode(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limit: usize) -> Option<usize> {
     assert!(limit <= out.len(), "the string can fill its limit");
-    let code = |byte: u8| {
-        let byte = usize::from(fold(byte));
-        (ENCODE.codes[byte], u32::from(ENCODE.lens[byte]))
-    };
-    // A partial length past 63 bits wraps, and its group then goes one code at a time.
-    let join = |(first, len): (u64, u32), (second, more): (u64, u32)| (first | second.wrapping_shr(len), len + more);
+    let entry = |byte: u8| ENCODE[usize::from(fold(byte))];
     let mut bits = Bits { acc: 0, held: 0, at: 0 };
+    // A group goes in one store while 8 bytes of `out` stay after the string, and while the string
+    // has at most `limit` bytes: then `at + 8` is at most `end`.
+    let end = out.len().min(limit + 8);
     let mut rest = bytes;
-    while bits.at + 8 <= out.len()
+    while bits.at + 8 <= end
         && let Some((group, after)) = rest.split_first_chunk::<GROUP>()
     {
         rest = after;
-        let codes = group.map(code);
-        let [a, b, c, d, e, f, g] = codes;
-        let joined = join(join(join(a, b), join(c, d)), join(join(e, f), g));
-        if joined.1 <= JOINED {
-            bits.add(joined, out);
+        let [a, b, c, d, e, f, g, h] = group.map(entry);
+        // The low 8 bits of a sum of entries are the sum of their lengths: at most 8 × 30.
+        let (ab, cd, ef, gh) = (
+            a.wrapping_add(b),
+            c.wrapping_add(d),
+            e.wrapping_add(f),
+            g.wrapping_add(h),
+        );
+        let (abcd, efgh) = (ab.wrapping_add(cd), ef.wrapping_add(gh));
+        let joined = len(abcd.wrapping_add(efgh));
+        if u64::from(joined) <= JOINED {
+            let left = join(a, b) | join(c, d).wrapping_shr(len(ab));
+            let right = join(e, f) | join(g, h).wrapping_shr(len(ef));
+            let code = (left | right.wrapping_shr(len(abcd))) & !0xff;
+            bits.add(code, joined, out);
         } else if bits.at + 4 * GROUP + 8 <= out.len() {
             // A code of more than 8 bits: two codes go in one store when they fit. A code adds at
             // most 4 whole bytes, so each store of the group fits in `out`.
-            for (first, second) in [(a, b), (c, d), (e, f), (g, (0, 0))] {
-                let pair = join(first, second);
-                if pair.1 <= JOINED {
-                    bits.add(pair, out);
+            for (first, second) in [(a, b), (c, d), (e, f), (g, h)] {
+                let pair = len(first.wrapping_add(second));
+                if u64::from(pair) <= JOINED {
+                    bits.add(join(first, second) & !0xff, pair, out);
                 } else {
-                    bits.add(first, out);
-                    bits.add(second, out);
+                    bits.add(first & !0xff, len(first), out);
+                    bits.add(second & !0xff, len(second), out);
                 }
             }
         } else {
-            for code in codes {
+            for code in [a, b, c, d, e, f, g, h] {
                 bits.push(code, out, limit)?;
             }
         }
-        if bits.at > limit {
-            return None;
+    }
+    // The bytes after the last group join into one code when it has at most 56 bits, one code after
+    // the other.
+    if rest.len() < GROUP && bits.at + 8 <= end {
+        // The sum has at most 7 × 30 bits in its low 8 bits.
+        let (mut code, mut sum) = (0_u64, 0_u64);
+        for &byte in rest {
+            let entry = entry(byte);
+            // A shift past 63 bits wraps, and then the code is too long to join, so it is not used.
+            code |= (entry & !0xff).wrapping_shr(len(sum));
+            sum += entry & 0xff;
+        }
+        if sum <= JOINED {
+            bits.add(code, len(sum), out);
+            rest = &[];
         }
     }
+    if bits.at > limit {
+        return None;
+    }
     for &byte in rest {
-        bits.push(code(byte), out, limit)?;
+        bits.push(entry(byte), out, limit)?;
     }
     // The padding is the most significant bits of EOS: ones, up to the next byte.
     if bits.held > 0 {
@@ -656,7 +686,7 @@ impl Bits {
     /// Adds `code` of `len` bits, at most 56, and writes its whole bytes to `out` in one store of
     /// 8 bytes. `out` holds at least 8 bytes after the bytes of the string.
     #[inline(always)]
-    fn add(&mut self, (code, len): (u64, u32), out: &mut [u8]) {
+    fn add(&mut self, code: u64, len: u32, out: &mut [u8]) {
         self.acc |= code >> self.held;
         self.held += len;
         out[self.at..self.at + 8].copy_from_slice(&self.acc.to_be_bytes());
@@ -665,17 +695,18 @@ impl Bits {
         self.held &= 7;
     }
 
-    /// Adds `code` of `len` bits, and writes its whole bytes to `out`: in one store of 8 bytes,
+    /// Adds the code of `entry`, and writes its whole bytes to `out`: in one store of 8 bytes,
     /// or one byte at a time near the end of `out`. `None` when the string has more than `limit`
     /// bytes. It is inlined, so that the bits stay in registers.
     #[inline(always)]
-    fn push(&mut self, (code, len): (u64, u32), out: &mut [u8], limit: usize) -> Option<()> {
+    fn push(&mut self, entry: u64, out: &mut [u8], limit: usize) -> Option<()> {
+        let code = entry & !0xff;
         if self.at + 8 <= out.len() {
-            self.add((code, len), out);
+            self.add(code, len(entry), out);
             return (self.at <= limit).then_some(());
         }
         self.acc |= code >> self.held;
-        self.held += len;
+        self.held += len(entry);
         while self.held >= 8 {
             *out.get_mut(self.at).filter(|_| self.at < limit)? = self.acc.to_be_bytes()[0];
             self.at += 1;
