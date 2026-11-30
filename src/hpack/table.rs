@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use super::index::Static;
+
 /// The entries of the static table: index 1 is the first row. The rows are the rows of RFC 7541,
 /// Appendix A, which a script took from the text of the RFC.
 pub(crate) const STATIC: [(&[u8], &[u8]); 61] = [
@@ -68,6 +70,9 @@ pub(crate) const STATIC: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),
 ];
 
+/// The index of [`STATIC`] for an encoder (N221).
+pub(crate) static STATIC_INDEX: Static<61> = Static::new(&STATIC);
+
 /// The size that an entry adds to its name and value (RFC 7541, section 4.1).
 pub(crate) const OVERHEAD: usize = 32;
 
@@ -87,7 +92,7 @@ impl Bytes<'_> {
     }
 
     /// Whether the bytes are `other`, with no regard to the case of ASCII letters.
-    fn is_folded(&self, other: &[u8]) -> bool {
+    pub(crate) fn is_folded(&self, other: &[u8]) -> bool {
         other.len() == self.len()
             && other[..self.0.len()].eq_ignore_ascii_case(self.0)
             && other[self.0.len()..].eq_ignore_ascii_case(self.1)

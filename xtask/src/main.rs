@@ -82,10 +82,11 @@ const TLC_KEYWORDS: &[&str] = &[
 /// property can have it.
 const DEADLOCK: &str = "(deadlock)";
 
-/// The crates that a protocol-only build of `rsnetwork` can hold: the core, and the shared types
-/// of the runtime family, which have no scheduler and no driver. A binding adds its runtime in its
-/// own package (`rsnetwork-tokio`, `rsnetwork-rsasync`), never in this closure.
-const PROTOCOL_CLOSURE: &[&str] = &["rsnetwork", "rstypes"];
+/// The crates that a protocol-only build of `rsnetwork` can hold: the core, the shared types of the
+/// runtime family, which have no scheduler and no driver, and rscrypto with only the hash of the
+/// HPACK and QPACK encoder indexes (N221). A binding adds its runtime in its own package
+/// (`rsnetwork-tokio`, `rsnetwork-rsasync`), never in this closure.
+const PROTOCOL_CLOSURE: &[&str] = &["rsnetwork", "rstypes", "rscrypto"];
 
 /// The WebAssembly target of the core (N318). Its tests run in Wasmtime:
 /// `cargo xtask test -p rsnetwork --target wasm32-wasip1`.

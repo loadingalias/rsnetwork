@@ -52,6 +52,7 @@
 pub(crate) mod decoder;
 mod encoder;
 pub(crate) mod huffman;
+pub(crate) mod index;
 pub(crate) mod integer;
 pub(crate) mod table;
 

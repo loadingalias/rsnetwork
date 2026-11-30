@@ -5,7 +5,8 @@ use core::fmt;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
-use super::table::{OVERHEAD, STATIC, Table};
+use super::index::{Entries, Keys};
+use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table};
 use super::{EncodeError, FieldLine, huffman, integer, sensitive};
 use crate::drive::{Error, Kind};
 
@@ -19,6 +20,8 @@ const INITIAL: usize = 4096;
 /// allocates: it writes into the free capacity of the caller's region.
 pub struct Encoder {
     table: Table,
+    /// The index of `table`.
+    entries: Entries,
     /// The smallest maximum size since the last block, when the maximum size changed. The next
     /// block signals it, and then the maximum size (RFC 7541, section 4.2).
     low: Option<usize>,
@@ -26,26 +29,29 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Makes an encoder whose dynamic table holds at most `table_bytes`. It charges the table to
-    /// `budget` before it allocates, and refuses with [`Kind::Overload`], with no allocation,
-    /// when the budget cannot pay.
+    /// Makes an encoder whose dynamic table holds at most `table_bytes`. It charges the table and
+    /// its index to `budget` before it allocates, and refuses with [`Kind::Overload`], with no
+    /// allocation, when the budget cannot pay, or when `table_bytes` is 2,097,120 or more.
     ///
     /// The peer's limit starts at 4096, the initial `SETTINGS_HEADER_TABLE_SIZE` of HTTP/2. The
     /// maximum size of the table is the smaller of the two limits. When it is not 4096, the
     /// first block signals it.
     pub fn new(table_bytes: usize, budget: &Budget) -> Result<Self, Error> {
-        let memory = Table::memory(table_bytes).ok_or(Error::new(Kind::Overload, "the encoder is too large"))?;
+        let memory = Table::memory(table_bytes)
+            .zip(Entries::memory(table_bytes))
+            .and_then(|(table, index)| table.checked_add(index))
+            .ok_or(Error::new(Kind::Overload, "the encoder is too large"))?;
         let charge = budget
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
-        let mut table = Table::new(table_bytes).ok_or(Error::new(
-            Kind::Overload,
-            "the memory for the encoder is not available",
-        ))?;
+        let unavailable = || Error::new(Kind::Overload, "the memory for the encoder is not available");
+        let mut table = Table::new(table_bytes).ok_or_else(unavailable)?;
+        let entries = Entries::new(table_bytes).ok_or_else(unavailable)?;
         let max = table_bytes.min(INITIAL);
         table.set_max(max);
         Ok(Self {
             table,
+            entries,
             low: (max != INITIAL).then_some(max),
             _charge: charge,
         })
@@ -113,7 +119,8 @@ impl Encoder {
         }
         for line in lines {
             let never_indexed = line.never_indexed || sensitive(line.name, line.value);
-            let (exact, named) = self.table.find(line.name, line.value);
+            let keys = Keys::folded(line.name, line.value);
+            let (exact, named) = self.find(line, keys);
             if let Some(index) = exact.filter(|_| !never_indexed) {
                 integer::encode(index as u64, 7, 0x80, &mut put);
                 continue;
@@ -139,9 +146,37 @@ impl Encoder {
             string(line.value, &mut put);
             if insert {
                 self.table.insert_folded(line.name, line.value);
+                self.entries.insert(&self.table, keys);
             }
         }
         Ok(())
+    }
+
+    /// The index of the entry with the name and the value of `line`, and of the first entry with
+    /// its name: of the static table first, then of the newest entry of the dynamic table. A line
+    /// with no keys scans the tables.
+    fn find(&self, line: FieldLine<'_>, keys: Option<Keys>) -> (Option<usize>, Option<usize>) {
+        let Some(keys) = keys else {
+            return self.table.find(line.name, line.value);
+        };
+        let (exact, named) = STATIC_INDEX.find(keys, line.name, line.value);
+        let (exact, named) = (exact.map(|entry| entry + 1), named.map(|entry| entry + 1));
+        if exact.is_some() {
+            return (exact, named);
+        }
+        let dynamic = |position: usize| STATIC.len() + 1 + position;
+        let exact = self
+            .entries
+            .field(&self.table, keys, |name, value| {
+                keys.named(name, line.name) && value.is(line.value)
+            })
+            .map(dynamic);
+        let named = named.or_else(|| {
+            self.entries
+                .name(&self.table, keys, |name| keys.named(name, line.name))
+                .map(dynamic)
+        });
+        (exact, named)
     }
 }
 

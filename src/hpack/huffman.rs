@@ -551,12 +551,15 @@ pub(crate) fn encoded_len(bytes: impl IntoIterator<Item = u8>) -> usize {
 
 /// Encodes `bytes` as a Huffman string, padded with one bits to a byte (RFC 7541, section 5.2).
 /// It gives the string to `put` in pieces.
+///
+/// The codes go into a 64-bit accumulator, and each 32 bits that are complete go out in one store.
+/// A code has at most 30 bits, so the accumulator holds at most 61 bits that wait.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "each byte is the next 8 bits of the code"
+    reason = "each store takes the next 32 bits of the code, and the tail its next bytes"
 )]
 pub(crate) fn encode(bytes: impl IntoIterator<Item = u8>, mut put: impl FnMut(&[u8])) {
-    let mut piece = [0_u8; 64];
+    let mut piece = [0_u8; 256];
     let mut used = 0;
     // The low `bits` bits of `acc` wait to be written, in order from the most significant.
     let (mut acc, mut bits) = (0_u64, 0_u32);
@@ -564,18 +567,23 @@ pub(crate) fn encode(bytes: impl IntoIterator<Item = u8>, mut put: impl FnMut(&[
         let (code, len) = CODES[usize::from(byte)];
         acc = (acc << len) | u64::from(code);
         bits += u32::from(len);
-        while bits >= 8 {
-            bits -= 8;
-            piece[used] = (acc >> bits) as u8;
-            used += 1;
-            if used == piece.len() {
-                put(&piece);
+        if bits >= 32 {
+            bits -= 32;
+            piece[used..used + 4].copy_from_slice(&((acc >> bits) as u32).to_be_bytes());
+            used += 4;
+            if used + 4 > piece.len() {
+                put(&piece[..used]);
                 used = 0;
             }
         }
     }
-    if bits > 0 {
-        piece[used] = ((acc << (8 - bits)) | ((1 << (8 - bits)) - 1)) as u8;
+    // The padding is the most significant bits of EOS: ones, up to the next byte.
+    let pad = (8 - bits % 8) % 8;
+    acc = (acc << pad) | ((1 << pad) - 1);
+    bits += pad;
+    while bits >= 8 {
+        bits -= 8;
+        piece[used] = (acc >> bits) as u8;
         used += 1;
     }
     put(&piece[..used]);

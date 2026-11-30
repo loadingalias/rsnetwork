@@ -7,9 +7,10 @@ use std::collections::VecDeque;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
-use super::table::{Dynamic, STATIC, find_static};
+use super::table::{Dynamic, STATIC, STATIC_INDEX};
 use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
+use crate::hpack::index::{Entries, Keys};
 use crate::hpack::table::{OVERHEAD, Table};
 use crate::hpack::{huffman, integer, sensitive};
 
@@ -19,6 +20,8 @@ use crate::hpack::{huffman, integer, sensitive};
 /// field sections that wait for their acknowledgement. No other call allocates.
 pub struct Encoder {
     table: Dynamic,
+    /// The index of `table`.
+    entries: Entries,
     limits: EncoderLimits,
     /// The Known Received Count: the insertions that the decoder acknowledged (RFC 9204, section
     /// 2.1.4).
@@ -76,25 +79,35 @@ struct Encode {
 }
 
 impl Encoder {
-    /// Makes an encoder for `limits`. It charges its dynamic table of `table_bytes` and a list of
-    /// `sections` sections to `budget` before it allocates. It refuses with [`Kind::Overload`],
-    /// with no allocation, when the budget cannot pay.
+    /// Makes an encoder for `limits`. It charges its dynamic table of `table_bytes`, the index of
+    /// the table, and a list of `sections` sections to `budget` before it allocates. It refuses
+    /// with [`Kind::Overload`], with no allocation, when the budget cannot pay, or when
+    /// `table_bytes` is 2,097,120 or more.
     ///
     /// Until [`set_peer`](Self::set_peer), the capacity of the peer is zero, so the encoder uses
     /// only the static table and literals (RFC 9204, section 3.2.3).
     pub fn new(limits: EncoderLimits, budget: &Budget) -> Result<Self, Error> {
         let memory = Table::memory(limits.table_bytes)
-            .and_then(|table| limits.sections.checked_mul(size_of::<Section>())?.checked_add(table))
+            .zip(Entries::memory(limits.table_bytes))
+            .and_then(|(table, index)| {
+                limits
+                    .sections
+                    .checked_mul(size_of::<Section>())?
+                    .checked_add(table)?
+                    .checked_add(index)
+            })
             .ok_or(Error::new(Kind::Overload, "the encoder is too large"))?;
         let charge = budget
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
         let unavailable = Error::new(Kind::Overload, "the memory for the encoder is not available");
         let table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
+        let entries = Entries::new(limits.table_bytes).ok_or(unavailable)?;
         let mut sections = VecDeque::new();
         sections.try_reserve_exact(limits.sections).map_err(|_| unavailable)?;
         Ok(Self {
             table,
+            entries,
             limits,
             known: 0,
             peer: None,
@@ -255,20 +268,21 @@ impl Encoder {
         instructions: &mut WriteLoan<C>,
     ) {
         let never_indexed = line.never_indexed || sensitive(line.name, line.value);
-        let (exact_static, named_static) = find_static(line.name, line.value);
+        let keys = Keys::exact(line.name, line.value);
+        let (exact_static, named_static) = STATIC_INDEX.find(keys, line.name, line.value);
         if let Some(index) = exact_static.filter(|_| !never_indexed) {
             put(section, index as u64, 6, 0xc0);
             return;
         }
-        let (exact, mut named) = self.table.find(line.name, line.value, encode.below);
+        let (exact, mut named) = self.find(keys, line, encode.below);
         let mut reference = exact.filter(|&index| !never_indexed && index < encode.below);
-        if !never_indexed && exact.is_none() && self.insert(line, named_static, encode, instructions) {
+        if !never_indexed && exact.is_none() && self.insert(line, keys, named_static, encode, instructions) {
             let index = self.table.inserted - 1;
             if index < encode.below {
                 reference = Some(index);
             } else {
                 // The insertion can evict the entry of the name.
-                named = self.table.find(line.name, line.value, encode.below).1;
+                named = self.find(keys, line, encode.below).1;
             }
         }
         if let Some(index) = reference {
@@ -302,6 +316,7 @@ impl Encoder {
     fn insert<C: BufferMut>(
         &mut self,
         line: FieldLine<'_>,
+        keys: Keys,
         named_static: Option<usize>,
         encode: &Encode,
         out: &mut WriteLoan<C>,
@@ -334,7 +349,7 @@ impl Encoder {
         // The decoder reads a name reference before the insertion evicts its entry.
         let named = named_static
             .is_none()
-            .then(|| self.table.find(line.name, line.value, u64::MAX).1)
+            .then(|| self.find(keys, line, u64::MAX).1)
             .flatten();
         let relative = |index: u64| self.table.inserted - 1 - index;
         let len = match (named_static, named) {
@@ -352,7 +367,25 @@ impl Encoder {
         }
         string(out, line.value, 7, 0x00);
         self.table.insert(line.name, line.value);
+        self.entries.insert(&self.table.ring, Some(keys));
         true
+    }
+
+    /// The absolute index of the newest entry with the name and the value of `line`, and of the
+    /// newest entry with its name whose absolute index is less than `below`. When the newest entry
+    /// of the name is not below, an older one can be, and the table scans for it.
+    fn find(&self, keys: Keys, line: FieldLine<'_>, below: u64) -> (Option<u64>, Option<u64>) {
+        let ring = &self.table.ring;
+        let absolute = |position: usize| self.table.inserted - 1 - position as u64;
+        let exact = self
+            .entries
+            .field(ring, keys, |name, value| name.is(line.name) && value.is(line.value))
+            .map(absolute);
+        let named = match self.entries.name(ring, keys, |name| name.is(line.name)).map(absolute) {
+            Some(index) if index >= below => self.table.find(line.name, line.value, below).1,
+            named => named,
+        };
+        (exact, named)
     }
 
     /// Reads the next bytes of the decoder stream (RFC 9204, section 4.4). An instruction can end

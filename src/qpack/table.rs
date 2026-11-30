@@ -1,6 +1,7 @@
 //! The static table of RFC 9204, Appendix A, and the dynamic table of one encoder or decoder,
 //! with the absolute indices of RFC 9204, section 3.2.4.
 
+use crate::hpack::index::Static;
 use crate::hpack::table::{Bytes, Table};
 
 /// The entries of the static table: index 0 is the first row. The rows are the rows of RFC 9204,
@@ -114,20 +115,8 @@ pub(crate) const STATIC: [(&[u8], &[u8]); 99] = [
     (b"x-frame-options", b"sameorigin"),
 ];
 
-/// The index of the entry of the static table with `name` and `value`, and the smallest index of
-/// an entry with `name`.
-pub(crate) fn find_static(name: &[u8], value: &[u8]) -> (Option<usize>, Option<usize>) {
-    let mut named = None;
-    for (index, &(entry_name, entry_value)) in STATIC.iter().enumerate() {
-        if entry_name == name {
-            named.get_or_insert(index);
-            if entry_value == value {
-                return (Some(index), named);
-            }
-        }
-    }
-    (None, named)
-}
+/// The index of [`STATIC`] for an encoder (N221).
+pub(crate) static STATIC_INDEX: Static<99> = Static::new(&STATIC);
 
 /// A dynamic table of QPACK: the ring of HPACK, and the absolute index of each entry.
 pub(crate) struct Dynamic {

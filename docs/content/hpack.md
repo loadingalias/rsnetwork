@@ -108,9 +108,11 @@ Set `work` to at least that sum for your largest block. The work limit stops a b
 large table entry again and again, for example one literal after another that each names a long
 entry. A block decodes in one call, so `work` also bounds that call.
 
-`Encoder::new(table_bytes, &budget)` charges `table_bytes` and the positions of at most
-`table_bytes / 32` entries. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or
-`Lines::new` with `Kind::Overload`, and nothing is allocated.
+`Encoder::new(table_bytes, &budget)` charges `table_bytes`, the positions of at most
+`table_bytes / 32` entries, and the index that finds them: 16 to 24 bytes for each of those
+entries. A `table_bytes` of 2,097,120 or more refuses with `Kind::Overload`. A budget that cannot
+pay refuses `Encoder::new`, `Decoder::new`, or `Lines::new` with `Kind::Overload`, and nothing is
+allocated.
 
 ## Refusals
 
