@@ -215,6 +215,9 @@ impl Repo {
             "fuzz/src/lib.rs",
             "benches/rivals/build.rs",
             "benches/rivals/src/main.rs",
+            "benches/rivals/bun/core/src/lib.rs",
+            "benches/rivals/bun/macros/src/lib.rs",
+            "benches/rivals/bun/highway/src/lib.rs",
         ]
         .map(|file| self.root.join(file))
         .to_vec();

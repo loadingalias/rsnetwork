@@ -26,8 +26,13 @@ RIVALS = {
     "nghttp2": ("https://github.com/nghttp2/nghttp2.git", "80dcb8140af050fac91a7e6af4fc6dd013404bd1"),
     "nghttp3": ("https://github.com/ngtcp2/nghttp3.git", "dc83309ca5fd2beb91cc5c030a2d30525e9f2a00"),
     "nghttp3/lib/sfparse": ("https://github.com/ngtcp2/sfparse.git", "4b313cfd2e1b389ae632b36dcd50402307289af2"),
+    # Bun's HPACK codec in safe Rust, from its unmerged pull request #46670, with the two items of Bun
+    # that it builds on. Only these paths of the large repository.
+    "bun": ("https://github.com/oven-sh/bun.git", "1f2563274dedc550f632d31cda3b9e3df42e78f3",
+            ["src/hpack/", "src/wyhash/lib.rs", "src/bun_core/comptime_string_map.rs",
+             "src/bun_core_macros/comptime_string_map.rs"]),
 }
-NAMES = ("rsnetwork", "hpack.h", "ls", "nghttp")
+NAMES = ("rsnetwork", "hpack.h", "ls", "nghttp", "bun")
 PAIRS = 6
 T_975 = 2.5706  # two-sided 95%, five degrees of freedom
 
@@ -37,7 +42,7 @@ def git(*args, cwd):
 
 
 def fetch():
-    for name, (url, commit) in RIVALS.items():
+    for name, (url, commit, *paths) in RIVALS.items():
         path = SOURCES / name
         if (path / ".git").exists():
             have = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True).stdout
@@ -45,7 +50,9 @@ def fetch():
                 continue
         path.mkdir(parents=True, exist_ok=True)
         git("init", "-q", cwd=path)
-        git("fetch", "-q", "--depth", "1", url, commit, cwd=path)
+        if paths:
+            git("sparse-checkout", "set", "--no-cone", *paths[0], cwd=path)
+        git("fetch", "-q", "--depth", "1", *(["--filter=blob:none"] if paths else []), url, commit, cwd=path)
         git("checkout", "-q", "--force", commit, cwd=path)
         have = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True).stdout
         if have.strip() != commit:

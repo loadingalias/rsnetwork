@@ -448,12 +448,13 @@ mod c {
     }
 }
 
-/// A rival: a family of C codecs, with its `RV_*` of the shim.
-#[derive(Clone, Copy)]
+/// A rival: a family of C codecs, with its `RV_*` of the shim, or Bun's codec in Rust.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Rival {
-    Cursed = 0,
-    Ls = 1,
-    Nghttp = 2,
+    Cursed,
+    Ls,
+    Nghttp,
+    Bun,
 }
 
 impl Rival {
@@ -462,18 +463,26 @@ impl Rival {
             Self::Cursed => "hpack.h",
             Self::Ls => "ls",
             Self::Nghttp => "nghttp",
+            Self::Bun => "bun",
         }
     }
 
+    /// The `RV_*` of the shim for a C rival.
     fn id(self) -> i32 {
-        self as i32
+        match self {
+            Self::Cursed => 0,
+            Self::Ls => 1,
+            Self::Nghttp => 2,
+            Self::Bun => unreachable!("Bun's codec is Rust"),
+        }
     }
 }
 
 // The two fastest rivals of each kernel in the N217 tables of Graviton4 and Zen 5 (N224).
 const HUFFMAN: [Rival; 2] = [Rival::Cursed, Rival::Ls];
-const HPACK_DECODE: [Rival; 2] = [Rival::Cursed, Rival::Ls];
-const HPACK_ENCODE: [Rival; 2] = [Rival::Nghttp, Rival::Ls];
+// Bun's codec led ls-hpack in each HPACK case of `quick` on the M1 Pro (N224).
+const HPACK_DECODE: [Rival; 2] = [Rival::Bun, Rival::Cursed];
+const HPACK_ENCODE: [Rival; 2] = [Rival::Bun, Rival::Nghttp];
 const QPACK: [Rival; 2] = [Rival::Cursed, Rival::Ls];
 
 /// A timed routine of one implementation.
@@ -824,6 +833,9 @@ fn hpack_decode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget)
     let blobs: Vec<_> = blocks.iter().map(|block| c::Blob::new(block)).collect();
     let blobs = &blobs;
     let theirs = HPACK_DECODE.map(|rival| {
+        if rival == Rival::Bun {
+            return (rival, bun_decode(&case, blocks, set));
+        }
         let id = rival.id();
         let mut sink = c::Sink::default();
         let check = if c::hpack_decode(id, blobs, Some(&mut sink), None) < 0 {
@@ -882,6 +894,9 @@ fn hpack_encode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget)
         })
     });
     let theirs = HPACK_ENCODE.map(|rival| {
+        if rival == Rival::Bun {
+            return (rival, bun_encode(&case, requests, set));
+        }
         let id = rival.id();
         let mut sink = c::Sink::default();
         let total = c::hpack_encode(id, &set.c, Some(&mut sink), None);
@@ -904,6 +919,95 @@ fn hpack_encode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget)
         )
     });
     group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
+}
+
+/// One pass of a new Bun decoder, with Bun's 4,096-byte table, over `blocks`. It gives each field
+/// with the index of its block, or `None` for a refused block.
+fn bun_pass(blocks: &[Vec<u8>], mut field: impl FnMut(usize, &[u8], &[u8])) -> Option<bun_hpack::Decoder> {
+    let mut decoder = bun_hpack::Decoder::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let mut pos = 0;
+        while let Some(next) = decoder.next(block, &mut pos) {
+            let line = next.ok()?;
+            field(i, line.name, line.value);
+        }
+    }
+    Some(decoder)
+}
+
+fn bun_decode<'a>(case: &str, blocks: &'a [Vec<u8>], set: &Set) -> Routine<'a> {
+    let mut fields = Vec::new();
+    let decoded = bun_pass(blocks, |i, name, value| fields.push((i, name.to_vec(), value.to_vec()))).is_some();
+    let check = if decoded {
+        same(&fields, &set.fields)
+    } else {
+        Err("it refuses a block".into())
+    };
+    if check.is_ok() {
+        held(case, "bun", || bun_pass(blocks, |_, _, _| {}));
+    }
+    checked(check, move |b| {
+        b.iter(|| {
+            black_box(bun_pass(black_box(blocks), |_, _, value| {
+                black_box(value);
+            }))
+        })
+    })
+}
+
+/// One pass of Bun's encoder with its history, its fastest form, over `requests`. It gives each
+/// block, or `false` for a refused field.
+fn bun_send(
+    encoder: &mut bun_hpack::Encoder,
+    requests: &[Vec<FieldLine<'_>>],
+    out: &mut Vec<u8>,
+    mut block: impl FnMut(&[u8]),
+) -> bool {
+    for request in requests {
+        out.clear();
+        for line in request {
+            if encoder
+                .encode(out, line.name, line.value, bun_hpack::Indexing::Add)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        block(out);
+    }
+    true
+}
+
+fn bun_encode<'a>(case: &str, requests: &'a [Vec<FieldLine<'a>>], set: &Set) -> Routine<'a> {
+    let mut out = Vec::with_capacity(LIST);
+    let mut blocks = Vec::new();
+    let check = if bun_send(&mut bun_hpack::Encoder::with_history(), requests, &mut out, |block| {
+        blocks.push(block.to_vec())
+    }) {
+        nghttp2_decodes(&blocks, set)
+    } else {
+        Err("it refuses a field".into())
+    };
+    if check.is_ok() {
+        metric("OUTPUT", case, "bun", blocks.iter().map(Vec::len).sum());
+        held(case, "bun", || {
+            let mut encoder = bun_hpack::Encoder::with_history();
+            bun_send(&mut encoder, requests, &mut out, |_| {});
+            encoder
+        });
+    }
+    checked(check, move |b| {
+        b.iter(|| {
+            black_box(bun_send(
+                &mut bun_hpack::Encoder::with_history(),
+                black_box(requests),
+                &mut out,
+                |block| {
+                    black_box(block);
+                },
+            ))
+        })
+    })
 }
 
 fn qpack_limits(table: usize) -> qpack::Limits {

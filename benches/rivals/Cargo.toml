@@ -26,6 +26,8 @@ count = []
 rsnetwork = { path = "../..", default-features = false }
 rstypes = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
+# Bun's HPACK codec in safe Rust (N224), the fastest HPACK rival.
+bun_hpack = { path = "bun/hpack" }
 
 [build-dependencies]
 # The version of the lock file of rsnetwork.

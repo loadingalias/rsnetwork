@@ -1,0 +1,15 @@
+[package]
+name = "bun_core_macros"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# The string-map macros of Bun's `bun_core_macros`, which `run.py fetch` copies.
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "=1.0.107"
+quote = "=1.0.47"
+syn = { version = "=2.0.119", features = ["full"] }

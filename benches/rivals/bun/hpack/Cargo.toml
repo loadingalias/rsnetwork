@@ -1,0 +1,22 @@
+[package]
+name = "bun_hpack"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Bun's HPACK codec from its pull request #46670, which `run.py fetch` copies, with the edition and
+# the dependencies of Bun's workspace. `../core`, `../macros`, and `../highway` give the items of
+# Bun that it names.
+[lib]
+path = "../../target/src/bun/src/hpack/lib.rs"
+
+[dependencies]
+bun_core = { path = "../core" }
+bun_highway = { path = "../highway" }
+bun_wyhash = { path = "../wyhash" }
+thiserror = "=2.0.21"
+
+# Bun's code is measured as Bun has it: the lint policy of rsnetwork does not apply to it.
+[lints.clippy]
+all = { level = "allow", priority = -1 }
