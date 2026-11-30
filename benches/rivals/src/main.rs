@@ -1,12 +1,14 @@
-//! The same-host comparison of rsnetwork's Huffman, HPACK, and QPACK codecs with their fastest
-//! rivals (N217). `run.py` fetches the rivals and the corpus, builds this program, and runs it in
-//! alternating pairs. `rivals <first> <rival>...` times rsnetwork and each named rival on each case
-//! that the rival has. `<first>` is `rsnetwork` or `rivals`: the side that each case times first.
-//! Before the times, each decoder gives the fields of the corpus, and the output of each encoder
-//! decodes to them with nghttp2 or nghttp3. The program prints `SKIP <case> <rival>: <cause>` for
-//! a rival with no time, `HELD <case> <name> <bytes>` for the bytes that a codec holds after its
-//! pass (only in a build with the `count` feature), and `OUTPUT <case> <name> <bytes>` for the
-//! bytes that an encoder writes in its pass.
+//! The same-host comparison of rsnetwork's Huffman, HPACK, and QPACK codecs with the two fastest
+//! rivals of each kernel (N217, N224). `run.py` fetches the rivals and the corpus, builds this
+//! program, and runs it. `rivals <first>` times rsnetwork and the rivals of each case. `<first>` is
+//! `rsnetwork` or `rivals`: the side that each case times first. With `RIVALS_QUICK` set, each case
+//! has a short warm-up and measurement, for a direction only (N223).
+//!
+//! Before the times, each decoder gives the fields of the corpus, and nghttp2 or nghttp3 decodes the
+//! output of each encoder to them. The program prints `SKIP <case> <rival>: <cause>` for a rival
+//! with no time, `HELD <case> <name> <bytes>` for the bytes that a codec holds after its pass (only
+//! in a build with the `count` feature), and `OUTPUT <case> <name> <bytes>` for the bytes that an
+//! encoder writes in its pass.
 
 use core::hint::black_box;
 use core::mem::{self, size_of_val};
@@ -16,8 +18,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bytes::BytesMut;
-use criterion::{BatchSize, Bencher, Criterion, Throughput};
+use criterion::{Bencher, Criterion, Throughput};
 use rsnetwork::hpack::{self, Block, FieldLine};
 use rsnetwork::qpack;
 use rstypes::buffer::WriteLoan;
@@ -36,8 +37,6 @@ const HPACK: hpack::Limits = hpack::Limits {
     list_bytes: LIST,
     work: 4 * LIST,
 };
-const H2O_ENCODER: &str =
-    "h2o has no encoder of a field list: its encoders write a request in its own order of pseudo-header fields";
 
 /// A decoded field: its request, name, and value.
 type Field = (usize, Vec<u8>, Vec<u8>);
@@ -449,42 +448,33 @@ mod c {
     }
 }
 
-/// A rival: a family of C codecs (the shim's `RV_*`), or h2.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A rival: a family of C codecs, with its `RV_*` of the shim.
+#[derive(Clone, Copy)]
 enum Rival {
-    Cursed,
-    Ls,
-    Nghttp,
-    H2o,
-    H2,
+    Cursed = 0,
+    Ls = 1,
+    Nghttp = 2,
 }
 
-const NGHTTP: i32 = 2;
-
 impl Rival {
-    const ALL: [Self; 5] = [Self::Cursed, Self::Ls, Self::Nghttp, Self::H2o, Self::H2];
-
     fn name(self) -> &'static str {
         match self {
             Self::Cursed => "hpack.h",
             Self::Ls => "ls",
             Self::Nghttp => "nghttp",
-            Self::H2o => "h2o",
-            Self::H2 => "h2",
         }
     }
 
-    /// The `RV_*` of the shim for a C rival.
-    fn c(self) -> Option<i32> {
-        match self {
-            Self::Cursed => Some(0),
-            Self::Ls => Some(1),
-            Self::Nghttp => Some(NGHTTP),
-            Self::H2o => Some(3),
-            Self::H2 => None,
-        }
+    fn id(self) -> i32 {
+        self as i32
     }
 }
+
+// The two fastest rivals of each kernel in the N217 tables of Graviton4 and Zen 5 (N224).
+const HUFFMAN: [Rival; 2] = [Rival::Cursed, Rival::Ls];
+const HPACK_DECODE: [Rival; 2] = [Rival::Cursed, Rival::Ls];
+const HPACK_ENCODE: [Rival; 2] = [Rival::Nghttp, Rival::Ls];
+const QPACK: [Rival; 2] = [Rival::Cursed, Rival::Ls];
 
 /// A timed routine of one implementation.
 type Timed<'a> = Box<dyn FnMut(&mut Bencher<'_>) + 'a>;
@@ -617,23 +607,6 @@ fn same(fields: &[Field], expected: &[Field]) -> Result<(), String> {
     }
 }
 
-/// The fields in the order of h2o's request parser: the pseudo-header fields of each request in
-/// its fixed order, then the other fields in the order of the corpus.
-fn h2o_order(fields: &[Field]) -> Vec<Field> {
-    const PSEUDO: [&[u8]; 5] = [b":method", b":scheme", b":authority", b":path", b":protocol"];
-    let mut fields = fields.to_vec();
-    fields.sort_by_key(|(request, name, _)| {
-        (
-            *request,
-            PSEUDO
-                .iter()
-                .position(|pseudo| *pseudo == name.as_slice())
-                .unwrap_or(PSEUDO.len()),
-        )
-    });
-    fields
-}
-
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(32 << 20).unwrap())
 }
@@ -718,13 +691,13 @@ fn clear(loan: &mut WriteLoan<Vec<u8>>) {
 fn nghttp2_decodes(blocks: &[Vec<u8>], set: &Set) -> Result<(), String> {
     let blobs: Vec<_> = blocks.iter().map(|block| c::Blob::new(block)).collect();
     let mut sink = c::Sink::default();
-    if c::hpack_decode(NGHTTP, &blobs, Some(&mut sink), None) < 0 {
+    if c::hpack_decode(Rival::Nghttp.id(), &blobs, Some(&mut sink), None) < 0 {
         return Err("nghttp2 refuses its blocks".into());
     }
     same(&sink.fields, &set.fields).map_err(|cause| format!("after nghttp2 decodes them, {cause}"))
 }
 
-fn huffman_cases(c: &mut Criterion, rivals: &[Rival], ours_first: bool) {
+fn huffman_cases(c: &mut Criterion, ours_first: bool) {
     let octets: Vec<u8> = (0..=255).collect();
     for (name, input) in [
         ("short", b"www.example.com".as_slice()),
@@ -737,7 +710,7 @@ fn huffman_cases(c: &mut Criterion, rivals: &[Rival], ours_first: bool) {
     ] {
         let decodes = |code: &[u8]| {
             let mut out = vec![0; code.len() * 8 / 5 + 8];
-            let n = c::huffman_decode(NGHTTP, code, &mut out);
+            let n = c::huffman_decode(Rival::Nghttp.id(), code, &mut out);
             if usize::try_from(n).ok().and_then(|n| out.get(..n)) == Some(input) {
                 Ok(())
             } else {
@@ -747,12 +720,12 @@ fn huffman_cases(c: &mut Criterion, rivals: &[Rival], ours_first: bool) {
         let mut code = Vec::new();
         huffman::encode(input.iter().copied(), |part| code.extend_from_slice(part));
         decodes(&code).unwrap_or_else(|cause| panic!("rsnetwork's Huffman code of {name}: {cause}"));
-        huffman_decode(c, name, input, &code, rivals, ours_first);
-        huffman_encode(c, name, input, rivals, ours_first, decodes);
+        huffman_decode(c, name, input, &code, ours_first);
+        huffman_encode(c, name, input, ours_first, decodes);
     }
 }
 
-fn huffman_decode(c: &mut Criterion, name: &str, input: &[u8], code: &[u8], rivals: &[Rival], ours_first: bool) {
+fn huffman_decode(c: &mut Criterion, name: &str, input: &[u8], code: &[u8], ours_first: bool) {
     let mut out = Vec::with_capacity(input.len().max(code.len()));
     assert_eq!(huffman::decode(code, &mut out, input.len()), Ok(input.len()));
     assert_eq!(out, input);
@@ -763,54 +736,31 @@ fn huffman_decode(c: &mut Criterion, name: &str, input: &[u8], code: &[u8], riva
             black_box(&out);
         })
     });
-    let wrong = || {
-        Err(String::from(
-            "its output differs from the input, or it refuses the code",
-        ))
-    };
-    let theirs = rivals.iter().map(|&rival| {
-        let routine = if let Some(id) = rival.c() {
-            let mut space = vec![0; code.len() * 8 / 5 + 8];
-            let n = c::huffman_decode(id, code, &mut space);
-            let check = if usize::try_from(n).ok().and_then(|n| space.get(..n)) == Some(input) {
-                Ok(())
-            } else {
-                wrong()
-            };
+    let theirs = HUFFMAN.map(|rival| {
+        let id = rival.id();
+        let mut space = vec![0; code.len() * 8 / 5 + 8];
+        let n = c::huffman_decode(id, code, &mut space);
+        let check = if usize::try_from(n).ok().and_then(|n| space.get(..n)) == Some(input) {
+            Ok(())
+        } else {
+            Err(String::from(
+                "its output differs from the input, or it refuses the code",
+            ))
+        };
+        (
+            rival,
             checked(check, move |b| {
                 b.iter(|| black_box(c::huffman_decode(id, black_box(code), &mut space)))
-            })
-        } else {
-            let mut buf = BytesMut::with_capacity(input.len() * 2);
-            let check = if rivals_h2::huffman_decode(code, &mut buf).as_deref() == Some(input) {
-                Ok(())
-            } else {
-                wrong()
-            };
-            checked(check, move |b| {
-                b.iter(|| {
-                    buf.clear();
-                    black_box(rivals_h2::huffman_decode(black_box(code), &mut buf).unwrap());
-                })
-            })
-        };
-        (rival, routine)
+            }),
+        )
     });
-    group(
-        c,
-        &format!("huffman/decode_{name}"),
-        1,
-        ours_first,
-        ours,
-        theirs.collect(),
-    );
+    group(c, &format!("huffman/decode_{name}"), 1, ours_first, ours, theirs.into());
 }
 
 fn huffman_encode(
     c: &mut Criterion,
     name: &str,
     input: &[u8],
-    rivals: &[Rival],
     ours_first: bool,
     decodes: impl Fn(&[u8]) -> Result<(), String>,
 ) {
@@ -823,37 +773,21 @@ fn huffman_encode(
             black_box(&out);
         })
     });
-    let theirs = rivals.iter().map(|&rival| {
-        let routine = if let Some(id) = rival.c() {
-            let mut space = vec![0; room];
-            let n = c::huffman_encode(id, input, &mut space);
-            let check = usize::try_from(n)
-                .map_err(|_| String::from("it gives no Huffman string for this input"))
-                .and_then(|n| decodes(&space[..n]));
+    let theirs = HUFFMAN.map(|rival| {
+        let id = rival.id();
+        let mut space = vec![0; room];
+        let n = c::huffman_encode(id, input, &mut space);
+        let check = usize::try_from(n)
+            .map_err(|_| String::from("it gives no Huffman string for this input"))
+            .and_then(|n| decodes(&space[..n]));
+        (
+            rival,
             checked(check, move |b| {
                 b.iter(|| black_box(c::huffman_encode(id, black_box(input), &mut space)))
-            })
-        } else {
-            let mut dst = BytesMut::with_capacity(room);
-            rivals_h2::huffman_encode(input, &mut dst);
-            checked(decodes(&dst), move |b| {
-                b.iter(|| {
-                    dst.clear();
-                    rivals_h2::huffman_encode(black_box(input), &mut dst);
-                    black_box(&dst);
-                })
-            })
-        };
-        (rival, routine)
+            }),
+        )
     });
-    group(
-        c,
-        &format!("huffman/encode_{name}"),
-        1,
-        ours_first,
-        ours,
-        theirs.collect(),
-    );
+    group(c, &format!("huffman/encode_{name}"), 1, ours_first, ours, theirs.into());
 }
 
 /// One pass of a new HPACK decoder of ours over `blocks`. It gives each block with its index.
@@ -870,7 +804,7 @@ fn hpack_pass(
     decoder
 }
 
-fn hpack_decode(c: &mut Criterion, set: &Set, rivals: &[Rival], ours_first: bool, budget: &Budget) {
+fn hpack_decode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget) {
     let case = format!("hpack/decode_{}", set.name);
     let blocks = &records(&format!("hpack_{}", set.name));
     let mut lines = hpack::Lines::new(HPACK, budget).unwrap();
@@ -887,71 +821,29 @@ fn hpack_decode(c: &mut Criterion, set: &Set, rivals: &[Rival], ours_first: bool
             }))
         });
     });
-    let theirs = rivals.iter().map(|&rival| {
-        let routine = if let Some(id) = rival.c() {
-            let blobs: Vec<_> = blocks.iter().map(|block| c::Blob::new(block)).collect();
-            let mut sink = c::Sink::default();
-            let check = if c::hpack_decode(id, &blobs, Some(&mut sink), None) < 0 {
-                Err("it refuses a block".into())
-            } else {
-                same(&sink.fields, &set.fields)
-            };
-            if check.is_ok() {
-                held_c(&case, rival.name(), |bytes| {
-                    c::hpack_decode(id, &blobs, None, Some(bytes))
-                });
-            }
-            checked(check, move |b| {
-                b.iter(|| black_box(c::hpack_decode(id, black_box(&blobs), None, None)))
-            })
+    let blobs: Vec<_> = blocks.iter().map(|block| c::Blob::new(block)).collect();
+    let blobs = &blobs;
+    let theirs = HPACK_DECODE.map(|rival| {
+        let id = rival.id();
+        let mut sink = c::Sink::default();
+        let check = if c::hpack_decode(id, blobs, Some(&mut sink), None) < 0 {
+            Err("it refuses a block".into())
         } else {
-            // h2 decodes a block that its codec split from its read buffer, so each block is a
-            // `BytesMut` of its own. The routine does not time their copy from the corpus.
-            let split = || {
-                blocks
-                    .iter()
-                    .map(|block| BytesMut::from(block.as_slice()))
-                    .collect::<Vec<_>>()
-            };
-            let mut decoder = rivals_h2::Decoder::default();
-            let mut fields = Vec::new();
-            let decoded = split()
-                .iter_mut()
-                .enumerate()
-                .all(|(i, block)| decoder.decode(block, |name, value| fields.push((i, name.to_vec(), value.to_vec()))));
-            drop(decoder);
-            let check = if decoded {
-                same(&fields, &set.fields)
-            } else {
-                Err("it refuses a block".into())
-            };
-            if check.is_ok() {
-                held(&case, rival.name(), || {
-                    let mut decoder = rivals_h2::Decoder::default();
-                    for mut block in split() {
-                        decoder.decode(&mut block, |_, _| {});
-                    }
-                    decoder
-                });
-            }
-            checked(check, move |b| {
-                b.iter_batched(
-                    split,
-                    |input| {
-                        let mut decoder = rivals_h2::Decoder::default();
-                        for mut block in input {
-                            black_box(decoder.decode(&mut block, |_, value| {
-                                black_box(value);
-                            }));
-                        }
-                    },
-                    BatchSize::SmallInput,
-                )
-            })
+            same(&sink.fields, &set.fields)
         };
-        (rival, routine)
+        if check.is_ok() {
+            held_c(&case, rival.name(), |bytes| {
+                c::hpack_decode(id, blobs, None, Some(bytes))
+            });
+        }
+        (
+            rival,
+            checked(check, move |b| {
+                b.iter(|| black_box(c::hpack_decode(id, black_box(blobs), None, None)))
+            }),
+        )
     });
-    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.collect());
+    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
 }
 
 /// One pass of an HPACK encoder of ours over `requests`. It gives each block.
@@ -968,7 +860,7 @@ fn hpack_send(
     }
 }
 
-fn hpack_encode(c: &mut Criterion, set: &Set, rivals: &[Rival], ours_first: bool, budget: &Budget) {
+fn hpack_encode(c: &mut Criterion, set: &Set, ours_first: bool, budget: &Budget) {
     let case = format!("hpack/encode_{}", set.name);
     let requests = &set.lines();
     let encoder = || hpack::Encoder::new(TABLE, budget).unwrap();
@@ -989,83 +881,29 @@ fn hpack_encode(c: &mut Criterion, set: &Set, rivals: &[Rival], ours_first: bool
             })
         })
     });
-    let theirs = rivals.iter().map(|&rival| {
-        let routine = match rival.c() {
-            Some(_) if rival == Rival::H2o => Err(H2O_ENCODER.into()),
-            Some(id) => {
-                let mut sink = c::Sink::default();
-                let total = c::hpack_encode(id, &set.c, Some(&mut sink), None);
-                let check = if total < 0 {
-                    Err("it refuses a field".into())
-                } else {
-                    nghttp2_decodes(&sink.blocks, set)
-                };
-                if check.is_ok() {
-                    metric("OUTPUT", &case, rival.name(), total as usize);
-                    held_c(&case, rival.name(), |bytes| {
-                        c::hpack_encode(id, &set.c, None, Some(bytes))
-                    });
-                }
-                checked(check, move |b| {
-                    b.iter(|| black_box(c::hpack_encode(id, black_box(&set.c), None, None)))
-                })
-            }
-            None => {
-                let build = || {
-                    requests
-                        .iter()
-                        .map(|lines| rivals_h2::request(lines.iter().map(|line| (line.name, line.value))))
-                        .collect()
-                };
-                let built: Option<Vec<_>> = build();
-                let mut dst = BytesMut::with_capacity(LIST);
-                let mut blocks = Vec::new();
-                let check = built
-                    .clone()
-                    .ok_or_else(|| String::from("it refuses a field of the corpus"))
-                    .and_then(|built| {
-                        let mut encoder = rivals_h2::Encoder::default();
-                        for request in built {
-                            dst.clear();
-                            encoder.encode(request, &mut dst);
-                            blocks.push(dst.to_vec());
-                        }
-                        nghttp2_decodes(&blocks, set)
-                    });
-                if check.is_ok() {
-                    metric("OUTPUT", &case, rival.name(), blocks.iter().map(Vec::len).sum());
-                    // h2's table keeps the bytes of the fields that it indexes, so the count starts
-                    // before they exist.
-                    held(&case, rival.name(), || {
-                        let mut encoder = rivals_h2::Encoder::default();
-                        for request in build().unwrap() {
-                            dst.clear();
-                            encoder.encode(request, &mut dst);
-                        }
-                        encoder
-                    });
-                }
-                let built = built.unwrap_or_default();
-                checked(check, move |b| {
-                    // h2 takes each request by value. The routine does not time their copy.
-                    b.iter_batched(
-                        || built.clone(),
-                        |requests| {
-                            let mut encoder = rivals_h2::Encoder::default();
-                            for request in requests {
-                                dst.clear();
-                                encoder.encode(request, &mut dst);
-                                black_box(&dst);
-                            }
-                        },
-                        BatchSize::SmallInput,
-                    )
-                })
-            }
+    let theirs = HPACK_ENCODE.map(|rival| {
+        let id = rival.id();
+        let mut sink = c::Sink::default();
+        let total = c::hpack_encode(id, &set.c, Some(&mut sink), None);
+        let check = if total < 0 {
+            Err("it refuses a field".into())
+        } else {
+            nghttp2_decodes(&sink.blocks, set)
         };
-        (rival, routine)
+        if check.is_ok() {
+            metric("OUTPUT", &case, rival.name(), total as usize);
+            held_c(&case, rival.name(), |bytes| {
+                c::hpack_encode(id, &set.c, None, Some(bytes))
+            });
+        }
+        (
+            rival,
+            checked(check, move |b| {
+                b.iter(|| black_box(c::hpack_encode(id, black_box(&set.c), None, None)))
+            }),
+        )
     });
-    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.collect());
+    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
 }
 
 fn qpack_limits(table: usize) -> qpack::Limits {
@@ -1102,7 +940,7 @@ fn qpack_mode(table: usize) -> &'static str {
     if table == 0 { "static" } else { "dynamic" }
 }
 
-fn qpack_decode(c: &mut Criterion, set: &Set, table: usize, rivals: &[Rival], ours_first: bool, budget: &Budget) {
+fn qpack_decode(c: &mut Criterion, set: &Set, table: usize, ours_first: bool, budget: &Budget) {
     let mode = qpack_mode(table);
     let case = format!("qpack/decode_{mode}_{}", set.name);
     let wire = records(&format!("qpack_{mode}_{}", set.name));
@@ -1143,17 +981,13 @@ fn qpack_decode(c: &mut Criterion, set: &Set, table: usize, rivals: &[Rival], ou
         .collect();
     let sections: Vec<_> = pairs.iter().map(|[_, section]| c::Blob::new(section)).collect();
     let (encoder, sections) = (&encoder, &sections);
-    let h2o_fields = h2o_order(&set.fields);
-    let theirs = rivals.iter().filter_map(|&rival| {
-        let id = rival.c()?;
+    let theirs = QPACK.map(|rival| {
+        let id = rival.id();
         let mut sink = c::Sink::default();
         let check = if c::qpack_decode(id, encoder, sections, Some(&mut sink), None) < 0 {
             Err("it refuses a section".into())
         } else {
-            same(
-                &sink.fields,
-                if rival == Rival::H2o { &h2o_fields } else { &set.fields },
-            )
+            same(&sink.fields, &set.fields)
         };
         if check.is_ok() {
             held_c(&case, rival.name(), |bytes| {
@@ -1163,9 +997,9 @@ fn qpack_decode(c: &mut Criterion, set: &Set, table: usize, rivals: &[Rival], ou
         let routine = move |b: &mut Bencher<'_>| {
             b.iter(|| black_box(c::qpack_decode(id, black_box(encoder), black_box(sections), None, None)))
         };
-        Some((rival, checked(check, routine)))
+        (rival, checked(check, routine))
     });
-    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.collect());
+    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
 }
 
 /// One pass of a QPACK encoder of ours over `requests`. After request i, it reads `feedback[i]`.
@@ -1189,7 +1023,7 @@ fn qpack_send(
     }
 }
 
-fn qpack_encode(c: &mut Criterion, set: &Set, table: usize, rivals: &[Rival], ours_first: bool, budget: &Budget) {
+fn qpack_encode(c: &mut Criterion, set: &Set, table: usize, ours_first: bool, budget: &Budget) {
     let case = format!("qpack/encode_{}_{}", qpack_mode(table), set.name);
     let requests = &set.lines();
     let encoder = || {
@@ -1244,11 +1078,8 @@ fn qpack_encode(c: &mut Criterion, set: &Set, table: usize, rivals: &[Rival], ou
             )
         })
     });
-    let theirs = rivals.iter().filter_map(|&rival| {
-        let id = rival.c()?;
-        if rival == Rival::H2o {
-            return Some((rival, Err(H2O_ENCODER.into())));
-        }
+    let theirs = QPACK.map(|rival| {
+        let id = rival.id();
         let mut sink = c::Sink::checking(table);
         let total = c::qpack_encode(id, table, &set.c, &[], Some(&mut sink), None);
         let recorded = mem::take(&mut sink.feedback);
@@ -1272,45 +1103,39 @@ fn qpack_encode(c: &mut Criterion, set: &Set, table: usize, rivals: &[Rival], ou
             let feedback: Vec<_> = recorded.iter().map(|bytes| c::Blob::new(bytes)).collect();
             b.iter(|| black_box(c::qpack_encode(id, table, black_box(&set.c), &feedback, None, None)))
         };
-        Some((rival, checked(check, routine)))
+        (rival, checked(check, routine))
     });
-    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.collect());
+    group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Some((first, names)) = args.split_first() else {
-        panic!("usage: rivals <rsnetwork|rivals> <hpack.h|ls|nghttp|h2o|h2>...");
+    let ours_first = match env::args().nth(1).as_deref() {
+        Some("rsnetwork") => true,
+        Some("rivals") => false,
+        _ => panic!("usage: rivals <rsnetwork|rivals>"),
     };
-    let ours_first = match first.as_str() {
-        "rsnetwork" => true,
-        "rivals" => false,
-        other => panic!("unknown order {other}"),
+    // The full settings are those of N810. The quick settings give a direction in about a tenth
+    // of the time.
+    let (warm_up, measurement, samples) = if env::var_os("RIVALS_QUICK").is_some() {
+        (Duration::from_millis(200), Duration::from_millis(500), 10)
+    } else {
+        (Duration::from_secs(1), Duration::from_secs(3), 100)
     };
-    let rivals: Vec<Rival> = names
-        .iter()
-        .map(|name| {
-            Rival::ALL
-                .into_iter()
-                .find(|rival| rival.name() == name)
-                .unwrap_or_else(|| panic!("unknown rival {name}"))
-        })
-        .collect();
     let mut c = Criterion::default()
         .without_plots()
-        .warm_up_time(Duration::from_secs(1))
-        .measurement_time(Duration::from_secs(3))
-        .sample_size(100)
+        .warm_up_time(warm_up)
+        .measurement_time(measurement)
+        .sample_size(samples)
         .with_filter(env::var("RIVALS_FILTER").unwrap_or_default());
     let budget = &budget();
-    huffman_cases(&mut c, &rivals, ours_first);
+    huffman_cases(&mut c, ours_first);
     for name in ["browser", "gRPC", "h2load"] {
         let set = &Set::new(name);
-        hpack_decode(&mut c, set, &rivals, ours_first, budget);
-        hpack_encode(&mut c, set, &rivals, ours_first, budget);
+        hpack_decode(&mut c, set, ours_first, budget);
+        hpack_encode(&mut c, set, ours_first, budget);
         for table in [0, TABLE] {
-            qpack_decode(&mut c, set, table, &rivals, ours_first, budget);
-            qpack_encode(&mut c, set, table, &rivals, ours_first, budget);
+            qpack_decode(&mut c, set, table, ours_first, budget);
+            qpack_encode(&mut c, set, table, ours_first, budget);
         }
     }
 }

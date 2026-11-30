@@ -1,6 +1,5 @@
 //! Compiles the C rivals that `run.py fetch` placed in `target/src`, with `-O3` for the CPU of
-//! this host, as their own benchmarks build them. `OPENSSL_DIR` names the OpenSSL headers that
-//! h2o includes, if the compiler does not find them.
+//! this host, as their own benchmarks build them.
 
 use std::env;
 use std::fs;
@@ -83,46 +82,7 @@ fn main() {
     } else {
         build.define("HAVE_DECL_BE64TOH", "0").define("HAVE_DECL_BSWAP_64", "0");
     }
-    // h2o's HPACK and QPACK codecs: the nine files that cursed-http's rival benchmark compiles. Its
-    // headers include OpenSSL's, and no function of these files calls OpenSSL.
-    let h2o = src.join("h2o");
-    for deps in [
-        "picotls/include",
-        "quicly/include",
-        "klib",
-        "golombset",
-        "libgkc",
-        "cloexec",
-        "yoml",
-        "picohttpparser",
-    ] {
-        build.include(h2o.join("deps").join(deps));
-    }
-    for file in [
-        "http2/hpack.c",
-        "http3/qpack.c",
-        "http2/frame.c",
-        "common/memory.c",
-        "common/string.c",
-        "common/token.c",
-        "common/url.c",
-        "common/file.c",
-        "core/headers.c",
-    ] {
-        build.file(h2o.join("lib").join(file));
-    }
-    if let Some(openssl) = env::var_os("OPENSSL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from("/opt/homebrew/opt/openssl@3")).filter(|path| path.exists()))
-    {
-        build.include(openssl.join("include"));
-    }
-    println!("cargo::rerun-if-env-changed=OPENSSL_DIR");
     build
-        .define("H2O_USE_LIBUV", "0")
-        .flag("-include")
-        .flag("stddef.h")
-        .include(h2o.join("include"))
         .define("NGHTTP2_STATICLIB", None)
         .define("NGHTTP3_STATICLIB", None)
         .define("XXH_HEADER_NAME", "\"xxhash.h\"")

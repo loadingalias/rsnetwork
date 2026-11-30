@@ -17,9 +17,6 @@
 #include "nghttp2_hd.h" /* the Huffman codec of nghttp2 is internal */
 #include <nghttp3/nghttp3.h>
 #include "nghttp3_buf.h"
-#include "h2o.h"
-#include "h2o/hpack.h"
-#include "h2o/qpack.h"
 
 /* ls-hpack exports its Huffman codec with no declaration in lshpack.h. Its decoder reads two bytes
  * at a time from 65,536 entries of 4 bytes (256 KiB) in its default build. */
@@ -52,7 +49,7 @@ typedef void (*rv_block_cb)(void *ctx, size_t request, const uint8_t *p, size_t 
  * of the decoder-stream bytes for the encoder, and points *fb at them. */
 typedef size_t (*rv_section_cb)(void *ctx, size_t request, const uint8_t *ins, size_t insn, const uint8_t *pre,
                                 size_t pn, const uint8_t *lines, size_t ln, const uint8_t **fb);
-enum { RV_CURSED, RV_LS, RV_NGHTTP, RV_H2O };
+enum { RV_CURSED, RV_LS, RV_NGHTTP };
 
 static uint8_t ARENA[1 << 17];
 static hp_field FIELDS[256];
@@ -67,25 +64,11 @@ size_t rv_count_stop(void);
 #define HELD(state)                                                                                                 \
   if (held) *held = rv_count_stop() + (state)
 
-/* The thread of h2o keeps the chunks of its memory pools for reuse: one chunk is in use before the
- * count starts, so the count holds only the codec. */
-static void h2o_pool(h2o_mem_pool_t *pool) {
-  h2o_mem_init_pool(pool);
-  h2o_mem_alloc_pool(pool, char, 1);
-  h2o_mem_clear_pool(pool);
-}
-
 /* The decoded length, or -1 for a malformed string. dst holds 8 * n / 5 + 8 bytes. */
 long rv_huffman_decode(int rival, const uint8_t *src, size_t n, uint8_t *dst, size_t cap) {
   if (rival == RV_CURSED) return (long)hh_decode(dst, src, n);
   if (rival == RV_LS) return lshpack_dec_huff_decode(src, (int)n, dst, (int)cap);
-  if (rival == RV_H2O) {
-    unsigned soft = 0;
-    const char *err = NULL;
-    size_t r = h2o_hpack_decode_huffman((char *)dst, &soft, src, n, 0, &err);
-    return r == SIZE_MAX ? -1 : (long)r;
-  }
-  nghttp2_hd_huff_decode_context ctx;
+  nghttp2_hd_huff_decode_context ctx; /* nghttp2 checks the Huffman encoders */
   nghttp2_buf buf;
   nghttp2_hd_huff_decode_context_init(&ctx);
   nghttp2_buf_wrap_init(&buf, dst, cap);
@@ -96,22 +79,7 @@ long rv_huffman_decode(int rival, const uint8_t *src, size_t n, uint8_t *dst, si
 long rv_huffman_encode(int rival, const uint8_t *src, size_t n, uint8_t *dst, size_t cap) {
   if (rival == RV_CURSED) return (long)hh_encode(dst, src, n);
   if (rival == RV_LS) return lshpack_enc_huff_encode(src, src + n, dst, (int)cap);
-  if (rival == RV_H2O) { /* SIZE_MAX: the string is not shorter than its octets */
-    size_t r = h2o_hpack_encode_huffman(dst, src, n);
-    return r == SIZE_MAX ? -1 : (long)r;
-  }
-  /* nghttp2 encodes into the buffers of its deflater, which stay from call to call. */
-  static nghttp2_bufs bufs;
-  static uint8_t *wrapped;
-  static size_t wrapped_cap;
-  if (wrapped != dst || wrapped_cap != cap) {
-    if (wrapped) nghttp2_bufs_wrap_free(&bufs);
-    wrapped = NULL;
-    if (nghttp2_bufs_wrap_init(&bufs, dst, cap, nghttp2_mem_default()) != 0) return -1;
-    wrapped = dst, wrapped_cap = cap;
-  }
-  nghttp2_bufs_reset(&bufs);
-  return nghttp2_hd_huff_encode(&bufs, src, n) != 0 ? -1 : (long)nghttp2_bufs_len(&bufs);
+  return -1;
 }
 
 /* A sum of value lengths, so that the compiler keeps the work, or -1 for a refused block. The table
@@ -154,32 +122,7 @@ long rv_hpack_decode(int rival, const rv_blob *blocks, size_t count, rv_field_cb
     lshpack_dec_cleanup(&d);
     return sink;
   }
-  if (rival == RV_H2O) { /* the per-field decoder of its request parser, which checks the bytes */
-    h2o_mem_pool_t pool;
-    h2o_pool(&pool);
-    COUNT();
-    h2o_hpack_header_table_t t;
-    memset(&t, 0, sizeof t);
-    t.hpack_capacity = t.hpack_max_capacity = 4096;
-    for (size_t i = 0; i < count && sink >= 0; i++) {
-      const uint8_t *in = blocks[i].p, *end = in + blocks[i].n;
-      while (in < end) {
-        h2o_iovec_t *name, value;
-        const char *err = NULL;
-        int r = h2o_hpack_decode_header(&pool, &t, &name, &value, &in, end, &err);
-        if (r != 0 && r != H2O_HTTP2_ERROR_INVALID_HEADER_CHAR) {
-          sink = -1;
-          break;
-        }
-        sink += (long)value.len;
-        if (field) field(ctx, i, (const uint8_t *)name->base, name->len, (const uint8_t *)value.base, value.len);
-      }
-      h2o_mem_clear_pool(&pool);
-    }
-    HELD(sizeof t);
-    h2o_hpack_dispose_header_table(&t);
-    return sink;
-  }
+  /* nghttp2 checks the HPACK encoders. */
   nghttp2_hd_inflater *inf;
   if (nghttp2_hd_inflate_new(&inf) != 0) return -1;
   for (size_t i = 0; i < count; i++) {
@@ -210,8 +153,7 @@ long rv_hpack_decode(int rival, const rv_blob *blocks, size_t count, rv_field_cb
   return sink;
 }
 
-/* The bytes of all blocks, or -1. Each encoder has a 4,096-byte table. h2o has no encoder of a field
- * list: its encoders write a request in its own order of pseudo-header fields. */
+/* The bytes of all blocks, or -1. Each encoder has a 4,096-byte table. */
 long rv_hpack_encode(int rival, const rv_request *requests, size_t count, rv_block_cb block, void *ctx,
                      size_t *held) {
   long total = 0;
@@ -297,8 +239,7 @@ static void lsq_unblocked(void *u) { (void)u; }
 static const struct lsqpack_dec_hset_if LSQ_IF = { lsq_unblocked, lsq_prepare, lsq_process };
 
 /* A sum of value lengths, or -1. Before section i, the decoder reads encoder[i]. Each decoder
- * advertises a 4,096-byte table and no blocked stream. h2o's only section decoder is its request
- * parser: it also checks the request, and it gives the pseudo-header fields apart, in this order. */
+ * advertises a 4,096-byte table and no blocked stream. */
 long rv_qpack_decode(int rival, const rv_blob *encoder, const rv_blob *sections, size_t count, rv_field_cb field,
                      void *ctx, size_t *held) {
   long sink = 0;
@@ -341,88 +282,7 @@ long rv_qpack_decode(int rival, const rv_blob *encoder, const rv_blob *sections,
     lsqpack_dec_cleanup(&d);
     return sink;
   }
-  if (rival == RV_H2O) {
-    h2o_mem_pool_t pool;
-    h2o_pool(&pool);
-    COUNT();
-    h2o_qpack_decoder_t *q = h2o_qpack_create_decoder(4096, 0);
-    for (size_t i = 0; i < count && sink >= 0; i++) {
-      const char *err = NULL;
-      if (encoder[i].n) {
-        const uint8_t *e = encoder[i].p;
-        uint64_t inserted;
-        if (h2o_qpack_decoder_handle_input(q, &inserted, &e, e + encoder[i].n, &err) != 0) {
-          sink = -1;
-          break;
-        }
-      }
-      h2o_iovec_t method = { 0 }, authority = { 0 }, path = { 0 }, protocol = { 0 }, expect = { 0 }, dfid = { 0 };
-      const h2o_url_scheme_t *scheme = NULL;
-      h2o_headers_t hs = { 0 };
-      int exists = 0;
-      size_t length;
-      uint8_t ack[64];
-      size_t acklen = sizeof ack;
-      uint64_t blocked = 0;
-      h2o_qpack_section_stats_t stats = { 0 };
-      if (h2o_qpack_parse_request(&pool, q, (int64_t)(4 * i), &method, &scheme, &authority, &path, &protocol, &hs,
-                                  &exists, &length, &expect, &dfid, 0, &blocked, &stats, ack, &acklen, sections[i].p,
-                                  sections[i].n, &err) != 0) {
-        sink = -1;
-        break;
-      }
-      sink += (long)path.len + (long)hs.size;
-      if (field) {
-        field(ctx, i, (const uint8_t *)":method", 7, (const uint8_t *)method.base, method.len);
-        if (scheme) field(ctx, i, (const uint8_t *)":scheme", 7, (const uint8_t *)scheme->name.base, scheme->name.len);
-        field(ctx, i, (const uint8_t *)":authority", 10, (const uint8_t *)authority.base, authority.len);
-        field(ctx, i, (const uint8_t *)":path", 5, (const uint8_t *)path.base, path.len);
-        if (protocol.base) field(ctx, i, (const uint8_t *)":protocol", 9, (const uint8_t *)protocol.base, protocol.len);
-        for (size_t k = 0; k < hs.size; k++)
-          field(ctx, i, (const uint8_t *)hs.entries[k].name->base, hs.entries[k].name->len,
-                (const uint8_t *)hs.entries[k].value.base, hs.entries[k].value.len);
-      }
-      h2o_mem_clear_pool(&pool);
-    }
-    HELD(0);
-    h2o_qpack_destroy_decoder(q);
-    return sink;
-  }
-  const nghttp3_mem *mem = nghttp3_mem_default();
-  nghttp3_qpack_decoder *d;
-  if (nghttp3_qpack_decoder_new(&d, 4096, 0, mem) != 0) return -1;
-  for (size_t i = 0; i < count && sink >= 0; i++) {
-    if (encoder[i].n && nghttp3_qpack_decoder_read_encoder(d, encoder[i].p, encoder[i].n) < 0) {
-      sink = -1;
-      break;
-    }
-    nghttp3_qpack_stream_context *sc;
-    nghttp3_qpack_stream_context_new(&sc, (int64_t)(4 * i), mem);
-    const uint8_t *in = sections[i].p;
-    size_t n = sections[i].n;
-    for (;;) {
-      nghttp3_qpack_nv nv;
-      uint8_t fl = 0;
-      nghttp3_ssize r = nghttp3_qpack_decoder_read_request(d, sc, &nv, &fl, in, n, 1);
-      if (r < 0) {
-        sink = -1;
-        break;
-      }
-      in += r, n -= (size_t)r;
-      if (fl & NGHTTP3_QPACK_DECODE_FLAG_EMIT) {
-        nghttp3_vec a = nghttp3_rcbuf_get_buf(nv.name), b = nghttp3_rcbuf_get_buf(nv.value);
-        sink += (long)b.len;
-        if (field) field(ctx, i, a.base, a.len, b.base, b.len);
-        nghttp3_rcbuf_decref(nv.name), nghttp3_rcbuf_decref(nv.value);
-      }
-      if (fl & NGHTTP3_QPACK_DECODE_FLAG_FINAL) break;
-      if (!n && !(fl & NGHTTP3_QPACK_DECODE_FLAG_EMIT)) break;
-    }
-    nghttp3_qpack_stream_context_del(sc);
-  }
-  HELD(0);
-  nghttp3_qpack_decoder_del(d);
-  return sink;
+  return -1;
 }
 
 /* The bytes of all encoder-stream bytes and sections, or -1. Each encoder may use a table of
@@ -490,26 +350,7 @@ long rv_qpack_encode(int rival, size_t table, const rv_request *requests, size_t
     lsqpack_enc_cleanup(&e);
     return total;
   }
-  if (rival != RV_NGHTTP) return -1;
-  const nghttp3_mem *mem = nghttp3_mem_default();
-  nghttp3_qpack_encoder *e;
-  if (nghttp3_qpack_encoder_new(&e, table, mem) != 0) return -1;
-  if (table) nghttp3_qpack_encoder_set_max_dtable_capacity(e, table), nghttp3_qpack_encoder_set_max_blocked_streams(e, 0);
-  nghttp3_buf pb, rb, eb; /* room for any request, so the encoder never grows them */
-  for (size_t i = 0; i < count && total >= 0; i++) {
-    nghttp3_buf_wrap_init(&pb, PRE, sizeof PRE), nghttp3_buf_wrap_init(&rb, LINES, sizeof LINES);
-    nghttp3_buf_wrap_init(&eb, INS, sizeof INS);
-    if (nghttp3_qpack_encoder_encode(e, &pb, &rb, &eb, (int64_t)(4 * i), (const nghttp3_nv *)requests[i].f,
-                                     requests[i].n) != 0) {
-      total = -1;
-      break;
-    }
-    FEEDBACK(i, nghttp3_buf_len(&eb), pb.pos, nghttp3_buf_len(&pb), rb.pos, nghttp3_buf_len(&rb));
-    if (fbn && nghttp3_qpack_encoder_read_decoder(e, fb, fbn) < 0) total = -1;
-  }
-  HELD(0);
-  nghttp3_qpack_encoder_del(e);
-  return total;
+  return -1;
 #undef FEEDBACK
 }
 
