@@ -610,6 +610,18 @@ pub(crate) fn encode(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limi
         let joined = join(join(join(a, b), join(c, d)), join(join(e, f), g));
         if joined.1 <= JOINED {
             bits.add(joined, out);
+        } else if bits.at + 4 * GROUP + 8 <= out.len() {
+            // A code of more than 8 bits: two codes go in one store when they fit. A code adds at
+            // most 4 whole bytes, so each store of the group fits in `out`.
+            for (first, second) in [(a, b), (c, d), (e, f), (g, (0, 0))] {
+                let pair = join(first, second);
+                if pair.1 <= JOINED {
+                    bits.add(pair, out);
+                } else {
+                    bits.add(first, out);
+                    bits.add(second, out);
+                }
+            }
         } else {
             for code in codes {
                 bits.push(code, out, limit)?;

@@ -735,7 +735,7 @@ impl Connection {
         let mut out = WriteLoan::new(region);
         out.fill_from(&[0; HEAD]);
         self.encoder
-            .encode(lines, &mut out)
+            .encode_needed(lines, &mut out, needed)
             .map_err(|_| Error::new(ErrorKind::Overload, "the header region has too little free capacity"))?;
         let mut region = out.into_inner();
         let block = region.initialized() - start - HEAD;
