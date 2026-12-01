@@ -162,6 +162,13 @@ pub trait Engine: sealed::Sealed {
     fn seal(&mut self, _outbound: &mut Outbound, _pool: &mut Pool) -> Option<Progress> {
         None
     }
+
+    /// The bytes that the engine took for output and did not queue in `outbound` yet, and that
+    /// can still go: the next [`seal`](Self::seal) queues them. The default holds none: only a
+    /// TLS engine seals records.
+    fn unqueued_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// The engines and the connections of this crate are the only ones: a binding drives them, and
@@ -178,7 +185,7 @@ mod sealed {
     #[cfg(feature = "tls")]
     impl Sealed for crate::tls::stream::Raw {}
 
-    impl<E> Sealed for super::Connection<E> {}
+    impl<E: super::Engine> Sealed for super::Connection<E> {}
     impl Sealed for crate::client::Http1 {}
     impl Sealed for crate::client::Http2 {}
     impl Sealed for crate::server::Http {}
@@ -263,6 +270,12 @@ pub trait Io: sealed::Sealed {
     /// When to call the connection again, from its last turn.
     fn wait(&self) -> Wait;
 
+    /// Drives the connection one turn at `now` with no call of the application: it takes the
+    /// bytes that came, moves the TLS handshake and the close, and keeps each event for the next
+    /// call. A binding drives with it while a call waits for its output to go, for example a
+    /// write whose TLS records wait for the handshake. Refuses as the calls of the connection do.
+    fn advance(&mut self, now: Instant) -> Result<(), Error>;
+
     /// Queues bytes that the transport received. Gives them back when the queue is full: drive
     /// first.
     // `Received` holds pointers, so it is above the threshold of the lint only on 64-bit targets.
@@ -321,7 +334,7 @@ pub trait Io: sealed::Sealed {
 
 /// One connection that the application drives: an engine and its two queues.
 #[derive(Debug)]
-pub struct Connection<E> {
+pub struct Connection<E: Engine> {
     engine: E,
     inbound: Inbound,
     outbound: Outbound,
@@ -330,6 +343,18 @@ pub struct Connection<E> {
     wait: Wait,
     /// The transport failed, so no output can go.
     reset: bool,
+    /// The event of an [`advance`](Io::advance), until the next drive gives it.
+    kept: Kept<E>,
+}
+
+/// An event that waits for the next drive. Its `Debug` shows only whether it holds one, because
+/// an event can hold the bytes of a body.
+struct Kept<E: Engine>(Option<E::Event>);
+
+impl<E: Engine> core::fmt::Debug for Kept<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(..)" } else { "None" })
+    }
 }
 
 impl<E: Engine> Connection<E> {
@@ -352,6 +377,7 @@ impl<E: Engine> Connection<E> {
             clock,
             wait: Wait::Now,
             reset: false,
+            kept: Kept(None),
         })
     }
 
@@ -360,8 +386,12 @@ impl<E: Engine> Connection<E> {
     ///
     /// Give the time of the host as `now`, on the clock that [`new`](Self::new) took, or `None`
     /// when the host has no clock. Refuses with [`Kind::Misuse`] when `now` does not match the
-    /// clock. After the engine ended, the drive does nothing.
+    /// clock. An event that [`advance`](Io::advance) kept comes first. After the engine ended,
+    /// the drive does nothing.
     pub fn drive(&mut self, now: Option<Instant>) -> Result<Option<E::Event>, Error> {
+        if let Some(event) = self.kept.0.take() {
+            return Ok(Some(event));
+        }
         if matches!(self.wait, Wait::Ended(_)) {
             return Ok(None);
         }
@@ -407,12 +437,21 @@ impl<E: Engine> Connection<E> {
     /// transport has not accepted. The transport keeps its own view of the submitted output until
     /// its terminal event.
     pub fn abandon(self) -> Outstanding {
-        self.outbound.outstanding()
+        Io::outstanding(&self)
     }
 }
 
 impl<E: Engine> Io for Connection<E> {
     type End = Result<(), Error>;
+
+    /// Drives the engine one turn, and keeps its event for the next [`drive`](Connection::drive).
+    /// With an event kept, it does nothing. A connection with no clock gets no time.
+    fn advance(&mut self, now: Instant) -> Result<(), Error> {
+        if self.kept.0.is_none() {
+            self.kept.0 = self.drive(self.clock.map(|_| now))?;
+        }
+        Ok(())
+    }
 
     fn wait(&self) -> Wait {
         self.wait
@@ -477,7 +516,13 @@ impl<E: Engine> Io for Connection<E> {
     }
 
     fn outstanding(&self) -> Outstanding {
-        self.outbound.outstanding()
+        let mut outstanding = self.outbound.outstanding();
+        // After the end or a reset, the connection seals no more, so the engine holds nothing
+        // that can go.
+        if !self.reset && !matches!(self.wait, Wait::Ended(_)) {
+            outstanding.unqueued_bytes = self.engine.unqueued_bytes();
+        }
+        outstanding
     }
 
     /// Gives the end after the terminal turn, when the transport accepted each output, or after a

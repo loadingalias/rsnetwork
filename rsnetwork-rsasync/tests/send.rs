@@ -100,9 +100,9 @@ fn post(length: usize) -> Request<'static> {
     }
 }
 
-/// A TLS client stream of this worker and its server, after their handshake. The server socket
-/// has a small receive buffer.
-async fn tls_pair() -> (Stream, Stream) {
+/// A TLS client stream of this worker before its handshake, and the task of its server, which
+/// gives the server stream after the handshake. The server socket has a small receive buffer.
+async fn tls_connect() -> (Stream, rsasync::task::JoinHandle<Stream>) {
     let options = TcpOptions {
         receive_buffer: Some(KERNEL_BUFFER),
         ..TcpOptions::default()
@@ -123,9 +123,29 @@ async fn tls_pair() -> (Stream, Stream) {
     });
     let config = support::client_config();
     let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
-    let mut client = Stream::new(core, connect(address).await, support::pools()).unwrap();
+    (
+        Stream::new(core, connect(address).await, support::pools()).unwrap(),
+        serving,
+    )
+}
+
+/// A TLS client stream of this worker and its server, after their handshake.
+async fn tls_pair() -> (Stream, Stream) {
+    let (mut client, serving) = tls_connect().await;
     client.handshake().await.unwrap();
     (client, support::join(serving).await)
+}
+
+/// The next `length` bytes of `stream`, each of which must come before [`PATIENCE`].
+async fn read_all(stream: &mut Stream, length: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(length);
+    while bytes.len() < length {
+        match within(stream.next()).await.unwrap() {
+            Part::Data(data) => bytes.extend_from_slice(data.bytes()),
+            Part::End(outcome) => panic!("the stream ended with {outcome:?}"),
+        }
+    }
+    bytes
 }
 
 #[test]
@@ -195,16 +215,36 @@ fn a_write_returns_when_the_queue_takes_it_and_the_driver_sends_the_rest_with_no
             client.sent() < client.written(),
             "the kernel took each byte before the writes returned"
         );
-        let mut bytes = Vec::new();
-        while bytes.len() < RECORDS * RECORD {
-            match within(server.next()).await.unwrap() {
-                Part::Data(data) => bytes.extend_from_slice(data.bytes()),
-                Part::End(outcome) => panic!("the stream ended with {outcome:?}"),
-            }
-        }
+        let bytes = read_all(&mut server, RECORDS * RECORD).await;
         let expected: Vec<u8> = (0..RECORDS).flat_map(|index| region(index, RECORD)).collect();
         assert!(bytes == expected, "the stream came out of its order");
         drop((client, server));
+    });
+}
+
+#[test]
+fn a_tls_write_returns_when_the_send_queue_has_each_of_its_records_also_before_the_handshake() {
+    // One write of more plaintext than the core seals at once (16 outputs, about 256 KiB): the
+    // server reads in a task of its own, and the client makes no call after the write.
+    on_runtime(|| async {
+        const LENGTH: usize = 1 << 20;
+        let (mut client, mut server) = tls_pair().await;
+        let reading = spawn(async move { read_all(&mut server, LENGTH).await });
+        client.write(&Lease::from(region(0, LENGTH))).await.unwrap();
+        let bytes = within(support::join(reading)).await;
+        assert!(bytes == region(0, LENGTH), "the stream came out of its order");
+        drop(client);
+    });
+    // A write before the handshake: the client makes no other call, so the write completes the
+    // handshake before it returns.
+    on_runtime(|| async {
+        const LENGTH: usize = 4096;
+        let (mut client, serving) = tls_connect().await;
+        let reading = spawn(async move { read_all(&mut support::join(serving).await, LENGTH).await });
+        client.write(&Lease::from(region(1, LENGTH))).await.unwrap();
+        let bytes = within(support::join(reading)).await;
+        assert!(bytes == region(1, LENGTH), "the stream came out of its order");
+        drop(client);
     });
 }
 

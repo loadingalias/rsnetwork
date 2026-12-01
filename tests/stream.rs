@@ -16,8 +16,8 @@ use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::host::Io as _;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    Authentication, CertificateDer, ClientConfig, ClientOptions, Entropy, Group, Identity, Limits, Peer, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
+    Authentication, CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Group, Identity, Limits, Peer,
+    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
 };
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -184,6 +184,66 @@ fn an_end_with_no_close_notify_ends_the_stream_truncated_and_close_notify_ends_i
     let outcome = read(&mut server, &mut bytes);
     assert_eq!(bytes, b"hello");
     assert_matches!(outcome, Some(Outcome::Truncated));
+}
+
+#[test]
+fn a_reset_inside_a_record_ends_the_stream_reset_and_an_end_of_input_there_fails_partial() {
+    for reset in [true, false] {
+        let (mut client, mut server) = pair(false);
+        client.write(&Lease::from(&b"hello"[..]), at(0)).unwrap();
+        let (mut bytes, _) = run(&mut client, &mut server);
+        // The server gets the first half of the next record, and then the transport ends.
+        client.write(&Lease::from(&b"world"[..]), at(0)).unwrap();
+        let output = client.output(&mut own_regions()).unwrap();
+        let half = output.region.bytes()[..output.region.initialized() / 2].to_vec();
+        let received = Received {
+            region: Lease::from(half),
+            endpoint: ENDPOINT,
+            capacity: 1 << 20,
+        };
+        assert!(server.receive(received).is_ok(), "the stream takes the bytes");
+        if reset {
+            server.reset();
+            assert_matches!(read(&mut server, &mut bytes), Some(Outcome::Reset(_)));
+            assert_eq!(server.closure(), Some(Closure::Reset));
+        } else {
+            server.end_input();
+            let error = server.next(at(0)).unwrap_err();
+            assert_eq!(
+                (error.kind(), error.reason()),
+                (Kind::Partial, "the transport ended inside a TLS record")
+            );
+        }
+        assert_eq!(bytes, b"hello", "no byte of the half record counts");
+    }
+}
+
+#[test]
+fn a_reset_during_the_handshake_names_the_reset() {
+    for reset in [true, false] {
+        let (mut client, mut server) = pair(false);
+        carry(&mut client, &mut server);
+        if reset {
+            server.reset();
+        } else {
+            server.end_input();
+        }
+        // The host sends the output of the server, and drives it again, until the end: after an
+        // end of input, the error comes once the output went.
+        let error = (0..4)
+            .find_map(|_| {
+                let end = server.drive(at(0)).err();
+                carry(&mut server, &mut client);
+                end
+            })
+            .unwrap_or_else(|| panic!("the handshake goes on after the end, reset: {reset}"));
+        let reason = if reset {
+            "the transport reset before the TLS handshake completed"
+        } else {
+            "the transport ended before the TLS handshake completed"
+        };
+        assert_eq!((error.kind(), error.reason()), (Kind::Partial, reason));
+    }
 }
 
 #[test]

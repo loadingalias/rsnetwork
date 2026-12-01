@@ -49,6 +49,9 @@ only when it accepted part of an output.
 The wait comes from the last turn. A deadline that the engine starts on a turn, also with no new
 input, is in the wait of that turn, so set your timer after each drive, not only after a receive.
 
+`advance(now)`, a call of `host::Io`, drives one turn for a binding that cannot take an event now.
+The connection keeps that event, and the next `drive` gives it first.
+
 ## Time and clocks
 
 Give `Connection::new` the clock of your host, a `ClockDomain`, and give each drive an `Instant`
@@ -67,9 +70,11 @@ accepted each output. `connection.release()` gives the result of the connection 
 before it. Then drop the connection and close the socket.
 
 After `connection.reset()`, the output that waits can never go, so `release()` does not wait for
-it, and `outstanding()` reports it.
+it, and `outstanding()` reports it. Before the end, `outstanding()` of a TLS connection also counts
+the plaintext that waits for its seal, and the records that wait for a place in the queue, in
+`unqueued_bytes`.
 
-To drop a connection before release, call `connection.abandon()`. Its report gives the pending regions and bytes and the current offer ID.
+To drop a connection before release, call `connection.abandon()`. Its report is the `outstanding()` of the connection: the pending regions and bytes, the current offer ID, and `unqueued_bytes`.
 The totals include regions that an ordered driver owns. The report gives their counts in `admitted_regions` and `admitted_bytes`.
 The driver keeps its views until its final use. [Give output to an ordered driver](adapters.md#give-output-to-an-ordered-driver)
 

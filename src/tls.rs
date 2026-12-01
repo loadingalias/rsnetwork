@@ -1673,6 +1673,11 @@ impl<E: Engine> Tls<E> {
             self.inbound.end();
         }
         let input_ended = inbound.ended() && inbound.front().is_none() && self.next.is_none();
+        // After a reset, the rest of a record never comes, and its first bytes had no
+        // authentication: the reset drops them, and ends the input as a reset.
+        if input_ended && inbound.is_reset() && !stopped && self.wait.is_none() {
+            self.region = None;
+        }
         // Plaintext that waits for a place stops the open, so it is not the end of the input.
         let partial = self.region.is_some() || self.unqueued.is_some();
         if input_ended && partial && !stopped && self.wait.is_none() {
@@ -1680,7 +1685,12 @@ impl<E: Engine> Tls<E> {
         }
         if input_ended && !partial && !self.inbound.ended() {
             if handshaking {
-                return Err(Error::new(Kind::Partial, "the transport ended before the TLS handshake completed").into());
+                let reason = if inbound.is_reset() {
+                    "the transport reset before the TLS handshake completed"
+                } else {
+                    "the transport ended before the TLS handshake completed"
+                };
+                return Err(Error::new(Kind::Partial, reason).into());
             }
             if inbound.is_reset() {
                 self.closure = Some(Closure::Reset);
@@ -2330,6 +2340,18 @@ impl<E: Engine> Engine for Tls<E> {
             seen: region.seen,
         });
         Ok(Some(region.backing))
+    }
+
+    /// The plaintext that waits for its seal, while the connection has no end, and the records
+    /// that wait for a place in the queue.
+    fn unqueued_bytes(&self) -> u64 {
+        let plaintext = if self.end.is_none() {
+            self.outbound.outstanding().bytes
+        } else {
+            0
+        };
+        let host = self.host.as_ref().map_or(0, |host| host.loan.filled().len());
+        plaintext.strict_add((host + self.written.bytes.len()) as u64)
     }
 
     fn seal(&mut self, outbound: &mut Outbound, pool: &mut Pool) -> Option<Progress> {

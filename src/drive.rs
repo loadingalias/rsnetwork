@@ -364,6 +364,7 @@ impl Outbound {
             submitted: self.outstanding,
             admitted_regions: self.admitted,
             admitted_bytes: self.admitted_bytes,
+            unqueued_bytes: 0,
         }
     }
 
@@ -511,7 +512,8 @@ impl fmt::Debug for Outbound {
     }
 }
 
-/// The output of an [`Outbound`] queue that the transport has not accepted.
+/// The output of a connection that the transport has not accepted: the regions of its
+/// [`Outbound`] queue, and the bytes that its engine holds before that queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outstanding {
     /// The regions that the queue holds.
@@ -524,12 +526,16 @@ pub struct Outstanding {
     pub admitted_regions: usize,
     /// The remaining bytes in those regions. The total in [`bytes`](Self::bytes) includes them.
     pub admitted_bytes: u64,
+    /// The bytes that the engine took for output and did not queue yet, and that can still go:
+    /// TLS plaintext that waits for its seal, also during the handshake, and records that wait
+    /// for a place in the queue. Zero for an engine with no seal.
+    pub unqueued_bytes: u64,
 }
 
 impl Outstanding {
     /// Whether the transport accepted each output.
     pub fn is_empty(&self) -> bool {
-        self.regions == 0 && self.submitted.is_none()
+        self.regions == 0 && self.submitted.is_none() && self.unqueued_bytes == 0
     }
 }
 

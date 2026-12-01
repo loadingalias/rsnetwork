@@ -144,8 +144,8 @@ fn over_tls_the_deadline_covers_the_handshake() {
         });
         let mut client = support::client(Transport::Tls, address).await;
         let started = Instant::now();
-        client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
-        let error = client.response().await.unwrap_err();
+        // The request waits for the handshake, so the send meets the deadline (N125).
+        let error = client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap_err();
         assert_eq!(
             (error.kind(), error.reason()),
             (Kind::Deadline, "the deadline came before the response head")

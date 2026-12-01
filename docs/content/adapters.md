@@ -63,6 +63,8 @@ with `use rsnetwork::host::Io as _;`.
 | Time | The `ClockDomain` of `Connection::new`, and an `Instant` at each drive | A monotonic clock. A host with no clock gives `None` |
 | Transport failure | `Io::reset()` | A reset or a failed write: no byte comes or goes after it. A body that did not end ends `Outcome::Reset(None)`, and `release()` does not wait for the output |
 | Wait and wake | `Io::wait()` | `Now`, `Until { blocked, deadline }`, `Linger { deadline }`, or `Ended(result)`, from the last turn |
+| Drive with no call | `Io::advance(now)` | One turn with no call of your code: the connection takes the bytes that came, moves the TLS handshake and the close, and keeps each event for the next call. Use it while a call that made its effect waits for its output to go. It refuses as the calls of the connection do |
+| Output that did not go | `Io::outstanding()` | The regions of the output queue, and `unqueued_bytes`: over TLS, the plaintext that waits for its seal and the records that wait for a place in the queue. `is_empty()` is `true` only when the transport accepted each byte |
 | Half-close | `Wait::Linger { deadline }` | Only the [server](server.md#linger) gives it, after its last output: shut down the write side of the transport once, give each received byte, and call again at `deadline` |
 | Cleanup | `Io::release()`, `Connection::abandon()` | Drive until the release. An abandon reports the output that the transport has not accepted |
 
@@ -143,8 +145,12 @@ Reporting 42 counts two body bytes as delivered. Repeating 42 leaves three bytes
 For TLS, report ciphertext offsets. The connection counts plaintext through complete accepted TLS records.
 A clean TLS close waits for kernel acceptance through `close_notify`. The driver retains each backing until its final use.
 A write call that gave its value with output that the driver has no room for keeps the value until
-the driver took that output, so a successful write means the driver owns its bytes. The
-[rsasync binding](rsasync.md#sends) does so with the send queue of rsasync.
+the driver took that output, so a successful write means the driver owns its bytes. The output
+includes `outstanding().unqueued_bytes`: over TLS, the plaintext that waits for its seal, also for
+the handshake, and the records that wait for a place in the queue. The call made its effect, so do
+not call it again. Drive the connection with `advance(now)` in each turn until its output is in the
+driver: it takes the bytes that came, moves the handshake, and keeps each event for the next call.
+The [rsasync binding](rsasync.md#sends) does so with the send queue of rsasync.
 
 ## Clients and servers
 

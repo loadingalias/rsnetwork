@@ -137,7 +137,7 @@ decoded lines of their exact size on HTTP/2.
 | `cancel()` | Leaves the rest of the body unread (see [reuse](#reuse-a-connection)) |
 | `close(now)` | Ends the connection. Over TLS it sends `close_notify`. Send the rest of the output, and then `release()` |
 | `wait()` | When to call again: now, when the transport gives what the connection waits for, at the deadline of the exchange, or never after the end |
-| `received`, `receive`, `region`, `output`, `ack`, `end_input`, `reset`, `release` | The transport calls, as on a [host connection](caller-driven.md). Call `reset` when the transport fails: a body that did not end then ends `Outcome::Reset(None)` |
+| `received`, `receive`, `region`, `output`, `ack`, `end_input`, `reset`, `advance`, `release` | The transport calls, as on a [host connection](caller-driven.md). Call `reset` when the transport fails: a body that did not end then ends `Outcome::Reset(None)` |
 
 ## The deadline
 

@@ -24,7 +24,7 @@ use crate::tls::{Closure, ExportError, Negotiated, Tls};
         reason = "a connection holds its one transport in place, and a box would add an allocation to each TLS connection"
     )
 )]
-pub(crate) enum Link<E> {
+pub(crate) enum Link<E: Engine> {
     Plain(Connection<E>),
     #[cfg(feature = "tls")]
     Tls(Connection<Tls<E>>),

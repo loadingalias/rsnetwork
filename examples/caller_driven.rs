@@ -482,7 +482,7 @@ impl Clock {
 }
 
 /// One end of a TCP connection: its socket, and the connection that drives its engine.
-struct Peer<E> {
+struct Peer<E: Engine> {
     socket: TcpStream,
     connection: Connection<E>,
     /// The pool that `output` takes. A TLS connection seals its records into its slots. This

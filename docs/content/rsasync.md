@@ -94,6 +94,12 @@ the worker sends the queue, also while no call of the connection runs. So:
 
 - A write returns when the send queue took its bytes. It waits only while the queue has no room
   for them, and the next byte that the kernel takes gives that room.
+- Over TLS, a write returns when the send queue took each record of its bytes. The core seals
+  records only into the free places of the output queue of the connection, so a write of more
+  bytes waits while the kernel takes the records before it.
+- A TLS write before the handshake completed drives the handshake, and returns after it. A
+  `client::Http1` that sends its request before the handshake meets the deadline of the request in
+  `send`, also when the server never answers.
 - After the last write, the driver goes on to send each byte while the runtime runs, also when
   your code makes no more call on the connection.
 - The connection learns the exact prefix that the kernel took, with no system call. Over TLS, it
@@ -101,9 +107,7 @@ the worker sends the queue, also while no call of the connection runs. So:
 - A write after the transport failed refuses with `Kind::Partial`. A TLS close that meets a reset
   gives `Kind::Partial` too: the peer did not take each byte and `close_notify`.
 
-The send queue of each stream holds 16 regions. Over TLS, the core seals at most 16 outputs ahead
-of the kernel. A TLS write of more plaintext than that stays in the core until the next call of the
-connection.
+The send queue of each stream holds 16 regions.
 
 ## Close
 

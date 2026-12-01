@@ -1004,6 +1004,11 @@ impl Http2 {
 impl Io for Http2 {
     type End = Result<(), Error>;
 
+    /// Drives the connection as [`drive`](Http2::drive) does.
+    fn advance(&mut self, now: Instant) -> Result<(), Error> {
+        self.drive(now)
+    }
+
     /// When to call again: now, when the transport gives what the connection waits for, at the
     /// earliest deadline of the exchanges in flight, or never after the end.
     fn wait(&self) -> Wait {

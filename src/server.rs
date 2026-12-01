@@ -862,6 +862,13 @@ impl Http {
 impl Io for Http {
     type End = Closed;
 
+    /// Drives the connection as each call of a response does after its own work, and refuses as
+    /// that call does.
+    fn advance(&mut self, now: Instant) -> Result<(), Error> {
+        self.writable(now)?;
+        self.pump(now).map(drop)
+    }
+
     /// When to call again: now, when the transport gives what the connection waits for, at a
     /// deadline, during the linger, or never after the end.
     fn wait(&self) -> Wait {

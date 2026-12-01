@@ -549,6 +549,14 @@ impl Http1 {
 impl Io for Http1 {
     type End = Result<(), Error>;
 
+    /// Drives the client as each of its calls does after its own work: it applies the deadline of
+    /// the exchange, and takes the next event.
+    fn advance(&mut self, now: Instant) -> Result<(), Error> {
+        self.live(now)?;
+        self.expire(now)?;
+        self.pump(now).map(drop)
+    }
+
     /// When to call again: now, when the transport gives what the connection waits for, at the
     /// deadline of the exchange, or never after the end.
     fn wait(&self) -> Wait {

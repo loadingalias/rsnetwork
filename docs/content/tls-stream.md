@@ -97,7 +97,7 @@ a `Truncated` end.
 | `export(label, context, &mut output)` | Keying material from the regular exporter of the stream, the same at both ends: see [bind a proof to a TLS connection](exporter.md) |
 | `closure()` | How the input of the peer ended: `Closure::Notified`, `Unnotified`, or `Reset` |
 | `wait()` | When to call again: now, when the transport gives what the stream waits for, at the handshake deadline, or never after the end |
-| `received`, `receive`, `region`, `output`, `ack`, `end_input`, `reset`, `outstanding`, `release` | The transport calls, as on a [host connection](caller-driven.md). Call `end_input` when the peer closed its side, and `reset` when the transport failed |
+| `received`, `receive`, `region`, `output`, `ack`, `end_input`, `reset`, `advance`, `outstanding`, `release` | The transport calls, as on a [host connection](caller-driven.md). Call `end_input` when the peer closed its side, and `reset` when the transport failed. `outstanding()` counts the written bytes that wait for their seal in `unqueued_bytes` |
 
 ## The end of a stream
 
@@ -105,11 +105,12 @@ a `Truncated` end.
 | --- | --- |
 | `Outcome::Complete(None)` | The peer sent `close_notify`: its data ended there, and no byte is lost |
 | `Outcome::Truncated` | The transport ended with no `close_notify`. Bytes of the peer can be lost |
-| `Outcome::Reset(None)` | The transport failed, after `reset` |
+| `Outcome::Reset(None)` | The transport failed, after `reset`, also inside a record: the bytes of that record do not count |
 | `Outcome::Cancelled` | Your code closed the stream first |
 
 A TCP end of the peer is never a clean close by itself: it is `Truncated` until a `close_notify`
-proves the end.
+proves the end. An end inside a record is no outcome: the read refuses with `Kind::Partial`,
+`the transport ended inside a TLS record`.
 
 ## Write progress
 

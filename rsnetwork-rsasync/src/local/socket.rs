@@ -465,12 +465,17 @@ impl Link {
                 Received::Refused(error) => return Err(error),
             }
         }
-        // A value that waited gives no second call. A call that queued output owes it to the queue.
+        // A value that waited gives no second call: the connection drives with no call, for
+        // example through the TLS handshake that its plaintext waits for. A call that queued
+        // output, or TLS plaintext for the seal, owes it to the queue.
         let given = match kept.take() {
-            Some(value) => Some((value, true)),
+            Some(value) => {
+                connection.advance(now)?;
+                Some((value, true))
+            }
             None => {
-                let before = connection.outstanding().bytes;
-                call(connection, now)?.map(|value| (value, connection.outstanding().bytes > before))
+                let before = output(connection);
+                call(connection, now)?.map(|value| (value, output(connection) > before))
             }
         };
         self.send(stream, connection)?;
@@ -615,12 +620,13 @@ impl Link {
         self.shut
     }
 
-    /// Whether the send queue took each output of the connection.
+    /// Whether the send queue took each output of the connection, also each record of the
+    /// plaintext that a TLS connection took.
     fn in_queue<C: Io>(&self, connection: &C) -> bool {
         let outstanding = connection.outstanding();
         // The connection offers its regions in order, and the queue admitted each one.
         let admitted = outstanding.submitted.is_none() && outstanding.regions <= outstanding.admitted_regions;
-        admitted && self.full.is_none()
+        admitted && outstanding.unqueued_bytes == 0 && self.full.is_none()
     }
 
     /// Whether the connection waits for input that the stream can give.
@@ -670,6 +676,12 @@ impl Link {
             Closing::Clean
         }
     }
+}
+
+/// The output bytes of `connection` that the transport did not accept: in its queue, and before it.
+fn output<C: Io>(connection: &C) -> u64 {
+    let outstanding = connection.outstanding();
+    outstanding.bytes.strict_add(outstanding.unqueued_bytes)
 }
 
 /// Acknowledges that the stream accepted the first `sent` bytes of output `id`.

@@ -183,7 +183,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `wait()` | When to call again: now, when the transport gives what the connection waits for, at a deadline, during the linger, or never after the end |
 | `reset()` | The transport failed: see [reset](#reset) |
 | `release()` | The end of the connection when it can drop, as `Closed`, and `None` before it |
-| `received`, `receive`, `region`, `output`, `ack`, `end_input`, `outstanding` | The transport calls, as on a [host connection](caller-driven.md) |
+| `received`, `receive`, `region`, `output`, `ack`, `end_input`, `advance`, `outstanding` | The transport calls, as on a [host connection](caller-driven.md) |
 
 The request head is a `message::RequestHead`: see [message heads](#message-heads). On HTTP/1.1,
 the first body read accepts the body: a request that waits for `100 Continue` gets it then. When

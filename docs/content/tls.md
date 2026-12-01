@@ -355,7 +355,8 @@ layer. Send the rest of the output before the release.
 | The peer refused the certificate of this end | `Trust` | `the peer refused the certificate of this end` |
 | The peer and this end have no group, suite, or ALPN name in common | `Unsupported` | `the peer has no TLS parameters in common with this end`, or `the peer found no TLS parameters in common` |
 | The transport ended before the handshake completed | `Partial` | `the transport ended before the TLS handshake completed` |
-| The transport ended inside a record | `Partial` | `the transport ended inside a TLS record` |
+| The transport reset before the handshake completed | `Partial` | `the transport reset before the TLS handshake completed` |
+| The transport ended inside a record, with no reset | `Partial` | `the transport ended inside a TLS record` |
 | A handshake message, for example a certificate chain, is larger than `input_bytes` | `Overload` | `a TLS message is larger than the input region` |
 | A handshake message is larger than 65,535 bytes, the limit of rustls. The peer gets the alert `decode_error` | `Overload` | `a TLS handshake message of the peer passed the limit of 65,535 bytes` |
 | The peer sent bytes that TLS forbids during the handshake | `Malformed` | `the peer sent TLS bytes that the protocol forbids` |
@@ -391,7 +392,9 @@ A trust failure never authorizes a weaker check. Do not retry it with another co
   A protocol with its own framing, for example a body with a length, can tell that a message is
   incomplete. For data that ends only at the end of the connection, treat this end as partial.
 - `Closure::Reset`: the transport failed, after `Connection::reset`. The peer can have sent more.
-  The engine sees an end with no proof, so a body that did not end is `Outcome::Reset(None)`.
+  The engine sees an end with no proof, so a body that did not end is `Outcome::Reset(None)`. A
+  reset inside a record ends the same way: the first bytes of that record had no authentication,
+  so none of them count.
 
 When the engine ends, the connection sends `close_notify` before its terminal turn.
 

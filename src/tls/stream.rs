@@ -293,6 +293,11 @@ impl Stream {
 impl Io for Stream {
     type End = Result<(), Error>;
 
+    /// Drives the stream as [`drive`](Stream::drive) does.
+    fn advance(&mut self, now: Instant) -> Result<(), Error> {
+        self.drive(now)
+    }
+
     /// When to call again: now, when the transport gives what the stream waits for, at the
     /// deadline of the handshake, or never after the end.
     fn wait(&self) -> Wait {
