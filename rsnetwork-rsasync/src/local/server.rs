@@ -346,16 +346,16 @@ impl Server {
         H: Fn(Exchange) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), Error>> + 'static,
     {
-        let signal = Arc::new(Signal::default());
+        let signal = Arc::new(Signal::new(handle.workers()));
         let serve = {
             let signal = Arc::clone(&signal);
-            move |_worker: WorkerId, listener: TcpListener| {
+            move |worker: WorkerId, listener: TcpListener| {
                 accept(
                     listener,
                     connections_max,
                     (pools.clone(), make.clone()),
                     handler.clone(),
-                    Arc::clone(&signal),
+                    (Arc::clone(&signal), worker.index() as usize),
                 )
             }
         };
@@ -430,13 +430,22 @@ impl Counts {
     }
 }
 
-/// The close of a [`Server`], which each worker waits for: its deadline, once it is set.
-#[derive(Debug, Default)]
+/// The close of a [`Server`], which the accept task of each worker waits for: its deadline, once
+/// it is set. Only the accept tasks wait on it, so it has one waker place for each worker, and the
+/// connections of a worker wait on its [`Tally`] with no lock.
+#[derive(Debug)]
 struct Signal {
-    state: Mutex<(Option<Deadline>, Vec<Waker>)>,
+    state: Mutex<(Option<Deadline>, Vec<Option<Waker>>)>,
 }
 
 impl Signal {
+    /// The close of a server on `workers` workers, with no deadline yet.
+    fn new(workers: u32) -> Self {
+        Self {
+            state: Mutex::new((None, (0..workers).map(|_| None).collect())),
+        }
+    }
+
     /// Sets the deadline of the close, and wakes each wait.
     fn close(&self, deadline: Deadline) {
         let wakers = {
@@ -444,30 +453,50 @@ impl Signal {
             state.0 = Some(deadline);
             core::mem::take(&mut state.1)
         };
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
 
-    /// The deadline of the close, or `None` before it: then `cx` wakes at the close.
-    fn poll(&self, cx: &Context<'_>) -> Option<Deadline> {
+    /// The deadline of the close, or `None` before it: then `cx`, the accept task of the worker
+    /// with the index `worker`, wakes at the close.
+    fn poll(&self, worker: usize, cx: &Context<'_>) -> Option<Deadline> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.0.is_none() && !state.1.iter().any(|waker| waker.will_wake(cx.waker())) {
-            state.1.push(cx.waker().clone());
+        let (deadline, wakers) = &mut *state;
+        if deadline.is_none() {
+            wake_at(&mut wakers[worker], cx);
         }
-        state.0
+        *deadline
+    }
+}
+
+/// Keeps the waker of `cx` in `place`, with no clone when it holds that waker already.
+fn wake_at(place: &mut Option<Waker>, cx: &Context<'_>) {
+    match place {
+        Some(waker) => waker.clone_from(cx.waker()),
+        None => *place = Some(cx.waker().clone()),
     }
 }
 
 /// The connections of one worker that run, and the counts of those that ended.
 #[derive(Default)]
 struct Tally {
-    /// The cancel of the task of each connection that runs, at the place of the connection, at
-    /// most `connections_max`. The drop of a join handle does not cancel its task, so the accept
-    /// task keeps these until each connection ends.
-    tasks: RefCell<Vec<Option<CancelHandle>>>,
+    /// The place of each connection that runs, at most `connections_max`.
+    places: RefCell<Vec<Place>>,
     live: Cell<usize>,
     counts: Cell<Counts>,
     /// The accept task, which waits for a free place or for the last connection.
     waiter: Cell<Option<Waker>>,
+    /// The deadline of the close of the server, which the accept task gives on.
+    close: Cell<Option<Deadline>>,
+}
+
+/// The place of one connection that runs.
+#[derive(Default)]
+struct Place {
+    /// The cancel of its task. The drop of a join handle does not cancel its task, so the accept
+    /// task keeps it until the connection ends.
+    task: Option<CancelHandle>,
+    /// Its task, which the close of the server wakes.
+    waker: Option<Waker>,
 }
 
 impl core::fmt::Debug for Tally {
@@ -481,18 +510,47 @@ impl core::fmt::Debug for Tally {
 impl Tally {
     /// A free place for a connection, or `None` when `connections_max` connections run.
     fn place(&self) -> Option<usize> {
-        self.tasks.borrow().iter().position(Option::is_none)
+        self.places.borrow().iter().position(|place| place.task.is_none())
     }
 
     /// Cancels the task of each connection that runs.
     fn cancel(&self) {
-        self.tasks.borrow().iter().flatten().for_each(CancelHandle::cancel);
+        self.places
+            .borrow()
+            .iter()
+            .filter_map(|place| place.task.as_ref())
+            .for_each(CancelHandle::cancel);
+    }
+
+    /// Gives `deadline`, the close of the server, to each connection, one time, and wakes each one.
+    fn close(&self, deadline: Deadline) {
+        if self.close.replace(Some(deadline)).is_some() {
+            return;
+        }
+        let count = self.places.borrow().len();
+        for place in 0..count {
+            // The borrow ends before the wake.
+            let waker = self.places.borrow_mut()[place].waker.take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    /// The deadline of the close of the server, or `None` before it: then `cx`, the task of the
+    /// connection at `place`, wakes at the close.
+    fn poll_close(&self, place: usize, cx: &Context<'_>) -> Option<Deadline> {
+        let deadline = self.close.get();
+        if deadline.is_none() {
+            wake_at(&mut self.places.borrow_mut()[place].waker, cx);
+        }
+        deadline
     }
 
     /// Records the end of the connection at `place`, and wakes the accept task.
     fn end(&self, place: usize, ended: Ended) {
-        if let Some(task) = self.tasks.borrow_mut().get_mut(place) {
-            *task = None;
+        if let Some(place) = self.places.borrow_mut().get_mut(place) {
+            *place = Place::default();
         }
         let mut counts = self.counts.get();
         match ended {
@@ -532,14 +590,15 @@ enum Event {
     Close,
 }
 
-/// Accepts the connections of `listener` on this worker until the close, and then drains and
-/// joins them. Gives the counts of the worker.
+/// Accepts the connections of `listener` on this worker, the worker with the index `worker`,
+/// until the close, and then drains and joins them. It gives the close of `signal` to its
+/// connections. Gives the counts of the worker.
 async fn accept<M, H, F>(
     mut listener: TcpListener,
     connections_max: NonZeroUsize,
     (pools, make): (Pools, M),
     handler: H,
-    signal: Arc<Signal>,
+    (signal, worker): (Arc<Signal>, usize),
 ) -> Counts
 where
     M: Fn() -> Result<Core, Error>,
@@ -553,8 +612,8 @@ where
         counts.refused = counts.refused.saturating_add(1);
         return counts;
     }
-    places.resize_with(connections_max.get(), || None);
-    *tally.tasks.borrow_mut() = places;
+    places.resize_with(connections_max.get(), Place::default);
+    *tally.places.borrow_mut() = places;
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(tally, |tally| tally.cancel());
     loop {
@@ -569,7 +628,8 @@ where
                 }
             });
             poll_fn(|cx| {
-                if signal.poll(cx).is_some() {
+                if let Some(deadline) = signal.poll(worker, cx) {
+                    tally.close(deadline);
                     return Poll::Ready(Event::Close);
                 }
                 if tally.live.get() >= connections_max.get() {
@@ -587,14 +647,9 @@ where
                 let started = tally.place().and_then(|place| {
                     let server = make().ok()?;
                     let connection = Http::new(server, stream, pools.clone()).ok()?;
-                    let task = run(
-                        connection,
-                        handler.clone(),
-                        Arc::clone(&signal),
-                        (Rc::clone(&tally), place),
-                    );
+                    let task = run(connection, handler.clone(), (Rc::clone(&tally), place));
                     let task = spawn_local(task).ok()?;
-                    tally.tasks.borrow_mut()[place] = Some(task.cancel_handle());
+                    tally.places.borrow_mut()[place].task = Some(task.cancel_handle());
                     Some(())
                 });
                 match started {
@@ -607,12 +662,16 @@ where
             }
         }
     }
-    // No more accepts: the listener closes, and each connection saw the signal in its wait. Each
-    // connection ends by the deadline, after its handler.
+    // No more accepts: the listener closes. Each connection ends by the deadline of the close,
+    // after its handler. A listener that failed ends the accepts before the close, so the drain
+    // gives the close on when it comes.
     if let Ok(close) = listener.close() {
         let _closed = close.await;
     }
     poll_fn(|cx| {
+        if let Some(deadline) = signal.poll(worker, cx) {
+            tally.close(deadline);
+        }
         if tally.live.get() == 0 {
             return Poll::Ready(());
         }
@@ -624,9 +683,10 @@ where
     counts
 }
 
-/// Serves `connection` until the deadline of the close of the server. At that deadline, the
-/// connection drops with its handler. The end goes to `tally`, also when the task is cancelled.
-async fn run<H, F>(connection: Http, handler: H, signal: Arc<Signal>, (tally, place): (Rc<Tally>, usize))
+/// Serves `connection`, at `place` of `tally`, until the deadline of the close of the server. At
+/// that deadline, the connection drops with its handler. The end goes to `tally`, also when the
+/// task is cancelled.
+async fn run<H, F>(connection: Http, handler: H, (tally, place): (Rc<Tally>, usize))
 where
     H: Fn(Exchange) -> F,
     F: Future<Output = Result<(), Error>>,
@@ -634,13 +694,14 @@ where
     let ended = DropGuard::new((Cell::new(Ended::Aborted), tally), |(ended, tally)| {
         tally.end(place, ended.get());
     });
-    let mut served = pin!(serve(connection, handler, &signal));
+    let tally = &ended.1;
+    let mut served = pin!(serve(connection, handler, (tally, place)));
     let mut expiry: Option<rsasync::timer::Timer> = None;
     let clean = poll_fn(|cx| {
         if let Poll::Ready(clean) = served.as_mut().poll(cx) {
             return Poll::Ready(Some(clean));
         }
-        let Some(deadline) = signal.poll(cx) else {
+        let Some(deadline) = tally.poll_close(place, cx) else {
             return Poll::Pending;
         };
         // A timer after the range of the timers of the worker fires early, so each fire looks at
@@ -672,9 +733,9 @@ where
 }
 
 /// Serves `connection`: it runs `handler` for each request, and then drives the rest of the
-/// connection. The close of the server, which `signal` gives, starts its shutdown. Gives whether
-/// the connection and each handler ended with no error.
-async fn serve<H, F>(mut connection: Http, handler: H, signal: &Signal) -> bool
+/// connection. The close of the server, which `tally` gives at `place`, starts its shutdown.
+/// Gives whether the connection and each handler ended with no error.
+async fn serve<H, F>(mut connection: Http, handler: H, (tally, place): (&Tally, usize)) -> bool
 where
     H: Fn(Exchange) -> F,
     F: Future<Output = Result<(), Error>>,
@@ -683,7 +744,7 @@ where
     let (mut failed, mut closing) = (false, false);
     // The close of the server starts the shutdown of the connection one time, in each wait.
     let mut close = |cx: &Context<'_>| {
-        if !closing && let Some(deadline) = signal.poll(cx) {
+        if !closing && let Some(deadline) = tally.poll_close(place, cx) {
             closing = true;
             // A connection that ended refuses the shutdown, and its next request gives the end.
             let _refused = shared.change(|server| server.shutdown(deadline, Clock.now()));
