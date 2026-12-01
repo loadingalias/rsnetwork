@@ -5,6 +5,7 @@
 //! backing of the received head. Its body keeps the type and the ownership that the caller gives.
 
 mod native;
+mod respond;
 #[cfg(feature = "tower")]
 pub mod tower;
 
@@ -23,6 +24,7 @@ use crate::message::{self, RequestHead, ResponseHead};
 use crate::value::{self, Field, Target};
 
 pub use native::{Fields, RequestView, ResponseView, UriTarget};
+pub use respond::Respond;
 
 const ROOM: Error = Error::new(
     Kind::Overload,

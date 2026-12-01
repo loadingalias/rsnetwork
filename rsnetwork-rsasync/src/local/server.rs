@@ -30,7 +30,16 @@ use rsnetwork::value::Field;
 
 use super::shared::Shared;
 use super::socket;
+
+#[cfg(feature = "http")]
+mod http;
+#[cfg(feature = "http")]
+pub use http::Incoming;
+#[cfg(feature = "tower")]
+mod tower;
 use crate::{Clock, Step, queued};
+#[cfg(feature = "tower")]
+pub use tower::TowerReader;
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
@@ -76,6 +85,7 @@ impl Http {
             stream,
             head,
             end: None,
+            regions: 0,
         }))
     }
 
@@ -119,6 +129,8 @@ pub struct Exchange {
     head: RequestHead,
     /// The outcome of the request body, after the read that gave it.
     end: Option<Outcome>,
+    /// The regions that the response loop of a mounted handler sent, which pace its yields.
+    regions: u32,
 }
 
 impl Exchange {
@@ -134,6 +146,17 @@ impl Exchange {
         let responded = self
             .shared
             .until(|server, now| Ok(server.respond(stream, response, now)?.then_some(())));
+        responded.await?.ok_or(ENDED)
+    }
+
+    /// Sends a streaming head, as
+    /// [`Http::respond_streaming`](rsnetwork::server::Http::respond_streaming) does: on HTTP/1.1,
+    /// only chunked framing carries trailers.
+    pub async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
+        let stream = self.stream;
+        let responded = self
+            .shared
+            .until(|server, now| Ok(server.respond_streaming(stream, response, now)?.then_some(())));
         responded.await?.ok_or(ENDED)
     }
 

@@ -1,7 +1,8 @@
 # Run the engines on rsasync local workers
 
 The package `rsnetwork-rsasync` runs the HTTP/1.1 client, the HTTP/1.1 server, and the TLS stream
-of rsnetwork on the local workers of an rsasync runtime: its thread-per-core mode. Each connection
+of rsnetwork on the local workers of an rsasync runtime: its thread-per-core mode. Its server also
+mounts an `http`-typed handler or a Tower service. Each connection
 lives on the worker that accepted or connected it, for its whole life. Its calls and its handler
 futures stay on that worker, so a handler can hold `!Send` state, such as an `Rc`.
 
@@ -54,6 +55,25 @@ names it too.
 
 The test `rsnetwork-rsasync/tests/placement.rs` serves requests on two workers in this way, and
 checks that each request of a connection runs on one worker.
+
+## Mount an HTTP-typed handler or a Tower service
+
+With the `http` feature, `Server::serve_http(&mut handle, address, connections_max, pools, make,
+adapter, handler)` runs `handler` for each request as an `http::Request<local::server::Incoming>`.
+`Incoming` is the streaming request body. With the `tower` feature, `Server::serve_tower(&mut
+handle, address, connections_max, pools, make, adapter, service)` calls a clone of `service` for
+each request, with a request body of `RequestBody<local::server::TowerReader>`. Each has the task
+and close rules of `serve`, and the handler, the service, and their bodies run on the worker of
+their connection: they can hold `!Send` state.
+
+- The response loop of the core, `Adapter::respond`, sends the response. Only a complete body sends
+  the end of the response, and a fixed-length HTTP/1.1 response holds its last region until the
+  body proved its completion. See [HTTP conversions](http-conversions.md#mount-the-handler).
+- A reset of the peer ends the request body with `Outcome::Reset`, as on each binding.
+- The loop lets the other tasks of the worker run after each 32 regions of a response body.
+
+The test `rsnetwork-rsasync/tests/mount.rs` echoes a request body and its trailer through each
+mount, and ends a request body with a reset.
 
 ## The calls
 

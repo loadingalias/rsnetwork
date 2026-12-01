@@ -18,5 +18,11 @@ rsnetwork = { path = "..", version = "0.1.0-alpha.1" }
 # The local workers of rsasync, their TCP streams, timers, and blocking service.
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["local"] }
 
+[features]
+# Mount an `http`-typed handler on the local server.
+http = ["rsnetwork/http"]
+# Mount a Tower service on the local server.
+tower = ["http", "rsnetwork/tower"]
+
 [lints]
 workspace = true
