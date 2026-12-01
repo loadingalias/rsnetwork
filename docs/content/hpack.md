@@ -67,6 +67,9 @@ entry:
   would evict entries that come again. The line still goes in when the same name and value came
   in one of the recent lines with no entry.
 - A string is Huffman coded only when that makes it shorter.
+- While the dynamic table has no room, for example while the peer's limit is 0, the encoder keeps
+  the bytes of each literal of the first 32 lines of a block. When the next block has a line with
+  the same name and value at the same place, the encoder copies those bytes.
 - When the size of the table changed, the next block starts with the size updates of RFC 7541,
   section 4.2.
 
@@ -114,9 +117,10 @@ entry. A block decodes in one call, so `work` also bounds that call.
 
 `Encoder::new(table_bytes, &budget)` charges `table_bytes`, the positions of at most
 `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those
-entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. A `table_bytes` of 2,097,120 or more
-refuses with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or
-`Lines::new` with `Kind::Overload`, and nothing is allocated.
+entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it
+keeps while the table has no room, and 2,048 bytes more when `table_bytes` is below 2,048. A
+`table_bytes` of 2,097,120 or more refuses with `Kind::Overload`. A budget that cannot pay refuses
+`Encoder::new`, `Decoder::new`, or `Lines::new` with `Kind::Overload`, and nothing is allocated.
 
 ## Refusals
 
@@ -139,9 +143,9 @@ its lines pass `list_bytes`. The decoder copies no more of them, and it gives `T
 
 ## Sensitive field lines
 
-A sensitive line is sent as a literal that is never indexed (RFC 7541, section 6.2.3). It never
-goes into a dynamic table. Thus a peer that can add lines to the same connection cannot find the
-value by the size of the blocks (RFC 7541, section 7.1.3).
+A sensitive line is sent as a literal that is never indexed (RFC 7541, section 6.2.3). It never goes
+into a dynamic table, and the encoder keeps no copy of it. Thus a peer that can add lines to the
+same connection cannot find the value by the size of the blocks (RFC 7541, section 7.1.3).
 
 The encoder sends a line as never indexed when one of these is true:
 

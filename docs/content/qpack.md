@@ -87,6 +87,10 @@ The encoder writes each line in its shortest form that the state of the connecti
   recent lines with no entry.
 - Else the line is a literal. It names the entry of its name when an entry has the name.
 - A string is Huffman coded only when that makes it shorter.
+- While the dynamic table has no room, as before the peer's settings or with a peer capacity of 0,
+  the encoder keeps the bytes of each literal of the first 32 lines of a section. When the next
+  section has a line with the same name and value at the same place, the encoder copies those
+  bytes.
 
 The encoder names an entry that the decoder did not acknowledge only when the stream waits
 already, or while fewer sections wait than the peer's `blocked_streams`. It evicts an entry only after the decoder acknowledged it, and
@@ -143,7 +147,7 @@ allocates. A budget that cannot pay refuses `Decoder::new`, `Lines::new`, or `En
 | `Limits::blocked_streams` | The streams that wait for insertions at one time. Send it as your `SETTINGS_QPACK_BLOCKED_STREAMS`. One stream more is a connection error | `Decoder::new` charges 16 bytes for each blocked stream |
 | `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | `Lines::new` charges `list_bytes`, and the positions of at most `list_bytes / 32` lines |
 | `Limits::work` | The work of one call to `receive`: the bytes that it reads, and each byte that it copies to the dynamic table | None |
-| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more |
+| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it keeps while the table has no room, and 2,048 bytes more for a `table_bytes` below 2,048 |
 | `EncoderLimits::sections` | The sections with references to the dynamic table that wait for their acknowledgement. When this many wait, the next sections use only the static table and literals | `Encoder::new` charges 24 bytes for each section |
 
 A call to `receive` stops at the first step after its work reaches `work`, and then it read fewer
@@ -179,11 +183,11 @@ conformant encoder never sends one.
 
 ## Sensitive field lines
 
-A sensitive line is sent as a literal that is never indexed (RFC 9204, section 7.1.3). It never
-goes into a dynamic table, so a peer that can add lines to the same connection cannot find the
-value by the size of the sections. The encoder uses the rule of [HPACK](hpack.md#sensitive-field-lines):
-your `FieldLine::never_indexed` mark, `authorization` and `proxy-authorization`, and a `cookie` or
-`set-cookie` value shorter than 20 bytes.
+A sensitive line is sent as a literal that is never indexed (RFC 9204, section 7.1.3). It never goes
+into a dynamic table, so a peer that can add lines to the same connection cannot find the value by
+the size of the sections. The encoder keeps no copy of it. The encoder uses the rule of
+[HPACK](hpack.md#sensitive-field-lines): your `FieldLine::never_indexed` mark, `authorization` and
+`proxy-authorization`, and a `cookie` or `set-cookie` value shorter than 20 bytes.
 
 The decoder keeps the `never_indexed` mark of each line that it receives. If you forward the line,
 give it to the encoder with the mark, so it goes in the same form, as RFC 9204 requires.
