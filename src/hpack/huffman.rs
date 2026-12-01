@@ -639,17 +639,6 @@ fn joined([a, b, c, d, e, f, g, h]: [u64; GROUP]) -> (u64, u32) {
     )
 }
 
-/// The bytes of `bytes`, fewer than 8, from the low byte of a word, with no read past them.
-fn word(bytes: &[u8]) -> u64 {
-    match (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
-        // Two loads that overlap, unless the string has 8 bytes.
-        (Some(low), Some(high)) => {
-            u64::from(u32::from_le_bytes(*low)) | u64::from(u32::from_le_bytes(*high)) << (8 * (bytes.len() - 4))
-        }
-        _ => bytes.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte)),
-    }
-}
-
 /// The case of the letters of a string literal on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Case {
@@ -717,7 +706,9 @@ fn scalar(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limit: usize) -
         && let Some((group, after)) = rest.split_first_chunk::<GROUP>()
     {
         rest = after;
-        let group = group.map(|byte| opaque(entry(byte)));
+        // One load for each byte: on Graviton4, the extracts of one load of 8 bytes made the integer
+        // pipes the limit of the loop.
+        let group: [u64; GROUP] = core::array::from_fn(|at| opaque(entry(group[at])));
         let [a, b, c, d, e, f, g, h] = group;
         let (code, code_len) = joined(group);
         if u64::from(code_len) <= JOINED {
@@ -741,25 +732,24 @@ fn scalar(bytes: &[u8], fold: impl Fn(u8) -> u8, out: &mut [u8], limit: usize) -
         }
     }
     // The bytes after the last group join into one code when it has at most 56 bits. From 4 bytes,
-    // they join in the tree of a group, where a place past the end of the string has no code: the
-    // tree loads 8 entries, and was slower than one byte after the other for 1 to 3 bytes.
+    // they join in the tree of a group over the last 8 bytes of the string, one load for each
+    // byte, where the bytes of the last group have no code. The tree was slower than one byte
+    // after the other for 1 to 3 bytes, and for a string of fewer than 8 bytes.
     let count = rest.len();
-    if (TREE..GROUP).contains(&count) && bits.at + 8 <= end {
-        let word = match bytes.last_chunk::<GROUP>() {
-            // The last 8 bytes of the string end with these bytes.
-            Some(last) => u64::from_le_bytes(*last) >> (8 * (GROUP - count)),
-            None => word(rest),
-        };
+    if (TREE..GROUP).contains(&count)
+        && bits.at + 8 <= end
+        && let Some(last) = bytes.last_chunk::<GROUP>()
+    {
         let (code, code_len) = joined(core::array::from_fn(|at| {
-            let entry = opaque(entry(word.to_le_bytes()[at]));
-            if at < count { entry } else { 0 }
+            let entry = opaque(entry(last[at]));
+            if at >= GROUP - count { entry } else { 0 }
         }));
         if u64::from(code_len) <= JOINED {
             bits.add(code, code_len, out);
             rest = &[];
         }
     }
-    if rest.len() < GROUP && bits.at + 8 <= end {
+    if (1..GROUP).contains(&rest.len()) && bits.at + 8 <= end {
         // The sum has at most 7 × 30 bits in its low 8 bits.
         let (mut code, mut sum) = (0_u64, 0_u64);
         for &byte in rest {
