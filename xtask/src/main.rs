@@ -129,6 +129,18 @@ const TOKIO_CLOSURE: &[&str] = &[
     "windows-sys",
 ];
 
+/// The crates that the rsasync binding adds to the core: the binding, the local workers of rsasync,
+/// and the UDP layer of rsasync (N108). Each is owned. A new crate here needs the approval of the
+/// user.
+const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rsnetwork-udp"];
+
+/// The package that compiles only on Linux (N108). On another host, the build of the host compiles
+/// it to nothing, so `check` also lints and documents it for [`LINUX_TARGET`].
+const LINUX_PACKAGE: &str = "rsnetwork-rsasync";
+
+/// The Linux target of `check` on another host: the target of CI and of E1.
+const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
+
 /// Environment variables that change compilation without notice. Each command
 /// removes them, so only the checked-in configuration applies. Each variable
 /// that starts with `CARGO_BUILD_`, `CARGO_PROFILE_`, or `CARGO_TARGET_` is
@@ -286,7 +298,8 @@ impl Repo {
 
     /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on the
     /// protocol-only build of `rsnetwork`, which no other step compiles, and on `rsnetwork` and
-    /// its tests for [`WASI_TARGET`].
+    /// its tests for [`WASI_TARGET`]. On a host other than Linux, the lints and rustdoc also run
+    /// on [`LINUX_PACKAGE`] for [`LINUX_TARGET`].
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
         step("fmt --check", &mut self.cargo(&["fmt", "--all", "--check"]))?;
@@ -343,6 +356,26 @@ impl Repo {
             "rustdoc",
             self.cargo(&["doc", "--locked", "--no-deps", "--quiet"]).args(&scope),
         )?;
+        // On Linux, the steps above already lint and document LINUX_PACKAGE.
+        if !cfg!(target_os = "linux") {
+            for (name, command) in [
+                ("clippy", &["clippy", "--all-targets"][..]),
+                ("rustdoc", &["doc", "--no-deps"][..]),
+            ] {
+                step(
+                    &format!("{name} {LINUX_TARGET}"),
+                    self.cargo(command).args([
+                        "--locked",
+                        "--package",
+                        LINUX_PACKAGE,
+                        "--all-features",
+                        "--target",
+                        LINUX_TARGET,
+                        "--quiet",
+                    ]),
+                )?;
+            }
+        }
         self.closure()
     }
 
@@ -404,6 +437,24 @@ impl Repo {
                     HTTP_CLOSURE,
                     TOWER_CLOSURE,
                     TOKIO_CLOSURE,
+                ][..],
+            ),
+            (
+                "rsnetwork-rsasync",
+                "the default build",
+                &[][..],
+                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, RSASYNC_CLOSURE][..],
+            ),
+            (
+                "rsnetwork-rsasync",
+                "a build with all features",
+                &["--all-features"][..],
+                &[
+                    TLS_CLOSURE,
+                    OS_ENTROPY_CLOSURE,
+                    HTTP_CLOSURE,
+                    TOWER_CLOSURE,
+                    RSASYNC_CLOSURE,
                 ][..],
             ),
         ] {

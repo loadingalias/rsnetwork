@@ -101,8 +101,8 @@ impl Respond for Exchange {
         Self::finish_with_trailers(self, trailers).await
     }
 
-    /// Lets the other tasks of the worker run after each [`REGIONS_PER_YIELD`] regions, so a body
-    /// whose regions are ready at once does not hold the worker.
+    // Lets the other tasks of the worker run after each `REGIONS_PER_YIELD` regions, so a body
+    // whose regions are ready at once does not hold the worker.
     async fn yield_now(&mut self) {
         self.regions = self.regions.wrapping_add(1);
         if !self.regions.is_multiple_of(REGIONS_PER_YIELD) {
