@@ -9,9 +9,11 @@ any `C: Io` and moves the bytes of each. The binding calls the connection direct
 no trait of rsnetwork, and no dispatch layer is between the two.
 
 This page is a first draft of the adapter guide. rsnetwork is in development and has no release.
-It has two bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
-[bind a TCP socket](caller-driven.md#bind-a-tcp-socket)), and the package `rsnetwork-tokio` runs
-the connections on Tokio (see [run the engines on Tokio](tokio.md)).
+It has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
+[bind a TCP socket](caller-driven.md#bind-a-tcp-socket)), the package `rsnetwork-tokio` runs the
+connections on Tokio (see [run the engines on Tokio](tokio.md)), and the package
+`rsnetwork-rsasync` runs them on the local workers of rsasync (see
+[run the engines on rsasync local workers](rsasync.md)).
 [Drive a connection from your own event loop](caller-driven.md) gives the connection calls and a
 complete example.
 
@@ -27,6 +29,7 @@ complete example.
 | `rsnetwork` with the optional `http` feature | Convert native heads and bodies to ecosystem types. [HTTP conversions](http-conversions.md) | `http`, `bytes`, and `itoa` |
 | `rsnetwork` with the optional `tower` feature | Run a service in the host's existing event loop. [Tower services](tower.md) | The `http` feature plus `tower-service` and `http-body` |
 | `rsnetwork-tokio` | The [Tokio binding](tokio.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on Tokio, a `Server` that owns its tasks, and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
+| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 client and server and the TLS stream on the local workers of rsasync, a `Server` with one listener on each worker, and blocking jobs on the blocking service of the runtime. Linux only | `rsnetwork`, and rsasync with `local`: no C |
 
 A binding that needs a runtime is a package of its own, which depends on `rsnetwork` and on that
 runtime. `rsnetwork` never depends on a binding. Thus:
@@ -101,6 +104,10 @@ A readiness host, for example epoll, kqueue, or Tokio, tells when a socket can r
   of an output.
 
 `host::Tcp` is this loop for a TCP socket: see [what a pump does](caller-driven.md#what-a-pump-does).
+A host whose connections run on several threads gives each pump the pool of its thread with
+`host::Pools`: `pools.pump(&mut wait, |pool| tcp.pump(&mut connection, pool))`. A connection that
+finds no free slot gets `Next::Wait` with `slot`, and `pools.poll_slot(cx, &mut wait)` wakes its
+task at the next return of a slot, also from another thread.
 It takes a std `TcpStream` by default, or another `host::Socket`: a socket of a runtime that must see
 each read and write. A runtime such as Tokio clears its readiness only when its own read or write
 finds no byte, so the socket of the binding reads and writes through the runtime, and the binding
@@ -134,6 +141,9 @@ Reporting 42 counts two body bytes as delivered. Repeating 42 leaves three bytes
 
 For TLS, report ciphertext offsets. The connection counts plaintext through complete accepted TLS records.
 A clean TLS close waits for kernel acceptance through `close_notify`. The driver retains each backing until its final use.
+A write call that gave its value with output that the driver has no room for keeps the value until
+the driver took that output, so a successful write means the driver owns its bytes. The
+[rsasync binding](rsasync.md#sends) does so with the send queue of rsasync.
 
 ## Clients and servers
 

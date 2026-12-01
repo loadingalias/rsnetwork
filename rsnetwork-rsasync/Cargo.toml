@@ -1,0 +1,22 @@
+[package]
+name = "rsnetwork-rsasync"
+version = "0.1.0-alpha.1"
+description = "The rsasync binding of rsnetwork: HTTP/1.1 clients and servers and TLS streams on the local workers of rsasync."
+repository = "https://github.com/loadingalias/rsnetwork"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+include = ["/src", "/README.md"]
+
+# The binding serves on Linux, on x86_64 and aarch64, where a reuse-port group spreads the
+# connections over the workers, so it is empty on each other target (N707 adds the single acceptor
+# of the others).
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# The core, with TLS.
+rsnetwork = { path = "..", version = "0.1.0-alpha.1" }
+# The local workers of rsasync, their TCP streams, timers, and blocking service.
+rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["local"] }
+
+[lints]
+workspace = true

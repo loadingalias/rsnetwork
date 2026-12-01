@@ -86,7 +86,7 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = [".", "rsnetwork-tokio", "xtask"]
+members = [".", "rsnetwork-rsasync", "rsnetwork-tokio", "xtask"]
 
 [workspace.dependencies]
 # The independent router in the adapter tests. Its server and runtime features are off.

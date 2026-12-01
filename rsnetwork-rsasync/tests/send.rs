@@ -1,0 +1,390 @@
+//! The send and close checks of the rsasync thread-per-core binding (N108): a write returns when
+//! the send queue of the stream took its output, and the driver sends it in order with no further
+//! call; a write that finds no room waits, and completes one time; a reset reaches the write and
+//! the close that wait; and a server that drops ends its handlers. Each case runs on a runtime of
+//! its own.
+// Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
+// outside `tests/` of the workspace root only under `cfg(test)`.
+#![cfg(test)]
+#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+// A peer resets its connection with `SO_LINGER` 0.
+#![feature(tcp_linger)]
+
+#[expect(
+    dead_code,
+    reason = "these cases need only the limits, the configurations, and the runtime of the support"
+)]
+mod support;
+
+use core::future::pending;
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+
+use rsasync::driver::TcpOptions;
+use rsasync::runtime::Runtime;
+use rsnetwork::body::Part;
+use rsnetwork::buffer::{Buffer as _, Lease};
+use rsnetwork::client::Request;
+use rsnetwork::tls::{self, StreamLimits};
+use rsnetwork::value::{Authority, Method, Target};
+use rsnetwork_rsasync::Clock;
+use rsnetwork_rsasync::local::client::Http1;
+use rsnetwork_rsasync::local::server::{Exchange, Server};
+use rsnetwork_rsasync::local::tls::Stream;
+use support::{PATIENCE, TLS, Transport, on_runtime, once, spawn, within};
+
+const LIMITS: StreamLimits = StreamLimits {
+    tls: TLS,
+    queue: NonZeroUsize::new(16).unwrap(),
+    handshake_timeout: Some(PATIENCE),
+};
+
+/// The kernel buffers of each socket of the cases: small, so the kernel takes only a part of the
+/// output while the peer reads nothing.
+const KERNEL_BUFFER: u32 = 16 * 1024;
+
+/// Region `index` of a sequence of `size` bytes: each region has bytes of its own, so a byte out
+/// of its order or sent two times changes the sequence.
+fn region(index: usize, size: usize) -> Vec<u8> {
+    (0..size)
+        .map(|byte| u8::try_from((index * 31 + byte) % 251).unwrap())
+        .collect()
+}
+
+/// A TCP stream of this worker to `address`, with a small send buffer.
+async fn connect(address: SocketAddr) -> rsasync::local::TcpStream {
+    let options = TcpOptions {
+        send_buffer: Some(KERNEL_BUFFER),
+        ..TcpOptions::default()
+    };
+    rsasync::local::TcpStream::connect(address, options)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Reads a request head and `length` body bytes from `socket`, and gives the body.
+fn read_request(socket: &mut std::net::TcpStream, length: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        if let Some(head) = bytes.windows(4).position(|end| end == b"\r\n\r\n")
+            && bytes.len() >= head + 4 + length
+        {
+            return bytes.split_off(head + 4);
+        }
+        let count = socket.read(&mut chunk).unwrap();
+        assert!(count > 0, "the stream ended after {} bytes", bytes.len());
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// A request of `length` body bytes.
+fn post(length: usize) -> Request<'static> {
+    Request {
+        method: Method::POST,
+        target: Target::new(b"/").unwrap(),
+        authority: Authority::new(b"server.test").unwrap(),
+        fields: &[],
+        length: Some(length as u64),
+    }
+}
+
+/// A TLS client stream of this worker and its server, after their handshake. The server socket
+/// has a small receive buffer.
+async fn tls_pair() -> (Stream, Stream) {
+    let options = TcpOptions {
+        receive_buffer: Some(KERNEL_BUFFER),
+        ..TcpOptions::default()
+    };
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let mut listener = rsasync::local::TcpListener::bind(address, options)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let address = listener.local_addr();
+    let serving = spawn(async move {
+        let tcp = support::accept(&mut listener).await;
+        let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &support::budget()).unwrap();
+        let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+        stream.handshake().await.unwrap();
+        stream
+    });
+    let config = support::client_config();
+    let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
+    let mut client = Stream::new(core, connect(address).await, support::pools()).unwrap();
+    client.handshake().await.unwrap();
+    (client, support::join(serving).await)
+}
+
+#[test]
+fn a_write_returns_when_the_queue_takes_it_and_the_driver_sends_the_rest_with_no_call() {
+    // The request head and 15 regions fill the 16 places of the send queue of the stream.
+    const REGIONS: usize = 15;
+    const SIZE: usize = 64 * 1024;
+    // Over TCP: the peer reads nothing until each write returned.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (written, resume) = mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        resume.recv_timeout(PATIENCE).unwrap();
+        // The kernel took a part of the output, and holds it for the peer.
+        let mut peeked = vec![0; REGIONS * SIZE];
+        let waiting = socket.peek(&mut peeked).unwrap();
+        (waiting, read_request(&mut socket, REGIONS * SIZE))
+    });
+    on_runtime(|| async {
+        let mut client = Http1::new(
+            support::core_client(Transport::Plain),
+            connect(address).await,
+            support::pools(),
+        )
+        .unwrap();
+        client
+            .send(&post(REGIONS * SIZE), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
+        for index in 0..REGIONS {
+            client.write(&Lease::from(region(index, SIZE))).await.unwrap();
+        }
+        written.send(()).unwrap();
+        // No more call on the writer: the driver sends the rest while the runtime runs. The client
+        // stays open until the peer read each byte.
+        let read = within(async {
+            while !peer.is_finished() {
+                rsasync::task::timer(Clock.deadline(Duration::from_millis(5)))
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+        });
+        read.await;
+        drop(client);
+    });
+    let (waiting, body) = peer.join().unwrap();
+    assert!(
+        waiting > 0 && waiting < REGIONS * SIZE,
+        "the kernel took {waiting} bytes when each write returned"
+    );
+    let expected: Vec<u8> = (0..REGIONS).flat_map(|index| region(index, SIZE)).collect();
+    assert!(body == expected, "the body came out of its order");
+
+    // Over TLS: the server pauses until each write returned, and then reads with no call on the
+    // client.
+    on_runtime(|| async {
+        const RECORDS: usize = 8;
+        const RECORD: usize = 16 * 1024;
+        let (mut client, mut server) = tls_pair().await;
+        for index in 0..RECORDS {
+            client.write(&Lease::from(region(index, RECORD))).await.unwrap();
+        }
+        assert!(
+            client.sent() < client.written(),
+            "the kernel took each byte before the writes returned"
+        );
+        let mut bytes = Vec::new();
+        while bytes.len() < RECORDS * RECORD {
+            match within(server.next()).await.unwrap() {
+                Part::Data(data) => bytes.extend_from_slice(data.bytes()),
+                Part::End(outcome) => panic!("the stream ended with {outcome:?}"),
+            }
+        }
+        let expected: Vec<u8> = (0..RECORDS).flat_map(|index| region(index, RECORD)).collect();
+        assert!(bytes == expected, "the stream came out of its order");
+        drop((client, server));
+    });
+}
+
+#[test]
+fn a_write_that_finds_no_room_waits_completes_one_time_and_gives_the_error_of_a_reset() {
+    const SIZE: usize = 64 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    // The peer reads nothing until a write waits, then reads the regions up to the one that
+    // waits, and then pauses again until it resets the connection.
+    let (waits, waited) = mpsc::channel::<usize>();
+    let (drained, drains) = mpsc::channel::<()>();
+    let (reset, resets) = mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let regions = waited.recv_timeout(PATIENCE).unwrap();
+        let body = read_request(&mut socket, regions * SIZE);
+        drained.send(()).unwrap();
+        resets.recv_timeout(PATIENCE).unwrap();
+        socket.set_linger(Some(Duration::ZERO)).unwrap();
+        (regions, body)
+    });
+    on_runtime(|| async {
+        let mut client = Http1::new(
+            support::core_client(Transport::Plain),
+            connect(address).await,
+            support::pools(),
+        )
+        .unwrap();
+        client.send(&post(1 << 30), Clock.deadline(PATIENCE)).await.unwrap();
+        // Write until a write waits for room.
+        let mut index = 0;
+        loop {
+            let data = Lease::from(region(index, SIZE));
+            let mut write = pin!(client.write(&data));
+            index += 1;
+            if once(write.as_mut()).await.is_some() {
+                continue;
+            }
+            // The peer reads each region up to this one: the room comes back, and the write ends.
+            waits.send(index).unwrap();
+            within(write).await.unwrap();
+            break;
+        }
+        // The driver sends while the peer reads: wait without a block of the thread of the runtime.
+        within(async {
+            while drains.try_recv().is_err() {
+                rsasync::task::timer(Clock.deadline(Duration::from_millis(5)))
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        // The write after it waits too, and the reset of the peer ends it with an error.
+        let mut failed = None;
+        while failed.is_none() {
+            let data = Lease::from(region(index, SIZE));
+            let mut write = pin!(client.write(&data));
+            index += 1;
+            if let Some(written) = once(write.as_mut()).await {
+                written.unwrap();
+                continue;
+            }
+            // The write waits for the kernel only when the kernel takes no more bytes: after a
+            // pause, it still waits.
+            rsasync::task::timer(Clock.deadline(Duration::from_millis(50)))
+                .unwrap()
+                .await
+                .unwrap();
+            if let Some(written) = once(write.as_mut()).await {
+                written.unwrap();
+                continue;
+            }
+            reset.send(()).unwrap();
+            failed = Some(within(write).await);
+        }
+        assert!(
+            failed.unwrap().is_err(),
+            "a write after the reset of the peer succeeded"
+        );
+    });
+    let (regions, body) = peer.join().unwrap();
+    // Each region up to the one that waited, each one time, in order.
+    let expected: Vec<u8> = (0..regions).flat_map(|index| region(index, SIZE)).collect();
+    assert!(
+        body[..expected.len()] == expected[..],
+        "a region came out of its order or two times"
+    );
+}
+
+#[test]
+fn a_tls_close_with_ciphertext_that_waits_gives_the_error_of_a_reset_of_the_peer() {
+    on_runtime(|| async {
+        const RECORDS: usize = 8;
+        const RECORD: usize = 16 * 1024;
+        let (mut client, server) = tls_pair().await;
+        for index in 0..RECORDS {
+            client.write(&Lease::from(region(index, RECORD))).await.unwrap();
+        }
+        // The server read nothing, and its drop resets the connection.
+        drop(server);
+        let closed = within(client.close()).await;
+        assert!(closed.is_err(), "a close after the reset of the peer succeeded");
+    });
+}
+
+/// A resource of a handler, which records its release.
+struct Resource(Arc<AtomicBool>);
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Waits on this thread until `released`, at most [`PATIENCE`].
+fn released(released: &AtomicBool) {
+    let start = Instant::now();
+    while !released.load(Ordering::Relaxed) {
+        assert!(start.elapsed() < PATIENCE, "the handler kept its resource");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_server_or_a_close_that_drops_ends_a_handler_that_waits_for_another_future() {
+    let runtime = Runtime::builder()
+        .local_workers(1)
+        .receive_buffers(Some(support::receive_buffers()))
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    for close in [false, true] {
+        let release = Arc::new(AtomicBool::new(false));
+        let (started, starts) = mpsc::channel::<()>();
+        let handler = {
+            let release = Arc::clone(&release);
+            move |exchange: Exchange| {
+                let (resource, started) = (Resource(Arc::clone(&release)), started.clone());
+                async move {
+                    let _held = (resource, exchange);
+                    started.send(()).unwrap();
+                    // A future of the application that never ends, and wakes nothing.
+                    pending::<()>().await;
+                    Ok(())
+                }
+            }
+        };
+        let address = "127.0.0.1:0".parse().unwrap();
+        let connections = NonZeroUsize::new(4).unwrap();
+        let make = || Ok(support::core_server(Transport::Plain));
+        let serve = Server::serve(&mut handle, address, connections, support::pools(), make, handler);
+        let server = runtime.block_on(serve).unwrap().unwrap();
+        let mut client = std::net::TcpStream::connect(server.local_addr()).unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: server.test\r\n\r\n")
+            .unwrap();
+        starts.recv_timeout(PATIENCE).unwrap();
+        if close {
+            // A close with a far deadline, whose future drops before the deadline.
+            runtime
+                .block_on(async {
+                    let mut closing = pin!(server.close(Clock.deadline(PATIENCE * 6)));
+                    assert!(
+                        once(closing.as_mut()).await.is_none(),
+                        "the close ended with a handler that waits"
+                    );
+                })
+                .unwrap();
+        } else {
+            drop(server);
+        }
+        // The runtime runs on, with no request and no wake of the application.
+        released(&release);
+        drop(client);
+    }
+    assert!(
+        !runtime.shutdown().expired(),
+        "each operation ended in the grace period"
+    );
+}

@@ -490,6 +490,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsnetwork-rsasync"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rsasync",
+ "rsnetwork",
+]
+
+[[package]]
 name = "rsnetwork-tokio"
 version = "0.1.0-alpha.1"
 dependencies = [

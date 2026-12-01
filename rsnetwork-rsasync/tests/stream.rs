@@ -1,0 +1,220 @@
+//! TLS on the rsasync thread-per-core binding (N105 through N108): a stream carries bytes in each
+//! direction and ends complete after the `close_notify` of the peer, and an engine opens each
+//! received buffer in place.
+// Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
+// outside `tests/` of the workspace root only under `cfg(test)`.
+#![cfg(test)]
+#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+// The proxy of the support resets a connection with `SO_LINGER` 0.
+#![feature(tcp_linger)]
+
+#[expect(
+    dead_code,
+    reason = "these cases need only the runtimes and the configurations of the support"
+)]
+mod support;
+
+use core::num::NonZeroUsize;
+
+use rsnetwork::body::{Outcome, Part};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::client::Request;
+use rsnetwork::drive::{Inbound, Outbound};
+use rsnetwork::h1::{self, Framing, ServerEvent};
+use rsnetwork::host::{Connection, Io as _};
+use rsnetwork::tls::{self, Closure, StreamLimits, Tls};
+use rsnetwork::value::Status;
+use rsnetwork_rsasync::Clock;
+use rsnetwork_rsasync::local::Socket;
+use rsnetwork_rsasync::local::tls::Stream;
+use support::{PATIENCE, TLS, Transport, on_runtime};
+
+const LIMITS: StreamLimits = StreamLimits {
+    tls: TLS,
+    queue: NonZeroUsize::new(16).unwrap(),
+    handshake_timeout: Some(PATIENCE),
+};
+
+/// Reads from `stream` until it holds `length` bytes.
+async fn read(stream: &mut Stream, length: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while bytes.len() < length {
+        match stream.next().await.unwrap() {
+            Part::Data(data) => bytes.extend_from_slice(data.bytes()),
+            Part::End(outcome) => panic!("the stream ended with {outcome:?} after {bytes:?}"),
+        }
+    }
+    bytes
+}
+
+#[test]
+fn a_tls_stream_carries_bytes_each_way_and_ends_complete_after_close_notify() {
+    on_runtime(|| async {
+        let (mut listener, address) = support::listener().await;
+        let serving = support::spawn(async move {
+            let tcp = support::accept(&mut listener).await;
+            let budget = support::budget();
+            let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &budget).unwrap();
+            let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+            assert_eq!(read(&mut stream, 4).await, b"ping");
+            stream.write(&Lease::from(&b"pong"[..])).await.unwrap();
+            let end = stream.next().await.unwrap();
+            assert!(matches!(end, Part::End(Outcome::Complete(None))), "{end:?}");
+            assert_eq!(stream.closure(), Some(Closure::Notified));
+            stream.close().await.unwrap();
+        });
+        let tcp = support::connect(address).await;
+        let budget = support::budget();
+        let config = support::client_config();
+        let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &budget).unwrap();
+        let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+        assert!(stream.handshake().await.unwrap().peer.is_some());
+        stream.write(&Lease::from(&b"ping"[..])).await.unwrap();
+        assert_eq!(read(&mut stream, 4).await, b"pong");
+        assert_eq!(stream.written(), 4);
+        stream.close().await.unwrap();
+        assert!(matches!(serving.join().await, rsasync::task::Outcome::Completed(())));
+    });
+}
+
+/// The bytes of the request body of the copy case: four records of 16 KiB.
+const BODY: usize = 64 * 1024;
+
+#[test]
+fn a_tls_engine_opens_each_selected_buffer_in_place_with_no_copy() {
+    on_runtime(|| async {
+        let (mut listener, address) = support::listener().await;
+        let serving = support::spawn(async move {
+            let stream = support::accept(&mut listener).await;
+            let budget = support::budget();
+            let queues = || {
+                (
+                    Inbound::new(support::QUEUE, &budget).unwrap(),
+                    Outbound::new(support::QUEUE, &budget).unwrap(),
+                )
+            };
+            let (inbound, outbound) = queues();
+            let engine = h1::Server::new(support::HEAD, support::BODY, support::TURN, &outbound, &budget).unwrap();
+            let tls = Tls::server(&support::server_config(), engine, (inbound, outbound), TLS, &budget).unwrap();
+            let (inbound, outbound) = queues();
+            let connection = Connection::new(tls, inbound, outbound, Some(Clock.domain())).unwrap();
+            let mut socket = Socket::new(connection, stream, support::pools()).unwrap();
+            let mut received = 0;
+            let released = socket.until(|connection, now| {
+                while let Some(event) = connection.drive(Some(now))? {
+                    match event {
+                        ServerEvent::Data(data) => received += data.initialized(),
+                        ServerEvent::End(_) => {
+                            let (server, plaintext) = connection.parts().0.parts();
+                            let head = Backing::from(Vec::with_capacity(256));
+                            server.respond(plaintext, Status::new(200).unwrap(), &[], Framing::Length(0), head)?;
+                            server.finish(plaintext)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(connection.release())
+            });
+            assert!(matches!(released.await, Ok(Some(Ok(())))));
+            assert_eq!(received, BODY);
+            let copies = socket.connection_mut().parts().0.copies();
+            assert!(socket.close().await.is_empty());
+            copies
+        });
+        let mut client = support::client(Transport::Tls, address).await;
+        let request = Request {
+            length: Some(BODY as u64),
+            ..support::get()
+        };
+        client.send(&request, Clock.deadline(PATIENCE)).await.unwrap();
+        for _ in 0..BODY / RECORD {
+            client.write(&Lease::from(vec![7; RECORD])).await.unwrap();
+        }
+        client.finish().await.unwrap();
+        assert_eq!(client.response().await.unwrap().status(), Status::new(200).unwrap());
+        client.close().await.unwrap();
+        let rsasync::task::Outcome::Completed(copies) = serving.join().await else {
+            panic!("the server ended");
+        };
+        // The engine opened each record in the buffer that the kernel selected: no received byte
+        // moved to a writable region. Only a record that the handshake split moves, and the core
+        // counts it.
+        assert_eq!(copies.received, 0, "{copies:?}");
+    });
+}
+
+/// The plaintext of one full TLS record.
+const RECORD: usize = 16 * 1024;
+
+#[test]
+fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean_end() {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use rsasync::runtime::Runtime;
+
+    const RECORDS: usize = 32;
+    // The peer, on a runtime of its own, reads nothing until the runtime of the writer ended.
+    let (addresses, address) = mpsc::channel();
+    let (ended, ends) = mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let mut outcome = None;
+        on_runtime(|| async {
+            let (mut listener, local) = support::listener().await;
+            addresses.send(local).unwrap();
+            let tcp = support::accept(&mut listener).await;
+            let core =
+                tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &support::budget()).unwrap();
+            let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+            stream.handshake().await.unwrap();
+            support::within(async {
+                while ends.try_recv().is_err() {
+                    rsasync::task::timer(Clock.deadline(core::time::Duration::from_millis(5)))
+                        .unwrap()
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+            let mut bytes = 0;
+            let end = loop {
+                match support::within(stream.next()).await.unwrap() {
+                    Part::Data(data) => bytes += data.initialized(),
+                    Part::End(end) => break end,
+                }
+            };
+            outcome = Some((bytes, end, stream.closure()));
+        });
+        outcome.unwrap()
+    });
+    let address = address.recv_timeout(PATIENCE).unwrap();
+    let runtime = Runtime::builder()
+        .receive_buffers(Some(support::receive_buffers()))
+        .build()
+        .unwrap();
+    runtime
+        .block_on(async {
+            let config = support::client_config();
+            let core =
+                tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
+            let tcp = support::connect(address).await;
+            let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+            stream.handshake().await.unwrap();
+            for _ in 0..RECORDS {
+                stream.write(&Lease::from(vec![7; RECORD])).await.unwrap();
+            }
+            // The close waits behind the records that the peer did not read, and the end of the
+            // `block_on` drops it with its stream.
+            support::spawn(stream.close());
+        })
+        .unwrap_or_else(|_| panic!("the root of the writer ended"));
+    drop(runtime.shutdown());
+    ended.send(()).unwrap();
+    let (bytes, end, closure) = peer.join().unwrap();
+    assert!(bytes < RECORDS * RECORD, "each byte went before the end of the runtime");
+    assert!(
+        !matches!(end, Outcome::Complete(_)),
+        "the peer read a clean end: {end:?}"
+    );
+    assert_ne!(closure, Some(Closure::Notified), "the peer read `close_notify`");
+}
