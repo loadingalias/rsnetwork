@@ -6,6 +6,7 @@ use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
 use super::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
+use super::kept::Kept;
 use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table};
 use super::{Case, EncodeError, FieldLine, integer, sensitive, string};
 use crate::drive::{Error, Kind};
@@ -27,6 +28,8 @@ pub struct Encoder {
     table: Table,
     /// The index of `table`.
     entries: Entries,
+    /// The lines of the last block, while `table` has no room.
+    kept: Kept,
     /// The smallest maximum size since the last block, when the maximum size changed. The next
     /// block signals it, and then the maximum size (RFC 7541, section 4.2).
     low: Option<usize>,
@@ -34,8 +37,8 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Makes an encoder whose dynamic table holds at most `table_bytes`. It charges the table and
-    /// its index to `budget` before it allocates, and refuses with [`Kind::Overload`], with no
+    /// Makes an encoder whose dynamic table holds at most `table_bytes`. It charges the table, its
+    /// index, and the store of the lines of the last block to `budget` before it allocates, and refuses with [`Kind::Overload`], with no
     /// allocation, when the budget cannot pay, or when `table_bytes` is 2,097,120 or more.
     ///
     /// The peer's limit starts at 4096, the initial `SETTINGS_HEADER_TABLE_SIZE` of HTTP/2. The
@@ -44,7 +47,7 @@ impl Encoder {
     pub fn new(table_bytes: usize, budget: &Budget) -> Result<Self, Error> {
         let memory = Table::memory(table_bytes)
             .zip(Entries::memory(table_bytes))
-            .and_then(|(table, index)| table.checked_add(index))
+            .and_then(|(table, index)| table.checked_add(index)?.checked_add(Kept::memory(table_bytes)))
             .ok_or(Error::new(Kind::Overload, "the encoder is too large"))?;
         let charge = budget
             .reserve(memory as u64)
@@ -52,11 +55,13 @@ impl Encoder {
         let unavailable = || Error::new(Kind::Overload, "the memory for the encoder is not available");
         let mut table = Table::new(table_bytes).ok_or_else(unavailable)?;
         let entries = Entries::new(table_bytes, ALLOWED).ok_or_else(unavailable)?;
+        let kept = Kept::new(table_bytes).ok_or_else(unavailable)?;
         let max = table_bytes.min(INITIAL);
         table.set_max(max);
         Ok(Self {
             table,
             entries,
+            kept,
             low: (max != INITIAL).then_some(max),
             _charge: charge,
         })
@@ -69,6 +74,7 @@ impl Encoder {
         let max = limit.min(self.table.limit());
         if max != self.table.max() {
             self.table.set_max(max);
+            self.kept.forget();
             self.low = Some(self.low.map_or(max, |low| low.min(max)));
         }
     }
@@ -203,16 +209,26 @@ impl Encoder {
         lower: &mut [u8; FOLDED],
         out: &mut [u8],
     ) -> usize {
-        let (len, found) = self.search(line, known, lower, out);
+        // While the table has no room, a line of the last block gives the same bytes again.
+        if !line.never_indexed
+            && self.table.max() == 0
+            && let Some(kept) = self.kept.recall(&self.table, index, line.name, line.value)
+        {
+            out[..kept.len()].copy_from_slice(kept);
+            return kept.len();
+        }
+        let (len, found) = self.search(index, line, known, lower, out);
         self.entries.predict(index, found);
         len
     }
 
-    /// Writes `line` at the start of `out`. `known` is the first static entry with its name, or the
-    /// newest entry of the dynamic table with it, when the prediction gave it. Gives its length,
-    /// and the entry that it indexed or inserted, or the entry of its name.
+    /// Writes `line`, line `index` of the block, at the start of `out`. `known` is the first static
+    /// entry with its name, or the newest entry of the dynamic table with it, when the prediction
+    /// gave it. Gives its length, and the entry that it indexed or inserted, or the entry of its
+    /// name.
     fn search(
         &mut self,
+        index: usize,
         line: FieldLine<'_>,
         known: Option<Entry>,
         lower: &mut [u8; FOLDED],
@@ -263,6 +279,9 @@ impl Encoder {
         };
         let named = first.map(|first| first + 1).or_else(|| entry.map(dynamic));
         let len = literal(named, name, Case::Same, value, insert, never_indexed, out);
+        if !never_indexed && self.table.max() == 0 {
+            self.kept.keep(&mut self.table, index, line.name, value, &out[..len]);
+        }
         if insert {
             self.table.insert(name, value);
             self.entries.insert(&self.table, keys);

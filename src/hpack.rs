@@ -54,6 +54,7 @@ mod encoder;
 pub(crate) mod huffman;
 pub(crate) mod index;
 pub(crate) mod integer;
+pub(crate) mod kept;
 pub(crate) mod table;
 
 use core::fmt;

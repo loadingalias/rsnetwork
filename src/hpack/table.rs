@@ -206,6 +206,17 @@ impl Table {
         self.entries.len()
     }
 
+    /// The ring, while the maximum size is 0: then the table holds no entry, and the table writes
+    /// no byte of the ring until the maximum size changes.
+    pub(crate) fn spare(&self) -> Option<&[u8]> {
+        (self.max == 0).then_some(&self.ring)
+    }
+
+    /// The ring, as [`spare`](Self::spare) gives it, for writes.
+    pub(crate) fn spare_mut(&mut self) -> Option<&mut [u8]> {
+        (self.max == 0).then_some(&mut self.ring)
+    }
+
     /// The name and the value of entry `index`, where 0 is the newest.
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> Option<(Bytes<'_>, Bytes<'_>)> {

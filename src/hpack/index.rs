@@ -26,7 +26,7 @@ const NAME_MAX: usize = 32;
 
 /// The lines of a block whose entries the index keeps for the next block, which a sender often
 /// sends with the same lines in the same order.
-const PREDICTED: usize = 32;
+pub(crate) const PREDICTED: usize = 32;
 
 /// The field keys of the recent lines that missed the table: one for each place, a power of two.
 const RECENT: usize = 32;
@@ -558,7 +558,7 @@ fn start(key: u32, mask: usize) -> usize {
 }
 
 /// `len` zeros, or `None` if the memory is not available.
-fn zeros<T: Clone + Default>(len: usize) -> Option<Vec<T>> {
+pub(crate) fn zeros<T: Clone + Default>(len: usize) -> Option<Vec<T>> {
     let mut values = Vec::new();
     values.try_reserve_exact(len).ok()?;
     values.resize(len, T::default());

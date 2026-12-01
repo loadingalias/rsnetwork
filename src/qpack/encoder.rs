@@ -11,6 +11,7 @@ use super::table::{Dynamic, STATIC, STATIC_INDEX};
 use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
 use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
+use crate::hpack::kept::Kept;
 use crate::hpack::table::{OVERHEAD, Table};
 use crate::hpack::{Case, integer, sensitive, string};
 
@@ -40,6 +41,8 @@ pub struct Encoder {
     table: Dynamic,
     /// The index of `table`.
     entries: Entries,
+    /// The lines of the last section, while `table` has no room.
+    kept: Kept,
     limits: EncoderLimits,
     /// The Known Received Count: the insertions that the decoder acknowledged (RFC 9204, section
     /// 2.1.4).
@@ -98,7 +101,8 @@ struct Encode {
 
 impl Encoder {
     /// Makes an encoder for `limits`. It charges its dynamic table of `table_bytes`, the index of
-    /// the table, and a list of `sections` sections to `budget` before it allocates. It refuses
+    /// the table, the store of the lines of the last section, and a list of `sections` sections to
+    /// `budget` before it allocates. It refuses
     /// with [`Kind::Overload`], with no allocation, when the budget cannot pay, or when
     /// `table_bytes` is 2,097,120 or more.
     ///
@@ -112,7 +116,8 @@ impl Encoder {
                     .sections
                     .checked_mul(size_of::<Section>())?
                     .checked_add(table)?
-                    .checked_add(index)
+                    .checked_add(index)?
+                    .checked_add(Kept::memory(limits.table_bytes))
             })
             .ok_or(Error::new(Kind::Overload, "the encoder is too large"))?;
         let charge = budget
@@ -121,6 +126,7 @@ impl Encoder {
         let unavailable = Error::new(Kind::Overload, "the memory for the encoder is not available");
         let table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
         let mut entries = Entries::new(limits.table_bytes, ALLOWED).ok_or(unavailable)?;
+        let kept = Kept::new(limits.table_bytes).ok_or(unavailable)?;
         for first in NEW_VALUES.iter().filter_map(|name| STATIC_INDEX.name(name)) {
             entries.expect_new_values(first);
         }
@@ -129,6 +135,7 @@ impl Encoder {
         Ok(Self {
             table,
             entries,
+            kept,
             limits,
             known: 0,
             peer: None,
@@ -228,6 +235,7 @@ impl Encoder {
         {
             put(instructions, capacity as u64, 5, 0x20);
             self.table.ring.set_max(capacity);
+            self.kept.forget();
             self.capacity = None;
         }
         let peer = self.peer.unwrap_or_default();
@@ -358,16 +366,30 @@ impl Encoder {
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
     ) -> usize {
-        let (len, found) = self.search(line, known, encode, lower, out, instructions);
+        // While the table has no room, a line of the last section gives the same bytes again.
+        if !line.never_indexed
+            && self.table.ring.max() == 0
+            && let Some(kept) = self.kept.recall(&self.table.ring, index, line.name, line.value)
+        {
+            out[..kept.len()].copy_from_slice(kept);
+            return kept.len();
+        }
+        let (len, found) = self.search(index, line, known, encode, lower, out, instructions);
         self.entries.predict(index, found);
         len
     }
 
-    /// Writes `line` as [`line`](Self::line) does. `known` is the first static entry with its name,
-    /// when the prediction gave it. Gives its length, and the entry of the dynamic table that it
-    /// names or inserted, or the static entry that it indexed or of its name.
+    /// Writes `line`, line `index` of the section, as [`line`](Self::line) does. `known` is the
+    /// first static entry with its name, when the prediction gave it. Gives its length, and the
+    /// entry of the dynamic table that it names or inserted, or the static entry that it indexed
+    /// or of its name.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`miss` calls it with the state of the line and of the section"
+    )]
     fn search<C: BufferMut>(
         &mut self,
+        index: usize,
         line: FieldLine<'_>,
         known: Option<usize>,
         encode: &mut Encode,
@@ -433,8 +455,13 @@ impl Encoder {
             }
             (None, None) => string(line.name, Case::Same, 3, 0x20 | flag(0x10), out).expect(room),
         };
+        let len = at + string(line.value, Case::Same, 7, 0x00, &mut out[at..]).expect(room);
+        if !never_indexed && self.table.ring.max() == 0 {
+            self.kept
+                .keep(&mut self.table.ring, index, line.name, line.value, &out[..len]);
+        }
         (
-            at + string(line.value, Case::Same, 7, 0x00, &mut out[at..]).expect(room),
+            len,
             entry.or_else(|| named_static.map(|first| Prediction::Name(Entry::Static(first)))),
         )
     }

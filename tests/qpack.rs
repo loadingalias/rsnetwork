@@ -537,29 +537,36 @@ fn a_sensitive_line_never_enters_the_dynamic_table() {
 
 /// A line that the caller marks is a literal that is never indexed, also when a table has an
 /// entry with its name and value: the dynamic table, because an earlier section sent the line with
-/// no mark, or the static table (RFC 9204, section 7.1.3). The marked line has the place of the
+/// no mark, or the static table (RFC 9204, section 7.1.3). The same holds for an encoder with no
+/// dynamic table, which keeps the bytes of the unmarked line. The marked line has the place of the
 /// unmarked line in the section before it.
 #[test]
 fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
     let budget = budget();
-    let mut encoder = encoder(4096, 8, &budget);
-    let mut peer = Peer::new(limits(4096, 8), &budget);
-    let unmarked = [line(b"x-request-token", b"6b1c3f0e"), line(b":method", b"GET")];
-    let marked = unmarked.map(|line| FieldLine {
-        never_indexed: true,
-        ..line
-    });
-    for (stream, lines, mark) in [(0, unmarked, false), (4, marked, true)] {
-        let (prefix, section, instructions) = encode(&mut encoder, stream, &lines);
-        peer.receive(&instructions);
-        let bytes = [prefix, section].concat();
-        let block = peer
-            .decoder
-            .decode(stream, &bytes, &mut peer.lines, &mut peer.stream)
-            .expect("the section decodes");
-        let marks: Vec<_> = block.lines().map(|line| line.never_indexed).collect();
-        assert_eq!(marks, [mark, mark], "the peer reads the mark of each section");
-        encoder.receive(&peer.written()).expect("the decoder stream is valid");
+    for table in [4096, 0] {
+        let mut encoder = encoder(table, 8, &budget);
+        let mut peer = Peer::new(limits(table, 8), &budget);
+        let unmarked = [line(b"x-request-token", b"6b1c3f0e"), line(b":method", b"GET")];
+        let marked = unmarked.map(|line| FieldLine {
+            never_indexed: true,
+            ..line
+        });
+        for (stream, lines, mark) in [(0, unmarked, false), (4, marked, true)] {
+            let (prefix, section, instructions) = encode(&mut encoder, stream, &lines);
+            peer.receive(&instructions);
+            let bytes = [prefix, section].concat();
+            let block = peer
+                .decoder
+                .decode(stream, &bytes, &mut peer.lines, &mut peer.stream)
+                .expect("the section decodes");
+            let marks: Vec<_> = block.lines().map(|line| line.never_indexed).collect();
+            assert_eq!(
+                marks,
+                [mark, mark],
+                "the peer reads the mark of each section, table {table}"
+            );
+            encoder.receive(&peer.written()).expect("the decoder stream is valid");
+        }
     }
 }
 
