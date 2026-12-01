@@ -138,8 +138,9 @@ const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rsnetwork-ud
 /// it to nothing, so `check` also lints and documents it for [`LINUX_TARGET`].
 const LINUX_PACKAGE: &str = "rsnetwork-rsasync";
 
-/// The Linux target of `check` on another host: the target of CI and of E1.
-const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
+/// The Linux target of `check` on another host. `rust-toolchain.toml` installs it, and the Linux
+/// tests of the Mac run on it in the Docker VM (`.cargo/linux-runner.sh`).
+const LINUX_TARGET: &str = "aarch64-unknown-linux-musl";
 
 /// Environment variables that change compilation without notice. Each command
 /// removes them, so only the checked-in configuration applies. Each variable
