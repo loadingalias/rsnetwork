@@ -19,13 +19,12 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rsnetwork::drive::Error;
-use rsnetwork::host::{Io, Wait};
+use rsnetwork::host::{Io, SlotWait, Wait};
 use rsnetwork::message::Stream;
 use rsnetwork::time::Instant;
 use tokio::task::coop;
 use tokio::time::Sleep;
 
-use crate::pools::SlotWait;
 use crate::socket::{Interest, Socket, Turn};
 
 /// A connection of the core that tells which streams changed.

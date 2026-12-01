@@ -6,14 +6,13 @@ use core::task::{Context, Poll, ready};
 use std::io;
 
 use rsnetwork::drive::{Error, Kind, Outstanding};
-use rsnetwork::host::{Io, Next, Tcp};
+use rsnetwork::host::{Io, Next, Pools, SlotWait, Tcp};
 use rsnetwork::time::{Deadline, Instant};
 use tokio::net::TcpStream;
 use tokio::task::coop;
 use tokio::time::Sleep;
 
 use crate::Clock;
-use crate::pools::{Pools, SlotWait};
 use crate::stream::Stream;
 
 /// The refusal of a wait that no event of the socket, the pool, or the clock can end.
@@ -152,7 +151,8 @@ impl<C: Io> Socket<C> {
         if let Some(value) = call(&mut self.connection, self.clock.now())? {
             // The output of the call goes now, also when the next call comes late. A pump
             // refuses only an input region, after its writes, and the next call meets that.
-            let after = match self.pools.pump(tcp, &mut self.connection, slot) {
+            let pumped = self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool));
+            let after = match pumped.and_then(|next| next) {
                 Ok(Next::Wait {
                     read,
                     write,
@@ -168,27 +168,29 @@ impl<C: Io> Socket<C> {
             };
             return Ok(Turn::Done(Some(value), after));
         }
-        Ok(match self.pools.pump(tcp, &mut self.connection, slot)? {
-            Next::Now => Turn::Now,
-            Next::Wait {
-                read: false,
-                write: false,
-                slot: false,
-                deadline: None,
-            } => return Err(CAPACITY),
-            Next::Wait {
-                read,
-                write,
-                slot,
-                deadline,
-            } => Turn::Wait(Interest {
-                read,
-                write,
-                slot,
-                deadline,
-            }),
-            Next::Released => Turn::Done(call(&mut self.connection, self.clock.now())?, None),
-        })
+        Ok(
+            match self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool))?? {
+                Next::Now => Turn::Now,
+                Next::Wait {
+                    read: false,
+                    write: false,
+                    slot: false,
+                    deadline: None,
+                } => return Err(CAPACITY),
+                Next::Wait {
+                    read,
+                    write,
+                    slot,
+                    deadline,
+                } => Turn::Wait(Interest {
+                    read,
+                    write,
+                    slot,
+                    deadline,
+                }),
+                Next::Released => Turn::Done(call(&mut self.connection, self.clock.now())?, None),
+            },
+        )
     }
 
     /// Makes `cx` wake at each event of `interest`, with `sleep` for its deadline and `slot` for a
@@ -219,7 +221,14 @@ impl<C: Io> Socket<C> {
             // A call that waits for no slot takes no turn from a call that waits.
             slot.end();
         } else if self.pools.poll_slot(cx, slot)? {
-            return Ok(true);
+            // A return under way can give no slot at the next pump: the pump takes from the
+            // cooperative budget of the task, so a spin lets the other tasks of the thread run.
+            if coop::poll_proceed(cx)
+                .map(|progress| progress.made_progress())
+                .is_ready()
+            {
+                return Ok(true);
+            }
         }
         let Some(deadline) = deadline else {
             return Ok(false);

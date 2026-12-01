@@ -469,6 +469,7 @@ impl Http {
     /// Queues `data` as the next bytes of the response body of `stream`, with no copy. Refuses
     /// with [`Kind::Overload`] when the output queue is full also after a drive, so send the
     /// output first, and with [`Kind::Misuse`] when `data` passes the length of the response.
+    /// Each call of a response refuses with [`Kind::Partial`] after the transport failed.
     pub fn write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.writable(now)?;
         match self.link.engine_ref() {
@@ -679,6 +680,10 @@ impl Http {
         self.tick(now);
         if self.closed {
             return Err(self.failure.unwrap_or_else(|| misuse("the connection ended")));
+        }
+        // The bytes of a response cannot go after the transport failed.
+        if self.link.is_reset() {
+            return Err(crate::drive::TRANSPORT_FAILED);
         }
         Ok(())
     }

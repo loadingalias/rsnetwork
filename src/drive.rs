@@ -739,6 +739,12 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// The refusal of a call that queues output after the transport failed: its bytes cannot go.
+pub(crate) const TRANSPORT_FAILED: Error = Error::new(
+    Kind::Partial,
+    "the transport failed: the connection sends no more bytes",
+);
+
 /// The kind of an [`Error`]. Each kind has its own recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

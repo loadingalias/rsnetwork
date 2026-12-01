@@ -244,9 +244,11 @@ impl Http1 {
 
     /// Queues `data` as the next bytes of the request body, with no copy. Refuses as
     /// [`h1::Client::send`] does: with [`Kind::Overload`] when the output queue is full, so send
-    /// the output first.
+    /// the output first. Refuses with [`Kind::Partial`] after the transport failed, and so do
+    /// [`finish`](Self::finish) and [`finish_with_trailers`](Self::finish_with_trailers).
     pub fn write(&mut self, data: &Lease, now: Instant) -> Result<(), Error> {
         self.live(now)?;
+        self.writable()?;
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
         engine.send(outbound, data)?;
@@ -256,6 +258,7 @@ impl Http1 {
     /// Ends the request body. Refuses as [`h1::Client::finish`] does.
     pub fn finish(&mut self, now: Instant) -> Result<(), Error> {
         self.live(now)?;
+        self.writable()?;
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
         engine.finish(outbound)?;
@@ -269,6 +272,7 @@ impl Http1 {
     /// the head region.
     pub fn finish_with_trailers(&mut self, trailers: &[Field<'_>], now: Instant) -> Result<bool, Error> {
         self.live(now)?;
+        self.writable()?;
         self.expire(now)?;
         if self.link.engine().1.free() == 0 {
             return Ok(false);
@@ -394,6 +398,14 @@ impl Http1 {
         }
         if now.domain() != self.clock {
             return Err(misuse("the time is not on the clock of the client"));
+        }
+        Ok(())
+    }
+
+    /// Refuses a call that queues output after the transport failed: its bytes cannot go.
+    fn writable(&self) -> Result<(), Error> {
+        if self.link.is_reset() {
+            return Err(crate::drive::TRANSPORT_FAILED);
         }
         Ok(())
     }

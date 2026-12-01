@@ -14,6 +14,12 @@ use crate::{Clock, Pools, Socket, Step, queued};
 /// The refusal of a call after the stream ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the stream ended");
 
+/// The end of a close whose connection reset before the peer took each byte and `close_notify`.
+const CUT: Error = Error::new(
+    Kind::Partial,
+    "the connection reset before the peer took each byte and `close_notify`",
+);
+
 /// One TLS stream on a Tokio TCP socket: an encrypted, authenticated byte stream.
 ///
 /// It has the calls of [`rsnetwork::tls::Stream`], with its rules. Each call awaits its own
@@ -97,12 +103,14 @@ impl Stream {
     }
 
     /// Ends the stream: it sends `close_notify` after the bytes that it took, waits until the
-    /// transport accepted each output, and closes the socket. Gives the end of the stream.
+    /// transport accepted each output, and closes the socket. Gives the end of the stream, and
+    /// [`Kind::Partial`] when the connection reset before the transport took each output.
     pub async fn close(mut self) -> Result<(), Error> {
         self.socket.connection_mut().close(Clock.now())?;
         let end = self.socket.release().await?;
         let unsent = self.socket.close();
-        assert!(unsent.is_empty(), "a released connection has no output that did not go");
-        end
+        end?;
+        // A reset releases the stream with the output that could not go.
+        unsent.is_empty().then_some(()).ok_or(CUT)
     }
 }

@@ -345,7 +345,8 @@ impl Http2 {
 
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. Refuses
     /// with [`Kind::Overload`] while the chunk before waits for the output, so send the output
-    /// first, and with [`Kind::Misuse`] when `data` passes the length of the request.
+    /// first, and with [`Kind::Misuse`] when `data` passes the length of the request. Each call of
+    /// a request body refuses with [`Kind::Partial`] after the transport failed.
     pub fn write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         let len = data.initialized() as u64;
         let (index, out) = self.body(stream, now)?;
@@ -666,6 +667,10 @@ impl Http2 {
     /// The request of `stream`, open for its body.
     fn body(&mut self, stream: Stream, now: Instant) -> Result<(usize, Out), Error> {
         self.live(now)?;
+        // The bytes of a request body cannot go after the transport failed.
+        if self.link.is_reset() {
+            return Err(crate::drive::TRANSPORT_FAILED);
+        }
         let index = self.expire(stream, now)?;
         let exchange = &self.exchanges[index];
         if exchange.out.finished {

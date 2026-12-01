@@ -1,10 +1,9 @@
-//! The receive and output regions of the binding: one pool for each thread that uses it.
+//! The receive and output regions of a binding: one pool for each thread that uses it.
 //!
-//! Tokio selects no buffer for a receive, so the home of each slot is a thread. A call takes the
-//! slots of the pool of its current thread, with no lock. A slot that drops on another thread
-//! goes back to its own pool. A call that finds no free slot waits in the queue of its thread,
-//! and holds no slot while it waits. The next return wakes the first call of the queue, and that
-//! call passes the turn on after its next pump.
+//! The home of each slot is a thread. A call takes the slots of the pool of its current thread,
+//! with no lock. A slot that drops on another thread goes back to its own pool. A call that finds
+//! no free slot waits in the queue of its thread, and holds no slot while it waits. The next
+//! return wakes the first call of the queue, and that call passes the turn on after its next pump.
 
 use core::alloc::Layout;
 use core::cell::RefCell;
@@ -16,33 +15,29 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Wake;
 
-use rsnetwork::buffer::{Arm, Pool, PoolRefused};
-use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Error, Kind};
-use rsnetwork::host::{Io, Next, Tcp};
-use tokio::task::coop;
+use rstypes::buffer::{Arm, Pool, PoolRefused};
+use rstypes::capacity::Budget;
 
-use crate::stream::Stream;
+use crate::drive::{Error, Kind};
 
-/// The receive regions and the TLS output regions of the connections of the binding: one
-/// [`Pool`] for each thread, which the thread makes at its first use.
+/// The receive regions and the TLS output regions of the connections of a binding: one [`Pool`]
+/// for each thread, which the thread makes at its first use.
 ///
 /// Give one `Pools` to the connections that share a budget, for example each connection of a
-/// [`Server`](crate::server::Server). Each thread that drives one of them charges a pool of
-/// `slots` slots of `slot` to the budget at its first use, and keeps it while both the thread and
-/// the `Pools` live. A call takes the slots of the pool of its current thread, with no lock. A
+/// server. Each thread that drives one of them charges a pool of `slots` slots of `slot` to the
+/// budget at its first use, and keeps it while both the thread and the `Pools` live. A call takes the slots of the pool of its current thread, with no lock. A
 /// slot comes back when the last view of its bytes drops, on any thread. A read that gives no
 /// byte gives back its slot, so an idle connection holds none.
 ///
-/// A connection that finds no free slot waits until a slot returns to the pool of its thread,
-/// and loses no byte. It holds no slot while it waits. The views that your code keeps also keep
-/// their slots: a task that keeps the views of each slot of its thread, and then waits for more
-/// bytes, waits until its deadline. Copy the bytes with `read_into` or `collect`, or give the
-/// pools more slots.
+/// A binding gives each call the pool of its thread with [`with`](Self::with) or
+/// [`pump`](Self::pump). A connection that finds no free slot waits with
+/// [`poll_slot`](Self::poll_slot) until a slot returns to the pool of its thread, and loses no
+/// byte. It holds no slot while it waits. The views that your code keeps also keep their slots: a
+/// task that keeps the views of each slot of its thread, and then waits for more bytes, waits
+/// until its deadline. Copy the bytes with `read_into` or `collect`, or give the pools more slots.
 ///
-/// A TLS connection decrypts in place in a slot of at least
-/// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes, and seals its records into
-/// slots. With smaller slots, it uses regions of its own.
+/// A TLS connection decrypts in place in a slot of at least `tls::RECORD_BYTES_MAX` bytes, and
+/// seals its records into slots. With smaller slots, it uses regions of its own.
 ///
 /// When the budget or the allocator refuses the pool of a thread, each call on that thread
 /// refuses with [`Kind::Overload`], until a later call can make the pool. A `slot` that a
@@ -183,9 +178,11 @@ thread_local! {
     static HOMES: RefCell<Homes> = const { RefCell::new(Homes(Vec::new())) };
 }
 
-/// The wait of one call for a slot of the pool of its thread.
+/// The wait of one call for a slot of the pool of its thread: its place in the queue of the
+/// thread, or its turn after a return. Keep one for each call that waits, and drop it at the end
+/// of the call: a call that ends gives its turn to the next call of the queue.
 #[derive(Debug, Default)]
-pub(crate) struct SlotWait {
+pub struct SlotWait {
     /// The queue that the call is in, with its key.
     queued: Option<(Arc<Queue>, u64)>,
     /// The queue whose turn the call has. The call passes the turn on after its next pump, or at
@@ -204,7 +201,8 @@ impl SlotWait {
     }
 
     /// Ends the wait: the call leaves its queue, and gives its turn to the next call of the queue.
-    pub(crate) fn end(&mut self) {
+    /// Call it when the call waits for no slot.
+    pub fn end(&mut self) {
         self.leave();
         if let Some(queue) = self.turn.take() {
             queue.pass();
@@ -259,29 +257,33 @@ impl Pools {
         found.map_err(|_| Error::new(Kind::Misuse, "the thread exits: it has no pool"))?
     }
 
-    /// Pumps `connection` on `tcp` with the pool of the current thread. A call that has the turn
-    /// of a queue then passes it on: it arms the pool of its thread again for the next call, or
-    /// wakes that call when a slot is free or the queue is of another thread.
-    pub(crate) fn pump<C: Io>(
-        &self,
-        tcp: &mut Tcp<Stream>,
-        connection: &mut C,
-        wait: &mut SlotWait,
-    ) -> Result<Next, Error> {
+    /// Calls `f` with the pool of the current thread, for a call that waits for no slot, such as
+    /// the output of a TLS connection. Refuses when the thread cannot make its pool.
+    pub fn with<T>(&self, f: impl FnOnce(&mut Pool) -> T) -> Result<T, Error> {
+        Ok(f(&mut self.home()?.pool.borrow_mut()))
+    }
+
+    /// Calls `f`, the pump of the call of `wait`, with the pool of the current thread. A call
+    /// that has the turn of a queue then passes it on: it arms the pool of its thread again for
+    /// the next call, or wakes that call when a slot is free or the queue is of another thread.
+    pub fn pump<T>(&self, wait: &mut SlotWait, f: impl FnOnce(&mut Pool) -> T) -> Result<T, Error> {
         let home = self.home()?;
         let mut pool = home.pool.borrow_mut();
-        let next = tcp.pump(connection, &mut pool);
+        let pumped = f(&mut pool);
         if let Some(queue) = wait.turn.take()
             && (!Arc::ptr_eq(&queue, &home.queue) || pool.arm(&home.waker) == Arm::Returned)
         {
             queue.pass();
         }
-        next
+        Ok(pumped)
     }
 
-    /// Waits for a slot of the pool of the current thread: puts the call of `cx` in its queue,
-    /// and arms the pool. Gives whether a slot returned: then pump again.
-    pub(crate) fn poll_slot(&self, cx: &mut Context<'_>, wait: &mut SlotWait) -> Result<bool, Error> {
+    /// Waits for a slot of the pool of the current thread: puts the call of `cx` in the queue of
+    /// the thread, and arms the pool. Gives whether a slot returned: then pump again with
+    /// [`pump`](Self::pump). A return under way can still give no slot at that pump, so a host
+    /// that pumps again at once also lets its other work run, as the cooperative budget of Tokio
+    /// does.
+    pub fn poll_slot(&self, cx: &Context<'_>, wait: &mut SlotWait) -> Result<bool, Error> {
         let home = self.home()?;
         // A call that moved to another thread leaves the queue of its old thread, and gives a turn
         // there to the next call at once.
@@ -296,7 +298,7 @@ impl Pools {
             queue.pass();
         }
         if wait.turn.is_some() {
-            return Ok(Self::proceed(cx));
+            return Ok(true);
         }
         let key = wait.queued.take().map(|(_, key)| key);
         // The call takes its place before the arm, so no return between them is lost.
@@ -308,19 +310,11 @@ impl Pools {
             // A slot is free, or comes in a moment: the call leaves the queue. A return that took
             // it out first gave it the turn.
             if !home.queue.leave(key) {
-                return Ok(Self::proceed(cx));
+                return Ok(true);
             }
         }
         wait.turn = Some(Arc::clone(&home.queue));
-        Ok(Self::proceed(cx))
-    }
-
-    /// Takes one unit of the cooperative budget of the task for a pump after a return, so a spin
-    /// on a return under way lets the other tasks of the thread run.
-    fn proceed(cx: &mut Context<'_>) -> bool {
-        coop::poll_proceed(cx)
-            .map(|progress| progress.made_progress())
-            .is_ready()
+        Ok(true)
     }
 }
 

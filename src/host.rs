@@ -93,11 +93,13 @@ use crate::drive::{
 use crate::h1::{Client, ClientEvent, Server, ServerEvent};
 use crate::time::{ClockDomain, Deadline, Instant};
 
+mod pools;
 #[cfg(feature = "os-resolver")]
 mod resolver;
 #[cfg(feature = "tcp")]
 mod tcp;
 
+pub use pools::{Pools, SlotWait};
 #[cfg(feature = "os-resolver")]
 pub use resolver::{Blocking, Lookup};
 #[cfg(feature = "tcp")]

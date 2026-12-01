@@ -112,7 +112,6 @@
 
 mod blocking;
 pub mod client;
-mod pools;
 pub mod server;
 mod shared;
 mod socket;
@@ -127,7 +126,7 @@ use rsnetwork::drive::{Error, Kind};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 
 pub use blocking::Blocking;
-pub use pools::Pools;
+pub use rsnetwork::host::Pools;
 pub use socket::Socket;
 
 /// The identifier of the domain of [`Clock`].

@@ -159,11 +159,16 @@ impl Stream {
     /// its own. Before the handshake completes, the bytes wait for it. The next
     /// [`output`](Io::output) seals them into records. Refuses with [`Kind::Overload`], and takes
     /// nothing, when the queue is full: send the output, and write again. Refuses with
-    /// [`Kind::Misuse`] after [`close`](Self::close).
+    /// [`Kind::Misuse`] after [`close`](Self::close), and with [`Kind::Partial`] after the
+    /// transport failed.
     pub fn write(&mut self, data: &Lease, now: Instant) -> Result<(), Error> {
         self.live(now)?;
         if self.closed {
             return Err(misuse("the stream is closed"));
+        }
+        // The bytes cannot go after the transport failed.
+        if self.connection.is_reset() {
+            return Err(crate::drive::TRANSPORT_FAILED);
         }
         let plaintext = self.connection.parts().0.parts().1;
         plaintext
