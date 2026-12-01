@@ -322,9 +322,7 @@ impl Encoder {
                 Some(Prediction::Line(Entry::Dynamic(position)))
                     if let absolute = self.table.inserted - 1 - position as u64
                         && absolute < encode.below
-                        && ring
-                            .get(position)
-                            .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name)) =>
+                        && ring.holds(position, line.name, line.value) =>
                 {
                     self.entries.hit_predicted(index);
                     return reference(encode, absolute, out);

@@ -347,6 +347,7 @@ impl Entries {
     }
 
     /// The position in `table` of the entry in `slot`, 0 for the newest, if the entry is live.
+    #[inline(always)]
     fn live(&self, table: &Table, slot: usize) -> Option<usize> {
         assert!(
             table.len() <= self.fields.len(),

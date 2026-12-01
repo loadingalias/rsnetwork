@@ -87,6 +87,7 @@ impl Bytes<'_> {
     }
 
     /// Whether the bytes are `other`.
+    #[inline(always)]
     pub(crate) fn is(&self, other: &[u8]) -> bool {
         other
             .split_at_checked(self.0.len())
@@ -101,16 +102,30 @@ impl Bytes<'_> {
     }
 }
 
-/// Whether `a` and `b`, of the same length, hold the same bytes. A string of at most 16 bytes
-/// compares in two loads from each, with no call to `memcmp`.
-#[inline]
+/// Whether `a` and `b`, of the same length, hold the same bytes, with no call to `memcmp`. A
+/// string of at most 32 bytes compares in two loads from each. A longer string compares in
+/// steps of 32 bytes, and then its last 32 bytes.
+#[inline(always)]
 pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     assert_eq!(a.len(), b.len(), "the caller compares the lengths");
     let len = a.len();
-    if len > 16 {
-        return a == b;
+    if let (Some(last), Some(other)) = (a.last_chunk::<32>(), b.last_chunk::<32>()) {
+        if last != other {
+            return false;
+        }
+        let (steps, _) = a.as_chunks::<32>();
+        let (others, _) = b.as_chunks::<32>();
+        for (step, other) in steps.iter().zip(others) {
+            if step != other {
+                return false;
+            }
+        }
+        return true;
     }
     // Two loads that overlap when the string is shorter than twice their width.
+    if let (Some(front), Some(back)) = (a.first_chunk::<16>(), a.last_chunk::<16>()) {
+        return b.first_chunk::<16>() == Some(front) && b.last_chunk::<16>() == Some(back);
+    }
     if let (Some(front), Some(back)) = (a.first_chunk::<8>(), a.last_chunk::<8>()) {
         return b.first_chunk::<8>() == Some(front) && b.last_chunk::<8>() == Some(back);
     }
@@ -192,10 +207,19 @@ impl Table {
     }
 
     /// The name and the value of entry `index`, where 0 is the newest.
+    #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> Option<(Bytes<'_>, Bytes<'_>)> {
         let entry = self.entries.get(index)?;
         let value = self.wrap(entry.start + entry.name);
         Some((self.span(entry.start, entry.name), self.span(value, entry.value)))
+    }
+
+    /// Whether entry `index`, where 0 is the newest, has the name `name` and the value `value`. One
+    /// call with each compare inlined: a line that a prediction finds makes no other call.
+    #[inline(never)]
+    pub(crate) fn holds(&self, index: usize, name: &[u8], value: &[u8]) -> bool {
+        self.get(index)
+            .is_some_and(|(entry_name, entry_value)| entry_value.is(value) && entry_name.is(name))
     }
 
     /// The position in the ring of `at`, a position that is less than twice the length of the ring.

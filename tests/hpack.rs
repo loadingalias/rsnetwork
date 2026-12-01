@@ -793,6 +793,32 @@ fn a_long_cookie_is_indexed() {
     assert_eq!(encode(&mut encoder, [cookie].into_iter()), [0xbe]);
 }
 
+/// A line whose value differs from the value of its entry in one byte, at any place of a value of
+/// 1 to 100 bytes, is not an index of the entry. An encoder that compares only some steps of a long
+/// value sends the entry, and the peer decodes the wrong value.
+#[test]
+fn a_value_that_differs_from_its_entry_in_one_byte_is_not_its_index() {
+    let budget = budget();
+    for len in 1..=100 {
+        let value: Vec<u8> = (b'a'..=b'z').cycle().take(len).collect();
+        for at in 0..len {
+            let mut other = value.clone();
+            other[at] = b'_';
+            let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
+            let mut decoder = decoder(4096, &budget);
+            for value in [&value, &other] {
+                let block = encode(&mut encoder, [line(b"x-value", value)].into_iter());
+                let decoded = decoder.decode(&block).expect("the block decodes");
+                assert_eq!(
+                    lines(decoded),
+                    [(b"x-value".to_vec(), value.clone())],
+                    "{len} bytes, byte {at}"
+                );
+            }
+        }
+    }
+}
+
 /// An encode that does not fit in the region refuses with the size that it needs, and writes and
 /// changes nothing: the next encode gives the block of a new encoder.
 #[test]

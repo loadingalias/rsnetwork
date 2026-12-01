@@ -169,10 +169,7 @@ impl Encoder {
                     return integer::write(entry as u64 + 1, 7, 0x80, out);
                 }
                 Some(Prediction::Line(Entry::Dynamic(position)))
-                    if self
-                        .table
-                        .get(position)
-                        .is_some_and(|(name, value)| value.is(line.value) && name.is(line.name)) =>
+                    if self.table.holds(position, line.name, line.value) =>
                 {
                     self.entries.hit_predicted(index);
                     return integer::write((STATIC.len() + 1 + position) as u64, 7, 0x80, out);
