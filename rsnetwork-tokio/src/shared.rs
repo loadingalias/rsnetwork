@@ -10,6 +10,7 @@
 //! place of the connection, a new stream or a head region, waits in order, and only the first
 //! wakes when the connection moves.
 
+use core::cell::Cell;
 use core::future::poll_fn;
 use core::mem::DropGuard;
 use core::pin::{Pin, pin};
@@ -24,6 +25,7 @@ use rsnetwork::time::Instant;
 use tokio::task::coop;
 use tokio::time::Sleep;
 
+use crate::pools::SlotWait;
 use crate::socket::{Interest, Socket, Turn};
 
 /// A connection of the core that tells which streams changed.
@@ -62,6 +64,8 @@ pub(crate) struct Registration {
     pub(crate) key: u64,
     waits: Waits,
     queued: bool,
+    /// The wait of the call for a slot of the pool of its thread, when it drives.
+    slot: SlotWait,
 }
 
 /// One connection of the core on one socket, which many handles share.
@@ -133,20 +137,17 @@ impl<C: Streams> Shared<C> {
     /// Runs `change`, a call that changes more than one stream, such as a cancel, a close, or a
     /// shutdown, and then wakes each handle that waits for a place or for the connection.
     pub(crate) fn change<T>(&self, change: impl FnOnce(&mut C) -> T) -> T {
-        let mut wakes = Vec::new();
-        let result = {
+        waking(|wakes| {
             let mut state = self.lock();
             let result = change(state.socket.connection_mut());
             // No wait has the key 0.
-            state.changes(0, &mut wakes);
-            state.moved(None, &mut wakes);
-            state.vacate(&mut wakes);
+            state.changes(0, wakes);
+            state.moved(None, wakes);
+            state.vacate(wakes);
             // The change can leave work for a drive, for example a reset to send.
-            state.rearm(None, &mut wakes);
+            state.rearm(None, wakes);
             result
-        };
-        wakes.into_iter().for_each(Waker::wake);
-        result
+        })
     }
 
     /// Calls `call` with the time now until it gives a value, as [`Socket::until`] does, for one
@@ -170,13 +171,12 @@ impl<C: Streams> Shared<C> {
             key: state.next,
             waits,
             queued: false,
+            slot: SlotWait::default(),
         }
     }
 
     pub(crate) fn unregister(&self, key: u64) {
-        let mut wakes = Vec::new();
-        self.lock().leave(key, &mut wakes);
-        wakes.into_iter().for_each(Waker::wake);
+        waking(|wakes| self.lock().leave(key, wakes));
     }
 
     pub(crate) fn poll_until<T>(
@@ -187,16 +187,7 @@ impl<C: Streams> Shared<C> {
         mut sleep: Pin<&mut Option<Sleep>>,
     ) -> Poll<Result<Option<T>, Error>> {
         loop {
-            let mut wakes = Vec::new();
-            let step = self.lock().turn(
-                cx,
-                (wait.key, wait.waits, &mut wait.queued),
-                call,
-                sleep.as_mut(),
-                &mut wakes,
-            );
-            // Wakers can call the connection. Release its lock first.
-            wakes.into_iter().for_each(Waker::wake);
+            let step = waking(|wakes| self.lock().turn(cx, wait, call, sleep.as_mut(), wakes));
             match step {
                 Step::Ready(result) => return Poll::Ready(result),
                 Step::Pending => return Poll::Pending,
@@ -207,17 +198,36 @@ impl<C: Streams> Shared<C> {
     }
 }
 
+thread_local! {
+    /// The list of the wakers that a turn of the current thread wakes. It keeps its capacity, so
+    /// a steady exchange allocates no list.
+    static WAKES: Cell<Vec<Waker>> = const { Cell::new(Vec::new()) };
+}
+
+/// Runs `collect`, which puts the handles to wake in the list and releases the lock of the
+/// connection, and then wakes them: a waker can call the connection.
+fn waking<T>(collect: impl FnOnce(&mut Vec<Waker>) -> T) -> T {
+    // A thread that exits has no list: it takes a new one.
+    let mut wakes = WAKES.try_with(Cell::take).unwrap_or_default();
+    let result = collect(&mut wakes);
+    wakes.drain(..).for_each(Waker::wake);
+    // A waker that ran a turn of its own put its list back: this one takes its place.
+    let _replaced = WAKES.try_with(|list| list.set(wakes));
+    result
+}
+
 impl<C: Streams> State<C> {
-    /// One turn of the wait `key`.
+    /// One turn of the wait `wait`.
     fn turn<T>(
         &mut self,
         cx: &mut Context<'_>,
-        (key, waits, queued): (u64, Waits, &mut bool),
+        wait: &mut Registration,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
         sleep: Pin<&mut Option<Sleep>>,
         wakes: &mut Vec<Waker>,
     ) -> Step<T> {
-        let turn = self.socket.turn(call);
+        let (key, waits) = (wait.key, wait.waits);
+        let turn = self.socket.turn(call, &mut wait.slot);
         let changed = self.changes(key, wakes);
         match turn {
             Err(error) => {
@@ -242,7 +252,7 @@ impl<C: Streams> State<C> {
                 if changed {
                     self.moved(Some(key), wakes);
                 }
-                self.enter(key, waits, queued, cx.waker());
+                self.enter(key, waits, &mut wait.queued, cx.waker());
                 if self.driver.as_ref().is_some_and(|driver| driver.key != key) {
                     self.rearm(Some(interest), wakes);
                     return Step::Pending;
@@ -252,10 +262,14 @@ impl<C: Streams> State<C> {
                     waker: cx.waker().clone(),
                     armed: Some(interest),
                 });
-                if self.socket.ready(cx, interest, sleep) {
-                    return Step::Again;
+                match self.socket.ready(cx, interest, sleep, &mut wait.slot) {
+                    Ok(true) => Step::Again,
+                    Ok(false) => Step::Pending,
+                    Err(error) => {
+                        self.leave(key, wakes);
+                        Step::Ready(Err(error))
+                    }
                 }
-                Step::Pending
             }
         }
     }

@@ -46,7 +46,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part};
-use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{self, Kind, TurnLimits};
@@ -58,8 +58,8 @@ use rsnetwork::tls::{
     Resumption, ServerConfig, ServerOptions,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
-use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::server::{Exchange, Server};
+use rsnetwork_tokio::{Clock, Pools};
 use tokio::sync::{Barrier, Notify};
 
 type Result<T> = core::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -116,10 +116,10 @@ fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 30).expect("not zero"))
 }
 
-/// The receive regions of one connection: 16 of 16 KiB.
-fn pool(budget: &Budget) -> core::result::Result<Pool, drive::Error> {
+/// The receive regions: 16 of 16 KiB for each thread.
+fn pools(budget: &Budget) -> core::result::Result<Pools, drive::Error> {
     let slot = Layout::array::<u8>(16 * 1024).map_err(|_| drive::Error::new(Kind::Misuse, "the slot layout"))?;
-    Ok(Pool::new(budget, NonZeroU32::new(16).expect("not zero"), slot)?)
+    Ok(Pools::new(budget, NonZeroU32::new(16).expect("not zero"), slot))
 }
 
 fn read(directory: &Path, name: &str) -> Result<Vec<u8>> {
@@ -196,19 +196,14 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     line(&format!("LISTEN {}", listener.local_addr()?));
     let shutdown = Arc::new(Notify::new());
-    let make = move || {
-        let budget = budget();
-        Ok((
-            server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget)?,
-            pool(&budget)?,
-        ))
-    };
+    let make = move || server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget());
     let both = Arc::new(Barrier::new(2));
     let handler = {
         let shutdown = Arc::clone(&shutdown);
         move |exchange: Exchange| handle(exchange, Arc::clone(&shutdown), Arc::clone(&both))
     };
-    let server = Server::serve(listener, NonZeroUsize::new(256).expect("not zero"), make, handler);
+    let connections = NonZeroUsize::new(256).expect("not zero");
+    let server = Server::serve(listener, connections, pools(&budget())?, make, handler);
     shutdown.notified().await;
     let report = server.close(Clock.deadline(Duration::from_secs(10))).await;
     line(&format!(
@@ -471,7 +466,7 @@ async fn connect(config: &ClientConfig, address: SocketAddr) -> Result<rsnetwork
     let budget = budget();
     let core = client::Http2::tls(config, "server.test", (limits, TLS), Clock.domain(), &budget)?;
     let stream = tokio::net::TcpStream::connect(address).await?;
-    Ok(rsnetwork_tokio::client::Http2::new(core, stream, pool(&budget)?)?)
+    Ok(rsnetwork_tokio::client::Http2::new(core, stream, pools(&budget)?)?)
 }
 
 fn request<'a>(method: Method<'a>, target: &'a [u8], length: Option<u64>) -> Result<Request<'a>> {

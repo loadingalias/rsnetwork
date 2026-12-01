@@ -440,9 +440,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rsasync"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#3e6334bc07f86ca8d39c7f0f0ed5585a93f4cfaf"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
 dependencies = [
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto",
  "rsnetwork-udp",
  "rstypes",
 ]
@@ -457,18 +457,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "rscrypto"
-version = "0.13.0"
-source = "git+https://github.com/loadingalias/rscrypto?branch=main#1271cf58563cc50f90f315fbf9d81ea0f48ce612"
-
-[[package]]
 name = "rscrypto-rustls"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3d7c21ef74255d0932a9dced053b1bf4c5fa53b2b8b3cfa9bcd405d34d1b13"
 dependencies = [
  "getrandom",
- "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -486,7 +481,7 @@ dependencies = [
  "http-body",
  "httparse",
  "rsasync",
- "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto",
  "rscrypto-rustls",
  "rstypes",
  "rustls",
@@ -507,12 +502,12 @@ dependencies = [
 [[package]]
 name = "rsnetwork-udp"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#3e6334bc07f86ca8d39c7f0f0ed5585a93f4cfaf"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
 
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#3e6334bc07f86ca8d39c7f0f0ed5585a93f4cfaf"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
 
 [[package]]
 name = "rustls"
@@ -780,7 +775,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto",
 ]
 
 [[package]]

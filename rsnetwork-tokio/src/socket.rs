@@ -5,7 +5,6 @@ use core::pin::{Pin, pin};
 use core::task::{Context, Poll, ready};
 use std::io;
 
-use rsnetwork::buffer::Pool;
 use rsnetwork::drive::{Error, Kind, Outstanding};
 use rsnetwork::host::{Io, Next, Tcp};
 use rsnetwork::time::{Deadline, Instant};
@@ -14,9 +13,10 @@ use tokio::task::coop;
 use tokio::time::Sleep;
 
 use crate::Clock;
+use crate::pools::{Pools, SlotWait};
 use crate::stream::Stream;
 
-/// The refusal of a wait that no event of the socket or the clock can end.
+/// The refusal of a wait that no event of the socket, the pool, or the clock can end.
 const CAPACITY: Error = Error::new(
     Kind::Overload,
     "the connection waits for capacity: drop the views of its received bytes, and call again",
@@ -40,7 +40,7 @@ pub struct Socket<C: Io> {
     /// The socket, until the close.
     tcp: Option<Tcp<Stream>>,
     /// The receive regions of the connection, and the regions that TLS seals its records into.
-    pool: Pool,
+    pools: Pools,
     clock: Clock,
 }
 
@@ -55,11 +55,13 @@ pub(crate) enum Turn<T> {
     Wait(Interest),
 }
 
-/// What a connection waits for: the socket can read (`read`) or write (`write`), or `deadline`.
+/// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
+/// to the pool of the thread (`slot`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Interest {
     pub(crate) read: bool,
     pub(crate) write: bool,
+    pub(crate) slot: bool,
     pub(crate) deadline: Option<Deadline>,
 }
 
@@ -69,6 +71,7 @@ impl Interest {
         let at = |deadline: Deadline| deadline.instant().as_nanos();
         (self.read || !other.read)
             && (self.write || !other.write)
+            && (self.slot || !other.slot)
             && other
                 .deadline
                 .is_none_or(|other| self.deadline.is_some_and(|deadline| at(deadline) <= at(other)))
@@ -79,17 +82,14 @@ impl<C: Io> Socket<C> {
     /// Binds `connection`, a connection of the core on the domain of the [`Clock`], to `stream`, a
     /// connected Tokio TCP socket, with `TCP_NODELAY`.
     ///
-    /// `pool` gives the receive regions of the connection, and the regions that TLS seals its
-    /// records into. Charge it to the budget of the connection. A TLS connection decrypts in place
-    /// in a slot of at least
-    /// [`tls::RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes, and it allocates a
-    /// region of its own while the pool has smaller slots. Refuses with the error of the socket
+    /// `pools` give the receive regions of the connection, and the regions that TLS seals its
+    /// records into, from the pool of the thread of each call. Refuses with the error of the socket
     /// when it cannot set the option or read the two addresses.
-    pub fn new(connection: C, stream: TcpStream, pool: Pool) -> io::Result<Self> {
+    pub fn new(connection: C, stream: TcpStream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
             connection,
             tcp: Some(Tcp::new(Stream(stream))?),
-            pool,
+            pools,
             clock: Clock,
         })
     }
@@ -106,7 +106,8 @@ impl<C: Io> Socket<C> {
 
     /// Calls `call` with the time now until it gives a value, and gives that value. After each
     /// call that gives `None`, it moves the bytes of the connection and waits as they say: until
-    /// the socket can read or write what the connection waits for, or until its next deadline.
+    /// the socket can read or write what the connection waits for, until a slot returns to the
+    /// pool of the thread, or until its next deadline.
     /// Gives `None` when the connection released, and a call after the release gave `None` too.
     ///
     /// After the call that gives the value, it writes the output of that call, with no wait.
@@ -122,13 +123,14 @@ impl<C: Io> Socket<C> {
         mut call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
         let mut sleep = pin!(None);
+        let mut slot = SlotWait::default();
         poll_fn(|cx| {
             loop {
-                match self.turn(&mut call)? {
+                match self.turn(&mut call, &mut slot)? {
                     Turn::Done(value, _) => return Poll::Ready(Ok(value)),
                     Turn::Now => ready!(coop::poll_proceed(cx)).made_progress(),
                     Turn::Wait(interest) => {
-                        if !self.ready(cx, interest, sleep.as_mut()) {
+                        if !self.ready(cx, interest, sleep.as_mut(), &mut slot)? {
                             return Poll::Pending;
                         }
                     }
@@ -139,42 +141,71 @@ impl<C: Io> Socket<C> {
     }
 
     /// Calls `call` one time with the time now, and moves the bytes of the connection. After the
-    /// call that gives a value, it writes the output of that call, with no wait. Refuses as
-    /// [`until`](Self::until) says.
+    /// call that gives a value, it writes the output of that call, with no wait. `slot` is the wait
+    /// of the call for a slot. Refuses as [`until`](Self::until) says.
     pub(crate) fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+        slot: &mut SlotWait,
     ) -> Result<Turn<T>, Error> {
         let tcp = self.tcp.as_mut().expect("the socket is there until the close");
         if let Some(value) = call(&mut self.connection, self.clock.now())? {
             // The output of the call goes now, also when the next call comes late. A pump
             // refuses only an input region, after its writes, and the next call meets that.
-            let after = match tcp.pump(&mut self.connection, &mut self.pool) {
-                Ok(Next::Wait { read, write, deadline }) => Some(Interest { read, write, deadline }),
+            let after = match self.pools.pump(tcp, &mut self.connection, slot) {
+                Ok(Next::Wait {
+                    read,
+                    write,
+                    slot,
+                    deadline,
+                }) => Some(Interest {
+                    read,
+                    write,
+                    slot,
+                    deadline,
+                }),
                 Ok(Next::Now | Next::Released) | Err(_) => None,
             };
             return Ok(Turn::Done(Some(value), after));
         }
-        Ok(match tcp.pump(&mut self.connection, &mut self.pool)? {
+        Ok(match self.pools.pump(tcp, &mut self.connection, slot)? {
             Next::Now => Turn::Now,
             Next::Wait {
                 read: false,
                 write: false,
+                slot: false,
                 deadline: None,
             } => return Err(CAPACITY),
-            Next::Wait { read, write, deadline } => Turn::Wait(Interest { read, write, deadline }),
+            Next::Wait {
+                read,
+                write,
+                slot,
+                deadline,
+            } => Turn::Wait(Interest {
+                read,
+                write,
+                slot,
+                deadline,
+            }),
             Next::Released => Turn::Done(call(&mut self.connection, self.clock.now())?, None),
         })
     }
 
-    /// Makes `cx` wake at each event of `interest`, with `sleep` for its deadline. Gives whether
-    /// one of them is ready now: then turn again.
+    /// Makes `cx` wake at each event of `interest`, with `sleep` for its deadline and `slot` for a
+    /// returned slot. Gives whether one of them is ready now: then turn again. Refuses when the
+    /// thread has no pool.
     pub(crate) fn ready(
         &self,
         cx: &mut Context<'_>,
-        Interest { read, write, deadline }: Interest,
+        Interest {
+            read,
+            write,
+            slot: pool,
+            deadline,
+        }: Interest,
         mut sleep: Pin<&mut Option<Sleep>>,
-    ) -> bool {
+        slot: &mut SlotWait,
+    ) -> Result<bool, Error> {
         let stream = &self
             .tcp
             .as_ref()
@@ -182,10 +213,16 @@ impl<C: Io> Socket<C> {
             .socket()
             .0;
         if (read && stream.poll_read_ready(cx).is_ready()) || (write && stream.poll_write_ready(cx).is_ready()) {
-            return true;
+            return Ok(true);
+        }
+        if !pool {
+            // A call that waits for no slot takes no turn from a call that waits.
+            slot.end();
+        } else if self.pools.poll_slot(cx, slot)? {
+            return Ok(true);
         }
         let Some(deadline) = deadline else {
-            return false;
+            return Ok(false);
         };
         let at = self.clock.tokio(deadline);
         match sleep.as_mut().as_pin_mut() {
@@ -193,7 +230,7 @@ impl<C: Io> Socket<C> {
             Some(timer) => timer.reset(at),
             None => sleep.set(Some(tokio::time::sleep_until(at))),
         }
-        sleep.as_pin_mut().is_some_and(|timer| timer.poll(cx).is_ready())
+        Ok(sleep.as_pin_mut().is_some_and(|timer| timer.poll(cx).is_ready()))
     }
 
     /// Moves the bytes of the connection until its release: its end, after the transport

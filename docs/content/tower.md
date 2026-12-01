@@ -6,17 +6,17 @@ The native connection handles protocol selection, flow control, framing, and shu
 
 ## Mount a router on Tokio
 
-Use the listener, connection limit, and connection factory from the Tokio server example.
+Use the listener, connection limit, pools, and connection factory from the Tokio server example.
 Create an `Adapter` with the same head limits and memory budget.
 This example uses axum 0.8.9 with default features disabled. [Tokio server setup](tokio.md#serve-requests-and-send-one)
 
 ```rust
 use core::num::NonZeroUsize;
 use axum::{Router, routing::get};
-use rsnetwork::buffer::Pool;
 use rsnetwork::drive::Error;
 use rsnetwork::http::Adapter;
 use rsnetwork::server::Http;
+use rsnetwork_tokio::Pools;
 use rsnetwork_tokio::server::Server;
 use tokio::net::TcpListener;
 
@@ -27,11 +27,12 @@ fn routes() -> Router {
 fn serve(
     listener: TcpListener,
     connections_max: NonZeroUsize,
-    make: impl FnMut() -> Result<(Http, Pool), Error> + Send + 'static,
+    pools: Pools,
+    make: impl FnMut() -> Result<Http, Error> + Send + 'static,
     adapter: Adapter,
     router: Router,
 ) -> Server {
-    Server::serve_tower(listener, connections_max, make, adapter, router)
+    Server::serve_tower(listener, connections_max, pools, make, adapter, router)
 }
 ```
 

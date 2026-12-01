@@ -5,7 +5,7 @@ use core::ops::ControlFlow::{self, Break, Continue};
 use std::sync::{Arc, Weak};
 
 use rsnetwork::body::{Outcome, Part, Trailers};
-use rsnetwork::buffer::{Lease, Pool};
+use rsnetwork::buffer::Lease;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::http::{Adapter, Body, Request, Response, header};
 use rsnetwork::message::{Stream, Version};
@@ -14,6 +14,7 @@ use rsnetwork::value::Method;
 use tokio::net::TcpListener;
 
 use super::{ENDED, Exchange, Server, next_part};
+use crate::Pools;
 use crate::shared::Shared;
 
 /// The streaming request body given to a mounted handler. Its exchange owns the connection.
@@ -36,17 +37,18 @@ impl Server {
     pub fn serve_http<M, H, F, B>(
         listener: TcpListener,
         connections_max: NonZeroUsize,
+        pools: Pools,
         make: M,
         adapter: Adapter,
         handler: H,
     ) -> Self
     where
-        M: FnMut() -> Result<(Core, Pool), Error> + Send + 'static,
+        M: FnMut() -> Result<Core, Error> + Send + 'static,
         H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<Response<B>, Error>> + Send + 'static,
         B: Body<next(..): Send> + Send + 'static,
     {
-        Self::serve(listener, connections_max, make, move |exchange| {
+        Self::serve(listener, connections_max, pools, make, move |exchange| {
             let body = Incoming {
                 shared: Arc::downgrade(&exchange.shared),
                 stream: exchange.stream,

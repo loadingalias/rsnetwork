@@ -15,7 +15,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use rsnetwork::body::Collect;
-use rsnetwork::buffer::Pool;
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::TurnLimits;
@@ -27,7 +26,7 @@ use rsnetwork::tls::{
     ServerOptions, TimeProvider, UnixTime,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
-use rsnetwork_tokio::Clock;
+use rsnetwork_tokio::{Clock, Pools};
 use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
 
 const CA: &[u8] = include_bytes!("../../../tests/tls/ca.der");
@@ -117,14 +116,13 @@ pub(crate) fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 28).unwrap())
 }
 
-/// A pool of 16 receive regions of 16 KiB.
-pub(crate) fn pool(budget: &Budget) -> Pool {
-    Pool::new(
+/// The pools of the receive regions: 16 regions of 16 KiB for each thread.
+pub(crate) fn pools(budget: &Budget) -> Pools {
+    Pools::new(
         budget,
         NonZeroU32::new(16).unwrap(),
         Layout::array::<u8>(16 * 1024).unwrap(),
     )
-    .unwrap()
 }
 
 pub(crate) fn server_config() -> ServerConfig {
@@ -215,7 +213,7 @@ pub(crate) fn core_h2_client(transport: Transport) -> client::Http2 {
 /// An HTTP/2 client of the binding over `transport`, connected to `address`.
 pub(crate) async fn h2_client(transport: Transport, address: SocketAddr) -> rsnetwork_tokio::client::Http2 {
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    rsnetwork_tokio::client::Http2::new(core_h2_client(transport), stream, pool(&budget())).unwrap()
+    rsnetwork_tokio::client::Http2::new(core_h2_client(transport), stream, pools(&budget())).unwrap()
 }
 
 /// A server of the core over `transport` that serves HTTP/2: with prior knowledge over TCP, and
@@ -257,13 +255,13 @@ pub(crate) fn core_server(transport: Transport) -> server::Http {
 /// A client of the binding over `transport`, connected to `address`.
 pub(crate) async fn client(transport: Transport, address: SocketAddr) -> rsnetwork_tokio::client::Http1 {
     let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-    rsnetwork_tokio::client::Http1::new(core_client(transport), stream, pool(&budget())).unwrap()
+    rsnetwork_tokio::client::Http1::new(core_client(transport), stream, pools(&budget())).unwrap()
 }
 
 /// A server of the binding over `transport` on the next connection of `listener`.
 pub(crate) async fn server(transport: Transport, listener: &tokio::net::TcpListener) -> rsnetwork_tokio::server::Http {
     let (stream, _) = listener.accept().await.unwrap();
-    rsnetwork_tokio::server::Http::new(core_server(transport), stream, pool(&budget())).unwrap()
+    rsnetwork_tokio::server::Http::new(core_server(transport), stream, pools(&budget())).unwrap()
 }
 
 /// An HTTP/2 server of the binding over `transport` on the next connection of `listener`.
@@ -272,7 +270,7 @@ pub(crate) async fn h2_server(
     listener: &tokio::net::TcpListener,
 ) -> rsnetwork_tokio::server::Http {
     let (stream, _) = listener.accept().await.unwrap();
-    rsnetwork_tokio::server::Http::new(core_h2_server(transport), stream, pool(&budget())).unwrap()
+    rsnetwork_tokio::server::Http::new(core_h2_server(transport), stream, pools(&budget())).unwrap()
 }
 
 /// A listener on a free loopback port.

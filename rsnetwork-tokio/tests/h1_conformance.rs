@@ -25,12 +25,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use conformance::{Carry, Input, Memory, ROUNDS, Schedule, Sizes, Step, check_each, same, turns};
-use rsnetwork::buffer::Pool;
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Kind;
 use rsnetwork::host::{Connection, Engine, Io as _};
 use rsnetwork::time::ClockDomain;
-use rsnetwork_tokio::{Clock, Socket};
+use rsnetwork_tokio::{Clock, Pools, Socket};
 use socket2::SockRef;
 use tokio::runtime::{Builder, Runtime};
 
@@ -110,13 +109,12 @@ async fn run<E: Engine>(
         _ => 1 << 16,
     };
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
-    let pool = Pool::new(
+    let pools = Pools::new(
         &budget,
         NonZeroU32::new(64).unwrap(),
         Layout::array::<u8>(size).unwrap(),
-    )
-    .unwrap();
-    let mut socket = Socket::new(connection, near, pool).unwrap();
+    );
+    let mut socket = Socket::new(connection, near, pools).unwrap();
     let (asks, asked) = mpsc::channel();
     let (arrivals, arrived) = mpsc::channel();
     let peer = {

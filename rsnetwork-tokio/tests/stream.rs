@@ -47,7 +47,7 @@ fn incompatible_key_exchange_reaches_both_handshake_callers() {
             let (tcp, _) = listener.accept().await.unwrap();
             let mem = support::budget();
             let core = tls::Stream::accept(&support::server_profile(Classical), LIMITS, Clock.domain(), &mem).unwrap();
-            let mut stream = Stream::new(core, tcp, support::pool(&mem)).unwrap();
+            let mut stream = Stream::new(core, tcp, support::pools(&mem)).unwrap();
             let error = stream.handshake().await.unwrap_err();
             assert_eq!(error.kind(), Kind::Unsupported, "{error}");
         });
@@ -55,7 +55,7 @@ fn incompatible_key_exchange_reaches_both_handshake_callers() {
         let config = support::client_with(&[], Strict);
         let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &mem).unwrap();
         let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
-        let mut stream = Stream::new(core, tcp, support::pool(&mem)).unwrap();
+        let mut stream = Stream::new(core, tcp, support::pools(&mem)).unwrap();
         let error = stream.handshake().await.unwrap_err();
         assert_eq!(error.kind(), Kind::Unsupported, "{error}");
         server.await.unwrap();
@@ -70,7 +70,7 @@ fn a_tls_stream_carries_bytes_each_way_and_ends_complete_after_close_notify() {
             let (tcp, _) = listener.accept().await.unwrap();
             let budget = support::budget();
             let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &budget).unwrap();
-            let mut stream = Stream::new(core, tcp, support::pool(&budget)).unwrap();
+            let mut stream = Stream::new(core, tcp, support::pools(&budget)).unwrap();
             assert_eq!(read(&mut stream, 4).await, b"ping");
             stream.write(&Lease::from(&b"pong"[..])).await.unwrap();
             let end = stream.next().await.unwrap();
@@ -82,7 +82,7 @@ fn a_tls_stream_carries_bytes_each_way_and_ends_complete_after_close_notify() {
         let budget = support::budget();
         let config = support::client_config();
         let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &budget).unwrap();
-        let mut stream = Stream::new(core, tcp, support::pool(&budget)).unwrap();
+        let mut stream = Stream::new(core, tcp, support::pools(&budget)).unwrap();
         assert!(stream.handshake().await.unwrap().peer.is_some());
         stream.write(&Lease::from(&b"ping"[..])).await.unwrap();
         assert_eq!(read(&mut stream, 4).await, b"pong");

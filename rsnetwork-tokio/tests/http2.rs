@@ -57,8 +57,9 @@ where
     H: Fn(Exchange) -> F + Send + Sync + 'static,
     F: Future<Output = Result<(), rsnetwork::drive::Error>> + Send + 'static,
 {
-    let make = move || Ok((support::core_h2_server(transport), support::pool(&support::budget())));
-    Server::serve(listener, NonZeroUsize::new(4).unwrap(), make, handler)
+    let pools = support::pools(&support::budget());
+    let make = move || Ok(support::core_h2_server(transport));
+    Server::serve(listener, NonZeroUsize::new(4).unwrap(), pools, make, handler)
 }
 
 /// Awaits `future`, which a correct binding ends within [`PATIENCE`].
@@ -1128,7 +1129,7 @@ fn a_response_of_a_higher_urgency_completes_first_on_one_connection() {
             };
             let core = rsnetwork::client::Http2::plain(limits, Clock.domain(), &support::budget()).unwrap();
             let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            let client = rsnetwork_tokio::client::Http2::new(core, stream, support::pool(&support::budget())).unwrap();
+            let client = rsnetwork_tokio::client::Http2::new(core, stream, support::pools(&support::budget())).unwrap();
             let fields = |value| match signal {
                 Signal::Field => vec![Field::new(b"priority", value).unwrap()],
                 Signal::Server | Signal::Update => Vec::new(),
@@ -1197,7 +1198,7 @@ fn a_waiting_http2_request_keeps_its_lifetime_and_a_stream_keeps_its_own_idle_li
         let mem = support::budget();
         let stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let core = rsnetwork::client::Http2::plain(limits, Clock.domain(), &mem).unwrap();
-        let client = rsnetwork_tokio::client::Http2::new(core, stream, support::pool(&mem)).unwrap();
+        let client = rsnetwork_tokio::client::Http2::new(core, stream, support::pools(&mem)).unwrap();
         let slow_time = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::MIN)
             .with_body_idle(Duration::from_millis(300))
             .unwrap();

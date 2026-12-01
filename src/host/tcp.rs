@@ -213,15 +213,18 @@ pub enum Next {
     /// Call the connection now, and then pump: bytes moved, or the connection has more work.
     Now,
     /// Call the connection, and then pump, when the socket can read (`read`) or write (`write`),
-    /// or at `deadline`. With neither, no event of the socket can help: the connection waits for
-    /// capacity, for example for your code to drop the views of received bytes, or for a free
-    /// slot of the receive pool. Call again after that, for example after a pump of another
-    /// connection of the pool.
+    /// when a slot returns to the pool (`slot`), or at `deadline`. With none of the three, no
+    /// event of the socket or the pool can help: the connection waits for capacity, for example
+    /// for your code to drop the views of received bytes. Call again after that.
     Wait {
         /// Wait until the socket can read.
         read: bool,
         /// Wait until the socket can write.
         write: bool,
+        /// Wait until a slot returns to the pool: the connection waits for input, and each slot
+        /// is in use. [`Pool::arm`] wakes the loop at the next return. The connection holds no
+        /// slot while it waits.
+        slot: bool,
         /// The next deadline of the connection, or `None` when it has none.
         deadline: Option<Deadline>,
     },
@@ -344,9 +347,11 @@ impl<S: Socket> Tcp<S> {
             Wait::Linger { deadline } => (true, Some(deadline)),
             Wait::Ended(_) => (false, None),
         };
+        let input = input && self.reading;
         Ok(Next::Wait {
-            read: input && self.reading && !starved,
+            read: input && !starved,
             write: self.short,
+            slot: input && starved,
             deadline,
         })
     }

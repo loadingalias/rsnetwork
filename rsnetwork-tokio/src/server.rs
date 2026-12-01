@@ -11,7 +11,7 @@ use std::panic;
 use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
-use rsnetwork::buffer::{BufferMut, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::message::{RequestHead, Stream, Version};
@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::shared::{Shared, Waits};
-use crate::{Clock, Socket, Step, queued};
+use crate::{Clock, Pools, Socket, Step, queued};
 
 #[cfg(feature = "http")]
 mod http;
@@ -62,12 +62,10 @@ pub struct Http {
 
 impl Http {
     /// Binds `server`, a server of the core made with [`Clock::domain`], to `stream`, an accepted
-    /// TCP socket. `pool` gives the receive regions: charge it to the budget of the server. Over
-    /// TLS, slots of at least [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes are the
-    /// regions that TLS decrypts in place. Refuses with the error of the socket, as
-    /// [`Socket::new`] does.
-    pub fn new(server: Core, stream: TcpStream, pool: Pool) -> io::Result<Self> {
-        Ok(Self::bind(Socket::new(server, stream, pool)?))
+    /// TCP socket. `pools` give the receive regions, and the regions that TLS seals its records
+    /// into. Refuses with the error of the socket, as [`Socket::new`] does.
+    pub fn new(server: Core, stream: TcpStream, pools: Pools) -> io::Result<Self> {
+        Ok(Self::bind(Socket::new(server, stream, pools)?))
     }
 
     fn bind(socket: Socket<Core>) -> Self {
@@ -332,18 +330,26 @@ impl Server {
     /// `connections_max` at a time. A connection over that waits in the backlog of the listener.
     ///
     /// For each accepted socket, `make` gives a server of the core, made with
-    /// [`Clock::domain`], and the pool of its receive regions: over TCP or over TLS, charged to the
-    /// budget that you select. Then `handler` serves each request on its [`Exchange`], and the
-    /// connection drives the rest of its delivery after the exchange drops. Call it in a task of
-    /// the runtime.
-    pub fn serve<M, H, F>(listener: TcpListener, connections_max: NonZeroUsize, make: M, handler: H) -> Self
+    /// [`Clock::domain`]: over TCP or over TLS, charged to the budget that you select. Each
+    /// connection takes its receive regions from `pools`. Then `handler` serves each request on its
+    /// [`Exchange`], and the connection drives the rest of its delivery after the exchange drops.
+    /// Call it in a task of the runtime.
+    pub fn serve<M, H, F>(
+        listener: TcpListener,
+        connections_max: NonZeroUsize,
+        pools: Pools,
+        mut make: M,
+        handler: H,
+    ) -> Self
     where
-        M: FnMut() -> Result<(Core, Pool), Error> + Send + 'static,
+        M: FnMut() -> Result<Core, Error> + Send + 'static,
         H: Fn(Exchange) -> F + Send + Sync + 'static,
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
         let (close, signal) = watch::channel(None);
-        let task = tokio::spawn(accept(listener, connections_max, make, Arc::new(handler), signal));
+        // The connection of an accepted socket, or `None` when `make` or the socket refused.
+        let start = move |stream| Socket::new(make().ok()?, stream, pools.clone()).ok();
+        let task = tokio::spawn(accept(listener, connections_max, start, Arc::new(handler), signal));
         Self {
             task: Some(task),
             close,
@@ -389,12 +395,12 @@ enum Event {
 async fn accept<M, H, F>(
     listener: TcpListener,
     connections_max: NonZeroUsize,
-    mut make: M,
+    mut start: M,
     handler: Arc<H>,
     mut signal: watch::Receiver<Option<Deadline>>,
 ) -> Report
 where
-    M: FnMut() -> Result<(Core, Pool), Error> + Send + 'static,
+    M: FnMut(TcpStream) -> Option<Socket<Core>> + Send + 'static,
     H: Fn(Exchange) -> F + Send + Sync + 'static,
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
@@ -438,7 +444,7 @@ where
             // A dropped server aborts this task: its tasks abort with the set.
             Event::Close(false) => return report,
             Event::Ended(ended) => record(&mut report, ended),
-            Event::Accepted(Ok((stream, _))) => match start(stream, &mut make) {
+            Event::Accepted(Ok((stream, _))) => match start(stream) {
                 Some(socket) => {
                     report.accepted = report.accepted.saturating_add(1);
                     tasks.spawn(run(socket, Arc::clone(&handler), signal.clone()));
@@ -458,16 +464,6 @@ where
         record(&mut report, ended);
     }
     report
-}
-
-/// The connection of `stream`, with a server of `make`. Gives `None` when the socket or `make`
-/// refused.
-fn start<M>(stream: TcpStream, make: &mut M) -> Option<Socket<Core>>
-where
-    M: FnMut() -> Result<(Core, Pool), Error>,
-{
-    let (server, pool) = make().ok()?;
-    Socket::new(server, stream, pool).ok()
 }
 
 /// What the task of a connection waits for.

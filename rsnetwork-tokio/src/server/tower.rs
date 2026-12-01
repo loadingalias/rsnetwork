@@ -6,7 +6,6 @@ use core::task::{Context, Poll};
 use std::sync::{Arc, Weak};
 
 use rsnetwork::body::Part;
-use rsnetwork::buffer::Pool;
 use rsnetwork::drive::Error;
 use rsnetwork::http::{Adapter, Request, Response};
 use rsnetwork::message::Stream;
@@ -16,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::time::Sleep;
 
 use super::{ENDED, Server};
+use crate::Pools;
 use crate::shared::{Registration, Shared, Waits};
 
 /// The request reader used by [`Server::serve_tower`]. Its exchange owns the connection.
@@ -57,18 +57,19 @@ impl Server {
     pub fn serve_tower<M, S, B>(
         listener: TcpListener,
         connections_max: NonZeroUsize,
+        pools: Pools,
         make: M,
         adapter: Adapter,
         service: S,
     ) -> Self
     where
-        M: FnMut() -> Result<(Core, Pool), Error> + Send + 'static,
+        M: FnMut() -> Result<Core, Error> + Send + 'static,
         S: Service<Request<RequestBody<TowerReader>>, Response = Response<B>> + Clone + Send + Sync + 'static,
         S::Future: Send,
         B: Body + Send + 'static,
     {
         let mount = Arc::new((adapter, service));
-        Self::serve(listener, connections_max, make, move |exchange| {
+        Self::serve(listener, connections_max, pools, make, move |exchange| {
             let mount = Arc::clone(&mount);
             async move {
                 let (adapter, service) = &*mount;

@@ -7,25 +7,26 @@ For a Tower service or axum router, enable the optional `tower` feature. [Serve 
 
 ## Mount the handler
 
-Give the adapter your head limits and a memory budget. Use the listener and connection factory from your existing Tokio server.
+Give the adapter your head limits and a memory budget. Use the listener, pools, and connection factory from your existing Tokio server.
 This handler returns the incoming body. The client receives its bytes and any trailers even after the handler returns. [Tokio server setup](tokio.md#serve-requests-and-send-one)
 
 ```rust
 use core::num::NonZeroUsize;
-use rsnetwork::buffer::Pool;
 use rsnetwork::drive::Error;
 use rsnetwork::http::{Adapter, Response};
 use rsnetwork::server::Http;
+use rsnetwork_tokio::Pools;
 use rsnetwork_tokio::server::Server;
 use tokio::net::TcpListener;
 
 fn serve_echo(
     listener: TcpListener,
     connections_max: NonZeroUsize,
-    make: impl FnMut() -> Result<(Http, Pool), Error> + Send + 'static,
+    pools: Pools,
+    make: impl FnMut() -> Result<Http, Error> + Send + 'static,
     adapter: Adapter,
 ) -> Server {
-    Server::serve_http(listener, connections_max, make, adapter, |request| async move {
+    Server::serve_http(listener, connections_max, pools, make, adapter, |request| async move {
         Ok(Response::new(request.into_body()))
     })
 }

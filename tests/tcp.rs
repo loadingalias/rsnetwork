@@ -875,7 +875,7 @@ fn at_the_linger_the_socket_half_closes_so_the_peer_reads_the_response_and_its_e
 /// socket then waits for no event of the socket, so a poller does not wake for bytes that it
 /// cannot read. When the client drops the views, the socket reads the rest.
 #[test]
-fn a_socket_whose_pool_is_in_use_waits_for_no_event_until_the_views_drop() {
+fn a_socket_whose_pool_is_in_use_waits_for_a_returned_slot_until_the_views_drop() {
     let clock = Clock::new();
     let (near, mut peer) = sockets();
     let budget = budget();
@@ -906,10 +906,11 @@ fn a_socket_whose_pool_is_in_use_waits_for_no_event_until_the_views_drop() {
         {
             kept.push(data);
         }
-        // Only the views that the client keeps can free a slot: the socket waits for no event.
+        // Only the views that the client keeps can free a slot: the socket waits for a slot.
         if let Next::Wait {
             read: false,
             write: false,
+            slot: true,
             ..
         } = pump(&mut socket, &mut client)
         {

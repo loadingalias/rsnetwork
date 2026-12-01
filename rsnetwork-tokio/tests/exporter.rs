@@ -93,7 +93,7 @@ fn both_ends_of_each_tls_connection_derive_the_same_material_and_tcp_has_none() 
             let (tcp, _) = listener.accept().await.unwrap();
             let budget = support::budget();
             let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &budget).unwrap();
-            let mut stream = rsnetwork_tokio::tls::Stream::new(core, tcp, support::pool(&budget)).unwrap();
+            let mut stream = rsnetwork_tokio::tls::Stream::new(core, tcp, support::pools(&budget)).unwrap();
             stream.handshake().await.unwrap();
             let derived = material(|output| stream.export(LABEL, CONTEXT, output));
             done.await.unwrap();
@@ -109,7 +109,7 @@ fn both_ends_of_each_tls_connection_derive_the_same_material_and_tcp_has_none() 
             &budget,
         )
         .unwrap();
-        let mut stream = rsnetwork_tokio::tls::Stream::new(core, tcp, support::pool(&budget)).unwrap();
+        let mut stream = rsnetwork_tokio::tls::Stream::new(core, tcp, support::pools(&budget)).unwrap();
         stream.handshake().await.unwrap();
         let derived = material(|output| stream.export(LABEL, CONTEXT, output));
         derived_tx.send(()).unwrap();

@@ -157,10 +157,10 @@ fn a_close_drains_the_request_in_flight_refuses_the_one_that_the_handler_did_not
         };
         let make = move || {
             events.send(Event::Started).unwrap();
-            let budget = support::budget();
-            Ok((support::core_server(Transport::Plain), support::pool(&budget)))
+            Ok(support::core_server(Transport::Plain))
         };
-        let server = Server::serve(listener, NonZeroUsize::new(4).unwrap(), make, handler);
+        let pools = support::pools(&support::budget());
+        let server = Server::serve(listener, NonZeroUsize::new(4).unwrap(), pools, make, handler);
         // Two pipelined requests on one connection, and a connection with no request.
         let pipelined = thread::spawn(move || {
             let mut socket = TcpStream::connect(address).unwrap();
@@ -289,7 +289,7 @@ fn the_linger_discards_late_bytes_and_ends_at_the_end_of_input_its_bytes_or_its_
             };
             let core = server::Http::plain(limits, Clock.domain(), &support::budget()).unwrap();
             let mut server =
-                rsnetwork_tokio::server::Http::new(core, stream, support::pool(&support::budget())).unwrap();
+                rsnetwork_tokio::server::Http::new(core, stream, support::pools(&support::budget())).unwrap();
             let mut exchange = server.request().await.unwrap().expect("a request");
             let started = Instant::now();
             // The server does not read the body, which is longer than the drain.

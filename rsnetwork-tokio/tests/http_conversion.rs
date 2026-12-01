@@ -10,7 +10,7 @@ use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::{Lease, Pool};
+use rsnetwork::buffer::Lease;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::http::{Adapter, Body, Response};
 use rsnetwork::server::Http;
@@ -20,8 +20,8 @@ use rsnetwork_tokio::server::Server;
 use support::{HEAD, PATIENCE, Transport, on_each_runtime};
 use tokio::sync::Notify;
 
-fn connection(make: fn(Transport) -> Http) -> (Http, Pool) {
-    (make(Transport::Plain), support::pool(&support::budget()))
+fn connection(make: fn(Transport) -> Http) -> Http {
+    make(Transport::Plain)
 }
 
 #[test]
@@ -31,6 +31,7 @@ fn http_conversion_streams_the_request_body_and_trailers_after_the_handler_retur
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_server)),
             Adapter::new(HEAD, &support::budget()),
             |request| async move {
@@ -99,6 +100,7 @@ fn http_conversion_delivers_the_peer_reset_code_to_the_request_handler() {
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_h2_server)),
             Adapter::new(HEAD, &support::budget()),
             move |request| {
@@ -171,6 +173,7 @@ fn http_conversion_exposes_a_reset_after_the_prefix_instead_of_clean_eof() {
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_h2_server)),
             Adapter::new(HEAD, &support::budget()),
             move |request| {
@@ -201,6 +204,7 @@ fn http_conversion_finishes_empty_http2_responses_and_preserves_the_head_length(
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_h2_server)),
             Adapter::new(HEAD, &support::budget()),
             |request| async move {
@@ -259,6 +263,7 @@ fn http_conversion_delivers_trailers_on_a_body_with_zero_bytes() {
             let server = Server::serve_http(
                 listener,
                 NonZeroUsize::MIN,
+                support::pools(&support::budget()),
                 move || {
                     Ok(connection(if version == Version::HTTP_2 {
                         support::core_h2_server
@@ -315,6 +320,7 @@ fn http_conversion_refuses_a_reset_before_empty_http2_headers_can_finish_the_str
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_h2_server)),
             Adapter::new(HEAD, &support::budget()),
             |_| async {
@@ -340,6 +346,7 @@ fn http_conversion_sends_a_fixed_length_http1_body_and_serves_the_next_head_requ
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_server)),
             Adapter::new(HEAD, &support::budget()),
             |request| async move {
@@ -396,6 +403,7 @@ fn http_conversion_keeps_a_fixed_length_http1_response_partial_when_its_source_r
         let server = Server::serve_http(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_server)),
             Adapter::new(HEAD, &support::budget()),
             move |_| {

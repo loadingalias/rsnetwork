@@ -74,7 +74,7 @@ fn until_close(listener: tokio::net::TcpListener) {
         .unwrap();
         let (inbound, outbound) = queues();
         let connection = Connection::new(tls, inbound, outbound, Some(Clock.domain())).unwrap();
-        let mut socket = Socket::new(connection, stream, support::pool(&budget)).unwrap();
+        let mut socket = Socket::new(connection, stream, support::pools(&budget)).unwrap();
         // A proxy can cut or reset the stream, so the end of this server is not checked here.
         let _released = socket
             .until(|connection, now| {
@@ -426,7 +426,7 @@ fn lookup_and_connect_share_the_work_budget_with_the_ensuing_http_exchange() {
             .await
             .unwrap();
         assert_eq!((op.remaining(), op.occupied()), (0, 0));
-        let mut http = Http1::new(support::core_client(Transport::Plain), socket, support::pool(&mem)).unwrap();
+        let mut http = Http1::new(support::core_client(Transport::Plain), socket, support::pools(&mem)).unwrap();
         http.send(&get(), &op).await.unwrap();
         assert_eq!(http.response().await.unwrap().status().code(), 200);
         let mut data = WriteLoan::new(Vec::with_capacity(2));

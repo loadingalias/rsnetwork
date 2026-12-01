@@ -10,6 +10,8 @@
 //! - [`server::Server`] accepts connections, drives each one in a task of its own, and runs the
 //!   handler once for each request: on HTTP/2 in a task for each stream. Its close stops the
 //!   accepts, drains each connection, and joins each task.
+//! - [`Pools`] give the receive regions of each connection, and the regions that TLS seals its
+//!   records into: one pool for each thread, which the connections that the thread drives share.
 //! - [`Blocking`] admits blocking jobs, for example host lookups, under a bound, before they go to
 //!   the blocking pool of Tokio, which has no bound of its own.
 //! - [`Socket`] is the step of each call: a connection of the core, its socket, and the [`Clock`].
@@ -27,7 +29,7 @@
 //! use core::time::Duration;
 //!
 //! use rsnetwork::body::Collect;
-//! use rsnetwork::buffer::{Lease, Pool, WriteLoan};
+//! use rsnetwork::buffer::{Lease, WriteLoan};
 //! use rsnetwork::capacity::Budget;
 //! use rsnetwork::client::{self, Request};
 //! use rsnetwork::drive::TurnLimits;
@@ -35,8 +37,8 @@
 //! use rsnetwork::h2;
 //! use rsnetwork::server::{self, Cleartext, Linger, Response};
 //! use rsnetwork::value::{Authority, Method, Status, Target};
-//! use rsnetwork_tokio::Clock;
 //! use rsnetwork_tokio::server::Server;
+//! use rsnetwork_tokio::{Clock, Pools};
 //!
 //! let head = h1::Limits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 };
 //! let body = BodyLimits {
@@ -56,25 +58,22 @@
 //! let cleartext = Cleartext::Http1;
 //! let server_limits = server::Limits { head, h2, body, turn, queue, head_timeout, linger, cleartext };
 //! let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
-//! // Each socket has 4 receive regions of 16 KiB, charged to the budget.
+//! // Each thread has 16 receive regions of 16 KiB, charged to the budget at its first use.
 //! let slot = Layout::array::<u8>(16 * 1024)?;
-//! let pool = {
-//!     let budget = budget.clone();
-//!     move || Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot)
-//! };
+//! let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
 //! let ok = Status::new(200)?;
 //!
 //! let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 //! runtime.block_on(async {
 //!     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
 //!     let address = listener.local_addr()?;
-//!     // Each accepted connection gets a server of the core and its receive regions.
+//!     // Each accepted connection gets a server of the core.
 //!     let make = {
-//!         let (budget, pool) = (budget.clone(), pool.clone());
-//!         move || Ok((server::Http::plain(server_limits, Clock.domain(), &budget)?, pool()?))
+//!         let budget = budget.clone();
+//!         move || server::Http::plain(server_limits, Clock.domain(), &budget)
 //!     };
 //!     let connections = NonZeroUsize::new(1024).expect("not zero");
-//!     let server = Server::serve(listener, connections, make, move |mut exchange| async move {
+//!     let server = Server::serve(listener, connections, pools.clone(), make, move |mut exchange| async move {
 //!         let hello = Response { status: ok, fields: &[], length: Some(5) };
 //!         exchange.respond(&hello).await?;
 //!         exchange.write(&Lease::from(&b"hello"[..])).await?;
@@ -83,7 +82,7 @@
 //!
 //!     let core = client::Http1::plain(client::Limits { head, h2, body, turn, queue }, Clock.domain(), &budget)?;
 //!     let stream = tokio::net::TcpStream::connect(address).await?;
-//!     let mut client = rsnetwork_tokio::client::Http1::new(core, stream, pool()?)?;
+//!     let mut client = rsnetwork_tokio::client::Http1::new(core, stream, pools)?;
 //!     let request = Request {
 //!         method: Method::GET,
 //!         target: Target::new(b"/hello")?,
@@ -113,6 +112,7 @@
 
 mod blocking;
 pub mod client;
+mod pools;
 pub mod server;
 mod shared;
 mod socket;
@@ -127,6 +127,7 @@ use rsnetwork::drive::{Error, Kind};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 
 pub use blocking::Blocking;
+pub use pools::Pools;
 pub use socket::Socket;
 
 /// The identifier of the domain of [`Clock`].

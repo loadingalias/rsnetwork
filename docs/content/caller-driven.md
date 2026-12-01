@@ -179,7 +179,7 @@ To run a connection over the socket:
 | `Next` | Next action |
 | --- | --- |
 | `Now` | Call the connection again, and pump again: bytes moved, or the connection has more work |
-| `Wait { read, write, deadline }` | Wait in your poller until the socket can read (`read`) or write (`write`), or until `deadline`. With neither, no event of the socket can help: the connection waits for capacity, for example for your code to drop the views of received bytes, or for a free slot of the pool. Call it again after that, for example after the pump of another socket of the pool |
+| `Wait { read, write, slot, deadline }` | Wait in your poller until the socket can read (`read`) or write (`write`), until a slot returns to the pool (`slot`), or until `deadline`. For `slot`, `pool.arm(&waker)` wakes `waker` at the next return of a slot, also from another thread. With none of the three, no event of the socket or the pool can help: the connection waits for capacity, for example for your code to drop the views of received bytes. Call it again after that |
 | `Released` | The connection can drop: close the socket |
 
 Register `tcp.socket()` with your poller. Do not read or write it yourself.
@@ -209,7 +209,8 @@ writes the output first. Release capacity, and pump again.
 
 The sockets of one loop share one pool. A slot comes back when the last view of its bytes drops.
 A read that gives no byte gives back the rest of its slot, so an idle connection holds no slot.
-When each slot is in use, the pump gives `Wait` with neither `read` nor `write`.
+When each slot is in use, the pump gives `Wait` with `slot`, and the connection holds no slot
+while it waits.
 
 | Connection | Where a read goes |
 | --- | --- |

@@ -4,12 +4,12 @@
 use std::io;
 
 use rsnetwork::body::{Part, Read};
-use rsnetwork::buffer::{BufferMut, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::tls::{Closure, ExportError, Negotiated, Stream as Core};
 use tokio::net::TcpStream;
 
-use crate::{Clock, Socket, Step, queued};
+use crate::{Clock, Pools, Socket, Step, queued};
 
 /// The refusal of a call after the stream ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the stream ended");
@@ -26,14 +26,11 @@ pub struct Stream {
 
 impl Stream {
     /// Binds `stream`, a TLS stream of the core made with [`Clock::domain`], to `tcp`, a
-    /// connected TCP socket. `pool` gives its receive regions: charge it to the budget of the
-    /// stream. The stream decrypts in place in a slot of at least
-    /// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes, and it allocates a region of
-    /// its own for each receive while the slots are smaller. Refuses with the error of the socket,
-    /// as [`Socket::new`] does.
-    pub fn new(stream: Core, tcp: TcpStream, pool: Pool) -> io::Result<Self> {
+    /// connected TCP socket. `pools` give the regions that the stream decrypts its records in, and
+    /// seals its records into. Refuses with the error of the socket, as [`Socket::new`] does.
+    pub fn new(stream: Core, tcp: TcpStream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
-            socket: Socket::new(stream, tcp, pool)?,
+            socket: Socket::new(stream, tcp, pools)?,
         })
     }
 

@@ -401,6 +401,7 @@ fn a_full_pool_holds_back_the_read_and_loses_no_byte() {
         Next::Wait {
             read: false,
             write: false,
+            slot: true,
             ..
         }
     ));

@@ -20,7 +20,7 @@ use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::{Lease, Pool};
+use rsnetwork::buffer::Lease;
 use rsnetwork::drive::Kind;
 use rsnetwork::http::{Adapter, HeaderMap, StatusCode};
 use rsnetwork::server::Http;
@@ -32,8 +32,8 @@ use support::{HEAD, PATIENCE, Transport, on_each_runtime};
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
 
-fn connection(make: fn(Transport) -> Http) -> (Http, Pool) {
-    (make(Transport::Plain), support::pool(&support::budget()))
+fn connection(make: fn(Transport) -> Http) -> Http {
+    make(Transport::Plain)
 }
 
 async fn deadline(request: Request, next: Next) -> Response {
@@ -90,6 +90,7 @@ fn tower_serves_response_bytes_and_trailers_after_the_router_returns() {
         let server = Server::serve_tower(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_server)),
             Adapter::new(HEAD, &support::budget()),
             app,
@@ -142,6 +143,7 @@ fn tower_echoes_http2_request_data_and_trailers_and_contains_a_handler_panic() {
         let server = Server::serve_tower(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_h2_server)),
             Adapter::new(HEAD, &support::budget()),
             app,
@@ -222,6 +224,7 @@ fn tower_delivers_a_peer_reset_to_the_axum_handler_after_its_first_frame() {
         let server = Server::serve_tower(
             listener,
             NonZeroUsize::MIN,
+            support::pools(&support::budget()),
             || Ok(connection(support::core_h2_server)),
             Adapter::new(HEAD, &support::budget()),
             app,

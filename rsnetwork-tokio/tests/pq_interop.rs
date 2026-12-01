@@ -103,7 +103,7 @@ async fn connect(
     let config = support::client_with(&[b"http/1.1"], profile);
     let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &memory)?;
     let tcp = TcpStream::connect(address).await.unwrap();
-    let mut stream = Stream::new(core, tcp, support::pool(&memory)).unwrap();
+    let mut stream = Stream::new(core, tcp, support::pools(&memory)).unwrap();
     let facts = stream.handshake().await?;
     assert_eq!(facts.peer.unwrap().authentication, Authentication::EcdsaP256);
     let result = (facts.group, facts.classical_selection, facts.handshake);
@@ -172,7 +172,7 @@ fn openssl_selects_classical_from_a_hybrid_offer_and_retries_for_the_missing_hyb
                 .unwrap();
             let memory = support::budget();
             let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &memory).unwrap();
-            let mut stream = Stream::new(core, tcp, support::pool(&memory)).unwrap();
+            let mut stream = Stream::new(core, tcp, support::pools(&memory)).unwrap();
             let facts = stream.handshake().await.unwrap();
             assert_eq!(
                 (facts.group, facts.classical_selection, facts.handshake),

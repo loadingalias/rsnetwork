@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
-use rsnetwork::buffer::{BufferMut, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::client::{Http1 as Core, Http2 as Core2, Request, ResponseDeadline};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Io as _;
@@ -18,7 +18,7 @@ use rsnetwork::value::Field;
 use tokio::net::TcpStream;
 
 use crate::shared::{Shared, Waits};
-use crate::{Clock, Socket, Step, queued};
+use crate::{Clock, Pools, Socket, Step, queued};
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
@@ -37,13 +37,11 @@ pub struct Http1 {
 
 impl Http1 {
     /// Binds `client`, a client of the core made with [`Clock::domain`], to `stream`, a TCP
-    /// socket connected to the server. `pool` gives the receive regions over TCP: charge it to
-    /// the budget of the client. Over TLS, slots of at least
-    /// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes are the regions that TLS
-    /// decrypts in place. Refuses with the error of the socket, as [`Socket::new`] does.
-    pub fn new(client: Core, stream: TcpStream, pool: Pool) -> io::Result<Self> {
+    /// socket connected to the server. `pools` give the receive regions, and the regions that TLS
+    /// seals its records into. Refuses with the error of the socket, as [`Socket::new`] does.
+    pub fn new(client: Core, stream: TcpStream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
-            socket: Socket::new(client, stream, pool)?,
+            socket: Socket::new(client, stream, pools)?,
         })
     }
 
@@ -178,13 +176,11 @@ pub struct Http2 {
 
 impl Http2 {
     /// Binds `client`, a client of the core made with [`Clock::domain`], to `stream`, a TCP
-    /// socket connected to the server. `pool` gives the receive regions over TCP: charge it to
-    /// the budget of the client. Over TLS, slots of at least
-    /// [`RECORD_BYTES_MAX`](rsnetwork::tls::RECORD_BYTES_MAX) bytes are the regions that TLS
-    /// decrypts in place. Refuses with the error of the socket, as [`Socket::new`] does.
-    pub fn new(client: Core2, stream: TcpStream, pool: Pool) -> io::Result<Self> {
+    /// socket connected to the server. `pools` give the receive regions, and the regions that TLS
+    /// seals its records into. Refuses with the error of the socket, as [`Socket::new`] does.
+    pub fn new(client: Core2, stream: TcpStream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
-            shared: Arc::new(Shared::new(Socket::new(client, stream, pool)?)),
+            shared: Arc::new(Shared::new(Socket::new(client, stream, pools)?)),
         })
     }
 

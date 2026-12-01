@@ -45,7 +45,7 @@ use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 
 use rsnetwork::body::Collect;
-use rsnetwork::buffer::{Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::TurnLimits;
@@ -53,8 +53,8 @@ use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::value::{Authority, Method, Status, Target};
-use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::server::Server;
+use rsnetwork_tokio::{Clock, Pools};
 
 let head = h1::Limits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 };
 let body = BodyLimits {
@@ -74,26 +74,23 @@ let h2 = h2::Limits { settings: h2_settings, work: 64 * 1024, encoder_table_byte
 let cleartext = Cleartext::Http1;
 let server_limits = server::Limits { head, h2, body, turn, queue, head_timeout, linger, cleartext };
 let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
-// Each socket has 4 receive regions of 16 KiB, charged to the budget.
+// Each thread has 16 receive regions of 16 KiB, charged to the budget at its first use.
 let slot = Layout::array::<u8>(16 * 1024)?;
-let pool = {
-    let budget = budget.clone();
-    move || Pool::new(&budget, NonZeroU32::new(4).expect("not zero"), slot)
-};
+let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
 let ok = Status::new(200)?;
 
 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 runtime.block_on(async {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    // Each accepted connection gets a server of the core and its receive regions.
+    // Each accepted connection gets a server of the core.
     let make = {
-        let (budget, pool) = (budget.clone(), pool.clone());
-        move || Ok((server::Http::plain(server_limits, Clock.domain(), &budget)?, pool()?))
+        let budget = budget.clone();
+        move || server::Http::plain(server_limits, Clock.domain(), &budget)
     };
     let connections = NonZeroUsize::new(1024).expect("not zero");
     // The handler runs once for each request, with its exchange.
-    let server = Server::serve(listener, connections, make, move |mut exchange| async move {
+    let server = Server::serve(listener, connections, pools.clone(), make, move |mut exchange| async move {
         let hello = Response { status: ok, fields: &[], length: Some(5) };
         exchange.respond(&hello).await?;
         exchange.write(&Lease::from(&b"hello"[..])).await?;
@@ -102,7 +99,7 @@ runtime.block_on(async {
 
     let core = client::Http1::plain(client::Limits { head, h2, body, turn, queue }, Clock.domain(), &budget)?;
     let stream = tokio::net::TcpStream::connect(address).await?;
-    let mut client = rsnetwork_tokio::client::Http1::new(core, stream, pool()?)?;
+    let mut client = rsnetwork_tokio::client::Http1::new(core, stream, pools.clone())?;
     let request = Request {
         method: Method::GET,
         target: Target::new(b"/hello")?,
@@ -126,16 +123,42 @@ runtime.block_on(async {
 ```
 
 Over TLS, make the core connection with `client::Http1::tls` or `server::Http::tls`. The rest
-does not change. Give each TLS connection a pool with slots of at least `tls::RECORD_BYTES_MAX`
-(16 645 bytes): TLS decrypts each record in place in a slot. With smaller slots, the connection
-allocates an input region for each receive. Each connection of the Tokio binding has its own pool,
-which it keeps while it is idle. See
-[input regions from the pool of the host](tls.md#input-regions-from-the-pool-of-the-host).
+does not change. Give the pools slots of at least `tls::RECORD_BYTES_MAX` (16 645 bytes), as in
+[receive regions](#receive-regions).
+
+## Receive regions
+
+`Pools::new(&budget, slots, slot)` gives the receive regions of the connections, and the regions
+that TLS seals its records into. Give one `Pools` to the connections that share a budget, for
+example the `Server` and its clients. `new` makes no pool:
+
+- Each thread that drives a connection makes its own pool of `slots` slots of `slot` at its first
+  use, and charges it to `budget`. A multi-thread runtime of 8 workers can thus charge 8 pools.
+  The pool of a thread drops when the `Pools` and each of its clones drop, or when the thread
+  exits.
+- A call takes the slots of the pool of its current thread, with no lock. A slot comes back to its
+  pool when the last view of its bytes drops, on any thread.
+- A read that gives no byte gives back its slot, so an idle connection holds no slot.
+- Over TLS, a connection decrypts each record in place in a slot, and seals its records into
+  slots, so a steady exchange allocates nothing. A slot smaller than `tls::RECORD_BYTES_MAX` cannot
+  hold a record: the connection then allocates a region of its own for each receive. See
+  [input regions from the pool of the host](tls.md#input-regions-from-the-pool-of-the-host).
+- When each slot of its thread is in use, a connection that waits for bytes waits until a slot
+  returns, and loses no byte. It holds no slot while it waits. The calls that wait take the
+  returned slots in their order.
+
+The views that your code keeps also keep their slots. A task that keeps the views of each slot of
+its thread and then waits for more bytes waits until its deadline. Copy the bytes with `read_into`
+or `collect`, drop the views sooner, or give the pools more slots.
+
+To size `slots`, count the slots that the connections of one thread hold at one time: a slot for
+each read whose bytes your code keeps, and a slot for each TLS connection that holds part of a
+record.
 
 ## The calls
 
 `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` each bind one connection of the
-core to one Tokio `TcpStream`, with `new(connection, stream, pool)`. `new` sets `TCP_NODELAY`, and
+core to one Tokio `TcpStream`, with `new(connection, stream, pools)`. `new` sets `TCP_NODELAY`, and
 refuses with the `io::Error` of the socket. An exchange is the handle of one stream: a request and
 its response. Each call has the rules of its call in the core, and awaits what the core call says
 to wait for:
@@ -193,7 +216,7 @@ use rsnetwork::message::ResponseHead;
 
 let core = client::Http2::plain(client::Limits { head, h2, body, turn, queue }, Clock.domain(), &budget)?;
 let stream = tokio::net::TcpStream::connect(address).await?;
-let client = rsnetwork_tokio::client::Http2::new(core, stream, pool()?)?;
+let client = rsnetwork_tokio::client::Http2::new(core, stream, pools)?;
 let mut tasks = tokio::task::JoinSet::new();
 for target in [&b"/a"[..], b"/b"] {
     let request = Request {
@@ -241,15 +264,15 @@ over TLS: an idle body, a cancel, a deadline, backpressure, and the close of the
 
 ## A server and its tasks
 
-`Server::serve(listener, connections_max, make, handler)` accepts the connections of a Tokio
-`TcpListener` and serves each one in a task of the runtime of the caller. Call it in a task of
-that runtime.
+`Server::serve(listener, connections_max, pools, make, handler)` accepts the connections of a
+Tokio `TcpListener` and serves each one in a task of the runtime of the caller. Call it in a task
+of that runtime.
 
 - At most `connections_max` connections run at a time. Another connection waits in the backlog of
   the listener.
-- For each accepted socket, `make` gives a server of the core, made with `Clock.domain()`, and the
-  pool of its receive regions. A refusal of `make` drops that connection, and `Report::refused`
-  counts it.
+- For each accepted socket, `make` gives a server of the core, made with `Clock.domain()`. Each
+  connection takes its receive regions from `pools`. A refusal of `make` drops that connection,
+  and `Report::refused` counts it.
 - `handler` runs once for each request, with its `server::Exchange`. On HTTP/1.1, it runs in the
   task of its connection, one request at a time. On HTTP/2, each request gets a handler task of its
   own, at most `SETTINGS_MAX_CONCURRENT_STREAMS` for each connection, because a stream keeps its
@@ -319,6 +342,8 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 | Kind | Reason | Recovery |
 | --- | --- | --- |
 | `Overload` | `the connection waits for capacity: drop the views of its received bytes, and call again` | The connection waits for capacity that no event of the socket gives back. Drop the views of received bytes, for example the parts of a body, and call again |
+| `Overload` | `the budget cannot charge the pool of this thread` or `the allocator refused the pool of this thread` | The thread could not make its pool at its first use. Release capacity, and call again |
+| `Misuse` | `the slot layout of the pools makes no pool` | Give `Pools::new` a slot with a size other than zero |
 | `Overload` | `each place for a blocking job is in use` | Retry the job later, or give `Blocking` more places |
 | `Unsupported` | `no Tokio runtime is active` | Run the job on the application's Tokio runtime |
 | `Misuse` | `the connection ended: make a new client`, `the connection ended`, or `the stream ended` | The connection or the stream ended before the call gave its value. Make a new one |
@@ -331,7 +356,8 @@ See [errors](errors.md) for each kind.
 `rsnetwork_tokio::Socket` is the step of each call: a connection of the core, its socket, and the
 clock. `socket.until(call)` calls `call(&mut connection, now)` until it gives a value. After each
 call that gives `None`, it moves the bytes with the rules of `host::Tcp`, and waits until the
-socket can read or write what the connection waits for, or until its next deadline. Each turn that
+socket can read or write what the connection waits for, until a slot returns to the pool of its
+thread, or until its next deadline. Each turn that
 does not wait takes from the cooperative budget of the task, so a busy connection lets the other
 tasks of its thread run. Use it to drive a `host::Connection` of your own engine: call
 `connection.drive(now)` in `call`. `socket.close()` closes the socket and gives the output that did

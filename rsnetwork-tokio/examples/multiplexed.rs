@@ -17,7 +17,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use rsnetwork::body::{Body, Collect, Outcome, Part, Read};
-use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Error, Kind, TurnLimits};
@@ -30,9 +30,9 @@ use rsnetwork::tls::{
     Resumption, ServerConfig, ServerOptions,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
-use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::client::Http2;
 use rsnetwork_tokio::server::{Exchange, Report, Server};
+use rsnetwork_tokio::{Clock, Pools};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -93,8 +93,10 @@ const TLS: tls::Limits = tls::Limits {
     turn: TURN,
 };
 
-/// A TLS connection lends its own input region, so one small receive region is enough.
-const SLOT: Layout = Layout::new::<[u8; 1024]>();
+/// The slots of each thread: a TLS connection decrypts each record in place in a slot, and seals
+/// its records into slots.
+const SLOTS: NonZeroU32 = NonZeroU32::new(16).expect("not zero");
+const SLOT: Layout = Layout::new::<[u8; tls::RECORD_BYTES_MAX]>();
 
 /// The deadline of each exchange but `/late`, and of the close of the server.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -447,15 +449,11 @@ fn serve(listener: TcpListener, signals: &Arc<Signals>) -> Result<Server> {
         },
         cleartext: Cleartext::Http2,
     };
-    let make = move || {
-        Ok((
-            server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget)?,
-            pool(&budget)?,
-        ))
-    };
+    let pools = pools(&budget);
+    let make = move || server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget);
     let signals = Arc::clone(signals);
     let handler = move |exchange| handle(exchange, Arc::clone(&signals));
-    Ok(Server::serve(listener, CONNECTIONS, make, handler))
+    Ok(Server::serve(listener, CONNECTIONS, pools, make, handler))
 }
 
 /// Serves one request on its route.
@@ -551,7 +549,7 @@ async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http2> {
     };
     let core = client::Http2::tls(&config, NAME, (limits, TLS), Clock.domain(), &budget)?;
     let stream = TcpStream::connect(address).await?;
-    Ok(Http2::new(core, stream, pool(&budget)?)?)
+    Ok(Http2::new(core, stream, pools(&budget))?)
 }
 
 /// A GET request for `target` on `server.test`.
@@ -587,8 +585,8 @@ fn budget() -> Result<Budget> {
     Ok(Budget::new(NonZeroU64::new(1 << 24).ok_or("zero budget")?))
 }
 
-fn pool(budget: &Budget) -> core::result::Result<Pool, Error> {
-    Ok(Pool::new(budget, NonZeroU32::MIN, SLOT)?)
+fn pools(budget: &Budget) -> Pools {
+    Pools::new(budget, SLOTS, SLOT)
 }
 
 fn check(holds: bool, what: &str) -> Result<()> {
