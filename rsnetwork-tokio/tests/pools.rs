@@ -138,6 +138,9 @@ fn a_steady_tls_exchange_allocates_nothing_on_either_runtime() {
         let (mut client, mut server) = connected(&pools).await;
         let (query, answer) = (Lease::from(&QUERY[..]), Lease::from(&ANSWER[..]));
         let mut buffer = Vec::with_capacity(4096);
+        // Tokio makes its list of deferred wakes at the first one, for example when the binding
+        // spends the cooperative budget of the task. A yield pays for it before the count.
+        tokio::task::yield_now().await;
         let before = allocations();
         for _ in 0..200 {
             client.write(&query).await.unwrap();
