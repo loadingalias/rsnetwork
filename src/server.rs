@@ -974,7 +974,11 @@ impl Io for Http {
                 Protocol::H2(_, h2) => h2.busy(),
                 Protocol::Pending => false,
             };
-            if busy {
+            // A reset before the TLS handshake completed is a failure. The connection closes here,
+            // so the TLS layer, which fails an end of input there, is not driven again.
+            if !self.secure {
+                self.fail(crate::drive::HANDSHAKE_RESET);
+            } else if busy {
                 self.fail(error);
             } else if unsent {
                 // The output of a connection that ended did not go.

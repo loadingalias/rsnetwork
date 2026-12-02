@@ -1685,12 +1685,12 @@ impl<E: Engine> Tls<E> {
         }
         if input_ended && !partial && !self.inbound.ended() {
             if handshaking {
-                let reason = if inbound.is_reset() {
-                    "the transport reset before the TLS handshake completed"
+                let error = if inbound.is_reset() {
+                    crate::drive::HANDSHAKE_RESET
                 } else {
-                    "the transport ended before the TLS handshake completed"
+                    Error::new(Kind::Partial, "the transport ended before the TLS handshake completed")
                 };
-                return Err(Error::new(Kind::Partial, reason).into());
+                return Err(error.into());
             }
             if inbound.is_reset() {
                 self.closure = Some(Closure::Reset);

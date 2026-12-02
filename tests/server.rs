@@ -862,6 +862,39 @@ fn over_tls_a_client_that_selects_another_protocol_ends_the_server() {
     assert_matches!(server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Unsupported);
 }
 
+/// A client that refuses the certificate of the server and drops resets the connection with no
+/// alert (N131). The handshake did not complete, so the server ends with the failure of a reset
+/// as with the failure of an end of input, each with its reason, and not cleanly.
+#[test]
+fn over_tls_a_reset_or_an_end_before_the_handshake_completed_ends_the_server_with_its_failure() {
+    for (reset, reason) in [
+        (true, "the transport reset before the TLS handshake completed"),
+        (false, "the transport ended before the TLS handshake completed"),
+    ] {
+        let mut client = tls_client(&[b"http/1.1"]);
+        let mut server = tls(&[b"http/1.1"]);
+        assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
+        // The ClientHello reaches the server, which answers with its flight.
+        while let Some(output) = client.output(&mut own_regions()) {
+            give(&mut server, output.region.bytes());
+            client.ack(output.id, output.region.initialized()).unwrap();
+        }
+        assert!(server.request(at(0)).unwrap().is_none());
+        assert!(!take(&mut server).is_empty(), "the server sent its flight");
+        if reset {
+            server.reset();
+        } else {
+            server.end_input();
+        }
+        let _ended = server.request(at(0));
+        assert_matches!(
+            server.release(),
+            Some(Closed { result: Err(error), .. }) if (error.kind(), error.reason()) == (Kind::Partial, reason),
+            "reset: {reset}"
+        );
+    }
+}
+
 /// Response trailers wait for a place in a full output queue (N214). The test holds the
 /// acknowledgements, so the queue stays full. Each chunk of a body takes three entries (its size
 /// line, its data, and its CRLF) and the trailer section one, so a queue of 15 entries is full

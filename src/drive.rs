@@ -751,6 +751,10 @@ pub(crate) const TRANSPORT_FAILED: Error = Error::new(
     "the transport failed: the connection sends no more bytes",
 );
 
+/// The end of a connection whose transport reset before its TLS handshake completed.
+pub(crate) const HANDSHAKE_RESET: Error =
+    Error::new(Kind::Partial, "the transport reset before the TLS handshake completed");
+
 /// The kind of an [`Error`]. Each kind has its own recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

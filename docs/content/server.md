@@ -316,6 +316,11 @@ Call `reset()` when the socket reports a reset, or a write fails: no byte comes 
   `Kind::Partial`.
 - `release()` gives `Closed` at once, with no linger. `outstanding()` reports the output that did
   not go.
+- A reset before the TLS handshake completed is a failure: `Closed::result` is `Kind::Partial`,
+  "the transport reset before the TLS handshake completed", as an end of input there gives its own
+  reason. A client that refuses the certificate of the server and then drops its connection
+  resets it with no alert, so the server sees this end. A client that closes sends its alert, and
+  the server ends with `Kind::Trust`.
 - Your handler can still read the request bytes that arrived, and then the outcome of each body.
   A body that did not end is `Outcome::Reset(None)`, never `Truncated` or complete. Each response
   call then refuses.
