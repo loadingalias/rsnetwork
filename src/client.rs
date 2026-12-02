@@ -251,8 +251,10 @@ impl Http1 {
         self.writable()?;
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
-        engine.send(outbound, data)?;
-        self.pump(now).map(drop)
+        let sent = engine.send(outbound, data);
+        // A refusal of a full queue is a wait, so the call drives also after it.
+        self.waits(now)?;
+        sent
     }
 
     /// Ends the request body. Refuses as [`h1::Client::finish`] does.
@@ -261,8 +263,10 @@ impl Http1 {
         self.writable()?;
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
-        engine.finish(outbound)?;
-        self.pump(now).map(drop)
+        let finished = engine.finish(outbound);
+        // A refusal of a full queue is a wait, so the call drives also after it.
+        self.waits(now)?;
+        finished
     }
 
     /// Ends the chunked request body with `trailers`. Gives `false` while the output queue is
@@ -274,11 +278,11 @@ impl Http1 {
         self.live(now)?;
         self.writable()?;
         self.expire(now)?;
-        if self.link.engine().1.free() == 0 {
-            return Ok(false);
-        }
-        let Ok(region) = self.heads.acquire() else {
-            return Ok(false);
+        let region = (self.link.engine().1.free() > 0)
+            .then(|| self.heads.acquire().ok())
+            .flatten();
+        let Some(region) = region else {
+            return self.waits(now).map(|()| false);
         };
         let (engine, outbound) = self.link.engine();
         // The queue has a place, so a refusal is final: the section is larger than the region.
@@ -389,6 +393,14 @@ impl Http1 {
     #[cfg(feature = "tls")]
     pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), tls::ExportError> {
         self.link.export(label, context, output)
+    }
+
+    /// Drives the connection one time before a call gives a wait. Only the calls drive the
+    /// client, so a call that waits with no drive leaves received bytes unread, for example the
+    /// flight of the server before the end of the TLS handshake. The output that the call waits
+    /// for then never goes, and the wait of the host never ends.
+    fn waits(&mut self, now: Instant) -> Result<(), Error> {
+        self.pump(now).map(drop)
     }
 
     /// Refuses a call after the end of the client, and a time on another clock.

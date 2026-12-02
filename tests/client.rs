@@ -293,7 +293,9 @@ impl Pair {
                 }
             });
             let to_server = self.to_server.pop_front().map(|bytes| {
-                each!(&mut self.server, connection => give(connection, &bytes));
+                if let Err(rest) = each!(&mut self.server, connection => give(connection, &bytes)) {
+                    self.to_server.push_front(rest);
+                }
             });
             if to_client.is_none() && to_server.is_none() {
                 return;
@@ -362,8 +364,9 @@ fn give_client(client: &mut Http1, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
     }
 }
 
-/// Gives `bytes` to the server, as the client gives them.
-fn give<E: Engine>(to: &mut Connection<E>, mut bytes: &[u8]) {
+/// Gives `bytes` to the server, as the client gives them. Gives back the bytes that the server
+/// cannot take now, when its input queue is full.
+fn give<E: Engine>(to: &mut Connection<E>, mut bytes: &[u8]) -> Result<(), Vec<u8>> {
     while !bytes.is_empty() {
         match to.region(&mut own_regions()).unwrap() {
             Some(region) => {
@@ -374,16 +377,17 @@ fn give<E: Engine>(to: &mut Connection<E>, mut bytes: &[u8]) {
             }
             None => {
                 let region = Lease::from(bytes.to_vec());
-                to.receive(Received {
-                    region,
-                    endpoint: ENDPOINT,
-                    capacity: 1 << 20,
-                })
-                .unwrap();
-                return;
+                return to
+                    .receive(Received {
+                        region,
+                        endpoint: ENDPOINT,
+                        capacity: 1 << 20,
+                    })
+                    .map_err(|received| received.region.bytes().to_vec());
             }
         }
     }
+    Ok(())
 }
 
 /// The response head of the request in flight. As a binding does, the transport moves the bytes
@@ -881,4 +885,65 @@ fn a_complete_early_response_ends_its_idle_timer_while_the_upload_continues() {
         client.ack(output.id, output.region.initialized()).unwrap();
     }
     assert_matches!(client.wait(), Wait::Until { deadline: None, .. });
+}
+
+/// Gives `false` for a call that refuses because the output queue is full: it waits.
+fn queued(result: Result<(), rsnetwork::drive::Error>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) if error.kind() == Kind::Overload => false,
+        Err(error) => panic!("the call refused: {error}"),
+    }
+}
+
+/// Calls `call` until it gives `true`, with a turn of the transport after each wait, as a binding
+/// does.
+fn until(pair: &mut Pair, mut call: impl FnMut(&mut Http1) -> bool) {
+    for _ in 0..16 {
+        if call(&mut pair.client) {
+            return;
+        }
+        pair.transport();
+    }
+    panic!("the call still waits after 16 turns of the transport");
+}
+
+#[test]
+fn a_request_written_before_the_tls_handshake_goes_when_its_calls_go_on() {
+    // Only the calls drive a client. Before the end of the handshake, the flight of the server
+    // waits in the input until a call reads it, so a call that waits for the output must drive.
+    // 20 parts fill the output queue of 16 places with each framing.
+    const PARTS: u64 = 20;
+    let deadline = Deadline::at(at(1_000));
+    let part = Lease::from(vec![b'u'; 4096]);
+    let trailers = [Field::new(b"x-trailer", b"done").unwrap()];
+    for transport in [Transport::Plain, Transport::Tls] {
+        for length in [None, Some(PARTS * 4096)] {
+            // The server answers with a head and keeps its response open, so it reads each byte of
+            // the upload.
+            let open = Reply {
+                framing: Framing::Length(4),
+                parts: Vec::new(),
+                finish: false,
+            };
+            let mut pair = Pair::new(transport, vec![open]);
+            let post = Request {
+                method: Method::POST,
+                length,
+                ..get()
+            };
+            assert!(pair.client.send(&post, deadline, at(0)).unwrap());
+            for _ in 0..PARTS {
+                until(&mut pair, |client| queued(client.write(&part, at(0))));
+            }
+            match length {
+                None => until(&mut pair, |client| {
+                    client.finish_with_trailers(&trailers, at(0)).unwrap()
+                }),
+                Some(_) => until(&mut pair, |client| queued(client.finish(at(0)))),
+            }
+            let head = head(&mut pair, at(1));
+            assert_eq!(head.status().code(), 200, "{transport:?} {length:?}");
+        }
+    }
 }

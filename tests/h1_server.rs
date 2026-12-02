@@ -386,8 +386,9 @@ fn after_a_refusal_the_error_response_is_the_last_output() {
 
 /// A request with `Expect: 100-continue` waits for `100 Continue` before it sends its body. The
 /// engine reads no body byte until the application accepts the body, which sends the 100. A
-/// final response before the 100 closes the connection, because the client may send its body
-/// or not (RFC 9110, section 10.1.1).
+/// final response before the 100 refuses the body: the body ends `Cancelled`, so its reader does
+/// not wait for bytes that the client does not send, and the connection closes, because the
+/// client may send its body or not (RFC 9110, section 10.1.1).
 #[test]
 fn a_body_that_expects_100_waits_for_the_application() {
     let expecting = b"PUT /up HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n";
@@ -405,10 +406,35 @@ fn a_body_that_expects_100_waits_for_the_application() {
     host.receive(expecting);
     host.drive();
     host.respond(417, &[], Framing::Length(0), b"");
-    assert_eq!(host.drive(), (Vec::new(), Progress::Terminal(Ok(()))));
+    assert_eq!(host.drive(), (vec![Seen::Cancelled], Progress::Terminal(Ok(()))));
     assert_eq!(
         host.sent(),
         b"HTTP/1.1 417 \r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+    );
+
+    // A streamed response, for example an echo that responds before it reads: the body ends at
+    // the next drive, and the engine reads none of the bytes that the client still sends.
+    let mut host = Host::new(BODY);
+    host.receive(expecting);
+    host.drive();
+    let head = Backing::from(Vec::with_capacity(256));
+    host.server
+        .respond(
+            &mut host.outbound,
+            Status::new(200).unwrap(),
+            &[],
+            Framing::Chunked,
+            head,
+        )
+        .unwrap();
+    assert_eq!(host.drive(), (vec![Seen::Cancelled], WAIT));
+    host.receive(b"ok");
+    assert_eq!(host.drive(), (Vec::new(), WAIT));
+    host.server.finish(&mut host.outbound).unwrap();
+    assert_eq!(host.drive(), (Vec::new(), Progress::Terminal(Ok(()))));
+    assert_eq!(
+        host.sent(),
+        b"HTTP/1.1 200 \r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
     );
 }
 

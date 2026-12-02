@@ -14,7 +14,7 @@ use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
-use rsnetwork::body::{Outcome, Read};
+use rsnetwork::body::{Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client;
@@ -656,6 +656,29 @@ fn a_request_that_waits_for_100_continue_gets_it_at_the_first_read_of_its_body()
     assert_matches!(
         server.read_into(stream, at(0), &mut region).unwrap(),
         Read::Done(Outcome::Complete(_))
+    );
+}
+
+#[test]
+fn a_response_before_the_100_refuses_the_body_and_its_read_ends_cancelled() {
+    // RFC 9110, section 10.1.1: with no 100, the client need not send the body, so a reader that
+    // waited for it would wait for ever, and the response with it.
+    let mut server = plain();
+    give(
+        &mut server,
+        b"POST /echo HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\nexpect: 100-continue\r\n\r\n",
+    );
+    let (stream, _) = server.request(at(0)).unwrap().expect("a request");
+    let streamed = Response {
+        status: Status::new(200).unwrap(),
+        fields: &[],
+        length: None,
+    };
+    assert!(server.respond(stream, &streamed, at(0)).unwrap());
+    assert_matches!(server.next(stream, at(0)).unwrap(), Some(Part::End(Outcome::Cancelled)));
+    assert_eq!(
+        take(&mut server),
+        b"HTTP/1.1 200 \r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n"
     );
 }
 

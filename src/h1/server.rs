@@ -570,7 +570,9 @@ impl Server {
     /// after the response, and `keep-alive` when an HTTP/1.0 connection persists. It closes when
     /// the request does not let the connection persist, when the response has close framing or a
     /// `close` option, and when the request has unread body bytes that the drain cannot read: a
-    /// body that waits for 100, or more bytes than [`BodyLimits::drain_bytes`].
+    /// body that waits for 100, or more bytes than [`BodyLimits::drain_bytes`]. A response to a
+    /// body that waits for 100 refuses that body: the next drive ends it
+    /// [`Outcome::Cancelled`], and the engine reads none of its bytes.
     pub fn respond(
         &mut self,
         outbound: &mut Outbound,
@@ -635,6 +637,9 @@ impl Server {
             framing => framing,
         };
         push_head(outbound, head, status, fields, written, connection)?;
+        // A final response before the 100 refuses the body, so the client does not send it (RFC
+        // 9110, section 10.1.1). The body ends `Cancelled`, so its reader sees its end.
+        self.cancelled |= self.request.expect && matches!(self.read, ReadState::Body(_));
         self.close = close;
         self.writer.open(if no_body { Framing::Length(0) } else { framing });
         self.write = Write::Body;

@@ -186,9 +186,12 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `received`, `receive`, `region`, `output`, `ack`, `end_input`, `advance`, `outstanding` | The transport calls, as on a [host connection](caller-driven.md) |
 
 The request head is a `message::RequestHead`: see [message heads](#message-heads). On HTTP/1.1,
-the first body read accepts the body: a request that waits for `100 Continue` gets it then. When
-you respond and do not read the body, the server reads and discards it, up to `drain_bytes`, or
-the connection closes after the response. On HTTP/2, a stream whose handler you close before the
+the first body read accepts the body: a request that waits for `100 Continue` gets it then. A
+response before that read refuses such a body, because the client then need not send it: a later
+read gives `Part::End(Outcome::Cancelled)`, and the connection closes after the response. To send
+a response while you read the body, for example an echo, read the first part, and then respond.
+When you respond and do not read the body, the server reads and discards it, up to `drain_bytes`,
+or the connection closes after the response. On HTTP/2, a stream whose handler you close before the
 end of its request body gets `RST_STREAM` with `NO_ERROR` after the response (RFC 9113, section
 8.1), and no body drains.
 
