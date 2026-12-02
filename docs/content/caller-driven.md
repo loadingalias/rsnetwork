@@ -189,6 +189,10 @@ To run a connection over the socket:
 
 Register `tcp.socket()` with your poller. Do not read or write it yourself.
 
+[Stream on the caller-driven host](caller-driven-streaming-example.md) is a complete program on
+`host::Tcp` over TLS: a trust failure, partial I/O, backpressure, a cancel, a deadline, and the
+shutdown of the server.
+
 ### What a pump does
 
 A pump reads one time when the connection waits for input or lingers, and then writes each output

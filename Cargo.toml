@@ -75,6 +75,13 @@ rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main" }
 name = "caller_driven"
 test = true
 
+# Streaming on the caller-driven host over `host::Tcp`. `test = true` makes `cargo xtask test` run
+# its cases.
+[[example]]
+name = "streaming"
+test = true
+required-features = ["tcp", "tls", "os-entropy"]
+
 # The endpoint of the HTTP/1.1 interop runs with independent peers on the caller-driven host
 # (`tests/h1/run.sh`).
 [[example]]
