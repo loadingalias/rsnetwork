@@ -33,7 +33,7 @@ fn serve_echo(
 ```
 
 Create the adapter with `Adapter::new(limits.head, &budget)`. Call `server.close(deadline).await` to drain and join the server.
-A handler that keeps its request body, as this echo does, gets the body also from a client that waits for `100 Continue`, for example a curl upload of unknown length. Before the response head, the mount accepts each body that the handler still holds: in its response, or in a task that reads it later. A handler that drops the body unread refuses it: the client gets no `100`, and sends no body. [100 Continue](server.md#100-continue)
+A handler that keeps its request body, as this echo does, gets the body also from a client that waits for `100 Continue`, for example a curl upload of unknown length. Before the response head, the mount accepts each body that the handler still holds, for example in its response. A handler that drops the body unread refuses it: the client gets no `100`, and sends no body. [100 Continue](server.md#100-continue)
 Return `()` for an empty response, `Some(lease)` for one region, or implement `rsnetwork::http::Body` for a producer.
 Its `next` method yields a native `Part`. Only `Part::End(Outcome::Complete(...))` finishes a response.
 A handler can read the original reset code from its incoming body. A failed outgoing body cancels its own exchange. [Body outcomes](body.md#outcomes)

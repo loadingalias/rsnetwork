@@ -440,7 +440,10 @@ impl Http {
         }
         // An accepted body gets its 100 before its final head.
         let exchange = &self.h2().exchanges[index];
-        if matches!(exchange.stage, Stage::Given) && !exchange.ended && !self.h2_continue(index)? {
+        // A stream that the server resets, or whose handler closed it, asks for no body.
+        let asks =
+            matches!(exchange.stage, Stage::Given) && !exchange.ended && !exchange.closed && exchange.reset.is_none();
+        if asks && !self.h2_continue(index)? {
             return Ok(Settled::Full);
         }
         // The frame that ends a finished response goes after its last chunk.

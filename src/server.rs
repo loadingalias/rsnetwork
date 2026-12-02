@@ -434,9 +434,10 @@ impl Http {
     /// response head before either refuses such a body on HTTP/1.1, so accept first when you
     /// respond before you read, for example to echo the body. After the head, it sends nothing.
     ///
-    /// Gives `false` when the output queue has no room for the `100`: wait as
-    /// [`wait`](Self::wait) says, and accept again. Refuses with [`Kind::Misuse`] when the stream
-    /// is not open.
+    /// On HTTP/1.1, gives `false` when the output queue has no room for the `100`: wait as
+    /// [`wait`](Self::wait) says, and accept again. On HTTP/2, it gives `true`, and the `100` goes
+    /// at the next drive with room, before the final head. Refuses with [`Kind::Misuse`] when the
+    /// stream is not open.
     pub fn accept(&mut self, stream: Stream, now: Instant) -> Result<bool, Error> {
         self.writable(now)?;
         match self.link.engine_ref() {
