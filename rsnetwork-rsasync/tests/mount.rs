@@ -1,59 +1,59 @@
-//! The HTTP-typed handler and the Tower service on the local server of the rsasync binding (N124):
-//! each streams the request body and its trailers back on the worker of its connection, and a
-//! reset of the peer ends the request body as interrupted.
+//! The HTTP-typed handler and the Tower service on the servers of the rsasync binding (N124 on the
+//! local workers, N109 on the movable pool): each streams the request body and its trailers back
+//! on a worker of the runtime, and a reset of the peer ends the request body as interrupted.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
-#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#![cfg(all(
+    feature = "tower",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 // The proxy of the support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 
 #[expect(
     dead_code,
-    reason = "these cases need only the limits, the runtime, and the clients of the support"
+    unused_macros,
+    reason = "these cases need only the limits, the runtime, and the clients of the support, and each one builds the server of its mode"
 )]
 mod support;
 
 use core::future::{Ready, ready};
+use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::task::{Context, Poll};
-use std::sync::mpsc;
-use std::thread;
+use core::time::Duration;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, ThreadId};
 
-use rsasync::runtime::{Handle, Runtime};
+use rsasync::runtime::Runtime;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::Lease;
-use rsnetwork::drive::Error;
-use rsnetwork::http::{Adapter, Body as _, Request, Response};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::http::{Adapter, Body, Request, Response};
+use rsnetwork::server::Http as Core;
 use rsnetwork::tower::{RequestBody, Service};
 use rsnetwork::value::{Field, Method, Target};
-use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::client::Http1;
-use rsnetwork_rsasync::local::server::{Server, TowerReader};
+use rsnetwork_rsasync::server::{Report, TowerReader};
+use rsnetwork_rsasync::{Clock, Tcp};
 use support::{HEAD, PATIENCE, Transport};
 
-/// A runtime with one local worker for the server, and its handle.
-fn runtime() -> (Runtime, Handle) {
-    let runtime = Runtime::builder()
-        .local_workers(1)
-        .receive_buffers(Some(support::receive_buffers()))
-        .build()
-        .unwrap();
-    let handle = runtime.handle().unwrap();
-    (runtime, handle)
+/// The server of the core of each connection.
+fn make() -> Result<Core, Error> {
+    Ok(support::core_server(Transport::Plain))
 }
 
-/// Sends a chunked body with a trailer to `server`, and checks that each byte and the trailer
-/// come back.
-fn echo(runtime: &Runtime, server: Server) {
+fn adapter() -> Adapter {
+    Adapter::new(HEAD, &support::budget())
+}
+
+/// Sends a chunked body with a trailer to the server at `address`, from the root of `runtime`, and
+/// checks that each byte and the trailer come back.
+fn echo(runtime: &Runtime, address: SocketAddr) {
     runtime
         .block_on(async {
-            let mut client = Http1::new(
-                support::core_client(Transport::Plain),
-                support::connect(server.local_addr()).await,
-                support::pools(),
-            )
-            .unwrap();
+            let mut client = support::local::client(Transport::Plain, address).await;
             let head = rsnetwork::client::Request {
                 method: Method::new(b"POST").unwrap(),
                 target: Target::new(b"/echo").unwrap(),
@@ -82,91 +82,62 @@ fn echo(runtime: &Runtime, server: Server) {
             }
             assert_eq!(data, b"after the handler");
             client.close().await.unwrap();
-            let report = server.close(Clock.deadline(PATIENCE)).await;
-            assert_eq!((report.accepted, report.failed), (1, 0));
         })
         .unwrap_or_else(|_| panic!("the client ended"));
 }
 
-#[test]
-fn a_mounted_http_handler_streams_the_request_body_and_its_trailers_back_on_a_local_worker() {
-    let (runtime, mut handle) = runtime();
-    let (seen, sightings) = mpsc::channel();
-    let serve = Server::serve_http(
-        &mut handle,
-        "127.0.0.1:0".parse().unwrap(),
-        NonZeroUsize::MIN,
-        support::pools(),
-        || Ok(support::core_server(Transport::Plain)),
-        Adapter::new(HEAD, &support::budget()),
-        move |request: Request<_>| {
-            seen.send(thread::current().id()).unwrap();
-            async move { Ok(Response::new(request.into_body())) }
-        },
-    );
-    let server = runtime.block_on(serve).unwrap().unwrap();
-    echo(&runtime, server);
+/// Checks the report of the close of a server of [`echo`]: one connection, which did not fail.
+fn served_one(report: Report) {
+    assert_eq!((report.accepted, report.failed), (1, 0));
+}
+
+/// Checks that the handler ran on a worker: not on the thread of the client.
+fn on_a_worker(sightings: &Receiver<ThreadId>) {
     let worker = sightings.recv_timeout(PATIENCE).unwrap();
     assert_ne!(
         worker,
         thread::current().id(),
         "the handler ran on the thread of the client"
     );
-    drop(runtime.shutdown());
 }
 
-#[test]
-fn a_reset_ends_the_request_body_of_a_mounted_handler_as_interrupted() {
-    let (runtime, mut handle) = runtime();
-    let (ends, ended) = mpsc::channel();
-    let serve = Server::serve_http(
-        &mut handle,
-        "127.0.0.1:0".parse().unwrap(),
-        NonZeroUsize::MIN,
-        support::pools(),
-        || Ok(support::core_server(Transport::Plain)),
-        Adapter::new(HEAD, &support::budget()),
-        move |request: Request<rsnetwork_rsasync::local::server::Incoming>| {
-            let ends = ends.clone();
-            async move {
-                let mut body = request.into_body();
-                let end = loop {
-                    match body.next().await {
-                        Ok(Part::Data(_)) => {}
-                        Ok(Part::End(outcome)) => break Ok(outcome),
-                        Err(error) => break Err(error.kind()),
-                    }
-                };
-                ends.send(end).unwrap();
-                Ok(Response::new(()))
-            }
-        },
-    );
-    let server = runtime.block_on(serve).unwrap().unwrap();
-    // The client sends a part of a chunked body, and then resets the connection.
-    let mut socket = std::net::TcpStream::connect(server.local_addr()).unwrap();
+/// Sends a part of a chunked body to the server at `address`, and then resets the connection.
+fn reset_mid_body(address: SocketAddr) {
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
     std::io::Write::write_all(
         &mut socket,
         b"POST / HTTP/1.1\r\nhost: server.test\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
     )
     .unwrap();
-    thread::sleep(core::time::Duration::from_millis(50));
-    socket.set_linger(Some(core::time::Duration::ZERO)).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    socket.set_linger(Some(Duration::ZERO)).unwrap();
     drop(socket);
+}
+
+/// Reads `body` to its end, and sends the outcome to `ends`.
+async fn read_to_end(mut body: impl Body, ends: Sender<Result<Outcome, Kind>>) {
+    let end = loop {
+        match body.next().await {
+            Ok(Part::Data(_)) => {}
+            Ok(Part::End(outcome)) => break Ok(outcome),
+            Err(error) => break Err(error.kind()),
+        }
+    };
+    ends.send(end).unwrap();
+}
+
+/// Checks that the body of [`reset_mid_body`] ended as reset.
+fn ended_as_reset(ended: &Receiver<Result<Outcome, Kind>>) {
     let end = ended.recv_timeout(PATIENCE).unwrap();
     assert!(matches!(end, Ok(Outcome::Reset(_))), "the body ended {end:?}");
-    runtime
-        .block_on(server.close(Clock.deadline(PATIENCE)))
-        .unwrap_or_else(|_| panic!("the close ended"));
-    drop(runtime.shutdown());
 }
 
 /// A Tower service of no runtime, which gives the request body back as the response body.
 #[derive(Clone, Debug)]
 struct Echo;
 
-impl Service<Request<RequestBody<TowerReader>>> for Echo {
-    type Response = Response<RequestBody<TowerReader>>;
+impl<S: Tcp> Service<Request<RequestBody<TowerReader<S>>>> for Echo {
+    type Response = Response<RequestBody<TowerReader<S>>>;
     type Error = Error;
     type Future = Ready<Result<Self::Response, Error>>;
 
@@ -174,24 +145,141 @@ impl Service<Request<RequestBody<TowerReader>>> for Echo {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, request: Request<RequestBody<TowerReader>>) -> Self::Future {
+    fn call(&mut self, request: Request<RequestBody<TowerReader<S>>>) -> Self::Future {
         ready(Ok(Response::new(request.into_body())))
     }
 }
 
-#[test]
-fn a_runtime_independent_tower_service_streams_its_native_body_back_on_a_local_worker() {
-    let (runtime, mut handle) = runtime();
-    let serve = Server::serve_tower(
-        &mut handle,
-        "127.0.0.1:0".parse().unwrap(),
-        NonZeroUsize::MIN,
-        support::pools(),
-        || Ok(support::core_server(Transport::Plain)),
-        Adapter::new(HEAD, &support::budget()),
-        Echo,
-    );
-    let server = runtime.block_on(serve).unwrap().unwrap();
-    echo(&runtime, server);
-    drop(runtime.shutdown());
+mod local {
+    use rsnetwork_rsasync::local::Server;
+    use rsnetwork_rsasync::server::Incoming;
+
+    use super::*;
+
+    /// A server on the local worker of `runtime`, which `serve` makes with the handle of the
+    /// runtime and a loopback address.
+    fn server<F>(runtime: &Runtime, serve: impl FnOnce(rsasync::runtime::Handle, SocketAddr) -> F) -> Server
+    where
+        F: Future<Output = Result<Server, rsasync::runtime::GroupError>>,
+    {
+        let handle = runtime.handle().unwrap();
+        runtime
+            .block_on(serve(handle, "127.0.0.1:0".parse().unwrap()))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_mounted_http_handler_streams_the_request_body_and_its_trailers_back_on_a_worker() {
+        let runtime = support::local::runtime();
+        let (seen, sightings) = mpsc::channel();
+        let server = server(&runtime, |mut handle, address| async move {
+            let handler = move |request: Request<Incoming<support::local::Tcp>>| {
+                seen.send(thread::current().id()).unwrap();
+                async move { Ok(Response::new(request.into_body())) }
+            };
+            let pools = support::pools();
+            Server::serve_http(&mut handle, address, NonZeroUsize::MIN, pools, make, adapter(), handler).await
+        });
+        echo(&runtime, server.local_addr());
+        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        on_a_worker(&sightings);
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_reset_ends_the_request_body_of_a_mounted_handler_as_interrupted() {
+        let runtime = support::local::runtime();
+        let (ends, ended) = mpsc::channel();
+        let server = server(&runtime, |mut handle, address| async move {
+            let handler = move |request: Request<Incoming<support::local::Tcp>>| {
+                let ends = ends.clone();
+                async move {
+                    read_to_end(request.into_body(), ends).await;
+                    Ok(Response::new(()))
+                }
+            };
+            let pools = support::pools();
+            Server::serve_http(&mut handle, address, NonZeroUsize::MIN, pools, make, adapter(), handler).await
+        });
+        reset_mid_body(server.local_addr());
+        ended_as_reset(&ended);
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_runtime_independent_tower_service_streams_its_native_body_back_on_a_worker() {
+        let runtime = support::local::runtime();
+        let server = server(&runtime, |mut handle, address| async move {
+            let pools = support::pools();
+            Server::serve_tower(&mut handle, address, NonZeroUsize::MIN, pools, make, adapter(), Echo).await
+        });
+        echo(&runtime, server.local_addr());
+        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        drop(runtime.shutdown());
+    }
+}
+
+mod movable {
+    use rsnetwork_rsasync::movable::Server;
+    use rsnetwork_rsasync::server::Incoming;
+
+    use super::*;
+
+    /// A server on the movable pool of `runtime`, which `serve` makes with a loopback listener.
+    fn server(runtime: &Runtime, serve: impl FnOnce(support::movable::Listener) -> Result<Server, Error>) -> Server {
+        runtime
+            .block_on(async { serve(support::movable::listener().await.0).unwrap() })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_mounted_http_handler_streams_the_request_body_and_its_trailers_back_on_a_worker() {
+        let runtime = support::movable::runtime();
+        let (seen, sightings) = mpsc::channel();
+        let server = server(&runtime, |listener| {
+            let handler = move |request: Request<Incoming<support::movable::Tcp>>| {
+                seen.send(thread::current().id()).unwrap();
+                async move { Ok(Response::new(request.into_body())) }
+            };
+            let pools = support::pools();
+            Server::serve_http(listener, NonZeroUsize::MIN, pools, make, adapter(), handler)
+        });
+        echo(&runtime, server.local_addr());
+        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        on_a_worker(&sightings);
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_reset_ends_the_request_body_of_a_mounted_handler_as_interrupted() {
+        let runtime = support::movable::runtime();
+        let (ends, ended) = mpsc::channel();
+        let server = server(&runtime, |listener| {
+            let handler = move |request: Request<Incoming<support::movable::Tcp>>| {
+                let ends = ends.clone();
+                async move {
+                    read_to_end(request.into_body(), ends).await;
+                    Ok(Response::new(()))
+                }
+            };
+            Server::serve_http(listener, NonZeroUsize::MIN, support::pools(), make, adapter(), handler)
+        });
+        reset_mid_body(server.local_addr());
+        ended_as_reset(&ended);
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_runtime_independent_tower_service_streams_its_native_body_back_on_a_worker() {
+        let runtime = support::movable::runtime();
+        let server = server(&runtime, |listener| {
+            Server::serve_tower(listener, NonZeroUsize::MIN, support::pools(), make, adapter(), Echo)
+        });
+        echo(&runtime, server.local_addr());
+        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        drop(runtime.shutdown());
+    }
 }

@@ -1,23 +1,293 @@
-//! The thread-per-core binding: the connections of the core on the local workers of an rsasync
-//! runtime.
+//! The thread-per-core server: one listener on each local worker of an rsasync runtime.
 //!
-//! Each connection lives on the worker that made its stream, for its whole life: the stream and
-//! the futures of its calls are not `Send`, so the compiler keeps them there. A handler can hold
-//! `!Send` state, such as an `Rc`.
-//!
-//! - [`client::Http1`], [`server::Http`], and [`tls::Stream`] are the connections of the core on
-//!   a TCP stream of the worker. Each call awaits the progress that it needs, so a body read moves
-//!   its own bytes: no task and no second object to poll.
-//! - [`server::Server`] binds one listener on each worker, in one reuse-port group, and serves
-//!   each connection in a task of its worker. Its close stops the accepts, drains each
-//!   connection, and joins each task.
-//! - [`Socket`] is the step of each call: a connection of the core, its stream, and the
-//!   [`Clock`](crate::Clock). It drives each vocabulary of the core.
+//! A connection on an [`rsasync::local::TcpStream`] lives on the worker that made its stream, for
+//! its whole life: the stream and the futures of its calls are not `Send`, so the compiler keeps
+//! them there. A handler can hold `!Send` state, such as an `Rc`.
 
-pub mod client;
-pub mod server;
-mod shared;
-mod socket;
-pub mod tls;
+use core::future::poll_fn;
+use core::mem::DropGuard;
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::task::Poll;
+use std::io;
+use std::rc::Rc;
+use std::sync::Arc;
 
-pub use socket::Socket;
+use rsasync::driver::TcpOptions;
+use rsasync::local::{TcpListener, TcpStream};
+use rsasync::runtime::{GroupError, Handle, WorkerId};
+use rsasync::task::{CancelHandle, JoinHandle, Outcome as TaskOutcome, spawn_local};
+use rsnetwork::drive::Error;
+use rsnetwork::host::Pools;
+use rsnetwork::server::Http as Core;
+use rsnetwork::time::Deadline;
+
+use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topology};
+
+/// A server on the local workers of a runtime: one listener on each worker, in one reuse-port
+/// group. Each worker accepts its connections, drives each one in a task of its own, and runs
+/// the handler once for each request in that task. So a connection, and each future of its
+/// handler, stays on the worker that accepted it, and a handler can hold `!Send` state.
+///
+/// The server owns each task that it spawns: the accept task of each worker, and one task for
+/// each connection, at most `connections_max` at a time on each worker.
+/// [`close`](Self::close) stops the accepts, drains each connection, and joins each task. A
+/// server that drops before its close cancels each task, and each connection resets.
+#[derive(Debug)]
+pub struct Server {
+    local_addr: SocketAddr,
+    topology: Topology,
+    tasks: Vec<JoinHandle<Counts>>,
+    signal: Arc<Signal>,
+}
+
+impl Server {
+    /// Binds one listener on each local worker of the runtime of `handle`, at `address`, and
+    /// serves the connections of each one on its worker, at most `connections_max` at a time on
+    /// each worker. A connection over that waits in the backlog of its listener.
+    ///
+    /// For each accepted stream, `make` gives a server of the core, made with
+    /// [`Clock::domain`](crate::Clock::domain). Each connection seals its TLS records into slots
+    /// of `pools`. Then `handler` serves each request on its [`Exchange`], on the worker of the
+    /// connection, and the connection drives the rest of its delivery after the exchange drops.
+    /// Each worker has its own copy of `make` and of `handler`.
+    ///
+    /// Refuses with the [`GroupError`] of the bind: each listener that bound closed before the
+    /// error.
+    pub async fn serve<M, H, F>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        connections_max: NonZeroUsize,
+        pools: Pools,
+        make: M,
+        handler: H,
+    ) -> Result<Self, GroupError>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), Error>> + 'static,
+    {
+        let signal = Arc::new(Signal::new(handle.workers()));
+        let serve = {
+            let signal = Arc::clone(&signal);
+            move |worker: WorkerId, listener: TcpListener| {
+                accept(
+                    listener,
+                    connections_max,
+                    (pools.clone(), make.clone()),
+                    handler.clone(),
+                    (Arc::clone(&signal), worker.index() as usize),
+                )
+            }
+        };
+        let group = handle.tcp_group(address, TcpOptions::default(), serve).await?;
+        Ok(Self {
+            local_addr: group.local_addr(),
+            topology: Topology::ListenerGroup {
+                workers: handle.workers(),
+            },
+            tasks: group.into_tasks(),
+            signal,
+        })
+    }
+
+    /// Serves an `http`-typed handler with the task and close rules of [`Server::serve`]: each
+    /// request runs `handler` on the worker of its connection, and the response loop of
+    /// [`Adapter::respond`](rsnetwork::http::Adapter::respond) sends its response. A handler can
+    /// return its request body, an empty body, a region, or its own streaming
+    /// [`Body`](rsnetwork::http::Body), which can hold `!Send` state.
+    ///
+    /// Refuses as [`Server::serve`] does.
+    #[cfg(feature = "http")]
+    pub async fn serve_http<M, H, F, B>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        connections_max: NonZeroUsize,
+        pools: Pools,
+        make: M,
+        adapter: rsnetwork::http::Adapter,
+        handler: H,
+    ) -> Result<Self, GroupError>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        H: Fn(rsnetwork::http::Request<server::Incoming<TcpStream>>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<rsnetwork::http::Response<B>, Error>> + 'static,
+        B: rsnetwork::http::Body + 'static,
+    {
+        let handler = move |exchange| server::mount_http(&adapter, &handler, exchange);
+        Self::serve(handle, address, connections_max, pools, make, handler).await
+    }
+
+    /// Serves a Tower service with the task and close rules of [`Server::serve`]. Each exchange
+    /// polls the readiness of its own clone of the service on the worker of its connection, calls
+    /// it one time, and sends the response with the response loop of
+    /// [`Adapter::respond`](rsnetwork::http::Adapter::respond). The service and its response body
+    /// can hold `!Send` state.
+    ///
+    /// Refuses as [`Server::serve`] does.
+    #[cfg(feature = "tower")]
+    pub async fn serve_tower<M, T, B>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        connections_max: NonZeroUsize,
+        pools: Pools,
+        make: M,
+        adapter: rsnetwork::http::Adapter,
+        service: T,
+    ) -> Result<Self, GroupError>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        T: rsnetwork::tower::Service<
+                rsnetwork::http::Request<rsnetwork::tower::RequestBody<server::TowerReader<TcpStream>>>,
+                Response = rsnetwork::http::Response<B>,
+            > + Clone
+            + Send
+            + 'static,
+        B: rsnetwork::tower::Body + 'static,
+    {
+        let handler = move |exchange| server::mount_tower(&adapter, &service, exchange);
+        Self::serve(handle, address, connections_max, pools, make, handler).await
+    }
+
+    /// The address of each listener: with port 0, the port that the bind of worker 0 got.
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// How the server gives its connections to the workers.
+    pub const fn topology(&self) -> Topology {
+        self.topology
+    }
+
+    /// Closes the server: it stops the accepts, and each connection drains with `deadline`, as
+    /// [`Http::shutdown`] says. Then it joins each task. At `deadline`, each connection that did
+    /// not end drops with its handler, so it resets, and its task ends too. So when the close
+    /// returns, no task of the server holds its state. Gives what the server did.
+    pub async fn close(mut self, deadline: Deadline) -> Report {
+        self.signal.close(deadline);
+        let tasks = core::mem::take(&mut self.tasks);
+        // A close that drops before it returns cancels each task, as a drop of the server does:
+        // the drop of a join handle does not cancel its task.
+        let cancels: Vec<CancelHandle> = tasks.iter().map(JoinHandle::cancel_handle).collect();
+        let cancel = DropGuard::new(cancels, |cancels| cancels.iter().for_each(CancelHandle::cancel));
+        let mut counts = Counts::default();
+        for task in tasks {
+            match task.join().await {
+                TaskOutcome::Completed(worker) => counts.add(worker),
+                // A worker that stopped first, for example at the shutdown of the runtime, dropped
+                // its connections with their tasks.
+                _ => counts.failed = counts.failed.saturating_add(1),
+            }
+        }
+        // Each task ended: nothing to cancel.
+        drop(DropGuard::dismiss(cancel));
+        counts.report(self.topology)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // The accept task of each worker owns the tasks of its connections, so they end with it.
+        for task in &self.tasks {
+            task.cancel_handle().cancel();
+        }
+    }
+}
+
+/// What the accept task of a worker waits for.
+enum Event {
+    Accepted(io::Result<TcpStream>),
+    /// The accept did not run: the listener refused it.
+    Refused,
+    Close,
+}
+
+/// Accepts the connections of `listener` on this worker, the worker with the index `worker`,
+/// until the close, and then drains and joins them. It gives the close of `signal` to its
+/// connections. Gives the counts of the worker.
+async fn accept<M, H, F>(
+    mut listener: TcpListener,
+    connections_max: NonZeroUsize,
+    (pools, make): (Pools, M),
+    handler: H,
+    (signal, worker): (Arc<Signal>, usize),
+) -> Counts
+where
+    M: Fn() -> Result<Core, Error>,
+    H: Fn(Exchange<TcpStream>) -> F + Clone + 'static,
+    F: Future<Output = Result<(), Error>> + 'static,
+{
+    let Some(tally) = Tally::<TcpStream>::new(connections_max) else {
+        return Counts {
+            refused: 1,
+            ..Counts::default()
+        };
+    };
+    // A cancel of this task, as at the drop of the server, cancels the task of each connection.
+    let tally = DropGuard::new(Rc::new(tally), |tally| tally.cancel());
+    loop {
+        let event = {
+            let mut accepted = pin!(async {
+                match listener.accept() {
+                    Ok(accept) => match accept.await {
+                        Ok(accepted) => Event::Accepted(accepted.map(|(stream, _peer)| stream)),
+                        Err(_) => Event::Close,
+                    },
+                    Err(_) => Event::Refused,
+                }
+            });
+            poll_fn(|cx| {
+                if let Some(deadline) = signal.poll(worker, cx) {
+                    tally.close(deadline);
+                    return Poll::Ready(Event::Close);
+                }
+                if tally.full(cx) {
+                    return Poll::Pending;
+                }
+                accepted.as_mut().poll(cx)
+            })
+            .await
+        };
+        match event {
+            Event::Close => break,
+            Event::Refused | Event::Accepted(Err(_)) => tally.refused(),
+            Event::Accepted(Ok(stream)) => {
+                // A place that the connection does not take goes back at the drop of its ending,
+                // which counts the connection as refused: when `make`, the stream, or the spawn
+                // refuses.
+                let Some(ending) = Tally::reserve(&*tally) else {
+                    tally.refused();
+                    continue;
+                };
+                let place = ending.place();
+                let Some(connection) = make()
+                    .ok()
+                    .and_then(|server| Http::new(server, stream, pools.clone()).ok())
+                else {
+                    continue;
+                };
+                if let Ok(task) = spawn_local(server::run(connection, handler.clone(), ending)) {
+                    tally.started(place, task.cancel_handle());
+                }
+            }
+        }
+    }
+    // No more accepts: the listener closes. Each connection ends by the deadline of the close,
+    // after its handler. A listener that failed ends the accepts before the close, so the drain
+    // gives the close on when it comes.
+    if let Ok(close) = listener.close() {
+        let _closed = close.await;
+    }
+    poll_fn(|cx| {
+        if let Some(deadline) = signal.poll(worker, cx) {
+            tally.close(deadline);
+        }
+        if tally.drained(cx) {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await;
+    tally.counts()
+}

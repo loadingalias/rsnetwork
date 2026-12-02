@@ -1,17 +1,16 @@
-//! The TLS stream on a local worker: the calls of [`rsnetwork::tls::Stream`], each of which awaits
-//! the progress that it needs, for a protocol other than HTTP over TLS.
+//! The TLS stream: the calls of [`rsnetwork::tls::Stream`], each of which awaits the progress that
+//! it needs, for a protocol other than HTTP over TLS.
 
 use std::io;
 
-use rsasync::local::TcpStream;
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::tls::{Closure, ExportError, Negotiated, Stream as Core};
 
-use super::Socket;
-use crate::{Clock, Step, queued};
+use crate::tcp::Tcp;
+use crate::{Clock, Socket, Step, queued};
 
 /// The refusal of a call after the stream ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the stream ended");
@@ -22,22 +21,22 @@ const CUT: Error = Error::new(
     "the connection reset before the peer took each byte and `close_notify`",
 );
 
-/// One TLS stream on a TCP stream of the local worker of this thread: an encrypted, authenticated
-/// byte stream.
+/// One TLS stream on a TCP stream of rsasync: an encrypted, authenticated byte stream. With a
+/// movable stream, it is `Send` ([`Tcp`]).
 ///
 /// It has the calls of [`rsnetwork::tls::Stream`], with its rules. Each call awaits its own
 /// progress. A future that you drop changes nothing: the next call goes on from the state of the
 /// stream. A stream that drops before its close resets the connection.
 #[derive(Debug)]
-pub struct Stream {
-    socket: Socket<Core>,
+pub struct Stream<S: Tcp> {
+    socket: Socket<S, Core>,
 }
 
-impl Stream {
+impl<S: Tcp> Stream<S> {
     /// Binds `stream`, a TLS stream of the core made with [`Clock::domain`], to `tcp`, a
-    /// connected TCP stream of this worker. `pools` give the regions that the stream seals its
+    /// connected TCP stream: of the local worker of this thread, or movable. `pools` give the regions that the stream seals its
     /// records into. Refuses with the error of the stream, as [`Socket::new`] does.
-    pub fn new(stream: Core, tcp: TcpStream, pools: Pools) -> io::Result<Self> {
+    pub fn new(stream: Core, tcp: S, pools: Pools) -> io::Result<Self> {
         Ok(Self {
             socket: Socket::new(stream, tcp, pools)?,
         })

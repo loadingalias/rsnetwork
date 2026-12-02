@@ -12,8 +12,8 @@ This page is a first draft of the adapter guide. rsnetwork is in development and
 It has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
 [bind a TCP socket](caller-driven.md#bind-a-tcp-socket)), the package `rsnetwork-tokio` runs the
 connections on Tokio (see [run the engines on Tokio](tokio.md)), and the package
-`rsnetwork-rsasync` runs them on the local workers of rsasync (see
-[run the engines on rsasync local workers](rsasync.md)).
+`rsnetwork-rsasync` runs them on the local workers and the movable pool of rsasync (see
+[run the engines on rsasync](rsasync.md)).
 [Drive a connection from your own event loop](caller-driven.md) gives the connection calls and a
 complete example.
 
@@ -29,7 +29,7 @@ complete example.
 | `rsnetwork` with the optional `http` feature | Convert native heads and bodies to ecosystem types. [HTTP conversions](http-conversions.md) | `http`, `bytes`, and `itoa` |
 | `rsnetwork` with the optional `tower` feature | Run a service in the host's existing event loop. [Tower services](tower.md) | The `http` feature plus `tower-service` and `http-body` |
 | `rsnetwork-tokio` | The [Tokio binding](tokio.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on Tokio, a `Server` that owns its tasks, and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
-| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 client and server and the TLS stream on the local workers of rsasync, a `Server` with one listener on each worker, and blocking jobs on the blocking service of the runtime. Linux only | `rsnetwork`, and rsasync with `local`: no C |
+| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 client and server and the TLS stream on the local workers and on the movable pool of rsasync, a local `Server` with one listener on each worker, a movable `Server` with one listener, and blocking jobs on the blocking service of the runtime. Linux only | `rsnetwork`, and rsasync with `movable`: no C |
 
 A binding that needs a runtime is a package of its own, which depends on `rsnetwork` and on that
 runtime. `rsnetwork` never depends on a binding. Thus:

@@ -1,6 +1,6 @@
 //! The H1 conformance suite on the rsasync thread-per-core binding (N010 through N108). Each
 //! vector of `conformance` runs over a loopback TCP stream through
-//! `rsnetwork_rsasync::local::Socket`, in `Runtime::block_on`, with receive buffers of 64 KiB and of
+//! `rsnetwork_rsasync::Socket` on a local stream, in `Runtime::block_on`, with receive buffers of 64 KiB and of
 //! one byte. Each outcome must be one that its RFC permits, and the outcome and the bytes of the
 //! whole input in memory.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
@@ -31,7 +31,7 @@ use rsnetwork::drive::Kind;
 use rsnetwork::host::{Connection, Engine, Io as _, Pools};
 use rsnetwork::time::ClockDomain;
 use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::Socket;
+use rsnetwork_rsasync::Socket;
 
 /// The longest wait for bytes of the peer to arrive. A run that needs more makes no progress.
 const ARRIVAL: Duration = Duration::from_secs(10);

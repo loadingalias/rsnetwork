@@ -37,7 +37,7 @@ Return `()` for an empty response, `Some(lease)` for one region, or implement `r
 Its `next` method yields a native `Part`. Only `Part::End(Outcome::Complete(...))` finishes a response.
 A handler can read the original reset code from its incoming body. A failed outgoing body cancels its own exchange. [Body outcomes](body.md#outcomes)
 
-On the local workers of rsasync, enable `http` on `rsnetwork-rsasync`, and call `local::server::Server::serve_http(&mut handle, address, connections_max, pools, make, adapter, handler)`. The handler runs on the worker of its connection, so it and its body can hold `!Send` state. [rsasync server](rsasync.md#mount-an-http-typed-handler-or-a-tower-service)
+On rsasync, enable `http` on `rsnetwork-rsasync`. On the local workers, call `local::Server::serve_http(&mut handle, address, connections_max, pools, make, adapter, handler)`: the handler runs on the worker of its connection, so it and its body can hold `!Send` state. On the movable pool, call `movable::Server::serve_http(listener, connections_max, pools, make, adapter, handler)`: the handler, its future, and its body must be `Send`. [rsasync server](rsasync.md#mount-an-http-typed-handler-or-a-tower-service)
 
 Each binding sends the response with one loop of the core, `Adapter::respond(&mut exchange, response)`. A binding of your own implements `rsnetwork::http::Respond` for its exchange: the calls `head`, `respond`, `respond_streaming`, `write`, `finish`, and `finish_with_trailers`, and `yield_now`, which lets the other work of the host run between two regions.
 The adapter checks the body outcome before it sends a zero-length response, a response to HEAD, or status 204 or 304.

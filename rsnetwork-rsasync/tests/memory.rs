@@ -10,6 +10,7 @@
 
 #[expect(
     dead_code,
+    unused_macros,
     reason = "the memory case needs only the limits and the server of the support"
 )]
 mod support;
@@ -28,7 +29,8 @@ use std::time::Instant;
 use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
 use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::server::{Exchange, Server};
+use rsnetwork_rsasync::local::Server;
+use rsnetwork_rsasync::server::Exchange;
 use support::{PATIENCE, Transport, ok};
 
 /// The bytes that the process allocated, and the bytes that it freed.
@@ -123,7 +125,7 @@ fn a_server_keeps_no_memory_of_the_connections_that_ended() {
     let serve_ok = async move {
         let address = "127.0.0.1:0".parse().unwrap();
         let make = || Ok(support::core_server(Transport::Plain));
-        let handler = |mut exchange: Exchange| async move {
+        let handler = |mut exchange: Exchange<rsasync::local::TcpStream>| async move {
             exchange.respond(&ok(Some(2))).await?;
             exchange.write(&Lease::from(&b"ok"[..])).await?;
             exchange.finish().await

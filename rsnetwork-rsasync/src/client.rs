@@ -1,9 +1,8 @@
-//! The client on a local worker: the calls of [`rsnetwork::client::Http1`], each of which awaits
-//! the progress that it needs.
+//! The client: the calls of [`rsnetwork::client::Http1`], each of which awaits the progress that
+//! it needs.
 
 use std::io;
 
-use rsasync::local::TcpStream;
 use rsnetwork::body::{Collect, Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::client::{Http1 as Core, Request};
@@ -14,13 +13,14 @@ use rsnetwork::time::Deadline;
 use rsnetwork::tls::{ExportError, Negotiated};
 use rsnetwork::value::Field;
 
-use super::Socket;
-use crate::{Clock, Step, queued};
+use crate::tcp::Tcp;
+use crate::{Clock, Socket, Step, queued};
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
 
-/// One HTTP/1.1 client connection on a TCP stream of the local worker of this thread.
+/// One HTTP/1.1 client connection on a TCP stream of rsasync: a local stream, or a movable stream,
+/// with which the client is `Send` ([`Tcp`]).
 ///
 /// It has the calls of [`rsnetwork::client::Http1`], with its rules: one deadline covers the
 /// TLS handshake, the response head, and each byte of the body, and an unread body drains before
@@ -28,15 +28,15 @@ const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new 
 /// moves its own bytes. A future that you drop changes nothing: the next call goes on from the
 /// state of the connection. A client that drops before its close resets the connection.
 #[derive(Debug)]
-pub struct Http1 {
-    socket: Socket<Core>,
+pub struct Http1<S: Tcp> {
+    socket: Socket<S, Core>,
 }
 
-impl Http1 {
+impl<S: Tcp> Http1<S> {
     /// Binds `client`, a client of the core made with [`Clock::domain`], to `stream`, a TCP
-    /// stream of this worker connected to the server. `pools` give the regions that TLS seals its
+    /// stream connected to the server: of the local worker of this thread, or movable. `pools` give the regions that TLS seals its
     /// records into. Refuses with the error of the stream, as [`Socket::new`] does.
-    pub fn new(client: Core, stream: TcpStream, pools: Pools) -> io::Result<Self> {
+    pub fn new(client: Core, stream: S, pools: Pools) -> io::Result<Self> {
         Ok(Self {
             socket: Socket::new(client, stream, pools)?,
         })

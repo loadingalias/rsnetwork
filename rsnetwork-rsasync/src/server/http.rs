@@ -1,82 +1,73 @@
-//! Mounts an HTTP-typed handler on the local server, with the response loop of the core.
+//! Mounts an HTTP-typed handler on a server, with the response loop of the core.
 
+use core::fmt;
 use core::future::poll_fn;
-use core::net::SocketAddr;
-use core::num::NonZeroUsize;
 use core::task::Poll;
-use std::rc::{Rc, Weak};
 
-use rsasync::runtime::{GroupError, Handle};
 use rsnetwork::body::Part;
 use rsnetwork::buffer::Lease;
 use rsnetwork::drive::Error;
-use rsnetwork::host::Pools;
 use rsnetwork::http::{Adapter, Body, Request, Respond, Response};
 use rsnetwork::message::{RequestHead, Stream};
 use rsnetwork::server::{self, Http as Core};
 use rsnetwork::value::Field;
 
-use super::{ENDED, Exchange, Server};
-use crate::local::shared::Shared;
+use super::{ENDED, Exchange};
+use crate::shared::Shared;
+use crate::tcp::Tcp;
 
 /// The regions of a response body that the response loop sends before it lets the other tasks of
 /// the worker run.
 const REGIONS_PER_YIELD: u32 = 32;
 
 /// The streaming request body that a mounted handler reads. Its exchange owns the connection.
-#[derive(Debug)]
-pub struct Incoming {
-    shared: Weak<Shared<Core>>,
+pub struct Incoming<S: Tcp> {
+    shared: S::Weak<Shared<S, Core>>,
     stream: Stream,
 }
 
-impl Body for Incoming {
+impl<S: Tcp> fmt::Debug for Incoming<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Incoming")
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Tcp> Body for Incoming<S> {
     async fn next(&mut self) -> Result<Part, Error> {
-        let shared = self.shared.upgrade().ok_or(ENDED)?;
+        let shared = S::upgrade(&self.shared).ok_or(ENDED)?;
         let stream = self.stream;
         shared.until(|server, now| server.next(stream, now)).await?.ok_or(ENDED)
     }
 }
 
-impl Server {
-    /// Serves an `http`-typed handler with the task and close rules of [`Server::serve`]: each
-    /// request runs `handler` on the worker of its connection, and the response loop of
-    /// [`Adapter::respond`] sends its response. A handler can return its request body, an empty
-    /// body, a region, or its own streaming [`Body`], which can hold `!Send` state.
-    ///
-    /// Refuses as [`Server::serve`] does.
-    pub async fn serve_http<M, H, F, B>(
-        handle: &mut Handle,
-        address: SocketAddr,
-        connections_max: NonZeroUsize,
-        pools: Pools,
-        make: M,
-        adapter: Adapter,
-        handler: H,
-    ) -> Result<Self, GroupError>
-    where
-        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
-        H: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
-        F: Future<Output = Result<Response<B>, Error>> + 'static,
-        B: Body + 'static,
-    {
-        let serve = move |mut exchange: Exchange| {
-            let body = Incoming {
-                shared: Rc::downgrade(&exchange.shared),
-                stream: exchange.stream,
-            };
-            let result = adapter.handle(exchange.head(), body, &handler);
-            let adapter = adapter.clone();
-            async move {
-                let response = result?.await?;
-                adapter.respond(&mut exchange, response).await
-            }
-        };
-        Self::serve(handle, address, connections_max, pools, make, serve).await
+/// Serves `exchange` with the mounted `handler`: the request runs `handler`, and the response loop
+/// of [`Adapter::respond`] sends its response.
+pub(crate) fn mount<S, H, F, B>(
+    adapter: &Adapter,
+    handler: &H,
+    mut exchange: Exchange<S>,
+) -> impl Future<Output = Result<(), Error>> + use<S, H, F, B>
+where
+    S: Tcp,
+    H: Fn(Request<Incoming<S>>) -> F,
+    F: Future<Output = Result<Response<B>, Error>>,
+    B: Body,
+{
+    let body = Incoming {
+        shared: S::downgrade(&exchange.shared),
+        stream: exchange.stream,
+    };
+    let result = adapter.handle(exchange.head(), body, handler);
+    let adapter = adapter.clone();
+    async move {
+        let response = result?.await?;
+        adapter.respond(&mut exchange, response).await
     }
 }
 
-impl Respond for Exchange {
+impl<S: Tcp> Respond for Exchange<S> {
     fn head(&self) -> &RequestHead {
         Self::head(self)
     }

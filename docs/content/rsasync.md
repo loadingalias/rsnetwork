@@ -1,28 +1,38 @@
-# Run the engines on rsasync local workers
+# Run the engines on rsasync
 
 The package `rsnetwork-rsasync` runs the HTTP/1.1 client, the HTTP/1.1 server, and the TLS stream
-of rsnetwork on the local workers of an rsasync runtime: its thread-per-core mode. Its server also
-mounts an `http`-typed handler or a Tower service. Each connection
-lives on the worker that accepted or connected it, for its whole life. Its calls and its handler
-futures stay on that worker, so a handler can hold `!Send` state, such as an `Rc`.
+of rsnetwork on an rsasync runtime, in both of its modes. Its servers also mount an `http`-typed
+handler or a Tower service.
+
+- **Local workers** (thread-per-core): each connection lives on the worker that accepted or
+  connected it, for its whole life. Its calls and its handler futures stay on that worker, so a
+  handler can hold `!Send` state, such as an `Rc`.
+- **Movable pool**: each connection is `Send`. Its task can move to each movable worker, and its
+  stream moves with it. Each operation of the stream ends at the worker that started it, while the
+  task goes on at another worker. The binding has no logic of its own for a move.
+
+The stream that you give a connection selects its mode: an `rsasync::local::TcpStream` or an
+`rsasync::movable::TcpStream`. The sealed trait `rsnetwork_rsasync::Tcp` names these two types.
 
 rsnetwork is in development and has no release. `rsnetwork-rsasync` is a package of the rsnetwork
-repository. It has items only on Linux, on x86_64 and aarch64. It has run evidence on Linux on
-aarch64 with io_uring. HTTP/2 on this binding is not built yet.
+repository. It has items only on Linux, on x86_64 and aarch64. Both modes have run evidence on
+Linux on x86_64 with io_uring, and the local mode also on aarch64 with io_uring. The HTTP/1.1
+conformance suite runs through the binding on a local stream only. HTTP/2 on this binding is not
+built yet.
 
 ## Prerequisites
 
-- An rsasync runtime with local workers: `Runtime::builder().local_workers(n)`. Call the binding in
-  a task of a worker, or in the root of `Runtime::block_on`. The binding starts no runtime and no
-  thread.
+- An rsasync runtime: `Runtime::builder().local_workers(n)` for the local mode,
+  `movable_workers(n)` for the movable mode, or both. Call the binding in a task of the runtime,
+  or in the root of `Runtime::block_on`. The binding starts no runtime and no thread.
 - Receive buffers for each worker: `Builder::receive_buffers`. Each receive takes a buffer that
   the kernel selects when the bytes come, so a receive that waits holds no buffer. For TLS, give
   buffers of at least `tls::RECORD_BYTES_MAX` (16 645) bytes: then the connection opens each record
   in place in one or two buffers. With smaller buffers, a record that spans more buffers is copied
   into a region of the connection, and `Copies::partial` counts the copy.
-- A `host::Pools` for the regions that TLS seals its records into, one pool for each worker. A
-  plain connection uses no slot of it. See [receive regions](tokio.md#receive-regions): the same
-  type serves each binding.
+- A `host::Pools` for the regions that TLS seals its records into. Each call takes the pool of the
+  worker that runs it. A plain connection uses no slot of it. See
+  [receive regions](tokio.md#receive-regions): the same type serves each binding.
 - The limits and the budget of each connection, as for the core [client](client.md) and
   [server](server.md). Over TLS, also a configuration, as on the [TLS page](tls.md).
 
@@ -32,10 +42,10 @@ aarch64 with io_uring. HTTP/2 on this binding is not built yet.
 is suspended. The timers of each worker run on it. Make each connection of the core with
 `Clock.domain()`, and each deadline with `Clock.deadline(after)`.
 
-## Serve requests
+## Serve requests on the local workers
 
-`local::server::Server::serve(&mut handle, address, connections_max, pools, make, handler)` binds
-one listener on each local worker of the runtime of `handle`, in one reuse-port group. The kernel
+`local::Server::serve(&mut handle, address, connections_max, pools, make, handler)` binds one
+listener on each local worker of the runtime of `handle`, in one reuse-port group. The kernel
 spreads the connections over the listeners, and each connection stays on the worker that accepted
 it. `server.topology()` gives `Topology::ListenerGroup { workers }`, and the report of the close
 names it too.
@@ -43,11 +53,12 @@ names it too.
 - At most `connections_max` connections run at a time on each worker. Another connection waits in
   the backlog of its listener.
 - For each accepted stream, `make` gives a server of the core, made with `Clock.domain()`.
-- `handler` runs once for each request, with its `server::Exchange`, in the task of the
-  connection on its worker. Each worker has its own copy of `make` and of `handler`.
+- `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, in
+  the task of the connection on its worker. Each worker has its own copy of `make` and of
+  `handler`.
 - `server.close(deadline)` stops the accepts. Each connection drains with `deadline`, and then the
   close joins each task. At `deadline`, each connection that did not end drops with its handler,
-  so it resets. It gives a `Report` with `topology`, `accepted`, `refused`, `failed`, and
+  so it resets. It gives a `server::Report` with `topology`, `accepted`, `refused`, `failed`, and
   `aborted`.
 - A server that drops before its close cancels each of its tasks, and each connection resets. A
   close whose future drops before it returns does the same. A handler that waits for another
@@ -56,15 +67,42 @@ names it too.
 The test `rsnetwork-rsasync/tests/placement.rs` serves requests on two workers in this way, and
 checks that each request of a connection runs on one worker.
 
+## Serve requests on the movable pool
+
+`movable::Server::serve(listener, connections_max, pools, make, handler)` serves the connections
+of one `rsasync::movable::TcpListener`, which `TcpListener::bind(address, options)` binds. Its
+accept task, and the task of each connection, are
+movable tasks. Each idle worker of the pool can take a task, so the connections spread over the
+workers. `server.topology()` gives `Topology::Pool`, and the report of the close names it too.
+
+- `serve` is not `async`: it spawns the accept task in the movable pool of the runtime of this
+  thread, and returns. When the task does not spawn, the listener closes, and `serve` refuses with
+  `Kind::Misuse` on a thread whose runtime has no movable worker, `Kind::Overload` when the pool
+  has no room for the task, and `Kind::Cancelled` when the runtime stops.
+- At most `connections_max` connections run at a time. Another connection waits in the backlog of
+  the listener.
+- `make` runs in the accept task: it must be `Send`. `handler` must be `Clone + Send`, and its
+  future must be `Send`. Each connection has its own copy of `handler`, and the handler of each
+  request runs in the task of its connection.
+- `server.close(deadline)`, a drop of the server, and a drop of the close future have the rules of
+  the local server.
+
+The tests of `rsnetwork-rsasync/tests/send.rs` and `mount.rs` serve requests on two movable
+workers in this way.
+
 ## Mount an HTTP-typed handler or a Tower service
 
-With the `http` feature, `Server::serve_http(&mut handle, address, connections_max, pools, make,
-adapter, handler)` runs `handler` for each request as an `http::Request<local::server::Incoming>`.
-`Incoming` is the streaming request body. With the `tower` feature, `Server::serve_tower(&mut
-handle, address, connections_max, pools, make, adapter, service)` calls a clone of `service` for
-each request, with a request body of `RequestBody<local::server::TowerReader>`. Each has the task
-and close rules of `serve`, and the handler, the service, and their bodies run on the worker of
-their connection: they can hold `!Send` state.
+Each server has the same two mounts, with the task and close rules of its `serve`:
+
+- With the `http` feature, `serve_http(..., make, adapter, handler)` runs `handler` for each request
+  as an `http::Request<server::Incoming<S>>`. `Incoming` is the streaming request body.
+- With the `tower` feature, `serve_tower(..., make, adapter, service)` calls a clone of `service`
+  for each request, with a request body of `RequestBody<server::TowerReader<S>>`.
+
+`S` is the stream of the mode. On the local workers, the handler, the service, and their bodies
+run on the worker of their connection, so they can hold `!Send` state. On the movable pool, they
+must be `Send`: the handler future, the response body and the future of its `next`
+(`Body<next(..): Send>`), and the future of the service (`Service::Future: Send`).
 
 - The response loop of the core, `Adapter::respond`, sends the response. Only a complete body sends
   the end of the response, and a fixed-length HTTP/1.1 response holds its last region until the
@@ -73,24 +111,38 @@ their connection: they can hold `!Send` state.
 - The loop lets the other tasks of the worker run after each 32 regions of a response body.
 
 The test `rsnetwork-rsasync/tests/mount.rs` echoes a request body and its trailer through each
-mount, and ends a request body with a reset.
+mount of each server, and ends a request body with a reset.
 
 ## The calls
 
-`local::client::Http1`, `local::server::Http`, and `local::tls::Stream` each bind one connection
-of the core to one `rsasync::local::TcpStream` of this worker, with `new(connection, stream,
-pools)`. `new` sets `TCP_NODELAY`, reads the two addresses of the stream, and gives the stream a
-send queue. It refuses with the `io::Error` of the stream, and with `OutOfMemory` when the budget
-of the runtime cannot pay for the send queue.
+`client::Http1<S>`, `server::Http<S>`, and `tls::Stream<S>` each bind one connection of the core
+to one TCP stream `S`, with `new(connection, stream, pools)`. `new` takes the mode from the stream,
+so a call site names no mode. `Socket<S, C>` drives a connection of your own engine in the same
+way. `new` sets `TCP_NODELAY`, reads the two addresses of the stream, and gives the stream a send
+queue. It refuses with the `io::Error` of the stream, and with these:
+
+| `io::ErrorKind` | Cause | Recovery |
+| --- | --- | --- |
+| `OutOfMemory` | The runtime cannot give the memory of the send queue | Free memory of the runtime budget, or give it a larger budget |
+| `AlreadyExists` | The stream has a send queue already | Give the binding a stream with no send queue |
+| `NotFound` | No driver of this thread can own the send queue | Make the connection in a task of the runtime, on the worker of a local stream |
 
 Each call has the rules of its call in the core, and awaits what the core call says to wait for, as
 on [Tokio](tokio.md#the-calls). A future that you drop changes nothing: the next call goes on from
 the state of the connection.
 
+On a movable stream, a call keeps its receive across the polls of its task. When the task moves
+while the receive runs, the receive ends at its home worker, and the call takes the result on the
+worker that polls it. The test `rsnetwork-rsasync/tests/movable.rs` moves a client task to the
+other worker while its receive runs, and the request completes. A completion waits while its home
+worker runs a long poll, as rsasync states for each movable operation: keep each poll short.
+
 ## Sends
 
-Each output of a connection goes into the send queue of its stream, in stream order. The driver of
-the worker sends the queue, also while no call of the connection runs. So:
+Each output of a connection goes into the send queue of its stream, in stream order. The driver
+sends the queue, also while no call of the connection runs: on the local workers, the driver of
+the worker; on the movable pool, one drain at a time, at the worker where an admission started it.
+So:
 
 - A write returns when the send queue took its bytes. It waits only while the queue has no room
   for them, and the next byte that the kernel takes gives that room.
@@ -139,7 +191,23 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 | `Overload` | `the worker has no free timer` | Give the runtime more timers |
 | `Partial` | `the transport failed: the connection sends no more bytes` | The output did not go. Make a new connection |
 | `Unsupported` | ``the worker has no receive buffers: build the runtime with `Builder::receive_buffers` `` | Build the runtime with receive buffers |
-| `Misuse` | `the stream has another home: call it on the worker that made it` | Call the connection on its own worker |
+| `Misuse` | `no driver of rsasync runs on this thread: call the connection in a task of the runtime` | Call the connection in a task of the runtime, or in the root of `block_on` |
+| `Misuse` | `the stream has another home: call it on the worker that made it` | Call a local connection on its own worker |
 | `Cancelled` | `the worker of the stream stopped` | None: the runtime stopped |
 
 See [errors](errors.md) for each kind.
+
+## Migrate from the `local` paths
+
+Before the movable mode, each type of the binding was in the module `local`. Now one type serves
+both modes, with the stream as its parameter. `new` infers the stream, so most call sites change
+only their imports.
+
+| Before | Now |
+| --- | --- |
+| `local::client::Http1` | `client::Http1<rsasync::local::TcpStream>` |
+| `local::tls::Stream` | `tls::Stream<rsasync::local::TcpStream>` |
+| `local::Socket<C>` | `Socket<rsasync::local::TcpStream, C>` |
+| `local::server::Http`, `Exchange`, `Incoming`, `TowerReader` | The same names in `server`, with the parameter `rsasync::local::TcpStream` |
+| `local::server::Server` | `local::Server` |
+| `local::server::Topology`, `Report` | `server::Topology`, `server::Report` |

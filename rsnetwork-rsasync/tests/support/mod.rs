@@ -1,5 +1,9 @@
 //! What the tests of the rsasync binding share: limits, TLS configurations from the certificates of
-//! `tests/tls`, the runtime, and a proxy that forwards whole TLS records.
+//! `tests/tls`, the helpers of each mode (`local` and `movable`, with the same names), and a proxy
+//! that forwards whole TLS records.
+//!
+//! [`each_mode!`] writes each case one time for each mode: in a module `local` and in a module
+//! `movable`, where `mode` names the helpers of that mode.
 
 use core::alloc::Layout;
 use core::future::poll_fn;
@@ -29,8 +33,9 @@ use rsnetwork::tls::{
     ServerConfig, ServerOptions, TimeProvider, UnixTime,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
-use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::{client::Http1, server::Http};
+use rsnetwork_rsasync::client::Http1;
+use rsnetwork_rsasync::server::Http;
+use rsnetwork_rsasync::{Clock, Tcp};
 
 const CA: &[u8] = include_bytes!("../../../tests/tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (
@@ -216,42 +221,6 @@ pub(crate) fn core_server(transport: Transport) -> server::Http {
     }
 }
 
-/// A TCP stream of this worker, connected to `address`.
-pub(crate) async fn connect(address: SocketAddr) -> rsasync::local::TcpStream {
-    rsasync::local::TcpStream::connect(address, TcpOptions::default())
-        .unwrap()
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-/// The next connection of `listener`.
-pub(crate) async fn accept(listener: &mut rsasync::local::TcpListener) -> rsasync::local::TcpStream {
-    listener.accept().unwrap().await.unwrap().unwrap().0
-}
-
-/// A client of the binding over `transport`, connected to `address`.
-pub(crate) async fn client(transport: Transport, address: SocketAddr) -> Http1 {
-    Http1::new(core_client(transport), connect(address).await, pools()).unwrap()
-}
-
-/// A server of the binding over `transport` on the next connection of `listener`.
-pub(crate) async fn server(transport: Transport, listener: &mut rsasync::local::TcpListener) -> Http {
-    Http::new(core_server(transport), accept(listener).await, pools()).unwrap()
-}
-
-/// A listener of this worker on a free loopback port.
-pub(crate) async fn listener() -> (rsasync::local::TcpListener, SocketAddr) {
-    let address = SocketAddr::from(([127, 0, 0, 1], 0));
-    let listener = rsasync::local::TcpListener::bind(address, TcpOptions::default())
-        .unwrap()
-        .await
-        .unwrap()
-        .unwrap();
-    let address = listener.local_addr();
-    (listener, address)
-}
-
 pub(crate) fn get() -> Request<'static> {
     Request {
         method: Method::GET,
@@ -290,34 +259,6 @@ pub(crate) fn trailer_fields(collected: &Collect) -> Vec<(Vec<u8>, Vec<u8>)> {
         .fields()
         .map(|field| (field.name().to_vec(), field.value().to_vec()))
         .collect()
-}
-
-/// Runs `test` in the root of `Runtime::block_on`, which owns a driver of its own, with the
-/// receive buffers of [`receive_buffers`]. The shutdown of the runtime finds no operation that
-/// still runs at the end of its grace period.
-pub(crate) fn on_runtime<F: Future<Output = ()>>(test: impl FnOnce() -> F) {
-    let runtime = Runtime::builder()
-        .receive_buffers(Some(receive_buffers()))
-        .build()
-        .unwrap();
-    runtime
-        .block_on(test())
-        .unwrap_or_else(|_| panic!("the root of the test ended"));
-    assert!(
-        !runtime.shutdown().expired(),
-        "each operation ended in the grace period"
-    );
-}
-
-/// A copy of an `Rc` that a handler holds until its future drops. Its drop takes 20 ms, as the
-/// release of a resource of a handler can. So a close that does not join the handler returns
-/// before the copy is gone.
-pub(crate) struct Held(pub(crate) std::rc::Rc<()>);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// What a [`Proxy`] does with the last record that the server sends before the end of its stream.
@@ -412,11 +353,6 @@ fn forward(mut from: TcpStream, mut to: TcpStream, last: Last, resets: Option<&R
     size
 }
 
-/// Spawns `future` on the owner of this thread.
-pub(crate) fn spawn<F: Future + 'static>(future: F) -> rsasync::task::JoinHandle<F::Output> {
-    rsasync::task::spawn_local(future).unwrap_or_else(|_| panic!("the owner has a free task slot"))
-}
-
 /// The output of `future`, which must come before [`PATIENCE`].
 pub(crate) async fn within<F: Future>(future: F) -> F::Output {
     let mut future = core::pin::pin!(future);
@@ -450,5 +386,206 @@ pub(crate) fn read_to_end(socket: &mut TcpStream) -> Vec<u8> {
         Ok(_) => bytes,
         Err(error) if error.kind() == ErrorKind::ConnectionReset => bytes,
         Err(error) => panic!("the peer cannot read: {error}"),
+    }
+}
+
+/// A client of the binding over `transport` on `stream`.
+pub(crate) fn client<S: Tcp>(transport: Transport, stream: S) -> Http1<S> {
+    Http1::new(core_client(transport), stream, pools()).unwrap()
+}
+
+/// A server of the binding over `transport` on `stream`.
+pub(crate) fn server<S: Tcp>(transport: Transport, stream: S) -> Http<S> {
+    Http::new(core_server(transport), stream, pools()).unwrap()
+}
+
+/// The address of a listener on a free loopback port.
+const LOOPBACK: SocketAddr = SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 0);
+
+/// The movable workers of a runtime of the movable cases.
+const MOVABLE_WORKERS: u32 = 2;
+
+/// Writes each item one time in a module `local` and one time in a module `movable`. In each one,
+/// `mode` names the helpers of that mode, and `super::*` the items of the test file.
+macro_rules! each_mode {
+    ($($item:item)*) => {
+        mod local {
+            use super::*;
+            use crate::support::local as mode;
+            $($item)*
+        }
+        mod movable {
+            use super::*;
+            use crate::support::movable as mode;
+            $($item)*
+        }
+    };
+}
+
+/// The helpers of a mode that have the same text in both: the stream, the listener, and the
+/// connections of the binding on them.
+macro_rules! streams {
+    ($mode:ident) => {
+        /// The TCP stream of the mode.
+        pub(crate) type Tcp = rsasync::$mode::TcpStream;
+        /// The TCP listener of the mode.
+        pub(crate) type Listener = rsasync::$mode::TcpListener;
+
+        /// A TCP stream connected to `address`, with `options`.
+        pub(crate) async fn connect_with(address: SocketAddr, options: TcpOptions) -> Tcp {
+            Tcp::connect(address, options).unwrap().await.unwrap().unwrap()
+        }
+
+        /// A TCP stream connected to `address`.
+        pub(crate) async fn connect(address: SocketAddr) -> Tcp {
+            connect_with(address, TcpOptions::default()).await
+        }
+
+        /// A listener with `options` on a free loopback port, and its address.
+        pub(crate) async fn listener_with(options: TcpOptions) -> (Listener, SocketAddr) {
+            let listener = Listener::bind(super::LOOPBACK, options)
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            let address = listener.local_addr();
+            (listener, address)
+        }
+
+        /// A listener on a free loopback port, and its address.
+        pub(crate) async fn listener() -> (Listener, SocketAddr) {
+            listener_with(TcpOptions::default()).await
+        }
+
+        /// The next connection of `listener`.
+        pub(crate) async fn accept(listener: &mut Listener) -> Tcp {
+            listener.accept().unwrap().await.unwrap().unwrap().0
+        }
+
+        /// A client of the binding over `transport`, connected to `address`.
+        pub(crate) async fn client(transport: Transport, address: SocketAddr) -> Http1<Tcp> {
+            super::client(transport, connect(address).await)
+        }
+
+        /// A server of the binding over `transport` on the next connection of `listener`.
+        pub(crate) async fn server(transport: Transport, listener: &mut Listener) -> Http<Tcp> {
+            super::server(transport, accept(listener).await)
+        }
+    };
+}
+
+/// The helpers of the local mode: each case runs in the root of `Runtime::block_on`, which owns a
+/// driver of its own, and its servers on one local worker.
+pub(crate) mod local {
+    use super::*;
+
+    streams!(local);
+
+    /// The server of the mode.
+    pub(crate) type Server = rsnetwork_rsasync::local::Server;
+
+    /// Runs `test` in the root of `Runtime::block_on`, with the receive buffers of
+    /// [`receive_buffers`]. The shutdown of the runtime finds no operation that still runs at the
+    /// end of its grace period.
+    pub(crate) fn run<F: Future>(test: impl FnOnce() -> F) -> F::Output {
+        let runtime = Runtime::builder()
+            .receive_buffers(Some(receive_buffers()))
+            .build()
+            .unwrap();
+        let output = runtime
+            .block_on(test())
+            .unwrap_or_else(|_| panic!("the root of the test ended"));
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+        output
+    }
+
+    /// Spawns `future` on the owner of this thread.
+    pub(crate) fn spawn<F: Future + 'static>(future: F) -> rsasync::task::JoinHandle<F::Output> {
+        rsasync::task::spawn_local(future).unwrap_or_else(|_| panic!("the owner has a free task slot"))
+    }
+
+    /// A runtime with one local worker for a server.
+    pub(crate) fn runtime() -> Runtime {
+        Runtime::builder()
+            .local_workers(1)
+            .receive_buffers(Some(receive_buffers()))
+            .build()
+            .unwrap()
+    }
+
+    /// A plain server on `runtime` with `handler`, at most `connections` at a time.
+    pub(crate) fn serve<H, F>(runtime: &Runtime, connections: NonZeroUsize, handler: H) -> Server
+    where
+        H: Fn(rsnetwork_rsasync::server::Exchange<Tcp>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), rsnetwork::drive::Error>> + 'static,
+    {
+        let mut handle = runtime.handle().unwrap();
+        let make = || Ok(core_server(Transport::Plain));
+        let serve = Server::serve(&mut handle, LOOPBACK, connections, pools(), make, handler);
+        runtime.block_on(serve).unwrap().unwrap()
+    }
+}
+
+/// The helpers of the movable mode: each case runs in a movable task of a runtime with
+/// [`MOVABLE_WORKERS`] movable workers, and its servers in the movable pool.
+pub(crate) mod movable {
+    use super::*;
+
+    streams!(movable);
+
+    /// The server of the mode.
+    pub(crate) type Server = rsnetwork_rsasync::movable::Server;
+
+    /// A runtime with the movable workers of the cases.
+    pub(crate) fn runtime() -> Runtime {
+        Runtime::builder()
+            .movable_workers(MOVABLE_WORKERS)
+            .receive_buffers(Some(receive_buffers()))
+            .build()
+            .unwrap()
+    }
+
+    /// Runs `test` in a movable task of [`runtime`], as [`local::run`] does.
+    pub(crate) fn run<F>(test: impl FnOnce() -> F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let runtime = runtime();
+        let output = runtime
+            .block_on(async { join(spawn(test())).await })
+            .unwrap_or_else(|_| panic!("the root of the test ended"));
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+        output
+    }
+
+    /// Spawns `future` in the movable pool of the runtime of this thread.
+    pub(crate) fn spawn<F>(future: F) -> rsasync::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        rsasync::task::spawn_movable(future).unwrap_or_else(|_| panic!("the pool has a free task slot"))
+    }
+
+    /// A plain server on `runtime` with `handler`, at most `connections` at a time.
+    pub(crate) fn serve<H, F>(runtime: &Runtime, connections: NonZeroUsize, handler: H) -> Server
+    where
+        H: Fn(rsnetwork_rsasync::server::Exchange<Tcp>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), rsnetwork::drive::Error>> + Send + 'static,
+    {
+        let make = || Ok(core_server(Transport::Plain));
+        runtime
+            .block_on(async move {
+                let (listener, _) = listener().await;
+                Server::serve(listener, connections, pools(), make, handler).unwrap()
+            })
+            .unwrap()
     }
 }

@@ -9,6 +9,7 @@
 
 #[expect(
     dead_code,
+    unused_macros,
     reason = "the placement case needs only the limits and the server of the support"
 )]
 mod support;
@@ -23,7 +24,8 @@ use std::thread::{self, ThreadId};
 use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
 use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::server::{Server, Topology};
+use rsnetwork_rsasync::local::Server;
+use rsnetwork_rsasync::server::Topology;
 use support::{PATIENCE, Transport, ok};
 
 /// The local workers of the runtime, each with its own listener.
@@ -50,7 +52,7 @@ fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the
         let address = "127.0.0.1:0".parse().unwrap();
         let connections_max = NonZeroUsize::new(CONNECTIONS).unwrap();
         let make = || Ok(support::core_server(Transport::Plain));
-        let handler = move |mut exchange: rsnetwork_rsasync::local::server::Exchange| {
+        let handler = move |mut exchange: rsnetwork_rsasync::server::Exchange<rsasync::local::TcpStream>| {
             let seen = seen.clone();
             async move {
                 let target = exchange.head().target().as_bytes().to_vec();
