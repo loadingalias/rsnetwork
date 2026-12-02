@@ -455,7 +455,9 @@ pub(crate) struct Tally<S: Tcp> {
 struct Places<S: Tcp> {
     /// The place of each connection that runs, at most `connections_max`.
     places: Vec<Option<Place<S>>>,
-    live: usize,
+    /// The index of each free place, the next one last. Its room holds each place, so a push
+    /// never allocates.
+    free: Vec<usize>,
     counts: Counts,
     /// The accept task, which waits for a free place or for the last connection.
     waiter: Option<Waker>,
@@ -506,10 +508,13 @@ impl<S: Tcp> Tally<S> {
         let mut places = Vec::new();
         places.try_reserve_exact(connections_max.get()).ok()?;
         places.resize_with(connections_max.get(), || None);
+        let mut free = Vec::new();
+        free.try_reserve_exact(connections_max.get()).ok()?;
+        free.extend((0..connections_max.get()).rev());
         Some(Self {
             state: S::cell(Places {
                 places,
-                live: 0,
+                free,
                 counts: Counts::default(),
                 waiter: None,
                 close: None,
@@ -523,12 +528,11 @@ impl<S: Tcp> Tally<S> {
     pub(crate) fn reserve(tally: &S::Rc<Self>) -> Option<Ending<S>> {
         let close = S::rc(S::cell(Close::default()));
         let place = S::with(&tally.state, |state| {
-            let place = state.places.iter().position(Option::is_none)?;
+            let place = state.free.pop()?;
             state.places[place] = Some(Place {
                 task: None,
                 close: close.clone(),
             });
-            state.live = state.live.saturating_add(1);
             state.counts.accepted = state.counts.accepted.saturating_add(1);
             Some(place)
         })?;
@@ -554,7 +558,7 @@ impl<S: Tcp> Tally<S> {
     /// the next one.
     pub(crate) fn full(&self, cx: &Context<'_>) -> bool {
         S::with(&self.state, |state| {
-            let full = state.places.iter().all(Option::is_some);
+            let full = state.free.is_empty();
             if full {
                 wake_at(&mut state.waiter, cx);
             }
@@ -565,7 +569,7 @@ impl<S: Tcp> Tally<S> {
     /// Whether no connection runs: else `cx`, the accept task, wakes at the end of the next one.
     pub(crate) fn drained(&self, cx: &Context<'_>) -> bool {
         S::with(&self.state, |state| {
-            let drained = state.live == 0;
+            let drained = state.free.len() == state.places.len();
             if !drained {
                 wake_at(&mut state.waiter, cx);
             }
@@ -616,8 +620,10 @@ impl<S: Tcp> Tally<S> {
     /// Records the end of the connection at `place`, and wakes the accept task.
     fn end(&self, place: usize, ended: Ended) {
         let waiter = S::with(&self.state, |state| {
-            if let Some(place) = state.places.get_mut(place) {
-                *place = None;
+            if let Some(taken) = state.places.get_mut(place)
+                && taken.take().is_some()
+            {
+                state.free.push(place);
             }
             let counts = &mut state.counts;
             match ended {
@@ -629,7 +635,6 @@ impl<S: Tcp> Tally<S> {
                 Ended::Failed => counts.failed = counts.failed.saturating_add(1),
                 Ended::Aborted => counts.aborted = counts.aborted.saturating_add(1),
             }
-            state.live = state.live.saturating_sub(1);
             state.waiter.take()
         });
         if let Some(waker) = waiter {
