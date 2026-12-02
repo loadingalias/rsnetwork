@@ -32,6 +32,11 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 name = "multiplexed"
 test = true
 
+# The HTTP/1.1 streaming example, which `cargo xtask test` runs as a test.
+[[example]]
+name = "streaming"
+test = true
+
 # The endpoint of the HTTP/2 interop runs with independent peers (`tests/h2/run.sh`).
 [[example]]
 name = "h2_interop"

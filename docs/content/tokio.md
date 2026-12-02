@@ -12,6 +12,10 @@ repository. It has run evidence on macOS (aarch64), on the current-thread runtim
 multi-thread runtime of Tokio: HTTP/1.1, HTTP/2 over TCP with prior knowledge and over TLS with
 ALPN `h2`, and TLS streams.
 
+[Stream over HTTP/1.1 on Tokio](tokio-example.md) is a complete program on a runtime of two
+threads, over TLS: a trust failure, partial I/O, backpressure, a cancel, a deadline, and the close
+of the server.
+
 ## Prerequisites
 
 - A Tokio 1.54 runtime whose I/O driver and timer are on, for example a runtime that
