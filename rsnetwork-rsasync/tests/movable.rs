@@ -1,6 +1,7 @@
 //! A connection on the movable pool of the rsasync binding (N109) keeps its I/O when its task moves
 //! to another worker: the receive that the call started runs on at its home, the worker that
-//! started it, and the call takes its result on the other worker.
+//! started it, and the call takes its result on the other worker. No received byte is lost when the
+//! calls of a connection run on several workers (N128).
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -11,22 +12,42 @@
 #[expect(
     dead_code,
     unused_macros,
-    reason = "this case needs only the configurations and the movable helpers of the support"
+    reason = "these cases need only the configurations and the movable helpers of the support"
 )]
 mod support;
 
 use core::future::poll_fn;
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
 use core::task::Poll;
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
+use rsasync::runtime::Runtime;
 use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::Buffer as _;
+use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork_rsasync::Clock;
-use support::{PATIENCE, Transport, get, within};
+use rsnetwork_rsasync::server::Exchange;
+use support::{PATIENCE, Transport, get, ok, within};
+
+/// The movable workers of the pipelined case: the calls of each connection run on several of them.
+const WORKERS: u32 = 4;
+
+/// The connections of the pipelined case, each with its own client thread.
+const CONNECTIONS: usize = 4;
+
+/// The requests of each connection of the pipelined case.
+const REQUESTS: usize = 1000;
+
+/// The requests of a connection that wait for their responses at one time.
+const WINDOW: usize = 8;
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: server.test\r\n\r\n";
+
+const RESPONSE: &[u8] = b"HTTP/1.1 200 \r\ncontent-length: 2\r\n\r\nok";
 
 /// A local task that blocks the worker that it runs on until the drop of this value.
 struct Blocked {
@@ -148,4 +169,67 @@ fn a_connection_whose_task_moves_to_another_worker_keeps_its_io_and_completes_it
     peer.join().unwrap();
     let (home, taker) = taker;
     assert_ne!(taker, home, "the call took its response on the home of its receive");
+}
+
+#[test]
+fn each_pipelined_request_gets_its_response_while_the_calls_of_its_connection_run_on_several_workers() {
+    // A receive whose home is another worker can end while a call of its connection gives its
+    // value. A call that drops the region of that receive loses its requests: their responses
+    // never come, and over TLS the next record fails its authentication.
+    let runtime = Runtime::builder()
+        .movable_workers(WORKERS)
+        .receive_buffers(Some(support::receive_buffers()))
+        .build()
+        .unwrap();
+    let handler = |mut exchange: Exchange<support::movable::Tcp>| async move {
+        exchange.respond(&ok(Some(2))).await?;
+        exchange.write(&Lease::from(&b"ok"[..])).await?;
+        exchange.finish().await
+    };
+    let server = support::movable::serve(&runtime, NonZeroUsize::new(CONNECTIONS).unwrap(), handler);
+    let address = server.local_addr();
+    let clients: Vec<_> = (0..CONNECTIONS)
+        .map(|_| thread::spawn(move || pipeline(address)))
+        .collect();
+    for client in clients {
+        assert_eq!(
+            client.join().unwrap(),
+            REQUESTS,
+            "responses of the pipelined requests of one connection"
+        );
+    }
+    runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
+    assert!(
+        !runtime.shutdown().expired(),
+        "each operation ended in the grace period"
+    );
+}
+
+/// Sends [`REQUESTS`] requests on one connection to `address`, with [`WINDOW`] of them in flight,
+/// and gives the number of responses that came before a wait of [`PATIENCE`] for the next one.
+fn pipeline(address: SocketAddr) -> usize {
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket.set_nodelay(true).unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (mut sent, mut received, mut rest) = (0, 0, Vec::new());
+    while received < REQUESTS {
+        while sent < REQUESTS && sent - received < WINDOW {
+            socket.write_all(REQUEST).unwrap();
+            sent += 1;
+        }
+        let mut bytes = [0; 4096];
+        // A read that times out or ends: the responses of the requests in flight did not come.
+        let Ok(read @ 1..) = socket.read(&mut bytes) else {
+            break;
+        };
+        rest.extend_from_slice(&bytes[..read]);
+        let (responses, tail) = rest.as_chunks::<{ RESPONSE.len() }>();
+        assert!(
+            responses.iter().all(|response| response == RESPONSE),
+            "each response is the response of its request"
+        );
+        received += responses.len();
+        rest = tail.to_vec();
+    }
+    received
 }

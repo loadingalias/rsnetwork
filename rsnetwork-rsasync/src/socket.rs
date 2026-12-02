@@ -298,25 +298,33 @@ pub(crate) async fn drive<S: Tcp, C: Io, T>(
                     Clock.now(),
                 )
             });
-            // A receive that the turn asked for starts now, and one that came moves the call.
+            // The turn gave the connection each result of the receive, so a call that ends here
+            // takes no received bytes with it. A receive that still runs stays with the stream,
+            // and the next call takes it over. A poll of it now could end it on its home worker,
+            // and its region would drop with this call.
+            let wait = match turn? {
+                Turn::Done(value) => return Poll::Ready(Ok(value)),
+                Turn::Now => None,
+                Turn::Wait(deadline) => Some(deadline),
+            };
+            // A receive that the turn asked for starts now. A result that came goes to the
+            // connection in the next turn, before the call can wait or end.
             if receiving.ask {
                 receiving.ask = false;
                 let read = read.take().expect("no receive runs: the call holds the read half");
                 receiver.set(Some(receive(read)));
             }
             poll_receive(receiver.as_mut(), (&mut read, &mut receiving), cx);
-            let deadline = match turn? {
-                Turn::Done(value) => return Poll::Ready(Ok(value)),
-                Turn::Wait(_) if receiving.received.is_some() => continue,
-                Turn::Now => {
-                    turns += 1;
-                    if turns < TURNS_PER_POLL {
-                        continue;
-                    }
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
+            if receiving.received.is_some() {
+                continue;
+            }
+            let Some(deadline) = wait else {
+                turns += 1;
+                if turns < TURNS_PER_POLL {
+                    continue;
                 }
-                Turn::Wait(deadline) => deadline,
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             };
             if let Some(deadline) = deadline {
                 let at = deadline.instant().as_nanos();

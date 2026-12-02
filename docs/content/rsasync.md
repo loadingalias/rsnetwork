@@ -156,9 +156,12 @@ the state of the connection.
 
 On a movable stream, a call keeps its receive across the polls of its task. When the task moves
 while the receive runs, the receive ends at its home worker, and the call takes the result on the
-worker that polls it. The test `rsnetwork-rsasync/tests/movable.rs` moves a client task to the
-other worker while its receive runs, and the request completes. A completion waits while its home
-worker runs a long poll, as rsasync states for each movable operation: keep each poll short.
+worker that polls it. A call that ends while its receive runs leaves the receive with the stream,
+and the next call takes its bytes, also on another worker. The tests of
+`rsnetwork-rsasync/tests/movable.rs` check both rules. One moves a client task to the other worker
+while its receive runs, and the request completes. One sends 1,000 pipelined requests on each of 4
+connections to a server on 4 workers, and each request gets its response. A completion waits while
+its home worker runs a long poll, as rsasync states for each movable operation: keep each poll short.
 
 ## Sends
 
