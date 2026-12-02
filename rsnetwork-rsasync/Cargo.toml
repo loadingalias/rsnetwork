@@ -24,5 +24,11 @@ http = ["rsnetwork/http"]
 # Mount a Tower service on the local server.
 tower = ["http", "rsnetwork/tower"]
 
+# The endpoint of the HTTP/1.1 interop runs with independent peers (`tests/h1/run.sh` of the
+# repository), in each mode.
+[[example]]
+name = "h1_interop_rsasync"
+path = "tests/h1/interop.rs"
+
 [lints]
 workspace = true

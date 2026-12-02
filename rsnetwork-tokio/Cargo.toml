@@ -37,5 +37,11 @@ test = true
 name = "h2_interop"
 path = "tests/h2/interop.rs"
 
+# The endpoint of the HTTP/1.1 interop runs with independent peers (`tests/h1/run.sh` of the
+# repository).
+[[example]]
+name = "h1_interop_tokio"
+path = "tests/h1/interop.rs"
+
 [lints]
 workspace = true

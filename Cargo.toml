@@ -75,6 +75,13 @@ rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main" }
 name = "caller_driven"
 test = true
 
+# The endpoint of the HTTP/1.1 interop runs with independent peers on the caller-driven host
+# (`tests/h1/run.sh`).
+[[example]]
+name = "h1_interop_caller"
+path = "tests/h1/caller_driven.rs"
+required-features = ["tcp"]
+
 # The loopback endpoint for the independent QUIC peer check.
 [[example]]
 name = "quic_interop"
