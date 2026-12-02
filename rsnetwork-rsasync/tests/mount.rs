@@ -1,6 +1,8 @@
 //! The HTTP-typed handler and the Tower service on the servers of the rsasync binding (N124 on the
 //! local workers, N109 on the movable pool): each streams the request body and its trailers back
-//! on a worker of the runtime, and a reset of the peer ends the request body as interrupted.
+//! on a worker of the runtime, and a reset of the peer ends the request body as interrupted. A
+//! handler that holds the request body gets it after `100 Continue`, and one that drops it refuses
+//! it (N129).
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -18,6 +20,9 @@
     reason = "these cases need only the limits, the runtime, and the clients of the support, and each one builds the server of its mode"
 )]
 mod support;
+
+#[path = "../../tests/h1/expect.rs"]
+mod expect;
 
 use core::future::{Ready, ready};
 use core::net::SocketAddr;
@@ -49,8 +54,15 @@ fn adapter() -> Adapter {
 }
 
 /// Sends a chunked body with a trailer to the server at `address`, from the root of `runtime`, and
-/// checks that each byte and the trailer come back.
+/// checks that each byte and the trailer come back. Before that, a request that waits for
+/// `100 Continue` gets it, because the handler holds its body, and its body comes back.
 fn echo(runtime: &Runtime, address: SocketAddr) {
+    let (continued, response) = expect::send(address, "/echo", PATIENCE);
+    assert!(
+        continued,
+        "the handler holds the request body, so the server asks for it"
+    );
+    assert_eq!(expect::body(&response), expect::BODY);
     runtime
         .block_on(async {
             let mut client = support::local::client(Transport::Plain, address).await;
@@ -86,9 +98,9 @@ fn echo(runtime: &Runtime, address: SocketAddr) {
         .unwrap_or_else(|_| panic!("the client ended"));
 }
 
-/// Checks the report of the close of a server of [`echo`]: one connection, which did not fail.
-fn served_one(report: Report) {
-    assert_eq!((report.accepted, report.failed), (1, 0));
+/// Checks the report of the close of a server of [`echo`]: two connections, which did not fail.
+fn served_two(report: Report) {
+    assert_eq!((report.accepted, report.failed), (2, 0));
 }
 
 /// Checks that the handler ran on a worker: not on the thread of the client.
@@ -191,8 +203,40 @@ mod local {
             .await
         });
         echo(&runtime, server.local_addr());
-        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        served_two(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
         on_a_worker(&sightings);
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_handler_that_drops_the_request_body_refuses_it_with_no_100() {
+        let runtime = support::local::runtime();
+        let server = server(&runtime, |mut handle, address| async move {
+            let handler = |request: Request<Incoming<support::local::Tcp>>| {
+                drop(request);
+                async { Ok(Response::new(Some(Lease::from(&b"stored"[..])))) }
+            };
+            let pools = support::pools();
+            Server::serve_http(
+                &mut handle,
+                address,
+                Accept::new(NonZeroUsize::MIN),
+                pools,
+                make,
+                adapter(),
+                handler,
+            )
+            .await
+        });
+        // The client sends no body byte before a 100, so the response comes with no body.
+        let (continued, response) = expect::send(server.local_addr(), "/store", PATIENCE);
+        assert!(
+            !continued,
+            "the handler dropped the request body, but the server asked for it"
+        );
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+        assert_eq!(expect::body(&response), b"stored");
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
         drop(runtime.shutdown());
     }
 
@@ -243,7 +287,7 @@ mod local {
             .await
         });
         echo(&runtime, server.local_addr());
-        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        served_two(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
         drop(runtime.shutdown());
     }
 }
@@ -274,7 +318,7 @@ mod movable {
             Server::serve_http(listener, NonZeroUsize::MIN, pools, make, adapter(), handler)
         });
         echo(&runtime, server.local_addr());
-        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        served_two(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
         on_a_worker(&sightings);
         drop(runtime.shutdown());
     }
@@ -306,7 +350,7 @@ mod movable {
             Server::serve_tower(listener, NonZeroUsize::MIN, support::pools(), make, adapter(), Echo)
         });
         echo(&runtime, server.local_addr());
-        served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        served_two(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
         drop(runtime.shutdown());
     }
 }

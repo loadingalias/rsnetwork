@@ -3,6 +3,7 @@
 use core::fmt;
 use core::pin::pin;
 use core::task::{Context, Poll, ready};
+use std::sync::Arc;
 
 use rsnetwork::body::Part;
 use rsnetwork::drive::Error;
@@ -21,6 +22,8 @@ pub struct TowerReader<S: Tcp> {
     stream: Stream,
     /// The read of one part that waits, which holds the call of the connection until it ends.
     wait: Option<S::Waiting>,
+    /// One count of the token of its mount: the mount sees that the handler still holds the body.
+    _held: Arc<()>,
 }
 
 impl<S: Tcp> fmt::Debug for TowerReader<S> {
@@ -60,13 +63,16 @@ where
 {
     let (adapter, mut service) = (adapter.clone(), service.clone());
     async move {
+        let held = Arc::new(());
         let reader = TowerReader {
             shared: S::downgrade(&exchange.shared),
             stream: exchange.stream,
             wait: None,
+            _held: Arc::clone(&held),
         };
         let request = adapter.tower_request(exchange.head(), reader)?;
         let (parts, body) = dispatch(&mut service, request).await?.into_parts();
+        exchange.accept_held(&held).await?;
         let body = pin!(body);
         let response = Response::from_parts(parts, adapter.tower_body(body));
         adapter.respond(&mut exchange, response).await

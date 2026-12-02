@@ -1055,6 +1055,47 @@ fn request(fields: &[(&'static [u8], &'static [u8])]) -> Vec<(&'static [u8], &'s
     lines
 }
 
+#[test]
+fn a_request_that_waits_for_100_continue_gets_it_at_its_accept_or_first_read_and_never_after_its_head() {
+    // RFC 9110, section 10.1.1: a client that sends `expect: 100-continue` waits for the 100
+    // before it sends its body. With no 100, it waits for its own timeout before each body.
+    let mut raw = Raw::new(Role::Client);
+    let mut server = Http::plain(SERVER_LIMITS, clock(), &budget()).unwrap();
+    give(&mut server, raw.output());
+    assert!(server.request(at(0)).unwrap().is_none());
+    raw.input(take(&mut server));
+    let upload = vec![
+        (&b":method"[..], &b"PUT"[..]),
+        (b":scheme", b"https"),
+        (b":authority", b"server.test"),
+        (b":path", b"/"),
+        (b"expect", b"100-continue"),
+    ];
+    for case in ["accept", "first read"] {
+        let id = raw.open(&upload, false);
+        give(&mut server, raw.output());
+        let (stream, _) = server.request(at(0)).unwrap().expect("a request");
+        if case == "accept" {
+            assert!(server.accept(stream, at(0)).unwrap());
+        } else {
+            assert!(server.next(stream, at(0)).unwrap().is_none());
+        }
+        assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
+        assert_eq!(
+            raw.input(take(&mut server)),
+            [Seen::Status(id, b"100".to_vec()), Seen::Status(id, b"200".to_vec())],
+            "{case}"
+        );
+    }
+    // A head before the accept: the body was not asked for, and no 100 follows a final head.
+    let id = raw.open(&upload, false);
+    give(&mut server, raw.output());
+    let (stream, _) = server.request(at(0)).unwrap().expect("a request");
+    assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
+    assert!(server.accept(stream, at(0)).unwrap());
+    assert_eq!(raw.input(take(&mut server)), [Seen::Status(id, b"200".to_vec())]);
+}
+
 /// The check of each rule of RFC 9113, section 8, is in the unit tests of `h2::message`. This
 /// test shows what the connection does with a request that breaks one: it resets or answers only
 /// its stream, and the application never sees it.

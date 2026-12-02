@@ -157,6 +157,27 @@ impl<S: Tcp> Exchange<S> {
         &self.head
     }
 
+    /// Accepts the request body before the response head, under the rules of [`Core::accept`]: a
+    /// request that waits for `100 Continue` gets it now. It waits while the output has no room.
+    pub async fn accept(&mut self) -> Result<(), Error> {
+        let stream = self.stream;
+        let accepted = self
+            .shared
+            .until(|server, now| Ok(server.accept(stream, now)?.then_some(())));
+        accepted.await?.ok_or(ENDED)
+    }
+
+    /// Accepts the request body before the head of a mounted handler that still holds it, as the
+    /// count of `held` shows, so a body that waits for `100 Continue` comes, for example to an
+    /// echo. A body that the handler dropped stays refused.
+    pub(crate) async fn accept_held(&mut self, held: &Arc<()>) -> Result<(), Error> {
+        if Arc::strong_count(held) > 1 {
+            self.accept().await
+        } else {
+            Ok(())
+        }
+    }
+
     /// Sends the head of `response`. It waits while the stream holds the heads before. Send a
     /// body with [`write`](Self::write), and end it with [`finish`](Self::finish).
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {

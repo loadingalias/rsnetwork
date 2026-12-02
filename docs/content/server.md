@@ -169,6 +169,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `read_into(stream, now, &mut region)` | Copies the next bytes of the request body into the free capacity of the region, or gives `Read::Done(outcome)` after the last byte |
 | `next(stream, now)` | `body::Part::Data(view)`: the next body bytes as a view of the received region, with no copy. `Part::End(outcome)` at the end |
 | `collect(stream, now, &mut region)` | Collects the whole body into one region, whose free capacity bounds it: `Collect::Complete(trailers)`, `Collect::TooLarge`, `Collect::Interrupted(outcome)`, or `Collect::More` while bytes are still to come |
+| `accept(stream, now)` | `true`: the request body is accepted, and a request that waits for `100 Continue` gets it now. `false`: the output queue has no room: send the output, and call again. See [100 Continue](#100-continue) |
 | `respond(stream, &response, now)` | `true`: the response head went out. `false`: the transport still holds the regions of the heads before |
 | `write(stream, &data, now)`, `finish(stream, now)` | The response body, with no copy, and its end. A call that finds no room refuses with `Kind::Overload`: send the output, and call again. Over TLS, `output(&mut pool)` seals the plaintext that waits |
 | `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the transport holds the regions of the heads before, while the output queue is full, or, on HTTP/2, while the chunk before waits for the output: send the output, and call again. A section larger than `head.head_bytes` refuses at once with `Kind::Overload`. On HTTP/1.1, only a body of unknown length, in chunks, has trailers |
@@ -185,15 +186,24 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `release()` | The end of the connection when it can drop, as `Closed`, and `None` before it |
 | `received`, `receive`, `region`, `output`, `ack`, `end_input`, `advance`, `outstanding` | The transport calls, as on a [host connection](caller-driven.md) |
 
-The request head is a `message::RequestHead`: see [message heads](#message-heads). On HTTP/1.1,
-the first body read accepts the body: a request that waits for `100 Continue` gets it then. A
-response before that read refuses such a body, because the client then need not send it: a later
-read gives `Part::End(Outcome::Cancelled)`, and the connection closes after the response. To send
-a response while you read the body, for example an echo, read the first part, and then respond.
-When you respond and do not read the body, the server reads and discards it, up to `drain_bytes`,
-or the connection closes after the response. On HTTP/2, a stream whose handler you close before the
-end of its request body gets `RST_STREAM` with `NO_ERROR` after the response (RFC 9113, section
-8.1), and no body drains.
+The request head is a `message::RequestHead`: see [message heads](#message-heads). When you
+respond and do not read the body, the server reads and discards it, up to `drain_bytes`, or the
+connection closes after the response. On HTTP/2, a stream whose handler you close before the end
+of its request body gets `RST_STREAM` with `NO_ERROR` after the response (RFC 9113, section 8.1),
+and no body drains.
+
+### 100 Continue
+
+A request with `expect: 100-continue` sends its body only after the server sends `100 Continue`
+(RFC 9110, section 10.1.1). curl does this for an upload of unknown length. The server sends the
+`100` when you accept the body: at its first read, or with `accept(stream, now)`. Thus a handler
+that refuses a request before any read, for example with 401 or 413, lets the client skip the
+upload.
+
+A response head before the accept refuses the body, because the client then need not send it. On
+HTTP/1.1, a later read gives `Part::End(Outcome::Cancelled)`, and the connection closes after the
+response. On HTTP/2, no `100` follows the head. To read the body after the head, for example in an
+echo, call `accept` first, and then respond.
 
 ## Message heads
 

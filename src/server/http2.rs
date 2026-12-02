@@ -72,6 +72,7 @@ struct Exchange {
     /// The request is HEAD: its response has no body.
     head: bool,
     connect: bool,
+    expect: Expect,
     out: Option<Out>,
     /// A reset of the server that waits for room in the output queue.
     reset: Option<ErrorCode>,
@@ -83,6 +84,18 @@ struct Exchange {
     changed: bool,
 }
 
+/// The `100 Continue` of a request that waits for it before it sends its body (RFC 9110, section
+/// 10.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// The request waits for no `100`, or it has its `100` or its final head.
+    None,
+    /// The request waits, and the application has not accepted its body.
+    Waits,
+    /// The application accepted the body: the `100` goes at the next drive with room.
+    Owed,
+}
+
 impl Exchange {
     fn new(id: u32, stage: Stage) -> Self {
         Self {
@@ -92,6 +105,7 @@ impl Exchange {
             declared: None,
             head: false,
             connect: false,
+            expect: Expect::None,
             out: None,
             reset: None,
             ended: false,
@@ -334,8 +348,47 @@ impl Http {
 
     /// Gives the next queued part of the body of `stream` to its consumer.
     pub(super) fn h2_feed(&mut self, stream: Stream) -> Result<(), Error> {
+        self.h2_accept(stream)?;
         self.h2().given(stream)?.inflow.feed();
         Ok(())
+    }
+
+    /// Accepts the request body of `stream`: a request that waits for `100 Continue` gets it at
+    /// the next drive with room, before its final head.
+    pub(super) fn h2_accept(&mut self, stream: Stream) -> Result<(), Error> {
+        let exchange = self.h2().given(stream)?;
+        if exchange.expect == Expect::Waits {
+            exchange.expect = Expect::Owed;
+        }
+        Ok(())
+    }
+
+    /// Sends the `100 Continue` that the stream at `index` owes. Gives `false` when the head
+    /// regions or the output queue have no room.
+    fn h2_continue(&mut self, index: usize) -> Result<bool, Error> {
+        if self.h2().exchanges[index].expect != Expect::Owed {
+            return Ok(true);
+        }
+        let Ok(region) = self.heads.acquire() else {
+            return Ok(false);
+        };
+        let id = self.h2().exchanges[index].id;
+        let line = FieldLine {
+            name: b":status",
+            value: b"100",
+            never_indexed: false,
+        };
+        let (session, outbound) = self.h2_parts();
+        match session
+            .connection()
+            .headers(outbound, id, [line].into_iter(), false, region)
+        {
+            Ok(()) => {}
+            Err(error) if error.kind() == Kind::Overload => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        self.h2().exchanges[index].expect = Expect::None;
+        Ok(true)
     }
 
     /// The work of the streams before each drive: the credit of the bytes that the application
@@ -384,6 +437,11 @@ impl Http {
                 self.h2().exchanges[index].inflow.untake_credit(credit);
                 return budget_room(error);
             }
+        }
+        // An accepted body gets its 100 before its final head.
+        let exchange = &self.h2().exchanges[index];
+        if matches!(exchange.stage, Stage::Given) && !exchange.ended && !self.h2_continue(index)? {
+            return Ok(Settled::Full);
         }
         // The frame that ends a finished response goes after its last chunk.
         if self.h2_end(index)? {
@@ -519,6 +577,14 @@ impl Http {
                         exchange.declared = head.length();
                         exchange.head = head.method() == Method::HEAD;
                         exchange.connect = head.method() == Method::CONNECT;
+                        // A request with no body needs no 100. HTTP/2 field names are lowercase,
+                        // and a field value has no whitespace at its ends (RFC 9113, section 8.2.1).
+                        let expects = head.fields().any(|field| {
+                            field.name() == b"expect" && field.value().eq_ignore_ascii_case(b"100-continue")
+                        });
+                        if expects && !end_stream {
+                            exchange.expect = Expect::Waits;
+                        }
                         Stage::Fresh(RequestHead::h2_form(head))
                     }
                 };
@@ -751,6 +817,10 @@ impl Http {
                 "the response head is larger than the head region: give a larger head_bytes",
             ));
         }
+        // An accepted body gets its 100 before this head.
+        if !self.h2_continue(index)? {
+            return Ok(false);
+        }
         let Ok(region) = self.heads.acquire() else {
             return Ok(false);
         };
@@ -760,6 +830,8 @@ impl Http {
             Err(error) if error.kind() == Kind::Overload => return Ok(false),
             Err(error) => return Err(error),
         }
+        // A body that still waits gets no 100 after the final head.
+        self.h2().exchanges[index].expect = Expect::None;
         self.h2().exchanges[index].out = Some(Out {
             length: if bodiless { Some(0) } else { length },
             written: 0,

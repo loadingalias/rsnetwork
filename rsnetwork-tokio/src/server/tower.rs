@@ -24,6 +24,8 @@ pub struct TowerReader {
     shared: Weak<Shared<Core>>,
     stream: Stream,
     wait: Option<(Registration, Pin<Box<Option<Sleep>>>)>,
+    /// One count of the token of its mount: the mount sees that the handler still holds the body.
+    _held: Arc<()>,
 }
 
 impl ReadBody for TowerReader {
@@ -69,20 +71,23 @@ impl Server {
         B: Body + Send + 'static,
     {
         let mount = Arc::new((adapter, service));
-        Self::serve(listener, connections_max, pools, make, move |exchange| {
+        Self::serve(listener, connections_max, pools, make, move |mut exchange| {
             let mount = Arc::clone(&mount);
             async move {
                 let (adapter, service) = &*mount;
+                let held = Arc::new(());
                 let reader = TowerReader {
                     shared: Arc::downgrade(&exchange.shared),
                     stream: exchange.stream,
                     wait: None,
+                    _held: Arc::clone(&held),
                 };
                 let request = adapter.tower_request(exchange.head(), reader)?;
                 let (parts, body) = {
                     let mut service = service.clone();
                     dispatch(&mut service, request).await?.into_parts()
                 };
+                exchange.accept_held(&held).await?;
                 let body = pin!(body);
                 exchange
                     .respond_http(adapter, Response::from_parts(parts, adapter.tower_body(body)))

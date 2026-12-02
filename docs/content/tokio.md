@@ -169,7 +169,7 @@ to wait for:
 | `client::Http2` | `send`, `drive`, `close` | `negotiated`, `export` |
 | `client::Exchange` | `write`, `finish`, `finish_with_trailers`, `response`, `next`, `read_into`, `collect`, `prioritize` | `delivered` |
 | `server::Http` | `request`, `close` | `shutdown` |
-| `server::Exchange` | `respond`, `write`, `finish`, `finish_with_trailers`, `next`, `read_into`, `collect` | `head`, `cancel`, `prioritize`, `delivery`, `negotiated`, `export` |
+| `server::Exchange` | `accept`, `respond`, `write`, `finish`, `finish_with_trailers`, `next`, `read_into`, `collect` | `head`, `cancel`, `prioritize`, `delivery`, `negotiated`, `export` |
 | `tls::Stream` | `handshake`, `read_into`, `next`, `write`, `close` | `written`, `sent`, `closure`, `export` |
 
 - A call gives its value when the core gives one. `read_into` never gives `Read::Wait`, and

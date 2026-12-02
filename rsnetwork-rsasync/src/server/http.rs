@@ -3,6 +3,7 @@
 use core::fmt;
 use core::future::poll_fn;
 use core::task::Poll;
+use std::sync::Arc;
 
 use rsnetwork::body::Part;
 use rsnetwork::buffer::Lease;
@@ -24,6 +25,8 @@ const REGIONS_PER_YIELD: u32 = 32;
 pub struct Incoming<S: Tcp> {
     shared: S::Weak<Shared<S, Core>>,
     stream: Stream,
+    /// One count of the token of its mount: the mount sees that the handler still holds the body.
+    _held: Arc<()>,
 }
 
 impl<S: Tcp> fmt::Debug for Incoming<S> {
@@ -55,14 +58,17 @@ where
     F: Future<Output = Result<Response<B>, Error>>,
     B: Body,
 {
+    let held = Arc::new(());
     let body = Incoming {
         shared: S::downgrade(&exchange.shared),
         stream: exchange.stream,
+        _held: Arc::clone(&held),
     };
     let result = adapter.handle(exchange.head(), body, handler);
     let adapter = adapter.clone();
     async move {
         let response = result?.await?;
+        exchange.accept_held(&held).await?;
         adapter.respond(&mut exchange, response).await
     }
 }

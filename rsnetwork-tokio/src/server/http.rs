@@ -21,6 +21,8 @@ use crate::shared::Shared;
 pub struct Incoming {
     shared: Weak<Shared<Core>>,
     stream: Stream,
+    /// One count of the token of its mount: the mount sees that the handler still holds the body.
+    _held: Arc<()>,
 }
 
 impl Body for Incoming {
@@ -47,15 +49,18 @@ impl Server {
         F: Future<Output = Result<Response<B>, Error>> + Send + 'static,
         B: Body<next(..): Send> + Send + 'static,
     {
-        Self::serve(listener, connections_max, pools, make, move |exchange| {
+        Self::serve(listener, connections_max, pools, make, move |mut exchange| {
+            let held = Arc::new(());
             let body = Incoming {
                 shared: Arc::downgrade(&exchange.shared),
                 stream: exchange.stream,
+                _held: Arc::clone(&held),
             };
             let result = adapter.handle(exchange.head(), body, &handler);
             let adapter = adapter.clone();
             async move {
                 let response = result?.await?;
+                exchange.accept_held(&held).await?;
                 exchange.respond_http(&adapter, response).await
             }
         })

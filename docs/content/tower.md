@@ -44,6 +44,7 @@ On rsasync, enable `tower` on `rsnetwork-rsasync`. On the local workers, call `l
 Each exchange clones the service once. It polls that clone for readiness and calls it once when ready.
 A pending service stays within the server's connection and stream limits.
 The exchange owns the returned body until its final frame. A handler panic on HTTP/2 resets its stream. Other streams can finish.
+Before the response head, the mount accepts a request body that the service still holds, for example in its response body. Thus a client that waits for `100 Continue` sends the body. A body that the service dropped unread stays refused. [100 Continue](server.md#100-continue)
 
 ## Use your own event loop
 
@@ -55,6 +56,8 @@ Caller-driven dispatch borrows the service. It accepts single-threaded services 
 2. Poll `rsnetwork::tower::dispatch(&mut service, request)` in your event loop. A pending reader must arrange a wake.
 3. Pin the returned body. Pass it to `Adapter::tower_body` and feed each part to the native stream under its write limit.
 4. Confirm `Outcome::Complete` before sending the bytes or head that finish the response. Forward any trailers. Cancel the exchange if the producer fails.
+
+Before the response head, call `server::Http::accept` when the service still holds the request body, so a client that waits for `100 Continue` sends it.
 
 For HTTP/1.1 and HTTP/2, read request parts with `server::Http::next`.
 When `Http::respond` sends a zero-length response, that call finishes it.

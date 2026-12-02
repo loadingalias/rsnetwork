@@ -429,6 +429,28 @@ impl Http {
         }
     }
 
+    /// Accepts the request body of `stream` at `now`: a request that waits for `100 Continue`
+    /// gets it now, before its response head. The first read of the body accepts it too. A
+    /// response head before either refuses such a body on HTTP/1.1, so accept first when you
+    /// respond before you read, for example to echo the body. After the head, it sends nothing.
+    ///
+    /// Gives `false` when the output queue has no room for the `100`: wait as
+    /// [`wait`](Self::wait) says, and accept again. Refuses with [`Kind::Misuse`] when the stream
+    /// is not open.
+    pub fn accept(&mut self, stream: Stream, now: Instant) -> Result<bool, Error> {
+        self.writable(now)?;
+        match self.link.engine_ref() {
+            Protocol::H1(..) => match self.h1_accept(stream) {
+                Err(error) if error.kind() == Kind::Overload => return Ok(false),
+                result => result?,
+            },
+            Protocol::H2(..) => self.h2_accept(stream)?,
+            Protocol::Pending => return Err(not_open()),
+        }
+        self.pump(now)?;
+        Ok(true)
+    }
+
     /// Sends the head of `response` to the request of `stream`, at `now`. A length of `Some(0)`
     /// finishes the response here. On HTTP/2, a response to HEAD or a status of 204 or 304 also
     /// finishes here. For other responses, send any body bytes with [`write`](Self::write),

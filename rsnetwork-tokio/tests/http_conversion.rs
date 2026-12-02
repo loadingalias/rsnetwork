@@ -5,6 +5,9 @@
 #[expect(dead_code, reason = "these cases use the listener and the cleartext clients")]
 mod support;
 
+#[path = "../../tests/h1/expect.rs"]
+mod expect;
+
 use core::num::NonZeroUsize;
 use std::assert_matches;
 use std::sync::Arc;
@@ -84,6 +87,54 @@ fn http_conversion_streams_the_request_body_and_trailers_after_the_handler_retur
         assert_eq!(data, b"after handler");
         client.close().await.unwrap();
         assert_eq!(server.close(Clock.deadline(PATIENCE)).await.failed, 0);
+    });
+}
+
+#[test]
+fn a_handler_that_holds_the_request_body_gets_it_after_100_and_one_that_drops_it_refuses_it() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let echo = Server::serve_http(
+            listener,
+            NonZeroUsize::MIN,
+            support::pools(&support::budget()),
+            || Ok(connection(support::core_server)),
+            Adapter::new(HEAD, &support::budget()),
+            |request| async move { Ok(Response::new(request.into_body())) },
+        );
+        let (continued, response) = tokio::task::spawn_blocking(move || expect::send(address, "/echo", PATIENCE))
+            .await
+            .unwrap();
+        assert!(
+            continued,
+            "the handler holds the request body, so the server asks for it"
+        );
+        assert_eq!(expect::body(&response), expect::BODY);
+        assert_eq!(echo.close(Clock.deadline(PATIENCE)).await.failed, 0);
+
+        let (listener, address) = support::listener().await;
+        let store = Server::serve_http(
+            listener,
+            NonZeroUsize::MIN,
+            support::pools(&support::budget()),
+            || Ok(connection(support::core_server)),
+            Adapter::new(HEAD, &support::budget()),
+            |request| {
+                drop(request);
+                async { Ok(Response::new(Some(Lease::from(&b"stored"[..])))) }
+            },
+        );
+        // The client sends no body byte before a 100, so the response comes with no body.
+        let (continued, response) = tokio::task::spawn_blocking(move || expect::send(address, "/store", PATIENCE))
+            .await
+            .unwrap();
+        assert!(
+            !continued,
+            "the handler dropped the request body, but the server asked for it"
+        );
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+        assert_eq!(expect::body(&response), b"stored");
+        store.close(Clock.deadline(PATIENCE)).await;
     });
 }
 

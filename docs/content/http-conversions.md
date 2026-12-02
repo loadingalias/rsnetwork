@@ -33,14 +33,14 @@ fn serve_echo(
 ```
 
 Create the adapter with `Adapter::new(limits.head, &budget)`. Call `server.close(deadline).await` to drain and join the server.
-On HTTP/1.1, the adapter sends the response head before this body reads the request body. A request that waits for `100 Continue`, for example a curl upload of unknown length, then gets no `100`, so its body is refused: it ends `Outcome::Cancelled`, and the echo ends cancelled. [Server requests](server.md#the-calls)
+A handler that keeps its request body, as this echo does, gets the body also from a client that waits for `100 Continue`, for example a curl upload of unknown length. Before the response head, the mount accepts each body that the handler still holds: in its response, or in a task that reads it later. A handler that drops the body unread refuses it: the client gets no `100`, and sends no body. [100 Continue](server.md#100-continue)
 Return `()` for an empty response, `Some(lease)` for one region, or implement `rsnetwork::http::Body` for a producer.
 Its `next` method yields a native `Part`. Only `Part::End(Outcome::Complete(...))` finishes a response.
 A handler can read the original reset code from its incoming body. A failed outgoing body cancels its own exchange. [Body outcomes](body.md#outcomes)
 
 On rsasync, enable `http` on `rsnetwork-rsasync`. On the local workers, call `local::Server::serve_http(&mut handle, address, accept, pools, make, adapter, handler)`: the handler runs on the worker of its connection, so it and its body can hold `!Send` state. On the movable pool, call `movable::Server::serve_http(listener, connections_max, pools, make, adapter, handler)`: the handler, its future, and its body must be `Send`. [rsasync server](rsasync.md#mount-an-http-typed-handler-or-a-tower-service)
 
-Each binding sends the response with one loop of the core, `Adapter::respond(&mut exchange, response)`. A binding of your own implements `rsnetwork::http::Respond` for its exchange: the calls `head`, `respond`, `respond_streaming`, `write`, `finish`, and `finish_with_trailers`, and `yield_now`, which lets the other work of the host run between two regions.
+Each binding sends the response with one loop of the core, `Adapter::respond(&mut exchange, response)`. A binding of your own implements `rsnetwork::http::Respond` for its exchange: the calls `head`, `respond`, `respond_streaming`, `write`, `finish`, and `finish_with_trailers`, and `yield_now`, which lets the other work of the host run between two regions. Before `Adapter::respond`, it calls `server::Http::accept` when the handler still holds the request body, so the handler gets a body that waits for `100 Continue`.
 The adapter checks the body outcome before it sends a zero-length response, a response to HEAD, or status 204 or 304.
 A HEAD response can declare the size of the selected representation and return `()`.
 For fixed-length HTTP/1 responses, the adapter holds the last region until the producer confirms completion.
@@ -48,7 +48,7 @@ Earlier regions stream as they arrive. This keeps a source reset from appearing 
 HTTP/2 can carry trailers with any declared length, including zero. On HTTP/1.1, return an unknown length to stream a body with trailers.
 
 On a caller-driven HTTP/1.1 or HTTP/2 server, call `Http::handle_http`.
-The request body holds the stream identifier. Read its parts through `Http::next`, then send the converted response under the same stream's backpressure.
+The request body holds the stream identifier. Read its parts through `Http::next`, then send the converted response under the same stream's backpressure. To read the body after the response head, call `Http::accept` before the head.
 On caller-driven HTTP/3, pass the head and stream from `Event::Request` to `Adapter::handle`.
 Pass the handler's response to `Connection::respond_http`. Each DATA event keeps its QUIC flow-control credit until the consumer releases it. [HTTP/3 message delivery](http3.md#send-and-receive-a-message)
 

@@ -682,6 +682,35 @@ fn a_response_before_the_100_refuses_the_body_and_its_read_ends_cancelled() {
     );
 }
 
+#[test]
+fn an_accept_before_the_response_sends_100_and_the_body_comes_after_the_head() {
+    // An echo responds before it reads its body: the accept asks for the body first, so the
+    // client sends it, and the connection persists.
+    let mut server = plain();
+    give(
+        &mut server,
+        b"POST /echo HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\nexpect: 100-continue\r\n\r\n",
+    );
+    let (stream, _) = server.request(at(0)).unwrap().expect("a request");
+    assert!(server.accept(stream, at(0)).unwrap());
+    let streamed = Response {
+        status: Status::new(200).unwrap(),
+        fields: &[],
+        length: None,
+    };
+    assert!(server.respond(stream, &streamed, at(0)).unwrap());
+    assert_eq!(
+        take(&mut server),
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 \r\ntransfer-encoding: chunked\r\n\r\n"
+    );
+    give(&mut server, b"2\r\nok\r\n0\r\n\r\n");
+    assert_matches!(server.next(stream, at(0)).unwrap(), Some(Part::Data(data)) if data.bytes() == b"ok");
+    assert_matches!(
+        server.next(stream, at(0)).unwrap(),
+        Some(Part::End(Outcome::Complete(None)))
+    );
+}
+
 #[cfg(feature = "tower")]
 #[test]
 fn tower_serves_a_chunked_http1_upload_on_a_caller_driven_connection() {

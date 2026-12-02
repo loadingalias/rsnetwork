@@ -5,6 +5,9 @@
 #[expect(dead_code, reason = "the Tower cases use the cleartext server and client fixtures")]
 mod support;
 
+#[path = "../../tests/h1/expect.rs"]
+mod expect;
+
 use core::future::{pending, poll_fn};
 use core::num::NonZeroUsize;
 use core::pin::Pin;
@@ -18,7 +21,7 @@ use axum::body::Body as AxumBody;
 use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::Lease;
 use rsnetwork::drive::Kind;
@@ -127,6 +130,40 @@ fn tower_serves_response_bytes_and_trailers_after_the_router_returns() {
         assert_matches!(client.next().await.unwrap(), Part::End(Outcome::Complete(None)));
         client.close().await.unwrap();
         assert_eq!(server.close(Clock.deadline(PATIENCE)).await.failed, 0);
+    });
+}
+
+#[test]
+fn tower_asks_for_a_request_body_that_the_router_holds_and_refuses_one_that_it_drops() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let app = Router::new()
+            .route("/echo", put(|body: AxumBody| async move { body }))
+            .route("/store", put(|| async { "stored" }));
+        let server = Server::serve_tower(
+            listener,
+            NonZeroUsize::MIN,
+            support::pools(&support::budget()),
+            || Ok(connection(support::core_server)),
+            Adapter::new(HEAD, &support::budget()),
+            app,
+        );
+        let send = |target| tokio::task::spawn_blocking(move || expect::send(address, target, PATIENCE));
+        let (continued, response) = send("/echo").await.unwrap();
+        assert!(
+            continued,
+            "the router holds the request body, so the server asks for it"
+        );
+        assert_eq!(expect::body(&response), expect::BODY);
+        // The client sends no body byte before a 100, so the response comes with no body.
+        let (continued, response) = send("/store").await.unwrap();
+        assert!(
+            !continued,
+            "the router dropped the request body, but the server asked for it"
+        );
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+        assert_eq!(expect::body(&response), b"stored");
+        server.close(Clock.deadline(PATIENCE)).await;
     });
 }
 
