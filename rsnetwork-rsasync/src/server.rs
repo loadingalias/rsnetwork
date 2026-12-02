@@ -170,6 +170,7 @@ impl<S: Tcp> Exchange<S> {
     /// Accepts the request body before the head of a mounted handler that still holds it, as the
     /// count of `held` shows, so a body that waits for `100 Continue` comes, for example to an
     /// echo. A body that the handler dropped stays refused.
+    #[cfg(feature = "http")]
     pub(crate) async fn accept_held(&mut self, held: &Arc<()>) -> Result<(), Error> {
         if Arc::strong_count(held) > 1 {
             self.accept().await

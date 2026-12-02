@@ -29,5 +29,10 @@ tower = ["http", "rsnetwork/tower"]
 name = "h1_interop_rsasync"
 path = "tests/h1/interop.rs"
 
+# The streaming example of both modes, which `cargo xtask test` runs as a test.
+[[example]]
+name = "streaming"
+test = true
+
 [lints]
 workspace = true

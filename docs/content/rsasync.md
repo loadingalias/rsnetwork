@@ -21,6 +21,10 @@ macOS, both modes have run evidence on aarch64 with kqueue: the tests of the pac
 macOS on x86_64 has no run evidence. The HTTP/1.1 conformance suite runs through the binding on a
 local stream only. HTTP/2 on this binding is not built yet.
 
+[Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
+local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
+backpressure, a cancel, a deadline, and the close of each server.
+
 ## Prerequisites
 
 - An rsasync runtime: `Runtime::builder().local_workers(n)` for the local mode,
