@@ -440,13 +440,14 @@ where
 
 /// What the acceptor waits for.
 enum Turn {
-    /// A place reserved on this worker.
-    Place(usize),
+    /// A worker has a free place.
+    Place,
     Close,
 }
 
 /// The acceptor: binds the listener of `address` on this worker, gives its result to `hand`, and
-/// then gives each connection to the worker of a place that it reserved first, until the close.
+/// then, while a worker has a free place, accepts a connection and gives it to the worker with the
+/// fewest live connections at that moment, until the close.
 /// A connection over the limits waits in the backlog. Its task has the index of the last task of
 /// `signal`. `unbound` tells the bind when this task drops before it. Gives the accepts that
 /// failed.
@@ -485,11 +486,10 @@ async fn give(
             if signal.poll(task, cx).is_some() {
                 return Poll::Ready(Turn::Close);
             }
-            hand.reserve(last, cx)
-                .map_or(Poll::Pending, |worker| Poll::Ready(Turn::Place(worker)))
+            hand.poll_place(cx).map(|()| Turn::Place)
         })
         .await;
-        let Turn::Place(worker) = turn else { break };
+        let Turn::Place = turn else { break };
         let event = {
             let mut accept = pin!(accepted(&mut listener));
             poll_fn(|cx| {
@@ -503,24 +503,27 @@ async fn give(
         match event {
             Event::Accepted(Ok(stream)) => match stream.into_fd() {
                 Ok(fd) => {
+                    // The choice comes after the accept, so a connection that ended while the
+                    // accept waited counts.
+                    let worker = hand.reserve(last);
                     hand.give(worker, fd);
                     last = worker;
-                    continue;
                 }
                 // A stream that ran no operation has no state, so this does not come: the
                 // refused stream closes at its drop.
                 Err(_) => counts.refused = counts.refused.saturating_add(1),
             },
             Event::Refused | Event::Accepted(Err(_)) => counts.refused = counts.refused.saturating_add(1),
-            Event::Close => {
-                hand.release(worker);
-                break;
-            }
+            Event::Close => break,
         }
-        hand.release(worker);
     }
     if let Ok(close) = listener.close() {
         let _closed = close.await;
+    }
+    // A connection given after its worker drained at the close waits in its inbox: it closes, and
+    // counts as refused.
+    for worker in 0..hand.workers() {
+        counts.refused = counts.refused.saturating_add(hand.drain(worker));
     }
     counts
 }

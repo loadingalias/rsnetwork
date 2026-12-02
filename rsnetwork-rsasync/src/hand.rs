@@ -1,9 +1,11 @@
 //! The hand-off of the single acceptor of a local server: the accepted descriptors that wait for
 //! each worker, and the live connections of each worker, which the acceptor reads to choose one.
 //!
-//! Only the acceptor adds a connection, and only after it reserved a place below the limit of the
-//! worker, so the count of a worker never passes its limit. A worker gives a place back at the end
-//! of each connection, and wakes the acceptor when it waits for a place.
+//! The acceptor accepts a connection only while a worker has a free place. Then it reserves a place
+//! on the worker with the fewest live connections at that moment: a connection that ended while the
+//! accept waited counts. Only the acceptor adds a connection, so the count of a worker never passes
+//! its limit. A worker gives a place back at the end of each connection, and wakes the acceptor
+//! when it waits for a place.
 
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
@@ -72,27 +74,35 @@ impl Hand {
         })
     }
 
-    /// Reserves a place on the worker with the fewest live connections below the limit, the first
-    /// of them after `last` in turn, and gives its index. With no free place, `cx`, the acceptor,
-    /// wakes at the next one.
-    pub(crate) fn reserve(&self, last: usize, cx: &Context<'_>) -> Option<usize> {
-        let choose = || {
-            let count = self.inboxes.len();
-            (1..=count)
-                .map(|step| (last + step) % count)
-                .map(|index| (index, self.inboxes[index].live.load(Ordering::Acquire)))
-                .filter(|&(_, live)| live < self.places)
-                .min_by_key(|&(_, live)| live)
-                .map(|(index, _)| index)
+    /// Whether a worker has a free place. Else `cx`, the acceptor, wakes at the next one.
+    pub(crate) fn poll_place(&self, cx: &Context<'_>) -> Poll<()> {
+        let free = || {
+            self.inboxes
+                .iter()
+                .any(|inbox| inbox.live.load(Ordering::Acquire) < self.places)
         };
-        let chosen = choose().or_else(|| {
-            wake_at(&mut lock(&self.acceptor), cx);
-            // A place that a worker gave back before the waker was in place.
-            choose()
-        })?;
-        // Only the acceptor adds, so the count stays below the limit.
+        if free() {
+            return Poll::Ready(());
+        }
+        wake_at(&mut lock(&self.acceptor), cx);
+        // A place that a worker gave back before the waker was in place.
+        if free() { Poll::Ready(()) } else { Poll::Pending }
+    }
+
+    /// Reserves a place on the worker with the fewest live connections now, the first of them
+    /// after `last` in turn, and gives its index. Call it after [`poll_place`](Self::poll_place)
+    /// gave a free place: only the acceptor adds, so that place is still free.
+    pub(crate) fn reserve(&self, last: usize) -> usize {
+        let count = self.inboxes.len();
+        let chosen = (1..=count)
+            .map(|step| (last + step) % count)
+            .map(|index| (index, self.inboxes[index].live.load(Ordering::Acquire)))
+            .filter(|&(_, live)| live < self.places)
+            .min_by_key(|&(_, live)| live)
+            .map(|(index, _)| index);
+        let chosen = chosen.expect("a free place stays free until the acceptor reserves it");
         self.inboxes[chosen].live.fetch_add(1, Ordering::AcqRel);
-        Some(chosen)
+        chosen
     }
 
     /// The workers of the hand-off.
@@ -136,16 +146,16 @@ impl Hand {
     }
 
     /// Closes each connection that waits for `worker`, at the close of the server, and gives back
-    /// its place. Gives how many it closed.
+    /// its place. Gives how many it closed. The queue keeps its room for each place.
     pub(crate) fn drain(&self, worker: usize) -> u64 {
-        let waiting = core::mem::take(&mut lock(&self.inboxes[worker].queue).0);
         let mut closed = 0;
-        for fd in waiting {
+        loop {
+            let waiting = lock(&self.inboxes[worker].queue).0.pop_front();
+            let Some(fd) = waiting else { return closed };
             drop(fd);
             self.release(worker);
             closed += 1;
         }
-        closed
     }
 
     /// Gives the result of the bind of the listener to the call that waits for it.
