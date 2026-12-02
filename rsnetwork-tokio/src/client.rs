@@ -147,13 +147,15 @@ impl Http1 {
     }
 
     /// Ends the connection: the exchange in flight ends with it, and over TLS the client sends
-    /// `close_notify`. It waits until the transport accepted each output, and then closes the
-    /// socket. Gives the end of the connection.
+    /// `close_notify`. It waits until the transport accepted each output that can go, and then
+    /// closes the socket: output that cannot go makes the close reset the connection. Gives the
+    /// end of the connection, for example [`Kind::Deadline`] after an exchange that expired.
     pub async fn close(mut self) -> Result<(), Error> {
         self.socket.connection_mut().close(Clock.now())?;
         let end = self.socket.release().await?;
-        let unsent = self.socket.close();
-        assert!(unsent.is_empty(), "a released connection has no output that did not go");
+        // Output that did not go, for example after a deadline, makes the close reset the
+        // connection, and the end of the connection says why.
+        let _unsent = self.socket.close();
         end
     }
 }

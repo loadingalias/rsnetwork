@@ -121,12 +121,14 @@ client() {
 	endpoint "$binding" client
 	# A step that stalls fails its cells.
 	timeout 300 "${CMD[@]}" "$@" > "$OUT/client-$binding-$peer.log" 2>&1
-	if ! grep -q '^CASE ' "$OUT/client-$binding-$peer.log"; then
-		cell "$binding" "$peer" client FAIL "$(tail -3 "$OUT/client-$binding-$peer.log" | tr '\n' ';')"
-	fi
 	while read -r _ case verdict detail; do
 		cell "$binding" "$peer" "$case" "$verdict" "$detail"
 	done < <(grep '^CASE ' "$OUT/client-$binding-$peer.log")
+	# A case with no result, for example after a crash or the time limit, fails.
+	for case in "${@:3}"; do
+		grep -q "^CASE $case " "$OUT/client-$binding-$peer.log" ||
+			cell "$binding" "$peer" "$case" FAIL "no result: $(tail -3 "$OUT/client-$binding-$peer.log" | tr '\n' ';')"
+	done
 }
 
 URL() { echo "https://server.test:$PORT$1"; }

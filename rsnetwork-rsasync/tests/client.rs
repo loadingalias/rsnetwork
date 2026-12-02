@@ -134,6 +134,37 @@ each_mode! {
     }
 
     #[test]
+    fn a_close_after_the_deadline_gives_the_deadline_while_the_body_still_comes() {
+        mode::run(|| async {
+            for transport in [Transport::Plain, Transport::Tls] {
+                // A slow body: one part each 50 ms, past the deadline of the client.
+                let (mut listener, address) = mode::listener().await;
+                mode::spawn(async move {
+                    let mut server = mode::server(transport, &mut listener).await;
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    exchange.respond(&ok(Some(1 << 20))).await.unwrap();
+                    let part = Lease::from(vec![b'p'; 1024]);
+                    // The writes end when the client closes.
+                    while exchange.write(&part).await.is_ok() {
+                        let _fired = rsasync::task::timer(Clock.deadline(Duration::from_millis(50)))
+                            .unwrap()
+                            .await;
+                    }
+                });
+                let mut client = mode::client(transport, address).await;
+                client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
+                client.response().await.unwrap();
+                let mut region = WriteLoan::new(Vec::with_capacity(1 << 20));
+                let error = client.collect(&mut region).await.unwrap_err();
+                assert_eq!(error.kind(), Kind::Deadline, "{transport:?}");
+                // An expired exchange ends its connection, so its close gives the deadline.
+                let end = client.close().await.unwrap_err();
+                assert_eq!(end.kind(), Kind::Deadline, "{transport:?}");
+            }
+        });
+    }
+
+    #[test]
     fn over_tls_the_deadline_covers_the_handshake() {
         mode::run(|| async {
             // The server accepts the connection, and never answers.
