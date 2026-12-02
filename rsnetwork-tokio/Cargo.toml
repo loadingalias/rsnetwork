@@ -37,6 +37,11 @@ test = true
 name = "streaming"
 test = true
 
+# A byte protocol over the TLS stream, which `cargo xtask test` runs as a test.
+[[example]]
+name = "tls_protocol"
+test = true
+
 # The endpoint of the HTTP/2 interop runs with independent peers (`tests/h2/run.sh`).
 [[example]]
 name = "h2_interop"

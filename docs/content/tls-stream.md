@@ -81,6 +81,10 @@ Only `Outcome::Complete` proves that the answer is whole. When your protocol fra
 messages, for example with a length before each one, it can also tell an incomplete message from
 a `Truncated` end.
 
+[A byte protocol over TLS on Tokio](tls-protocol-example.md) is a complete program with a length
+before each frame: a trust failure, partial I/O, backpressure, a timeout that loses no byte, a
+cancel, and a clean close.
+
 ## The calls
 
 | Call | Result |
