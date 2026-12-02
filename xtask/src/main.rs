@@ -134,12 +134,12 @@ const TOKIO_CLOSURE: &[&str] = &[
 /// user.
 const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rsnetwork-udp"];
 
-/// The package that compiles only on Linux (N108). On another host, the build of the host compiles
-/// it to nothing, so `check` also lints and documents it for [`LINUX_TARGET`].
+/// The package with code only on Linux: the listener group of the rsasync binding (N130). On
+/// another host, `check` also lints and documents it for [`LINUX_TARGET`].
 const LINUX_PACKAGE: &str = "rsnetwork-rsasync";
 
-/// The Linux target of `check` on another host. `rust-toolchain.toml` installs it, and the Linux
-/// tests of the Mac run on it in the Docker VM (`.cargo/linux-runner.sh`).
+/// The Linux target of `check` on another host. `rust-toolchain.toml` installs it. A Linux test run
+/// on the Mac uses it in the Docker VM (`.cargo/linux-runner.sh`).
 const LINUX_TARGET: &str = "aarch64-unknown-linux-musl";
 
 /// Environment variables that change compilation without notice. Each command

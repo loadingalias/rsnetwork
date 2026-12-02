@@ -315,7 +315,8 @@ impl<S: Tcp> Drop for Exchange<S> {
 #[non_exhaustive]
 pub enum Topology {
     /// One listener on each of `workers` local workers, in one reuse-port group: the kernel
-    /// spreads the connections, and each one stays on the worker that accepted it.
+    /// spreads the connections, and each one stays on the worker that accepted it. Only on Linux.
+    #[cfg(target_os = "linux")]
     ListenerGroup {
         /// The workers, each with its own listener.
         workers: u32,

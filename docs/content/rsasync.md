@@ -15,10 +15,11 @@ The stream that you give a connection selects its mode: an `rsasync::local::TcpS
 `rsasync::movable::TcpStream`. The sealed trait `rsnetwork_rsasync::Tcp` names these two types.
 
 rsnetwork is in development and has no release. `rsnetwork-rsasync` is a package of the rsnetwork
-repository. It has items only on Linux, on x86_64 and aarch64. Both modes have run evidence on
-Linux on x86_64 with io_uring, and the local mode also on aarch64 with io_uring. The HTTP/1.1
-conformance suite runs through the binding on a local stream only. HTTP/2 on this binding is not
-built yet.
+repository. It has items only on Linux and macOS, on x86_64 and aarch64. Both modes have run
+evidence on Linux on x86_64 with io_uring, and the local mode also on aarch64 with io_uring. On
+macOS, both modes have run evidence on aarch64 with kqueue: the tests of the package pass there.
+macOS on x86_64 has no run evidence. The HTTP/1.1 conformance suite runs through the binding on a
+local stream only. HTTP/2 on this binding is not built yet.
 
 ## Prerequisites
 
@@ -52,13 +53,18 @@ placement, and the report of the close names it too.
 
 | `Placement` | How the workers get their connections | `Topology` |
 | --- | --- | --- |
-| `ListenerGroup` (the default on Linux) | One listener on each worker, in one reuse-port group. The kernel gives each connection to a worker by a hash of its addresses, with no step between threads | `ListenerGroup { workers }` |
-| `Acceptor` | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections, which adopts its descriptor: one step between threads for each connection | `Acceptor { workers }` |
+| `ListenerGroup` (only on Linux, and the default there) | One listener on each worker, in one reuse-port group. The kernel gives each connection to a worker by a hash of its addresses, with no step between threads | `ListenerGroup { workers }` |
+| `Acceptor` (the default on macOS) | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections, which adopts its descriptor: one step between threads for each connection | `Acceptor { workers }` |
 
-Choose `Acceptor` for a few long connections, for example a service with a few clients that each
-keep one connection: the hash of a reuse-port group can put two of them on one worker while
-another worker idles. Keep the default for many connections and for many new connections. On
-8 workers with HTTP/1.1 over TLS 1.3, measured with Nighthawk at a fixed rate:
+macOS gives each connection of a reuse-port group to the listener that bound last, so a listener
+group there serves on one worker. Thus `Placement::ListenerGroup` and `Topology::ListenerGroup` are
+only on Linux, and code that names them needs `#[cfg(target_os = "linux")]`.
+
+On Linux, choose `Acceptor` for a few long connections, for example a service with a few
+clients that each keep one connection: the hash of a reuse-port group can put two of them on one
+worker while another worker idles. Keep the default for many connections and for many new
+connections. On Linux, on 8 workers with HTTP/1.1 over TLS 1.3, measured with Nighthawk at a fixed
+rate:
 
 | Load | `ListenerGroup` | `Acceptor` |
 | --- | --- | --- |

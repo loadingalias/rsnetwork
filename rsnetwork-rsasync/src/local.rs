@@ -55,12 +55,16 @@ impl Accept {
 #[non_exhaustive]
 pub enum Placement {
     /// One listener on each worker, in one reuse-port group: the kernel gives each connection to
-    /// a worker by a hash of its addresses, with no step between threads.
+    /// a worker by a hash of its addresses, with no step between threads. The default on Linux.
+    /// macOS gives each connection of a reuse-port group to the last listener, so this placement
+    /// is only on Linux.
+    #[cfg(target_os = "linux")]
     #[default]
     ListenerGroup,
     /// One listener on worker 0. Its accept task gives each connection to the worker with the
     /// fewest live connections, which adopts its descriptor: one step between threads for each
-    /// connection, and an even spread also of a few long connections.
+    /// connection, and an even spread also of a few long connections. The default on macOS.
+    #[cfg_attr(not(target_os = "linux"), default)]
     Acceptor,
 }
 
@@ -108,14 +112,33 @@ impl Server {
         H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), Error>> + 'static,
     {
-        let workers = handle.workers();
         let Accept {
             placement,
             connections_max,
         } = accept;
-        if placement == Placement::Acceptor {
-            return Self::acceptor(handle, address, connections_max, (pools, make), handler).await;
+        match placement {
+            #[cfg(target_os = "linux")]
+            Placement::ListenerGroup => Self::group(handle, address, connections_max, (pools, make), handler).await,
+            Placement::Acceptor => Self::acceptor(handle, address, connections_max, (pools, make), handler).await,
         }
+    }
+
+    /// Serves as [`serve`](Self::serve) does, with [`Placement::ListenerGroup`]: the accept task
+    /// of each worker takes its connections from its own listener.
+    #[cfg(target_os = "linux")]
+    async fn group<M, H, F>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        connections_max: NonZeroUsize,
+        (pools, make): (Pools, M),
+        handler: H,
+    ) -> Result<Self, GroupError>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), Error>> + 'static,
+    {
+        let workers = handle.workers();
         let signal = Arc::new(Signal::new(workers));
         let start = Arc::new(Start::new(workers));
         let serve = {
@@ -324,6 +347,7 @@ impl Drop for Server {
 /// Where the accept task of a worker takes its connections from.
 enum Source {
     /// Its own listener in the reuse-port group.
+    #[cfg(target_os = "linux")]
     Listener(TcpListener),
     /// The hand-off of the acceptor.
     Inbox(Arc<Hand>),
@@ -399,6 +423,7 @@ async fn accepted(listener: &mut TcpListener) -> Event {
 /// The next connection of `source` for the worker with the index `worker`.
 async fn next(source: &mut Source, worker: usize) -> Event {
     match source {
+        #[cfg(target_os = "linux")]
         Source::Listener(listener) => accepted(listener).await,
         Source::Inbox(hand) => {
             let fd = poll_fn(|cx| hand.take(worker, cx)).await;
@@ -431,6 +456,7 @@ where
 {
     let handed = match &source {
         Source::Inbox(hand) => Some((Arc::clone(hand), worker)),
+        #[cfg(target_os = "linux")]
         Source::Listener(_) => None,
     };
     let tally = Tally::<TcpStream>::new(connections_max, handed);
@@ -484,6 +510,7 @@ where
     // Each connection ends by the deadline of the close, after its handler. A listener that
     // failed ends the accepts before the close, so the drain gives the close on when it comes.
     match source {
+        #[cfg(target_os = "linux")]
         Source::Listener(listener) => {
             if let Ok(close) = listener.close() {
                 let _closed = close.await;

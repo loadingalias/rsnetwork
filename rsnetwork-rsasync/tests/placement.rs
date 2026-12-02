@@ -4,7 +4,10 @@
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
-#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 // The proxy of the support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 
@@ -122,6 +125,7 @@ fn serve(placement: Placement) -> (Report, BTreeMap<Vec<u8>, Vec<ThreadId>>) {
     (report, threads)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the_listener_group() {
     let (report, _) = serve(Placement::ListenerGroup);
@@ -145,17 +149,15 @@ fn the_acceptor_gives_each_connection_to_the_worker_with_the_fewest_and_it_stays
 #[test]
 fn serve_refuses_a_connection_limit_whose_places_the_workers_cannot_allocate() {
     // The places of `usize::MAX` connections overflow the address space on each worker. A server
-    // whose workers hold no places serves nothing, so `serve` must refuse it.
+    // whose workers hold no places serves nothing, so `serve` must refuse it, with the default
+    // placement of each platform.
     let runtime = Runtime::builder()
         .local_workers(WORKERS)
         .receive_buffers(Some(support::receive_buffers()))
         .build()
         .unwrap();
     let mut handle = runtime.handle().unwrap();
-    let accept = Accept {
-        placement: Placement::ListenerGroup,
-        connections_max: NonZeroUsize::MAX,
-    };
+    let accept = Accept::new(NonZeroUsize::MAX);
     let make = || Ok(support::core_server(Transport::Plain));
     let handler = |_: rsnetwork_rsasync::server::Exchange<rsasync::local::TcpStream>| async { Ok(()) };
     let address = "127.0.0.1:0".parse().unwrap();

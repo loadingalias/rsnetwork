@@ -29,7 +29,7 @@ complete example.
 | `rsnetwork` with the optional `http` feature | Convert native heads and bodies to ecosystem types. [HTTP conversions](http-conversions.md) | `http`, `bytes`, and `itoa` |
 | `rsnetwork` with the optional `tower` feature | Run a service in the host's existing event loop. [Tower services](tower.md) | The `http` feature plus `tower-service` and `http-body` |
 | `rsnetwork-tokio` | The [Tokio binding](tokio.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on Tokio, a `Server` that owns its tasks, and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
-| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 client and server and the TLS stream on the local workers and on the movable pool of rsasync, a local `Server` with one listener on each worker, a movable `Server` with one listener, and blocking jobs on the blocking service of the runtime. Linux only | `rsnetwork`, and rsasync with `movable`: no C |
+| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 client and server and the TLS stream on the local workers and on the movable pool of rsasync, a local `Server` on the local workers, a movable `Server` with one listener, and blocking jobs on the blocking service of the runtime. Linux and macOS | `rsnetwork`, and rsasync with `movable`: no C |
 
 A binding that needs a runtime is a package of its own, which depends on `rsnetwork` and on that
 runtime. `rsnetwork` never depends on a binding. Thus:

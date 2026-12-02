@@ -8,7 +8,7 @@
 #![cfg(test)]
 #![cfg(all(
     feature = "tower",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 // The proxy of the support resets a connection with `SO_LINGER` 0.

@@ -18,10 +18,11 @@ fn main() -> cases::Result<()> {
     linux::main()
 }
 
-/// The binding serves only on Linux, on x86_64 and aarch64.
+/// The endpoint runs only on Linux, on x86_64 and aarch64: `tests/h1/run.sh` runs its peers there,
+/// and its `local` mode is the listener group, which is only on Linux.
 #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn main() -> Result<(), &'static str> {
-    Err("the rsasync binding serves only on Linux, on x86_64 and aarch64")
+    Err("the interop endpoint runs only on Linux, on x86_64 and aarch64")
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]

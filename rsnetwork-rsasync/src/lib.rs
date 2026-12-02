@@ -17,50 +17,36 @@
 //! - `Blocking` runs blocking jobs, for example host lookups, on the blocking service of the
 //!   runtime.
 //!
-//! The binding serves on Linux, on x86_64 and aarch64, where a reuse-port group spreads the
-//! connections over the local workers, so it has its items only on these targets. The binding
-//! starts no runtime and no thread: call it in a task of a worker, or in the root of
-//! `Runtime::block_on`.
+//! The binding serves where the workers of rsasync run: on Linux and macOS, on x86_64 and aarch64.
+//! It has its items only on these targets. The binding starts no runtime and no thread: call it in
+//! a task of a worker, or in the root of `Runtime::block_on`.
 
+// The crate has its items only where the workers of rsasync run.
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 // A mount on the movable pool states that the response body of a handler reads in a `Send`
 // future: `Body<next(..): Send>`. The parser checks this syntax before `cfg` removes the mounts of
 // a build with no `http` feature, so the gate is on in each build that has the items.
-#![cfg_attr(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    feature(return_type_notation)
-)]
+#![feature(return_type_notation)]
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod blocking;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod client;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod hand;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod local;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod movable;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod server;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod shared;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod socket;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tcp;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod tls;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use blocking::Blocking;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use clock::Clock;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use socket::Socket;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub use tcp::Tcp;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod clock {
     use core::time::Duration;
     use std::sync::OnceLock;
@@ -99,21 +85,19 @@ mod clock {
     fn native() -> NativeClock {
         static NATIVE_CLOCK: OnceLock<NativeClock> = OnceLock::new();
         *NATIVE_CLOCK.get_or_init(|| {
-            NativeClock::new(Suspend::Pauses).expect("Linux has a monotonic clock on each target of rsasync")
+            NativeClock::new(Suspend::Pauses).expect("each target of the binding has a monotonic clock that pauses")
         })
     }
 }
 
 /// What a body read gave, with no borrow: the outcome stays in the connection, which gives it
 /// again.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 enum Step {
     Bytes(usize),
     Full,
     Done,
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl Step {
     /// The step of `read`, or `None` when no byte waits.
     fn of(read: &rsnetwork::body::Read<'_>) -> Option<Self> {
@@ -129,7 +113,6 @@ impl Step {
 
 /// The result of a call that queues output: `None` while the output queue is full, so the
 /// binding sends the output and calls again.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn queued(result: Result<(), rsnetwork::drive::Error>) -> Result<Option<()>, rsnetwork::drive::Error> {
     match result {
         Ok(()) => Ok(Some(())),

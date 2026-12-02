@@ -9,10 +9,9 @@ rust-version.workspace = true
 publish.workspace = true
 include = ["/src", "/README.md"]
 
-# The binding serves on Linux, on x86_64 and aarch64, where a reuse-port group spreads the
-# connections over the local workers, so it is empty on each other target (N707 adds the single acceptor
-# of the others).
-[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# The binding serves where the workers of rsasync run: on Linux and macOS, on x86_64 and aarch64
+# (N130). It is empty on each other target.
+[target.'cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 # The core, with TLS.
 rsnetwork = { path = "..", version = "0.1.0-alpha.1" }
 # The local workers and the movable pool of rsasync, their TCP streams, timers, and blocking service.
