@@ -74,6 +74,11 @@ new connections at a higher load is not measured.
 
 - At most `connections_max` connections run at a time on each worker. Another connection waits in
   the backlog of the listener.
+- `serve` refuses with an `rsasync::runtime::GroupError` when the server cannot start: the error
+  of the bind, or of a spawn on a worker. Each listener that bound closed before the error.
+- Each worker allocates the places of `connections_max` connections before any worker accepts.
+  When one worker cannot, for example with `NonZeroUsize::MAX`, `serve` refuses with
+  `GroupError::Allocation`, and no connection was accepted.
 - For each accepted stream, `make` gives a server of the core, made with `Clock.domain()`.
 - `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, in
   the task of the connection on its worker. Each worker has its own copy of `make` and of
@@ -103,7 +108,9 @@ workers. `server.topology()` gives `Topology::Pool`, and the report of the close
   `Kind::Misuse` on a thread whose runtime has no movable worker, `Kind::Overload` when the pool
   has no room for the task, and `Kind::Cancelled` when the runtime stops.
 - At most `connections_max` connections run at a time. Another connection waits in the backlog of
-  the listener.
+  the listener. `serve` allocates the places of these connections first. When the allocator
+  refuses them, for example with `NonZeroUsize::MAX`, the listener closes, and `serve` refuses
+  with `Kind::Overload`.
 - `make` runs in the accept task: it must be `Send`. `handler` must be `Clone + Send`, and its
   future must be `Send`. Each connection has its own copy of `handler`, and the handler of each
   request runs in the task of its connection.

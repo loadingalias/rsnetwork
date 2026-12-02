@@ -14,7 +14,7 @@ use core::task::Poll;
 use core::time::Duration;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
@@ -93,7 +93,8 @@ impl Server {
     /// Each worker has its own copy of `make` and of `handler`.
     ///
     /// Refuses with the [`GroupError`] of the bind, or of a spawn on a worker: each listener that
-    /// bound closed before the error.
+    /// bound closed before the error. Refuses with [`GroupError::Allocation`] when a worker cannot
+    /// allocate the places of `connections_max` connections. Then no worker accepted a connection.
     pub async fn serve<M, H, F>(
         handle: &mut Handle,
         address: SocketAddr,
@@ -116,23 +117,38 @@ impl Server {
             return Self::acceptor(handle, address, connections_max, (pools, make), handler).await;
         }
         let signal = Arc::new(Signal::new(workers));
+        let start = Arc::new(Start::new(workers));
         let serve = {
-            let signal = Arc::clone(&signal);
+            let (signal, start) = (Arc::clone(&signal), Arc::clone(&start));
             move |worker: WorkerId, listener: TcpListener| {
                 accepts(
                     Source::Listener(listener),
                     connections_max,
                     (pools.clone(), make.clone()),
                     handler.clone(),
-                    (Arc::clone(&signal), worker.index() as usize),
+                    (Arc::clone(&signal), Arc::clone(&start), worker.index() as usize),
                 )
             }
         };
         let group = handle.tcp_group(address, TcpOptions::default(), serve).await?;
+        let local_addr = group.local_addr();
+        let tasks = group.into_tasks();
+        // A call that drops before the start refuses it, so each task ends.
+        let starting = DropGuard::new(Arc::clone(&start), |start| start.report(false));
+        let started = start.wait().await;
+        drop(DropGuard::dismiss(starting));
+        if !started {
+            // Each task ends at the refusal and drops its listener, so the address is free again
+            // when the error comes.
+            for task in tasks {
+                let _outcome = task.join().await;
+            }
+            return Err(GroupError::Allocation);
+        }
         Ok(Self {
-            local_addr: group.local_addr(),
+            local_addr,
             topology: Topology::ListenerGroup { workers },
-            tasks: group.into_tasks(),
+            tasks,
             signal,
         })
     }
@@ -155,9 +171,11 @@ impl Server {
         let hand = Arc::new(Hand::new(workers, connections_max).ok_or(GroupError::Allocation)?);
         // The accept task of each worker, and then the acceptor.
         let signal = Arc::new(Signal::new(workers.saturating_add(1)));
+        let start = Arc::new(Start::new(workers));
         // A refusal closes the tasks that started, so each one ends.
-        let started = DropGuard::new(Arc::clone(&signal), |signal| {
-            signal.close(Clock.deadline(Duration::ZERO))
+        let started = DropGuard::new((Arc::clone(&signal), Arc::clone(&start)), |(signal, start)| {
+            start.report(false);
+            signal.close(Clock.deadline(Duration::ZERO));
         });
         let mut tasks = Vec::new();
         tasks
@@ -165,7 +183,7 @@ impl Server {
             .map_err(|_| GroupError::Allocation)?;
         for index in 0..workers {
             let worker = WorkerId::new(index);
-            let (hand, signal) = (Arc::clone(&hand), Arc::clone(&signal));
+            let (hand, signal, start) = (Arc::clone(&hand), Arc::clone(&signal), Arc::clone(&start));
             let (pools, make, handler) = (pools.clone(), make.clone(), handler.clone());
             let task = handle.spawn_on(worker, move || {
                 accepts(
@@ -173,10 +191,14 @@ impl Server {
                     connections_max,
                     (pools, make),
                     handler,
-                    (signal, index as usize),
+                    (signal, start, index as usize),
                 )
             });
             tasks.push(task.map_err(|refused| GroupError::Spawn(worker, refused.reason()))?);
+        }
+        // The acceptor binds only after each worker holds its places.
+        if !start.wait().await {
+            return Err(GroupError::Allocation);
         }
         let first = WorkerId::new(0);
         let (given, signal_given) = (Arc::clone(&hand), Arc::clone(&signal));
@@ -307,6 +329,54 @@ enum Source {
     Inbox(Arc<Hand>),
 }
 
+/// The start of the accept tasks of a server. Each task takes its places on its worker first, and
+/// accepts only after each task holds them. So a server that cannot take them on one worker
+/// accepts no connection on any worker.
+struct Start {
+    /// The tasks that do not hold their places yet, or `None` after a refusal of the start.
+    taking: Mutex<Option<u32>>,
+    /// Wakes each wait when the start settles.
+    settled: rsasync::event::Event,
+}
+
+impl Start {
+    fn new(tasks: u32) -> Self {
+        Self {
+            taking: Mutex::new(Some(tasks)),
+            settled: rsasync::event::Event::new(),
+        }
+    }
+
+    /// Counts a task that holds its places (`true`), or refuses the start (`false`): for a task
+    /// that cannot take them, or for a call of `serve` that ends before the start.
+    fn report(&self, held: bool) {
+        let settled = {
+            let mut taking = self.taking.lock().unwrap_or_else(PoisonError::into_inner);
+            *taking = taking.filter(|_| held).map(|tasks| tasks.saturating_sub(1));
+            matches!(*taking, None | Some(0))
+        };
+        if settled {
+            self.settled.notify_all();
+        }
+    }
+
+    /// Waits until the start settles. Gives `true` when each task holds its places, and `false`
+    /// at a refusal. Each task reports in its first poll, and only the shutdown of the runtime
+    /// stops one before it, which ends this wait too.
+    async fn wait(&self) -> bool {
+        loop {
+            // The wait counts from its call, so a start that settles after the check ends it.
+            let settled = self.settled.wait();
+            let taking = *self.taking.lock().unwrap_or_else(PoisonError::into_inner);
+            match taking {
+                Some(0) => return true,
+                None => return false,
+                Some(_) => settled.await,
+            }
+        }
+    }
+}
+
 /// What the accept task of a worker waits for.
 enum Event {
     Accepted(io::Result<TcpStream>),
@@ -344,15 +414,15 @@ async fn next(source: &mut Source, worker: usize) -> Event {
     }
 }
 
-/// Accepts the connections of `source` on this worker, the worker with the index `worker`, until
-/// the close, and then drains and joins them. It gives the close of `signal` to its connections.
-/// Gives the counts of the worker.
+/// Accepts the connections of `source` on this worker, the worker with the index `worker`, after
+/// the start, until the close, and then drains and joins them. It gives the close of `signal` to
+/// its connections. Gives the counts of the worker.
 async fn accepts<M, H, F>(
     mut source: Source,
     connections_max: NonZeroUsize,
     (pools, make): (Pools, M),
     handler: H,
-    (signal, worker): (Arc<Signal>, usize),
+    (signal, start, worker): (Arc<Signal>, Arc<Start>, usize),
 ) -> Counts
 where
     M: Fn() -> Result<Core, Error>,
@@ -363,11 +433,11 @@ where
         Source::Inbox(hand) => Some((Arc::clone(hand), worker)),
         Source::Listener(_) => None,
     };
-    let Some(tally) = Tally::<TcpStream>::new(connections_max, handed) else {
-        return Counts {
-            refused: 1,
-            ..Counts::default()
-        };
+    let tally = Tally::<TcpStream>::new(connections_max, handed);
+    start.report(tally.is_some());
+    // A task that does not start ends. A listener of the task closes at its drop.
+    let (Some(tally), true) = (tally, start.wait().await) else {
+        return Counts::default();
     };
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(Rc::new(tally), |tally| tally.cancel());

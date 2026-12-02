@@ -16,13 +16,14 @@
 mod support;
 
 use core::num::NonZeroUsize;
+use std::assert_matches;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
-use rsasync::runtime::Runtime;
+use rsasync::runtime::{GroupError, Runtime};
 use rsnetwork::buffer::Lease;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::local::{Accept, Placement, Server};
@@ -139,4 +140,29 @@ fn the_acceptor_gives_each_connection_to_the_worker_with_the_fewest_and_it_stays
     let even = CONNECTIONS / WORKERS as usize;
     assert_eq!(per_worker.len(), WORKERS as usize, "{per_worker:?}");
     assert!(per_worker.values().all(|&count| count == even), "{per_worker:?}");
+}
+
+#[test]
+fn serve_refuses_a_connection_limit_whose_places_the_workers_cannot_allocate() {
+    // The places of `usize::MAX` connections overflow the address space on each worker. A server
+    // whose workers hold no places serves nothing, so `serve` must refuse it.
+    let runtime = Runtime::builder()
+        .local_workers(WORKERS)
+        .receive_buffers(Some(support::receive_buffers()))
+        .build()
+        .unwrap();
+    let mut handle = runtime.handle().unwrap();
+    let accept = Accept {
+        placement: Placement::ListenerGroup,
+        connections_max: NonZeroUsize::MAX,
+    };
+    let make = || Ok(support::core_server(Transport::Plain));
+    let handler = |_: rsnetwork_rsasync::server::Exchange<rsasync::local::TcpStream>| async { Ok(()) };
+    let address = "127.0.0.1:0".parse().unwrap();
+    let serve = Server::serve(&mut handle, address, accept, support::pools(), make, handler);
+    assert_matches!(runtime.block_on(serve).unwrap(), Err(GroupError::Allocation));
+    assert!(
+        !runtime.shutdown().expired(),
+        "each operation ended in the grace period"
+    );
 }

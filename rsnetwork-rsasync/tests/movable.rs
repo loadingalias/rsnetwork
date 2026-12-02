@@ -29,6 +29,7 @@ use std::thread::{self, ThreadId};
 use rsasync::runtime::Runtime;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease};
+use rsnetwork::drive::Kind;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::server::Exchange;
 use support::{PATIENCE, Transport, get, ok, within};
@@ -232,4 +233,19 @@ fn pipeline(address: SocketAddr) -> usize {
         rest = tail.to_vec();
     }
     received
+}
+
+#[test]
+fn serve_refuses_a_connection_limit_whose_places_it_cannot_allocate() {
+    // The places of `usize::MAX` connections overflow the address space. A server whose accept
+    // task holds no places serves nothing, so `serve` must refuse it.
+    let refused = support::movable::run(|| async {
+        let (listener, _) = support::movable::listener().await;
+        let make = || Ok(support::core_server(Transport::Plain));
+        let handler = |_: Exchange<support::movable::Tcp>| async { Ok(()) };
+        support::movable::Server::serve(listener, NonZeroUsize::MAX, support::pools(), make, handler)
+            .err()
+            .map(|error| error.kind())
+    });
+    assert_eq!(refused, Some(Kind::Overload));
 }

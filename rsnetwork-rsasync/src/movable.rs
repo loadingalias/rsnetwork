@@ -52,7 +52,9 @@ impl Server {
     ///
     /// Refuses when the accept task does not spawn, and the listener then closes: with
     /// [`Kind::Misuse`] on a thread whose runtime has no movable worker, [`Kind::Overload`] when
-    /// the pool has no room for the task, and [`Kind::Cancelled`] when the runtime stops.
+    /// the pool has no room for the task, and [`Kind::Cancelled`] when the runtime stops. Refuses
+    /// with [`Kind::Overload`] also when the allocator refuses the places of `connections_max`
+    /// connections.
     pub fn serve<M, H, F>(
         listener: TcpListener,
         connections_max: NonZeroUsize,
@@ -66,8 +68,14 @@ impl Server {
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
         let local_addr = listener.local_addr();
+        let tally = Tally::new(connections_max, None).ok_or_else(|| {
+            Error::new(
+                Kind::Overload,
+                "the allocator refused the places of `connections_max` connections: serve with a smaller `connections_max`",
+            )
+        })?;
         let signal = Arc::new(Signal::new(1));
-        let accepts = accept(listener, connections_max, (pools, make), handler, Arc::clone(&signal));
+        let accepts = accept(listener, tally, (pools, make), handler, Arc::clone(&signal));
         let task = spawn_movable(accepts).map_err(|refused| spawn_refusal(refused.reason()))?;
         Ok(Self {
             local_addr,
@@ -197,11 +205,12 @@ enum Event {
     Close,
 }
 
-/// Accepts the connections of `listener` until the close, and then drains and joins them. It
-/// gives the close of `signal` to its connections. Gives the counts of the server.
+/// Accepts the connections of `listener` with the places of `tally` until the close, and then
+/// drains and joins them. It gives the close of `signal` to its connections. Gives the counts of
+/// the server.
 async fn accept<M, H, F>(
     mut listener: TcpListener,
-    connections_max: NonZeroUsize,
+    tally: Tally<TcpStream>,
     (pools, mut make): (Pools, M),
     handler: H,
     signal: Arc<Signal>,
@@ -211,12 +220,6 @@ where
     H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
-    let Some(tally) = Tally::<TcpStream>::new(connections_max, None) else {
-        return Counts {
-            refused: 1,
-            ..Counts::default()
-        };
-    };
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(Arc::new(tally), |tally| tally.cancel());
     loop {
