@@ -8,9 +8,10 @@
 //! - The stream sets the mode of its connection (`Tcp`). On an `rsasync::local::TcpStream`, the
 //!   connection stays on its worker for its life, and its handlers can be `!Send`. On an
 //!   `rsasync::movable::TcpStream`, the connection is `Send` and moves with its task.
-//! - `local::Server` binds one listener on each local worker, in one reuse-port group, and serves
-//!   each connection on its worker. `movable::Server` serves each connection of one listener in
-//!   a movable task. The close of each one stops the accepts, drains each connection, and joins
+//! - `local::Server` serves each connection on one local worker for its life. It takes them from
+//!   one listener on each worker, in one reuse-port group, or from one acceptor that gives each
+//!   connection to the worker with the fewest live connections (`local::Placement`).
+//!   `movable::Server` serves each connection of one listener in a movable task. The close of each one stops the accepts, drains each connection, and joins
 //!   each task.
 //! - `Clock` is the clock of each connection: the native clock of the timers of each worker.
 //! - `Blocking` runs blocking jobs, for example host lookups, on the blocking service of the
@@ -33,6 +34,8 @@
 mod blocking;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod client;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod hand;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub mod local;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]

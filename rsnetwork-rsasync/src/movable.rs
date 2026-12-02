@@ -211,7 +211,7 @@ where
     H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
-    let Some(tally) = Tally::<TcpStream>::new(connections_max) else {
+    let Some(tally) = Tally::<TcpStream>::new(connections_max, None) else {
         return Counts {
             refused: 1,
             ..Counts::default()

@@ -9,7 +9,7 @@ use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rsasync::task::CancelHandle;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
@@ -23,6 +23,7 @@ use rsnetwork::time::Deadline;
 use rsnetwork::tls::{ExportError, Negotiated};
 use rsnetwork::value::Field;
 
+use crate::hand::Hand;
 use crate::shared::Shared;
 use crate::socket;
 use crate::tcp::Tcp;
@@ -298,6 +299,12 @@ pub enum Topology {
         /// The workers, each with its own listener.
         workers: u32,
     },
+    /// One listener and one acceptor on the first of `workers` local workers. The acceptor gives
+    /// each connection to the worker with the fewest live connections, where it stays.
+    Acceptor {
+        /// The workers that take connections from the acceptor.
+        workers: u32,
+    },
     /// One listener and one accept task in the movable pool. Each connection runs in a movable
     /// task of its own, and each idle worker of the pool can take it.
     Pool,
@@ -419,6 +426,9 @@ fn poll_close<S: Tcp>(close: &CloseRc<S>, cx: &Context<'_>) -> Option<Deadline> 
 /// task reaches it in each of its polls, and the task of a connection only at its end.
 pub(crate) struct Tally<S: Tcp> {
     state: S::Cell<Places<S>>,
+    /// The hand-off of the acceptor that gives the connections, and the index of this worker in
+    /// it: the end of each connection gives its place back.
+    handed: Option<(Arc<Hand>, usize)>,
 }
 
 struct Places<S: Tcp> {
@@ -470,8 +480,8 @@ impl<S: Tcp> fmt::Debug for Tally<S> {
 
 impl<S: Tcp> Tally<S> {
     /// The tally of at most `connections_max` connections, or `None` when the allocator refuses
-    /// its places.
-    pub(crate) fn new(connections_max: NonZeroUsize) -> Option<Self> {
+    /// its places. `handed` names the hand-off of the acceptor that gives them, if any.
+    pub(crate) fn new(connections_max: NonZeroUsize, handed: Option<(Arc<Hand>, usize)>) -> Option<Self> {
         let mut places = Vec::new();
         places.try_reserve_exact(connections_max.get()).ok()?;
         places.resize_with(connections_max.get(), || None);
@@ -483,6 +493,7 @@ impl<S: Tcp> Tally<S> {
                 waiter: None,
                 close: None,
             }),
+            handed,
         })
     }
 
@@ -602,6 +613,9 @@ impl<S: Tcp> Tally<S> {
         });
         if let Some(waker) = waiter {
             waker.wake();
+        }
+        if let Some((hand, worker)) = &self.handed {
+            hand.release(*worker);
         }
     }
 

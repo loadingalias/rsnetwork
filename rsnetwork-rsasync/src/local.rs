@@ -1,4 +1,5 @@
-//! The thread-per-core server: one listener on each local worker of an rsasync runtime.
+//! The thread-per-core server: the local workers of an rsasync runtime, with one listener on each
+//! worker or one acceptor for all of them ([`Placement`]).
 //!
 //! A connection on an [`rsasync::local::TcpStream`] lives on the worker that made its stream, for
 //! its whole life: the stream and the futures of its calls are not `Send`, so the compiler keeps
@@ -10,6 +11,7 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::Poll;
+use core::time::Duration;
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,15 +25,52 @@ use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
 use rsnetwork::time::Deadline;
 
+use crate::Clock;
+use crate::hand::Hand;
 use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topology};
 
-/// A server on the local workers of a runtime: one listener on each worker, in one reuse-port
-/// group. Each worker accepts its connections, drives each one in a task of its own, and runs
+/// How a local server accepts its connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accept {
+    /// How the server gives its connections to its workers.
+    pub placement: Placement,
+    /// The connections that run at a time on each worker. A connection over that waits in the
+    /// backlog of its listener.
+    pub connections_max: NonZeroUsize,
+}
+
+impl Accept {
+    /// At most `connections_max` connections on each worker, with the default [`Placement`].
+    pub fn new(connections_max: NonZeroUsize) -> Self {
+        Self {
+            placement: Placement::default(),
+            connections_max,
+        }
+    }
+}
+
+/// How a local server gives its connections to its workers. Each connection stays on its worker
+/// for its life with each placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Placement {
+    /// One listener on each worker, in one reuse-port group: the kernel gives each connection to
+    /// a worker by a hash of its addresses, with no step between threads.
+    #[default]
+    ListenerGroup,
+    /// One listener on worker 0. Its accept task gives each connection to the worker with the
+    /// fewest live connections, which adopts its descriptor: one step between threads for each
+    /// connection, and an even spread also of a few long connections.
+    Acceptor,
+}
+
+/// A server on the local workers of a runtime. Each worker takes its connections, from its own
+/// listener or from the acceptor ([`Placement`]), drives each one in a task of its own, and runs
 /// the handler once for each request in that task. So a connection, and each future of its
-/// handler, stays on the worker that accepted it, and a handler can hold `!Send` state.
+/// handler, stays on one worker, and a handler can hold `!Send` state.
 ///
-/// The server owns each task that it spawns: the accept task of each worker, and one task for
-/// each connection, at most `connections_max` at a time on each worker.
+/// The server owns each task that it spawns: the accept task of each worker, the acceptor, and one
+/// task for each connection, at most `connections_max` at a time on each worker.
 /// [`close`](Self::close) stops the accepts, drains each connection, and joins each task. A
 /// server that drops before its close cancels each task, and each connection resets.
 #[derive(Debug)]
@@ -43,9 +82,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds one listener on each local worker of the runtime of `handle`, at `address`, and
-    /// serves the connections of each one on its worker, at most `connections_max` at a time on
-    /// each worker. A connection over that waits in the backlog of its listener.
+    /// Serves the connections of `address` on the local workers of the runtime of `handle`, as
+    /// `accept` gives them: with its placement, and at most its `connections_max` at a time on
+    /// each worker.
     ///
     /// For each accepted stream, `make` gives a server of the core, made with
     /// [`Clock::domain`](crate::Clock::domain). Each connection seals its TLS records into slots
@@ -53,12 +92,12 @@ impl Server {
     /// connection, and the connection drives the rest of its delivery after the exchange drops.
     /// Each worker has its own copy of `make` and of `handler`.
     ///
-    /// Refuses with the [`GroupError`] of the bind: each listener that bound closed before the
-    /// error.
+    /// Refuses with the [`GroupError`] of the bind, or of a spawn on a worker: each listener that
+    /// bound closed before the error.
     pub async fn serve<M, H, F>(
         handle: &mut Handle,
         address: SocketAddr,
-        connections_max: NonZeroUsize,
+        accept: Accept,
         pools: Pools,
         make: M,
         handler: H,
@@ -68,12 +107,20 @@ impl Server {
         H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), Error>> + 'static,
     {
-        let signal = Arc::new(Signal::new(handle.workers()));
+        let workers = handle.workers();
+        let Accept {
+            placement,
+            connections_max,
+        } = accept;
+        if placement == Placement::Acceptor {
+            return Self::acceptor(handle, address, connections_max, (pools, make), handler).await;
+        }
+        let signal = Arc::new(Signal::new(workers));
         let serve = {
             let signal = Arc::clone(&signal);
             move |worker: WorkerId, listener: TcpListener| {
-                accept(
-                    listener,
+                accepts(
+                    Source::Listener(listener),
                     connections_max,
                     (pools.clone(), make.clone()),
                     handler.clone(),
@@ -84,10 +131,67 @@ impl Server {
         let group = handle.tcp_group(address, TcpOptions::default(), serve).await?;
         Ok(Self {
             local_addr: group.local_addr(),
-            topology: Topology::ListenerGroup {
-                workers: handle.workers(),
-            },
+            topology: Topology::ListenerGroup { workers },
             tasks: group.into_tasks(),
+            signal,
+        })
+    }
+
+    /// Serves as [`serve`](Self::serve) does, with [`Placement::Acceptor`]: the accept task of
+    /// each worker takes its connections from the acceptor on worker 0.
+    async fn acceptor<M, H, F>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        connections_max: NonZeroUsize,
+        (pools, make): (Pools, M),
+        handler: H,
+    ) -> Result<Self, GroupError>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), Error>> + 'static,
+    {
+        let workers = handle.workers();
+        let hand = Arc::new(Hand::new(workers, connections_max).ok_or(GroupError::Allocation)?);
+        // The accept task of each worker, and then the acceptor.
+        let signal = Arc::new(Signal::new(workers.saturating_add(1)));
+        // A refusal closes the tasks that started, so each one ends.
+        let started = DropGuard::new(Arc::clone(&signal), |signal| {
+            signal.close(Clock.deadline(Duration::ZERO))
+        });
+        let mut tasks = Vec::new();
+        tasks
+            .try_reserve_exact(workers as usize + 1)
+            .map_err(|_| GroupError::Allocation)?;
+        for index in 0..workers {
+            let worker = WorkerId::new(index);
+            let (hand, signal) = (Arc::clone(&hand), Arc::clone(&signal));
+            let (pools, make, handler) = (pools.clone(), make.clone(), handler.clone());
+            let task = handle.spawn_on(worker, move || {
+                accepts(
+                    Source::Inbox(hand),
+                    connections_max,
+                    (pools, make),
+                    handler,
+                    (signal, index as usize),
+                )
+            });
+            tasks.push(task.map_err(|refused| GroupError::Spawn(worker, refused.reason()))?);
+        }
+        let first = WorkerId::new(0);
+        let (given, signal_given) = (Arc::clone(&hand), Arc::clone(&signal));
+        // A factory or a task that drops before the bind tells the call that waits for it.
+        let unbound = DropGuard::new(Arc::clone(&hand), move |hand: Arc<Hand>| {
+            hand.bound(Err(GroupError::Ended(first)));
+        });
+        let task = handle.spawn_on(first, move || give(address, given, signal_given, unbound));
+        tasks.push(task.map_err(|refused| GroupError::Spawn(first, refused.reason()))?);
+        let local_addr = poll_fn(|cx| hand.poll_bound(cx)).await?;
+        drop(DropGuard::dismiss(started));
+        Ok(Self {
+            local_addr,
+            topology: Topology::Acceptor { workers },
+            tasks,
             signal,
         })
     }
@@ -103,7 +207,7 @@ impl Server {
     pub async fn serve_http<M, H, F, B>(
         handle: &mut Handle,
         address: SocketAddr,
-        connections_max: NonZeroUsize,
+        accept: Accept,
         pools: Pools,
         make: M,
         adapter: rsnetwork::http::Adapter,
@@ -116,7 +220,7 @@ impl Server {
         B: rsnetwork::http::Body + 'static,
     {
         let handler = move |exchange| server::mount_http(&adapter, &handler, exchange);
-        Self::serve(handle, address, connections_max, pools, make, handler).await
+        Self::serve(handle, address, accept, pools, make, handler).await
     }
 
     /// Serves a Tower service with the task and close rules of [`Server::serve`]. Each exchange
@@ -130,7 +234,7 @@ impl Server {
     pub async fn serve_tower<M, T, B>(
         handle: &mut Handle,
         address: SocketAddr,
-        connections_max: NonZeroUsize,
+        accept: Accept,
         pools: Pools,
         make: M,
         adapter: rsnetwork::http::Adapter,
@@ -147,10 +251,10 @@ impl Server {
         B: rsnetwork::tower::Body + 'static,
     {
         let handler = move |exchange| server::mount_tower(&adapter, &service, exchange);
-        Self::serve(handle, address, connections_max, pools, make, handler).await
+        Self::serve(handle, address, accept, pools, make, handler).await
     }
 
-    /// The address of each listener: with port 0, the port that the bind of worker 0 got.
+    /// The address of each listener: with port 0, the port that the bind on worker 0 got.
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -195,19 +299,56 @@ impl Drop for Server {
     }
 }
 
+/// Where the accept task of a worker takes its connections from.
+enum Source {
+    /// Its own listener in the reuse-port group.
+    Listener(TcpListener),
+    /// The hand-off of the acceptor.
+    Inbox(Arc<Hand>),
+}
+
 /// What the accept task of a worker waits for.
 enum Event {
     Accepted(io::Result<TcpStream>),
-    /// The accept did not run: the listener refused it.
+    /// The accept did not run: the listener refused it, or the stream refused its descriptor.
     Refused,
     Close,
 }
 
-/// Accepts the connections of `listener` on this worker, the worker with the index `worker`,
-/// until the close, and then drains and joins them. It gives the close of `signal` to its
-/// connections. Gives the counts of the worker.
-async fn accept<M, H, F>(
-    mut listener: TcpListener,
+/// The next connection of `listener`.
+async fn accepted(listener: &mut TcpListener) -> Event {
+    match listener.accept() {
+        Ok(accept) => match accept.await {
+            Ok(accepted) => Event::Accepted(accepted.map(|(stream, _peer)| stream)),
+            Err(_) => Event::Close,
+        },
+        Err(_) => Event::Refused,
+    }
+}
+
+/// The next connection of `source` for the worker with the index `worker`.
+async fn next(source: &mut Source, worker: usize) -> Event {
+    match source {
+        Source::Listener(listener) => accepted(listener).await,
+        Source::Inbox(hand) => {
+            let fd = poll_fn(|cx| hand.take(worker, cx)).await;
+            match TcpStream::adopt(fd) {
+                Ok(stream) => Event::Accepted(Ok(stream)),
+                // A descriptor that the stream refused closes, and its place goes back.
+                Err(_) => {
+                    hand.release(worker);
+                    Event::Refused
+                }
+            }
+        }
+    }
+}
+
+/// Accepts the connections of `source` on this worker, the worker with the index `worker`, until
+/// the close, and then drains and joins them. It gives the close of `signal` to its connections.
+/// Gives the counts of the worker.
+async fn accepts<M, H, F>(
+    mut source: Source,
     connections_max: NonZeroUsize,
     (pools, make): (Pools, M),
     handler: H,
@@ -218,7 +359,11 @@ where
     H: Fn(Exchange<TcpStream>) -> F + Clone + 'static,
     F: Future<Output = Result<(), Error>> + 'static,
 {
-    let Some(tally) = Tally::<TcpStream>::new(connections_max) else {
+    let handed = match &source {
+        Source::Inbox(hand) => Some((Arc::clone(hand), worker)),
+        Source::Listener(_) => None,
+    };
+    let Some(tally) = Tally::<TcpStream>::new(connections_max, handed) else {
         return Counts {
             refused: 1,
             ..Counts::default()
@@ -228,15 +373,7 @@ where
     let tally = DropGuard::new(Rc::new(tally), |tally| tally.cancel());
     loop {
         let event = {
-            let mut accepted = pin!(async {
-                match listener.accept() {
-                    Ok(accept) => match accept.await {
-                        Ok(accepted) => Event::Accepted(accepted.map(|(stream, _peer)| stream)),
-                        Err(_) => Event::Close,
-                    },
-                    Err(_) => Event::Refused,
-                }
-            });
+            let mut accepted = pin!(next(&mut source, worker));
             poll_fn(|cx| {
                 if let Some(deadline) = signal.poll(worker, cx) {
                     tally.close(deadline);
@@ -273,11 +410,20 @@ where
             }
         }
     }
-    // No more accepts: the listener closes. Each connection ends by the deadline of the close,
-    // after its handler. A listener that failed ends the accepts before the close, so the drain
-    // gives the close on when it comes.
-    if let Ok(close) = listener.close() {
-        let _closed = close.await;
+    // No more accepts: the listener closes, or the connections that wait in the inbox close.
+    // Each connection ends by the deadline of the close, after its handler. A listener that
+    // failed ends the accepts before the close, so the drain gives the close on when it comes.
+    match source {
+        Source::Listener(listener) => {
+            if let Ok(close) = listener.close() {
+                let _closed = close.await;
+            }
+        }
+        Source::Inbox(hand) => {
+            for _ in 0..hand.drain(worker) {
+                tally.refused();
+            }
+        }
     }
     poll_fn(|cx| {
         if let Some(deadline) = signal.poll(worker, cx) {
@@ -290,4 +436,91 @@ where
     })
     .await;
     tally.counts()
+}
+
+/// What the acceptor waits for.
+enum Turn {
+    /// A place reserved on this worker.
+    Place(usize),
+    Close,
+}
+
+/// The acceptor: binds the listener of `address` on this worker, gives its result to `hand`, and
+/// then gives each connection to the worker of a place that it reserved first, until the close.
+/// A connection over the limits waits in the backlog. Its task has the index of the last task of
+/// `signal`. `unbound` tells the bind when this task drops before it. Gives the accepts that
+/// failed.
+async fn give(
+    address: SocketAddr,
+    hand: Arc<Hand>,
+    signal: Arc<Signal>,
+    unbound: DropGuard<Arc<Hand>, impl FnOnce(Arc<Hand>)>,
+) -> Counts {
+    let first = WorkerId::new(0);
+    let bound = match TcpListener::bind(address, TcpOptions::default()) {
+        Ok(bind) => match bind.await {
+            Ok(Ok(listener)) => Ok(listener),
+            Ok(Err(error)) => Err(GroupError::Bind(first, error)),
+            Err(_) => Err(GroupError::Ended(first)),
+        },
+        Err(refused) => Err(GroupError::Refused(first, refused.reason())),
+    };
+    drop(DropGuard::dismiss(unbound));
+    let mut listener = match bound {
+        Ok(listener) => {
+            hand.bound(Ok(listener.local_addr()));
+            listener
+        }
+        Err(error) => {
+            hand.bound(Err(error));
+            return Counts::default();
+        }
+    };
+    let task = hand.workers();
+    let mut counts = Counts::default();
+    // The first choice is worker 0.
+    let mut last = task.saturating_sub(1);
+    loop {
+        let turn = poll_fn(|cx| {
+            if signal.poll(task, cx).is_some() {
+                return Poll::Ready(Turn::Close);
+            }
+            hand.reserve(last, cx)
+                .map_or(Poll::Pending, |worker| Poll::Ready(Turn::Place(worker)))
+        })
+        .await;
+        let Turn::Place(worker) = turn else { break };
+        let event = {
+            let mut accept = pin!(accepted(&mut listener));
+            poll_fn(|cx| {
+                if signal.poll(task, cx).is_some() {
+                    return Poll::Ready(Event::Close);
+                }
+                accept.as_mut().poll(cx)
+            })
+            .await
+        };
+        match event {
+            Event::Accepted(Ok(stream)) => match stream.into_fd() {
+                Ok(fd) => {
+                    hand.give(worker, fd);
+                    last = worker;
+                    continue;
+                }
+                // A stream that ran no operation has no state, so this does not come: the
+                // refused stream closes at its drop.
+                Err(_) => counts.refused = counts.refused.saturating_add(1),
+            },
+            Event::Refused | Event::Accepted(Err(_)) => counts.refused = counts.refused.saturating_add(1),
+            Event::Close => {
+                hand.release(worker);
+                break;
+            }
+        }
+        hand.release(worker);
+    }
+    if let Ok(close) = listener.close() {
+        let _closed = close.await;
+    }
+    counts
 }

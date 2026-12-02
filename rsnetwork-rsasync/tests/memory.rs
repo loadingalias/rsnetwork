@@ -29,7 +29,7 @@ use std::time::Instant;
 use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
 use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::Server;
+use rsnetwork_rsasync::local::{Accept, Server};
 use rsnetwork_rsasync::server::Exchange;
 use support::{PATIENCE, Transport, ok};
 
@@ -131,7 +131,15 @@ fn a_server_keeps_no_memory_of_the_connections_that_ended() {
             exchange.finish().await
         };
         let connections_max = NonZeroUsize::new(4).unwrap();
-        Server::serve(&mut handle, address, connections_max, support::pools(), make, handler).await
+        Server::serve(
+            &mut handle,
+            address,
+            Accept::new(connections_max),
+            support::pools(),
+            make,
+            handler,
+        )
+        .await
     };
     let server = runtime.block_on(serve_ok).unwrap().unwrap();
     serve(server.local_addr(), WARM);

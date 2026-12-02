@@ -40,7 +40,7 @@ Pass `routes()` as the last argument. A GET to `/health` returns HTTP 200 and th
 Call `server.close(deadline).await` to drain the server and join its tasks.
 
 A mounted Tokio service must implement `Clone + Send + Sync`. Its call future and response body must implement `Send`.
-On rsasync, enable `tower` on `rsnetwork-rsasync`. On the local workers, call `local::Server::serve_tower(&mut handle, address, connections_max, pools, make, adapter, service)`: the service must implement `Clone + Send`, and each clone, its call future, and its response body stay on the worker of their connection. On the movable pool, call `movable::Server::serve_tower(listener, connections_max, pools, make, adapter, service)`: the call future and the response body must be `Send` too. [rsasync server](rsasync.md#mount-an-http-typed-handler-or-a-tower-service)
+On rsasync, enable `tower` on `rsnetwork-rsasync`. On the local workers, call `local::Server::serve_tower(&mut handle, address, accept, pools, make, adapter, service)`: the service must implement `Clone + Send`, and each clone, its call future, and its response body stay on the worker of their connection. On the movable pool, call `movable::Server::serve_tower(listener, connections_max, pools, make, adapter, service)`: the call future and the response body must be `Send` too. [rsasync server](rsasync.md#mount-an-http-typed-handler-or-a-tower-service)
 Each exchange clones the service once. It polls that clone for readiness and calls it once when ready.
 A pending service stays within the server's connection and stream limits.
 The exchange owns the returned body until its final frame. A handler panic on HTTP/2 resets its stream. Other streams can finish.

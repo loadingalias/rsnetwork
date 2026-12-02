@@ -44,14 +44,36 @@ is suspended. The timers of each worker run on it. Make each connection of the c
 
 ## Serve requests on the local workers
 
-`local::Server::serve(&mut handle, address, connections_max, pools, make, handler)` binds one
-listener on each local worker of the runtime of `handle`, in one reuse-port group. The kernel
-spreads the connections over the listeners, and each connection stays on the worker that accepted
-it. `server.topology()` gives `Topology::ListenerGroup { workers }`, and the report of the close
-names it too.
+`local::Server::serve(&mut handle, address, accept, pools, make, handler)` serves the connections
+of `address` on the local workers of the runtime of `handle`. Each connection stays on one worker
+for its life. `accept` is a `local::Accept { placement, connections_max }`;
+`Accept::new(connections_max)` takes the default placement. `server.topology()` gives the
+placement, and the report of the close names it too.
+
+| `Placement` | How the workers get their connections | `Topology` |
+| --- | --- | --- |
+| `ListenerGroup` (the default on Linux) | One listener on each worker, in one reuse-port group. The kernel gives each connection to a worker by a hash of its addresses, with no step between threads | `ListenerGroup { workers }` |
+| `Acceptor` | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections, which adopts its descriptor: one step between threads for each connection | `Acceptor { workers }` |
+
+Choose `Acceptor` for a few long connections, for example a service with a few clients that each
+keep one connection: the hash of a reuse-port group can put two of them on one worker while
+another worker idles. Keep the default for many connections and for many new connections. On
+8 workers with HTTP/1.1 over TLS 1.3, measured with Nighthawk at a fixed rate:
+
+| Load | `ListenerGroup` | `Acceptor` |
+| --- | --- | --- |
+| 8 long connections, 13,608 requests/s | p99 0.70 to 0.74 ms | p99 0.55 to 0.68 ms |
+| 256 long connections, 276,432 requests/s | p99 0.52 to 0.63 ms | p99 0.44 to 0.70 ms |
+| One request on each new connection, 7,448 connections/s | p99 0.53 to 0.55 ms, 1.62 to 1.64 CPUs | p99 0.51 to 0.52 ms, 1.74 to 1.76 CPUs |
+
+Both placements reached the same highest rate with each load: about 19,450 requests/s with 8
+connections, 395,000 with 256, and 10,700 new connections/s. With 8 connections and with new
+connections, the server used less than a third of its 8 workers: the 8 requests in flight bounded
+the first, and the generator bounded the third. The acceptor accepts on one worker, so its rate of
+new connections at a higher load is not measured.
 
 - At most `connections_max` connections run at a time on each worker. Another connection waits in
-  the backlog of its listener.
+  the backlog of the listener.
 - For each accepted stream, `make` gives a server of the core, made with `Clock.domain()`.
 - `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, in
   the task of the connection on its worker. Each worker has its own copy of `make` and of
@@ -64,8 +86,9 @@ names it too.
   close whose future drops before it returns does the same. A handler that waits for another
   future drops then too, with its resources.
 
-The test `rsnetwork-rsasync/tests/placement.rs` serves requests on two workers in this way, and
-checks that each request of a connection runs on one worker.
+The test `rsnetwork-rsasync/tests/placement.rs` serves requests on two workers with each
+placement. It checks that each request of a connection runs on one worker, and that the acceptor
+gives 4 of 8 connections to each worker.
 
 ## Serve requests on the movable pool
 
@@ -211,3 +234,4 @@ only their imports.
 | `local::server::Http`, `Exchange`, `Incoming`, `TowerReader` | The same names in `server`, with the parameter `rsasync::local::TcpStream` |
 | `local::server::Server` | `local::Server` |
 | `local::server::Topology`, `Report` | `server::Topology`, `server::Report` |
+| `local::Server::serve(&mut handle, address, connections_max, pools, make, handler)`, and `serve_http` and `serve_tower` with the same `connections_max` | The same calls with `local::Accept::new(connections_max)` in its place |

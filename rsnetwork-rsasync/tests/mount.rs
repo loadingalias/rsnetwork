@@ -151,7 +151,7 @@ impl<S: Tcp> Service<Request<RequestBody<TowerReader<S>>>> for Echo {
 }
 
 mod local {
-    use rsnetwork_rsasync::local::Server;
+    use rsnetwork_rsasync::local::{Accept, Server};
     use rsnetwork_rsasync::server::Incoming;
 
     use super::*;
@@ -179,7 +179,16 @@ mod local {
                 async move { Ok(Response::new(request.into_body())) }
             };
             let pools = support::pools();
-            Server::serve_http(&mut handle, address, NonZeroUsize::MIN, pools, make, adapter(), handler).await
+            Server::serve_http(
+                &mut handle,
+                address,
+                Accept::new(NonZeroUsize::MIN),
+                pools,
+                make,
+                adapter(),
+                handler,
+            )
+            .await
         });
         echo(&runtime, server.local_addr());
         served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
@@ -200,7 +209,16 @@ mod local {
                 }
             };
             let pools = support::pools();
-            Server::serve_http(&mut handle, address, NonZeroUsize::MIN, pools, make, adapter(), handler).await
+            Server::serve_http(
+                &mut handle,
+                address,
+                Accept::new(NonZeroUsize::MIN),
+                pools,
+                make,
+                adapter(),
+                handler,
+            )
+            .await
         });
         reset_mid_body(server.local_addr());
         ended_as_reset(&ended);
@@ -213,7 +231,16 @@ mod local {
         let runtime = support::local::runtime();
         let server = server(&runtime, |mut handle, address| async move {
             let pools = support::pools();
-            Server::serve_tower(&mut handle, address, NonZeroUsize::MIN, pools, make, adapter(), Echo).await
+            Server::serve_tower(
+                &mut handle,
+                address,
+                Accept::new(NonZeroUsize::MIN),
+                pools,
+                make,
+                adapter(),
+                Echo,
+            )
+            .await
         });
         echo(&runtime, server.local_addr());
         served_one(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());

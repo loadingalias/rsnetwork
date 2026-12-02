@@ -4,8 +4,10 @@
 //!
 //! The first argument selects the mode: `local` serves with one listener on each local worker, in
 //! a reuse-port group, and runs the client cases on a local stream in the root of the runtime;
-//! `movable` serves each connection in a movable task, and runs the client cases in a movable
-//! task. The other arguments are those of `cases.rs`.
+//! `acceptor` serves on the local workers through one acceptor (`Placement::Acceptor`); `movable`
+//! serves each connection in a movable task, and runs the client cases in a movable task. The
+//! other arguments are those of `cases.rs`. `WORKERS` in the environment sets the workers, 4 by
+//! default.
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "../../../tests/h1/cases.rs"]
@@ -44,6 +46,7 @@ mod linux {
     use rsnetwork::time::{ClockDomain, Deadline};
     use rsnetwork::tls::RECORD_BYTES_MAX;
     use rsnetwork::value::Field;
+    use rsnetwork_rsasync::local::{Accept, Placement};
     use rsnetwork_rsasync::{Clock, Tcp};
 
     use super::cases::{self, Result};
@@ -54,20 +57,24 @@ mod linux {
     pub(super) fn main() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let [role, mode, rest @ ..] = args.as_slice() else {
-            return Err("expected `server|client local|movable` and the arguments of the role".into());
+            return Err("expected `server|client local|acceptor|movable` and the arguments of the role".into());
         };
         // Each worker has buffers that each hold a whole TLS record.
         let buffers = ReceiveBuffers::new(NonZeroU32::new(64).expect("not zero"), Layout::array::<u8>(17 * 1024)?);
         let builder = Runtime::builder().receive_buffers(Some(buffers));
+        let workers = match std::env::var("WORKERS") {
+            Ok(workers) => workers.parse()?,
+            Err(_) => WORKERS,
+        };
         let runtime = match mode.as_str() {
-            "local" => builder.local_workers(WORKERS),
-            "movable" => builder.movable_workers(WORKERS),
-            _ => return Err("the mode is local or movable".into()),
+            "local" | "acceptor" => builder.local_workers(workers),
+            "movable" => builder.movable_workers(workers),
+            _ => return Err("the mode is local, acceptor, or movable".into()),
         }
         .build()?;
         match (role.as_str(), mode.as_str(), rest) {
             ("server", mode, [address, directory]) => serve(&runtime, mode, address.parse()?, Path::new(directory)),
-            ("client", "local", rest) => {
+            ("client", "local" | "acceptor", rest) => {
                 let rest = rest.to_vec();
                 runtime
                     .block_on(async move { cases::client::<Client<rsasync::local::TcpStream>>(&rest).await })
@@ -116,7 +123,12 @@ mod linux {
                 &cases::budget(),
             )
         };
-        let served = if mode == "local" {
+        let served = if mode != "movable" {
+            let placement = if mode == "acceptor" {
+                Placement::Acceptor
+            } else {
+                Placement::ListenerGroup
+            };
             let mut handle = runtime.handle().map_err(|_| "the runtime has no handle")?;
             let handler = |exchange| cases::route(Exchange(exchange));
             runtime
@@ -124,7 +136,10 @@ mod linux {
                     let server = rsnetwork_rsasync::local::Server::serve(
                         &mut handle,
                         address,
-                        cases::CONNECTIONS,
+                        Accept {
+                            placement,
+                            connections_max: cases::CONNECTIONS,
+                        },
                         pools(),
                         make,
                         handler,

@@ -6,7 +6,8 @@
 # CA of `tests/tls`. The trust cells use a root and certificates that this run makes. Each cell
 # prints `CELL <binding> <peer> <case> PASS|FAIL <detail>`, and the run exits with 1 after a failed
 # cell. Run it from the repository, on the E1 host of peers.sh. Arguments name the bindings to run
-# (caller tokio local movable); no argument runs each one. KEEP=1 keeps the logs.
+# (caller tokio local movable, and acceptor: the local binding through one acceptor); no argument
+# runs the first four. KEEP=1 keeps the logs.
 set -uo pipefail
 BINDINGS=${*:-caller tokio local movable}
 PEERS=${PEERS:-$HOME/peers}
@@ -79,7 +80,7 @@ endpoint() {
 	case $1 in
 	caller) CMD=("$EXAMPLES/h1_interop_caller" "$2") ;;
 	tokio) CMD=("$EXAMPLES/h1_interop_tokio" "$2") ;;
-	local | movable) CMD=("$EXAMPLES/h1_interop_rsasync" "$2" "$1") ;;
+	local | acceptor | movable) CMD=("$EXAMPLES/h1_interop_rsasync" "$2" "$1") ;;
 	esac
 }
 

@@ -1,7 +1,7 @@
-//! The H1 conformance suite on the rsasync thread-per-core binding (N010 through N108). Each
-//! vector of `conformance` runs over a loopback TCP stream through
+//! The H1 conformance suite on the rsasync thread-per-core binding (N010 through N108, and N117).
+//! Each vector of `conformance` runs over a loopback TCP stream through
 //! `rsnetwork_rsasync::Socket` on a local stream, in `Runtime::block_on`, with receive buffers of 64 KiB and of
-//! one byte. Each outcome must be one that its RFC permits, and the outcome and the bytes of the
+//! one byte, also on a stream that came as the acceptor of a local server gives it. Each outcome must be one that its RFC permits, and the outcome and the bytes of the
 //! whole input in memory.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
@@ -25,6 +25,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use conformance::{Carry, Input, Memory, ROUNDS, Schedule, Sizes, Step, check_each, same, turns};
+use rsasync::driver::TcpOptions;
 use rsasync::runtime::{ReceiveBuffers, Runtime};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Kind;
@@ -43,13 +44,16 @@ enum Transport {
     Memory,
     /// A loopback TCP stream through the binding, with receive buffers of this size.
     Rsasync(usize),
+    /// The same, on a stream that came as the acceptor of a local server gives it (N117): an
+    /// rsasync listener accepted it, and it gave its descriptor before any operation.
+    Handed(usize),
 }
 
 impl Carry for Transport {
     fn clock(self) -> ClockDomain {
         match self {
             Self::Memory => conformance::CLOCK,
-            Self::Rsasync(_) => Clock.domain(),
+            Self::Rsasync(_) | Self::Handed(_) => Clock.domain(),
         }
     }
 
@@ -60,10 +64,10 @@ impl Carry for Transport {
     ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
         match self {
             Self::Memory => Memory.carry(input, answer),
-            Self::Rsasync(size) => {
+            Self::Rsasync(size) | Self::Handed(size) => {
                 let buffers = ReceiveBuffers::new(NonZeroU32::new(64).unwrap(), Layout::array::<u8>(size).unwrap());
                 let runtime = Runtime::builder().receive_buffers(Some(buffers)).build().unwrap();
-                let run = runtime.block_on(run(input, answer));
+                let run = runtime.block_on(run(input, answer, matches!(self, Self::Handed(_))));
                 let report = runtime.shutdown();
                 assert!(!report.expired(), "each operation ended before the grace period");
                 run.unwrap_or_else(|_| panic!("the root of the run ended"))
@@ -83,10 +87,28 @@ impl Carry for Transport {
 async fn run<E: Engine>(
     (connection, input, (available, read), _schedule): Input<'_, E>,
     mut answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
+    handed: bool,
 ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (far, _) = listener.accept().unwrap();
+    let (near, far) = if handed {
+        // As the acceptor gives a connection: an rsasync listener accepts it, and the stream gives
+        // its descriptor before any operation.
+        let address = "127.0.0.1:0".parse().unwrap();
+        let mut listener = rsasync::local::TcpListener::bind(address, TcpOptions::default())
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        let far = TcpStream::connect(listener.local_addr()).unwrap();
+        let (accepted, _) = listener.accept().unwrap().await.unwrap().unwrap();
+        let fd = accepted
+            .into_fd()
+            .unwrap_or_else(|_| panic!("an accepted stream has no state"));
+        (TcpStream::from(fd), far)
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (near, listener.accept().unwrap().0)
+    };
     // A second handle of the socket of the connection, which only peeks.
     let probe = near.try_clone().unwrap();
     let stream = rsasync::local::TcpStream::adopt(OwnedFd::from(near)).unwrap();
@@ -185,16 +207,27 @@ fn drained(probe: &TcpStream) -> bool {
 
 /// Over a loopback stream through the rsasync binding, each vector gives an outcome that its RFC
 /// permits, and the outcome and the bytes of the whole input in memory: with receive buffers of
-/// 64 KiB, and of one byte.
+/// 64 KiB, and of one byte, on a stream of the binding, and on one that came as the acceptor gives
+/// it.
 #[test]
 fn over_rsasync_each_vector_gives_the_result_of_the_whole_input() {
     check_each(|vector, run| {
         let whole = run(Transport::Memory, Schedule::WHOLE);
         for (size, regions, schedule) in [
-            (1 << 16, Sizes::Whole, "buffers of 64 KiB"),
-            (1, Sizes::Each(1), "buffers of one byte"),
+            (Transport::Rsasync(1 << 16), Sizes::Whole, "buffers of 64 KiB"),
+            (Transport::Rsasync(1), Sizes::Each(1), "buffers of one byte"),
+            (
+                Transport::Handed(1 << 16),
+                Sizes::Whole,
+                "a handed stream and buffers of 64 KiB",
+            ),
+            (
+                Transport::Handed(1),
+                Sizes::Each(1),
+                "a handed stream and buffers of one byte",
+            ),
         ] {
-            let stream = run(Transport::Rsasync(size), Schedule::new(regions, Sizes::Whole));
+            let stream = run(size, Schedule::new(regions, Sizes::Whole));
             if !vector
                 .permitted
                 .iter()

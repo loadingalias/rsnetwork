@@ -483,6 +483,7 @@ pub(crate) mod local {
 
     /// The server of the mode.
     pub(crate) type Server = rsnetwork_rsasync::local::Server;
+    use rsnetwork_rsasync::local::Accept;
 
     /// Runs `test` in the root of `Runtime::block_on`, with the receive buffers of
     /// [`receive_buffers`]. The shutdown of the runtime finds no operation that still runs at the
@@ -524,7 +525,7 @@ pub(crate) mod local {
     {
         let mut handle = runtime.handle().unwrap();
         let make = || Ok(core_server(Transport::Plain));
-        let serve = Server::serve(&mut handle, LOOPBACK, connections, pools(), make, handler);
+        let serve = Server::serve(&mut handle, LOOPBACK, Accept::new(connections), pools(), make, handler);
         runtime.block_on(serve).unwrap().unwrap()
     }
 }

@@ -1,5 +1,6 @@
-//! The server of the rsasync thread-per-core binding on a group of local workers (N108): each
-//! connection stays on the worker that accepted it, and the server names its listener topology.
+//! The server of the rsasync thread-per-core binding on its local workers: each connection stays on
+//! one worker, with a listener on each worker (N108) or one acceptor (N117), and the server names
+//! its topology.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -15,7 +16,7 @@
 mod support;
 
 use core::num::NonZeroUsize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::mpsc;
@@ -24,8 +25,8 @@ use std::thread::{self, ThreadId};
 use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
 use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::local::Server;
-use rsnetwork_rsasync::server::Topology;
+use rsnetwork_rsasync::local::{Accept, Placement, Server};
+use rsnetwork_rsasync::server::{Report, Topology};
 use support::{PATIENCE, Transport, ok};
 
 /// The local workers of the runtime, each with its own listener.
@@ -38,8 +39,10 @@ const REQUESTS: usize = 3;
 /// The response to each request.
 const RESPONSE: &[u8] = b"HTTP/1.1 200 \r\ncontent-length: 2\r\n\r\nok";
 
-#[test]
-fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the_listener_group() {
+/// Serves `CONNECTIONS` connections of `REQUESTS` requests each through a server of `placement` on
+/// `WORKERS` local workers, with each connection open until the last request of each. Gives the
+/// report of the close, and the threads that ran the requests of each connection.
+fn serve(placement: Placement) -> (Report, BTreeMap<Vec<u8>, Vec<ThreadId>>) {
     let runtime = Runtime::builder()
         .local_workers(WORKERS)
         .receive_buffers(Some(support::receive_buffers()))
@@ -62,10 +65,20 @@ fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the
                 exchange.finish().await
             }
         };
-        Server::serve(&mut handle, address, connections_max, support::pools(), make, handler).await
+        Server::serve(
+            &mut handle,
+            address,
+            Accept {
+                placement,
+                connections_max,
+            },
+            support::pools(),
+            make,
+            handler,
+        )
+        .await
     };
     let server = runtime.block_on(serve).unwrap().unwrap();
-    assert_eq!(server.topology(), Topology::ListenerGroup { workers: WORKERS });
     let mut clients: Vec<TcpStream> = (0..CONNECTIONS)
         .map(|_| TcpStream::connect(server.local_addr()).unwrap())
         .collect();
@@ -84,7 +97,6 @@ fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the
     }
     drop(clients);
     let report = runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
-    assert_eq!(report.topology, Topology::ListenerGroup { workers: WORKERS });
     assert_eq!(
         (report.accepted, report.refused, report.failed, report.aborted),
         (CONNECTIONS as u64, 0, 0, 0)
@@ -106,4 +118,25 @@ fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the
         !runtime.shutdown().expired(),
         "each operation ended in the grace period"
     );
+    (report, threads)
+}
+
+#[test]
+fn each_connection_stays_on_the_worker_that_accepted_it_and_the_report_names_the_listener_group() {
+    let (report, _) = serve(Placement::ListenerGroup);
+    assert_eq!(report.topology, Topology::ListenerGroup { workers: WORKERS });
+}
+
+#[test]
+fn the_acceptor_gives_each_connection_to_the_worker_with_the_fewest_and_it_stays_there() {
+    let (report, threads) = serve(Placement::Acceptor);
+    assert_eq!(report.topology, Topology::Acceptor { workers: WORKERS });
+    // The connections stay open together, so the fewest live connections share them evenly.
+    let mut per_worker: HashMap<ThreadId, usize> = HashMap::new();
+    for threads in threads.values() {
+        *per_worker.entry(threads[0]).or_default() += 1;
+    }
+    let even = CONNECTIONS / WORKERS as usize;
+    assert_eq!(per_worker.len(), WORKERS as usize, "{per_worker:?}");
+    assert!(per_worker.values().all(|&count| count == even), "{per_worker:?}");
 }
