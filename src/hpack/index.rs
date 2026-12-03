@@ -337,15 +337,19 @@ impl Entries {
         })
     }
 
-    /// Grows the index to a slot for each entry position of `table`, after the table grew them.
-    /// The live entries keep their keys, oldest first, and the maps are made again. A prediction
-    /// of a dynamic entry ends, because its slot moves. Gives `false` when the memory is not
-    /// available: then the index did not change.
+    /// Grows the index to the least power of two of slots that has a slot for each entry position
+    /// of `table`, after the table grew them. The table grows its positions in quarter steps, so
+    /// the index grows one time for up to four growths of the table. The live entries keep their
+    /// keys, oldest first, and the maps are made again. A prediction of a dynamic entry ends,
+    /// because its slot moves. Gives `false` when the memory is not available: then the index did
+    /// not change.
     pub(crate) fn fit(&mut self, table: &Table) -> bool {
-        let slots = table.positions();
-        if slots <= self.fields.len() {
+        if table.positions() <= self.fields.len() {
             return true;
         }
+        let Some(slots) = table.positions().checked_next_power_of_two() else {
+            return false;
+        };
         let Some((fields, names, classes, field_map, name_map)) = (|| {
             let room = slots.checked_mul(2)?.checked_next_power_of_two()?;
             Some((zeros(slots)?, zeros(slots)?, zeros(slots)?, zeros(room)?, zeros(room)?))

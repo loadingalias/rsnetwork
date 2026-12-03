@@ -103,8 +103,9 @@ bytes, so check the names and the values of a block for HTTP/2 after the decode.
 `hpack::Limits` sets the limits of a decoder. `Decoder::new` and `Lines::new` charge their largest
 memory to your budget when you make them. So no charge can fail later, also after a peer changed
 the table. The dynamic table allocates only as it fills, from that charge: its bytes and its entry
-positions grow by doubling, at most to the room of the maximum size. Only a valid insertion grows
-the table. Between blocks, a connection needs only its decoder, so an idle connection holds only
+positions grow in quarter steps, at most to the room of the maximum size. Each growth takes the
+least size of 1, 1.25, 1.5, or 1.75 times a power of two that holds the need, so at most a quarter
+of that memory is free. Only a valid insertion grows the table. Between blocks, a connection needs only its decoder, so an idle connection holds only
 the entries of its dynamic table there.
 
 | Limit | Bounds | Memory that it sets |
@@ -122,7 +123,9 @@ entry. A block decodes in one call, so `work` also bounds that call.
 `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those
 entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes
 for the literals that it keeps while the table has no room, and 2,048 bytes more when
-`table_bytes` is below 2,048. The table and its index grow as the encoder inserts entries. The
+`table_bytes` is below 2,048. The table and its index grow as the encoder inserts entries: the
+table in the same quarter steps, and the index to the least power of two of slots that holds the
+entry positions. The
 kept literals take their memory only when the table has no room: when you make the encoder with no
 room, or when the limit of the peer takes it. A `table_bytes` of 2,097,120 or more refuses with
 `Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or `Lines::new`

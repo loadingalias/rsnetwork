@@ -6,7 +6,7 @@
 //! keys connections by principal and privacy partition keeps contexts in their partitions.
 //!
 //! Each charges the memory of its largest dynamic table to the caller's budget when it is made, and
-//! the table allocates only as it fills, from that charge: it grows by doubling, at most to its
+//! the table allocates only as it fills, from that charge: it grows in quarter steps, at most to its
 //! maximum size. So no charge can fail after the bytes of a peer changed a table, and an idle
 //! connection holds only the entries that it uses. The decoder writes the lines of a block into the
 //! [`Lines`] that the caller lends for the call. Only a valid insertion grows a table, so the line

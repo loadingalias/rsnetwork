@@ -76,12 +76,22 @@ pub(crate) static STATIC_INDEX: Static<61> = Static::new(&STATIC);
 /// The size that an entry adds to its name and value (RFC 7541, section 4.1).
 pub(crate) const OVERHEAD: usize = 32;
 
-/// The least room of the ring of a table, a power of two: its first growth takes the least power of
-/// two that holds its first entry, and each later growth doubles it.
+/// The least room of the ring of a table.
 const FIRST_BYTES: usize = 32;
 
-/// The least number of entry positions, a power of two: each growth doubles them.
+/// The least number of entry positions.
 const FIRST_ENTRIES: usize = 2;
+
+/// The least size of 1, 1.25, 1.5, or 1.75 times a power of two that is `need` or more. A growth
+/// to it leaves at most a quarter of the new capacity free, where doubling left up to half.
+fn quarter(need: usize) -> usize {
+    let Some(power) = need.checked_ilog2() else {
+        return 0;
+    };
+    // A quarter of the largest power of two that is at most `need`. Below 4 it is one unit.
+    let step = ((1_usize << power) / 4).max(1);
+    need.checked_next_multiple_of(step).unwrap_or(usize::MAX)
+}
 
 /// The bytes of a name or a value in the dynamic table: a first part, and a second part when the
 /// bytes wrap at the end of the ring.
@@ -159,10 +169,13 @@ struct Entry {
 /// A dynamic table (RFC 7541, section 2.3.2): its entries, newest first, in a ring of bytes.
 ///
 /// The codec charges the memory of the largest table to its budget when it is made, and the table
-/// allocates only as it fills. The ring and the entry positions grow by doubling from a small
-/// first size, at most to the room that the maximum size needs. A growth copies the ring from its
-/// oldest entry, so each entry keeps its bytes in the same order. Call
-/// [`reserve`](Self::reserve) before each insertion: an insertion never allocates.
+/// allocates only as it fills. The ring and the entry positions grow in quarter steps from a
+/// small first size: each growth takes the least size of 1, 1.25, 1.5, or 1.75 times a power of
+/// two that holds the need, at most the room that the maximum size needs. So the length of the
+/// ring is not a power of two, and a position wraps with a compare, never with a mask. A ring
+/// whose entries start at 0 grows in place. Else a growth copies the ring from its oldest entry,
+/// so each entry keeps its bytes in the same order. Call [`reserve`](Self::reserve) before each
+/// insertion: an insertion never allocates.
 pub(crate) struct Table {
     ring: Vec<u8>,
     /// The position of the first byte of the oldest entry.
@@ -296,14 +309,19 @@ impl Table {
 
     /// Makes room for the insertion of an entry whose name and value hold `bytes`: after the
     /// evictions that the insertion makes, the ring holds its bytes, and the positions its entry.
-    /// A growth doubles the ring or the positions, at least to the room that the insertion needs,
-    /// and at most to the room that the maximum size needs. Gives `false` when the memory is not
+    /// A growth takes the least quarter step that holds the need of the ring or of the positions,
+    /// at most the room that the maximum size needs. Gives `false` when the memory is not
     /// available: then the table did not change.
     pub(crate) fn reserve(&mut self, bytes: usize) -> bool {
         // The fast path of a table that grew enough: evictions only free room.
-        if self.used + bytes <= self.ring.len() && self.entries.len() < self.entries.capacity() {
-            return true;
-        }
+        (self.used + bytes <= self.ring.len() && self.entries.len() < self.entries.capacity()) || self.grow(bytes)
+    }
+
+    /// The growth of [`reserve`](Self::reserve), out of line: a table grows a few times in its
+    /// life, and its callers keep the code of their loops.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, bytes: usize) -> bool {
         let size = bytes.saturating_add(OVERHEAD);
         if size > self.max {
             // The insertion empties the table and adds nothing.
@@ -317,19 +335,12 @@ impl Table {
             let entry_bytes = (entry.name + entry.value) as usize;
             (used, held, count) = (used - entry_bytes, held - entry_bytes - OVERHEAD, count - 1);
         }
-        // A power of two: the first growth takes the least one that holds the need, and each later
-        // growth doubles it.
-        let room = |now: usize, need: usize, first: usize, most: usize| {
-            (now * 2).max(first).max(need).next_power_of_two().min(most)
-        };
-        if used + bytes > self.ring.len() {
-            let ring = room(self.ring.len(), used + bytes, FIRST_BYTES, self.max);
-            if !self.grow_ring(ring) {
-                return false;
-            }
+        let room = |need: usize, first: usize, most: usize| quarter(need.max(first)).min(most);
+        if used + bytes > self.ring.len() && !self.grow_ring(room(used + bytes, FIRST_BYTES, self.max)) {
+            return false;
         }
         if count == self.entries.capacity() {
-            let positions = room(self.entries.capacity(), count + 1, FIRST_ENTRIES, self.max / OVERHEAD);
+            let positions = room(count + 1, FIRST_ENTRIES, self.max / OVERHEAD);
             if self.entries.try_reserve_exact(positions - self.entries.len()).is_err() {
                 return false;
             }
@@ -337,9 +348,18 @@ impl Table {
         true
     }
 
-    /// Moves the bytes of the entries into a new ring of `len` bytes, oldest first, so that the
-    /// oldest entry starts at 0. Gives `false` when the memory is not available.
+    /// Grows the ring to `len` bytes. Entries that start at 0 do not wrap, so the ring grows in
+    /// place, and no entry moves. Else the bytes of the entries move into a new ring, oldest
+    /// first, so that the oldest entry starts at 0. Gives `false` when the memory is not
+    /// available.
     fn grow_ring(&mut self, len: usize) -> bool {
+        if self.head == 0 {
+            if self.ring.try_reserve_exact(len - self.ring.len()).is_err() {
+                return false;
+            }
+            self.ring.resize(len, 0);
+            return true;
+        }
         let mut ring = Vec::new();
         if ring.try_reserve_exact(len).is_err() {
             return false;

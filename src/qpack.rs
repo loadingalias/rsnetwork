@@ -14,7 +14,8 @@
 //!
 //! Each charges its largest memory to the caller's budget when it is made, and allocates only as its
 //! state fills, from that charge: the dynamic table, the entry of an instruction in progress, and
-//! the list of sections that wait. Each grows by doubling, at most to its limit. A field section
+//! the list of sections that wait. The table grows in quarter steps, and the entry and the list by
+//! doubling, each at most to its limit. A field section
 //! allocates nothing, and a malformed instruction refuses before it allocates for bytes that it did
 //! not check. The decoder bounds the work of each read of the encoder stream, and the number of
 //! blocked streams.

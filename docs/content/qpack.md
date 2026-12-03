@@ -139,9 +139,10 @@ line has the `never_indexed` mark when the peer sent it as a literal that is nev
 `qpack::Limits` sets the limits of a decoder, and `qpack::EncoderLimits` the limits of an encoder.
 Each codec charges its largest memory to your budget when you make it. So no charge can fail
 later, also after a peer changed the table. The state of each codec allocates only as it fills,
-from that charge, and grows by doubling, at most to its limit: the dynamic table and its entry
-positions, the index of the encoder, the entry of an instruction in progress, and the list of the
-sections that wait. A field section allocates nothing. A budget that cannot pay refuses
+from that charge, at most to its limit. The dynamic table and its entry positions grow in quarter
+steps: each growth takes the least size of 1, 1.25, 1.5, or 1.75 times a power of two that holds
+the need. The index of the encoder, the entry of an instruction in progress, and the list of the
+sections that wait grow by doubling. A field section allocates nothing. A budget that cannot pay refuses
 `Decoder::new`, `Lines::new`, or `Encoder::new` with `Kind::Overload`, and nothing is allocated.
 
 | Limit | Bounds | Memory that it sets |

@@ -637,6 +637,45 @@ fn an_insertion_that_grows_a_wrapped_ring_keeps_each_entry() {
     assert!(decoder.decode(&[0xc2]).is_err(), "the table holds no fifth entry");
 }
 
+/// A ring grows in quarter steps, so its length is not a power of two, and a growth keeps each
+/// entry. With a maximum size of 560, seven entries of 40 bytes make a ring of 320 bytes. An
+/// entry of 60 bytes evicts the oldest one, and starts 40 bytes before the end of the ring, so
+/// its last 20 bytes wrap to the start. Then a size update of 4096 and an entry of 70 bytes need
+/// 370 bytes: the ring grows to 384 bytes, and each of the eight entries keeps its bytes.
+#[test]
+fn an_insertion_across_the_wrap_of_a_ring_of_320_bytes_and_a_growth_to_384_keep_each_entry() {
+    let budget = budget();
+    let limits = Limits {
+        table_bytes: 4096,
+        list_bytes: 16 * 1024,
+        work: 1 << 20,
+    };
+    let mut decoder = Peer::new(limits, &budget);
+    // A size update to 560 (RFC 7541, section 6.3), and seven entries of a 10-byte name and a
+    // 30-byte value.
+    let mut block = vec![0x3f, 0x91, 0x04];
+    for letter in b'a'..b'h' {
+        block.extend(indexed_literal(letter, 10, letter.to_ascii_uppercase(), 30));
+    }
+    block.extend(indexed_literal(b'h', 10, b'H', 50));
+    decoder.decode(&block).expect("eight entries, of which seven fit");
+    // A size update to 4096, and one entry of a 10-byte name and a 60-byte value.
+    let mut block = vec![0x3f, 0xe1, 0x1f];
+    block.extend(indexed_literal(b'i', 10, b'I', 60));
+    decoder.decode(&block).expect("one entry that grows the ring");
+    let entries = decoder
+        .decode(&[0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5])
+        .expect("the eight entries");
+    let entry = |letter: u8, value: usize| (vec![letter; 10], vec![letter.to_ascii_uppercase(); value]);
+    let expected: Vec<_> = [(b'i', 60), (b'h', 50)]
+        .into_iter()
+        .chain((b'b'..b'h').rev().map(|letter| (letter, 30)))
+        .map(|(letter, value)| entry(letter, value))
+        .collect();
+    assert_eq!(lines(entries), expected);
+    assert!(decoder.decode(&[0xc6]).is_err(), "the table holds no ninth entry");
+}
+
 /// A block of one-byte references to a large entry expands 4000 times. After the lines pass the
 /// list limit, the decoder copies no more of them, so the block costs its bytes and not more:
 /// the stream refuses, and the connection continues.
