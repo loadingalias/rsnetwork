@@ -67,6 +67,10 @@ const SETTINGS_ACK: &[u8] = b"\x00\x00\x00\x04\x01\x00\x00\x00\x00";
 /// The header block of RFC 7541, C.3.1: `GET http://www.example.com/`.
 const C31: &[u8] = b"\x82\x86\x84\x41\x0fwww.example.com";
 
+/// The lines of C.3.1 with its literal not indexed (RFC 7541, section 6.2.2): the decode needs no
+/// room in the dynamic table.
+const C31_PLAIN: &[u8] = b"\x82\x86\x84\x01\x0fwww.example.com";
+
 /// The lines of RFC 7541, C.3.1.
 const C31_LINES: [(&str, &str); 4] = [
     (":method", "GET"),
@@ -98,6 +102,11 @@ fn goaway(last_stream: u32, code: ErrorCode) -> Vec<u8> {
 /// when `end_stream` (RFC 9113, figure 7).
 fn request(stream: u32, end_stream: bool) -> Vec<u8> {
     frame(0x1, 0x4 | u8::from(end_stream), stream, C31)
+}
+
+/// A HEADERS frame as [`request`] makes it, with the block of [`C31_PLAIN`].
+fn plain_request(stream: u32, end_stream: bool) -> Vec<u8> {
+    frame(0x1, 0x4 | u8::from(end_stream), stream, C31_PLAIN)
 }
 
 /// A DATA frame with no padding (RFC 9113, figure 3).
@@ -707,12 +716,13 @@ fn a_header_block_over_continuation_frames_decodes_as_one_block() {
 }
 
 /// Frames parse in place: a header block in one HEADERS frame decodes with no allocation, and a
-/// DATA payload goes up as a view of the received region, with no copy.
+/// DATA payload goes up as a view of the received region, with no copy. The block inserts no
+/// entry, so the dynamic table takes no room.
 #[test]
 fn frames_parse_in_place_with_no_copy() {
     let mut server = Peer::server();
     let data = frame(0x0, 0x1, 1, b"hello");
-    server.receive(&[frame(0x1, 0x4, 1, C31), data].concat());
+    server.receive(&[plain_request(1, false), data].concat());
     let address = server.inbound.front().expect("a region").region.as_ptr();
     let (headers, count) = allocations(|| {
         let (event, _) = server
@@ -1939,7 +1949,8 @@ fn starts(server: &mut Peer, started: &mut Vec<u32>, reset: &mut Vec<u32>) -> Pr
 ///   6.9.1).
 ///
 /// The client is within its limit, so the server refuses no stream: its input waits for a free
-/// slot. The flood allocates nothing and charges nothing.
+/// slot. The flood allocates nothing and charges nothing. Its header blocks insert no entry, so
+/// the dynamic table takes no room: the growth of the table has tests of its own.
 #[test]
 fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     /// The request on a stream, and the frame after it.
@@ -1948,22 +1959,22 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     let forms: [(&str, Frames, ErrorCode); 4] = [
         (
             "WINDOW_UPDATE of 0",
-            |stream| [request(stream, false), window_update(stream, 0)].concat(),
+            |stream| [plain_request(stream, false), window_update(stream, 0)].concat(),
             ErrorCode::PROTOCOL_ERROR,
         ),
         (
             "DATA after END_STREAM",
-            |stream| [request(stream, true), data(stream, false, b"x")].concat(),
+            |stream| [plain_request(stream, true), data(stream, false, b"x")].concat(),
             ErrorCode::STREAM_CLOSED,
         ),
         (
             "HEADERS after END_STREAM",
-            |stream| [request(stream, true), request(stream, true)].concat(),
+            |stream| [plain_request(stream, true), plain_request(stream, true)].concat(),
             ErrorCode::STREAM_CLOSED,
         ),
         (
             "a stream window past 2^31 - 1",
-            |stream| [request(stream, false), window_update(stream, (1 << 31) - 1)].concat(),
+            |stream| [plain_request(stream, false), window_update(stream, (1 << 31) - 1)].concat(),
             ErrorCode::FLOW_CONTROL_ERROR,
         ),
     ];
@@ -1974,7 +1985,7 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
             .flat_map(|n: u32| {
                 let stream = 2 * n + 1;
                 if n.is_multiple_of(2) {
-                    [request(stream, false), rst(stream, ErrorCode::CANCEL)].concat()
+                    [plain_request(stream, false), rst(stream, ErrorCode::CANCEL)].concat()
                 } else {
                     error(stream)
                 }

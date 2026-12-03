@@ -137,18 +137,21 @@ line has the `never_indexed` mark when the peer sent it as a literal that is nev
 ## Limits
 
 `qpack::Limits` sets the limits of a decoder, and `qpack::EncoderLimits` the limits of an encoder.
-Each codec charges all of its memory to your budget when you make it, and no other call
-allocates. A budget that cannot pay refuses `Decoder::new`, `Lines::new`, or `Encoder::new` with
-`Kind::Overload`, and nothing is allocated.
+Each codec charges its largest memory to your budget when you make it. So no charge can fail
+later, also after a peer changed the table. The state of each codec allocates only as it fills,
+from that charge, and grows by doubling, at most to its limit: the dynamic table and its entry
+positions, the index of the encoder, the entry of an instruction in progress, and the list of the
+sections that wait. A field section allocates nothing. A budget that cannot pay refuses
+`Decoder::new`, `Lines::new`, or `Encoder::new` with `Kind::Overload`, and nothing is allocated.
 
 | Limit | Bounds | Memory that it sets |
 | --- | --- | --- |
-| `Limits::table_bytes` | The capacity of the dynamic table. Send it as your `SETTINGS_QPACK_MAX_TABLE_CAPACITY`. A larger capacity on the encoder stream is an error of the encoder stream | `Decoder::new` charges `table_bytes` for the table, the positions of at most `table_bytes / 32` entries, and `table_bytes` for the entry that an instruction inserts |
+| `Limits::table_bytes` | The capacity of the dynamic table. Send it as your `SETTINGS_QPACK_MAX_TABLE_CAPACITY`. A larger capacity on the encoder stream is an error of the encoder stream. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes` for the table, 12 bytes for the position of each of at most `table_bytes / 32` entries, and `table_bytes` for the entry that an instruction inserts |
 | `Limits::blocked_streams` | The streams that wait for insertions at one time. Send it as your `SETTINGS_QPACK_BLOCKED_STREAMS`. One stream more is a connection error | `Decoder::new` charges 16 bytes for each blocked stream |
 | `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | `Lines::new` charges `list_bytes`, and the positions of at most `list_bytes / 32` lines |
 | `Limits::work` | The work of one call to `receive`: the bytes that it reads, and each byte that it copies to the dynamic table | None |
-| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it keeps while the table has no room, and 2,048 bytes more for a `table_bytes` below 2,048 |
-| `EncoderLimits::sections` | The sections with references to the dynamic table that wait for their acknowledgement. When this many wait, the next sections use only the static table and literals | `Encoder::new` charges 24 bytes for each section |
+| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it keeps while the table has no room, and 2,048 bytes more for a `table_bytes` below 2,048. The kept literals take their memory when you make the encoder, because its capacity starts at zero |
+| `EncoderLimits::sections` | The sections with references to the dynamic table that wait for their acknowledgement. When this many wait, the next sections use only the static table and literals | `Encoder::new` charges 24 bytes for each section. The list grows only when each of its places holds a section that waits |
 
 A call to `receive` stops at the first step after its work reaches `work`, and then it read fewer
 bytes than you gave. A step is one part of an instruction, and it copies at most two entries of the
@@ -171,11 +174,13 @@ The encoder reads each decoder instruction with at most one pass over the sectio
 | `DecodeError::Misuse` | The `Lines` are smaller than the limits of the decoder need | Make the lines with `Lines::new` and the limits of the decoder |
 | `StreamError::Encoder` | An encoder instruction breaks RFC 9204: a capacity above `table_bytes`, an entry larger than the capacity, a reference to no entry, or a bad integer or Huffman string | End the connection with `QPACK_ENCODER_STREAM_ERROR` |
 | `StreamError::Decoder` | A decoder instruction breaks RFC 9204: an acknowledgement of a stream with no section that waits, or an Insert Count Increment of zero or past the insertions | End the connection with `QPACK_DECODER_STREAM_ERROR` |
+| `StreamError::Memory` | The allocator did not give the memory that the charge of the decoder reserved for its table or for an instruction | End the connection with `H3_INTERNAL_ERROR` |
 | `EncodeError::Full` | The region for the section has fewer free bytes than the longest lines | Encode again into a region with at least `needed` free bytes |
 
 After `StreamError`, the state of the table is not known, and the codec refuses each later call.
-No refusal allocates. A string or an integer that goes past the end of its bytes refuses before
-the decoder copies it.
+A refusal of a field section allocates nothing. An encoder instruction allocates only for bytes
+that the decoder checked, so a short instruction that breaks RFC 9204 refuses with no allocation.
+A string or an integer that goes past the end of its bytes refuses before the decoder copies it.
 
 RFC 9204, section 2.2.1, lets a decoder accept a Required Insert Count that is larger than the
 largest reference needs. The decoder refuses it as `Malformed`, selected on 2026-11-18: a

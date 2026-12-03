@@ -379,15 +379,30 @@ const fn tables() -> Tables {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Invalid;
 
+/// Why a Huffman decode stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The string breaks RFC 7541, section 5.2.
+    Invalid,
+    /// The output had no room for the decoded bytes, and the memory to grow it is not available.
+    Memory,
+}
+
+impl From<Invalid> for Refused {
+    fn from(Invalid: Invalid) -> Self {
+        Self::Invalid
+    }
+}
+
+/// The least room of an output that a decode grows: each growth then doubles it.
+const FIRST_OUTPUT: usize = 16;
+
 /// Decodes the Huffman string `code` to its end, and gives the number of decoded bytes.
 ///
 /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes, so the
 /// caller can check a string longer than its space and keep the bytes in a fixed capacity.
-pub(crate) fn decode(code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Invalid> {
-    let mut partial = Partial::default();
-    let decoded = partial.decode(code, out, limit)?;
-    partial.finish()?;
-    Ok(decoded)
+pub(crate) fn decode(code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Refused> {
+    Partial::default().decode(code, out, limit, true)
 }
 
 /// A Huffman string that arrives in pieces: the bits of the last piece after its last complete
@@ -404,8 +419,18 @@ impl Partial {
     /// the number of decoded bytes. It keeps the bits after the last complete code for the next
     /// piece.
     ///
-    /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes.
-    pub(crate) fn decode(&mut self, code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Invalid> {
+    /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes. It
+    /// holds up to 128 decoded bytes before it appends them. It checks each code, and the end of
+    /// the string when the piece `ends` it, before it appends the bytes before them. So a short
+    /// string that breaks RFC 7541 changes and allocates nothing. When `out` has no room for the
+    /// bytes that it appends, `out` grows: it doubles, at most to `limit`.
+    pub(crate) fn decode(
+        &mut self,
+        code: &[u8],
+        out: &mut Vec<u8>,
+        limit: usize,
+        ends: bool,
+    ) -> Result<usize, Refused> {
         // The last eight bytes of the piece, with zero bytes before a shorter piece.
         let last = code.last_chunk().copied().unwrap_or_else(|| {
             let mut last = [0; 8];
@@ -422,15 +447,18 @@ impl Partial {
         while let Ok(true) = end {
             while len <= HELD - 8 && chain.round(&mut held, &mut len) {}
             if len > HELD - 8 {
-                decoded += append(out, &held[..len], limit);
+                decoded += append(out, &held[..len], limit)?;
                 len = 0;
                 continue;
             }
             end = chain.step(&mut held, &mut len);
         }
-        decoded += append(out, &held[..len], limit);
         end?;
         (self.acc, self.bits) = (chain.acc, chain.bits);
+        if ends {
+            self.finish()?;
+        }
+        decoded += append(out, &held[..len], limit)?;
         Ok(decoded)
     }
 
@@ -534,10 +562,27 @@ impl Chain<'_> {
     }
 }
 
-/// Appends `held` to `out` while `out` holds fewer than `limit` bytes, and gives its length.
-fn append(out: &mut Vec<u8>, held: &[u8], limit: usize) -> usize {
-    out.extend_from_slice(&held[..held.len().min(limit.saturating_sub(out.len()))]);
-    held.len()
+/// Appends `held` to `out` while `out` holds fewer than `limit` bytes, and gives its length. An
+/// output with no room grows: it doubles, at least to the bytes that it takes, and at most to
+/// `limit`.
+#[inline(always)]
+fn append(out: &mut Vec<u8>, held: &[u8], limit: usize) -> Result<usize, Refused> {
+    let take = held.len().min(limit.saturating_sub(out.len()));
+    if out.capacity() - out.len() < take {
+        grow(out, take, limit)?;
+    }
+    out.extend_from_slice(&held[..take]);
+    Ok(held.len())
+}
+
+/// Grows `out` to take `take` more bytes, as [`append`] says. Out of line: an output with room,
+/// such as the lines of an HPACK decoder, never grows.
+#[cold]
+#[inline(never)]
+fn grow(out: &mut Vec<u8>, take: usize, limit: usize) -> Result<(), Refused> {
+    let need = out.len() + take;
+    let grown = (out.capacity() * 2).max(FIRST_OUTPUT).min(limit).max(need);
+    out.try_reserve_exact(grown - out.len()).map_err(|_| Refused::Memory)
 }
 
 /// The table of the encoder, which the compiler makes from [`CODES`]: 2,048 bytes. The entry of

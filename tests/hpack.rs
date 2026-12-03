@@ -577,7 +577,16 @@ fn a_block_past_the_list_limit_refuses_and_keeps_the_table_in_step() {
         work: 1 << 20,
     };
     let mut decoder = Peer::new(limits, &budget);
-    // Two lines of 72 bytes each in the size of section 4.1: 144 is past the limit of 100.
+    // A size update to 144 (RFC 7541, section 6.3), and then two entries of 72 bytes each in the
+    // size of section 4.1, in two blocks: the table is full.
+    decoder
+        .decode(&[[0x3f, 0x71].as_slice(), &indexed_literal(b'w', 10, b'W', 30)].concat())
+        .expect("the first entry");
+    decoder
+        .decode(&indexed_literal(b'x', 10, b'X', 30))
+        .expect("the second entry");
+    // Two lines of the same sizes: 144 is past the limit of 100. They evict the two entries, so
+    // the table needs no more room, and the refused block allocates nothing.
     let mut block = indexed_literal(b'a', 10, b'b', 30);
     block.extend(indexed_literal(b'c', 10, b'd', 30));
     let (refused, count) = allocations(|| decoder.decode(&block).err());
@@ -587,6 +596,45 @@ fn a_block_past_the_list_limit_refuses_and_keeps_the_table_in_step() {
     assert_eq!(lines(newest), [(vec![b'c'; 10], vec![b'd'; 30])]);
     let oldest = decoder.decode(&[0xbf]).expect("the oldest entry");
     assert_eq!(lines(oldest), [(vec![b'a'; 10], vec![b'b'; 30])]);
+    assert!(
+        decoder.decode(&[0xc0]).is_err(),
+        "the refused block evicted the two entries"
+    );
+}
+
+/// The table grows only as it fills, and a growth keeps each entry. With a maximum size of 256, seven
+/// entries of 72 bytes evict the oldest ones, and the bytes of the newest one wrap at the end of
+/// the ring. Then a size update of 4096 and an entry of 342 bytes make the ring grow: the three
+/// entries before it keep their bytes, and their order.
+#[test]
+fn an_insertion_that_grows_a_wrapped_ring_keeps_each_entry() {
+    let budget = budget();
+    let limits = Limits {
+        table_bytes: 4096,
+        list_bytes: 16 * 1024,
+        work: 1 << 20,
+    };
+    let mut decoder = Peer::new(limits, &budget);
+    // A size update to 256 (RFC 7541, section 6.3), and seven entries of a 10-byte name and a
+    // 30-byte value: three fit in 256 bytes.
+    let mut block = vec![0x3f, 0xe1, 0x01];
+    for letter in b'a'..b'h' {
+        block.extend(indexed_literal(letter, 10, letter.to_ascii_uppercase(), 30));
+    }
+    decoder.decode(&block).expect("seven entries");
+    // A size update to 4096, and one entry of a 10-byte name and a 300-byte value.
+    let mut block = vec![0x3f, 0xe1, 0x1f, 0x40, 10];
+    block.extend([b'z'; 10]);
+    block.extend([0x7f, 0xad, 0x01]);
+    block.extend([b'Z'; 300]);
+    decoder.decode(&block).expect("one entry that grows the ring");
+    let entries = decoder.decode(&[0xbe, 0xbf, 0xc0, 0xc1]).expect("the four entries");
+    let entry = |letter: u8, value: usize| (vec![letter; 10], vec![letter.to_ascii_uppercase(); value]);
+    assert_eq!(
+        lines(entries),
+        [entry(b'z', 300), entry(b'g', 30), entry(b'f', 30), entry(b'e', 30)]
+    );
+    assert!(decoder.decode(&[0xc2]).is_err(), "the table holds no fifth entry");
 }
 
 /// A block of one-byte references to a large entry expands 4000 times. After the lines pass the

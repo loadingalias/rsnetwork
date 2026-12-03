@@ -5,10 +5,13 @@
 //! connection shares it. Thus a compression context never crosses a connection, and a pool that
 //! keys connections by principal and privacy partition keeps contexts in their partitions.
 //!
-//! Each charges its dynamic table to the caller's budget when it is made. The decoder writes the
-//! lines of a block into the [`Lines`] that the caller lends for the call, so an idle connection
-//! keeps only its two tables. No encode or decode allocates, so a malformed or oversized block
-//! refuses with no allocation. The decoder checks the work of each block before each copy.
+//! Each charges the memory of its largest dynamic table to the caller's budget when it is made, and
+//! the table allocates only as it fills, from that charge: it grows by doubling, at most to its
+//! maximum size. So no charge can fail after the bytes of a peer changed a table, and an idle
+//! connection holds only the entries that it uses. The decoder writes the lines of a block into the
+//! [`Lines`] that the caller lends for the call. Only a valid insertion grows a table, so the line
+//! that breaks a block allocates nothing. The decoder checks the work of each block before each
+//! copy.
 //!
 //! A field line that is sensitive goes as a literal that is never indexed (RFC 7541, section
 //! 6.2.3): it never goes into a dynamic table, so a peer on the same connection cannot find it by
@@ -180,6 +183,9 @@ pub enum DecodeError {
     /// The lines are smaller than the limits of the decoder need. Make them with [`Lines::new`]
     /// and the limits of the decoder. The decoder did not change.
     Misuse,
+    /// The allocator did not give the memory that the charge of the decoder reserved for its
+    /// table. The dynamic table cannot stay in step with the encoder, so end the connection.
+    Memory,
 }
 
 impl fmt::Display for DecodeError {
@@ -189,6 +195,7 @@ impl fmt::Display for DecodeError {
             Self::Malformed => "the header block breaks RFC 7541",
             Self::Overload => "the header block needs more work than the work limit",
             Self::Misuse => "the lines are smaller than the limits of the decoder need",
+            Self::Memory => "the memory of the dynamic table is not available",
         })
     }
 }

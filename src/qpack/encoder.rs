@@ -33,10 +33,14 @@ const NEW_VALUES: [&[u8]; 8] = [
     b"set-cookie",
 ];
 
+/// The first room of the list of the sections that wait: each growth then doubles it.
+const FIRST_SECTIONS: usize = 4;
+
 /// The QPACK encoder of one connection: the one owner of its dynamic table.
 ///
-/// [`new`](Self::new) charges and allocates all of its memory: the dynamic table and the list of
-/// field sections that wait for their acknowledgement. No other call allocates.
+/// [`new`](Self::new) charges all of its memory: the largest dynamic table and its index, and the
+/// list of field sections that wait for their acknowledgement. They allocate only as they fill,
+/// from that charge: an insertion, and a section that can wait.
 pub struct Encoder {
     table: Dynamic,
     /// The index of `table`.
@@ -124,14 +128,14 @@ impl Encoder {
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
         let unavailable = Error::new(Kind::Overload, "the memory for the encoder is not available");
-        let table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
+        let mut table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
         let mut entries = Entries::new(limits.table_bytes, ALLOWED).ok_or(unavailable)?;
-        let kept = Kept::new(limits.table_bytes).ok_or(unavailable)?;
+        // The capacity starts at zero, so the table has no room.
+        let mut kept = Kept::new();
+        kept.ready(&mut table.ring);
         for first in NEW_VALUES.iter().filter_map(|name| STATIC_INDEX.name(name)) {
             entries.expect_new_values(first);
         }
-        let mut sections = VecDeque::new();
-        sections.try_reserve_exact(limits.sections).map_err(|_| unavailable)?;
         Ok(Self {
             table,
             entries,
@@ -140,7 +144,7 @@ impl Encoder {
             known: 0,
             peer: None,
             capacity: None,
-            sections,
+            sections: VecDeque::new(),
             stash: Stash::default(),
             scan: None,
             failed: false,
@@ -249,7 +253,7 @@ impl Encoder {
             .filter(waits)
             .any(|section| section.stream == stream)
             || (self.sections.iter().filter(waits).count() as u64) < peer.blocked_streams;
-        let below = if entries == 0 || self.sections.len() >= self.limits.sections || self.scan.is_some() {
+        let below = if entries == 0 || self.scan.is_some() || !self.section_room() {
             0
         } else if blocking {
             u64::MAX
@@ -294,7 +298,7 @@ impl Encoder {
             } else {
                 integer::write(required - base - 1, 7, 0x80, delta)
             };
-            // The list has the capacity of `sections`, and `below` was zero when it was full.
+            // The list has room for the section: `below` was zero when it had none.
             self.sections.push_back(Section {
                 stream,
                 required,
@@ -519,6 +523,7 @@ impl Encoder {
             + line.value.len();
         let left = encode.instruction_end - out.filled().len();
         let mut written = None;
+        let (table, entries) = (&mut self.table.ring, &mut self.entries);
         let filled = out.fill_with(|free| {
             let region = free[..raw.min(left)].write_filled(0);
             let len = match (named_static, named) {
@@ -526,7 +531,10 @@ impl Encoder {
                 (None, Some(relative)) => reference(relative, 0x80, region),
                 (None, None) => string(line.name, Case::Same, 5, 0x40, region),
             }
-            .and_then(|at| Some(at + string(line.value, Case::Same, 7, 0x00, &mut region[at..])?));
+            .and_then(|at| Some(at + string(line.value, Case::Same, 7, 0x00, &mut region[at..])?))
+            // The table and its index grow only for an instruction that fits: when the memory is
+            // not available, no instruction goes.
+            .filter(|_| table.reserve(line.name.len() + line.value.len()) && entries.fit(table));
             written = len;
             &mut region[..len.unwrap_or(0)]
         });
@@ -540,6 +548,21 @@ impl Encoder {
             self.entries.insert(&self.table.ring, Some(keys));
         }
         written.is_some()
+    }
+
+    /// Whether the list of the sections that wait has room for one more, after a growth that
+    /// doubles it, at most to `sections`. The list grows only when each place holds a section that
+    /// waits, and the next section can reference the dynamic table.
+    fn section_room(&mut self) -> bool {
+        let (len, room) = (self.sections.len(), self.sections.capacity());
+        if len < room {
+            return true;
+        }
+        if len >= self.limits.sections {
+            return false;
+        }
+        let grown = (room * 2).max(FIRST_SECTIONS).min(self.limits.sections);
+        self.sections.try_reserve_exact(grown - len).is_ok()
     }
 
     /// The absolute index of the newest entry with the name and the value of `line`, which the

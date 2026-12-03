@@ -22,8 +22,9 @@ const ALLOWED: u8 = 3;
 
 /// The HPACK encoder of one connection: the one owner of its dynamic table.
 ///
-/// [`new`](Self::new) charges and allocates its dynamic table. [`encode`](Self::encode) never
-/// allocates: it writes into the free capacity of the caller's region.
+/// [`new`](Self::new) charges the memory of its largest dynamic table, and the table and its
+/// index allocate only as they fill, from that charge. [`encode`](Self::encode) writes into the
+/// free capacity of the caller's region, and allocates only when an entry needs more room.
 pub struct Encoder {
     table: Table,
     /// The index of `table`.
@@ -55,9 +56,12 @@ impl Encoder {
         let unavailable = || Error::new(Kind::Overload, "the memory for the encoder is not available");
         let mut table = Table::new(table_bytes).ok_or_else(unavailable)?;
         let entries = Entries::new(table_bytes, ALLOWED).ok_or_else(unavailable)?;
-        let kept = Kept::new(table_bytes).ok_or_else(unavailable)?;
+        let mut kept = Kept::new();
         let max = table_bytes.min(INITIAL);
         table.set_max(max);
+        if max == 0 {
+            kept.ready(&mut table);
+        }
         Ok(Self {
             table,
             entries,
@@ -75,6 +79,9 @@ impl Encoder {
         if max != self.table.max() {
             self.table.set_max(max);
             self.kept.forget();
+            if max == 0 {
+                self.kept.ready(&mut self.table);
+            }
             self.low = Some(self.low.map_or(max, |low| low.min(max)));
         }
     }
@@ -270,7 +277,7 @@ impl Encoder {
                 Some(Prediction::Line(Entry::Dynamic(position))),
             );
         }
-        let insert = insert && keys.is_some_and(|keys| self.entries.admit(keys));
+        let insert = insert && keys.is_some_and(|keys| self.entries.admit(keys)) && self.room(name.len() + value.len());
         // The newest entry of the dynamic table with a name that is not static.
         let entry = match (first, known) {
             (Some(_), _) => None,
@@ -297,6 +304,13 @@ impl Encoder {
         (len, found)
     }
 
+    /// Makes room in the table and in its index for an entry whose name and value hold `bytes`, as
+    /// [`Table::reserve`] says. Gives `false` when the memory is not available: then the line is
+    /// a literal that does not go into the table, and the state of the decoder does not change.
+    fn room(&mut self, bytes: usize) -> bool {
+        self.table.reserve(bytes) && self.entries.fit(&self.table)
+    }
+
     /// Writes `line`, whose name has an uppercase letter and is too long to fold on the stack, at
     /// the start of `out`, as [`line`](Self::line) does, with a scan of the tables. Gives its
     /// length.
@@ -312,7 +326,7 @@ impl Encoder {
             .len()
             .saturating_add(line.value.len())
             .saturating_add(OVERHEAD);
-        let insert = !never_indexed && size <= self.table.max();
+        let insert = !never_indexed && size <= self.table.max() && self.room(line.name.len() + line.value.len());
         let len = literal(named, line.name, Case::Lower, line.value, insert, never_indexed, out);
         if insert {
             self.table.insert_folded(line.name, line.value);

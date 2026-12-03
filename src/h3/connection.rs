@@ -954,7 +954,10 @@ impl Connection {
                 let (n, inserted) = self
                     .decoder
                     .receive_part(bytes, self.out.loan(DECODER), self.frame_turn)
-                    .map_err(|_| Code::EncoderStream)?;
+                    .map_err(|error| match error {
+                        qpack::StreamError::Memory => Code::Internal,
+                        qpack::StreamError::Encoder | qpack::StreamError::Decoder => Code::EncoderStream,
+                    })?;
                 if inserted {
                     self.unblock = Unblock::Scan;
                 }

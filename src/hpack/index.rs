@@ -309,11 +309,12 @@ impl Entries {
             .checked_add(if slots == 0 { 0 } else { size_of::<Rule>() })
     }
 
-    /// Makes the index of an empty table, with its memory, or `None` if the memory is not
-    /// available. Charge [`memory`](Self::memory) first. The rule lets in `allowed` lines of a
-    /// name in a row that miss the table, and then only the lines that came again.
+    /// Makes the index of an empty table, with no slot, or `None` if the memory is not available.
+    /// Charge [`memory`](Self::memory) first: [`fit`](Self::fit) grows the index with its table.
+    /// The rule lets in `allowed` lines of a name in a row that miss the table, and then only the
+    /// lines that came again.
     pub(crate) fn new(limit: usize, allowed: u8) -> Option<Self> {
-        let (slots, room) = Self::sizes(limit)?;
+        let (slots, _) = Self::sizes(limit)?;
         let mut rule = Vec::new();
         if slots > 0 {
             rule.try_reserve_exact(1).ok()?;
@@ -323,17 +324,50 @@ impl Entries {
             });
         }
         Some(Self {
-            fields: zeros(slots)?,
-            names: zeros(slots)?,
-            classes: zeros(slots)?,
-            field_map: zeros(room)?,
-            name_map: zeros(room)?,
+            fields: Vec::new(),
+            names: Vec::new(),
+            classes: Vec::new(),
+            field_map: zeros(1)?,
+            name_map: zeros(1)?,
             predicted: zeros(PREDICTED)?,
             next: 0,
             puts: 0,
             rule,
             allowed,
         })
+    }
+
+    /// Grows the index to a slot for each entry position of `table`, after the table grew them.
+    /// The live entries keep their keys, oldest first, and the maps are made again. A prediction
+    /// of a dynamic entry ends, because its slot moves. Gives `false` when the memory is not
+    /// available: then the index did not change.
+    pub(crate) fn fit(&mut self, table: &Table) -> bool {
+        let slots = table.positions();
+        if slots <= self.fields.len() {
+            return true;
+        }
+        let Some((fields, names, classes, field_map, name_map)) = (|| {
+            let room = slots.checked_mul(2)?.checked_next_power_of_two()?;
+            Some((zeros(slots)?, zeros(slots)?, zeros(slots)?, zeros(room)?, zeros(room)?))
+        })() else {
+            return false;
+        };
+        let (mut fields, mut names, mut classes): (Vec<u32>, Vec<u32>, Vec<u8>) = (fields, names, classes);
+        let live = table.len();
+        for position in 0..live {
+            let (old, new) = (self.turn(position), live - 1 - position);
+            (fields[new], names[new], classes[new]) = (self.fields[old], self.names[old], self.classes[old]);
+        }
+        (self.fields, self.names, self.classes) = (fields, names, classes);
+        (self.field_map, self.name_map) = (field_map, name_map);
+        self.next = live;
+        for predicted in &mut self.predicted {
+            if predicted.slot != 0 {
+                *predicted = Predicted::default();
+            }
+        }
+        self.rebuild(table);
+        true
     }
 
     /// The slot of the entry at position `at`, 0 for the newest, and also the position of the

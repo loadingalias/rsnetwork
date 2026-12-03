@@ -6,7 +6,9 @@
 //! them after it compares the name and the value.
 //!
 //! The kept bytes are in the ring of the table, which holds no entry while the table has no room,
-//! or in a store of their own when the ring is smaller than [`KEPT`]. A change of the maximum size
+//! or in a store of their own when the limit of the table is smaller than [`KEPT`]. The kept lines
+//! take their memory only when the table has no room: when the codec is made with no room, or when
+//! a setting of the peer takes it, never in a field line. A change of the maximum size
 //! forgets each line, because the entries can then fill the ring. Each line keeps its place, and
 //! a line that needs more room than its place gets a new place after the places in use, while the
 //! store has room. A line that the caller marks, or that the sensitive-field rule selects, is never
@@ -31,9 +33,9 @@ struct Place {
 
 /// The kept lines of an encoder.
 pub(crate) struct Kept {
-    /// The place of each of the first lines of a block.
+    /// The place of each of the first lines of a block, or none before [`ready`](Self::ready).
     places: Vec<Place>,
-    /// The store of a table whose ring is smaller than [`KEPT`], else empty.
+    /// The store of a table whose limit is smaller than [`KEPT`], else empty.
     own: Vec<u8>,
     /// The bytes at the start of the store that places use.
     used: usize,
@@ -45,14 +47,34 @@ impl Kept {
         PREDICTED * size_of::<Place>() + if limit < KEPT { KEPT } else { 0 }
     }
 
-    /// Makes the kept lines of a table whose ring holds `limit` bytes, with their memory, or `None`
-    /// if the memory is not available. Charge [`memory`](Self::memory) first.
-    pub(crate) fn new(limit: usize) -> Option<Self> {
-        Some(Self {
-            places: zeros(PREDICTED)?,
-            own: if limit < KEPT { zeros(KEPT)? } else { Vec::new() },
+    /// Makes the kept lines of an encoder, with no memory. Charge [`memory`](Self::memory) first.
+    pub(crate) const fn new() -> Self {
+        Self {
+            places: Vec::new(),
+            own: Vec::new(),
             used: 0,
-        })
+        }
+    }
+
+    /// Takes the memory of the kept lines, when `table` has no room: the places, and the store, in
+    /// the idle ring of `table` or in a store of their own. When the memory is not available, the
+    /// encoder keeps fewer lines, or none.
+    pub(crate) fn ready(&mut self, table: &mut Table) {
+        if self.places.is_empty()
+            && let Some(places) = zeros(PREDICTED)
+        {
+            self.places = places;
+        }
+        if table.limit() < KEPT {
+            if self.own.is_empty()
+                && let Some(own) = zeros(KEPT)
+            {
+                self.own = own;
+            }
+        } else {
+            // A ring that does not grow keeps fewer lines.
+            let _grown = table.spare_room(KEPT);
+        }
     }
 
     /// The bytes of line `line` of a block before, when it had `name` and `value`, while `table`
@@ -87,7 +109,7 @@ impl Kept {
         let store = if self.own.is_empty() { ring } else { &mut self.own[..] };
         let need = name.len().saturating_add(value.len()).saturating_add(wire.len());
         if need > usize::from(place.room) {
-            if need > KEPT - self.used {
+            if need > store.len().min(KEPT).saturating_sub(self.used) {
                 *place = Place::default();
                 return;
             }

@@ -76,6 +76,13 @@ pub(crate) static STATIC_INDEX: Static<61> = Static::new(&STATIC);
 /// The size that an entry adds to its name and value (RFC 7541, section 4.1).
 pub(crate) const OVERHEAD: usize = 32;
 
+/// The least room of the ring of a table, a power of two: its first growth takes the least power of
+/// two that holds its first entry, and each later growth doubles it.
+const FIRST_BYTES: usize = 32;
+
+/// The least number of entry positions, a power of two: each growth doubles them.
+const FIRST_ENTRIES: usize = 2;
+
 /// The bytes of a name or a value in the dynamic table: a first part, and a second part when the
 /// bytes wrap at the end of the ring.
 #[derive(Clone, Copy)]
@@ -135,18 +142,27 @@ pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     len == 0 || (a[0] == b[0] && a[len / 2] == b[len / 2] && a[len - 1] == b[len - 1])
 }
 
-/// One entry: where its name starts in the ring, and the lengths of its name and value. The value
-/// comes after the name.
+/// `at`, a position or a length in a ring of at most the limit of its table, in 32 bits:
+/// [`Table::new`] refuses a limit that 32 bits cannot address.
+fn position(at: usize) -> u32 {
+    u32::try_from(at).expect("a table addresses each position of its ring in 32 bits")
+}
+
+/// One entry: where its name starts in the ring, and the lengths of its name and value, in 12
+/// bytes. The value comes after the name.
 struct Entry {
-    start: usize,
-    name: usize,
-    value: usize,
+    start: u32,
+    name: u32,
+    value: u32,
 }
 
 /// A dynamic table (RFC 7541, section 2.3.2): its entries, newest first, in a ring of bytes.
 ///
-/// The ring holds `limit` bytes, and the table never holds more, so an insertion never
-/// allocates. The memory is allocated when the table is made.
+/// The codec charges the memory of the largest table to its budget when it is made, and the table
+/// allocates only as it fills. The ring and the entry positions grow by doubling from a small
+/// first size, at most to the room that the maximum size needs. A growth copies the ring from its
+/// oldest entry, so each entry keeps its bytes in the same order. Call
+/// [`reserve`](Self::reserve) before each insertion: an insertion never allocates.
 pub(crate) struct Table {
     ring: Vec<u8>,
     /// The position of the first byte of the oldest entry.
@@ -159,36 +175,37 @@ pub(crate) struct Table {
     size: usize,
     /// The maximum size that the encoder set.
     max: usize,
+    /// The largest maximum size, which the charge of the codec pays for.
+    limit: usize,
 }
 
 impl Table {
-    /// The memory of a table whose maximum size can reach `limit`, or `None` if it does not fit
-    /// in a `usize`.
+    /// The memory of a table whose maximum size can reach `limit`: its ring, and the positions of
+    /// its entries. `None` when 32 bits cannot address a position, or when it does not fit in a
+    /// `usize`.
     pub(crate) fn memory(limit: usize) -> Option<usize> {
+        u32::try_from(limit).ok()?;
         (limit / OVERHEAD).checked_mul(size_of::<Entry>())?.checked_add(limit)
     }
 
-    /// Makes an empty table whose maximum size is `limit`, with its memory, or `None` if the
-    /// memory is not available. Charge [`memory`](Self::memory) first.
+    /// Makes an empty table whose maximum size is `limit`, with no memory, or `None` when 32 bits
+    /// cannot address its positions. Charge [`memory`](Self::memory) first.
     pub(crate) fn new(limit: usize) -> Option<Self> {
-        let mut ring = Vec::new();
-        ring.try_reserve_exact(limit).ok()?;
-        ring.resize(limit, 0);
-        let mut entries = VecDeque::new();
-        entries.try_reserve_exact(limit / OVERHEAD).ok()?;
+        u32::try_from(limit).ok()?;
         Some(Self {
-            ring,
+            ring: Vec::new(),
             head: 0,
             used: 0,
-            entries,
+            entries: VecDeque::new(),
             size: 0,
             max: limit,
+            limit,
         })
     }
 
-    /// The largest maximum size: the size of the ring.
+    /// The largest maximum size.
     pub(crate) fn limit(&self) -> usize {
-        self.ring.len()
+        self.limit
     }
 
     /// The maximum size that the encoder set.
@@ -206,6 +223,11 @@ impl Table {
         self.entries.len()
     }
 
+    /// The entries that the positions hold now, before a growth.
+    pub(crate) fn positions(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// The ring, while the maximum size is 0: then the table holds no entry, and the table writes
     /// no byte of the ring until the maximum size changes.
     pub(crate) fn spare(&self) -> Option<&[u8]> {
@@ -217,12 +239,30 @@ impl Table {
         (self.max == 0).then_some(&mut self.ring)
     }
 
+    /// Grows the ring to `bytes`, at most the limit, while the maximum size is 0, so that
+    /// [`spare`](Self::spare) gives that room. The ring holds no entry then, so no byte moves.
+    /// Gives `false` when the memory is not available.
+    pub(crate) fn spare_room(&mut self, bytes: usize) -> bool {
+        let bytes = bytes.min(self.limit);
+        if self.max != 0 || self.ring.len() >= bytes {
+            return true;
+        }
+        let mut ring = Vec::new();
+        if ring.try_reserve_exact(bytes).is_err() {
+            return false;
+        }
+        ring.resize(bytes, 0);
+        self.ring = ring;
+        true
+    }
+
     /// The name and the value of entry `index`, where 0 is the newest.
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> Option<(Bytes<'_>, Bytes<'_>)> {
         let entry = self.entries.get(index)?;
-        let value = self.wrap(entry.start + entry.name);
-        Some((self.span(entry.start, entry.name), self.span(value, entry.value)))
+        let (start, name) = (entry.start as usize, entry.name as usize);
+        let value = self.wrap(start + name);
+        Some((self.span(start, name), self.span(value, entry.value as usize)))
     }
 
     /// Whether entry `index`, where 0 is the newest, has the name `name` and the value `value`. One
@@ -234,10 +274,12 @@ impl Table {
     }
 
     /// The position in the ring of `at`, a position that is less than twice the length of the ring.
+    #[inline(always)]
     fn wrap(&self, at: usize) -> usize {
         at.checked_sub(self.ring.len()).unwrap_or(at)
     }
 
+    #[inline(always)]
     fn span(&self, start: usize, len: usize) -> Bytes<'_> {
         let first = len.min(self.ring.len() - start);
         Bytes(&self.ring[start..start + first], &self.ring[..len - first])
@@ -252,8 +294,79 @@ impl Table {
         }
     }
 
+    /// Makes room for the insertion of an entry whose name and value hold `bytes`: after the
+    /// evictions that the insertion makes, the ring holds its bytes, and the positions its entry.
+    /// A growth doubles the ring or the positions, at least to the room that the insertion needs,
+    /// and at most to the room that the maximum size needs. Gives `false` when the memory is not
+    /// available: then the table did not change.
+    pub(crate) fn reserve(&mut self, bytes: usize) -> bool {
+        // The fast path of a table that grew enough: evictions only free room.
+        if self.used + bytes <= self.ring.len() && self.entries.len() < self.entries.capacity() {
+            return true;
+        }
+        let size = bytes.saturating_add(OVERHEAD);
+        if size > self.max {
+            // The insertion empties the table and adds nothing.
+            return true;
+        }
+        let (mut used, mut held, mut count) = (self.used, self.size, self.entries.len());
+        for entry in self.entries.iter().rev() {
+            if held + size <= self.max {
+                break;
+            }
+            let entry_bytes = (entry.name + entry.value) as usize;
+            (used, held, count) = (used - entry_bytes, held - entry_bytes - OVERHEAD, count - 1);
+        }
+        // A power of two: the first growth takes the least one that holds the need, and each later
+        // growth doubles it.
+        let room = |now: usize, need: usize, first: usize, most: usize| {
+            (now * 2).max(first).max(need).next_power_of_two().min(most)
+        };
+        if used + bytes > self.ring.len() {
+            let ring = room(self.ring.len(), used + bytes, FIRST_BYTES, self.max);
+            if !self.grow_ring(ring) {
+                return false;
+            }
+        }
+        if count == self.entries.capacity() {
+            let positions = room(self.entries.capacity(), count + 1, FIRST_ENTRIES, self.max / OVERHEAD);
+            if self.entries.try_reserve_exact(positions - self.entries.len()).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Moves the bytes of the entries into a new ring of `len` bytes, oldest first, so that the
+    /// oldest entry starts at 0. Gives `false` when the memory is not available.
+    fn grow_ring(&mut self, len: usize) -> bool {
+        let mut ring = Vec::new();
+        if ring.try_reserve_exact(len).is_err() {
+            return false;
+        }
+        let first = self.used.min(self.ring.len() - self.head);
+        ring.extend_from_slice(&self.ring[self.head..self.head + first]);
+        ring.extend_from_slice(&self.ring[..self.used - first]);
+        ring.resize(len, 0);
+        let (old, head) = (self.ring.len(), self.head);
+        for entry in &mut self.entries {
+            // Each start is a position of the old ring, and the table addresses each position in
+            // 32 bits.
+            let start = entry.start as usize;
+            let moved = if start >= head {
+                start - head
+            } else {
+                start + old - head
+            };
+            entry.start = position(moved);
+        }
+        (self.ring, self.head) = (ring, 0);
+        true
+    }
+
     /// Adds an entry (RFC 7541, section 4.4). It first evicts the oldest entries until the new
-    /// entry fits. An entry larger than the maximum size empties the table and is not added.
+    /// entry fits. An entry larger than the maximum size empties the table and is not added. Call
+    /// [`reserve`](Self::reserve) first.
     pub(crate) fn insert(&mut self, name: &[u8], value: &[u8]) {
         self.insert_with(name, value, false);
     }
@@ -271,15 +384,17 @@ impl Table {
         if size > self.max {
             return;
         }
-        // The entries hold at most `max - OVERHEAD` bytes with the new one, so it fits in the
-        // ring, and the count stays in the capacity of `entries`.
+        assert!(
+            self.used + name.len() + value.len() <= self.ring.len() && self.entries.len() < self.entries.capacity(),
+            "the caller reserved the room of the entry"
+        );
         let start = self.wrap(self.head + self.used);
         self.write(name, fold);
         self.write(value, false);
         self.entries.push_front(Entry {
-            start,
-            name: name.len(),
-            value: value.len(),
+            start: position(start),
+            name: position(name.len()),
+            value: position(value.len()),
         });
         self.size += size;
     }
@@ -308,7 +423,7 @@ impl Table {
 
     fn evict(&mut self) {
         let Some(entry) = self.entries.pop_back() else { return };
-        let bytes = entry.name + entry.value;
+        let bytes = (entry.name + entry.value) as usize;
         self.size -= bytes + OVERHEAD;
         self.used -= bytes;
         self.head = if self.entries.is_empty() {

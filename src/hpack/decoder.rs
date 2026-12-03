@@ -10,9 +10,9 @@ use crate::drive::{Error, Kind};
 
 /// The HPACK decoder of one connection: the one owner of its dynamic table.
 ///
-/// [`new`](Self::new) charges and allocates its dynamic table, which is all of its memory.
-/// [`decode`](Self::decode) never allocates: it writes into the [`Lines`] that the caller lends
-/// for the call.
+/// [`new`](Self::new) charges the memory of its largest dynamic table, which is all of its memory,
+/// and the table allocates only as a valid insertion fills it. [`decode`](Self::decode) writes the
+/// lines into the [`Lines`] that the caller lends for the call.
 pub struct Decoder {
     table: Table,
     limits: Limits,
@@ -83,8 +83,8 @@ pub(crate) struct Representation<'a> {
 impl Decoder {
     /// Makes a decoder for `limits`. It charges its dynamic table of `table_bytes`, and the
     /// positions of at most `table_bytes / 32` entries, to `budget` before it allocates. It
-    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay. The
-    /// maximum size of the table starts at `table_bytes`.
+    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay, or when
+    /// `table_bytes` is above `u32::MAX`. The maximum size of the table starts at `table_bytes`.
     pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let memory = Table::memory(limits.table_bytes).ok_or(Error::new(Kind::Overload, "the decoder is too large"))?;
         let charge = budget
@@ -229,6 +229,10 @@ fn run(
         if line.insert {
             if fits {
                 buffer.charge(name + value)?;
+                // The charge of the decoder pays for this room: only the allocator can refuse.
+                if !table.reserve(name + value) {
+                    return Err(DecodeError::Memory);
+                }
                 let bytes = &buffer.out[at..at + name + value];
                 table.insert(&bytes[..name], &bytes[name..]);
             } else {
@@ -398,7 +402,10 @@ impl Buffer<'_> {
             Part::Huffman(code) => {
                 // The decoded bytes stop at the work limit, so no copy passes it.
                 let limit = start + room.min(self.limit - self.work);
-                let len = huffman::decode(code, self.out, limit).map_err(|_| DecodeError::Malformed)?;
+                let len = huffman::decode(code, self.out, limit).map_err(|refused| match refused {
+                    huffman::Refused::Invalid => DecodeError::Malformed,
+                    huffman::Refused::Memory => DecodeError::Memory,
+                })?;
                 self.work += self.out.len() - start;
                 if len > room {
                     self.out.truncate(start);

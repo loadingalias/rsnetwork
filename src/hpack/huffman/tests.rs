@@ -1,4 +1,4 @@
-use super::{CODES, Case, Invalid, decode, encode, encoded_len};
+use super::{CODES, Case, Refused, decode, encode, encoded_len};
 
 /// The Huffman string of `string`, also when it is longer: a code has at most 30 bits, so the
 /// string has at most 4 bytes for each byte, and 1 for the padding.
@@ -38,12 +38,12 @@ fn the_padding_is_at_most_seven_one_bits_and_eos_refuses() {
             }
             code.push(0xff);
             let decoded = decode(&code, &mut Vec::new(), usize::MAX);
-            assert_eq!(decoded, Err(Invalid), "padding {}", padding + 8);
+            assert_eq!(decoded, Err(Refused::Invalid), "padding {}", padding + 8);
         }
     }
     let x = encoded(&[b'x'; 16]);
     let eos = [&x[..], &[0xff; 4], &x].concat();
-    assert_eq!(decode(&eos, &mut Vec::new(), usize::MAX), Err(Invalid), "EOS");
+    assert_eq!(decode(&eos, &mut Vec::new(), usize::MAX), Err(Refused::Invalid), "EOS");
 }
 
 /// RFC 7541, Appendix B, gives a canonical code: in the order of length and then symbol, each

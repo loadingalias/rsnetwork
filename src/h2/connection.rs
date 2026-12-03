@@ -1561,6 +1561,13 @@ impl Connection {
                     reason: "the lines of the drive are smaller than the header limits need",
                 });
             }
+            Err(DecodeError::Memory) => {
+                return Err(Fault {
+                    code: ErrorCode::INTERNAL_ERROR,
+                    kind: ErrorKind::Overload,
+                    reason: "the memory of the dynamic table is not available",
+                });
+            }
         };
         let first = lines.as_ref().and_then(|block| block.lines().next());
         // The priority of a request (RFC 9218, section 5), which a new stream of a server takes.

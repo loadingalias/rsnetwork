@@ -100,13 +100,16 @@ bytes, so check the names and the values of a block for HTTP/2 after the decode.
 
 ## Limits
 
-`hpack::Limits` sets the limits of a decoder. `Decoder::new` and `Lines::new` charge their memory
-to your budget when you make them, and a decode never allocates. Between blocks, a connection needs
-only its decoder, so an idle connection holds only its dynamic table there.
+`hpack::Limits` sets the limits of a decoder. `Decoder::new` and `Lines::new` charge their largest
+memory to your budget when you make them. So no charge can fail later, also after a peer changed
+the table. The dynamic table allocates only as it fills, from that charge: its bytes and its entry
+positions grow by doubling, at most to the room of the maximum size. Only a valid insertion grows
+the table. Between blocks, a connection needs only its decoder, so an idle connection holds only
+the entries of its dynamic table there.
 
 | Limit | Bounds | Memory that it sets |
 | --- | --- | --- |
-| `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed | `Decoder::new` charges `table_bytes`, and the positions of at most `table_bytes / 32` entries |
+| `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes`, and 12 bytes for the position of each of at most `table_bytes / 32` entries |
 | `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | `Lines::new` charges the larger of `list_bytes` and `table_bytes`, and the positions of at most `list_bytes / 32` lines. A line on its way to the dynamic table also uses this space, so it has at least `table_bytes` |
 | `work` | The work of one block: its bytes, and each byte that the decoder copies to the decoded lines and to the dynamic table | None. The decoder checks the work before each copy |
 
@@ -117,16 +120,19 @@ entry. A block decodes in one call, so `work` also bounds that call.
 
 `Encoder::new(table_bytes, &budget)` charges `table_bytes`, the positions of at most
 `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those
-entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it
-keeps while the table has no room, and 2,048 bytes more when `table_bytes` is below 2,048. A
-`table_bytes` of 2,097,120 or more refuses with `Kind::Overload`. A budget that cannot pay refuses
-`Encoder::new`, `Decoder::new`, or `Lines::new` with `Kind::Overload`, and nothing is allocated.
+entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes
+for the literals that it keeps while the table has no room, and 2,048 bytes more when
+`table_bytes` is below 2,048. The table and its index grow as the encoder inserts entries. The
+kept literals take their memory only when the table has no room: when you make the encoder with no
+room, or when the limit of the peer takes it. A `table_bytes` of 2,097,120 or more refuses with
+`Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or `Lines::new`
+with `Kind::Overload`, and nothing is allocated.
 
 ## Refusals
 
-`decode` refuses a block with a `DecodeError`. A refusal never allocates, because the decoder and
-the lines hold all of their memory from when you made them. A string or an integer that goes past
-the end of the block refuses before the decoder copies it.
+`decode` refuses a block with a `DecodeError`. Only a valid insertion can grow the table, so the
+line that breaks a block allocates nothing. A string or an integer that goes past the end of the
+block refuses before the decoder copies it.
 
 | `DecodeError` | Cause | What to do |
 | --- | --- | --- |
@@ -134,9 +140,10 @@ the end of the block refuses before the decoder copies it.
 | `Malformed` | The block breaks RFC 7541: a bad index, a string or an integer past the end of the block, an EOS symbol or bad padding in a Huffman string, a size update after a line or above the limit, or no size update at the start of the block after `set_limit` lowered the limit below the table | End the connection with `COMPRESSION_ERROR` |
 | `Overload` | The block needs more work than `work` | End the connection: the table cannot stay in step with the encoder |
 | `Misuse` | The `Lines` are smaller than the limits of the decoder need | Make the lines with `Lines::new` and the limits of the decoder. The decoder did not change, so decode the block again |
+| `Memory` | The allocator did not give the memory that the charge of the decoder reserved for its table | End the connection: the table cannot stay in step with the encoder. HTTP/2 ends it with `INTERNAL_ERROR` |
 
-After `Malformed` or `Overload`, the state of the table is not known. The decoder then gives the
-same error for each later block.
+After `Malformed`, `Overload`, or `Memory`, the state of the table is not known. The decoder then
+gives the same error for each later block.
 
 A block that names one large entry many times with one byte each costs only its own bytes after
 its lines pass `list_bytes`. The decoder copies no more of them, and it gives `TooLarge`.

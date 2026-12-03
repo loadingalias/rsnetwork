@@ -12,9 +12,12 @@
 //! that the caller gives, and it writes their bytes into regions of the caller. A field section
 //! names only entries that the decoder received, or it waits, blocked, until they arrive.
 //!
-//! Each charges its memory to the caller's budget when it is made, and no call allocates. Thus a
-//! malformed instruction or field section refuses with no allocation. The decoder bounds the work
-//! of each read of the encoder stream, and the number of blocked streams.
+//! Each charges its largest memory to the caller's budget when it is made, and allocates only as its
+//! state fills, from that charge: the dynamic table, the entry of an instruction in progress, and
+//! the list of sections that wait. Each grows by doubling, at most to its limit. A field section
+//! allocates nothing, and a malformed instruction refuses before it allocates for bytes that it did
+//! not check. The decoder bounds the work of each read of the encoder stream, and the number of
+//! blocked streams.
 //!
 //! A field line that is sensitive goes as a literal that is never indexed (RFC 9204, section
 //! 7.1.3), with the rule of HPACK: the caller's mark, `authorization`, `proxy-authorization`, and
@@ -222,6 +225,10 @@ pub enum StreamError {
     /// An instruction on the decoder stream: end the connection with
     /// `QPACK_DECODER_STREAM_ERROR`.
     Decoder,
+    /// The allocator did not give the memory that the charge of the decoder reserved for its
+    /// table, so the table cannot stay in step with the encoder: end the connection with
+    /// `H3_INTERNAL_ERROR`.
+    Memory,
 }
 
 impl fmt::Display for StreamError {
@@ -229,6 +236,7 @@ impl fmt::Display for StreamError {
         f.write_str(match self {
             Self::Encoder => "an instruction on the encoder stream breaks RFC 9204",
             Self::Decoder => "an instruction on the decoder stream breaks RFC 9204",
+            Self::Memory => "the memory of the dynamic table is not available",
         })
     }
 }
