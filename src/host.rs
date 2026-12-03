@@ -188,6 +188,8 @@ mod sealed {
     impl Sealed for crate::h1::Client {}
     impl Sealed for crate::server::Protocol {}
     impl Sealed for crate::h2::session::Session {}
+    #[cfg(feature = "dns")]
+    impl Sealed for crate::dns::Exchange {}
     #[cfg(feature = "tls")]
     impl<E: super::Engine> Sealed for crate::tls::Tls<E> {}
     #[cfg(feature = "tls")]
