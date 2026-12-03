@@ -19,7 +19,7 @@ repository. It has items only on Linux and macOS, on x86_64 and aarch64. Both mo
 evidence on Linux on x86_64 with io_uring, and the local mode also on aarch64 with io_uring. On
 macOS, both modes have run evidence on aarch64 with kqueue: the tests of the package pass there.
 macOS on x86_64 has no run evidence. The HTTP/1.1 conformance suite runs through the binding on a
-local stream only. HTTP/2 on this binding is not built yet.
+local stream, and on a movable stream in a movable task. HTTP/2 on this binding is not built yet.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,

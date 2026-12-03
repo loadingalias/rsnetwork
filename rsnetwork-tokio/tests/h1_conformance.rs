@@ -72,10 +72,10 @@ impl Carry for Transport {
         }
     }
 
-    fn carry<E: Engine>(
+    fn carry<E: Engine<Event: Send> + Send + 'static>(
         self,
         input: Input<'_, E>,
-        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
+        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool + Send + 'static,
     ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
         match self {
             Self::Memory => Memory.carry(input, answer),
@@ -93,7 +93,7 @@ impl Carry for Transport {
 /// when the socket holds no byte, so the binding moved each of them to the connection. Between
 /// the calls, the binding moves the bytes and waits as it does for each application.
 async fn run<E: Engine>(
-    (connection, input, (available, read), schedule): Input<'_, E>,
+    (connection, input, progress, schedule): Input<'_, E>,
     mut answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
 ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -123,12 +123,12 @@ async fn run<E: Engine>(
     };
     let (mut written, mut steps) = (0, Vec::new());
     let released = socket.until(|connection, now| {
-        if written > read.get() && drained(&probe) {
-            read.set(written);
+        if written > progress.read() && drained(&probe) {
+            progress.set_read(written);
         }
         turns(connection, now, &mut answer, &mut steps);
-        if written < available.get() {
-            written = available.get();
+        if written < progress.available() {
+            written = progress.available();
             asks.send(written).unwrap();
             arrived.recv_timeout(ARRIVAL).expect("the part of the peer arrives");
         }

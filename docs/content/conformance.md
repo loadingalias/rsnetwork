@@ -19,8 +19,11 @@ The suite runs the server and client engines on the caller-driven host, in memor
 socket and no runtime. With the `tcp` feature, which `cargo xtask test` turns on, it also runs each
 vector over a loopback TCP socket through `host::Tcp`. `cargo xtask test` also runs the suite of
 the [Tokio binding](tokio.md), `-p rsnetwork-tokio -E 'binary(h1_conformance)'`: each vector over a
-loopback socket on a current-thread and on a multi-thread runtime. A failure names the vector, its RFC
-sections, and the schedule or the seed. It shows the result of the run, and for a schedule also
+loopback socket on a current-thread and on a multi-thread runtime. On Linux and macOS, it also runs
+the suite of the [rsasync binding](rsasync.md), `-p rsnetwork-rsasync -E 'binary(h1_conformance)'`:
+each vector over a loopback stream with receive buffers of 64 KiB and of one byte, on a local
+stream, on a stream as the acceptor of a local server gives it, and on a movable stream in a
+movable task. A failure names the vector, its RFC sections, and the schedule or the seed. It shows the result of the run, and for a schedule also
 the result of the whole input.
 
 The [fuzz targets](../../fuzz/README.md) drive the same engines with coverage-guided input, and
@@ -113,7 +116,10 @@ file that includes the module. A test of this package includes it with `mod conf
 test of another package with a `#[path]` attribute on the module, as
 `rsnetwork-tokio/tests/h1_conformance.rs` does. There, the peer is a std socket in a thread of its
 own. The connection asks it for each part of the input in a call, and the call waits until the part
-arrived, so no read of the socket runs in that time. The runner must keep the rules that the
+arrived, so no read of the socket runs in that time. `Carry::carry` takes the application as a
+`Send + 'static` closure, and the counts of the input as an `Arc<Progress>`. So a runner can move
+them into a task that moves between threads, as the movable case of
+`rsnetwork-rsasync/tests/h1_conformance.rs` does. The runner must keep the rules that the
 permitted outcomes assume:
 
 1. Give the input in the regions of the schedule, and give the bytes of each response only after

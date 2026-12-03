@@ -11,10 +11,11 @@
 //! it recommends one outcome, the vector permits only that one.
 
 use core::alloc::Layout;
-use core::cell::Cell;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rsnetwork::body::Outcome as BodyOutcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
@@ -916,24 +917,25 @@ impl Seen {
 /// Runs `connection` over `input` with `schedule`, and gives the bytes that the transport
 /// accepted, each step, and the end of the connection.
 ///
-/// Each round, the transport receives one region of the first `available` bytes of `input`, or
-/// the end of input after the last byte, and `read` counts the bytes that it received. Then the
-/// host drives until the connection waits, with the time of the round, and `answer` sees each
-/// drive: it gives whether the application acted. Then the transport makes one write. A host reads
-/// its socket and writes to it in the same way.
+/// Each round, the transport receives one region of the first [`Progress::available`] bytes of
+/// `input`, or the end of input after the last byte, and [`Progress::read`] counts the bytes that
+/// it received. Then the host drives until the connection waits, with the time of the round, and
+/// `answer` sees each drive: it gives whether the application acted. Then the transport makes one
+/// write. A host reads its socket and writes to it in the same way.
 pub(crate) fn run<E: Engine>(
     mut connection: Connection<E>,
     input: &[u8],
-    (available, read): (&Cell<usize>, &Cell<usize>),
+    progress: &Progress,
     mut schedule: Schedule,
     mut answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
 ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
     let (mut ended, mut now) = (false, 0);
     let (mut sent, mut steps) = (Vec::new(), Vec::new());
     for _ in 0..ROUNDS {
-        if read.get() < available.get() {
-            let size = schedule.region(read.get()).min(available.get() - read.get());
-            let region = &input[read.get()..read.get() + size];
+        let (available, read) = (progress.available(), progress.read());
+        if read < available {
+            let size = schedule.region(read).min(available - read);
+            let region = &input[read..read + size];
             let received = Received {
                 region: Lease::from(region.to_vec()),
                 endpoint: ENDPOINT,
@@ -941,10 +943,10 @@ pub(crate) fn run<E: Engine>(
             };
             // A full queue gives the region back, and the transport gives it again later.
             if connection.receive(received).is_ok() {
-                read.set(read.get() + size);
+                progress.set_read(read + size);
                 steps.push(Step::Region(region.to_vec()));
             }
-        } else if read.get() == input.len() && !ended {
+        } else if read == input.len() && !ended {
             connection.end_input();
             ended = true;
             steps.push(Step::End);
@@ -1009,32 +1011,31 @@ pub(crate) fn serve(input: &[u8], transport: impl Carry, schedule: Schedule) -> 
     let (inbound, outbound, budget) = queues();
     let server = Server::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
     let connection = Connection::new(server, inbound, outbound, Some(transport.clock())).unwrap();
-    let (mut seen, mut owed) = (Seen::default(), false);
-    let (available, read) = (Cell::new(input.len()), Cell::new(0));
-    let (sent, steps, end) = transport.carry(
-        (connection, input, (&available, &read), schedule),
-        |connection, event| {
-            match event {
-                Some(ServerEvent::Request(request)) => {
-                    let head = request.head();
-                    seen.head([head.method().as_bytes(), b" ", head.target().as_bytes()].concat());
-                }
-                Some(ServerEvent::Data(data)) => seen.data(&data),
-                Some(ServerEvent::End(outcome)) => owed = seen.end(outcome),
-                Some(ServerEvent::Handoff) => panic!("no vector changes the protocol"),
-                None => {}
+    let (seen, mut owed) = (Arc::new(Mutex::new(Seen::default())), false);
+    let shown = Arc::clone(&seen);
+    let progress = Arc::new(Progress::new(input.len()));
+    let (sent, steps, end) = transport.carry((connection, input, progress, schedule), move |connection, event| {
+        let mut seen = shown.lock().unwrap();
+        match event {
+            Some(ServerEvent::Request(request)) => {
+                let head = request.head();
+                seen.head([head.method().as_bytes(), b" ", head.target().as_bytes()].concat());
             }
-            send(&mut owed, || {
-                let (server, outbound) = connection.parts();
-                let head = Backing::from(Vec::with_capacity(256));
-                server.respond(outbound, Status::new(200).unwrap(), &[], Framing::Length(0), head)?;
-                server.finish(outbound)
-            })
-        },
-    );
+            Some(ServerEvent::Data(data)) => seen.data(&data),
+            Some(ServerEvent::End(outcome)) => owed = seen.end(outcome),
+            Some(ServerEvent::Handoff) => panic!("no vector changes the protocol"),
+            None => {}
+        }
+        send(&mut owed, || {
+            let (server, outbound) = connection.parts();
+            let head = Backing::from(Vec::with_capacity(256));
+            server.respond(outbound, Status::new(200).unwrap(), &[], Framing::Length(0), head)?;
+            server.finish(outbound)
+        })
+    });
     Run {
         outcome: Outcome {
-            exchanges: seen.0,
+            exchanges: core::mem::take(&mut seen.lock().unwrap().0),
             statuses: statuses(&sent),
             end,
         },
@@ -1059,58 +1060,57 @@ pub(crate) fn request(client: &mut Client, outbound: &mut Outbound, method: Meth
 pub(crate) fn fetch(fetch: &Fetch, transport: impl Carry, schedule: Schedule) -> Run {
     let (inbound, mut outbound, budget) = queues();
     let mut client = Client::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
-    let mut requests = fetch.requests.iter();
+    let mut requests = fetch.requests.clone().into_iter();
     let (method, length) = requests.next().expect("a client vector has a request");
-    request(&mut client, &mut outbound, *method).unwrap();
-    let (available, read) = (Cell::new(*length), Cell::new(0));
+    request(&mut client, &mut outbound, method).unwrap();
+    let progress = Arc::new(Progress::new(length));
     let connection = Connection::new(client, inbound, outbound, Some(transport.clock())).unwrap();
-    let (mut seen, mut owed) = (Seen::default(), false);
+    let (seen, mut owed) = (Arc::new(Mutex::new(Seen::default())), false);
+    let (shown, shared) = (Arc::clone(&seen), Arc::clone(&progress));
     let input = &fetch.vector.input;
-    let (sent, steps, end) = transport.carry(
-        (connection, input, (&available, &read), schedule),
-        |connection, event| {
-            match event {
-                Some(ClientEvent::Response(response)) => {
-                    let head = response.head();
-                    let mut text = head.status().code().to_string().into_bytes();
-                    for field in head.fields() {
-                        text.extend_from_slice(&[b"\r\n", field.name(), b": ", field.value()].concat());
-                    }
-                    seen.head(text);
+    let (sent, steps, end) = transport.carry((connection, input, progress, schedule), move |connection, event| {
+        let mut seen = shown.lock().unwrap();
+        match event {
+            Some(ClientEvent::Response(response)) => {
+                let head = response.head();
+                let mut text = head.status().code().to_string().into_bytes();
+                for field in head.fields() {
+                    text.extend_from_slice(&[b"\r\n", field.name(), b": ", field.value()].concat());
                 }
-                Some(ClientEvent::Data(data)) => seen.data(&data),
-                Some(ClientEvent::End(outcome)) => owed = seen.end(outcome) && requests.len() > 0,
-                Some(ClientEvent::Informational(_) | ClientEvent::Handoff) => {
-                    panic!("no vector has an informational response or a protocol change")
-                }
-                None => {}
+                seen.head(text);
             }
-            let (client, outbound) = connection.parts();
-            let Some(&(method, length)) = requests.as_slice().first() else {
-                return false;
-            };
-            if !owed || read.get() < available.get() {
-                return false;
+            Some(ClientEvent::Data(data)) => seen.data(&data),
+            Some(ClientEvent::End(outcome)) => owed = seen.end(outcome) && requests.len() > 0,
+            Some(ClientEvent::Informational(_) | ClientEvent::Handoff) => {
+                panic!("no vector has an informational response or a protocol change")
             }
-            match request(client, outbound, method) {
-                Ok(()) => {
-                    owed = false;
-                    requests.next();
-                    available.set(available.get() + length);
-                    true
-                }
-                Err(error) if error.kind() == Kind::Overload => false,
-                Err(error) if error.kind() == Kind::Misuse => {
-                    owed = false;
-                    false
-                }
-                Err(error) => panic!("{error}"),
+            None => {}
+        }
+        let (client, outbound) = connection.parts();
+        let Some(&(method, length)) = requests.as_slice().first() else {
+            return false;
+        };
+        if !owed || shared.read() < shared.available() {
+            return false;
+        }
+        match request(client, outbound, method) {
+            Ok(()) => {
+                owed = false;
+                requests.next();
+                shared.set_available(shared.available() + length);
+                true
             }
-        },
-    );
+            Err(error) if error.kind() == Kind::Overload => false,
+            Err(error) if error.kind() == Kind::Misuse => {
+                owed = false;
+                false
+            }
+            Err(error) => panic!("{error}"),
+        }
+    });
     Run {
         outcome: Outcome {
-            exchanges: seen.0,
+            exchanges: core::mem::take(&mut seen.lock().unwrap().0),
             statuses: Vec::new(),
             end,
         },
@@ -1121,7 +1121,44 @@ pub(crate) fn fetch(fetch: &Fetch, transport: impl Carry, schedule: Schedule) ->
 
 /// The connection, its input, the bytes that can arrive and that arrived, and the schedule of a
 /// run.
-pub(crate) type Input<'a, E> = (Connection<E>, &'a [u8], (&'a Cell<usize>, &'a Cell<usize>), Schedule);
+pub(crate) type Input<'a, E> = (Connection<E>, &'a [u8], Arc<Progress>, Schedule);
+
+/// The bytes of the input that can arrive, and the bytes that the transport received. The
+/// application and the transport share them, also when the transport runs in a task that can
+/// move to another thread.
+#[derive(Debug)]
+pub(crate) struct Progress {
+    available: AtomicUsize,
+    read: AtomicUsize,
+}
+
+impl Progress {
+    fn new(available: usize) -> Self {
+        Self {
+            available: AtomicUsize::new(available),
+            read: AtomicUsize::new(0),
+        }
+    }
+
+    /// The bytes of the input that can arrive now.
+    pub(crate) fn available(&self) -> usize {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    fn set_available(&self, available: usize) {
+        self.available.store(available, Ordering::Relaxed);
+    }
+
+    /// The bytes of the input that the transport received.
+    pub(crate) fn read(&self) -> usize {
+        self.read.load(Ordering::Relaxed)
+    }
+
+    /// Counts the first `read` bytes of the input as received.
+    pub(crate) fn set_read(&self, read: usize) {
+        self.read.store(read, Ordering::Relaxed);
+    }
+}
 
 /// The transport of a runner: it carries a connection, as [`run`] does in memory.
 pub(crate) trait Carry: Copy {
@@ -1129,11 +1166,12 @@ pub(crate) trait Carry: Copy {
     fn clock(self) -> ClockDomain;
 
     /// Runs `input` over this transport, with `answer` as the application, and gives the bytes
-    /// that the transport accepted, each step, and the end of the connection.
-    fn carry<E: Engine>(
+    /// that the transport accepted, each step, and the end of the connection. The connection and
+    /// the application can run in a task that moves to another thread.
+    fn carry<E: Engine<Event: Send> + Send + 'static>(
         self,
         input: Input<'_, E>,
-        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
+        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool + Send + 'static,
     ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>);
 }
 
@@ -1146,12 +1184,12 @@ impl Carry for Memory {
         CLOCK
     }
 
-    fn carry<E: Engine>(
+    fn carry<E: Engine<Event: Send> + Send + 'static>(
         self,
-        (connection, input, cells, schedule): Input<'_, E>,
-        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
+        (connection, input, progress, schedule): Input<'_, E>,
+        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool + Send + 'static,
     ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
-        run(connection, input, cells, schedule, answer)
+        run(connection, input, &progress, schedule, answer)
     }
 }
 

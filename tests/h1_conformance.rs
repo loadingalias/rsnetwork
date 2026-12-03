@@ -30,17 +30,17 @@ impl Carry for Transport {
         conformance::CLOCK
     }
 
-    fn carry<E: Engine>(
+    fn carry<E: Engine<Event: Send> + Send + 'static>(
         self,
         input: Input<'_, E>,
-        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
+        answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool + Send + 'static,
     ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
         match self {
             Self::Memory => Memory.carry(input, answer),
             #[cfg(feature = "tcp")]
             Self::Tcp => {
-                let (connection, input, cells, schedule) = input;
-                tcp::run(connection, input, cells, schedule, answer)
+                let (connection, input, progress, schedule) = input;
+                tcp::run(connection, input, &progress, schedule, answer)
             }
         }
     }
@@ -148,7 +148,6 @@ fn over_a_loopback_socket_each_vector_gives_the_result_of_the_whole_input() {
 #[cfg(feature = "tcp")]
 mod tcp {
     use core::alloc::Layout;
-    use core::cell::Cell;
     use core::num::{NonZeroU32, NonZeroU64};
     use std::io::{ErrorKind, Read as _, Write as _};
     use std::net::{Shutdown, TcpListener, TcpStream};
@@ -159,13 +158,14 @@ mod tcp {
     use rsnetwork::host::{Connection, Engine, Io as _, Next, Tcp};
     use rsnetwork::time::Instant;
 
-    use super::conformance::{CLOCK, Schedule, Sizes, Step, turns};
+    use super::conformance::{CLOCK, Progress, Schedule, Sizes, Step, turns};
 
     /// The most rounds of one run. A run that needs more makes no progress.
     const ROUNDS: usize = 1_000_000;
 
     /// Runs `connection` over a loopback socket, as `super::run` does in memory. A peer socket
-    /// writes the first `available` bytes of `input`, and the end of input after its last byte. It
+    /// writes the bytes of `input` that `progress` makes available, and the end of input after
+    /// its last byte. It
     /// reads each byte that the connection sends, until the end of the stream. Each receive region
     /// of the connection is one byte when the schedule cuts the input into bytes, and 64 KiB else.
     /// The time of each drive is the time of the host since the start.
@@ -177,7 +177,7 @@ mod tcp {
     pub(super) fn run<E: Engine>(
         mut connection: Connection<E>,
         input: &[u8],
-        (available, read): (&Cell<usize>, &Cell<usize>),
+        progress: &Progress,
         schedule: Schedule,
         mut answer: impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool,
     ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
@@ -198,8 +198,8 @@ mod tcp {
         let (mut written, mut ended, mut released) = (0, false, false);
         let (mut sent, mut steps) = (Vec::new(), Vec::new());
         for _ in 0..ROUNDS {
-            if written < available.get() {
-                let part = &input[written..available.get()];
+            if written < progress.available() {
+                let part = &input[written..progress.available()];
                 let count = peer.write(part).unwrap();
                 assert_eq!(count, part.len(), "one write carries each part");
                 written += count;
@@ -226,7 +226,7 @@ mod tcp {
                 turns(&mut connection, Instant::new(CLOCK, now), &mut answer, &mut steps);
                 match socket.pump(&mut connection, &mut pool).unwrap() {
                     Next::Released => released = true,
-                    Next::Wait { read: true, .. } => read.set(written),
+                    Next::Wait { read: true, .. } => progress.set_read(written),
                     Next::Now | Next::Wait { .. } => {}
                 }
             }
