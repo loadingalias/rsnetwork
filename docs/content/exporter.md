@@ -11,7 +11,8 @@ instance that the verifier names, and check the authorization of the peer on its
 
 rsnetwork is in development and has no release. The exporter has run evidence over TLS 1.3 on
 macOS (aarch64): on the caller-driven host in memory, and on the Tokio binding over loopback, for
-HTTP/1.1, HTTP/2, and TLS streams.
+HTTP/1.1, HTTP/2, and TLS streams. On the rsasync binding over loopback, it has run evidence there
+for HTTP/1.1 and TLS streams, on the local workers and on the movable pool.
 
 ## Prerequisites
 
@@ -53,6 +54,10 @@ other secrets.
 A proof does not verify on another connection, also between the same client and server. It does
 not verify for another context, so a renewal with a new instance needs a new proof.
 
+Derive before a read that can give the end of the peer. After that end, also a clean one with
+`close_notify`, `export` refuses with `Closed`. So a client keeps its connection open until the
+server verified its proof.
+
 ## The call
 
 | Type | Call |
@@ -60,10 +65,15 @@ not verify for another context, so a renewal with a new instance needs a new pro
 | `tls::Tls`, `tls::Stream` | `export(label, context, &mut output)` |
 | `client::Http1`, `client::Http2`, `server::Http` | `export(label, context, &mut output)` |
 | `rsnetwork_tokio::client::Http1`, `client::Http2`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
+| `rsnetwork_rsasync::client::Http1`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
 
 `export` fills `output` with `output.len()` bytes, or refuses with an `ExportError`. The call
 derives from the regular exporter only, never from the early exporter: 0-RTT is off, and a
 resumed connection derives from its own regular exporter.
+
+A proof binds to the connection, and `negotiated()` tells what that connection is: its
+key-exchange group, and the certificate and key algorithm of its peer. On a TLS stream of a
+binding, `handshake()` gives the same report. See [negotiated facts](tls.md#negotiated-facts).
 
 | Input | Rule |
 | --- | --- |

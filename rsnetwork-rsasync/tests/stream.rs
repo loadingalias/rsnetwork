@@ -1,7 +1,7 @@
 //! TLS on the rsasync binding (N105 through N109): a stream carries bytes in each direction and
 //! ends complete after the `close_notify` of the peer, and an engine opens each received buffer in
-//! place, in each mode. On the local workers, a runtime that ends before `close_notify` went gives
-//! the peer a cut.
+//! place, in each mode. Both ends of a connection derive the same exporter material (N501). On the
+//! local workers, a runtime that ends before `close_notify` went gives the peer a cut.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -27,7 +27,7 @@ use rsnetwork::client::Request;
 use rsnetwork::drive::{Inbound, Outbound};
 use rsnetwork::h1::{self, Framing, ServerEvent};
 use rsnetwork::host::{Connection, Io as _};
-use rsnetwork::tls::{self, Closure, StreamLimits, Tls};
+use rsnetwork::tls::{self, Closure, ExportError, StreamLimits, Tls};
 use rsnetwork::value::Status;
 use rsnetwork_rsasync::tls::Stream;
 use rsnetwork_rsasync::{Clock, Socket, Tcp};
@@ -158,16 +158,33 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
     assert_ne!(closure, Some(Closure::Notified), "the peer read `close_notify`");
 }
 
+/// The material of `export`, a derivation into 32 bytes.
+fn material(export: impl FnOnce(&mut [u8]) -> Result<(), ExportError>) -> Result<[u8; 32], ExportError> {
+    let mut output = [0; 32];
+    export(&mut output).map(|()| output)
+}
+
 each_mode! {
+    /// The server end of a TLS stream on the next connection of `listener`, before its handshake.
+    async fn accept(listener: &mut mode::Listener) -> Stream<mode::Tcp> {
+        let (tcp, budget) = (mode::accept(listener).await, support::budget());
+        let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &budget).unwrap();
+        Stream::new(core, tcp, support::pools()).unwrap()
+    }
+
+    /// The client end of a TLS stream to `address`, before its handshake.
+    async fn connect(address: core::net::SocketAddr) -> Stream<mode::Tcp> {
+        let (tcp, budget, config) = (mode::connect(address).await, support::budget(), support::client_config());
+        let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &budget).unwrap();
+        Stream::new(core, tcp, support::pools()).unwrap()
+    }
+
     #[test]
     fn a_tls_stream_carries_bytes_each_way_and_ends_complete_after_close_notify() {
         mode::run(|| async {
             let (mut listener, address) = mode::listener().await;
             let serving = mode::spawn(async move {
-                let tcp = mode::accept(&mut listener).await;
-                let budget = support::budget();
-                let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &budget).unwrap();
-                let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+                let mut stream = accept(&mut listener).await;
                 assert_eq!(read(&mut stream, 4).await, b"ping");
                 stream.write(&Lease::from(&b"pong"[..])).await.unwrap();
                 let end = stream.next().await.unwrap();
@@ -175,17 +192,70 @@ each_mode! {
                 assert_eq!(stream.closure(), Some(Closure::Notified));
                 stream.close().await.unwrap();
             });
-            let tcp = mode::connect(address).await;
-            let budget = support::budget();
-            let config = support::client_config();
-            let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &budget).unwrap();
-            let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+            let mut stream = connect(address).await;
             assert!(stream.handshake().await.unwrap().peer.is_some());
             stream.write(&Lease::from(&b"ping"[..])).await.unwrap();
             assert_eq!(read(&mut stream, 4).await, b"pong");
             assert_eq!(stream.written(), 4);
             stream.close().await.unwrap();
             assert!(matches!(serving.join().await, rsasync::task::Outcome::Completed(())));
+        });
+    }
+
+    #[test]
+    fn both_ends_of_each_tls_connection_derive_the_same_material_and_tcp_has_none() {
+        const LABEL: &[u8] = b"EXPERIMENTAL-example-possession";
+        const CONTEXT: &[u8] = b"instance 1";
+        mode::run(|| async {
+            // HTTP/1.1: the server derives on the exchange, and the client on its connection. The
+            // server keeps the connection until the client closed: a client that reads the end of
+            // the connection refuses with `Closed`.
+            for transport in [Transport::Plain, Transport::Tls] {
+                let (mut listener, address) = mode::listener().await;
+                let serving = mode::spawn(async move {
+                    let mut server = mode::server(transport, &mut listener).await;
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    let derived = material(|output| exchange.export(LABEL, CONTEXT, output));
+                    exchange.respond(&support::ok(Some(0))).await.unwrap();
+                    drop(exchange);
+                    assert!(server.request().await.unwrap().is_none());
+                    server.close().await.unwrap();
+                    derived
+                });
+                let mut client = mode::client(transport, address).await;
+                client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+                client.response().await.unwrap();
+                let derived = material(|output| client.export(LABEL, CONTEXT, output));
+                client.close().await.unwrap();
+                let expected = support::join(serving).await;
+                match transport {
+                    Transport::Tls => assert!(derived.is_ok() && derived == expected, "{derived:?} {expected:?}"),
+                    Transport::Plain => assert_eq!(
+                        (derived, expected),
+                        (Err(ExportError::Unavailable), Err(ExportError::Unavailable))
+                    ),
+                }
+            }
+
+            // A TLS stream for another protocol. The client closes after a byte that the server
+            // writes after its derivation: a server that read `close_notify` refuses with `Closed`.
+            let (mut listener, address) = mode::listener().await;
+            let serving = mode::spawn(async move {
+                let mut stream = accept(&mut listener).await;
+                stream.handshake().await.unwrap();
+                let derived = material(|output| stream.export(LABEL, CONTEXT, output));
+                stream.write(&Lease::from(&b"."[..])).await.unwrap();
+                assert!(matches!(stream.next().await, Ok(Part::End(_))));
+                stream.close().await.unwrap();
+                derived
+            });
+            let mut stream = connect(address).await;
+            stream.handshake().await.unwrap();
+            let derived = material(|output| stream.export(LABEL, CONTEXT, output));
+            assert_eq!(read(&mut stream, 1).await, b".");
+            stream.close().await.unwrap();
+            let expected = support::join(serving).await;
+            assert!(derived.is_ok() && derived == expected, "{derived:?} {expected:?}");
         });
     }
 
