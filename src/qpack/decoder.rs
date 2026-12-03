@@ -607,7 +607,6 @@ impl Decoder {
 }
 
 impl Reader {
-    /// Starts a string of `left` bytes, the name when `name` is `None`.
     /// Grows the entry to hold `need` bytes, at most `room`: it doubles, from a small first size.
     /// Refuses with [`StreamError::Memory`] when the memory is not available.
     fn fit(&mut self, need: usize, room: usize) -> Result<(), StreamError> {
@@ -621,6 +620,7 @@ impl Reader {
             .map_err(|_| StreamError::Memory)
     }
 
+    /// Starts a string of `left` bytes, the name when `name` is `None`.
     fn start(&mut self, left: usize, huffman: bool, name: Option<usize>) {
         self.huffman = Partial::default();
         self.step = Step::String { left, huffman, name };
