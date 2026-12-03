@@ -226,13 +226,13 @@ impl Http2 {
     /// TCP, and gives what `read` gives. `read` runs under the lock of the connection, so it must
     /// not call the connection or one of its exchanges.
     pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
-        read(self.shared.lock().socket.connection_mut().negotiated())
+        self.shared.look(|client| read(client.negotiated()))
     }
 
     /// Derives `output.len()` bytes of keying material with `label` and `context` from the regular
     /// exporter of the connection, as [`Http2::export`](rsnetwork::client::Http2::export) does.
     pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), ExportError> {
-        self.shared.lock().socket.connection().export(label, context, output)
+        self.shared.look(|client| client.export(label, context, output))
     }
 
     /// Ends the connection: each exchange in flight ends with it, the client sends GOAWAY, and over
@@ -346,7 +346,7 @@ impl Exchange {
     /// The bytes of the response body that the exchange gave so far. After a deadline, this is
     /// the part that arrived.
     pub fn delivered(&self) -> u64 {
-        self.shared.lock().socket.connection_mut().delivered(self.stream)
+        self.shared.look(|client| client.delivered(self.stream))
     }
 
     /// Asks the server to send the response with `priority`, as

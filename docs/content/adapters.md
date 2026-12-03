@@ -164,12 +164,32 @@ connection while the handler runs. The server tells when the transport accepted 
 binding reports the end of the handler and the delivery of its response as two results.
 
 An HTTP/2 connection carries many streams, and a binding can give each stream a handle of its own,
-in a task of its own. Then only one handle at a time can wait for the socket. After each call,
-`changed(each)` of `client::Http2` and `server::Http` gives the streams whose exchanges changed, so
-the binding wakes only their handles, and no other. A wake of each handle at each event costs work
-for each stream at each turn. A wake of only the handle that waits for the socket stalls the
-others. The [Tokio binding](tokio.md#http2-streams-in-tasks-of-their-own) does so with a short
-lock and no task.
+in a task of its own. Then only one handle at a time, the driver, waits for the socket.
+`rsnetwork::host::shared::Shared` holds the connection with the transport of the binding, and a
+record of each handle that waits. After each turn, it wakes only the handles that the turn
+concerns: the handle of each stream that changed, the first handle that waits for a place, and a
+new driver when the driver ends. A wake of each handle at each event costs work for each stream at
+each turn. A wake of only the driver stalls the others.
+
+To share one connection among handles:
+
+1. Implement `host::shared::Transport` for the type that holds the connection and its socket.
+2. Implement `host::shared::Interest` for what the driver waits for, for example readiness and a
+   deadline.
+3. Keep one `Shared` under the lock of the binding. Use no lock when the handles stay on one
+   thread, and a mutex when they run on several threads.
+4. Give each call of a handle a `Registration` from `register(waits)`.
+5. Turn the call with `Shared::turn` inside `host::shared::waking`. Release the lock before
+   `waking` returns, because a woken handle can call the connection.
+6. Act on the `Step` that the turn gives. At `Ready`, end the call. At `Now`, turn again. At
+   `Pending`, wait for a wake. At `Drive(interest)`, make the task wake at each event of the
+   interest, and turn again when an event is ready now.
+7. When the future of a call drops before its end, call `leave` with its registration.
+8. Make a call that changes the connection with no wait, such as a cancel, with `Shared::change`
+   inside `waking`.
+
+The [Tokio binding](tokio.md#http2-streams-in-tasks-of-their-own) does so with a mutex, the
+readiness of its socket, and its timer, and starts no task.
 
 ## Threads
 

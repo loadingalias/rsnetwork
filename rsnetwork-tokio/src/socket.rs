@@ -6,6 +6,7 @@ use core::task::{Context, Poll, ready};
 use std::io;
 
 use rsnetwork::drive::{Error, Kind, Outstanding};
+use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Next, Pools, SlotWait, Tcp};
 use rsnetwork::time::{Deadline, Instant};
 use tokio::net::TcpStream;
@@ -43,17 +44,6 @@ pub struct Socket<C: Io> {
     clock: Clock,
 }
 
-/// What one turn of a call gave.
-pub(crate) enum Turn<T> {
-    /// The call gave its value, or `None` after the release. Then the connection waits for the
-    /// interest, or it has more work now (`None`).
-    Done(Option<T>, Option<Interest>),
-    /// Call again now: bytes moved, or the connection has more work.
-    Now,
-    /// Call again at an event of the interest.
-    Wait(Interest),
-}
-
 /// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
 /// to the pool of the thread (`slot`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
@@ -64,9 +54,8 @@ pub(crate) struct Interest {
     pub(crate) deadline: Option<Deadline>,
 }
 
-impl Interest {
-    /// Whether a wait for `self` wakes at each event of `other`, or before it.
-    pub(crate) fn covers(self, other: Self) -> bool {
+impl shared::Interest for Interest {
+    fn covers(self, other: Self) -> bool {
         let at = |deadline: Deadline| deadline.instant().as_nanos();
         (self.read || !other.read)
             && (self.write || !other.write)
@@ -146,7 +135,7 @@ impl<C: Io> Socket<C> {
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
         slot: &mut SlotWait,
-    ) -> Result<Turn<T>, Error> {
+    ) -> Result<Turn<T, Interest>, Error> {
         let tcp = self.tcp.as_mut().expect("the socket is there until the close");
         if let Some(value) = call(&mut self.connection, self.clock.now())? {
             // The output of the call goes now, also when the next call comes late. A pump

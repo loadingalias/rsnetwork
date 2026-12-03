@@ -282,21 +282,21 @@ impl Exchange {
 
     /// How much of the response the transport accepted, or `None` before the response.
     pub fn delivery(&self) -> Option<Delivery> {
-        self.shared.lock().socket.connection().delivery(self.stream)
+        self.shared.look(|server| server.delivery(self.stream))
     }
 
     /// Gives `read` what the TLS handshake negotiated, or `None` over TCP, and gives what `read`
     /// gives. `read` runs under the lock of the connection, so it must not call the connection or
     /// one of its exchanges.
     pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
-        read(self.shared.lock().socket.connection_mut().negotiated())
+        self.shared.look(|server| read(server.negotiated()))
     }
 
     /// Derives `output.len()` bytes of keying material with `label` and `context` from the regular
     /// exporter of the connection of the exchange, as
     /// [`Http::export`](rsnetwork::server::Http::export) does.
     pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), ExportError> {
-        self.shared.lock().socket.connection().export(label, context, output)
+        self.shared.look(|server| server.export(label, context, output))
     }
 }
 

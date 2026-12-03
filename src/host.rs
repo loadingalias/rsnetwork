@@ -96,6 +96,7 @@ use crate::time::{ClockDomain, Deadline, Instant};
 mod pools;
 #[cfg(feature = "os-resolver")]
 mod resolver;
+pub mod shared;
 #[cfg(feature = "tcp")]
 mod tcp;
 #[cfg(all(

@@ -48,7 +48,7 @@ impl Drop for TowerReader {
         if let Some((wait, _)) = &self.wait
             && let Some(shared) = self.shared.upgrade()
         {
-            shared.unregister(wait.key);
+            shared.unregister(wait);
         }
     }
 }
