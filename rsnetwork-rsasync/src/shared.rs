@@ -1,128 +1,134 @@
-//! One connection of the core that several handles share: a server connection and the exchanges
-//! of its requests.
+//! One connection of the core that many handles share: a server connection and the exchanges of
+//! its requests, or an HTTP/2 client and the exchanges of its streams, each in a task of its own.
 //!
-//! The connection stays in the shared state, so each call that does not wait, such as the close
-//! of an exchange, changes it at once. The call that waits holds the stream and the state of the
-//! transport in its future, and reaches the connection in each of its polls. A handle that changes
-//! the connection wakes that call, so it moves the bytes of the change. On HTTP/1.1, the exchanges
-//! of a connection run one at a time, so one call waits at a time.
+//! The record of the handles that wait and the wake rules are those of
+//! [`rsnetwork::host::shared`]. This binding gives its lock, the turn of its [`Socket`], and the
+//! wait of the driver: the selected receive of the stream, its send queue, and a timer. The stream
+//! stays in the shared state, because its receive holds no borrow between two polls (rsasync
+//! R424). So each handle puts its output into the send queue in its own call.
 //!
-//! On a local worker the cells have no lock, because the handles stay on the worker. On the
-//! movable pool each cell is a lock that only the handles of this connection take.
+//! On a local worker the lock is a cell, because the handles stay on the worker. On the movable
+//! pool it is a mutex that only the handles of this connection take, and that no wait holds.
 
 use core::fmt;
+use core::future::poll_fn;
 use core::mem::DropGuard;
-use core::task::Waker;
+use core::task::Poll;
 use std::io;
 
-use rsnetwork::drive::{Error, Kind};
+use rsnetwork::drive::Error;
+pub(crate) use rsnetwork::host::shared::Waits;
+use rsnetwork::host::shared::{self, Step, Streams, Transport, waking};
 use rsnetwork::host::{Io, Pools};
 use rsnetwork::time::Instant;
 
-use crate::socket::{self, Link, Parts};
+use crate::socket::{self, Interest, Socket, TURNS_PER_POLL};
 use crate::tcp::Tcp;
 
-/// The refusal of a call while another call of the connection waits.
-const BUSY: Error = Error::new(
-    Kind::Misuse,
-    "another call of this connection waits: the exchanges of an HTTP/1.1 connection run one at a time",
-);
+/// The socket of a shared connection, as the record of the core drives it.
+struct Link<S: Tcp, C: Io>(Socket<S, C>);
+
+impl<S: Tcp, C: Io + Streams> Transport for Link<S, C> {
+    type Connection = C;
+    type Interest = Interest;
+
+    fn connection_mut(&mut self) -> &mut C {
+        self.0.connection_mut()
+    }
+}
 
 /// One connection of the core on one stream, which the handles of the connection share. A Tower
 /// reader reaches it through the sealed [`Tcp`], so it is `pub`, and no user can name it.
-pub struct Shared<S: Tcp, C: Io> {
-    connection: S::Cell<C>,
-    /// The stream and the state of its transport, while no call waits: the call that waits holds
-    /// them. `None` after the close.
-    transport: S::Cell<Option<(S, Link)>>,
-    /// The waker of the call that waits.
-    waiter: S::Cell<Option<Waker>>,
+pub struct Shared<S: Tcp, C: Io + Streams> {
+    state: S::Cell<shared::Shared<Link<S, C>>>,
 }
 
-/// The parts of a call that waits: the state of the transport that it holds, and the connection.
-struct Lent<'a, S: Tcp, C: Io> {
-    link: &'a mut Link,
-    shared: &'a Shared<S, C>,
-}
-
-impl<S: Tcp, C: Io> Parts<C> for Lent<'_, S, C> {
-    fn with<R>(&mut self, f: impl FnOnce(&mut Link, &mut C) -> R) -> R {
-        S::with(&self.shared.connection, |connection| f(self.link, connection))
-    }
-
-    fn wait(&mut self, waker: &Waker) {
-        S::with(&self.shared.waiter, |waiter| match waiter {
-            Some(known) => known.clone_from(waker),
-            None => *waiter = Some(waker.clone()),
-        });
-    }
-}
-
-impl<S: Tcp, C: Io> Shared<S, C> {
-    /// Binds `connection` to `stream`, as [`Socket::new`](crate::Socket::new) does.
-    pub(crate) fn new(connection: C, mut stream: S, pools: Pools) -> io::Result<Self> {
-        let link = Link::open(&mut stream, pools)?;
+impl<S: Tcp, C: Io + Streams> Shared<S, C> {
+    /// Binds `connection` to `stream`, as [`Socket::new`] does.
+    pub(crate) fn new(connection: C, stream: S, pools: Pools) -> io::Result<Self> {
+        let socket = Socket::new(connection, stream, pools)?;
         Ok(Self {
-            connection: S::cell(connection),
-            transport: S::cell(Some((stream, link))),
-            waiter: S::cell(None),
+            state: S::cell(shared::Shared::new(Link(socket))),
         })
-    }
-
-    /// Calls `call` with the time now until it gives a value, as
-    /// [`Socket::until`](crate::Socket::until) does. Refuses with [`Kind::Misuse`] while another
-    /// call of the connection waits, and after the close.
-    pub(crate) async fn until<T>(
-        &self,
-        mut call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
-    ) -> Result<Option<T>, Error> {
-        let transport = S::with(&self.transport, Option::take).ok_or(BUSY)?;
-        // The stream and its state come back at the end of the call, also at a drop of its future.
-        let mut lent = DropGuard::new(transport, |transport| {
-            S::with(&self.waiter, |waiter| *waiter = None);
-            S::with(&self.transport, |place| *place = Some(transport));
-        });
-        let (stream, link) = &mut *lent;
-        socket::drive(stream, &mut Lent { link, shared: self }, &mut call).await
-    }
-
-    /// Runs `change`, a call that does not wait, such as a cancel or the close of a stream, and
-    /// wakes the call that waits, so it moves the bytes of the change.
-    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut C) -> T) -> T {
-        let result = S::with(&self.connection, change);
-        if let Some(waker) = S::with(&self.waiter, Option::take) {
-            waker.wake();
-        }
-        result
     }
 
     /// Runs `look`, a call that changes nothing that a wait depends on, such as a read of the
     /// negotiated protocol.
     pub(crate) fn look<T>(&self, look: impl FnOnce(&mut C) -> T) -> T {
-        S::with(&self.connection, look)
+        S::with(&self.state, |state| look(state.transport_mut().connection_mut()))
     }
 
-    /// Closes the stream, as [`Socket::close`](crate::Socket::close) does. Refuses with
-    /// [`Kind::Misuse`] while a call waits.
-    pub(crate) async fn close(&self) -> Result<(), Error> {
-        let (stream, link) = S::with(&self.transport, Option::take).ok_or(BUSY)?;
-        let closing = S::with(&self.connection, |connection| link.closing(&stream, connection));
-        socket::closed(stream, closing).await;
-        Ok(())
+    /// Runs `change`, a call that does not wait, such as a cancel, the close of a stream, or a
+    /// shutdown, as [`shared::Shared::change`] says: the driver wakes, and moves its bytes.
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut C) -> T) -> T {
+        waking(|wakes| S::with(&self.state, |state| state.change(change, wakes)))
+    }
+
+    /// Calls `call` with the time now until it gives a value, as [`Socket::until`] does, for one
+    /// of the handles of the connection. When it gives `None`, the handle waits for `waits`.
+    ///
+    /// A call whose output waits for room in the send queue holds its value until the queue took
+    /// each region of the connection, as [`Socket::turn`] says. No change of its stream tells
+    /// that, and a wait for a place can stay behind another one. So such a call waits for the
+    /// connection from then on, and wakes at each move of the connection.
+    pub(crate) async fn until<T>(
+        &self,
+        waits: Waits,
+        mut call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
+        let leave =
+            |wait: shared::Registration| waking(|wakes| S::with(&self.state, |state| state.leave(&wait, wakes)));
+        // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
+        let mut wait = DropGuard::new(S::with(&self.state, |state| state.register(waits)), leave);
+        // The value of a call whose output waits for room in the send queue, whether the call
+        // waits for the connection because of it, and the timer.
+        let (mut kept, mut held, mut timer) = (None, false, None);
+        poll_fn(|cx| {
+            for _ in 0..TURNS_PER_POLL {
+                let next = waking(|wakes| {
+                    S::with(&self.state, |state| {
+                        let step = state.turn(&mut wait, cx.waker(), |link| link.0.turn(&mut call, &mut kept), wakes);
+                        if !matches!(step, Step::Ready(_)) && kept.is_some() && !core::mem::replace(&mut held, true) {
+                            state.leave(&wait, wakes);
+                            *wait = state.register(Waits::Connection);
+                            return None;
+                        }
+                        match step {
+                            Step::Ready(result) => Some(Poll::Ready(result)),
+                            Step::Now => None,
+                            Step::Pending => Some(Poll::Pending),
+                            Step::Drive(interest) => match state.transport_mut().0.ready(cx, interest, &mut timer) {
+                                Ok(true) => None,
+                                Ok(false) => Some(Poll::Pending),
+                                Err(error) => {
+                                    state.leave(&wait, wakes);
+                                    Some(Poll::Ready(Err(error)))
+                                }
+                            },
+                        }
+                    })
+                });
+                if let Some(poll) = next {
+                    return poll;
+                }
+            }
+            // The call lets the other tasks of the worker run, and goes on in its next poll.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Closes the stream, as [`Socket::close`] does. A call after it refuses.
+    pub(crate) async fn close(&self) {
+        if let Some((stream, closing)) = S::with(&self.state, |state| state.transport_mut().0.take()) {
+            socket::closed(stream, closing).await;
+        }
     }
 }
 
-impl<S: Tcp, C: Io> fmt::Debug for Shared<S, C> {
+impl<S: Tcp, C: Io + Streams> fmt::Debug for Shared<S, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Shared").finish_non_exhaustive()
-    }
-}
-
-impl<S: Tcp, C: Io> Drop for Shared<S, C> {
-    fn drop(&mut self) {
-        // The drop of the stream closes it at its home, with no future.
-        if let Some((stream, link)) = S::with(&self.transport, Option::take) {
-            S::with(&self.connection, |connection| link.closing(&stream, connection));
-        }
     }
 }

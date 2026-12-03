@@ -2,7 +2,8 @@
 //! local workers, N109 on the movable pool): each streams the request body and its trailers back
 //! on a worker of the runtime, and a reset of the peer ends the request body as interrupted. A
 //! handler that holds the request body gets it after `100 Continue`, and one that drops it refuses
-//! it (N129).
+//! it (N129). On HTTP/2, each mount gives the code of a stream reset, and a sibling stream of the
+//! connection completes (N209).
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -24,11 +25,13 @@ mod support;
 #[path = "../../tests/h1/expect.rs"]
 mod expect;
 
-use core::future::{Ready, ready};
+use core::future::{Ready, poll_fn, ready};
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
 use core::time::Duration;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, ThreadId};
 
@@ -38,19 +41,147 @@ use rsnetwork::buffer::Lease;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::http::{Adapter, Body, Request, Response};
 use rsnetwork::server::Http as Core;
-use rsnetwork::tower::{RequestBody, Service};
+use rsnetwork::tower::{Body as _, BodyError, RequestBody, Service};
 use rsnetwork::value::{Field, Method, Target};
 use rsnetwork_rsasync::server::{Report, TowerReader};
 use rsnetwork_rsasync::{Clock, Tcp};
-use support::{HEAD, PATIENCE, Transport};
+use support::{Count, HEAD, PATIENCE, Transport, within};
 
 /// The server of the core of each connection.
 fn make() -> Result<Core, Error> {
     Ok(support::core_server(Transport::Plain))
 }
 
+/// The server of the core of each HTTP/2 connection.
+fn make_h2() -> Result<Core, Error> {
+    Ok(support::core_h2_server(Transport::Plain))
+}
+
 fn adapter() -> Adapter {
     Adapter::new(HEAD, &support::budget())
+}
+
+/// The reset code of a stream that its client cancelled (RFC 9113, section 7).
+const CANCEL: u64 = 8;
+
+/// The upload of the reset cases: its handler raises `seen` after the prefix of the body, and
+/// `ended` after the reset with its code.
+#[derive(Clone)]
+struct Upload {
+    seen: Arc<Count>,
+    ended: Arc<Count>,
+}
+
+impl Upload {
+    fn new() -> Self {
+        Self {
+            seen: Count::new(),
+            ended: Count::new(),
+        }
+    }
+
+    /// Reads `body`, the body of `/upload`, in a mounted HTTP handler.
+    async fn read(self, mut body: impl Body) -> Result<(), Error> {
+        assert!(matches!(body.next().await?, Part::Data(bytes) if bytes.as_ref() == b"prefix"));
+        self.seen.raise();
+        assert!(matches!(body.next().await?, Part::End(Outcome::Reset(Some(CANCEL)))));
+        self.ended.raise();
+        Ok(())
+    }
+
+    /// Opens an HTTP/2 connection to the server at `address` from the root of `runtime`, sends the
+    /// prefix of an upload, and resets its stream when the handler read the prefix. Then a
+    /// second stream of the connection completes, and the handler reads the reset.
+    fn interrupt(self, runtime: &Runtime, address: SocketAddr) {
+        runtime
+            .block_on(async move {
+                let client = support::local::h2_client(Transport::Plain, address).await;
+                let head = rsnetwork::client::Request {
+                    method: Method::new(b"POST").unwrap(),
+                    target: Target::new(b"/upload").unwrap(),
+                    length: None,
+                    ..support::get()
+                };
+                let mut upload = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
+                upload.write(&Lease::from(b"prefix".to_vec())).await.unwrap();
+                {
+                    // The call drives the connection until the handler read the prefix.
+                    let mut waiting = pin!(upload.response());
+                    let mut seen = pin!(within(self.seen.reach(1)));
+                    poll_fn(|cx| {
+                        if seen.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(());
+                        }
+                        assert!(waiting.as_mut().poll(cx).is_pending());
+                        Poll::Pending
+                    })
+                    .await;
+                }
+                drop(upload);
+                let mut other = client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+                assert_eq!(within(other.response()).await.unwrap().status().code(), 200);
+                assert!(matches!(
+                    within(other.next()).await.unwrap(),
+                    Part::End(Outcome::Complete(None))
+                ));
+                within(self.ended.reach(1)).await;
+                drop(other);
+                within(client.close()).await.unwrap();
+            })
+            .unwrap_or_else(|_| panic!("the client ended"));
+    }
+}
+
+/// The future of the Tower service of the reset cases: it reads its request body to the end, and
+/// then gives it back as the empty response body.
+struct Uploading<S: Tcp> {
+    body: Option<RequestBody<TowerReader<S>>>,
+    upload: Upload,
+}
+
+impl<S: Tcp> Future for Uploading<S>
+where
+    TowerReader<S>: Unpin,
+{
+    type Output = Result<Response<RequestBody<TowerReader<S>>>, Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Self { body, upload } = &mut *self;
+        loop {
+            let reading = Pin::new(body.as_mut().expect("the body is there until the response"));
+            match core::task::ready!(reading.poll_frame(cx)) {
+                Some(Ok(frame)) => {
+                    assert_eq!(frame.into_data().unwrap(), b"prefix"[..]);
+                    upload.seen.raise();
+                }
+                Some(Err(error)) => {
+                    assert!(matches!(error, BodyError::Reset(Some(CANCEL))), "{error:?}");
+                    upload.ended.raise();
+                }
+                None => return Poll::Ready(Ok(Response::new(body.take().expect("the body is there")))),
+            }
+        }
+    }
+}
+
+impl<S: Tcp> Service<Request<RequestBody<TowerReader<S>>>> for Upload
+where
+    TowerReader<S>: Unpin,
+{
+    type Response = Response<RequestBody<TowerReader<S>>>;
+    type Error = Error;
+    type Future = Uploading<S>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<RequestBody<TowerReader<S>>>) -> Self::Future {
+        Uploading {
+            body: Some(request.into_body()),
+            upload: self.clone(),
+        }
+    }
 }
 
 /// Sends a chunked body with a trailer to the server at `address`, from the root of `runtime`, and
@@ -290,6 +421,43 @@ mod local {
         served_two(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
         drop(runtime.shutdown());
     }
+
+    #[test]
+    fn a_mounted_http_handler_reads_the_code_of_an_http2_reset_and_a_sibling_stream_completes() {
+        let runtime = support::local::runtime();
+        let upload = Upload::new();
+        let read = upload.clone();
+        let server = server(&runtime, |mut handle, address| async move {
+            let handler = move |request: Request<Incoming<support::local::Tcp>>| {
+                let read = read.clone();
+                async move {
+                    if request.uri().path() == "/upload" {
+                        read.read(request.into_body()).await?;
+                    }
+                    Ok(Response::new(()))
+                }
+            };
+            let (accept, pools) = (Accept::new(NonZeroUsize::MIN), support::pools());
+            Server::serve_http(&mut handle, address, accept, pools, make_h2, adapter(), handler).await
+        });
+        upload.interrupt(&runtime, server.local_addr());
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_mounted_tower_service_reads_the_code_of_an_http2_reset_and_a_sibling_stream_completes() {
+        let runtime = support::local::runtime();
+        let upload = Upload::new();
+        let service = upload.clone();
+        let server = server(&runtime, |mut handle, address| async move {
+            let (accept, pools) = (Accept::new(NonZeroUsize::MIN), support::pools());
+            Server::serve_tower(&mut handle, address, accept, pools, make_h2, adapter(), service).await
+        });
+        upload.interrupt(&runtime, server.local_addr());
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
+        drop(runtime.shutdown());
+    }
 }
 
 mod movable {
@@ -351,6 +519,55 @@ mod movable {
         });
         echo(&runtime, server.local_addr());
         served_two(runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap());
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_mounted_http_handler_reads_the_code_of_an_http2_reset_and_a_sibling_stream_completes() {
+        let runtime = support::movable::runtime();
+        let upload = Upload::new();
+        let read = upload.clone();
+        let server = server(&runtime, |listener| {
+            let handler = move |request: Request<Incoming<support::movable::Tcp>>| {
+                let read = read.clone();
+                async move {
+                    if request.uri().path() == "/upload" {
+                        read.read(request.into_body()).await?;
+                    }
+                    Ok(Response::new(()))
+                }
+            };
+            Server::serve_http(
+                listener,
+                NonZeroUsize::MIN,
+                support::pools(),
+                make_h2,
+                adapter(),
+                handler,
+            )
+        });
+        upload.interrupt(&runtime, server.local_addr());
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
+        drop(runtime.shutdown());
+    }
+
+    #[test]
+    fn a_mounted_tower_service_reads_the_code_of_an_http2_reset_and_a_sibling_stream_completes() {
+        let runtime = support::movable::runtime();
+        let upload = Upload::new();
+        let service = upload.clone();
+        let server = server(&runtime, |listener| {
+            Server::serve_tower(
+                listener,
+                NonZeroUsize::MIN,
+                support::pools(),
+                make_h2,
+                adapter(),
+                service,
+            )
+        });
+        upload.interrupt(&runtime, server.local_addr());
+        runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
         drop(runtime.shutdown());
     }
 }

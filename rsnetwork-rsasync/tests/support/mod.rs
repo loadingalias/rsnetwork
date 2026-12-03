@@ -10,6 +10,7 @@ use core::future::poll_fn;
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -19,6 +20,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use rsasync::driver::TcpOptions;
+use rsasync::event::Event;
 use rsasync::runtime::{ReceiveBuffers, Runtime};
 use rsnetwork::body::Collect;
 use rsnetwork::capacity::Budget;
@@ -33,7 +35,7 @@ use rsnetwork::tls::{
     ServerConfig, ServerOptions, TimeProvider, UnixTime,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
-use rsnetwork_rsasync::client::Http1;
+use rsnetwork_rsasync::client::{Http1, Http2};
 use rsnetwork_rsasync::server::Http;
 use rsnetwork_rsasync::{Clock, Tcp};
 
@@ -189,6 +191,35 @@ pub(crate) fn core_client(transport: Transport) -> client::Http1 {
     }
 }
 
+/// An HTTP/2 client of the core over `transport`, on the clock of the binding: with prior
+/// knowledge over TCP, and with ALPN `h2` over TLS.
+pub(crate) fn core_h2_client(transport: Transport) -> client::Http2 {
+    match transport {
+        Transport::Plain => client::Http2::plain(CLIENT, Clock.domain(), &budget()).unwrap(),
+        Transport::Tls => client::Http2::tls(
+            &client_with(&[b"h2"]),
+            "server.test",
+            (CLIENT, TLS),
+            Clock.domain(),
+            &budget(),
+        )
+        .unwrap(),
+    }
+}
+
+/// A server of the core over `transport` that serves HTTP/2: with prior knowledge over TCP, and
+/// when ALPN selects `h2` over TLS.
+pub(crate) fn core_h2_server(transport: Transport) -> server::Http {
+    let limits = server::Limits {
+        cleartext: server::Cleartext::Http2,
+        ..server_limits()
+    };
+    match transport {
+        Transport::Plain => server::Http::plain(limits, Clock.domain(), &budget()).unwrap(),
+        Transport::Tls => server::Http::tls(&server_config(), (limits, TLS), Clock.domain(), &budget()).unwrap(),
+    }
+}
+
 /// The limits of a client of the tests.
 pub(crate) const CLIENT: client::Limits = client::Limits {
     head: HEAD,
@@ -237,6 +268,48 @@ pub(crate) fn ok(length: Option<u64>) -> Response<'static> {
         fields: &[],
         length,
     }
+}
+
+/// A count that the tasks of each worker raise, and that a task waits for.
+pub(crate) struct Count {
+    pub(crate) count: AtomicUsize,
+    raised: Event,
+}
+
+impl Count {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            count: AtomicUsize::new(0),
+            raised: Event::new(),
+        })
+    }
+
+    /// Adds one to the count, and gives the new count.
+    pub(crate) fn raise(&self) -> usize {
+        let count = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.raised.notify_all();
+        count
+    }
+
+    /// Waits until the count is `count` or more.
+    pub(crate) async fn reach(&self, count: usize) {
+        loop {
+            // The wait counts from its call, so a raise after the check ends it.
+            let raised = self.raised.wait();
+            if self.count.load(Ordering::SeqCst) >= count {
+                return;
+            }
+            raised.await;
+        }
+    }
+}
+
+/// Region `index` of a sequence of `size` bytes: each region has bytes of its own, so a byte out
+/// of its order or sent two times changes the sequence.
+pub(crate) fn region(index: usize, size: usize) -> Vec<u8> {
+    (0..size)
+        .map(|byte| u8::try_from((index * 31 + byte) % 251).unwrap())
+        .collect()
 }
 
 /// Polls `call` one time, and gives its output, or `None` when it waits.
@@ -471,6 +544,17 @@ macro_rules! streams {
         pub(crate) async fn server(transport: Transport, listener: &mut Listener) -> Http<Tcp> {
             super::server(transport, accept(listener).await)
         }
+
+        /// A server of the binding that serves HTTP/2 over `transport`, on the next connection
+        /// of `listener`.
+        pub(crate) async fn h2_server(transport: Transport, listener: &mut Listener) -> Http<Tcp> {
+            Http::new(core_h2_server(transport), accept(listener).await, pools()).unwrap()
+        }
+
+        /// An HTTP/2 client of the binding over `transport`, connected to `address`.
+        pub(crate) async fn h2_client(transport: Transport, address: SocketAddr) -> Http2<Tcp> {
+            Http2::new(core_h2_client(transport), connect(address).await, pools()).unwrap()
+        }
     };
 }
 
@@ -523,10 +607,27 @@ pub(crate) mod local {
         H: Fn(rsnetwork_rsasync::server::Exchange<Tcp>) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), rsnetwork::drive::Error>> + 'static,
     {
+        serve_with(runtime, connections, || Ok(core_server(Transport::Plain)), handler)
+    }
+
+    /// A server on `runtime` with the servers of the core of `make` and with `handler`, at most
+    /// `connections` at a time.
+    pub(crate) fn serve_with<M, H, F>(runtime: &Runtime, connections: NonZeroUsize, make: M, handler: H) -> Server
+    where
+        M: Fn() -> Result<server::Http, rsnetwork::drive::Error> + Clone + Send + 'static,
+        H: Fn(rsnetwork_rsasync::server::Exchange<Tcp>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), rsnetwork::drive::Error>> + 'static,
+    {
         let mut handle = runtime.handle().unwrap();
-        let make = || Ok(core_server(Transport::Plain));
         let serve = Server::serve(&mut handle, LOOPBACK, Accept::new(connections), pools(), make, handler);
         runtime.block_on(serve).unwrap().unwrap()
+    }
+
+    /// Runs `test` on `runtime`, in the root of its `block_on`.
+    pub(crate) fn on<F: Future>(runtime: &Runtime, test: F) -> F::Output {
+        runtime
+            .block_on(test)
+            .unwrap_or_else(|_| panic!("the root of the test ended"))
     }
 }
 
@@ -581,12 +682,33 @@ pub(crate) mod movable {
         H: Fn(rsnetwork_rsasync::server::Exchange<Tcp>) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), rsnetwork::drive::Error>> + Send + 'static,
     {
-        let make = || Ok(core_server(Transport::Plain));
+        serve_with(runtime, connections, || Ok(core_server(Transport::Plain)), handler)
+    }
+
+    /// A server on `runtime` with the servers of the core of `make` and with `handler`, at most
+    /// `connections` at a time.
+    pub(crate) fn serve_with<M, H, F>(runtime: &Runtime, connections: NonZeroUsize, make: M, handler: H) -> Server
+    where
+        M: FnMut() -> Result<server::Http, rsnetwork::drive::Error> + Send + 'static,
+        H: Fn(rsnetwork_rsasync::server::Exchange<Tcp>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), rsnetwork::drive::Error>> + Send + 'static,
+    {
         runtime
             .block_on(async move {
                 let (listener, _) = listener().await;
                 Server::serve(listener, connections, pools(), make, handler).unwrap()
             })
             .unwrap()
+    }
+
+    /// Runs `test` on `runtime`, in a movable task.
+    pub(crate) fn on<F>(runtime: &Runtime, test: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        runtime
+            .block_on(async { join(spawn(test)).await })
+            .unwrap_or_else(|_| panic!("the root of the test ended"))
     }
 }

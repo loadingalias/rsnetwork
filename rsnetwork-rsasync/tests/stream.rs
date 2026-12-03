@@ -164,6 +164,18 @@ fn material(export: impl FnOnce(&mut [u8]) -> Result<(), ExportError>) -> Result
     export(&mut output).map(|()| output)
 }
 
+/// Checks the material that the two ends of a connection over `transport` derived: the same
+/// material over TLS, and none over TCP.
+fn agree(transport: Transport, derived: Result<[u8; 32], ExportError>, expected: Result<[u8; 32], ExportError>) {
+    match transport {
+        Transport::Tls => assert!(derived.is_ok() && derived == expected, "{derived:?} {expected:?}"),
+        Transport::Plain => assert_eq!(
+            (derived, expected),
+            (Err(ExportError::Unavailable), Err(ExportError::Unavailable))
+        ),
+    }
+}
+
 each_mode! {
     /// The server end of a TLS stream on the next connection of `listener`, before its handshake.
     async fn accept(listener: &mut mode::Listener) -> Stream<mode::Tcp> {
@@ -227,14 +239,30 @@ each_mode! {
                 client.response().await.unwrap();
                 let derived = material(|output| client.export(LABEL, CONTEXT, output));
                 client.close().await.unwrap();
-                let expected = support::join(serving).await;
-                match transport {
-                    Transport::Tls => assert!(derived.is_ok() && derived == expected, "{derived:?} {expected:?}"),
-                    Transport::Plain => assert_eq!(
-                        (derived, expected),
-                        (Err(ExportError::Unavailable), Err(ExportError::Unavailable))
-                    ),
-                }
+                agree(transport, derived, support::join(serving).await);
+
+                // HTTP/2: one connection, which a client handle and a server exchange share.
+                let (mut listener, address) = mode::listener().await;
+                let serving = mode::spawn(async move {
+                    let mut server = mode::h2_server(transport, &mut listener).await;
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    let derived = material(|output| exchange.export(LABEL, CONTEXT, output));
+                    exchange.respond(&support::ok(Some(0))).await.unwrap();
+                    drop(exchange);
+                    assert!(server.request().await.unwrap().is_none());
+                    server.close().await.unwrap();
+                    derived
+                });
+                let client = mode::h2_client(transport, address).await;
+                let mut exchange = client
+                    .send(&support::get(), Clock.deadline(PATIENCE))
+                    .await
+                    .unwrap();
+                exchange.response().await.unwrap();
+                let derived = material(|output| client.export(LABEL, CONTEXT, output));
+                drop(exchange);
+                client.close().await.unwrap();
+                agree(transport, derived, support::join(serving).await);
             }
 
             // A TLS stream for another protocol. The client closes after a byte that the server

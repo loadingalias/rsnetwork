@@ -1,10 +1,13 @@
 //! The rsasync binding of rsnetwork: the protocol engines of the core on the workers of an
 //! rsasync runtime, in its two modes.
 //!
-//! - `client::Http1`, `server::Http`, and `tls::Stream` are the connections of the core on a
-//!   TCP stream of rsasync. Each call awaits the progress that it needs, so a body read moves its
-//!   own bytes: no task and no second object to poll. `Socket` is the step of each call, and it
-//!   drives each vocabulary of the core.
+//! - `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` are the connections of
+//!   the core on a TCP stream of rsasync. Each call awaits the progress that it needs, so a body
+//!   read moves its own bytes: no task and no second object to poll. `Socket` is the step of each
+//!   call, and it drives each vocabulary of the core.
+//! - The streams of an HTTP/2 connection run in tasks of their own. The handles of the connection
+//!   share it: the handle that awaits drives it, and each handle puts its own output into the send
+//!   queue of the stream.
 //! - The stream sets the mode of its connection (`Tcp`). On an `rsasync::local::TcpStream`, the
 //!   connection stays on its worker for its life, and its handlers can be `!Send`. On an
 //!   `rsasync::movable::TcpStream`, the connection is `Send` and moves with its task.

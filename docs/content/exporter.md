@@ -12,7 +12,7 @@ instance that the verifier names, and check the authorization of the peer on its
 rsnetwork is in development and has no release. The exporter has run evidence over TLS 1.3 on
 macOS (aarch64): on the caller-driven host in memory, and on the Tokio binding over loopback, for
 HTTP/1.1, HTTP/2, and TLS streams. On the rsasync binding over loopback, it has run evidence there
-for HTTP/1.1 and TLS streams, on the local workers and on the movable pool.
+for the same three, on the local workers and on the movable pool.
 
 ## Prerequisites
 
@@ -65,7 +65,7 @@ server verified its proof.
 | `tls::Tls`, `tls::Stream` | `export(label, context, &mut output)` |
 | `client::Http1`, `client::Http2`, `server::Http` | `export(label, context, &mut output)` |
 | `rsnetwork_tokio::client::Http1`, `client::Http2`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
-| `rsnetwork_rsasync::client::Http1`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
+| `rsnetwork_rsasync::client::Http1`, `client::Http2`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
 
 `export` fills `output` with `output.len()` bytes, or refuses with an `ExportError`. The call
 derives from the regular exporter only, never from the early exporter: 0-RTT is off, and a
@@ -94,5 +94,5 @@ A refusal writes zeros to `output`, so the buffer holds no material.
 | `Context` | The context is longer than 1,024 bytes | Hash a longer context, and pass its digest |
 | `Length` | The output has 0 bytes or more than 8,160 bytes | Derive a shorter output, and expand it with your own KDF |
 
-On a connection that many handles share, such as `rsnetwork_tokio::client::Http2`, `export` takes
-the lock of the connection for its derivation only.
+On a connection that many handles share, such as the `client::Http2` of the Tokio and rsasync
+bindings, `export` takes the lock of the connection for its derivation only.

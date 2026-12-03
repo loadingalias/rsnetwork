@@ -4,8 +4,9 @@
 
 use core::fmt;
 use core::future::poll_fn;
+use core::mem::DropGuard;
 use core::num::NonZeroUsize;
-use core::pin::{Pin, pin};
+use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io;
@@ -16,7 +17,7 @@ use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::{Io as _, Pools, Wait};
-use rsnetwork::message::{RequestHead, Stream};
+use rsnetwork::message::{RequestHead, Stream, Version};
 use rsnetwork::priority::Priority;
 use rsnetwork::server::{Closed, Delivery, Http as Core, Response};
 use rsnetwork::time::Deadline;
@@ -24,7 +25,7 @@ use rsnetwork::tls::{ExportError, Negotiated};
 use rsnetwork::value::Field;
 
 use crate::hand::Hand;
-use crate::shared::Shared;
+use crate::shared::{Shared, Waits};
 use crate::socket;
 use crate::tcp::Tcp;
 use crate::{Clock, Step, queued};
@@ -45,13 +46,19 @@ pub(crate) use tower::mount as mount_tower;
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
 
-/// One server connection on a TCP stream of rsasync, for HTTP/1.1.
+/// One server connection on a TCP stream of rsasync, for HTTP/1.1 and HTTP/2.
 ///
 /// It has the calls of [`rsnetwork::server::Http`], with its rules. [`request`](Self::request)
-/// gives each request on its own [`Exchange`]. The next request comes after the exchange before
-/// it dropped and the stream accepted its response. On a local stream, the handles share the
-/// connection with no lock and no atomic change: they stay on its worker. On a movable stream,
-/// they are `Send`, and they share the connection through locks that only they take ([`Tcp`]).
+/// gives each request on its own [`Exchange`], which can go to a task of its own. The handle that
+/// awaits drives the connection for each exchange, and wakes only the handles whose streams
+/// changed: no task, no channel, and no copy. Each handle puts its own output into the send queue
+/// of the stream. On HTTP/1.1, the next request comes after the exchange before it dropped and
+/// the stream accepted its response. On HTTP/2, requests come while the exchanges before them go
+/// on, at most `SETTINGS_MAX_CONCURRENT_STREAMS`.
+///
+/// On a local stream, the handles share the connection with no lock and no atomic change: they
+/// stay on its worker. On a movable stream, they are `Send`, and they share the connection
+/// through one lock that only they take, and that no wait holds ([`Tcp`]).
 ///
 /// A connection needs [`close`](Self::close): when its last handle drops before its release, it
 /// resets.
@@ -80,7 +87,7 @@ impl<S: Tcp> Http<S> {
     /// takes no more requests: the client closed, the connection closes, or it ended. Refuses as
     /// [`Http::request`](rsnetwork::server::Http::request) does.
     pub async fn request(&mut self) -> Result<Option<Exchange<S>>, Error> {
-        let request = self.shared.until(|server, now| {
+        let request = self.shared.until(Waits::Connection, |server, now| {
             Ok(match server.request(now)? {
                 Some(request) => Some(Some(request)),
                 None if matches!(server.wait(), Wait::Linger { .. } | Wait::Ended(_)) => Some(None),
@@ -99,7 +106,7 @@ impl<S: Tcp> Http<S> {
     }
 
     /// Closes the connection with `deadline`, as
-    /// [`Http::shutdown`](rsnetwork::server::Http::shutdown) does: it drains the exchange in
+    /// [`Http::shutdown`](rsnetwork::server::Http::shutdown) does: it drains the exchanges in
     /// flight, and tells the client which requests the server did not process.
     pub fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
         self.shared.change(|server| server.shutdown(deadline, Clock.now()))
@@ -107,24 +114,24 @@ impl<S: Tcp> Http<S> {
 
     /// Ends the connection, and drives it until its release: the delivery of each response, the
     /// close, and the linger. The client learns which later requests the server did not process,
-    /// as [`shutdown`](Self::shutdown) says. The drain waits for the exchange in flight, so drop
-    /// or finish it first. The delivery and the linger bound the close, and a close of a server
+    /// as [`shutdown`](Self::shutdown) says. The drain waits for each exchange in flight, so drop
+    /// or finish them first. The delivery and the linger bound the close, and a close of a server
     /// adds its deadline. Then it closes the stream. Gives the end of the connection.
     pub async fn close(self) -> Result<Closed, Error> {
         self.shared
             .change(|server| server.shutdown(Clock.deadline(Duration::MAX), Clock.now()))?;
         // Each call gives the time to the server, so its linger and its deadlines end.
-        let released = self.shared.until(|server, now| {
+        let released = self.shared.until(Waits::Connection, |server, now| {
             server.request(now)?;
             Ok(server.release())
         });
         let closed = released.await?.ok_or(ENDED)?;
-        self.shared.close().await?;
+        self.shared.close().await;
         Ok(closed)
     }
 }
 
-/// One exchange of a server connection: a request and its response.
+/// One exchange of a server connection: a request and its response, on one stream.
 ///
 /// It has the calls of [`rsnetwork::server::Http`] for its stream, with its rules: a delivery
 /// goes on after the handler finished its response. Each call awaits its own progress, and a
@@ -157,13 +164,22 @@ impl<S: Tcp> Exchange<S> {
         &self.head
     }
 
+    /// What a call that sends waits for: on HTTP/1.1 also room in the output, which the
+    /// connection gives in turn.
+    fn sending(&self) -> Waits {
+        match self.head.version() {
+            Version::Http2 | Version::Http3 => Waits::Stream(self.stream),
+            Version::Http10 | Version::Http11 => Waits::Place(Some(self.stream)),
+        }
+    }
+
     /// Accepts the request body before the response head, under the rules of [`Core::accept`]: a
     /// request that waits for `100 Continue` gets it now. It waits while the output has no room.
     pub async fn accept(&mut self) -> Result<(), Error> {
         let stream = self.stream;
-        let accepted = self
-            .shared
-            .until(|server, now| Ok(server.accept(stream, now)?.then_some(())));
+        let accepted = self.shared.until(self.sending(), |server, now| {
+            Ok(server.accept(stream, now)?.then_some(()))
+        });
         accepted.await?.ok_or(ENDED)
     }
 
@@ -179,13 +195,15 @@ impl<S: Tcp> Exchange<S> {
         }
     }
 
-    /// Sends the head of `response`. It waits while the stream holds the heads before. Send a
-    /// body with [`write`](Self::write), and end it with [`finish`](Self::finish).
+    /// Sends the head of `response`. It waits while the stream holds the heads before, in the
+    /// order of the exchanges that wait. A zero length finishes the response here. On HTTP/2, a
+    /// response to HEAD or a status of 204 or 304 also finishes here. For other responses, send
+    /// any bytes with [`write`](Self::write), then call [`finish`](Self::finish).
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
-        let responded = self
-            .shared
-            .until(|server, now| Ok(server.respond(stream, response, now)?.then_some(())));
+        let responded = self.shared.until(Waits::Place(Some(stream)), |server, now| {
+            Ok(server.respond(stream, response, now)?.then_some(()))
+        });
         responded.await?.ok_or(ENDED)
     }
 
@@ -194,9 +212,9 @@ impl<S: Tcp> Exchange<S> {
     /// only chunked framing carries trailers.
     pub async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
-        let responded = self
-            .shared
-            .until(|server, now| Ok(server.respond_streaming(stream, response, now)?.then_some(())));
+        let responded = self.shared.until(Waits::Place(Some(stream)), |server, now| {
+            Ok(server.respond_streaming(stream, response, now)?.then_some(()))
+        });
         responded.await?.ok_or(ENDED)
     }
 
@@ -204,7 +222,9 @@ impl<S: Tcp> Exchange<S> {
     /// output has no room for it.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
         let stream = self.stream;
-        let written = self.shared.until(|server, now| queued(server.write(stream, data, now)));
+        let written = self
+            .shared
+            .until(self.sending(), |server, now| queued(server.write(stream, data, now)));
         written.await?.ok_or(ENDED)
     }
 
@@ -212,7 +232,9 @@ impl<S: Tcp> Exchange<S> {
     /// the rest. It waits while the output has no room.
     pub async fn finish(&mut self) -> Result<(), Error> {
         let stream = self.stream;
-        let finished = self.shared.until(|server, now| queued(server.finish(stream, now)));
+        let finished = self
+            .shared
+            .until(self.sending(), |server, now| queued(server.finish(stream, now)));
         finished.await?.ok_or(ENDED)
     }
 
@@ -220,18 +242,16 @@ impl<S: Tcp> Exchange<S> {
     /// only a chunked body carries them.
     pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
         let stream = self.stream;
-        let finished = self
-            .shared
-            .until(|server, now| Ok(server.finish_with_trailers(stream, trailers, now)?.then_some(())));
+        let finished = self.shared.until(Waits::Place(Some(stream)), |server, now| {
+            Ok(server.finish_with_trailers(stream, trailers, now)?.then_some(()))
+        });
         finished.await?.ok_or(ENDED)
     }
 
     /// Gives the next part of the request body as a view of its received region, with no copy,
     /// or its end with its outcome.
     pub async fn next(&mut self) -> Result<Part, Error> {
-        let stream = self.stream;
-        let part = self.shared.until(|server, now| server.next(stream, now));
-        part.await?.ok_or(ENDED)
+        next_part::<S>(&self.shared, self.stream).await?.ok_or(ENDED)
     }
 
     /// Copies the next bytes of the request body into the free capacity of `region`, or gives
@@ -239,7 +259,7 @@ impl<S: Tcp> Exchange<S> {
     /// [`Read::Wait`].
     pub async fn read_into<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Read<'_>, Error> {
         let (stream, end) = (self.stream, &mut self.end);
-        let step = self.shared.until(|server, now| {
+        let step = self.shared.until(Waits::Stream(stream), |server, now| {
             let read = server.read_into(stream, now, region)?;
             if let Read::Done(outcome) = read {
                 *end = Some(outcome.clone());
@@ -257,7 +277,7 @@ impl<S: Tcp> Exchange<S> {
     /// body ends or no longer fits, so it never gives [`Collect::More`].
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
         let stream = self.stream;
-        let collected = self.shared.until(|server, now| {
+        let collected = self.shared.until(Waits::Stream(stream), |server, now| {
             Ok(match server.collect(stream, now, region)? {
                 Collect::More => None,
                 collect => Some(collect),
@@ -274,7 +294,8 @@ impl<S: Tcp> Exchange<S> {
     }
 
     /// Gives the response the priority `priority`, as
-    /// [`Http::prioritize`](rsnetwork::server::Http::prioritize) does.
+    /// [`Http::prioritize`](rsnetwork::server::Http::prioritize) does: on HTTP/2, the connection
+    /// sends it in the order of its priority from the next frame.
     pub fn prioritize(&mut self, priority: Priority) {
         let stream = self.stream;
         self.shared.change(|server| server.prioritize(stream, priority));
@@ -299,9 +320,11 @@ impl<S: Tcp> Exchange<S> {
     }
 }
 
-/// The next part of the request body on `stream` of `shared`: one read of a Tower reader.
-pub(crate) async fn next_part<S: Tcp>(shared: S::Rc<Shared<S, Core>>, stream: Stream) -> Result<Option<Part>, Error> {
-    shared.until(|server, now| server.next(stream, now)).await
+/// The next part of the request body on `stream` of `shared`, or `None` after the release.
+pub(crate) async fn next_part<S: Tcp>(shared: &Shared<S, Core>, stream: Stream) -> Result<Option<Part>, Error> {
+    shared
+        .until(Waits::Stream(stream), |server, now| server.next(stream, now))
+        .await
 }
 
 impl<S: Tcp> Drop for Exchange<S> {
@@ -668,62 +691,165 @@ enum Ended {
     Aborted,
 }
 
-/// Serves `connection` until the deadline of the close of the server. At that deadline, the
-/// connection drops with its handler. The end goes to the tally of `ending`, also when the task is
-/// cancelled.
-pub(crate) async fn run<S, H, F>(connection: Http<S>, handler: H, mut ending: Ending<S>)
+/// The HTTP/2 handlers of one connection that run, which the task of the connection and the task
+/// of each handler reach.
+#[derive(Default)]
+pub(crate) struct Handlers {
+    /// The place of each handler that runs, with the cancel of its task: `None` until its spawn
+    /// returned, and for a handler that runs in the task of the connection.
+    places: Vec<Option<Option<CancelHandle>>>,
+    /// A handler gave an error, or its task ended before its result.
+    failed: bool,
+    /// The task of the connection, which waits for the end of each handler.
+    waiter: Option<Waker>,
+}
+
+/// The handlers of one connection, shared by its task and the task of each handler.
+type HandlersRc<S> = <S as crate::tcp::sealed::Stream>::Rc<<S as crate::tcp::sealed::Stream>::Cell<Handlers>>;
+
+/// The place of one handler in the record of its connection. Its drop frees the place, also when
+/// the task of the handler is cancelled or panics, which counts as a failure.
+pub(crate) struct Token<S: Tcp> {
+    handlers: HandlersRc<S>,
+    place: usize,
+    failed: bool,
+}
+
+impl<S: Tcp> Token<S> {
+    /// Takes a place for one more handler, or gives `None` when the allocator refuses it.
+    fn new(handlers: &HandlersRc<S>) -> Option<Self> {
+        let place = S::with(handlers, |handlers| {
+            let places = &mut handlers.places;
+            let place = places.iter().position(Option::is_none).unwrap_or(places.len());
+            if place == places.len() {
+                places.try_reserve(1).ok()?;
+                places.push(None);
+            }
+            places[place] = Some(None);
+            Some(place)
+        })?;
+        Some(Self {
+            handlers: handlers.clone(),
+            place,
+            failed: true,
+        })
+    }
+}
+
+impl<S: Tcp> Drop for Token<S> {
+    fn drop(&mut self) {
+        let waiter = S::with(&self.handlers, |handlers| {
+            handlers.places[self.place] = None;
+            handlers.failed |= self.failed;
+            handlers.waiter.take()
+        });
+        if let Some(waker) = waiter {
+            waker.wake();
+        }
+    }
+}
+
+/// Runs `handler`, the handler of one HTTP/2 request, and records its end with `token`: the
+/// future of a handler task.
+pub(crate) async fn handle<S: Tcp>(handler: impl Future<Output = Result<(), Error>>, mut token: Token<S>) {
+    token.failed = handler.await.is_err();
+}
+
+/// Cancels the task of each handler of `handlers` that runs.
+fn cancel<S: Tcp>(handlers: &HandlersRc<S>) {
+    S::with(handlers, |handlers| {
+        handlers
+            .places
+            .iter()
+            .flatten()
+            .flatten()
+            .for_each(CancelHandle::cancel);
+    });
+}
+
+/// Whether each handler of `handlers` ended: else `cx`, the task of the connection, wakes at the
+/// end of the next one.
+fn drained<S: Tcp>(handlers: &HandlersRc<S>, cx: &Context<'_>) -> Poll<()> {
+    S::with(handlers, |handlers| {
+        if handlers.places.iter().all(Option::is_none) {
+            return Poll::Ready(());
+        }
+        wake_at(&mut handlers.waiter, cx);
+        Poll::Pending
+    })
+}
+
+/// Serves `connection` until the deadline of the close of the server. On HTTP/1.1, `handler`
+/// runs in this task, one request at a time. On HTTP/2, `spawn` gives the handler of each request
+/// a task of its own in the mode of the stream, with its [`Token`], through [`handle`]: at most
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` at a time, because a stream keeps its place until its
+/// exchange drops. At the deadline, the connection drops with its HTTP/1.1 handler, and each
+/// HTTP/2 handler is cancelled. The task ends after each handler ended, so no handler outlives
+/// the close. The end goes to the tally of `ending`, also when the task is cancelled: then each
+/// handler is cancelled too.
+pub(crate) async fn run<S, H, F, P, R>(connection: Http<S>, handler: H, spawn: P, mut ending: Ending<S>)
 where
     S: Tcp,
     H: Fn(Exchange<S>) -> F,
     F: Future<Output = Result<(), Error>>,
+    P: Fn(F, Token<S>) -> Result<CancelHandle, R>,
+    R: Future<Output = ()>,
 {
     ending.ended = Ended::Aborted;
-    let close = &ending.close;
-    let mut served = pin!(serve(connection, handler, close));
-    let mut expiry: Option<rsasync::timer::Timer> = None;
-    let clean = poll_fn(|cx| {
-        if let Poll::Ready(clean) = served.as_mut().poll(cx) {
-            return Poll::Ready(Some(clean));
-        }
-        let Some(deadline) = poll_close::<S>(close, cx) else {
-            return Poll::Pending;
-        };
-        // A timer after the range of the timers of the worker fires early, so each fire looks at
-        // the clock, and arms again.
-        loop {
-            if Clock.now().as_nanos() >= deadline.instant().as_nanos() {
-                return Poll::Ready(None);
+    let handlers = DropGuard::new(S::rc(S::cell(Handlers::default())), |handlers| cancel::<S>(&handlers));
+    let clean = {
+        let close = &ending.close;
+        let mut served = pin!(serve(connection, (handler, spawn), close, &handlers));
+        let mut expiry = None;
+        poll_fn(|cx| {
+            if let Poll::Ready(clean) = served.as_mut().poll(cx) {
+                return Poll::Ready(Some(clean));
             }
-            let timer = match &mut expiry {
-                Some(timer) => timer,
-                None => match socket::arm(deadline) {
-                    Ok(timer) => expiry.insert(timer),
-                    // With no free timer, the connection ends now: the close cannot bound it.
-                    Err(_) => return Poll::Ready(None),
-                },
-            };
-            if Pin::new(timer).poll(cx).is_pending() {
-                return Poll::Pending;
+            match poll_close::<S>(close, cx) {
+                // With no free timer, the connection ends now: the close cannot bound it.
+                Some(deadline) if socket::expired(cx, deadline, &mut expiry).unwrap_or(true) => Poll::Ready(None),
+                _ => Poll::Pending,
             }
-            expiry = None;
-        }
-    })
-    .await;
+        })
+        .await
+    };
     ending.ended = match clean {
         Some(true) => Ended::Served,
         Some(false) => Ended::Failed,
-        None => Ended::Aborted,
+        None => {
+            cancel::<S>(&handlers);
+            poll_fn(|cx| drained::<S>(&handlers, cx)).await;
+            Ended::Aborted
+        }
     };
 }
 
-/// Serves `connection`: it runs `handler` for each request, and then drives the rest of the
-/// connection. The close of the server, which `close` gives, starts its shutdown. Gives whether
-/// the connection and each handler ended with no error.
-async fn serve<S, H, F>(mut connection: Http<S>, handler: H, close: &CloseRc<S>) -> bool
+/// Polls `future` to its end. Each poll first runs `close`, which starts the shutdown of the
+/// connection at the close of the server.
+async fn until_close<T>(future: impl Future<Output = T>, close: &mut impl FnMut(&Context<'_>)) -> T {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        close(cx);
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Serves `connection`: it runs `handler` for each request, as [`run`] says, and then drives the
+/// rest of the connection. The close of the server, which `close` gives, starts its shutdown.
+/// Gives whether the connection and each handler ended with no error.
+async fn serve<S, H, F, P, R>(
+    mut connection: Http<S>,
+    (handler, spawn): (H, P),
+    close: &CloseRc<S>,
+    handlers: &HandlersRc<S>,
+) -> bool
 where
     S: Tcp,
     H: Fn(Exchange<S>) -> F,
     F: Future<Output = Result<(), Error>>,
+    P: Fn(F, Token<S>) -> Result<CancelHandle, R>,
+    R: Future<Output = ()>,
 {
     let shared = connection.shared.clone();
     let (mut failed, mut closing) = (false, false);
@@ -736,32 +862,37 @@ where
         }
     };
     loop {
-        let request = {
-            let mut request = pin!(connection.request());
-            poll_fn(|cx| {
-                close(cx);
-                request.as_mut().poll(cx)
-            })
-            .await
-        };
-        match request {
-            Ok(Some(exchange)) => {
-                // The handler runs in this task, and the close of the server reaches it.
-                let mut handled = pin!(handler(exchange));
-                let handled = poll_fn(|cx| {
-                    close(cx);
-                    handled.as_mut().poll(cx)
-                })
-                .await;
-                failed |= handled.is_err();
-            }
+        let exchange = match until_close(connection.request(), &mut close).await {
+            Ok(Some(exchange)) => exchange,
             Ok(None) => break,
             Err(_) => {
                 failed = true;
                 break;
             }
+        };
+        let token = (exchange.head().version() == Version::Http2)
+            .then(|| Token::new(handlers))
+            .flatten();
+        let Some(token) = token else {
+            // An HTTP/1.1 handler runs in this task, and the close of the server reaches it.
+            failed |= until_close(handler(exchange), &mut close).await.is_err();
+            continue;
+        };
+        let place = token.place;
+        match spawn(handler(exchange), token) {
+            // A task that ended already left its place.
+            Ok(task) => S::with(handlers, |handlers| {
+                if let Some(held) = &mut handlers.places[place] {
+                    *held = Some(task);
+                }
+            }),
+            // With no free task, the handler runs here, and the next request comes after it.
+            Err(handling) => until_close(handling, &mut close).await,
         }
     }
+    // The connection takes no more requests: each handler ends, and then the connection releases.
+    until_close(poll_fn(|cx| drained::<S>(handlers, cx)), &mut close).await;
+    failed |= S::with(handlers, |handlers| handlers.failed);
     let closed = connection.close().await;
     !failed && closed.is_ok_and(|closed| closed.result.is_ok())
 }

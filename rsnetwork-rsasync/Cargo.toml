@@ -1,7 +1,7 @@
 [package]
 name = "rsnetwork-rsasync"
 version = "0.1.0-alpha.1"
-description = "The rsasync binding of rsnetwork: HTTP/1.1 clients and servers and TLS streams on the local workers and the movable pool of rsasync."
+description = "The rsasync binding of rsnetwork: HTTP/1.1 and HTTP/2 clients and servers and TLS streams on the local workers and the movable pool of rsasync."
 repository = "https://github.com/loadingalias/rsnetwork"
 edition.workspace = true
 license.workspace = true

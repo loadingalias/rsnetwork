@@ -1,21 +1,24 @@
 //! One connection of the core on one TCP stream of rsasync, local or movable.
 //!
 //! The stream receives into the buffers that the kernel selects from the provided buffers of the
-//! worker, and the connection takes each buffer with no copy. A call keeps one selected receive
-//! while the connection waits for input, and a receive that waits holds no buffer. A call that
-//! ends drops its receive with no cancel, and the next call takes the bytes that came: on io_uring
-//! the receive of a local stream is one multishot receive, and a movable stream keeps the receive
-//! that its task dropped, also on another worker.
+//! worker, and the connection takes each buffer with no copy. The stream keeps one selected
+//! receive, and its waiter, between the polls of the calls (rsasync R424). So a receive that waits
+//! holds no buffer and no borrow of the stream, and a call that ends leaves the receive with the
+//! stream: the next call takes the bytes that came, also on another worker of the movable pool.
 //!
 //! Each output goes into the send queue of the stream (rsasync R419), at once and in stream order.
 //! A driver of rsasync sends the queue, also while no call runs, and the connection learns the
 //! exact prefix that the kernel took from the queue, with no system call. So a write returns when
 //! the queue took its output, and a call waits for the kernel only when the connection has no room.
+//!
+//! A call is a loop of two steps. [`Socket::turn`] calls the connection and moves its bytes, with
+//! no waker, so each handle of a shared connection can take it. [`Socket::ready`] makes one task
+//! wake at the events that the connection waits for: the stream and its send queue keep one waker.
 
 use core::future::poll_fn;
 use core::num::{NonZeroU16, NonZeroUsize};
 use core::pin::{Pin, pin};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 use std::io;
 
 use rsasync::buffer::{Backing, Buffer as _, BufferMut as _};
@@ -23,21 +26,18 @@ use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
 use rsasync::task::{TimerRefused, timer};
 use rsasync::timer::{Refused as Storage, Timer};
 use rsnetwork::drive::{ActionId, Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
+use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Pools, Wait};
 use rsnetwork::time::{Deadline, Instant};
 
 use crate::Clock;
 use crate::tcp::Tcp;
-use crate::tcp::sealed::{Read, Write};
 
 /// The refusal of a wait that no event of the stream or the clock can end.
 const CAPACITY: Error = Error::new(
     Kind::Overload,
     "the connection waits for capacity: drop the views of its received bytes, and call again",
 );
-
-/// The refusal of a call after the close of the stream.
-const CLOSED: Error = Error::new(Kind::Misuse, "the stream closed");
 
 /// The refusal of a call whose output did not go into the send queue before the stream failed.
 const FAILED: Error = Error::new(
@@ -48,9 +48,9 @@ const FAILED: Error = Error::new(
 /// The refusal of an operation when the worker of its driver stopped.
 const ENDED: Error = Error::new(Kind::Cancelled, "the worker of the stream stopped");
 
-/// The turns of one poll of a call that does not wait. Then the call lets the other tasks of the
-/// worker run, and goes on in its next poll.
-const TURNS_PER_POLL: u32 = 32;
+/// The turns of one poll of a call. Then the call lets the other tasks of the worker run, and goes
+/// on in its next poll.
+pub(crate) const TURNS_PER_POLL: u32 = 32;
 
 /// The longest wait of one timer: a deadline after the range of the timers of the worker waits
 /// in steps of this length.
@@ -93,6 +93,8 @@ pub(crate) struct Link {
     pools: Pools,
     /// A received buffer that the connection did not take yet. The next turn gives it first.
     held: Option<Backing>,
+    /// What the receive gave to the task that waited for it. The next turn gives it on.
+    received: Option<Received>,
     /// The offset after the last byte that the send queue took, from its first byte.
     admitted: u64,
     /// The bytes that the kernel took, as the connection knows them.
@@ -108,34 +110,36 @@ pub(crate) struct Link {
 }
 
 /// What a selected receive gave.
+#[derive(Debug)]
 enum Received {
     Region(Backing),
     End,
     /// The stream failed, for example with a reset of the peer.
     Failed,
-    /// The receive did not run: the call gives this error.
-    Refused(Error),
 }
 
-/// The receive direction of one call, which the call asks for one receive at a time, and the
-/// result of the last receive.
-#[derive(Default)]
-struct Receiving {
-    /// The call asks for one receive.
-    ask: bool,
-    /// The receive runs: it was asked, and gave nothing yet.
-    runs: bool,
-    received: Option<Received>,
+/// What a connection waits for: input of the stream (`input`), room in the send queue for an
+/// output of `room` bytes, the kernel to take the byte before the offset `settled`, or `deadline`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Interest {
+    input: bool,
+    room: Option<usize>,
+    settled: Option<u64>,
+    deadline: Option<Deadline>,
 }
 
-/// What one turn of a call gave.
-enum Turn<T> {
-    /// The call gave its value, or `None` after the release.
-    Done(Option<T>),
-    /// Turn again now: bytes moved, or the connection has more work.
-    Now,
-    /// Wait for an event of the stream that the turn registered, or until the deadline.
-    Wait(Option<Deadline>),
+impl shared::Interest for Interest {
+    fn covers(self, other: Self) -> bool {
+        /// Whether a wait for `armed` ends at the end of a wait for `other`, or before it.
+        fn first<T: PartialOrd>(armed: Option<T>, other: Option<T>) -> bool {
+            other.is_none_or(|other| armed.is_some_and(|armed| armed <= other))
+        }
+        let at = |deadline: Deadline| deadline.instant().as_nanos();
+        (self.input || !other.input)
+            && first(self.room, other.room)
+            && first(self.settled, other.settled)
+            && first(self.deadline.map(at), other.deadline.map(at))
+    }
 }
 
 impl<S: Tcp, C: Io> Socket<S, C> {
@@ -185,13 +189,104 @@ impl<S: Tcp, C: Io> Socket<S, C> {
         &mut self,
         mut call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
+        // The value of a call whose output waits for room in the send queue, and the timer.
+        let (mut kept, mut timer) = (None, None);
+        poll_fn(|cx| {
+            for _ in 0..TURNS_PER_POLL {
+                match self.turn(&mut call, &mut kept)? {
+                    Turn::Done(value, _) => return Poll::Ready(Ok(value)),
+                    Turn::Now => {}
+                    Turn::Wait(interest) => {
+                        if !self.ready(cx, interest, &mut timer)? {
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// One turn of a call: it gives the connection what the stream gave, calls `call` with the
+    /// time now, and puts the output into the send queue. It keeps no waker, so each handle of a
+    /// shared connection can take a turn.
+    ///
+    /// A call that gave its value with output that the send queue has no room for keeps the value
+    /// in `kept`, and gives it when the queue took that output: a write returns when rsasync owns
+    /// its bytes. A call that queued no output, such as a read, gives its value at once. Refuses
+    /// as [`until`](Self::until) says.
+    pub(crate) fn turn<T>(
+        &mut self,
+        call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+        kept: &mut Option<T>,
+    ) -> Result<Turn<T, Interest>, Error> {
         let Self {
             connection,
             stream,
             link,
         } = self;
-        let stream = stream.as_mut().ok_or(CLOSED)?;
-        drive(stream, &mut (link, connection), &mut call).await
+        let Some(stream) = stream else {
+            // A shared connection closes its stream after its release, while other handles can
+            // still call: such a call gives what a call after the release gives.
+            return Ok(Turn::Done(call(connection, Clock.now())?, None));
+        };
+        link.turn(stream, connection, (call, kept), Clock.now())
+    }
+
+    /// Makes `cx` wake at each event of `interest`, with `timer` for its deadline. Gives whether
+    /// one of them is ready now: then turn again. The stream and its send queue keep the waker of
+    /// the latest poll, so only one task of a connection calls it. Refuses when the driver
+    /// refuses the receive or has no free timer.
+    pub(crate) fn ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        interest: Interest,
+        timer: &mut Option<(u64, Timer)>,
+    ) -> Result<bool, Error> {
+        let Some(stream) = self.stream.as_mut() else {
+            // The stream closed after the turn: the next turn gives the end of the call.
+            return Ok(true);
+        };
+        if interest.input
+            && let Poll::Ready(received) = stream.poll_recv_selected(cx)
+        {
+            // The result stays with the transport, so a call that ends now takes no bytes with it.
+            self.link.received = Some(match received {
+                Ok(Ok(region)) if region.initialized() == 0 => Received::End,
+                Ok(Ok(region)) => Received::Region(region),
+                Ok(Err(_)) => Received::Failed,
+                // No task polls a local stream on another worker, so its driver ended.
+                Err(refused) if refused.reason() == Reason::Resource => return Err(ENDED),
+                Err(refused) => return Err(refusal(refused.reason())),
+            });
+            return Ok(true);
+        }
+        // The next turn reads the result of the queue, also its error.
+        if interest
+            .room
+            .is_some_and(|len| pin!(stream.room(len)).poll(cx).is_ready())
+            || interest
+                .settled
+                .is_some_and(|end| pin!(stream.settled(end)).poll(cx).is_ready())
+        {
+            return Ok(true);
+        }
+        let Some(deadline) = interest.deadline else {
+            return Ok(false);
+        };
+        let at = deadline.instant().as_nanos();
+        if timer.as_ref().is_none_or(|(armed, _)| *armed != at) {
+            *timer = Some((at, arm(deadline)?));
+        }
+        let fired = timer
+            .as_mut()
+            .is_some_and(|(_, timer)| Pin::new(timer).poll(cx).is_ready());
+        if fired {
+            *timer = None;
+        }
+        Ok(fired)
     }
 
     /// Moves the bytes of the connection until its release: its end, after the kernel took each
@@ -211,20 +306,24 @@ impl<S: Tcp, C: Io> Socket<S, C> {
     /// stream and waits for their ends.
     pub async fn close(mut self) -> Outstanding {
         let outstanding = self.connection.outstanding();
-        if let Some(stream) = self.stream.take() {
-            let closing = self.link.closing(&stream, &self.connection);
+        if let Some((stream, closing)) = self.take() {
             closed(stream, closing).await;
         }
         outstanding
+    }
+
+    /// Takes the stream for its close, with how it closes now, or gives `None` after it.
+    pub(crate) fn take(&mut self) -> Option<(S, Closing)> {
+        let stream = self.stream.take()?;
+        let closing = self.link.closing(&stream, &self.connection);
+        Some((stream, closing))
     }
 }
 
 impl<S: Tcp, C: Io> Drop for Socket<S, C> {
     fn drop(&mut self) {
         // The drop of the stream closes it at its home, with no future.
-        if let Some(stream) = &self.stream {
-            self.link.closing(stream, &self.connection);
-        }
+        let _closing = self.take();
     }
 }
 
@@ -252,139 +351,27 @@ pub(crate) enum Closing {
     Cut,
 }
 
-/// The connection of a call and the state of its transport, which the call reaches in each of
-/// its polls, so that another handle can change the connection between two polls.
-pub(crate) trait Parts<C: Io> {
-    /// Calls `f` with the state of the transport and the connection.
-    fn with<R>(&mut self, f: impl FnOnce(&mut Link, &mut C) -> R) -> R;
-
-    /// Records that the call waits: a handle that changes the connection then wakes `waker`.
-    fn wait(&mut self, waker: &Waker);
-}
-
-impl<C: Io> Parts<C> for (&mut Link, &mut C) {
-    fn with<R>(&mut self, f: impl FnOnce(&mut Link, &mut C) -> R) -> R {
-        f(self.0, self.1)
-    }
-
-    fn wait(&mut self, _: &Waker) {}
-}
-
-/// Calls `call` until it gives a value, on `stream`, as [`Socket::until`] says.
-pub(crate) async fn drive<S: Tcp, C: Io, T>(
-    stream: &mut S,
-    parts: &mut impl Parts<C>,
-    call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
-) -> Result<Option<T>, Error> {
-    let (read, mut write) = stream.split();
-    let (mut read, mut receiving) = (Some(read), Receiving::default());
-    // The receive lives across the polls of the call, so its waker stays with the stream. It
-    // holds the read half while it runs, and gives it back with its result.
-    let mut receiver = pin!(idle(receive::<S::Read<'_>>));
-    let mut wake: Option<(u64, Timer)> = None;
-    // The value of a call whose output waits for room in the send queue.
-    let mut kept = None;
-    poll_fn(|cx| {
-        let mut turns = 0;
-        loop {
-            poll_receive(receiver.as_mut(), (&mut read, &mut receiving), cx);
-            let turn = parts.with(|link, connection| {
-                link.turn(
-                    &mut write,
-                    &mut receiving,
-                    connection,
-                    cx,
-                    (call, &mut kept),
-                    Clock.now(),
-                )
-            });
-            // The turn gave the connection each result of the receive, so a call that ends here
-            // takes no received bytes with it. A receive that still runs stays with the stream,
-            // and the next call takes it over. A poll of it now could end it on its home worker,
-            // and its region would drop with this call.
-            let wait = match turn? {
-                Turn::Done(value) => return Poll::Ready(Ok(value)),
-                Turn::Now => None,
-                Turn::Wait(deadline) => Some(deadline),
-            };
-            // A receive that the turn asked for starts now. A result that came goes to the
-            // connection in the next turn, before the call can wait or end.
-            if receiving.ask {
-                receiving.ask = false;
-                let read = read.take().expect("no receive runs: the call holds the read half");
-                receiver.set(Some(receive(read)));
-            }
-            poll_receive(receiver.as_mut(), (&mut read, &mut receiving), cx);
-            if receiving.received.is_some() {
-                continue;
-            }
-            let Some(deadline) = wait else {
-                turns += 1;
-                if turns < TURNS_PER_POLL {
-                    continue;
-                }
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            };
-            if let Some(deadline) = deadline {
-                let at = deadline.instant().as_nanos();
-                if wake.as_ref().is_none_or(|(armed, _)| *armed != at) {
-                    wake = Some((at, arm(deadline)?));
-                }
-                if wake
-                    .as_mut()
-                    .is_some_and(|(_, timer)| Pin::new(timer).poll(cx).is_ready())
-                {
-                    wake = None;
-                    continue;
-                }
-            }
-            parts.wait(cx.waker());
-            return Poll::Pending;
+/// Whether `deadline` came: else `cx` wakes at it, through `timer`. Refuses as [`arm`] does.
+pub(crate) fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: &mut Option<Timer>) -> Result<bool, Error> {
+    // A timer after the range of the timers of the worker fires early, so each fire looks at the
+    // clock, and arms again.
+    loop {
+        if Clock.now().as_nanos() >= deadline.instant().as_nanos() {
+            return Ok(true);
         }
-    })
-    .await
-}
-
-/// One selected receive of `read`, which gives the read half back with what it received.
-async fn receive<R: Read>(mut read: R) -> (R, Received) {
-    let received = match read.recv_selected() {
-        Ok(receive) => match receive.await {
-            Some(Ok(region)) if region.initialized() == 0 => Received::End,
-            Some(Ok(region)) => Received::Region(region),
-            Some(Err(_)) => Received::Failed,
-            None => Received::Refused(ENDED),
-        },
-        Err(refused) => Received::Refused(refusal(refused.reason())),
-    };
-    (read, received)
-}
-
-/// No receive yet, of the type of the receives of `start`.
-const fn idle<R, F>(_start: fn(R) -> F) -> Option<F> {
-    None
-}
-
-/// Polls the receive that runs in `receiver`. When it ended, its read half goes back to `read`,
-/// and its result to `receiving`.
-fn poll_receive<R, F: Future<Output = (R, Received)>>(
-    mut receiver: Pin<&mut Option<F>>,
-    (read, receiving): (&mut Option<R>, &mut Receiving),
-    cx: &mut Context<'_>,
-) {
-    let Some(receive) = receiver.as_mut().as_pin_mut() else {
-        return;
-    };
-    if let Poll::Ready((half, received)) = receive.poll(cx) {
-        receiver.set(None);
-        *read = Some(half);
-        receiving.runs = false;
-        receiving.received = Some(received);
+        let armed = match timer {
+            Some(timer) => timer,
+            None => timer.insert(arm(deadline)?),
+        };
+        if Pin::new(armed).poll(cx).is_pending() {
+            return Ok(false);
+        }
+        *timer = None;
     }
 }
 
 /// A timer of the worker of this thread at `deadline`, or at the end of the range of its timers.
-pub(crate) fn arm(deadline: Deadline) -> Result<Timer, Error> {
+fn arm(deadline: Deadline) -> Result<Timer, Error> {
     match timer(deadline) {
         Ok(timer) => Ok(timer),
         Err(TimerRefused::Storage(Storage::Range)) => {
@@ -458,6 +445,7 @@ impl Link {
             endpoint,
             pools,
             held: None,
+            received: None,
             admitted: 0,
             accepted: 0,
             full: None,
@@ -467,31 +455,23 @@ impl Link {
         })
     }
 
-    /// One turn of a call: it gives the connection what the stream gave, calls `call`, puts the
-    /// output into the send queue, and, when nothing moved, registers `cx` for each event that
-    /// the connection waits for.
-    ///
-    /// A call that gave its value with output that the send queue has no room for keeps the value
-    /// in `kept`, and gives it when the queue took that output: a write returns when rsasync owns
-    /// its bytes. A call that queued no output, such as a read, gives its value at once.
-    fn turn<C: Io, T>(
+    /// One turn of a call on `stream`, as [`Socket::turn`] says.
+    fn turn<S: Tcp, C: Io, T>(
         &mut self,
-        stream: &mut impl Write,
-        receiving: &mut Receiving,
+        stream: &mut S,
         connection: &mut C,
-        cx: &mut Context<'_>,
         (call, kept): (
             &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
             &mut Option<T>,
         ),
         now: Instant,
-    ) -> Result<Turn<T>, Error> {
+    ) -> Result<Turn<T, Interest>, Error> {
         let mut moved = self.progress(stream, connection);
         if let Some(region) = self.held.take() {
             self.give(connection, region);
             moved |= self.held.is_none();
         }
-        if let Some(received) = receiving.received.take() {
+        if let Some(received) = self.received.take() {
             moved = true;
             match received {
                 Received::Region(region) => self.give(connection, region),
@@ -500,7 +480,6 @@ impl Link {
                     connection.end_input();
                 }
                 Received::Failed => self.fail(connection),
-                Received::Refused(error) => return Err(error),
             }
         }
         // A value that waited gives no second call: the connection drives with no call, for
@@ -519,7 +498,7 @@ impl Link {
         self.send(stream, connection)?;
         if let Some((value, owes)) = given {
             if !owes || self.in_queue(connection) {
-                return Ok(Turn::Done(Some(value)));
+                return Ok(Turn::Done(Some(value), self.interest(connection)));
             }
             // The output of the call cannot go: the call gives the failure, not its value.
             if self.failed {
@@ -529,55 +508,44 @@ impl Link {
         } else {
             moved |= self.linger(stream, connection);
             if connection.release().is_some() {
-                return Ok(Turn::Done(call(connection, now)?));
+                return Ok(Turn::Done(call(connection, now)?, None));
             }
         }
         if moved || self.held.is_some() {
             return Ok(Turn::Now);
         }
+        match self.interest(connection) {
+            None => Ok(Turn::Now),
+            Some(Interest {
+                input: false,
+                room: None,
+                settled: None,
+                deadline: None,
+            }) => Err(CAPACITY),
+            Some(interest) => Ok(Turn::Wait(interest)),
+        }
+    }
+
+    /// What `connection` waits for, or `None` when it has work now.
+    fn interest<C: Io>(&self, connection: &C) -> Option<Interest> {
         let deadline = match connection.wait() {
-            Wait::Now => return Ok(Turn::Now),
+            Wait::Now => return None,
             Wait::Until { deadline, .. } => deadline,
             Wait::Linger { deadline } => Some(deadline),
             Wait::Ended(_) => None,
         };
-        // Each event that the connection waits for registers `cx`. One that is ready now moves.
-        let mut waits = false;
-        if self.wants_input(connection) {
-            // The call starts the receive after the turn.
-            if !core::mem::replace(&mut receiving.runs, true) {
-                receiving.ask = true;
-            }
-            waits = true;
-        }
-        if let Some(len) = self.full {
-            match pin!(stream.room(len)).poll(cx) {
-                Poll::Ready(result) => {
-                    self.full = None;
-                    if result.is_err() {
-                        self.fail(connection);
-                    }
-                    return Ok(Turn::Now);
-                }
-                Poll::Pending => waits = true,
-            }
-        }
-        if self.accepted < self.admitted {
+        Some(Interest {
+            input: self.wants_input(connection),
+            room: self.full,
             // The next byte that the kernel takes moves the connection.
-            if pin!(stream.settled(self.accepted + 1)).poll(cx).is_ready() {
-                return Ok(Turn::Now);
-            }
-            waits = true;
-        }
-        if !waits && deadline.is_none() {
-            return Err(CAPACITY);
-        }
-        Ok(Turn::Wait(deadline))
+            settled: (self.accepted < self.admitted).then(|| self.accepted + 1),
+            deadline,
+        })
     }
 
     /// Gives the connection the bytes that the kernel took since the last turn, with no system
     /// call. A failed write direction resets the connection. Gives whether the connection moved.
-    fn progress<C: Io>(&mut self, stream: &impl Write, connection: &mut C) -> bool {
+    fn progress<S: Tcp, C: Io>(&mut self, stream: &S, connection: &mut C) -> bool {
         if self.failed || self.accepted == self.admitted {
             return false;
         }
@@ -601,7 +569,7 @@ impl Link {
 
     /// Puts each output of the connection into the send queue, in stream order, until the queue
     /// has no room. Refuses when the stream has another home.
-    fn send<C: Io>(&mut self, stream: &mut impl Write, connection: &mut C) -> Result<(), Error> {
+    fn send<S: Tcp, C: Io>(&mut self, stream: &mut S, connection: &mut C) -> Result<(), Error> {
         if self.failed {
             return Ok(());
         }
@@ -644,7 +612,7 @@ impl Link {
 
     /// At the linger of the connection, after the kernel took each output, shuts down the write
     /// side one time, so the peer reads the end of the stream. Gives whether it did.
-    fn linger<C: Io>(&mut self, stream: &mut impl Write, connection: &C) -> bool {
+    fn linger<S: Tcp, C: Io>(&mut self, stream: &mut S, connection: &C) -> bool {
         if self.failed
             || self.shut
             || self.accepted < self.admitted

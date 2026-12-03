@@ -1,8 +1,8 @@
 # Run the engines on rsasync
 
-The package `rsnetwork-rsasync` runs the HTTP/1.1 client, the HTTP/1.1 server, and the TLS stream
-of rsnetwork on an rsasync runtime, in both of its modes. Its servers also mount an `http`-typed
-handler or a Tower service.
+The package `rsnetwork-rsasync` runs the HTTP/1.1 and HTTP/2 clients, the server of both
+versions, and the TLS stream of rsnetwork on an rsasync runtime, in both of its modes. Its servers
+also mount an `http`-typed handler or a Tower service.
 
 - **Local workers** (thread-per-core): each connection lives on the worker that accepted or
   connected it, for its whole life. Its calls and its handler futures stay on that worker, so a
@@ -19,7 +19,9 @@ repository. It has items only on Linux and macOS, on x86_64 and aarch64. Both mo
 evidence on Linux on x86_64 with io_uring, and the local mode also on aarch64 with io_uring. On
 macOS, both modes have run evidence on aarch64 with kqueue: the tests of the package pass there.
 macOS on x86_64 has no run evidence. The HTTP/1.1 conformance suite runs through the binding on a
-local stream, and on a movable stream in a movable task. HTTP/2 on this binding is not built yet.
+local stream, and on a movable stream in a movable task. HTTP/2 has run evidence in both modes on
+macOS on aarch64 with kqueue, over TCP with prior knowledge and over TLS with ALPN `h2`. HTTP/2 on
+Linux has no run evidence yet.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
@@ -90,13 +92,15 @@ new connections at a higher load is not measured.
   When one worker cannot, for example with `NonZeroUsize::MAX`, `serve` refuses with
   `GroupError::Allocation`, and no connection was accepted.
 - For each accepted stream, `make` gives a server of the core, made with `Clock.domain()`.
-- `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, in
-  the task of the connection on its worker. Each worker has its own copy of `make` and of
-  `handler`.
+- `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, on
+  the worker of the connection. Each worker has its own copy of `make` and of `handler`. On
+  HTTP/1.1, the handler runs in the task of its connection, one request at a time. On HTTP/2, each
+  request gets a handler task of its own: see [HTTP/2](#http2-streams-in-tasks-of-their-own).
 - `server.close(deadline)` stops the accepts. Each connection drains with `deadline`, and then the
-  close joins each task. At `deadline`, each connection that did not end drops with its handler,
-  so it resets. It gives a `server::Report` with `topology`, `accepted`, `refused`, `failed`, and
-  `aborted`.
+  close joins each task, also each handler task. At `deadline`, each connection that did not end
+  drops with its HTTP/1.1 handler, so it resets, and the close cancels each HTTP/2 handler task
+  and waits for its end. It gives a `server::Report` with `topology`, `accepted`, `refused`,
+  `failed`, and `aborted`.
 - A server that drops before its close cancels each of its tasks, and each connection resets. A
   close whose future drops before it returns does the same. A handler that waits for another
   future drops then too, with its resources.
@@ -122,13 +126,102 @@ workers. `server.topology()` gives `Topology::Pool`, and the report of the close
   refuses them, for example with `NonZeroUsize::MAX`, the listener closes, and `serve` refuses
   with `Kind::Overload`.
 - `make` runs in the accept task: it must be `Send`. `handler` must be `Clone + Send`, and its
-  future must be `Send`. Each connection has its own copy of `handler`, and the handler of each
-  request runs in the task of its connection.
+  future must be `Send`. Each connection has its own copy of `handler`. The handler of each
+  HTTP/1.1 request runs in the task of its connection, and the handler of each HTTP/2 request in
+  a movable task of its own.
 - `server.close(deadline)`, a drop of the server, and a drop of the close future have the rules of
   the local server.
 
 The tests of `rsnetwork-rsasync/tests/send.rs` and `mount.rs` serve requests on two movable
 workers in this way.
+
+## HTTP/2: streams in tasks of their own
+
+A server of the core that takes HTTP/2 serves it on this binding with no other call: over TLS when
+ALPN selects `h2`, and over TCP with `server::Cleartext::Http2`. `client::Http2<S>` is one HTTP/2
+client connection, which many tasks share. Each clone is one more handle of the same connection,
+and `send` gives a `client::Exchange<S>` for each request. On a local stream the handles stay on
+the worker of the stream. On a movable stream each handle is `Send`.
+
+This example sends two requests on one connection from two movable tasks, against a server that
+serves HTTP/2 over TCP with prior knowledge:
+
+```rust
+use core::time::Duration;
+
+use rsasync::driver::TcpOptions;
+use rsasync::movable::TcpStream;
+use rsasync::task::{Outcome, spawn_movable};
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::WriteLoan;
+use rsnetwork::client::{self, Request};
+use rsnetwork::value::{Authority, Method, Target};
+use rsnetwork_rsasync::Clock;
+
+let core = client::Http2::plain(limits, Clock.domain(), &budget)?;
+let stream = TcpStream::connect(address, TcpOptions::default())?.await??;
+let client = rsnetwork_rsasync::client::Http2::new(core, stream, pools)?;
+let mut tasks = Vec::new();
+for target in [&b"/a"[..], b"/b"] {
+    let client = client.clone();
+    let task = spawn_movable(async move {
+        let request = Request {
+            method: Method::GET,
+            target: Target::new(target)?,
+            authority: Authority::new(b"127.0.0.1")?,
+            fields: &[],
+            length: Some(0),
+        };
+        let mut exchange = client.send(&request, Clock.deadline(Duration::from_secs(5))).await?;
+        let head = exchange.response().await?;
+        let mut region = WriteLoan::new(Vec::with_capacity(64));
+        let collected = exchange.collect(&mut region).await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((head.status().code(), collected, region.into_inner()))
+    });
+    tasks.push(task.map_err(|refused| refused.reason().to_string())?);
+}
+for task in tasks {
+    let Outcome::Completed(done) = task.join().await else {
+        return Err("a task ended with no result".into());
+    };
+    let (status, collected, body) = done?;
+    assert_eq!(status, 200);
+    assert!(matches!(collected, Collect::Complete(None)));
+    assert_eq!(body, b"hello");
+}
+client.close().await?;
+```
+
+Here, `limits` is a `client::Limits`, `budget` a `capacity::Budget`, and `pools` a `host::Pools`,
+as for each connection of the binding.
+
+- **Drive.** The connection has no task of its own. The handle that awaits drives the connection
+  for each stream: it waits for the receive and the send queue of the stream. After each turn,
+  only the handles whose streams changed wake. Thus a stalled body holds back only its own stream.
+- **Send.** Each handle puts its own output into the send queue of the stream, in its own call. It
+  does not wait for the handle that drives.
+- **Idle.** Only an awaited call drives the connection. While no exchange awaits, await
+  `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
+  of the server and reads a GOAWAY. `drive` gives the end of the connection.
+- **Places.** At the stream limit, `send` waits until a stream frees its place, until the deadline
+  of its request. The calls that wait take the places in their order.
+- **Deadline.** The deadline of a request ends only its stream, also when no call of that stream
+  runs. Over TLS, a `send` before the handshake completed holds the request until the handshake.
+  When the deadline comes first, `send` gives `Kind::Deadline`, and its stream leaves the
+  connection.
+- **Close.** `close()` ends each exchange in flight, sends GOAWAY, and over TLS `close_notify`.
+  Then it closes the stream. A connection whose last handle drops before its close resets.
+
+On a server, each HTTP/2 request gets a handler task of its own in the mode of its connection: a
+task of the worker of a local connection, or a movable task. So the requests of one connection run
+at the same time, and on the movable pool on several workers. A connection runs at most
+`SETTINGS_MAX_CONCURRENT_STREAMS` handlers, because a stream keeps its place until its exchange
+drops. When the runtime has no free task, the handler runs in the task of its connection, and the
+connection takes its next request after it.
+
+The tests of `rsnetwork-rsasync/tests/http2.rs` run each of these rules in both modes. One case
+of `movable.rs` moves the task that drives a connection to another worker, and each stream
+completes.
 
 ## Mount an HTTP-typed handler or a Tower service
 
@@ -155,8 +248,8 @@ mount of each server, and ends a request body with a reset.
 
 ## The calls
 
-`client::Http1<S>`, `server::Http<S>`, and `tls::Stream<S>` each bind one connection of the core
-to one TCP stream `S`, with `new(connection, stream, pools)`. `new` takes the mode from the stream,
+`client::Http1<S>`, `client::Http2<S>`, `server::Http<S>`, and `tls::Stream<S>` each bind one
+connection of the core to one TCP stream `S`, with `new(connection, stream, pools)`. `new` takes the mode from the stream,
 so a call site names no mode. `Socket<S, C>` drives a connection of your own engine in the same
 way. `new` sets `TCP_NODELAY`, reads the two addresses of the stream, and gives the stream a send
 queue. It refuses with the `io::Error` of the stream, and with these:
@@ -197,6 +290,11 @@ So:
   `send`, also when the server never answers.
 - After the last write, the driver goes on to send each byte while the runtime runs, also when
   your code makes no more call on the connection.
+- On HTTP/2, the connection holds one body chunk for each stream until the turn of that stream
+  and the window of the peer. A write returns when the connection took its chunk and the send
+  queue took each frame that the connection queued. The next write of the stream waits for the
+  chunk. Each call of a handle of the connection moves the chunks that wait into the send queue,
+  so a connection with a chunk that waits needs a call that awaits.
 - The connection learns the exact prefix that the kernel took, with no system call. Over TLS, it
   counts the plaintext of complete records only.
 - A write after the transport failed refuses with `Kind::Partial`. A TLS close that meets a reset

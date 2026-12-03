@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::{GroupError, Handle, WorkerId};
-use rsasync::task::{CancelHandle, JoinHandle, Outcome as TaskOutcome, spawn_local};
+use rsasync::task::{CancelHandle, JoinHandle, Outcome as TaskOutcome, SpawnRefused, spawn_local};
 use rsnetwork::drive::Error;
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
@@ -70,11 +70,17 @@ pub enum Placement {
 
 /// A server on the local workers of a runtime. Each worker takes its connections, from its own
 /// listener or from the acceptor ([`Placement`]), drives each one in a task of its own, and runs
-/// the handler once for each request in that task. So a connection, and each future of its
-/// handler, stays on one worker, and a handler can hold `!Send` state.
+/// the handler once for each request. So a connection, and each future of its handler, stays on
+/// one worker, and a handler can hold `!Send` state.
 ///
-/// The server owns each task that it spawns: the accept task of each worker, the acceptor, and one
-/// task for each connection, at most `connections_max` at a time on each worker.
+/// On HTTP/1.1, the handler runs in the task of its connection, one request at a time. On HTTP/2,
+/// each request gets a handler task of its own on the worker of its connection, at most
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` for each connection. When the worker has no free task, the
+/// handler runs in the task of its connection, which takes its next request after it.
+///
+/// The server owns each task that it spawns: the accept task of each worker, the acceptor, one
+/// task for each connection, at most `connections_max` at a time on each worker, and the handler
+/// tasks of each connection.
 /// [`close`](Self::close) stops the accepts, drains each connection, and joins each task. A
 /// server that drops before its close cancels each task, and each connection resets.
 #[derive(Debug)]
@@ -500,7 +506,13 @@ where
                 else {
                     continue;
                 };
-                if let Ok(task) = spawn_local(server::run(connection, handler.clone(), ending)) {
+                // The handler of each HTTP/2 request is a task of this worker.
+                let spawn = |handler, token| {
+                    spawn_local(server::handle(handler, token))
+                        .map(|task| task.cancel_handle())
+                        .map_err(SpawnRefused::into_future)
+                };
+                if let Ok(task) = spawn_local(server::run(connection, handler.clone(), spawn, ending)) {
                     tally.started(place, task.cancel_handle());
                 }
             }

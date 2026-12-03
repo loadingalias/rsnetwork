@@ -15,7 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 use rsasync::movable::{TcpListener, TcpStream};
-use rsasync::task::{JoinHandle, Outcome as TaskOutcome, Reason, spawn_movable};
+use rsasync::task::{JoinHandle, Outcome as TaskOutcome, Reason, SpawnRefused, spawn_movable};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
@@ -24,12 +24,18 @@ use rsnetwork::time::Deadline;
 use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topology};
 
 /// A server on the movable pool of a runtime: one listener and one accept task, which serves each
-/// connection in a movable task of its own, and runs the handler once for each request in that
-/// task. Each idle worker of the pool can take a task, so the connections spread over the
-/// workers, and a connection and its handler can move between them.
+/// connection in a movable task of its own, and runs the handler once for each request. Each idle
+/// worker of the pool can take a task, so the connections spread over the workers, and a
+/// connection and its handlers can move between them.
 ///
-/// The server owns each task that it spawns: its accept task, and one task for each connection, at
-/// most `connections_max` at a time. [`close`](Self::close) stops the accepts, drains each
+/// On HTTP/1.1, the handler runs in the task of its connection, one request at a time. On HTTP/2,
+/// each request gets a movable handler task of its own, at most `SETTINGS_MAX_CONCURRENT_STREAMS`
+/// for each connection, so the requests of one connection run on several workers at one time.
+/// When the pool has no free task, the handler runs in the task of its connection, which takes
+/// its next request after it.
+///
+/// The server owns each task that it spawns: its accept task, one task for each connection, at
+/// most `connections_max` at a time, and the handler tasks of each connection. [`close`](Self::close) stops the accepts, drains each
 /// connection, and joins each task. A server that drops before its close cancels each task, and
 /// each connection resets.
 #[derive(Debug)]
@@ -263,7 +269,13 @@ where
                 else {
                     continue;
                 };
-                if let Ok(task) = spawn_movable(server::run(connection, handler.clone(), ending)) {
+                // The handler of each HTTP/2 request is a movable task of its own.
+                let spawn = |handler, token| {
+                    spawn_movable(server::handle(handler, token))
+                        .map(|task| task.cancel_handle())
+                        .map_err(SpawnRefused::into_future)
+                };
+                if let Ok(task) = spawn_movable(server::run(connection, handler.clone(), spawn, ending)) {
                     tally.started(place, task.cancel_handle());
                 }
             }

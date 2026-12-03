@@ -1,0 +1,935 @@
+//! HTTP/2 on the rsasync binding (N209): the streams of one connection in tasks of their own, on
+//! the local workers and on the movable pool. Each handle puts its output into the send queue of
+//! the stream in its own call, and the close of a server joins each handler task. The N103 and
+//! N104 cases whose result depends on the stream, the timer, or the tasks, and the N203 floods.
+// Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
+// outside `tests/` of the workspace root only under `cfg(test)`.
+#![cfg(test)]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+// The proxy of the support resets a connection with `SO_LINGER` 0.
+#![feature(tcp_linger)]
+
+#[expect(
+    dead_code,
+    reason = "the HTTP/2 cases use only the HTTP/2 helpers and the runtimes of the support"
+)]
+#[macro_use]
+mod support;
+
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use std::io::{Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Instant;
+
+use rsnetwork::body::{Collect, Outcome, Part, Read};
+use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
+use rsnetwork::client::{Operation, Request};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::server::{Closed, Delivery};
+use rsnetwork::value::{Method, Target};
+use rsnetwork_rsasync::server::{Exchange, Report};
+use rsnetwork_rsasync::{Clock, Tcp, client};
+use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, join, ok, once, region, within};
+
+/// The deadline of the exchanges whose peer stops.
+const DEADLINE: Duration = Duration::from_millis(300);
+
+/// The connections of each server of the cases.
+const CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+
+/// A request with no body for `target`.
+fn request(target: &'static [u8]) -> Request<'static> {
+    Request {
+        target: Target::new(target).unwrap(),
+        ..get()
+    }
+}
+
+/// Collects the body of `exchange`: whether it is complete with no trailers, and its bytes.
+async fn collect<S: Tcp>(exchange: &mut client::Exchange<S>) -> (bool, Vec<u8>) {
+    let mut region = WriteLoan::new(Vec::with_capacity(64));
+    let collected = within(exchange.collect(&mut region)).await.unwrap();
+    (matches!(collected, Collect::Complete(None)), region.filled().to_vec())
+}
+
+/// One HTTP/2 frame.
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    [&length[1..], &[kind, flags], &stream.to_be_bytes(), payload].concat()
+}
+
+/// The whole frames of `bytes`: the type, the flags, the stream, and the payload of each.
+fn frames(mut bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while let Some((&[high, middle, low, kind, flags, a, b, c, d], rest)) = bytes.split_first_chunk::<9>()
+        && let Some((payload, rest)) =
+            rest.split_at_checked(usize::from(high) << 16 | usize::from(middle) << 8 | usize::from(low))
+    {
+        frames.push((kind, flags, u32::from_be_bytes([a, b, c, d]), payload.to_vec()));
+        bytes = rest;
+    }
+    frames
+}
+
+/// The payload of the DATA frames of each stream of `bytes`, the frames of a client after its
+/// preface, in the order of the first frame of each stream.
+fn bodies(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut bodies: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (_, _, stream, payload) in frames(bytes).into_iter().filter(|&(kind, ..)| kind == 0) {
+        match bodies.iter_mut().find(|(known, _)| *known == stream) {
+            Some((_, body)) => body.extend_from_slice(&payload),
+            None => bodies.push((stream, payload)),
+        }
+    }
+    bodies.into_iter().map(|(_, body)| body).collect()
+}
+
+/// The connection preface of a client, with an empty SETTINGS frame.
+fn preface() -> Vec<u8> {
+    [&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], &frame(0x4, 0, 0, b"")].concat()
+}
+
+/// A raw HTTP/2 client: the connection preface, and then `frames`. A second thread reads each
+/// byte of the server until the end of its stream, and gives them.
+fn raw(address: core::net::SocketAddr, frames: Vec<u8>) -> thread::JoinHandle<Vec<u8>> {
+    let socket = TcpStream::connect(address).unwrap();
+    // The timeout is set before the first byte goes out: macOS refuses the call on a socket that
+    // the server closed.
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut reader = socket.try_clone().unwrap();
+    let reading = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        drop(reader.read_to_end(&mut bytes));
+        bytes
+    });
+    thread::spawn(move || {
+        let mut socket = socket;
+        // The server can end the connection before the last frame, so a write can fail.
+        drop(socket.write_all(&[preface(), frames].concat()));
+        drop(socket.shutdown(Shutdown::Write));
+        reading.join().unwrap()
+    })
+}
+
+/// The header block of RFC 7541, C.3.1: a GET of `/` at `www.example.com`.
+const C31: &[u8] = b"\x82\x86\x84\x41\x0fwww.example.com";
+
+/// The stream limit of the servers of the cases.
+const STREAMS: usize = support::H2.settings.max_concurrent_streams as usize;
+
+/// The connections that `report` counts: accepted, refused, failed, and aborted.
+fn counts(report: Report) -> (u64, u64, u64, u64) {
+    (report.accepted, report.refused, report.failed, report.aborted)
+}
+
+each_mode! {
+    #[test]
+    fn two_tasks_share_one_connection_and_a_stalled_body_holds_back_only_its_own_stream() {
+        for transport in [Transport::Plain, Transport::Tls] {
+            let runtime = mode::runtime();
+            let release = Count::new();
+            let handler = {
+                let release = Arc::clone(&release);
+                move |mut exchange: Exchange<mode::Tcp>| {
+                    let release = Arc::clone(&release);
+                    async move {
+                        if exchange.head().target().as_bytes() == b"/slow" {
+                            exchange.respond(&ok(Some(8))).await?;
+                            exchange.write(&Lease::from(&b"slow"[..])).await?;
+                            release.reach(1).await;
+                            exchange.write(&Lease::from(&b"rest"[..])).await?;
+                        } else {
+                            exchange.respond(&ok(Some(5))).await?;
+                            exchange.write(&Lease::from(&b"quick"[..])).await?;
+                        }
+                        exchange.finish().await
+                    }
+                }
+            };
+            let make = move || Ok(support::core_h2_server(transport));
+            let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+            let address = server.local_addr();
+            mode::on(&runtime, async move {
+                let client = mode::h2_client(transport, address).await;
+                let read = Count::new();
+                let slow = mode::spawn({
+                    let (client, read) = (client.clone(), Arc::clone(&read));
+                    async move {
+                        let mut exchange = client
+                            .send(&request(b"/slow"), Clock.deadline(PATIENCE))
+                            .await
+                            .unwrap();
+                        exchange.response().await.unwrap();
+                        let mut region = WriteLoan::new(Vec::with_capacity(64));
+                        while region.filled().len() < 4 {
+                            assert!(matches!(exchange.read_into(&mut region).await.unwrap(), Read::Bytes(_)));
+                        }
+                        read.raise();
+                        // This read waits: the rest comes after the other stream completed.
+                        let collected = exchange.collect(&mut region).await.unwrap();
+                        (
+                            matches!(collected, Collect::Complete(None)),
+                            region.filled().to_vec(),
+                        )
+                    }
+                });
+                within(read.reach(1)).await;
+                // The handler of the slow stream waits for the release, so the quick stream
+                // completes while the slow one is in flight.
+                let mut quick = within(client.send(&request(b"/quick"), Clock.deadline(PATIENCE)))
+                    .await
+                    .unwrap();
+                within(quick.response()).await.unwrap();
+                assert_eq!(collect(&mut quick).await, (true, b"quick".to_vec()), "{transport:?}");
+                release.raise();
+                assert_eq!(
+                    within(join(slow)).await,
+                    (true, b"slowrest".to_vec()),
+                    "{transport:?}"
+                );
+                drop(quick);
+                within(client.close()).await.unwrap();
+                let report = within(server.close(Clock.deadline(PATIENCE))).await;
+                assert_eq!(counts(report), (1, 0, 0, 0), "{transport:?}");
+            });
+            assert!(
+                !runtime.shutdown().expired(),
+                "each operation ended in the grace period"
+            );
+        }
+    }
+
+    #[test]
+    fn a_close_of_the_server_drains_accepted_streams_refuses_new_ones_and_joins_each_handler_task() {
+        let runtime = mode::runtime();
+        let (started, proceed) = (Count::new(), Count::new());
+        // Each handler holds a copy until it ends.
+        let alive = Arc::new(());
+        let handler = {
+            let (started, proceed, alive) = (Arc::clone(&started), Arc::clone(&proceed), Arc::clone(&alive));
+            move |mut exchange: Exchange<mode::Tcp>| {
+                let (started, proceed, alive) = (Arc::clone(&started), Arc::clone(&proceed), Arc::clone(&alive));
+                async move {
+                    let _alive = alive;
+                    if exchange.head().target().as_bytes() != b"/late" {
+                        started.raise();
+                        proceed.reach(1).await;
+                    }
+                    exchange.respond(&ok(Some(2))).await?;
+                    exchange.write(&Lease::from(&b"ok"[..])).await?;
+                    exchange.finish().await
+                }
+            }
+        };
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+        let address = server.local_addr();
+        mode::on(&runtime, async move {
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let exchanges = [&b"/a"[..], b"/b"].map(|target| {
+                let client = client.clone();
+                mode::spawn(async move {
+                    let mut exchange = client
+                        .send(&request(target), Clock.deadline(PATIENCE))
+                        .await
+                        .unwrap();
+                    exchange.response().await.unwrap();
+                    collect(&mut exchange).await
+                })
+            });
+            within(started.reach(2)).await;
+            // The close waits for the two handlers.
+            let mut closing = pin!(server.close(Clock.deadline(Duration::from_secs(5))));
+            assert!(
+                once(closing.as_mut()).await.is_none(),
+                "the close waits for its tasks"
+            );
+            // A new request after the GOAWAY refuses: at the client when the GOAWAY arrived, else
+            // at the server, which the client learns as a request that the server did not process.
+            // The connection learns of the close one task step after its call, so a request that
+            // comes before that completes, and a later one refuses.
+            let refused = loop {
+                let mut exchange = match within(client.send(&request(b"/late"), Clock.deadline(PATIENCE))).await {
+                    Ok(exchange) => exchange,
+                    Err(error) => break error,
+                };
+                match within(exchange.response()).await {
+                    Ok(_) => assert_eq!(collect(&mut exchange).await, (true, b"ok".to_vec())),
+                    Err(error) => break error,
+                }
+            };
+            assert!(matches!(refused.kind(), Kind::Misuse | Kind::Overload), "{refused:?}");
+            proceed.raise();
+            for exchange in exchanges {
+                assert_eq!(within(join(exchange)).await, (true, b"ok".to_vec()));
+            }
+            let report = within(closing).await;
+            assert_eq!(Arc::strong_count(&alive), 1, "the close joined each handler task");
+            assert_eq!(counts(report), (1, 0, 0, 0));
+        });
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn a_close_at_its_deadline_cancels_and_joins_each_handler_task_before_it_returns() {
+        let runtime = mode::runtime();
+        let started = Count::new();
+        // The handler holds a copy and its exchange, and waits with no end.
+        let alive = Arc::new(());
+        let handler = {
+            let (started, alive) = (Arc::clone(&started), Arc::clone(&alive));
+            move |exchange: Exchange<mode::Tcp>| {
+                let (started, alive) = (Arc::clone(&started), Arc::clone(&alive));
+                async move {
+                    let _held = (alive, exchange);
+                    started.raise();
+                    core::future::pending::<Result<(), Error>>().await
+                }
+            }
+        };
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+        let address = server.local_addr();
+        mode::on(&runtime, async move {
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let waiting = mode::spawn({
+                let client = client.clone();
+                async move {
+                    let mut exchange = client.send(&request(b"/"), Clock.deadline(PATIENCE)).await?;
+                    exchange.response().await.map(drop)
+                }
+            });
+            within(started.reach(1)).await;
+            let report = within(server.close(Clock.deadline(Duration::from_millis(50)))).await;
+            assert_eq!(
+                Arc::strong_count(&alive),
+                1,
+                "the close joined the handler that it cancelled"
+            );
+            assert_eq!(counts(report), (1, 0, 0, 1));
+            assert!(within(join(waiting)).await.is_err(), "the response did not come");
+        });
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn on_a_shared_connection_a_write_that_waits_for_the_send_queue_returns_in_a_task_that_does_not_drive() {
+        // The regions of the body are more than the kernel takes while the peer reads nothing, so
+        // a write meets a send queue with no room. Each region is one small frame.
+        const REGIONS: usize = 4096;
+        const SIZE: usize = 1024;
+        const PREFACE: usize = 24;
+        // The peer gives each stream and the connection the largest window, so only the send
+        // queue holds a write back. It reads nothing until the writes stopped, and then the body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stopped, resume) = mpsc::channel::<()>();
+        let read = Count::new();
+        let all = Arc::clone(&read);
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(PATIENCE)).unwrap();
+            let window = 0x7fff_ffff_u32;
+            let settings = [&[0, 4][..], &window.to_be_bytes()].concat();
+            let update = (window - 65_535).to_be_bytes();
+            socket
+                .write_all(&[frame(4, 0, 0, &settings), frame(8, 0, 0, &update)].concat())
+                .unwrap();
+            resume.recv_timeout(PATIENCE).unwrap();
+            let (mut bytes, mut chunk) = (Vec::new(), vec![0; 256 * 1024]);
+            loop {
+                let body = bodies(bytes.get(PREFACE..).unwrap_or_default()).pop();
+                if body.as_ref().is_some_and(|body| body.len() == REGIONS * SIZE) {
+                    all.raise();
+                    return body;
+                }
+                let count = socket.read(&mut chunk).unwrap();
+                assert!(count > 0, "the stream ended after {} bytes", bytes.len());
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+        });
+        let runtime = mode::runtime();
+        mode::on(&runtime, async move {
+            let client = client::Http2::new(
+                support::core_h2_client(Transport::Plain),
+                mode::connect(address).await,
+                support::pools(),
+            )
+            .unwrap();
+            // This task waits for a response that does not come: it drives the connection.
+            let driving = mode::spawn({
+                let client = client.clone();
+                async move {
+                    let mut exchange = client.send(&get(), Clock.deadline(PATIENCE)).await?;
+                    exchange.response().await.map(drop)
+                }
+            });
+            let request = Request {
+                method: Method::POST,
+                length: Some((REGIONS * SIZE) as u64),
+                ..get()
+            };
+            let mut exchange = within(client.send(&request, Clock.deadline(PATIENCE)))
+                .await
+                .unwrap();
+            let written = Count::new();
+            let writing = mode::spawn({
+                let written = Arc::clone(&written);
+                async move {
+                    for index in 0..REGIONS {
+                        exchange.write(&Lease::from(region(index, SIZE))).await.unwrap();
+                        written.raise();
+                    }
+                    exchange.finish().await.unwrap();
+                    // The exchange stays until the close, so no reset follows its body.
+                    exchange
+                }
+            });
+            // The writes stop when the kernel takes no more bytes: no write returns in a pause.
+            let mut before = usize::MAX;
+            while before != written.count.load(Ordering::SeqCst) {
+                before = written.count.load(Ordering::SeqCst);
+                let pause = rsasync::task::timer(Clock.deadline(Duration::from_millis(100)));
+                pause.unwrap().await.unwrap();
+            }
+            assert!(
+                0 < before && before < REGIONS,
+                "{before} writes returned while the peer read nothing"
+            );
+            // The write that waits is in a task that does not drive the connection. It returns
+            // when the send queue took its frame, and each later write too.
+            stopped.send(()).unwrap();
+            let _exchange = within(join(writing)).await;
+            assert_eq!(written.count.load(Ordering::SeqCst), REGIONS);
+            // The peer has each byte, in its order, before the close ends the other exchange. A
+            // join that waits would stop the driver of this thread.
+            within(read.reach(1)).await;
+            let body = peer.join().unwrap();
+            let expected: Vec<u8> = (0..REGIONS).flat_map(|index| region(index, SIZE)).collect();
+            assert!(body == Some(expected), "the stream carries its body");
+            // The close ends the exchange with no response, and gives the end of the connection.
+            let _end = within(client.close()).await;
+            assert!(within(join(driving)).await.is_err(), "the response did not come");
+        });
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
+        const PAIRS: usize = 100;
+        let runtime = mode::runtime();
+        let (in_flight, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (started, gate) = (Count::new(), Count::new());
+        let handler = {
+            let (in_flight, most, started, gate) = (
+                Arc::clone(&in_flight),
+                Arc::clone(&most),
+                Arc::clone(&started),
+                Arc::clone(&gate),
+            );
+            move |exchange: Exchange<mode::Tcp>| {
+                let (in_flight, most, started, gate) = (
+                    Arc::clone(&in_flight),
+                    Arc::clone(&most),
+                    Arc::clone(&started),
+                    Arc::clone(&gate),
+                );
+                async move {
+                    most.fetch_max(in_flight.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
+                    // The handler holds its stream until the gate has a count for its start.
+                    gate.reach(started.raise()).await;
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    drop(exchange);
+                    Ok(())
+                }
+            }
+        };
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+        // Each stream opens with a request, and resets at once (CVE-2023-44487).
+        let flood: Vec<u8> = (0..PAIRS)
+            .flat_map(|index| {
+                let stream = u32::try_from(2 * index + 1).unwrap();
+                [
+                    frame(0x1, 0x5, stream, C31),
+                    frame(0x3, 0, stream, &8_u32.to_be_bytes()),
+                ]
+                .concat()
+            })
+            .collect();
+        let client = raw(server.local_addr(), flood);
+        mode::on(&runtime, async move {
+            // A handler goes only after the stream limit of handlers started, so each later start
+            // waits for a stream that a handler closed.
+            for start in 1..=PAIRS {
+                within(started.reach(start)).await;
+                if start >= STREAMS {
+                    gate.raise();
+                }
+            }
+            for _ in 0..STREAMS {
+                gate.raise();
+            }
+            assert_eq!(most.load(Ordering::Acquire), STREAMS);
+            within(server.close(Clock.deadline(PATIENCE))).await;
+        });
+        drop(client.join().unwrap());
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn a_continuation_flood_ends_the_connection_with_compression_error() {
+        let runtime = mode::runtime();
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, |_: Exchange<mode::Tcp>| async { Ok(()) });
+        // A HEADERS frame with an empty fragment and no END_HEADERS, and empty CONTINUATION frames.
+        let flood = [frame(0x1, 0, 1, b""), frame(0x9, 0, 1, b"").repeat(100_000)].concat();
+        let received = raw(server.local_addr(), flood).join().unwrap();
+        let goaway = frames(&received).into_iter().find(|&(kind, ..)| kind == 0x7);
+        // GOAWAY with the last stream 0 and COMPRESSION_ERROR (RFC 9113, section 7).
+        assert_eq!(goaway, Some((0x7, 0, 0, [0, 0, 0, 0, 0, 0, 0, 9].to_vec())));
+        let report = mode::on(&runtime, async move { within(server.close(Clock.deadline(PATIENCE))).await });
+        assert_eq!((report.accepted, report.failed), (1, 1));
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn a_ping_and_settings_flood_from_a_peer_that_reads_late_gets_each_answer_in_its_order() {
+        const PINGS: u64 = 30_000;
+        let runtime = mode::runtime();
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, |_: Exchange<mode::Tcp>| async { Ok(()) });
+        // Each PING has its number, and an empty SETTINGS frame follows it.
+        let pings: Vec<u8> = (0..PINGS)
+            .flat_map(|index| [frame(0x6, 0, 0, &index.to_be_bytes()), frame(0x4, 0, 0, b"")].concat())
+            .collect();
+        let socket = TcpStream::connect(server.local_addr()).unwrap();
+        let mut writer = socket.try_clone().unwrap();
+        let writing = thread::spawn(move || {
+            writer.write_all(&[preface(), pings].concat()).unwrap();
+            writer.shutdown(Shutdown::Write).unwrap();
+        });
+        // The peer reads nothing for a while, so the send queue of the server fills.
+        thread::sleep(Duration::from_millis(100));
+        let mut socket = socket;
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut bytes = Vec::new();
+        drop(socket.read_to_end(&mut bytes));
+        writing.join().unwrap();
+        let received = frames(&bytes);
+        let answers: Vec<u64> = received
+            .iter()
+            .filter(|&&(kind, flags, ..)| kind == 0x6 && flags == 0x1)
+            .map(|(.., payload)| u64::from_be_bytes(payload.as_slice().try_into().unwrap()))
+            .collect();
+        assert!(answers == (0..PINGS).collect::<Vec<_>>(), "each PING has its answer, in its order");
+        // One acknowledgement for each SETTINGS frame, also the one of the preface.
+        let acknowledged = received
+            .iter()
+            .filter(|&&(kind, flags, ..)| kind == 0x4 && flags == 0x1)
+            .count();
+        assert_eq!(acknowledged as u64, PINGS + 1);
+        mode::on(&runtime, async move { within(server.close(Clock.deadline(PATIENCE))).await });
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn a_slow_body_meets_its_deadline_on_its_stream_while_another_task_drives_the_connection() {
+        for transport in [Transport::Plain, Transport::Tls] {
+            // A body of 100 bytes, of which the server sends 10, and then nothing.
+            let runtime = mode::runtime();
+            let release = Count::new();
+            let handler = {
+                let release = Arc::clone(&release);
+                move |mut exchange: Exchange<mode::Tcp>| {
+                    let release = Arc::clone(&release);
+                    async move {
+                        if exchange.head().target().as_bytes() == b"/slow" {
+                            exchange.respond(&ok(Some(100))).await?;
+                            exchange.write(&Lease::from(&b"0123456789"[..])).await?;
+                            release.reach(1).await;
+                            return Ok(());
+                        }
+                        exchange.respond(&ok(Some(2))).await?;
+                        exchange.write(&Lease::from(&b"ok"[..])).await?;
+                        exchange.finish().await
+                    }
+                }
+            };
+            let make = move || Ok(support::core_h2_server(transport));
+            let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+            let address = server.local_addr();
+            mode::on(&runtime, async move {
+                let client = mode::h2_client(transport, address).await;
+                // This task drives the connection while the exchanges of the test wait.
+                let driving = mode::spawn({
+                    let client = client.clone();
+                    async move { client.drive().await }
+                });
+                let started = Instant::now();
+                let mut slow = client
+                    .send(&request(b"/slow"), Clock.deadline(DEADLINE))
+                    .await
+                    .unwrap();
+                slow.response().await.unwrap();
+                let mut region = WriteLoan::new(Vec::with_capacity(256));
+                while region.filled().len() < 10 {
+                    assert!(matches!(slow.read_into(&mut region).await.unwrap(), Read::Bytes(_)));
+                }
+                let error = within(slow.read_into(&mut region)).await.unwrap_err();
+                assert_eq!(
+                    (error.kind(), error.reason()),
+                    (Kind::Deadline, "the deadline came before the end of the response"),
+                    "{transport:?}"
+                );
+                assert!(started.elapsed() >= DEADLINE, "{transport:?}: {:?}", started.elapsed());
+                assert_eq!(slow.delivered(), 10, "{transport:?}");
+                drop(slow);
+                // The connection goes on.
+                let mut quick = client
+                    .send(&request(b"/quick"), Clock.deadline(PATIENCE))
+                    .await
+                    .unwrap();
+                within(quick.response()).await.unwrap();
+                assert_eq!(collect(&mut quick).await, (true, b"ok".to_vec()), "{transport:?}");
+                drop(quick);
+                release.raise();
+                within(client.close()).await.unwrap();
+                assert_eq!(within(join(driving)).await, Ok(()), "{transport:?}");
+                within(server.close(Clock.deadline(PATIENCE))).await;
+            });
+            assert!(
+                !runtime.shutdown().expired(),
+                "each operation ended in the grace period"
+            );
+        }
+    }
+
+    #[test]
+    fn a_waiting_http2_request_keeps_its_lifetime_and_a_stream_keeps_its_own_idle_limit() {
+        let runtime = mode::runtime();
+        let hold = Count::new();
+        let handler = {
+            let hold = Arc::clone(&hold);
+            move |mut exchange: Exchange<mode::Tcp>| {
+                let hold = Arc::clone(&hold);
+                async move {
+                    if exchange.head().target().as_bytes() == b"/slow" {
+                        exchange.respond(&ok(Some(3))).await?;
+                        exchange.write(&Lease::from(&b"a"[..])).await?;
+                        hold.reach(1).await;
+                    } else {
+                        exchange.respond(&ok(Some(0))).await?;
+                        exchange.finish().await?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+        let address = server.local_addr();
+        mode::on(&runtime, async move {
+            // The client opens one stream at a time, so its second request waits for a stream.
+            let mut limits = support::CLIENT;
+            limits.h2.settings.max_concurrent_streams = 1;
+            let core = rsnetwork::client::Http2::plain(limits, Clock.domain(), &support::budget()).unwrap();
+            let client = client::Http2::new(core, mode::connect(address).await, support::pools()).unwrap();
+            let slow_time = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::MIN)
+                .with_body_idle(Duration::from_millis(300))
+                .unwrap();
+            let mut slow = client.send(&request(b"/slow"), &slow_time).await.unwrap();
+            slow.response().await.unwrap();
+            assert!(matches!(slow.next().await.unwrap(), Part::Data(data) if data.bytes() == b"a"));
+            let waiting = Operation::new(Clock.deadline(Duration::from_millis(40)), NonZeroUsize::MIN);
+            let error = within(client.send(&request(b"/waiting"), &waiting))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.kind(), error.reason()),
+                (Kind::Deadline, "the deadline came before the request went out")
+            );
+            let error = within(slow.next()).await.unwrap_err();
+            assert_eq!(
+                (error.kind(), error.reason()),
+                (Kind::Deadline, "the response body reached its idle limit")
+            );
+            assert_eq!(slow.delivered(), 1);
+            drop(slow);
+            hold.raise();
+            let mut next = within(client.send(&request(b"/next"), Clock.deadline(PATIENCE)))
+                .await
+                .unwrap();
+            assert_eq!(within(next.response()).await.unwrap().status().code(), 200);
+            drop((next, client));
+            within(server.close(Clock.deadline(PATIENCE))).await;
+        });
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn over_tls_the_deadline_of_a_request_covers_the_handshake_and_its_send_gives_it() {
+        // The server accepts the connection, and sends nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let silent = thread::spawn(move || listener.accept().unwrap().0);
+        mode::run(move || async move {
+            let client = mode::h2_client(Transport::Tls, address).await;
+            let started = Instant::now();
+            // The send holds the head until the send queue took its records, which wait for the
+            // handshake. So the send gives the deadline, and its stream leaves the connection.
+            let error = within(client.send(&request(b"/"), Clock.deadline(DEADLINE)))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), Kind::Deadline, "{error:?}");
+            assert!(started.elapsed() >= DEADLINE, "{:?}", started.elapsed());
+        });
+        drop(silent.join().unwrap());
+    }
+
+    #[test]
+    fn a_close_after_the_exchange_sends_close_notify_and_releases_both_ends() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let serving = mode::spawn(async move {
+                let mut server = mode::h2_server(Transport::Tls, &mut listener).await;
+                let mut exchange = server.request().await.unwrap().expect("a request");
+                exchange.respond(&ok(Some(4))).await.unwrap();
+                exchange.write(&Lease::from(&b"done"[..])).await.unwrap();
+                exchange.finish().await.unwrap();
+                drop(exchange);
+                assert!(server.request().await.unwrap().is_none());
+                server.close().await.unwrap()
+            });
+            let proxy = Proxy::new(address, Last::Forward);
+            let client = mode::h2_client(Transport::Tls, proxy.address).await;
+            let mut exchange = client.send(&request(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
+            exchange.response().await.unwrap();
+            assert_eq!(collect(&mut exchange).await, (true, b"done".to_vec()));
+            drop(exchange);
+            assert_eq!(within(client.close()).await, Ok(()));
+            assert_eq!(within(join(serving)).await.result, Ok(()));
+            // The last record of the client before the end of its stream is an alert: close_notify.
+            assert_eq!(proxy.last_records().0, Some(ALERT_RECORD));
+        });
+    }
+
+    #[test]
+    fn a_reset_of_the_transport_ends_each_body_in_flight_as_reset_not_complete() {
+        mode::run(|| async {
+            // The server resets the connection after 10 bytes of each of two bodies.
+            let (mut listener, address) = mode::listener().await;
+            let (read, reset) = (Count::new(), Count::new());
+            let resetting = mode::spawn({
+                let reset = Arc::clone(&reset);
+                async move {
+                    let mut server = mode::h2_server(Transport::Plain, &mut listener).await;
+                    let mut exchanges = Vec::new();
+                    for _ in 0..2 {
+                        let mut exchange = server.request().await.unwrap().expect("a request");
+                        exchange.respond(&ok(Some(100))).await.unwrap();
+                        exchange.write(&Lease::from(&b"0123456789"[..])).await.unwrap();
+                        exchanges.push(exchange);
+                    }
+                    {
+                        // The connection goes on until each client read its part.
+                        let mut request = core::pin::pin!(server.request());
+                        let mut reset = core::pin::pin!(reset.reach(1));
+                        core::future::poll_fn(|cx| {
+                            assert!(request.as_mut().poll(cx).is_pending(), "the client sends no other request");
+                            reset.as_mut().poll(cx)
+                        })
+                        .await;
+                    }
+                    // The last handle drops before the release of the connection: it resets.
+                    drop((server, exchanges));
+                }
+            });
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let readers = [&b"/a"[..], b"/b"].map(|target| {
+                let (client, read) = (client.clone(), Arc::clone(&read));
+                mode::spawn(async move {
+                    let mut exchange = client
+                        .send(&request(target), Clock.deadline(PATIENCE))
+                        .await
+                        .unwrap();
+                    exchange.response().await.unwrap();
+                    let mut region = WriteLoan::new(Vec::with_capacity(256));
+                    while region.filled().len() < 10 {
+                        assert!(matches!(exchange.read_into(&mut region).await.unwrap(), Read::Bytes(_)));
+                    }
+                    read.raise();
+                    let end = exchange.read_into(&mut region).await.unwrap();
+                    assert!(matches!(end, Read::Done(Outcome::Reset(None))), "client: {end:?}");
+                })
+            });
+            within(read.reach(2)).await;
+            reset.raise();
+            for reader in readers {
+                within(join(reader)).await;
+            }
+            within(join(resetting)).await;
+            drop(client);
+
+            // The client resets the connection inside each of two request bodies.
+            let (mut listener, address) = mode::listener().await;
+            let read = Count::new();
+            let serving = mode::spawn({
+                let read = Arc::clone(&read);
+                async move {
+                    let mut server = mode::h2_server(Transport::Plain, &mut listener).await;
+                    let mut readers = Vec::new();
+                    for _ in 0..2 {
+                        let mut exchange = server.request().await.unwrap().expect("a request");
+                        let read = Arc::clone(&read);
+                        readers.push(mode::spawn(async move {
+                            let mut region = WriteLoan::new(Vec::with_capacity(256));
+                            while region.filled().len() < 4 {
+                                assert!(matches!(exchange.read_into(&mut region).await.unwrap(), Read::Bytes(_)));
+                            }
+                            read.raise();
+                            let end = exchange.read_into(&mut region).await.unwrap();
+                            assert!(matches!(end, Read::Done(Outcome::Reset(None))), "server: {end:?}");
+                        }));
+                    }
+                    for reader in readers {
+                        join(reader).await;
+                    }
+                    server.close().await.unwrap()
+                }
+            });
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let mut exchanges = Vec::new();
+            for target in [&b"/a"[..], b"/b"] {
+                let head = Request {
+                    method: Method::POST,
+                    length: Some(10),
+                    ..request(target)
+                };
+                let mut exchange = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
+                exchange.write(&Lease::from(&b"four"[..])).await.unwrap();
+                exchanges.push(exchange);
+            }
+            // The client drives the connection until the server read both parts.
+            let driving = mode::spawn({
+                let client = client.clone();
+                async move { client.drive().await }
+            });
+            within(read.reach(2)).await;
+            driving.cancel_handle().cancel();
+            drop(driving.join().await);
+            drop((client, exchanges));
+            let closed = within(join(serving)).await;
+            assert!(
+                matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
+                "{closed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_partial() {
+        mode::run(|| async {
+            // The client reads each byte: the delivery is complete.
+            let (mut listener, address) = mode::listener().await;
+            let collected = Count::new();
+            let serving = mode::spawn({
+                let collected = Arc::clone(&collected);
+                async move {
+                    let mut server = mode::h2_server(Transport::Plain, &mut listener).await;
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    exchange.respond(&ok(None)).await.unwrap();
+                    exchange.write(&Lease::from(&b"hello"[..])).await.unwrap();
+                    exchange.finish().await.unwrap();
+                    // The connection drives the rest of the delivery after the handler finished.
+                    let mut request = core::pin::pin!(server.request());
+                    let mut collected = core::pin::pin!(collected.reach(1));
+                    core::future::poll_fn(|cx| {
+                        assert!(request.as_mut().poll(cx).is_pending(), "the client sends no other request");
+                        collected.as_mut().poll(cx)
+                    })
+                    .await;
+                    exchange.delivery()
+                }
+            });
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let mut exchange = client.send(&request(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
+            exchange.response().await.unwrap();
+            assert_eq!(collect(&mut exchange).await.1, b"hello");
+            collected.raise();
+            assert_eq!(within(join(serving)).await, Some(Delivery::Complete { accepted: 5 }));
+            drop((exchange, client));
+
+            // The client reads nothing, so the stream window holds back the rest, and then the
+            // client resets the connection after the handler finished.
+            const TOTAL: u64 = 1 << 20;
+            let (mut listener, address) = mode::listener().await;
+            let finished = Count::new();
+            let serving = mode::spawn({
+                let finished = Arc::clone(&finished);
+                async move {
+                    let mut server = mode::h2_server(Transport::Plain, &mut listener).await;
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    exchange.respond(&ok(Some(TOTAL))).await.unwrap();
+                    exchange.write(&Lease::from(vec![b'x'; 1 << 20])).await.unwrap();
+                    exchange.finish().await.unwrap();
+                    let delivery = exchange.delivery();
+                    assert!(
+                        matches!(delivery, Some(Delivery::Sending { finished: true, accepted }) if accepted < TOTAL),
+                        "{delivery:?}"
+                    );
+                    finished.raise();
+                    let closed = server.close().await.unwrap();
+                    (closed, exchange.delivery())
+                }
+            });
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let mut exchange = client.send(&request(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
+            exchange.response().await.unwrap();
+            within(finished.reach(1)).await;
+            drop((exchange, client));
+            let (closed, delivery) = within(join(serving)).await;
+            assert!(
+                matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
+                "{closed:?}"
+            );
+            assert!(
+                matches!(
+                    delivery,
+                    Some(Delivery::Partial { finished: true, accepted, error })
+                        if accepted < TOTAL && error.kind() == Kind::Partial
+                ),
+                "{delivery:?}"
+            );
+        });
+    }
+}

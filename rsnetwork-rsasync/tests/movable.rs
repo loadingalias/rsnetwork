@@ -1,7 +1,8 @@
 //! A connection on the movable pool of the rsasync binding (N109) keeps its I/O when its task moves
 //! to another worker: the receive that the call started runs on at its home, the worker that
 //! started it, and the call takes its result on the other worker. No received byte is lost when the
-//! calls of a connection run on several workers (N128).
+//! calls of a connection run on several workers (N128). The streams of an HTTP/2 connection
+//! complete after the task that drives it moved (N209).
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -26,16 +27,18 @@ use core::pin::{Pin, pin};
 use core::task::Poll;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::{self, ThreadId};
 
 use rsasync::runtime::Runtime;
-use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::{Buffer as _, Lease};
+use rsnetwork::body::{Collect, Outcome, Part};
+use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
+use rsnetwork::client::Request;
 use rsnetwork::drive::Kind;
+use rsnetwork::value::Target;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::server::Exchange;
-use support::{PATIENCE, Transport, get, ok, within};
+use support::{Count, PATIENCE, Transport, get, ok, within};
 
 /// The movable workers of the pipelined case: the calls of each connection run on several of them.
 const WORKERS: u32 = 4;
@@ -173,6 +176,77 @@ fn a_connection_whose_task_moves_to_another_worker_keeps_its_io_and_completes_it
     peer.join().unwrap();
     let (home, taker) = taker;
     assert_ne!(taker, home, "the call took its response on the home of its receive");
+}
+
+#[test]
+fn an_http2_connection_whose_task_moves_to_another_worker_completes_each_of_its_streams() {
+    // The handler of each stream answers only after the task of the client moved.
+    let runtime = support::movable::runtime();
+    let release = Count::new();
+    let handler = {
+        let release = Arc::clone(&release);
+        move |mut exchange: Exchange<support::movable::Tcp>| {
+            let release = Arc::clone(&release);
+            async move {
+                if exchange.head().target().as_bytes() != b"/first" {
+                    release.reach(1).await;
+                }
+                exchange.respond(&ok(Some(2))).await?;
+                exchange.write(&Lease::from(&b"ok"[..])).await?;
+                exchange.finish().await
+            }
+        }
+    };
+    let make = || Ok(support::core_h2_server(Transport::Plain));
+    let server = support::movable::serve_with(&runtime, NonZeroUsize::MIN, make, handler);
+    let address = server.local_addr();
+    let (home, taker) = support::movable::on(&runtime, async move {
+        let client = support::movable::h2_client(Transport::Plain, address).await;
+        // One exchange completes first, with the SETTINGS of each end. Then no frame comes until
+        // the release: a wake from the home worker would keep the task there (`leave`).
+        let warm = Request {
+            target: Target::new(b"/first").unwrap(),
+            ..get()
+        };
+        let mut exchange = client.send(&warm, Clock.deadline(PATIENCE)).await.unwrap();
+        within(exchange.response()).await.unwrap();
+        let mut region = WriteLoan::new(Vec::with_capacity(8));
+        within(exchange.collect(&mut region)).await.unwrap();
+        drop(exchange);
+        let mut first = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut second = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        // The call starts the receive of the connection on this worker, its home, and waits.
+        let home = thread::current().id();
+        let (head, taker) = {
+            let mut response = pin!(first.response());
+            assert!(poll_once(&mut response).await.is_pending());
+            // The task moves while the receive runs, and polls the call on the other worker.
+            let blocked = leave().await;
+            assert_ne!(thread::current().id(), home, "the other worker took the task");
+            assert!(poll_once(&mut response).await.is_pending());
+            // The home drives its receive again, with no task, and the responses arrive.
+            drop(blocked);
+            release.raise();
+            within(elsewhere(home, response)).await
+        };
+        assert_eq!(head.unwrap().status().code(), 200);
+        assert_eq!(within(second.response()).await.unwrap().status().code(), 200);
+        for exchange in [&mut first, &mut second] {
+            let mut region = WriteLoan::new(Vec::with_capacity(8));
+            let collected = within(exchange.collect(&mut region)).await.unwrap();
+            assert!(matches!(collected, Collect::Complete(None)), "{collected:?}");
+            assert_eq!(region.filled(), b"ok");
+        }
+        drop((first, second));
+        within(client.close()).await.unwrap();
+        within(server.close(Clock.deadline(PATIENCE))).await;
+        (home, taker)
+    });
+    assert_ne!(taker, home, "the call took its response on the home of its receive");
+    assert!(
+        !runtime.shutdown().expired(),
+        "each operation ended in the grace period"
+    );
 }
 
 #[test]

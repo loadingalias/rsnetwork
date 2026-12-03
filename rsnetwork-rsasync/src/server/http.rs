@@ -40,8 +40,7 @@ impl<S: Tcp> fmt::Debug for Incoming<S> {
 impl<S: Tcp> Body for Incoming<S> {
     async fn next(&mut self) -> Result<Part, Error> {
         let shared = S::upgrade(&self.shared).ok_or(ENDED)?;
-        let stream = self.stream;
-        shared.until(|server, now| server.next(stream, now)).await?.ok_or(ENDED)
+        super::next_part::<S>(&shared, self.stream).await?.ok_or(ENDED)
     }
 }
 

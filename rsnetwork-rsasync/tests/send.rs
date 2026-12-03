@@ -43,7 +43,7 @@ use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::client::Http1;
 use rsnetwork_rsasync::server::Exchange;
 use rsnetwork_rsasync::tls::Stream;
-use support::{PATIENCE, TLS, Transport, once, within};
+use support::{PATIENCE, TLS, Transport, once, region, within};
 
 const LIMITS: StreamLimits = StreamLimits {
     tls: TLS,
@@ -54,14 +54,6 @@ const LIMITS: StreamLimits = StreamLimits {
 /// The kernel buffers of each socket of the cases: small, so the kernel takes only a part of the
 /// output while the peer reads nothing.
 const KERNEL_BUFFER: u32 = 16 * 1024;
-
-/// Region `index` of a sequence of `size` bytes: each region has bytes of its own, so a byte out
-/// of its order or sent two times changes the sequence.
-fn region(index: usize, size: usize) -> Vec<u8> {
-    (0..size)
-        .map(|byte| u8::try_from((index * 31 + byte) % 251).unwrap())
-        .collect()
-}
 
 /// Reads a request head and `length` body bytes from `socket`, and gives the body.
 fn read_request(socket: &mut std::net::TcpStream, length: usize) -> Vec<u8> {

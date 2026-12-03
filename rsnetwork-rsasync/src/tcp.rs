@@ -4,6 +4,7 @@
 use core::cell::RefCell;
 use core::net::SocketAddr;
 use core::ops::Deref;
+use core::task::{Context, Poll};
 use std::io;
 use std::rc::{self, Rc};
 use std::sync::{self, Arc, Mutex, PoisonError};
@@ -28,19 +29,11 @@ impl Tcp for movable::TcpStream {}
 
 /// The calls of a stream that the binding uses, which the two modes give with the same meaning.
 pub(crate) mod sealed {
-    use super::{Accepted, Backing, Deref, Lease, Refused, SendLimits, SocketAddr, TcpOptions, io};
+    use super::{Accepted, Backing, Context, Deref, Lease, Poll, Refused, SendLimits, SocketAddr, TcpOptions, io};
 
     /// The stream of one mode, and the cells of the state that the handles of one connection
     /// share: with no lock on a local worker, and with a lock on the movable pool.
     pub trait Stream: Sized {
-        /// The receive direction of the stream.
-        type Read<'a>: Read
-        where
-            Self: 'a;
-        /// The send direction of the stream.
-        type Write<'a>: Write
-        where
-            Self: 'a;
         /// A cell that the handles of one connection share.
         type Cell<X>;
         /// The pointer that the handles of one connection share.
@@ -48,12 +41,21 @@ pub(crate) mod sealed {
         /// The pointer of a handle that does not keep the connection.
         type Weak<X>;
 
-        fn split(&mut self) -> (Self::Read<'_>, Self::Write<'_>);
         fn set_options(&self, options: TcpOptions) -> io::Result<()>;
         fn peer_addr(&self) -> io::Result<SocketAddr>;
         fn local_addr(&self) -> io::Result<SocketAddr>;
         fn set_send_limits(&mut self, limits: SendLimits) -> Result<(), Refused<()>>;
-        /// Starts the half-close, which runs on when its future drops.
+        /// Polls the receive into a buffer that the kernel selects. The stream keeps the receive
+        /// and the waker of the latest poll between two polls, so a poll borrows the stream only
+        /// for its call.
+        fn poll_recv_selected(&mut self, cx: &mut Context<'_>) -> Poll<Result<io::Result<Backing>, Refused<()>>>;
+        fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>>;
+        fn accepted(&self) -> io::Result<Accepted>;
+        /// The two waits of the send queue. The queue keeps the waker of the latest poll, so poll
+        /// one time and drop the future.
+        fn room(&mut self, len: usize) -> impl Future<Output = io::Result<()>> + '_;
+        fn settled(&mut self, end: u64) -> impl Future<Output = io::Result<()>> + '_;
+        /// Starts the half-close after each send, which runs on when its future drops.
         fn shutdown_write(&mut self) -> Result<impl Future<Output = ()> + '_, Refused<()>>;
         /// Starts the close, which cancels each operation, and ends after their ends.
         fn close(self) -> Result<impl Future<Output = ()>, Refused<Self>>;
@@ -75,77 +77,11 @@ pub(crate) mod sealed {
         where
             Self: super::Tcp;
     }
-
-    /// The receive direction of a stream.
-    pub trait Read {
-        /// Starts a receive into a buffer that the kernel selects. A drop of its future asks for no
-        /// cancel: the next selected receive takes it over.
-        fn recv_selected(&mut self) -> Result<impl Future<Output = Option<io::Result<Backing>>> + '_, Refused<()>>;
-    }
-
-    /// The send direction of a stream, with its send queue.
-    pub trait Write {
-        fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>>;
-        fn accepted(&self) -> io::Result<Accepted>;
-        fn room(&mut self, len: usize) -> impl Future<Output = io::Result<()>> + '_;
-        fn settled(&mut self, end: u64) -> impl Future<Output = io::Result<()>> + '_;
-        /// Starts the half-close after each send, which runs on when its future drops.
-        fn shutdown_write(&mut self) -> Result<impl Future<Output = ()> + '_, Refused<()>>;
-    }
 }
 
-/// The calls of the two streams and of their halves, which have the same names in both modes.
-macro_rules! stream {
-    ($mode:ident) => {
-        impl sealed::Read for $mode::ReadHalf<'_> {
-            fn recv_selected(&mut self) -> Result<impl Future<Output = Option<io::Result<Backing>>> + '_, Refused<()>> {
-                let receive = $mode::ReadHalf::recv_selected(self)?;
-                // An operation whose worker stopped gives no result.
-                Ok(async move { receive.await.ok() })
-            }
-        }
-
-        impl sealed::Write for $mode::WriteHalf<'_> {
-            fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
-                $mode::WriteHalf::admit(self, lease)
-            }
-
-            fn accepted(&self) -> io::Result<Accepted> {
-                $mode::WriteHalf::accepted(self)
-            }
-
-            fn room(&mut self, len: usize) -> impl Future<Output = io::Result<()>> + '_ {
-                $mode::WriteHalf::room(self, len)
-            }
-
-            fn settled(&mut self, end: u64) -> impl Future<Output = io::Result<()>> + '_ {
-                $mode::WriteHalf::settled(self, end)
-            }
-
-            fn shutdown_write(&mut self) -> Result<impl Future<Output = ()> + '_, Refused<()>> {
-                let shutdown = $mode::WriteHalf::shutdown_write(self)?;
-                Ok(async move {
-                    // A failed half-close changes no outcome: the connection ended.
-                    let _shut = shutdown.await;
-                })
-            }
-        }
-    };
-}
-
-stream!(local);
-stream!(movable);
-
-/// The calls of the stream of `$mode`.
+/// The calls of the stream of `$mode`, which have the same names in both modes.
 macro_rules! calls {
     ($mode:ident) => {
-        type Read<'a> = $mode::ReadHalf<'a>;
-        type Write<'a> = $mode::WriteHalf<'a>;
-
-        fn split(&mut self) -> (Self::Read<'_>, Self::Write<'_>) {
-            $mode::TcpStream::split(self)
-        }
-
         fn set_options(&self, options: TcpOptions) -> io::Result<()> {
             $mode::TcpStream::set_options(self, options)
         }
@@ -162,9 +98,30 @@ macro_rules! calls {
             $mode::TcpStream::set_send_limits(self, limits)
         }
 
+        fn poll_recv_selected(&mut self, cx: &mut Context<'_>) -> Poll<Result<io::Result<Backing>, Refused<()>>> {
+            $mode::TcpStream::poll_recv_selected(self, cx)
+        }
+
+        fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
+            $mode::TcpStream::admit(self, lease)
+        }
+
+        fn accepted(&self) -> io::Result<Accepted> {
+            $mode::TcpStream::accepted(self)
+        }
+
+        fn room(&mut self, len: usize) -> impl Future<Output = io::Result<()>> + '_ {
+            $mode::TcpStream::room(self, len)
+        }
+
+        fn settled(&mut self, end: u64) -> impl Future<Output = io::Result<()>> + '_ {
+            $mode::TcpStream::settled(self, end)
+        }
+
         fn shutdown_write(&mut self) -> Result<impl Future<Output = ()> + '_, Refused<()>> {
             let shutdown = $mode::TcpStream::shutdown_write(self)?;
             Ok(async move {
+                // A failed half-close changes no outcome: the connection ended.
                 let _shut = shutdown.await;
             })
         }
@@ -211,7 +168,7 @@ impl sealed::Stream for local::TcpStream {
         shared: Self::Rc<crate::shared::Shared<Self, rsnetwork::server::Http>>,
         stream: rsnetwork::message::Stream,
     ) -> Self::Waiting {
-        Box::pin(crate::server::next_part::<Self>(shared, stream))
+        Box::pin(async move { crate::server::next_part::<Self>(&shared, stream).await })
     }
 }
 
@@ -249,6 +206,6 @@ impl sealed::Stream for movable::TcpStream {
         shared: Self::Rc<crate::shared::Shared<Self, rsnetwork::server::Http>>,
         stream: rsnetwork::message::Stream,
     ) -> Self::Waiting {
-        Box::pin(crate::server::next_part::<Self>(shared, stream))
+        Box::pin(async move { crate::server::next_part::<Self>(&shared, stream).await })
     }
 }
