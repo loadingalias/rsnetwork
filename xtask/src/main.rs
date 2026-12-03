@@ -116,6 +116,10 @@ const HTTP_CLOSURE: &[&str] = &["http", "bytes", "itoa"];
 /// The service and body traits used by the optional Tower adapter.
 const TOWER_CLOSURE: &[&str] = &["tower-service", "http-body"];
 
+/// The driver-free datagram I/O of the runtime family that the `udp` feature adds (N311). It is
+/// owned and has no dependency of its own.
+const UDP_CLOSURE: &[&str] = &["rsnetwork-udp"];
+
 /// The crates that the Tokio binding adds to the core with all its features: Tokio with `rt`,
 /// `net`, `sync`, and `time`, socket2, and their dependencies (N107). None builds C. A new crate
 /// here needs the approval of the user.
@@ -135,9 +139,11 @@ const TOKIO_CLOSURE: &[&str] = &[
 /// user.
 const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rsnetwork-udp"];
 
-/// The package with code only on Linux: the listener group of the rsasync binding (N130). On
-/// another host, `check` also lints and documents it for [`LINUX_TARGET`].
-const LINUX_PACKAGE: &str = "rsnetwork-rsasync";
+/// The packages with code only on Linux: the listener group of the rsasync binding (N130), and the
+/// segmentation offload of the datagram path, which the Tokio binding builds with its datagram
+/// tests (N311). On another host, `check` also lints and documents them for [`LINUX_TARGET`].
+/// `rsnetwork` itself is not in the list: a dependency of its benchmarks builds C.
+const LINUX_PACKAGES: &[&str] = &["rsnetwork-rsasync", "rsnetwork-tokio"];
 
 /// The Linux target of `check` on another host. `rust-toolchain.toml` installs it. A Linux test run
 /// on the Mac uses it in the Docker VM (`.cargo/linux-runner.sh`).
@@ -306,7 +312,7 @@ impl Repo {
     /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on all
     /// targets of `rsnetwork` in its default, TLS-only, and protocol-only builds, so `cargo test`
     /// compiles in each, and on `rsnetwork` and its tests for [`WASI_TARGET`]. On a host other
-    /// than Linux, the lints and rustdoc also run on [`LINUX_PACKAGE`] for [`LINUX_TARGET`].
+    /// than Linux, the lints and rustdoc also run on [`LINUX_PACKAGES`] for [`LINUX_TARGET`].
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
         step("fmt --check", &mut self.cargo(&["fmt", "--all", "--check"]))?;
@@ -358,23 +364,19 @@ impl Repo {
             "rustdoc",
             self.cargo(&["doc", "--locked", "--no-deps", "--quiet"]).args(&scope),
         )?;
-        // On Linux, the steps above already lint and document LINUX_PACKAGE.
+        // On Linux, the steps above already lint and document LINUX_PACKAGES.
         if !cfg!(target_os = "linux") {
             for (name, command) in [
                 ("clippy", &["clippy", "--all-targets"][..]),
                 ("rustdoc", &["doc", "--no-deps"][..]),
             ] {
+                let mut command = self.cargo(command);
+                for package in LINUX_PACKAGES {
+                    command.args(["--package", package]);
+                }
                 step(
                     &format!("{name} {LINUX_TARGET}"),
-                    self.cargo(command).args([
-                        "--locked",
-                        "--package",
-                        LINUX_PACKAGE,
-                        "--all-features",
-                        "--target",
-                        LINUX_TARGET,
-                        "--quiet",
-                    ]),
+                    command.args(["--locked", "--all-features", "--target", LINUX_TARGET, "--quiet"]),
                 )?;
             }
         }
@@ -418,16 +420,28 @@ impl Repo {
                 &[HTTP_CLOSURE, TOWER_CLOSURE][..],
             ),
             (
+                "rsnetwork",
+                "the QUIC datagram path",
+                &["--no-default-features", "--features", "udp"][..],
+                &[TLS_CLOSURE, UDP_CLOSURE][..],
+            ),
+            (
                 "rsnetwork-tokio",
                 "the default build",
                 &[][..],
-                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, TOKIO_CLOSURE][..],
+                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, TOKIO_CLOSURE, UDP_CLOSURE][..],
             ),
             (
                 "rsnetwork",
                 "a build with all features",
                 &["--all-features"][..],
-                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE][..],
+                &[
+                    TLS_CLOSURE,
+                    OS_ENTROPY_CLOSURE,
+                    HTTP_CLOSURE,
+                    TOWER_CLOSURE,
+                    UDP_CLOSURE,
+                ][..],
             ),
             (
                 "rsnetwork-tokio",
@@ -439,6 +453,7 @@ impl Repo {
                     HTTP_CLOSURE,
                     TOWER_CLOSURE,
                     TOKIO_CLOSURE,
+                    UDP_CLOSURE,
                 ][..],
             ),
             (

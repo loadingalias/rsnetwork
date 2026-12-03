@@ -30,6 +30,11 @@ rscrypto = { version = "0.13.0", default-features = false, features = ["rapidhas
 # The rustls that the provider builds against. Move it to 0.24.0 when the provider does.
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"], optional = true }
 
+# The driver-free datagram I/O of the runtime family (the `udp` feature), on the targets of
+# `host::udp`. It has no dependency of its own.
+[target.'cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+rsnetwork-udp = { git = "https://github.com/loadingalias/rsasync", branch = "main", optional = true }
+
 [features]
 default = ["tls", "os-entropy"]
 http = ["dep:http", "dep:bytes"]
@@ -53,6 +58,8 @@ os-entropy = ["tls", "rscrypto-rustls/getrandom"]
 tcp = []
 # The operating system resolver on a host's blocking service.
 os-resolver = []
+# QUIC datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`).
+udp = ["tls", "dep:rsnetwork-udp"]
 
 [dev-dependencies]
 axum.workspace = true
@@ -64,6 +71,8 @@ httparse = "1.10.1"
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tokio = { version = "1.54.1", features = ["rt", "net"] }
+# The send buffer of the sockets of the QUIC socket tests (N311): macOS refuses a datagram above it.
+socket2 = "0.6.5"
 
 # The proof runs the parser on the io_uring driver of rsasync, from its Git
 # `main`. The driver needs Linux on x86_64 or aarch64.

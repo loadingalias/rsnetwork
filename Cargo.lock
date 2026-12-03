@@ -483,8 +483,10 @@ dependencies = [
  "rsasync",
  "rscrypto",
  "rscrypto-rustls",
+ "rsnetwork-udp",
  "rstypes",
  "rustls",
+ "socket2",
  "tokio",
  "tower-service",
 ]

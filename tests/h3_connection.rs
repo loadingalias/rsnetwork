@@ -5,6 +5,9 @@ mod counting;
 #[expect(dead_code, reason = "the QUIC suites share the path and its impairment profiles")]
 mod quic_path;
 
+/// The datagrams of each pair move in memory.
+type Net = quic_path::Memory;
+
 use core::mem;
 use std::assert_matches;
 

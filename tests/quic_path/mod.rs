@@ -10,9 +10,9 @@
 //! path draws from another child. The clock is the time that the test gives each call. So a run
 //! with the same seed sends the same bytes at the same times, and its [`Transcript`] is the same.
 //!
-//! The path tests of `tests/quic_streams.rs` and the cells of `tests/quic_conformance.rs` use
-//! this module. A binding includes it with `#[path]`, as the Tokio tests include the HTTP/1.1
-//! suite.
+//! The path tests of `streams.rs` and the cells of `cells.rs` run on a [`Pair`]. A pair gives each
+//! datagram that arrives to the [`Net`] of its test binary, which the root of the binary names:
+//! [`Memory`], or the sockets of a binding (`tests/datagram_suite/mod.rs`, N311).
 
 use core::cell::Cell;
 use core::net::{Ipv4Addr, SocketAddr};
@@ -378,6 +378,30 @@ pub(crate) enum End {
     Server,
 }
 
+/// How the datagrams of a [`Pair`] reach their end: in memory, or through the sockets of a
+/// binding. The root of each test crate names its form, for example `type Net = quic_path::Memory;`.
+pub(crate) trait Net: Default {
+    /// The datagrams of `flights`, which arrive in their order at one end, as that end receives
+    /// them: each receive with its path. `cid_bytes` is the length of the connection IDs of the end.
+    fn carry(&mut self, flights: Vec<Flight>, cid_bytes: usize) -> Vec<(Path, Datagrams)>;
+}
+
+/// Each datagram arrives in a region of its own, with no socket.
+#[derive(Default)]
+pub(crate) struct Memory;
+
+impl Net for Memory {
+    fn carry(&mut self, flights: Vec<Flight>, cid_bytes: usize) -> Vec<(Path, Datagrams)> {
+        flights
+            .into_iter()
+            .map(|flight| {
+                let datagrams = Datagrams::new(Backing::from(flight.bytes), None, cid_bytes).with_ecn(flight.mark);
+                (flight.path, datagrams)
+            })
+            .collect()
+    }
+}
+
 /// A datagram on its way to `to`: its arrival in clock nanoseconds, the path that the receiver
 /// gets it on, its bytes, and its mark.
 pub(crate) struct Flight {
@@ -474,6 +498,7 @@ pub(crate) struct Pair {
     /// The source of the faults of the path.
     faults: ChaCha20Rng,
     wire: Wire,
+    pub(crate) net: crate::Net,
     /// Each datagram that an end sent, in a seeded pair.
     pub(crate) transcript: Option<Transcript>,
 }
@@ -542,6 +567,7 @@ impl Pair {
             marking: setup.marking,
             faults,
             wire: Wire::default(),
+            net: crate::Net::default(),
             transcript: setup.seed.map(|_| {
                 let path = client_end_path;
                 first
@@ -616,20 +642,22 @@ impl Pair {
     /// Gives `to` each datagram that arrives by `at`, in the order of arrival. Gives whether one
     /// arrived.
     fn arrive(&mut self, to: End, at: Instant, releases: impl Fn(StreamId) -> bool) -> bool {
-        let mut arrived = false;
+        let mut flights = Vec::new();
         while let Some(flight) = self.wire.pop(to, at.as_nanos()) {
-            arrived = true;
-            match to {
-                End::Server => {
-                    self.largest = self.largest.max(flight.bytes.len());
-                    let events = give_on(&mut self.server, flight.path, &flight.bytes, at, flight.mark);
-                    self.at_server.take(&mut self.server, events, &releases);
-                }
-                End::Client => {
-                    let events = give_on(&mut self.client, flight.path, &flight.bytes, at, flight.mark);
-                    self.at_client.take(&mut self.client, events, &releases);
-                }
+            if to == End::Server {
+                self.largest = self.largest.max(flight.bytes.len());
             }
+            flights.push(flight);
+        }
+        let arrived = !flights.is_empty();
+        let (connection, received) = match to {
+            End::Server => (&mut self.server, &mut self.at_server),
+            End::Client => (&mut self.client, &mut self.at_client),
+        };
+        let cid_bytes = connection.local_cid().as_bytes().len();
+        for (path, datagrams) in self.net.carry(flights, cid_bytes) {
+            let events = receive(connection, path, datagrams, at);
+            received.take(connection, events, &releases);
         }
         arrived
     }

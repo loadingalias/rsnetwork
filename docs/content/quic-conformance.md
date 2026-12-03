@@ -4,7 +4,8 @@ The QUIC conformance suite checks the QUIC engines under the faults of a network
 reordering, delay, a path that drops large datagrams, cleared ECN marks, a shared bottleneck, and
 a flood of new handshakes. It runs the client and server engines of the core in memory, with no
 socket and no runtime. The test gives each call its time, so a run takes no wall-clock time to
-wait.
+wait. The cells on a pair also run through the UDP sockets of the caller-driven host and of the
+Tokio binding: see [use the suite in a binding](#use-the-suite-in-a-binding).
 
 rsnetwork is in development and has no release.
 
@@ -73,7 +74,9 @@ gives their checks.
 
 `tests/quic_path/mod.rs` holds the path. A `Pair` is a client and a server after their handshake,
 with one `Link` in each direction. The handshake runs on a path with no delay and no fault, and
-then the links of its `Setup` apply.
+then the links of its `Setup` apply. The tests on a pair are in `tests/quic_path/streams.rs`
+(the binary `quic_streams`) and `tests/quic_path/cells.rs` (four cells of `quic_conformance`). The
+flood cell runs its own loop in `tests/quic_conformance.rs`.
 
 | Field | Effect |
 | --- | --- |
@@ -92,14 +95,42 @@ arrivals, as a host of its own does.
 
 ## Use the suite in a binding
 
-A binding test includes the module as the [Tokio binding](tokio.md) includes the HTTP/1.1 suite:
+A `Pair` gives each datagram that arrives to the `Net` of its test binary. The root of each binary
+names it:
+
+| `type Net` | Binary | Each datagram |
+| --- | --- | --- |
+| `quic_path::Memory` | `quic_streams`, `quic_conformance`, `h3_connection` | Arrives in a region of its own, with no socket |
+| `datagram_suite::Sockets<Udp>` | `quic_udp` of `rsnetwork` | Goes through the sockets of the caller-driven host (`host::udp`) |
+| `datagram_suite::Sockets<Tokio>` | `quic_udp` of `rsnetwork-tokio` | Goes through the sockets of the Tokio binding |
+
+A binary with sockets includes the path, the tests, and the cells, and names its `Net`:
 
 ```rust
+#[path = "../../tests/datagram_suite/mod.rs"]
+mod datagram_suite;
 #[path = "../../tests/quic_path/mod.rs"]
 mod quic_path;
+#[path = "../../tests/quic_path/streams.rs"]
+mod streams;
+#[path = "../../tests/quic_path/cells.rs"]
+mod cells;
+
+type Net = datagram_suite::Sockets<Tokio>;
 ```
 
-The module drives the engines of the core and delivers each datagram in memory, at the arrival
-time that its link gives. A binding that runs a cell over its sockets sends each datagram through
-its own socket at that step, and gives the receiving end what the socket received. Its expected
-result does not change.
+`Sockets` opens one socket for each address of the path, bound to the wildcard address. A
+datagram goes from the socket of its sender to the socket of its receiver, at the arrival time that
+its link gives, with its ECN mark. Datagrams that arrive together go as one segmented send where
+the socket can segment. The receiver gives the end what its socket received. Each cell keeps its
+expected result, and it also fails when:
+
+- the socket names a wrong local or peer address for a datagram, or
+- the host refuses a datagram that the path of the test carries.
+
+The sockets have a send buffer of 64 KiB, so macOS carries datagrams up to its loopback MTU. See
+[move QUIC datagrams through a UDP socket](quic-datagrams.md) for the calls of each host.
+
+```sh
+cargo xtask test -E 'binary(quic_udp)'
+```

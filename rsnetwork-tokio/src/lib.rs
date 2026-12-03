@@ -117,6 +117,11 @@ mod shared;
 mod socket;
 mod stream;
 pub mod tls;
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub mod udp;
 
 use core::time::Duration;
 use std::sync::OnceLock;

@@ -5,7 +5,8 @@ drives from its own event loop, with no runtime. Your loop owns the socket, or a
 source, and the clock. The connection spawns no task, starts no thread, and does not need `Send`.
 
 rsnetwork is in development and has no release. To move the bytes of a std TCP socket, use
-[`host::Tcp`](#bind-a-tcp-socket). To run the engines on Tokio, see
+[`host::Tcp`](#bind-a-tcp-socket). To move the datagrams of a QUIC connection through a std UDP
+socket, see [move QUIC datagrams through a UDP socket](quic-datagrams.md). To run the engines on Tokio, see
 [run the engines on Tokio](tokio.md). To connect them to another runtime, see
 [Write a binding](adapters.md). To run the same connection over TLS 1.3, see
 [Run a connection over TLS 1.3](tls.md).

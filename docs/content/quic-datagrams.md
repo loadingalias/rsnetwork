@@ -1,0 +1,142 @@
+# Move QUIC datagrams through a UDP socket
+
+A QUIC `Connection` of the core gives and takes datagrams, and owns no socket. The datagram path
+moves them through a UDP socket that you own. On Linux it sends with segmentation offload and
+receives with coalescing (GSO and GRO). It carries the ECN mark and the local address of each
+datagram, reports a truncated receive, and sets the don't-fragment option for path MTU discovery.
+
+rsnetwork is in development and has no release.
+
+| Host | Type | Feature |
+| --- | --- | --- |
+| Caller-driven: your loop and your poller | `rsnetwork::host::udp::Udp` | `udp`, off by default |
+| Tokio | `rsnetwork_tokio::udp::Udp` | on in `rsnetwork-tokio` |
+
+Both run the same datagram code, the driver-free datagram I/O of the runtime family
+(`rsnetwork-udp`), and neither starts a task or a thread. They have run evidence on Linux x86_64,
+with GSO and GRO, and on macOS aarch64. They also build for Linux on aarch64, with no run evidence
+there yet.
+
+## Open the socket
+
+1. Bind a `std::net::UdpSocket`. A server can bind the wildcard address, for example `0.0.0.0:443`.
+2. On macOS, to send datagrams above 9,216 bytes, raise the send buffer of the socket first, for
+   example with `socket2::Socket::set_send_buffer_size`. macOS refuses a datagram above the send
+   buffer, which holds 9,216 bytes by default (`net.inet.udp.maxdgram`). Paths on the internet
+   carry about 1,500 bytes, so most applications skip this step.
+3. Make the datagram socket with `Udp::new(socket)`. On Tokio, call it inside a runtime with I/O
+   on. It sets the socket nonblocking, asks for the ECN mark and the local address of each
+   received datagram, sets don't-fragment, and on Linux turns on GRO. It refuses with the
+   `io::Error` of the first option that the socket refuses.
+
+## Send
+
+`udp.transmit(&mut connection, &mut buffer, now)` asks the connection for its next batch: up to
+the segment limit of the socket, 64 datagrams on Linux and 1 on macOS, in at most
+`BATCH_BYTES_MAX` (65,507) bytes of `buffer`. It gives `None` when the connection has nothing to
+send. Send each batch until `batch.remaining()` is empty, and then ask for the next one.
+
+```rust
+use rsnetwork::host::udp::BATCH_BYTES_MAX;
+use rsnetwork::quic::Connection;
+use rsnetwork::time::Instant;
+use rsnetwork_tokio::udp::Udp;
+
+/// Sends each datagram that `connection` has at `now`.
+async fn send(udp: &mut Udp, connection: &mut Connection, now: Instant) -> std::io::Result<()> {
+    let mut buffer = vec![0; BATCH_BYTES_MAX];
+    while let Some(mut batch) = udp.path().transmit(connection, &mut buffer, now)? {
+        while !batch.remaining().is_empty() {
+            udp.send(&mut batch).await?;
+        }
+    }
+    Ok(())
+}
+```
+
+Each datagram goes from the local address of its path to the peer of its path. The source address
+selects the interface, also for a link-local address with its zone. So a server on the wildcard
+address replies from the address at which each datagram of the client arrived.
+
+| Outcome of `send` | Meaning |
+| --- | --- |
+| `Ok(n)` | `n` datagrams went, and the batch moved past them. The rest of the batch waits for the next call |
+| `Ok(0)`, the batch moved | The host refused the first datagram as larger than the path MTU, or on macOS than the send buffer. It did not go, and the report counts it as oversized. QUIC counts it as lost (RFC 8899) |
+| `Err` of kind `WouldBlock` | Caller-driven only: the socket is full. Wait until it can write, and call again with the same batch |
+| `Err`, other | The socket failed |
+
+A batch borrows `buffer`. Keep the batch until it is empty, also across a wait: a datagram that the
+batch drops never goes. On Tokio, dropping the future of `send` keeps the batch.
+
+## Receive
+
+`udp.recv(&mut buffer)` reads one receive into `buffer`: one datagram, or on Linux the datagrams
+of one coalesced receive. 64 KiB holds the largest receive.
+
+```rust
+use rsnetwork::buffer::Backing;
+use rsnetwork::drive::Progress;
+use rsnetwork::host::udp::Arrival;
+use rsnetwork::quic::{Connection, Event};
+use rsnetwork::time::Instant;
+use rsnetwork_tokio::udp::Udp;
+
+/// Gives one receive of `udp` to `connection`, and gives the events of the connection.
+async fn receive(udp: &mut Udp, connection: &mut Connection, now: Instant) -> std::io::Result<Vec<Event>> {
+    let mut buffer = vec![0; 1 << 16];
+    let Arrival::Received(received) = udp.recv(&mut buffer).await? else {
+        // Truncated: the kernel discarded a part of the receive. Drop its bytes.
+        return Ok(Vec::new());
+    };
+    let cid_bytes = connection.local_cid().as_bytes().len();
+    let (path, mut datagrams) = received.packets(Backing::from(buffer), cid_bytes)?;
+    let mut events = Vec::new();
+    loop {
+        match connection.receive(&mut datagrams, path, now) {
+            (Some(event), _) => events.push(event),
+            (None, turn) if turn.progress == Progress::Pending => {}
+            (None, _) => return Ok(events),
+        }
+    }
+}
+```
+
+`received.packets` opens the bytes in place: the connection reads them from the region of `buffer`,
+with no copy. The path of a receive is its local address, with the zone of a link-local
+address, and its peer. A server gives this path to `Endpoint::route` to find the connection.
+
+## The report
+
+`udp.report()`, or `udp.path().report()` on Tokio, counts what the socket did:
+
+| Field | Count |
+| --- | --- |
+| `offloaded_datagrams` | Datagrams sent in segmented sends (Linux GSO) |
+| `emulated_datagrams` | Datagrams sent one at a time where a segmented send was not possible: a batch of several on macOS, and each send after the host refused segmentation |
+| `plain_datagrams` | Datagrams sent alone |
+| `coalesced_receives`, `coalesced_datagrams` | Receives with more than one datagram (Linux GRO), and their datagrams |
+| `plain_receives` | Receives of one datagram |
+| `truncated_receives` | Receives that did not fit |
+| `oversized_datagrams` | Datagrams that the host refused as too large |
+
+On macOS, each datagram goes alone and arrives alone: macOS has no segmentation offload.
+
+## On your own event loop
+
+`host::udp::Udp` has the same calls with no `.await`. `send` and `recv` give `WouldBlock` when the
+socket cannot write or has no datagram. Register the socket with your poller through `AsFd`, wait,
+and call again. For a send, call again with the same batch. See
+[drive a connection from your own event loop](caller-driven.md).
+
+## Check the path
+
+`tests/quic_udp.rs` and `rsnetwork-tokio/tests/quic_udp.rs` check the datagram path of each host:
+a wildcard server that replies from each destination, the zone of a link-local destination on
+macOS, a truncated receive, a segmented batch with its marks and boundaries, a refused large
+datagram on macOS, and a bulk transfer that uses GSO and GRO on Linux. They also run each QUIC
+path test and conformance cell through the sockets: see
+[the QUIC conformance suite](quic-conformance.md#use-the-suite-in-a-binding).
+
+```sh
+cargo xtask test -E 'binary(quic_udp)'
+```
