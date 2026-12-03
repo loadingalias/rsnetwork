@@ -2,7 +2,7 @@
 
 The operating system resolver returns socket addresses in its preferred order. Each address keeps its port and IPv6 scope.
 Set two limits. One bounds queued and running jobs together. The other bounds the number of addresses that one lookup returns.
-The operating system can produce a longer list internally. This interface returns addresses only. It supplies no DNS TTL or HTTPS records.
+The operating system can produce a longer list internally. This interface returns addresses only. It supplies no DNS TTL or HTTPS records. For HTTPS records and TTLs, use the stub resolver: [resolve names with HTTPS records](dns.md).
 
 To open a connection, give the returned addresses to the TCP address race. It shares the request's time and work limits. [Connect within one deadline](establishment.md)
 

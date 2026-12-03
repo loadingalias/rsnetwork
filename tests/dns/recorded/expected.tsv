@@ -1,0 +1,16 @@
+crypto.cloudflare.com-HTTPS	crypto.cloudflare.com	65	1 . alpn=h2 ipv4hint=104.18.6.137,104.18.7.137 ech=AEX+DQBB+AAgACCb61cyQvJu35nk1bl7baEWEPvsqUwNcCHhyINAxj9uCAAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA= ipv6hint=2606:4700::6812:689,2606:4700::6812:789
+crypto.cloudflare.com-HTTPS	status	0
+cloudflare.com-HTTPS	cloudflare.com	65	1 . alpn=h3,h2 ipv4hint=104.16.132.229,104.16.133.229 ipv6hint=2606:4700::6810:84e5,2606:4700::6810:85e5
+cloudflare.com-HTTPS	status	0
+example.com-A	example.com	1	172.66.147.243
+example.com-A	example.com	1	104.20.23.154
+example.com-A	status	0
+example.com-AAAA	example.com	28	2606:4700:10::ac42:93f3
+example.com-AAAA	example.com	28	2606:4700:10::6814:179a
+example.com-AAAA	status	0
+www.apple.com-A	www.apple.com	5	www-apple-com.v.aaplimg.com.
+www.apple.com-A	www-apple-com.v.aaplimg.com	5	www.apple.com.edgekey.net.
+www.apple.com-A	www.apple.com.edgekey.net	5	e6858.dsce9.akamaiedge.net.
+www.apple.com-A	e6858.dsce9.akamaiedge.net	1	23.217.124.240
+www.apple.com-A	status	0
+nxdomain.invalid-A	status	3
