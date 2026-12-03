@@ -279,6 +279,51 @@ result when it ends.
   the `Lines` that the caller lends to each decode, not into a buffer of its own. The target
   changed only its calls, and the decode code that it reaches is the same.
 
+### N503: the DNS message codec
+
+- Risk: a message that makes the parse or a walk of it allocate, loop, or read past its bytes: a
+  compression pointer chain or loop, a name over 255 bytes, counts that the bytes do not hold, or
+  the parameters of an HTTPS record. A record that the walk gives in a form that its type
+  forbids. A panic on malformed input.
+- Code: the commit of N503, on the toolchain of `rust-toolchain.toml`, with cargo-fuzz 0.13.2 and
+  the `libfuzzer-sys` closure of N009. The target adds no dependency.
+- Host: one `aws-linux-arm64-ubuntu2604` host (c8g.4xlarge, 16 cores), with `dev-machine run
+  --ephemeral`. The run installs cargo-fuzz on the host, which the run then discards.
+- Budget (the user, 2026-12-03: 30 minutes for each new target on E1): `-fork=14
+  -max_total_time=1800 -timeout=5 -rss_limit_mb=2048 -max_len=4096` and AddressSanitizer. That is
+  30 minutes with 14 workers, a wall limit of 35 minutes for the target, and a lease of 45 minutes
+  for the host.
+- Stop condition: the time budget, or the first crash, failed assertion, leak, timeout, or
+  out-of-memory error. The run prints each artifact in base64, so the run record keeps it.
+- Command, from the root of the checkout:
+
+  ```bash
+  DEV_MACHINE_MAX_LEASE_MINUTES=45 ~/dev-machines/dev-machine run rsnetwork \
+    aws-linux-arm64-ubuntu2604 --ephemeral --execute bash -c '
+    set -u; uname -srm; rustc -V
+    cargo install cargo-fuzz --version 0.13.2 --locked --quiet && cargo fuzz --version || exit 1
+    mkdir -p fuzz/corpus/dns_message
+    timeout 2100 cargo fuzz run --fuzz-dir fuzz dns_message fuzz/corpus/dns_message fuzz/seeds/dns_message -- \
+      -fork=14 -max_total_time=1800 -timeout=5 -rss_limit_mb=2048 -max_len=4096 >fuzz/dns_message.log 2>&1
+    status=$?
+    grep -m1 -A60 -E "panicked|ERROR:" fuzz/dns_message.log; tail -n 4 fuzz/dns_message.log
+    for f in fuzz/artifacts/dns_message/*; do [ -f "$f" ] && { echo "== $f"; base64 -w0 "$f"; echo; }; done
+    exit $status'
+  ```
+
+- Result (2026-12-03): pass. Run `20261203T055020Z-73730` at `187a49f`, on c8g.4xlarge,
+  `ami-031e7294c1e3c8a56`, Linux `7.0.0-1018-aws` aarch64, `rustc 1.101.0-nightly (3e92e1a2d
+  2026-11-01)`, and cargo-fuzz 0.13.2. The tree differed from `187a49f` only in this file. The
+  target ran its full budget: 1811 seconds in 217 jobs, 1,068,969,079 runs, `cov` 542, `ft` 2427,
+  and a corpus of 779. It had 0 crashes, failed assertions, leaks, timeouts, and out-of-memory
+  errors, and it wrote no artifact. The host ran for about 35 minutes, and `dev-machine status
+  rsnetwork` then showed no instance and no volume.
+- An earlier run, `20261203T041200Z-29855`, gave no result. Its local controller stopped after
+  12 minutes, and its host ended at its lease with the log. Its last reading, at 838 seconds,
+  showed no crash. Run the command in the background, so that no limit of the caller stops the
+  controller.
+- Limit: the working corpus stayed on the discarded host.
+
 ### N202: the HTTP/2 frame and connection layer
 
 - Risk: a frame sequence that makes the connection allocate past one header-block join, keep a
