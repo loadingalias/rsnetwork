@@ -14,8 +14,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
-# The QUIC targets need the `tls` feature: the provider of the packet and header protection.
-rsnetwork = { path = "..", default-features = false, features = ["tls"] }
+# The QUIC targets need the `tls` feature: the provider of the packet and header protection. The
+# `dns_message` target needs `dns`.
+rsnetwork = { path = "..", default-features = false, features = ["tls", "dns"] }
 # The independent parser of the `differential` target, as in the dev-dependencies of rsnetwork.
 httparse = "=1.10.1"
 
@@ -128,6 +129,13 @@ bench = false
 [[bin]]
 name = "quic_params"
 path = "fuzz_targets/quic_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_message"
+path = "fuzz_targets/dns_message.rs"
 test = false
 doc = false
 bench = false

@@ -24,6 +24,7 @@ writes. The module documentation of each target gives its input format and its c
 | `quic_packet` | `quic::packet::Datagrams`, `Header::parse`, the opening in place, and `Builder` | The walk of a region gives each packet inside the bytes that remain, and each step takes a byte. An opened payload is in the region. Fuzzed frames seal in a packet of each kind, and open in place to the same frames. |
 | `quic_params` | `quic::params::Parameters` | Each accepted set of a client or a server writes in the bytes of its `encoded_len`, and parses back to the same set. |
 | `quic_frame` | `quic::frame::Frame` | Each parsed frame takes at least one byte and at most the rest. It writes and parses back to the same frame. The ranges of an ACK frame go down, and none passes packet number 0. |
+| `dns_message` | `dns::wire::Message` and `write_query` | The parse and a walk of each question, record, name, and service binding allocate nothing. The walk gives the counts of the header. Each name has at most 255 bytes. The keys of a binding in ServiceMode rise strictly. The name of each question writes in a query that parses back to the same question. |
 | `differential` | `RequestParser` and `ChunkDecoder`, against `httparse` | Each head that rsnetwork accepts has the same method, target, version, field lines, and length for `httparse`. Each chunked body after it has the same data, trailer section, and length. |
 
 The transport checks the bounds of [Bound the memory and the work of a connection](../docs/content/limits.md)
@@ -103,6 +104,10 @@ The seeds of `h2_send` are frame sequences of a peer that change the send window
 each after the control byte of the target: WINDOW_UPDATE on the connection and on streams, a
 smaller and a larger `SETTINGS_INITIAL_WINDOW_SIZE`, a reset, a GOAWAY, and the stream errors of a
 WINDOW_UPDATE of 0 and of a window past 2^31 - 1. Each name gives the RFC 9113 section.
+
+The seeds of `dns_message` are the SVCB and HTTPS vectors of RFC 9460, appendix D (figures 2, 4, 7,
+9, and 10), each in a response for `example.com`, with an A record, a compressed CNAME, an SOA, and
+a query for an HTTPS record. Its input has no control bytes.
 
 `differential` has no control bytes and no seeds of its own. Its corpus starts from the seeds of
 `request` and `chunked`, with their control bytes removed and a chunked request head before each
