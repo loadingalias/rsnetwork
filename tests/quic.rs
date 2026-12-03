@@ -3,6 +3,7 @@
 //! the region that they arrived in, with no copy before decryption, across coalesced packets and
 //! the datagrams of a segmented receive. Version negotiation follows RFC 9000, section 6, and each
 //! built packet is the same bytes for the same random source.
+#![cfg(feature = "tls")]
 
 use core::num::NonZeroUsize;
 use std::assert_matches;

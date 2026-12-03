@@ -87,13 +87,13 @@ required-features = ["tcp", "tls", "os-entropy"]
 [[example]]
 name = "h1_interop_caller"
 path = "tests/h1/caller_driven.rs"
-required-features = ["tcp"]
+required-features = ["tcp", "os-entropy"]
 
 # The loopback endpoint for the independent QUIC peer check.
 [[example]]
 name = "quic_interop"
 path = "tests/quic/interop.rs"
-required-features = ["tls"]
+required-features = ["os-entropy"]
 
 [lints]
 workspace = true

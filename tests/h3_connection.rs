@@ -1,5 +1,5 @@
 //! The HTTP/3 connection exchanges encrypted QUIC datagrams with an HTTP engine or a wire peer.
-#![cfg(feature = "tls")]
+#![cfg(feature = "os-entropy")]
 
 mod counting;
 #[expect(dead_code, reason = "the QUIC suites share the path and its impairment profiles")]

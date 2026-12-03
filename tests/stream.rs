@@ -2,6 +2,7 @@
 //! the ciphertext between them. The rules: a clean close needs `close_notify`, a write that ends
 //! early reports the bytes whose records went, and the evidence names the key exchange and the
 //! authentication of the peer.
+#![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};

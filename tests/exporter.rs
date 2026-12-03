@@ -2,6 +2,7 @@
 //! binds a proof of possession to one connection and one authentication instance, as a native
 //! session profile does: the client derives the proof and sends it over the connection, and the
 //! server derives the proof that it expects on its own end. The test is the binding of both ends.
+#![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};

@@ -10,7 +10,6 @@ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
-use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
@@ -25,16 +24,24 @@ use rsnetwork::hpack::{FieldLine, Lines};
 use rsnetwork::message::{Stream, Version};
 use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
-use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, TimeProvider, UnixTime,
-};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
+// The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
+#[cfg(feature = "os-entropy")]
+use {
+    rsnetwork::tls::{
+        CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
+        ServerConfig, ServerOptions, TimeProvider, UnixTime,
+    },
+    std::sync::Arc,
+};
 
+#[cfg(feature = "os-entropy")]
 const CA: &[u8] = include_bytes!("tls/ca.der");
+#[cfg(feature = "os-entropy")]
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
 
 /// 2027-01-01, inside the validity of each test certificate.
+#[cfg(feature = "os-entropy")]
 const VALID: u64 = 1_798_761_600;
 
 const HEAD: h1::Limits = h1::Limits {
@@ -95,6 +102,7 @@ const CLIENT_LIMITS: client::Limits = client::Limits {
     queue: QUEUE,
 };
 
+#[cfg(feature = "os-entropy")]
 const TLS: TlsLimits = TlsLimits {
     input_bytes: 32 * 1024,
     key_records_max: u64::MAX,
@@ -112,9 +120,11 @@ const ENDPOINT: Endpoint = Endpoint {
 const FRAME: usize = 1 << 14;
 
 /// A wall clock that stays at one time.
+#[cfg(feature = "os-entropy")]
 #[derive(Debug)]
 struct At(u64);
 
+#[cfg(feature = "os-entropy")]
 impl TimeProvider for At {
     fn current_time(&self) -> Option<UnixTime> {
         Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
@@ -138,10 +148,12 @@ fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 24).unwrap())
 }
 
+#[cfg(feature = "os-entropy")]
 fn certificate(der: &[u8]) -> CertificateDer<'static> {
     CertificateDer::from(der.to_vec())
 }
 
+#[cfg(feature = "os-entropy")]
 fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     ServerConfig::new(ServerOptions {
         identity: Identity {
@@ -158,6 +170,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     .unwrap()
 }
 
+#[cfg(feature = "os-entropy")]
 fn client_config(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         roots: &[certificate(CA)],
@@ -227,6 +240,7 @@ impl Pair {
     }
 
     /// Over TLS: the server offers `h2` and `http/1.1`, and the client `h2`.
+    #[cfg(feature = "os-entropy")]
     fn tls() -> Self {
         let config = client_config(&[b"h2"]);
         let client = client::Http2::tls(&config, "server.test", (CLIENT_LIMITS, TLS), clock(), &budget()).unwrap();
@@ -311,7 +325,6 @@ impl Pair {
     }
 }
 
-#[cfg(feature = "tower")]
 /// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
 /// of its own.
 fn own_regions() -> Pool {
@@ -323,13 +336,14 @@ fn own_regions() -> Pool {
     .unwrap()
 }
 
+#[cfg(feature = "tower")]
 #[test]
 fn tower_serves_a_caller_driven_http2_upload_without_a_runtime() {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
     use rsnetwork::http::{Adapter, Body as _};
     use rsnetwork::tower::{Bytes, dispatch};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     let now = at(0);
     let mut pair = Pair::plain();
@@ -397,7 +411,11 @@ fn http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls()
     use rsnetwork::http::{Adapter, Response};
 
     let adapter = Adapter::new(HEAD, &budget());
-    for (mut pair, scheme) in [(Pair::plain(), "http"), (Pair::tls(), "https")] {
+    for (mut pair, scheme) in [
+        (Pair::plain(), "http"),
+        #[cfg(feature = "os-entropy")]
+        (Pair::tls(), "https"),
+    ] {
         let now = at(0);
         let client = pair.send(&get(b"/a%2Fb?x=1"), later(), now);
         let (stream, response) = (0..16)
@@ -494,7 +512,11 @@ fn a_complete_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_par
 /// the GOAWAY, so the response in flight never completes.
 #[test]
 fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
-    for mut pair in [Pair::plain(), Pair::tls()] {
+    for mut pair in [
+        Pair::plain(),
+        #[cfg(feature = "os-entropy")]
+        Pair::tls(),
+    ] {
         let a = pair.send(&get(b"/a"), later(), at(0));
         let b = pair.send(&get(b"/b"), later(), at(0));
         // The server takes the first request. The second one arrives, and the application does
@@ -795,6 +817,7 @@ fn a_deadline_resets_its_stream_at_the_next_drive_also_with_no_call_of_its_own()
     assert!(pair.client.response(quick, at(1_000)).unwrap().is_none());
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_the_deadline_covers_the_handshake() {
     let config = client_config(&[b"h2"]);
@@ -804,6 +827,7 @@ fn over_tls_the_deadline_covers_the_handshake() {
     assert_matches!(client.response(stream, at(100)), Err(error) if error.kind() == Kind::Deadline);
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_server_that_selects_http_1_1_ends_an_http2_client() {
     let config = client_config(&[b"h2", b"http/1.1"]);
@@ -831,6 +855,7 @@ fn over_tls_a_server_that_selects_http_1_1_ends_an_http2_client() {
     assert_matches!(client.release(), Some(Err(error)) if error.kind() == Kind::Unsupported);
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn a_close_after_the_exchange_sends_goaway_and_releases_both_ends() {
     let mut pair = Pair::tls();
@@ -887,6 +912,7 @@ fn a_reset_of_the_transport_ends_each_body_in_flight_as_reset_not_complete() {
     assert_matches!(pair.server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Partial);
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn a_response_before_the_end_of_the_request_body_leaves_the_client_working() {
     let mut pair = Pair::tls();

@@ -9,6 +9,7 @@
 //!
 //! The client is a harness: rustls runs its handshake, and the packet layer of the core seals and
 //! opens its packets. It sends each frame that a test gives it, on a path with no loss.
+#![cfg(feature = "os-entropy")]
 
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};

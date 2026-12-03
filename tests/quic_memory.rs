@@ -4,6 +4,7 @@
 //! streams that are not in use. A rustls call keeps what it gives with the charges that it
 //! reserved, so capacity that another owner of the budget takes while it runs fails no handshake
 //! (N116).
+#![cfg(feature = "os-entropy")]
 
 mod counting;
 

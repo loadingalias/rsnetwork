@@ -12,29 +12,40 @@ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
-use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::client;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits, Framing};
+use rsnetwork::drive::{Blocked, Ecn, Endpoint, Kind, Received, TurnLimits};
+use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
-use rsnetwork::host::{Connection, Io as _, Wait};
-use rsnetwork::message::{RequestHead, Stream};
+use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
-use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, TimeProvider, Tls, UnixTime,
+use rsnetwork::value::{Field, Status};
+// The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
+#[cfg(feature = "os-entropy")]
+use {
+    rsnetwork::client,
+    rsnetwork::drive::{Inbound, Outbound},
+    rsnetwork::h1::Framing,
+    rsnetwork::host::Connection,
+    rsnetwork::message::{RequestHead, Stream},
+    rsnetwork::tls::{
+        CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer,
+        Resumption, ServerConfig, ServerOptions, TimeProvider, Tls, UnixTime,
+    },
+    rsnetwork::value::{Authority, Method, Target},
+    std::sync::Arc,
 };
-use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
+#[cfg(feature = "os-entropy")]
 const CA: &[u8] = include_bytes!("tls/ca.der");
+#[cfg(feature = "os-entropy")]
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
 
 /// 2027-01-01, inside the validity of each test certificate.
+#[cfg(feature = "os-entropy")]
 const VALID: u64 = 1_798_761_600;
 
 const HEAD: h1::Limits = h1::Limits {
@@ -88,6 +99,7 @@ const LIMITS: Limits = Limits {
     cleartext: Cleartext::Http1,
 };
 
+#[cfg(feature = "os-entropy")]
 const TLS: TlsLimits = TlsLimits {
     input_bytes: 32 * 1024,
     key_records_max: u64::MAX,
@@ -105,9 +117,11 @@ const ENDPOINT: Endpoint = Endpoint {
 };
 
 /// A wall clock that stays at one time.
+#[cfg(feature = "os-entropy")]
 #[derive(Debug)]
 struct At(u64);
 
+#[cfg(feature = "os-entropy")]
 impl TimeProvider for At {
     fn current_time(&self) -> Option<UnixTime> {
         Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
@@ -127,10 +141,12 @@ fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 24).unwrap())
 }
 
+#[cfg(feature = "os-entropy")]
 fn certificate(der: &[u8]) -> CertificateDer<'static> {
     CertificateDer::from(der.to_vec())
 }
 
+#[cfg(feature = "os-entropy")]
 fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     ServerConfig::new(ServerOptions {
         identity: Identity {
@@ -147,6 +163,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     .unwrap()
 }
 
+#[cfg(feature = "os-entropy")]
 fn client_config(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         roots: &[certificate(CA)],
@@ -164,11 +181,13 @@ fn plain() -> Http {
     Http::plain(LIMITS, clock(), &budget()).unwrap()
 }
 
+#[cfg(feature = "os-entropy")]
 fn tls(protocols: &[&[u8]]) -> Http {
     Http::tls(&server_config(protocols), (LIMITS, TLS), clock(), &budget()).unwrap()
 }
 
 /// The TLS client of the core, which offers `protocols`.
+#[cfg(feature = "os-entropy")]
 fn tls_client(protocols: &[&[u8]]) -> client::Http1 {
     let limits = client::Limits {
         head: HEAD,
@@ -187,6 +206,7 @@ fn tls_client(protocols: &[&[u8]]) -> client::Http1 {
     .unwrap()
 }
 
+#[cfg(feature = "os-entropy")]
 fn get() -> client::Request<'static> {
     client::Request {
         method: Method::GET,
@@ -227,6 +247,7 @@ fn take(server: &mut Http) -> Vec<u8> {
 
 /// Gives `bytes` to the client as one read-only received region. The next call of the client
 /// reads them.
+#[cfg(feature = "os-entropy")]
 fn give_client(client: &mut client::Http1, bytes: &[u8]) {
     let received = Received {
         region: Lease::from(bytes.to_vec()),
@@ -237,6 +258,7 @@ fn give_client(client: &mut client::Http1, bytes: &[u8]) {
 }
 
 /// Moves the bytes between a TLS client and the server until the server gives a request head.
+#[cfg(feature = "os-entropy")]
 fn handshake(client: &mut client::Http1, server: &mut Http) -> (Stream, RequestHead) {
     assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
     for _ in 0..16 {
@@ -255,6 +277,7 @@ fn handshake(client: &mut client::Http1, server: &mut Http) -> (Stream, RequestH
 }
 
 /// Each TLS record in `bytes`, which holds whole records: its bytes.
+#[cfg(feature = "os-entropy")]
 fn records(mut bytes: &[u8]) -> Vec<&[u8]> {
     let mut records = Vec::new();
     while let [_, _, _, high, low, ..] = *bytes {
@@ -267,6 +290,7 @@ fn records(mut bytes: &[u8]) -> Vec<&[u8]> {
 
 /// A full data record of the body: a header, 2^14 bytes of content, its content type, and a
 /// 16-byte tag.
+#[cfg(feature = "os-entropy")]
 fn full_record(record: &[u8]) -> bool {
     record.len() == 5 + RECORD + 1 + 16
 }
@@ -320,7 +344,11 @@ fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_fi
         Some(Delivery::Partial { finished: true, accepted: 20_000, error }) if error.kind() == Kind::Partial
     );
     assert_matches!(server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Partial);
+}
 
+#[cfg(feature = "os-entropy")]
+#[test]
+fn over_tls_a_partial_delivery_counts_only_the_records_whose_bytes_each_went() {
     // Over TLS a record counts when each of its bytes went: two full records and 100 bytes of the
     // third give two records of the body.
     let mut client = tls_client(&[b"http/1.1"]);
@@ -511,6 +539,7 @@ fn a_shutdown_tells_the_client_which_requests_the_server_did_not_process() {
     assert_eq!(ends(&mut server), Some(Ok(())));
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_shutdown_sends_close_notify_before_the_linger() {
     // The peer is the client engine of the core over TLS, which the test drives explicitly.
@@ -718,7 +747,7 @@ fn tower_serves_a_chunked_http1_upload_on_a_caller_driven_connection() {
     use core::task::{Context, Poll, Waker};
     use rsnetwork::http::{Adapter, StatusCode};
     use rsnetwork::tower::{Bytes, dispatch};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     let mut server = plain();
     give(
@@ -826,6 +855,7 @@ fn a_reset_inside_the_request_body_ends_it_reset_not_truncated() {
     assert_matches!(server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Partial);
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_the_head_timeout_bounds_the_handshake() {
     let mut server = tls(&[b"http/1.1"]);
@@ -838,6 +868,7 @@ fn over_tls_the_head_timeout_bounds_the_handshake() {
     assert_matches!(server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Deadline);
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_client_that_selects_another_protocol_ends_the_server() {
     let mut client = tls_client(&[b"spdy/3.1"]);
@@ -865,6 +896,7 @@ fn over_tls_a_client_that_selects_another_protocol_ends_the_server() {
 /// A client that refuses the certificate of the server and drops resets the connection with no
 /// alert (N131). The handshake did not complete, so the server ends with the failure of a reset
 /// as with the failure of an end of input, each with its reason, and not cleanly.
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_reset_or_an_end_before_the_handshake_completed_ends_the_server_with_its_failure() {
     for (reset, reason) in [

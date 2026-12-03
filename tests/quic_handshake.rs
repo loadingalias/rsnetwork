@@ -1,5 +1,6 @@
 //! The QUIC handshake of the connection engine (N303): RFC 9000 and RFC 9001 over a transport in
 //! memory, with the certificates of `tests/tls/`.
+#![cfg(feature = "os-entropy")]
 
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};

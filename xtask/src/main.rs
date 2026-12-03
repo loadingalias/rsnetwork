@@ -31,8 +31,9 @@ Usage: cargo xtask <command> [arguments]
 
 Commands
   fix [Cargo args]     Apply Clippy fixes, format, then fail on the lints that remain (local only)
-  check [Cargo args]   Check formatting, lints, rustdoc, the protocol-only build and its
-                       closure, and change no file (the CI gate)
+  check [Cargo args]   Check formatting, lints, rustdoc, all targets of rsnetwork in its
+                       default, TLS-only, and protocol-only builds, and the closure, and
+                       change no file (the CI gate)
   test [Nextest args]  Run the tests; with no arguments, also run the doctests
   model [--tlc-heap-mib=N --tlc-fp-mib=N] [model[/file]]...
                        Check the TLA+ models in models/; with no argument, every profile
@@ -193,8 +194,13 @@ struct Repo {
 
 impl Repo {
     fn open() -> Result<Self, Failure> {
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let root = manifest.parent().unwrap_or(manifest).to_path_buf();
+        // `cargo run` sets the directory at each run. The value of compile time can name another
+        // checkout that shares the target directory.
+        let manifest = PathBuf::from(
+            env::var_os("CARGO_MANIFEST_DIR")
+                .ok_or_else(|| Failure::new("CARGO_MANIFEST_DIR is not set: run `cargo xtask`".to_owned()))?,
+        );
+        let root = manifest.parent().unwrap_or(&manifest).to_path_buf();
         let path = root.join("rust-toolchain.toml");
         let text = fs::read_to_string(&path).map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
         let channel = text
@@ -297,10 +303,10 @@ impl Repo {
         )
     }
 
-    /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on the
-    /// protocol-only build of `rsnetwork`, which no other step compiles, and on `rsnetwork` and
-    /// its tests for [`WASI_TARGET`]. On a host other than Linux, the lints and rustdoc also run
-    /// on [`LINUX_PACKAGE`] for [`LINUX_TARGET`].
+    /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on all
+    /// targets of `rsnetwork` in its default, TLS-only, and protocol-only builds, so `cargo test`
+    /// compiles in each, and on `rsnetwork` and its tests for [`WASI_TARGET`]. On a host other
+    /// than Linux, the lints and rustdoc also run on [`LINUX_PACKAGE`] for [`LINUX_TARGET`].
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
         step("fmt --check", &mut self.cargo(&["fmt", "--all", "--check"]))?;
@@ -313,32 +319,27 @@ impl Repo {
             self.cargo(&["clippy", "--locked", "--all-targets", "--quiet"])
                 .args(&scope),
         )?;
-        step(
-            "clippy protocol-only",
-            &mut self.cargo(&[
-                "clippy",
-                "--locked",
-                "--package",
-                "rsnetwork",
-                "--lib",
-                "--no-default-features",
-                "--quiet",
-            ]),
-        )?;
-        step(
-            "clippy tls without os-entropy",
-            &mut self.cargo(&[
-                "clippy",
-                "--locked",
-                "--package",
-                "rsnetwork",
-                "--lib",
-                "--no-default-features",
-                "--features",
-                "tls",
-                "--quiet",
-            ]),
-        )?;
+        for (build, features) in [
+            ("protocol-only", &["--no-default-features"][..]),
+            (
+                "tls without os-entropy",
+                &["--no-default-features", "--features", "tls"],
+            ),
+            ("default", &[]),
+        ] {
+            step(
+                &format!("clippy {build}"),
+                self.cargo(&[
+                    "clippy",
+                    "--locked",
+                    "--package",
+                    "rsnetwork",
+                    "--all-targets",
+                    "--quiet",
+                ])
+                .args(features),
+            )?;
+        }
         step(
             "clippy wasm32-wasip1",
             &mut self.cargo(&[

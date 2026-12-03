@@ -5,6 +5,7 @@
 //! the RFC or from a run of the same engines with the flood or the fault off, never from the code
 //! under test. The other cells are path tests of their own engine tasks: the conformance page of
 //! the documentation names each one.
+#![cfg(feature = "os-entropy")]
 
 #[expect(
     dead_code,

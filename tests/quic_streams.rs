@@ -4,6 +4,7 @@
 //! the delivery of packets (N306, N320), the paths and the close of a connection (N307; RFC
 //! 9000, sections 8.2, 9, 10.2, and 14, and RFC 8899), and the batches for segmentation offload
 //! (N308). Each end sends in batches of up to 64 datagrams, as a host with GSO does.
+#![cfg(feature = "os-entropy")]
 
 #[expect(
     dead_code,

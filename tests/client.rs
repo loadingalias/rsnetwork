@@ -9,7 +9,6 @@ use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
@@ -21,16 +20,24 @@ use rsnetwork::h2;
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::message::ResponseHead;
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
-use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, TimeProvider, Tls, UnixTime,
-};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
+// The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
+#[cfg(feature = "os-entropy")]
+use {
+    rsnetwork::tls::{
+        CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
+        ServerConfig, ServerOptions, TimeProvider, Tls, UnixTime,
+    },
+    std::sync::Arc,
+};
 
+#[cfg(feature = "os-entropy")]
 const CA: &[u8] = include_bytes!("tls/ca.der");
+#[cfg(feature = "os-entropy")]
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
 
 /// 2027-01-01, inside the validity of each test certificate.
+#[cfg(feature = "os-entropy")]
 const VALID: u64 = 1_798_761_600;
 
 const HEAD: h1::Limits = h1::Limits {
@@ -75,6 +82,7 @@ const LIMITS: Limits = Limits {
     queue: NonZeroUsize::new(16).unwrap(),
 };
 
+#[cfg(feature = "os-entropy")]
 const TLS: TlsLimits = TlsLimits {
     input_bytes: 32 * 1024,
     key_records_max: u64::MAX,
@@ -89,9 +97,11 @@ const ENDPOINT: Endpoint = Endpoint {
 };
 
 /// A wall clock that stays at one time.
+#[cfg(feature = "os-entropy")]
 #[derive(Debug)]
 struct At(u64);
 
+#[cfg(feature = "os-entropy")]
 impl TimeProvider for At {
     fn current_time(&self) -> Option<UnixTime> {
         Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
@@ -121,6 +131,7 @@ fn get() -> Request<'static> {
     }
 }
 
+#[cfg(feature = "os-entropy")]
 fn certificate(der: &[u8]) -> CertificateDer<'static> {
     CertificateDer::from(der.to_vec())
 }
@@ -128,8 +139,16 @@ fn certificate(der: &[u8]) -> CertificateDer<'static> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
     Plain,
+    #[cfg(feature = "os-entropy")]
     Tls,
 }
+
+/// Each transport of the build.
+const TRANSPORTS: &[Transport] = &[
+    Transport::Plain,
+    #[cfg(feature = "os-entropy")]
+    Transport::Tls,
+];
 
 /// One response of the server: its framing, the parts of its body, and whether it ends.
 struct Reply {
@@ -149,12 +168,16 @@ impl Reply {
 }
 
 /// The server end: the server engine over TCP or over TLS.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "each pair holds one server end in place, as the client does"
+#[cfg_attr(
+    feature = "os-entropy",
+    expect(
+        clippy::large_enum_variant,
+        reason = "each pair holds one server end in place, as the client does"
+    )
 )]
 enum Peer {
     Plain(Connection<Server>),
+    #[cfg(feature = "os-entropy")]
     Tls(Connection<Tls<Server>>),
 }
 
@@ -163,6 +186,7 @@ macro_rules! each {
     ($peer:expr, $connection:ident => $body:expr) => {
         match $peer {
             Peer::Plain($connection) => $body,
+            #[cfg(feature = "os-entropy")]
             Peer::Tls($connection) => $body,
         }
     };
@@ -194,6 +218,7 @@ fn queues(budget: &Budget) -> (Inbound, Outbound) {
     )
 }
 
+#[cfg(feature = "os-entropy")]
 fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     ServerConfig::new(ServerOptions {
         identity: Identity {
@@ -210,6 +235,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     .unwrap()
 }
 
+#[cfg(feature = "os-entropy")]
 fn client_config(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         roots: &[certificate(CA)],
@@ -229,6 +255,10 @@ impl Pair {
     }
 
     /// A pair whose ends offer and accept `protocols` over TLS.
+    #[cfg_attr(
+        not(feature = "os-entropy"),
+        expect(unused_variables, reason = "only the TLS transport offers protocols")
+    )]
     fn with(transport: Transport, replies: Vec<Reply>, (offered, accepted): (&[&[u8]], &[&[u8]])) -> Self {
         let budget = budget();
         let (inbound, outbound) = queues(&budget);
@@ -238,6 +268,7 @@ impl Pair {
                 Http1::plain(LIMITS, clock(), &budget).unwrap(),
                 Peer::Plain(Connection::new(engine, inbound, outbound, Some(clock())).unwrap()),
             ),
+            #[cfg(feature = "os-entropy")]
             Transport::Tls => {
                 let tls = Tls::server(&server_config(accepted), engine, (inbound, outbound), TLS, &budget).unwrap();
                 let (inbound, outbound) = queues(&budget);
@@ -314,6 +345,7 @@ impl Pair {
                     let reply = self.replies.pop_front().expect("a reply for each request");
                     let (server, outbound) = match &mut self.server {
                         Peer::Plain(connection) => connection.parts(),
+                        #[cfg(feature = "os-entropy")]
                         Peer::Tls(connection) => connection.parts().0.parts(),
                     };
                     let head = Backing::from(Vec::with_capacity(256));
@@ -420,7 +452,7 @@ fn send(
 
 #[test]
 fn a_slow_body_meets_its_original_deadline_with_its_partial_progress() {
-    for transport in [Transport::Plain, Transport::Tls] {
+    for &transport in TRANSPORTS {
         // A body of 100 bytes, of which the server sends 10, and then nothing.
         let mut pair = Pair::new(
             transport,
@@ -470,6 +502,7 @@ fn a_slow_body_meets_its_original_deadline_with_its_partial_progress() {
     }
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_the_deadline_covers_the_handshake() {
     let mut pair = Pair::new(Transport::Tls, Vec::new());
@@ -487,7 +520,7 @@ fn over_tls_the_deadline_covers_the_handshake() {
 #[test]
 fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
     let deadline = Deadline::at(at(1_000));
-    for transport in [Transport::Plain, Transport::Tls] {
+    for &transport in TRANSPORTS {
         // The body arrives in two parts. The application reads the first, and leaves the second,
         // 32 bytes, unread. That is within the drain, so the connection carries the next
         // request, and its response is exactly its own.
@@ -543,6 +576,7 @@ fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
     }
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify() {
     let reply = || Reply {
@@ -581,6 +615,7 @@ fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify()
     assert!(matches!(outcome, Outcome::Truncated), "{outcome:?}");
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_server_that_selects_another_protocol_ends_the_client() {
     let mut pair = Pair::with(Transport::Tls, Vec::new(), (&[b"h2", b"http/1.1"], &[b"h2"]));
@@ -601,6 +636,7 @@ fn over_tls_a_server_that_selects_another_protocol_ends_the_client() {
     );
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn a_close_after_the_exchange_sends_close_notify_and_releases_the_client() {
     let mut pair = Pair::new(Transport::Tls, vec![Reply::whole(b"done")]);
@@ -624,6 +660,7 @@ fn a_close_after_the_exchange_sends_close_notify_and_releases_the_client() {
     assert_eq!(server.parts().0.closure(), Some(rsnetwork::tls::Closure::Notified));
 }
 
+#[cfg(feature = "os-entropy")]
 #[test]
 fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
     let reply = || Reply {
@@ -665,7 +702,7 @@ fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
 
 #[test]
 fn a_response_before_the_end_of_the_request_body_leaves_the_client_working() {
-    for transport in [Transport::Plain, Transport::Tls] {
+    for &transport in TRANSPORTS {
         // The server answers at the request head, before the body, in three parts.
         let reply = Reply {
             framing: Framing::Length(9),
@@ -917,7 +954,7 @@ fn a_request_written_before_the_tls_handshake_goes_when_its_calls_go_on() {
     let deadline = Deadline::at(at(1_000));
     let part = Lease::from(vec![b'u'; 4096]);
     let trailers = [Field::new(b"x-trailer", b"done").unwrap()];
-    for transport in [Transport::Plain, Transport::Tls] {
+    for &transport in TRANSPORTS {
         for length in [None, Some(PARTS * 4096)] {
             // The server answers with a head and keeps its response open, so it reads each byte of
             // the upload.

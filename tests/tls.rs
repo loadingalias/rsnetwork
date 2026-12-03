@@ -3,6 +3,7 @@
 //! resumption, and the end of input. An unmodified rustls server is the independent peer of the
 //! record layer of the core: its suites, KeyUpdates, session tickets, and refused records. The
 //! certificates come from `tls/generate.sh`.
+#![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};

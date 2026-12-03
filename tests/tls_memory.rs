@@ -4,6 +4,7 @@
 //! budgets: the budget of each of its connections, and the budget of its configuration, which pays
 //! for the stored sessions. The profiles are the shapes that make rustls allocate the most: a
 //! chain of many one-byte certificates, a chain larger than a record, mTLS, and resumption.
+#![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
 use core::cell::{Cell, RefCell};
