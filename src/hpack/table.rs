@@ -336,7 +336,7 @@ impl Table {
             (used, held, count) = (used - entry_bytes, held - entry_bytes - OVERHEAD, count - 1);
         }
         let room = |need: usize, first: usize, most: usize| quarter(need.max(first)).min(most);
-        if used + bytes > self.ring.len() && !self.grow_ring(room(used + bytes, FIRST_BYTES, self.max)) {
+        if used + bytes > self.ring.len() && !self.grow_ring(room(used + bytes, FIRST_BYTES, self.max), self.used) {
             return false;
         }
         if count == self.entries.capacity() {
@@ -348,11 +348,92 @@ impl Table {
         true
     }
 
-    /// Grows the ring to `len` bytes. Entries that start at 0 do not wrap, so the ring grows in
-    /// place, and no entry moves. Else the bytes of the entries move into a new ring, oldest
-    /// first, so that the oldest entry starts at 0. Gives `false` when the memory is not
-    /// available.
-    fn grow_ring(&mut self, len: usize) -> bool {
+    /// Writes `bytes` into the free room of the ring, `at` bytes after the entries: a part of an
+    /// entry in progress, which [`adopt`](Self::adopt) completes. It evicts nothing, so no byte of
+    /// an entry changes before the new entry is complete. A ring with too little free room grows
+    /// in quarter steps, at most to twice the limit: the codec charges the limit a second time
+    /// for the entry in progress. Gives `false` when the memory is not available.
+    pub(crate) fn stage(&mut self, at: usize, bytes: &[u8]) -> bool {
+        if !self.stage_room(at, bytes.len()) {
+            return false;
+        }
+        let start = self.wrap(self.head + self.used + at);
+        let (front, back) = bytes.split_at(bytes.len().min(self.ring.len() - start));
+        self.ring[start..start + front.len()].copy_from_slice(front);
+        self.ring[..back.len()].copy_from_slice(back);
+        true
+    }
+
+    /// Copies the first `len` bytes of entry `index`, its name and then its value, to the free
+    /// room after the entries, as [`stage`](Self::stage) does at 0.
+    pub(crate) fn stage_entry(&mut self, index: usize, len: usize) -> bool {
+        if !self.stage_room(0, len) {
+            return false;
+        }
+        // A growth moves the entries, so the start of the entry is read after it.
+        let Some(entry) = self.entries.get(index) else {
+            return false;
+        };
+        let (mut from, mut to, mut left) = (entry.start as usize, self.wrap(self.head + self.used), len);
+        while left > 0 {
+            let part = left.min(self.ring.len() - from).min(self.ring.len() - to);
+            self.ring.copy_within(from..from + part, to);
+            (from, to, left) = (self.wrap(from + part), self.wrap(to + part), left - part);
+        }
+        true
+    }
+
+    /// Whether the ring holds `len` more bytes `at` bytes after the entries, with no eviction,
+    /// after a growth when it needs one.
+    fn stage_room(&mut self, at: usize, len: usize) -> bool {
+        let need = self.used + at + len;
+        need <= self.ring.len() || self.grow_staged(need, self.used + at)
+    }
+
+    /// The growth of [`stage_room`](Self::stage_room), out of line, as [`grow`](Self::grow) is.
+    #[cold]
+    #[inline(never)]
+    fn grow_staged(&mut self, need: usize, keep: usize) -> bool {
+        let len = quarter(need.max(FIRST_BYTES)).min(self.limit.saturating_mul(2));
+        len >= need && self.grow_ring(len, keep)
+    }
+
+    /// Makes the newest entry of the bytes that [`stage`](Self::stage) wrote after the entries: a
+    /// name of `name` bytes, and then a value of `value` bytes. It first evicts the oldest
+    /// entries until the entry fits, as an insertion does, and it moves no byte. The caller
+    /// checks that the entry is at most the maximum size. Gives `false` when the memory of its
+    /// position is not available: then the table did not change.
+    pub(crate) fn adopt(&mut self, name: usize, value: usize) -> bool {
+        let bytes = name + value;
+        // The ring holds the entry already, so this grows only the positions.
+        if !self.reserve(bytes) {
+            return false;
+        }
+        let (start, size) = (self.wrap(self.head + self.used), bytes + OVERHEAD);
+        assert!(size <= self.max, "the caller checked the size of the entry");
+        while self.size + size > self.max {
+            self.evict();
+        }
+        if self.entries.is_empty() {
+            // The eviction of each entry put the head at 0, and the new entry did not move.
+            self.head = start;
+        }
+        self.entries.push_front(Entry {
+            start: position(start),
+            name: position(name),
+            value: position(value),
+        });
+        self.used += bytes;
+        self.size += size;
+        true
+    }
+
+    /// Grows the ring to `len` bytes, and keeps the first `keep` bytes from its head: the
+    /// entries, and the bytes of an entry in progress after them. Entries that start at 0 do not
+    /// wrap, so the ring grows in place, and no entry moves. Else the kept bytes move into a new
+    /// ring, oldest first, so that the oldest entry starts at 0. Gives `false` when the memory is
+    /// not available.
+    fn grow_ring(&mut self, len: usize, keep: usize) -> bool {
         if self.head == 0 {
             if self.ring.try_reserve_exact(len - self.ring.len()).is_err() {
                 return false;
@@ -364,9 +445,9 @@ impl Table {
         if ring.try_reserve_exact(len).is_err() {
             return false;
         }
-        let first = self.used.min(self.ring.len() - self.head);
+        let first = keep.min(self.ring.len() - self.head);
         ring.extend_from_slice(&self.ring[self.head..self.head + first]);
-        ring.extend_from_slice(&self.ring[..self.used - first]);
+        ring.extend_from_slice(&self.ring[..keep - first]);
         ring.resize(len, 0);
         let (old, head) = (self.ring.len(), self.head);
         for entry in &mut self.entries {

@@ -673,20 +673,56 @@ fn a_read_of_the_encoder_stream_stops_at_its_work_limit() {
     let mut insert = hex("3fe11f 4161 7f b00e");
     insert.extend([b'v'; 1967]);
     peer.receive(&insert);
-    // Each duplicate is 1 byte that copies the entry two times: 1 + 2 * 1968 = 3937 work. A call
-    // stops at the first step after its work reaches 10,000: after three duplicates.
+    // Each duplicate is 1 byte that copies the entry one time: 1 + 1968 = 1969 work. A call stops
+    // at the first step after its work reaches 10,000: after six duplicates.
     let duplicates = [0x00; 10];
     let read = peer
         .decoder
         .receive(&duplicates, &mut peer.stream)
         .expect("duplicates are valid");
-    assert_eq!(read, 3);
+    assert_eq!(read, 6);
     peer.receive(&duplicates[read..]);
     // 11 insertions, and the table holds the newest two.
     let lines = peer.decode(0, &hex("0c00 80 81"));
     let value = "v".repeat(1967);
     assert_eq!(lines, Ok(owned(&[("a", &value), ("a", &value)])));
     assert_eq!(peer.decode(4, &hex("0c00 82")), Err(DecodeError::Malformed));
+}
+
+/// An insertion that evicts the oldest entry arrives in two parts, at each cut. Between the
+/// parts, a field section still reads that entry: the bytes of an instruction in progress go
+/// into the free room of the ring, and no entry changes before the instruction completes.
+#[test]
+fn a_section_between_the_two_parts_of_an_insertion_reads_the_entry_that_it_evicts() {
+    // An insertion with a literal name of 1 byte and a value of 40 bytes (RFC 9204, section
+    // 4.3.3): an entry of 1 + 40 + 32 = 73 bytes. A capacity of 100 bytes holds one such entry.
+    let insert = |name: u8, value: u8| [&[0x41, name, 0x28][..], &[value; 40]].concat();
+    let (first, second) = ("v".repeat(40), "w".repeat(40));
+    let next = insert(b'b', b'w');
+    for cut in 1..next.len() {
+        let budget = budget();
+        let mut peer = Peer::new(limits(4096, 1), &budget);
+        peer.receive(&[hex("3f45"), insert(b'a', b'v')].concat());
+        peer.receive(&next[..cut]);
+        assert_eq!(
+            peer.decode(0, &NAMES_THE_FIRST_ENTRY),
+            Ok(owned(&[("a", &first)])),
+            "cut {cut}"
+        );
+        peer.receive(&next[cut..]);
+        // A Required Insert Count of 2, encoded as 3: the second entry, and then the first one,
+        // which the insertion evicted.
+        assert_eq!(
+            peer.decode(4, &hex("0380 10")),
+            Ok(owned(&[("b", &second)])),
+            "cut {cut}"
+        );
+        assert_eq!(
+            peer.decode(8, &hex("0300 81")),
+            Err(DecodeError::Malformed),
+            "cut {cut}"
+        );
+    }
 }
 
 #[test]

@@ -149,6 +149,14 @@ impl Dynamic {
         self.inserted += 1;
     }
 
+    /// Makes the newest entry of the bytes that an instruction wrote after the entries, a name of
+    /// `name` bytes and then a value of `value` bytes, as [`Table::adopt`] says.
+    pub(crate) fn adopt(&mut self, name: usize, value: usize) -> bool {
+        let adopted = self.ring.adopt(name, value);
+        self.inserted += u64::from(adopted);
+        adopted
+    }
+
     /// The absolute index of the entry with `name` and `value`, and of the newest entry with
     /// `name` whose absolute index is less than `below`.
     pub(crate) fn find(&self, name: &[u8], value: &[u8], below: u64) -> (Option<u64>, Option<u64>) {

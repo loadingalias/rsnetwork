@@ -384,8 +384,31 @@ pub(crate) struct Invalid;
 pub(crate) enum Refused {
     /// The string breaks RFC 7541, section 5.2.
     Invalid,
-    /// The output had no room for the decoded bytes, and the memory to grow it is not available.
+    /// The output did not take the decoded bytes: the memory for them is not available.
     Memory,
+}
+
+/// Where a decode puts its bytes: a `Vec`, or the ring of a table.
+pub(crate) trait Output {
+    /// The bytes that the output holds.
+    fn filled(&self) -> usize;
+
+    /// Appends `bytes`. Gives `false` when the memory for them is not available.
+    fn add(&mut self, bytes: &[u8]) -> bool;
+}
+
+/// A `Vec` takes the bytes in its capacity: its owner gives it the room of the `limit` of each
+/// decode, so no decode allocates.
+impl Output for Vec<u8> {
+    fn filled(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn add(&mut self, bytes: &[u8]) -> bool {
+        self.extend_from_slice(bytes);
+        true
+    }
 }
 
 impl From<Invalid> for Refused {
@@ -394,13 +417,13 @@ impl From<Invalid> for Refused {
     }
 }
 
-/// The least room of an output that a decode grows: each growth then doubles it.
-const FIRST_OUTPUT: usize = 16;
-
 /// Decodes the Huffman string `code` to its end, and gives the number of decoded bytes.
 ///
 /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes, so the
 /// caller can check a string longer than its space and keep the bytes in a fixed capacity.
+// Out of line, as the loop was before it took a generic output: inline, the loop changed the
+// decode loop of its caller, which cost up to 11% of the cycles of an HPACK decode (N227).
+#[inline(never)]
 pub(crate) fn decode(code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Refused> {
     Partial::default().decode(code, out, limit, true)
 }
@@ -422,12 +445,11 @@ impl Partial {
     /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes. It
     /// holds up to 128 decoded bytes before it appends them. It checks each code, and the end of
     /// the string when the piece `ends` it, before it appends the bytes before them. So a short
-    /// string that breaks RFC 7541 changes and allocates nothing. When `out` has no room for the
-    /// bytes that it appends, `out` grows: it doubles, at most to `limit`.
+    /// string that breaks RFC 7541 changes and allocates nothing.
     pub(crate) fn decode(
         &mut self,
         code: &[u8],
-        out: &mut Vec<u8>,
+        out: &mut impl Output,
         limit: usize,
         ends: bool,
     ) -> Result<usize, Refused> {
@@ -487,8 +509,11 @@ struct Chain<'a> {
     last: u64,
 }
 
+// Each step is inline in each instance of the decode loop: an instance for another output can be
+// in another codegen unit, where a step as a call cost up to 19% of the cycles of a decode (N227).
 impl Chain<'_> {
     /// Gives at least 56 bits, or all bits of the piece, with no branch on the number of bytes.
+    #[inline(always)]
     fn refill(&mut self) {
         let next = match self.rest.first_chunk() {
             Some(next) => u64::from_be_bytes(*next),
@@ -505,6 +530,7 @@ impl Chain<'_> {
     /// Decodes four lookups after a refill, which gives 4 × 12 bits before the end of the piece.
     /// Gives false, maybe after some of the lookups, for a code longer than [`FAST_BITS`] or a
     /// code past the end of the bits.
+    #[inline(always)]
     fn round(&mut self, held: &mut [u8; HELD], len: &mut usize) -> bool {
         self.refill();
         // The bytes of the round go to `held` in one store, so no branch depends on their number.
@@ -528,6 +554,7 @@ impl Chain<'_> {
 
     /// Decodes one or two codes: a code longer than [`FAST_BITS`], or the codes at the end of the
     /// piece. Gives false at the end of the piece. `held` has room for two bytes after `len`.
+    #[inline(always)]
     fn step(&mut self, held: &mut [u8; HELD], len: &mut usize) -> Result<bool, Invalid> {
         if self.bits < LONGEST {
             self.refill();
@@ -562,27 +589,15 @@ impl Chain<'_> {
     }
 }
 
-/// Appends `held` to `out` while `out` holds fewer than `limit` bytes, and gives its length. An
-/// output with no room grows: it doubles, at least to the bytes that it takes, and at most to
-/// `limit`.
+/// Appends `held` to `out` while `out` holds fewer than `limit` bytes, and gives its length.
 #[inline(always)]
-fn append(out: &mut Vec<u8>, held: &[u8], limit: usize) -> Result<usize, Refused> {
-    let take = held.len().min(limit.saturating_sub(out.len()));
-    if out.capacity() - out.len() < take {
-        grow(out, take, limit)?;
+fn append(out: &mut impl Output, held: &[u8], limit: usize) -> Result<usize, Refused> {
+    let take = held.len().min(limit.saturating_sub(out.filled()));
+    if out.add(&held[..take]) {
+        Ok(held.len())
+    } else {
+        Err(Refused::Memory)
     }
-    out.extend_from_slice(&held[..take]);
-    Ok(held.len())
-}
-
-/// Grows `out` to take `take` more bytes, as [`append`] says. Out of line: an output with room,
-/// such as the lines of an HPACK decoder, never grows.
-#[cold]
-#[inline(never)]
-fn grow(out: &mut Vec<u8>, take: usize, limit: usize) -> Result<(), Refused> {
-    let need = out.len() + take;
-    let grown = (out.capacity() * 2).max(FIRST_OUTPUT).min(limit).max(need);
-    out.try_reserve_exact(grown - out.len()).map_err(|_| Refused::Memory)
 }
 
 /// The table of the encoder, which the compiler makes from [`CODES`]: 2,048 bytes. The entry of

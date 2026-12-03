@@ -141,13 +141,20 @@ Each codec charges its largest memory to your budget when you make it. So no cha
 later, also after a peer changed the table. The state of each codec allocates only as it fills,
 from that charge, at most to its limit. The dynamic table and its entry positions grow in quarter
 steps: each growth takes the least size of 1, 1.25, 1.5, or 1.75 times a power of two that holds
-the need. The index of the encoder, the entry of an instruction in progress, and the list of the
-sections that wait grow by doubling. A field section allocates nothing. A budget that cannot pay refuses
-`Decoder::new`, `Lines::new`, or `Encoder::new` with `Kind::Overload`, and nothing is allocated.
+the need. The index of the encoder and the list of the sections that wait grow by doubling. A
+field section allocates nothing. A budget that cannot pay refuses `Decoder::new`, `Lines::new`, or
+`Encoder::new` with `Kind::Overload`, and nothing is allocated.
+
+The decoder has no buffer for the entry of an instruction. It decodes the name and the value, also
+a Huffman string, into the free room of the table after its entries, and the complete instruction
+makes them the newest entry with no copy. An instruction in progress evicts nothing. So a field
+section that comes between two parts of an instruction reads each entry, also one that the
+instruction evicts when it completes. When the free room is too small, the table grows: it can
+hold the entries and one entry in progress, at most twice `table_bytes`.
 
 | Limit | Bounds | Memory that it sets |
 | --- | --- | --- |
-| `Limits::table_bytes` | The capacity of the dynamic table. Send it as your `SETTINGS_QPACK_MAX_TABLE_CAPACITY`. A larger capacity on the encoder stream is an error of the encoder stream. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes` for the table, 12 bytes for the position of each of at most `table_bytes / 32` entries, and `table_bytes` for the entry that an instruction inserts |
+| `Limits::table_bytes` | The capacity of the dynamic table. Send it as your `SETTINGS_QPACK_MAX_TABLE_CAPACITY`. A larger capacity on the encoder stream is an error of the encoder stream. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes` for the table, 12 bytes for the position of each of at most `table_bytes / 32` entries, and `table_bytes` for the entry of an instruction in progress, which the table holds after its entries |
 | `Limits::blocked_streams` | The streams that wait for insertions at one time. Send it as your `SETTINGS_QPACK_BLOCKED_STREAMS`. One stream more is a connection error | `Decoder::new` charges 16 bytes for each blocked stream |
 | `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | `Lines::new` charges `list_bytes`, and the positions of at most `list_bytes / 32` lines |
 | `Limits::work` | The work of one call to `receive`: the bytes that it reads, and each byte that it copies to the dynamic table | None |

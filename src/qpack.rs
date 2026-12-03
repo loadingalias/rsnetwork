@@ -13,11 +13,12 @@
 //! names only entries that the decoder received, or it waits, blocked, until they arrive.
 //!
 //! Each charges its largest memory to the caller's budget when it is made, and allocates only as
-//! its state fills, from that charge: the dynamic table, the entry of an instruction in progress,
-//! and the list of sections that wait. The table grows in quarter steps, and the entry and the
-//! list by doubling, each at most to its limit. A field section allocates nothing, and a malformed
-//! instruction refuses before it allocates for bytes that it did not check. The decoder bounds the
-//! work of each read of the encoder stream, and the number of blocked streams.
+//! its state fills, from that charge: the dynamic table, and the list of sections that wait. The
+//! table grows in quarter steps, and the list by doubling, each at most to its limit. The decoder
+//! writes the entry of an instruction into the free room of its table, with no buffer and no copy.
+//! A field section allocates nothing, and a malformed instruction refuses before it allocates for
+//! bytes that it did not check. The decoder bounds the work of each read of the encoder stream,
+//! and the number of blocked streams.
 //!
 //! A field line that is sensitive goes as a literal that is never indexed (RFC 9204, section
 //! 7.1.3), with the rule of HPACK: the caller's mark, `authorization`, `proxy-authorization`, and

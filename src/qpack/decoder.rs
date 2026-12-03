@@ -11,19 +11,16 @@ use super::{Block, DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
 use crate::hpack;
 use crate::hpack::decoder::{Buffer, Part, Representation, Span, string};
-use crate::hpack::huffman::{Partial, Refused};
+use crate::hpack::huffman::{Output, Partial, Refused};
 use crate::hpack::integer;
 use crate::hpack::table::{Bytes, OVERHEAD, Table};
-
-/// The least room of the entry that an instruction inserts: its first growth takes the room of
-/// the first entry, and each later growth doubles it.
-const FIRST_ENTRY: usize = 16;
 
 /// The QPACK decoder of one connection: the one owner of its dynamic table.
 ///
 /// [`new`](Self::new) charges all of its memory, and allocates the list of blocked streams. The
-/// dynamic table and the entry that an instruction inserts allocate only as they fill, from that
-/// charge. A field section allocates nothing.
+/// dynamic table allocates only as it fills, from that charge. An instruction decodes its entry
+/// into the free room of the ring of the table, so an insertion has no buffer and no copy. A
+/// field section allocates nothing.
 pub struct Decoder {
     table: Dynamic,
     limits: Limits,
@@ -53,9 +50,28 @@ struct Reader {
     step: Step,
     stash: Stash,
     huffman: Partial,
-    /// The name and then the value of the entry that the instruction inserts. It grows by doubling
-    /// as checked bytes come, at most to the room of one entry in the capacity.
-    entry: Vec<u8>,
+    /// The bytes of the entry that the instruction inserts, its name and then its value, which
+    /// the ring of the table holds after its entries until the instruction completes.
+    staged: usize,
+}
+
+/// The entry that an instruction inserts, in the ring of `table` after its entries: the output of
+/// a Huffman string.
+struct Staged<'a> {
+    table: &'a mut Table,
+    len: usize,
+}
+
+impl Output for Staged<'_> {
+    fn filled(&self) -> usize {
+        self.len
+    }
+
+    fn add(&mut self, bytes: &[u8]) -> bool {
+        let at = self.len;
+        self.len += bytes.len();
+        self.table.stage(at, bytes)
+    }
 }
 
 /// The next part of an instruction on the encoder stream (RFC 9204, section 4.3).
@@ -75,10 +91,11 @@ enum Step {
 }
 
 impl Decoder {
-    /// Makes a decoder for `limits`. It charges its dynamic table of `table_bytes`, the space for
-    /// one entry of `table_bytes`, and a list of `blocked_streams` streams to `budget` before it
-    /// allocates. It refuses with [`Kind::Overload`], with no allocation, when the budget cannot
-    /// pay, or when `table_bytes` is above `u32::MAX`.
+    /// Makes a decoder for `limits`. It charges its dynamic table of `table_bytes`, the room of
+    /// one entry in progress of `table_bytes` after the entries of the table, and a list of
+    /// `blocked_streams` streams to `budget` before it allocates. It refuses with
+    /// [`Kind::Overload`], with no allocation, when the budget cannot pay, or when `table_bytes`
+    /// is above `u32::MAX`.
     pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let memory = Table::memory(limits.table_bytes)
             .and_then(|table| table.checked_add(limits.table_bytes))
@@ -108,7 +125,7 @@ impl Decoder {
                 step: Step::Start,
                 stash: Stash::default(),
                 huffman: Partial::default(),
-                entry: Vec::new(),
+                staged: 0,
             },
             failed: None,
             _charge: charge,
@@ -119,7 +136,7 @@ impl Decoder {
     ///
     /// An instruction can end in a later call: the decoder keeps its state. A call stops at the
     /// first step after its work reaches `work`, and then it read fewer bytes than `bytes`: give
-    /// the rest in the next call. One step copies at most two entries of the table. After the
+    /// the rest in the next call. One step copies at most one entry of the table. After the
     /// call, [`unblocked`](Self::unblocked) gives each stream whose field section can now decode.
     ///
     /// It writes an Insert Count Increment for the new entries into `out` when `out` has room for
@@ -177,33 +194,36 @@ impl Decoder {
                 else {
                     return Ok(());
                 };
-                reader.entry.clear();
+                reader.staged = 0;
+                let ring = &mut self.table.ring;
                 // The room for the name and the value of an entry in the capacity.
-                let room = self.table.ring.max().checked_sub(OVERHEAD);
+                let room = ring.max().checked_sub(OVERHEAD);
                 match first {
                     0x80.. => {
                         // Insert with Name Reference (RFC 9204, section 4.3.2).
-                        let name = if first & 0x40 != 0 {
-                            let (name, _) = STATIC
-                                .get(usize::try_from(value).map_err(|_| StreamError::Encoder)?)
-                                .ok_or(StreamError::Encoder)?;
-                            Bytes(name, &[])
-                        } else {
-                            self.table
-                                .ring
-                                .get(usize::try_from(value).map_err(|_| StreamError::Encoder)?)
-                                .ok_or(StreamError::Encoder)?
-                                .0
+                        let index = usize::try_from(value).map_err(|_| StreamError::Encoder)?;
+                        // The name of a static entry, or `None` for the name of a dynamic entry.
+                        let fixed = match first & 0x40 {
+                            0 => None,
+                            _ => Some(STATIC.get(index).ok_or(StreamError::Encoder)?.0),
                         };
-                        let room = room.ok_or(StreamError::Encoder)?;
-                        if name.len() > room {
+                        let name = match fixed {
+                            Some(name) => name.len(),
+                            None => ring.get(index).ok_or(StreamError::Encoder)?.0.len(),
+                        };
+                        if room.is_none_or(|room| name > room) {
                             return Err(StreamError::Encoder);
                         }
-                        reader.fit(name.len(), room)?;
-                        reader.entry.extend_from_slice(name.0);
-                        reader.entry.extend_from_slice(name.1);
-                        *work += name.len();
-                        reader.step = Step::Length { name: name.len() };
+                        let staged = match fixed {
+                            Some(name) => ring.stage(0, name),
+                            None => ring.stage_entry(index, name),
+                        };
+                        if !staged {
+                            return Err(StreamError::Memory);
+                        }
+                        reader.staged = name;
+                        *work += name;
+                        reader.step = Step::Length { name };
                     }
                     0x40.. => {
                         // Insert with Literal Name (RFC 9204, section 4.3.3).
@@ -217,27 +237,18 @@ impl Decoder {
                             .ok()
                             .filter(|&capacity| capacity <= self.limits.table_bytes)
                             .ok_or(StreamError::Encoder)?;
-                        self.table.ring.set_max(capacity);
+                        ring.set_max(capacity);
                     }
                     _ => {
-                        // Duplicate (RFC 9204, section 4.3.4). The copy keeps the entry when the
-                        // insertion evicts it.
-                        let (name, entry_value) = self
-                            .table
-                            .ring
-                            .get(usize::try_from(value).map_err(|_| StreamError::Encoder)?)
-                            .ok_or(StreamError::Encoder)?;
-                        let len = name.len() + entry_value.len();
-                        reader.fit(len, len)?;
-                        for part in [name.0, name.1, entry_value.0, entry_value.1] {
-                            reader.entry.extend_from_slice(part);
-                        }
-                        let name = name.len();
-                        *work += 2 * len;
-                        if !self.table.ring.reserve(len) {
+                        // Duplicate (RFC 9204, section 4.3.4). The copy goes after the entries,
+                        // so it keeps the entry when the insertion evicts it.
+                        let index = usize::try_from(value).map_err(|_| StreamError::Encoder)?;
+                        let (name, entry_value) = ring.get(index).ok_or(StreamError::Encoder)?;
+                        let (name, len) = (name.len(), name.len() + entry_value.len());
+                        *work += len;
+                        if !ring.stage_entry(index, len) || !self.table.adopt(name, len - name) {
                             return Err(StreamError::Memory);
                         }
-                        self.table.insert(&reader.entry[..name], &reader.entry[name..]);
                     }
                 }
             }
@@ -264,13 +275,17 @@ impl Decoder {
                     .max()
                     .checked_sub(OVERHEAD)
                     .ok_or(StreamError::Encoder)?;
-                let start = reader.entry.len();
+                let start = reader.staged;
                 if huffman {
-                    // The decode grows the entry only with checked bytes, at most to `room`, and it
+                    // The decode gives the ring only checked bytes, at most to `room`, and it
                     // checks the end of the string with its last piece.
+                    let mut out = Staged {
+                        table: &mut self.table.ring,
+                        len: start,
+                    };
                     let decoded = reader
                         .huffman
-                        .decode(piece, &mut reader.entry, room, take == left)
+                        .decode(piece, &mut out, room, take == left)
                         .map_err(|refused| match refused {
                             Refused::Invalid => StreamError::Encoder,
                             Refused::Memory => StreamError::Memory,
@@ -278,13 +293,15 @@ impl Decoder {
                     if start + decoded > room {
                         return Err(StreamError::Encoder);
                     }
+                    reader.staged = out.len;
                 } else if start + take > room {
                     return Err(StreamError::Encoder);
+                } else if self.table.ring.stage(start, piece) {
+                    reader.staged += take;
                 } else {
-                    reader.fit(start + take, room)?;
-                    reader.entry.extend_from_slice(piece);
+                    return Err(StreamError::Memory);
                 }
-                *work += reader.entry.len() - start;
+                *work += reader.staged - start;
                 reader.step = Step::String {
                     left: left - take,
                     huffman,
@@ -297,18 +314,12 @@ impl Decoder {
         // The decode of the last piece of a Huffman string checked its end.
         if let Step::String { left: 0, name, .. } = reader.step {
             match name {
-                None => {
-                    reader.step = Step::Length {
-                        name: reader.entry.len(),
-                    }
-                }
+                None => reader.step = Step::Length { name: reader.staged },
                 Some(name) => {
                     // The checks of each piece keep the entry in the capacity.
-                    if !self.table.ring.reserve(reader.entry.len()) {
+                    if !self.table.adopt(name, reader.staged - name) {
                         return Err(StreamError::Memory);
                     }
-                    self.table.insert(&reader.entry[..name], &reader.entry[name..]);
-                    *work += reader.entry.len();
                     reader.step = Step::Start;
                 }
             }
@@ -607,19 +618,6 @@ impl Decoder {
 }
 
 impl Reader {
-    /// Grows the entry to hold `need` bytes, at most `room`: it doubles, from a small first size.
-    /// Refuses with [`StreamError::Memory`] when the memory is not available.
-    fn fit(&mut self, need: usize, room: usize) -> Result<(), StreamError> {
-        let need = need.min(room);
-        if self.entry.capacity() >= need {
-            return Ok(());
-        }
-        let grown = (self.entry.capacity() * 2).max(FIRST_ENTRY).max(need).min(room);
-        self.entry
-            .try_reserve_exact(grown - self.entry.len())
-            .map_err(|_| StreamError::Memory)
-    }
-
     /// Starts a string of `left` bytes, the name when `name` is `None`.
     fn start(&mut self, left: usize, huffman: bool, name: Option<usize>) {
         self.huffman = Partial::default();
