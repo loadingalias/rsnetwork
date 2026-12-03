@@ -327,9 +327,9 @@ each_mode! {
     }
 
     #[test]
-    fn on_a_shared_connection_a_write_that_waits_for_the_send_queue_returns_in_a_task_that_does_not_drive() {
-        // The regions of the body are more than the kernel takes while the peer reads nothing, so
-        // a write meets a send queue with no room. Each region is one small frame.
+    fn on_a_shared_connection_a_write_that_waits_for_its_chunk_returns_in_a_task_that_does_not_drive() {
+        // The regions of the body are more than the kernel and the connection take while the peer
+        // reads nothing, so a write waits for the chunk before it. Each region is one small frame.
         const REGIONS: usize = 4096;
         const SIZE: usize = 1024;
         const PREFACE: usize = 24;
@@ -410,8 +410,8 @@ each_mode! {
                 0 < before && before < REGIONS,
                 "{before} writes returned while the peer read nothing"
             );
-            // The write that waits is in a task that does not drive the connection. It returns
-            // when the send queue took its frame, and each later write too.
+            // The write that waits is in a task that does not drive the connection. The task that
+            // drives moves each chunk into the send queue, and then the write returns.
             stopped.send(()).unwrap();
             let _exchange = within(join(writing)).await;
             assert_eq!(written.count.load(Ordering::SeqCst), REGIONS);
@@ -705,8 +705,9 @@ each_mode! {
         mode::run(move || async move {
             let client = mode::h2_client(Transport::Tls, address).await;
             let started = Instant::now();
-            // The send holds the head until the send queue took its records, which wait for the
-            // handshake. So the send gives the deadline, and its stream leaves the connection.
+            // No other call of the connection waits, so the send holds the head until the send
+            // queue took its records, which wait for the handshake. So the send gives the
+            // deadline, and its stream leaves the connection.
             let error = within(client.send(&request(b"/"), Clock.deadline(DEADLINE)))
                 .await
                 .unwrap_err();

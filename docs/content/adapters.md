@@ -171,6 +171,16 @@ concerns: the handle of each stream that changed, the first handle that waits fo
 new driver when the driver ends. A wake of each handle at each event costs work for each stream at
 each turn. A wake of only the driver stalls the others.
 
+The handles that wait for a place wait in two orders, and each move of the connection wakes the
+first handle of each one:
+
+- `Waits::Place(None)` is a call for a new stream. The first call that cannot take a stream holds
+  back each later one, so no other call of this order wakes.
+- `Waits::Place(Some(stream))` is a call of an open stream that needs a place, such as a head
+  region. Its stream can hold it back while the place is free: trailers wait for the chunk
+  before them, and that chunk waits for the window of the peer. So a call that woke and waits
+  again gives the wake to the next call of this order.
+
 To share one connection among handles:
 
 1. Implement `host::shared::Transport` for the type that holds the connection and its socket.
@@ -187,6 +197,9 @@ To share one connection among handles:
 7. When the future of a call drops before its end, call `leave` with its registration.
 8. Make a call that changes the connection with no wait, such as a cancel, with `Shared::change`
    inside `waking`.
+9. When the transport sends with no call, as a send queue does, a call can hold its value until
+   the transport took its output. Hold it only while `Shared::alone` is true for the call: then
+   no other call moves that output. Else give the value at once, and the driver moves the output.
 
 The [Tokio binding](tokio.md#http2-streams-in-tasks-of-their-own) does so with a mutex, the
 readiness of its socket, and its timer, and starts no task.

@@ -8,8 +8,10 @@
 //! channel, and no copy. The call of another handle can give the connection an event that the
 //! driver does not wait for, such as an earlier deadline or output for the transport. Then the
 //! driver wakes, and waits again for each event of the connection. A handle that waits for a
-//! place of the connection, such as a new stream or room for a head, waits in its order, and only
-//! the first one wakes when the connection moves.
+//! place of the connection waits in its order: one order for a new stream, and one for the calls
+//! of a stream, such as room for a head. When the connection moves, only the first handle of each
+//! order wakes. A call of a stream that cannot take its place gives the wake to the next one,
+//! because its stream can hold it back while the place is free.
 //!
 //! A binding keeps a [`Shared`] under its lock: none when the handles stay on one thread, or a
 //! mutex when they run on several threads. Each call of a handle turns the connection under the
@@ -60,8 +62,10 @@ pub trait Transport {
 pub enum Waits {
     /// A change of its stream.
     Stream(Stream),
-    /// A place that the handles take in their order, such as a new stream, a head region, or
-    /// room in the output, or a change of its stream.
+    /// A place that the handles take in their order. With no stream, it is a new stream, and the
+    /// first call that cannot take it holds back each later one. With a stream, it is a place for
+    /// a call of that stream, such as a head region or room in the output, or a change of the
+    /// stream.
     Place(Option<Stream>),
     /// A change of the connection: a new request, a release, or its end.
     Connection,
@@ -74,7 +78,7 @@ pub enum Waits {
 pub struct Registration {
     key: u64,
     waits: Waits,
-    /// The call waits for a place, and took its place in the order.
+    /// The call took its place in the order of the places: a wake takes it out again.
     queued: bool,
 }
 
@@ -116,8 +120,8 @@ pub struct Shared<T: Transport> {
     next: u64,
     /// The waits for a change of their stream, with their keys. One handle has each stream.
     streams: Vec<(Stream, u64, Waker)>,
-    /// The waits for a place, in their order.
-    places: VecDeque<(u64, Waker)>,
+    /// The waits for a place, in the order of their calls: for a new stream, and of a stream.
+    places: [VecDeque<(u64, Waker)>; 2],
     /// The waits for a change of the connection.
     watchers: Vec<(u64, Waker)>,
     /// The connection ended, and each wait woke.
@@ -141,7 +145,7 @@ impl<T: Transport> Shared<T> {
             driver: None,
             next: 0,
             streams: Vec::new(),
-            places: VecDeque::new(),
+            places: [VecDeque::new(), VecDeque::new()],
             watchers: Vec::new(),
             ended: false,
         }
@@ -168,10 +172,21 @@ impl<T: Transport> Shared<T> {
         }
     }
 
+    /// Whether no call other than that of `registration` waits. Then no other call moves the
+    /// bytes of the connection after this one ends. So a binding whose transport sends with no
+    /// call can hold the value of this call until the transport took its output.
+    pub fn alone(&self, registration: &Registration) -> bool {
+        let mine = |waiter: u64| waiter == registration.key;
+        self.driver.as_ref().is_none_or(|driver| mine(driver.key))
+            && self.streams.iter().all(|&(_, waiter, _)| mine(waiter))
+            && self.places.iter().flatten().all(|&(waiter, _)| mine(waiter))
+            && self.watchers.iter().all(|&(waiter, _)| mine(waiter))
+    }
+
     /// Runs `change`, a call that changes the connection with no wait, such as a cancel, a close,
     /// or a shutdown. Then it puts in `wakes` the handle of each stream that changed, each handle
-    /// that waits for the connection, the first one that waits for a place, and the driver: the
-    /// change can leave work for the transport, for example a reset to send.
+    /// that waits for the connection, the first one of each order that waits for a place, and the
+    /// driver: the change can leave work for the transport, for example a reset to send.
     pub fn change<R>(&mut self, change: impl FnOnce(&mut T::Connection) -> R, wakes: &mut Vec<Waker>) -> R {
         let result = change(self.transport.connection_mut());
         // No registration has the key 0.
@@ -204,7 +219,7 @@ impl<T: Transport> Shared<T> {
                 // A place that a handle took can leave room for the next, and a stream that ended
                 // can free a place.
                 if value.is_some() && waits != Waits::Connection {
-                    self.wake_place(key, wakes);
+                    self.wake_place(Some(key), wakes);
                 }
                 self.leave(registration, wakes);
                 self.rearm(after, wakes);
@@ -218,7 +233,7 @@ impl<T: Transport> Shared<T> {
                 if changed {
                     self.moved(Some(key), wakes);
                 }
-                self.enter(registration, waker);
+                self.enter(registration, waker, wakes);
                 if self.driver.as_ref().is_some_and(|driver| driver.key != key) {
                     self.rearm(Some(interest), wakes);
                     return Step::Pending;
@@ -238,11 +253,13 @@ impl<T: Transport> Shared<T> {
     /// drive it.
     pub fn leave(&mut self, registration: &Registration, wakes: &mut Vec<Waker>) {
         let key = registration.key;
-        let waits = self.streams.len() + self.places.len() + self.watchers.len();
+        let waits = self.waits();
         self.streams.retain(|&(_, waiter, _)| waiter != key);
-        self.places.retain(|&(waiter, _)| waiter != key);
+        for order in &mut self.places {
+            order.retain(|&(waiter, _)| waiter != key);
+        }
         self.watchers.retain(|&(waiter, _)| waiter != key);
-        let had = waits != self.streams.len() + self.places.len() + self.watchers.len();
+        let had = waits != self.waits();
         let drove = self.driver.as_ref().is_some_and(|driver| driver.key == key);
         if drove {
             self.driver = None;
@@ -250,6 +267,11 @@ impl<T: Transport> Shared<T> {
         if had || drove {
             self.vacate(wakes);
         }
+    }
+
+    /// The count of the waits in each list.
+    fn waits(&self) -> usize {
+        self.streams.len() + self.places[0].len() + self.places[1].len() + self.watchers.len()
     }
 
     /// Wakes the handle of each stream that changed, other than `key`, and each handle at the end
@@ -269,7 +291,9 @@ impl<T: Transport> Shared<T> {
         if !self.ended && self.transport.connection_mut().ended() {
             self.ended = true;
             wakes.extend(self.streams.drain(..).map(|(.., waker)| waker));
-            wakes.extend(self.places.drain(..).map(|(_, waker)| waker));
+            for order in &mut self.places {
+                wakes.extend(order.drain(..).map(|(_, waker)| waker));
+            }
             wakes.extend(self.watchers.drain(..).map(|(_, waker)| waker));
             changed = true;
         }
@@ -277,43 +301,50 @@ impl<T: Transport> Shared<T> {
     }
 
     /// The connection moved: wakes each handle that waits for the connection, and the first one
-    /// that waits for a place, other than `key`.
+    /// of each order that waits for a place, other than `key`.
     fn moved(&mut self, key: Option<u64>, wakes: &mut Vec<Waker>) {
-        let others = |&(waiter, _): &(u64, Waker)| Some(waiter) != key;
         wakes.extend(
             self.watchers
-                .extract_if(.., |watcher| others(watcher))
+                .extract_if(.., |&mut (waiter, _)| Some(waiter) != key)
                 .map(|(_, waker)| waker),
         );
-        if let Some(index) = self.places.iter().position(others)
-            && let Some((_, waker)) = self.places.remove(index)
-        {
-            wakes.push(waker);
-        }
+        self.wake_place(key, wakes);
     }
 
-    /// Wakes the first handle that waits for a place, other than `key`.
-    fn wake_place(&mut self, key: u64, wakes: &mut Vec<Waker>) {
-        if let Some(index) = self.places.iter().position(|&(waiter, _)| waiter != key)
-            && let Some((_, waker)) = self.places.remove(index)
-        {
-            wakes.push(waker);
+    /// Wakes the first handle of each order that waits for a place, other than `key`.
+    fn wake_place(&mut self, key: Option<u64>, wakes: &mut Vec<Waker>) {
+        for order in &mut self.places {
+            if let Some(index) = order.iter().position(|&(waiter, _)| Some(waiter) != key)
+                && let Some((_, waker)) = order.remove(index)
+            {
+                wakes.push(waker);
+            }
         }
     }
 
     /// Records that the call of `registration` waits, with `waker`. A wait for a place that woke
-    /// keeps its turn: it goes first again.
-    fn enter(&mut self, registration: &mut Registration, waker: &Waker) {
+    /// keeps its turn: it goes back to the place of its call in the order.
+    fn enter(&mut self, registration: &mut Registration, waker: &Waker, wakes: &mut Vec<Waker>) {
         let key = registration.key;
         let stream = match registration.waits {
             Waits::Stream(stream) => Some(stream),
             Waits::Place(stream) => {
-                match self.places.iter_mut().find(|(waiter, _)| *waiter == key) {
-                    Some((_, known)) => known.clone_from(waker),
-                    None if registration.queued => self.places.push_front((key, waker.clone())),
-                    None => {
-                        registration.queued = true;
-                        self.places.push_back((key, waker.clone()));
+                let order = &mut self.places[usize::from(stream.is_some())];
+                // The keys grow with the calls, so the order of the keys is the order of the calls.
+                let index = order.partition_point(|&(waiter, _)| waiter < key);
+                match order.get_mut(index) {
+                    Some((waiter, known)) if *waiter == key => known.clone_from(waker),
+                    _ => {
+                        order.insert(index, (key, waker.clone()));
+                        // A call of a stream that woke for a place and waits again could not take
+                        // it, and its stream can be the cause. So the next call tries: the wake
+                        // goes on in the order, and never back.
+                        if core::mem::replace(&mut registration.queued, true)
+                            && stream.is_some()
+                            && let Some((_, next)) = order.remove(index + 1)
+                        {
+                            wakes.push(next);
+                        }
                     }
                 }
                 stream
@@ -360,7 +391,12 @@ impl<T: Transport> Shared<T> {
             .last()
             .map(|(.., waker)| waker)
             .or_else(|| self.watchers.last().map(|(_, waker)| waker))
-            .or_else(|| self.places.front().map(|(_, waker)| waker));
+            .or_else(|| {
+                self.places
+                    .iter()
+                    .find_map(|order| order.front())
+                    .map(|(_, waker)| waker)
+            });
         wakes.extend(next.cloned());
     }
 }

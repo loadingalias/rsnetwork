@@ -35,9 +35,9 @@ use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topolog
 /// its next request after it.
 ///
 /// The server owns each task that it spawns: its accept task, one task for each connection, at
-/// most `connections_max` at a time, and the handler tasks of each connection. [`close`](Self::close) stops the accepts, drains each
-/// connection, and joins each task. A server that drops before its close cancels each task, and
-/// each connection resets.
+/// most `connections_max` at a time, and the handler tasks of each connection.
+/// [`close`](Self::close) stops the accepts, drains each connection, and joins each task. A
+/// server that drops before its close cancels each task, and each connection resets.
 #[derive(Debug)]
 pub struct Server {
     local_addr: SocketAddr,

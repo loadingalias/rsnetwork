@@ -204,11 +204,13 @@ as for each connection of the binding.
   `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
   of the server and reads a GOAWAY. `drive` gives the end of the connection.
 - **Places.** At the stream limit, `send` waits until a stream frees its place, until the deadline
-  of its request. The calls that wait take the places in their order.
+  of its request. The calls that wait take the places in their order. A `send` that waits holds
+  back no call of an open stream.
 - **Deadline.** The deadline of a request ends only its stream, also when no call of that stream
-  runs. Over TLS, a `send` before the handshake completed holds the request until the handshake.
-  When the deadline comes first, `send` gives `Kind::Deadline`, and its stream leaves the
-  connection.
+  runs. Over TLS, a `send` before the handshake completed holds the request until the handshake,
+  when no other call of the connection waits. When the deadline comes first, `send` gives
+  `Kind::Deadline`, and its stream leaves the connection. With another call that waits, `send`
+  gives the exchange at once, and `response` gives `Kind::Deadline`.
 - **Close.** `close()` ends each exchange in flight, sends GOAWAY, and over TLS `close_notify`.
   Then it closes the stream. A connection whose last handle drops before its close resets.
 
@@ -290,11 +292,15 @@ So:
   `send`, also when the server never answers.
 - After the last write, the driver goes on to send each byte while the runtime runs, also when
   your code makes no more call on the connection.
+- On a connection that several handles share, a call waits for the send queue only while no
+  other call of the connection waits: then no other call can move its output. With another call
+  that waits, the call returns when the connection took its output, and the call that drives
+  moves it into the send queue. So the handler of an HTTP/1.1 request has the rules above.
 - On HTTP/2, the connection holds one body chunk for each stream until the turn of that stream
-  and the window of the peer. A write returns when the connection took its chunk and the send
-  queue took each frame that the connection queued. The next write of the stream waits for the
-  chunk. Each call of a handle of the connection moves the chunks that wait into the send queue,
-  so a connection with a chunk that waits needs a call that awaits.
+  and the window of the peer. A write returns when the connection took its chunk. The next write
+  of the stream waits for the chunk, and only its stream wakes it. Each call of a handle of the
+  connection moves the chunks that wait into the send queue, so a connection with a chunk that
+  waits needs a call that awaits.
 - The connection learns the exact prefix that the kernel took, with no system call. Over TLS, it
   counts the plaintext of complete records only.
 - A write after the transport failed refuses with `Kind::Partial`. A TLS close that meets a reset

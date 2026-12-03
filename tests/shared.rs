@@ -469,3 +469,57 @@ fn the_end_of_the_connection_wakes_each_handle() {
     let _failed = poll(&mut shared, &mut a, response(first));
     assert_eq!((b.wakes(), watch.wakes()), (1, 1));
 }
+
+/// A call that gives no value: its place does not come.
+fn stalled(_: &mut client::Http2, _: Instant) -> Result<Option<()>, Error> {
+    Ok(None)
+}
+
+/// A call that takes its place at once.
+fn placed(_: &mut client::Http2, _: Instant) -> Result<Option<()>, Error> {
+    Ok(Some(()))
+}
+
+/// Two calls of two streams wait for a place, and the first one cannot take it: its stream holds
+/// it back, as a chunk does that waits for the window of the peer. One move of the connection
+/// wakes the first call. It waits again, and the wake goes to the second call. When that one
+/// waits again too, no call wakes: two calls that wait do not wake each other in turn.
+#[test]
+fn a_call_of_a_stream_that_cannot_take_its_place_wakes_the_next_one() {
+    let mut shared = Shared::new(Memory::new(8));
+    let (first, second) = (send(&mut shared, later()), send(&mut shared, later()));
+    let mut driver = Handle::new(&mut shared, Waits::Connection);
+    let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
+    assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
+    let mut held = Handle::new(&mut shared, Waits::Place(Some(first)));
+    let mut next = Handle::new(&mut shared, Waits::Place(Some(second)));
+    assert_eq!(poll(&mut shared, &mut held, stalled), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut next, stalled), Polled::Waits);
+    waking(|wakes| shared.change(|_| (), wakes));
+    assert_eq!((held.wakes(), next.wakes()), (1, 0), "one move wakes the first call");
+    assert_eq!(poll(&mut shared, &mut held, stalled), Polled::Waits);
+    assert_eq!(next.wakes(), 1, "the call that waits again gives the wake on");
+    assert_eq!(poll(&mut shared, &mut next, stalled), Polled::Waits);
+    assert_eq!(held.wakes(), 1, "the wake goes on in the order, never back");
+}
+
+/// At the stream limit, a call for a new stream waits first. A call of an open stream waits for a
+/// place behind it, such as a head region. One move of the connection wakes both: the stream
+/// limit does not hold back a call of an open stream.
+#[test]
+fn a_call_for_a_new_stream_does_not_hold_back_a_call_of_an_open_stream() {
+    let mut shared = Shared::new(Memory::new(1));
+    let open = send(&mut shared, later());
+    let mut driver = Handle::new(&mut shared, Waits::Connection);
+    let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
+    assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
+    let mut new = Handle::new(&mut shared, Waits::Place(None));
+    let mut of_open = Handle::new(&mut shared, Waits::Place(Some(open)));
+    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    assert_eq!(poll(&mut shared, &mut new, request), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut of_open, stalled), Polled::Waits);
+    waking(|wakes| shared.change(|_| (), wakes));
+    assert_eq!((new.wakes(), of_open.wakes()), (1, 1));
+    assert_eq!(poll(&mut shared, &mut new, request), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut of_open, placed), Polled::Ready(Some(())));
+}

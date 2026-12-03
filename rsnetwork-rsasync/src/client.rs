@@ -222,8 +222,9 @@ impl<S: Tcp> Http2<S> {
                 "the deadline is not on the clock of the client",
             ));
         }
-        // The call holds the stream of its request until the send queue took the head. A call
-        // that ends before that, at the deadline or at its drop, leaves the stream.
+        // With no other call that waits, the call holds the stream of its request until the send
+        // queue took the head. A call that ends before that, at the deadline or at its drop,
+        // leaves the stream.
         let mut opened = DropGuard::new(None, |opened| {
             if let Some(stream) = opened {
                 self.shared.change(|client| client.cancel(stream));

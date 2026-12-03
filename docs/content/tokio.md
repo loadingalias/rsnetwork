@@ -256,7 +256,7 @@ client.close().await?;
   `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
   of the server and reads a GOAWAY. `drive` gives the end of the connection.
 - **Places.** At the stream limit, `send` waits until a stream frees its place. The calls that
-  wait take the places in their order.
+  wait take the places in their order. A `send` that waits holds back no call of an open stream.
 - **Deadline.** The deadline of a request ends only its stream, with `RST_STREAM` and `CANCEL`,
   also when no call of that stream runs. The calls of the stream then refuse with
   `Kind::Deadline`, and `delivered()` gives the part of the body that arrived.

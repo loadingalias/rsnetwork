@@ -18,7 +18,7 @@ use std::io;
 
 use rsnetwork::drive::Error;
 pub(crate) use rsnetwork::host::shared::Waits;
-use rsnetwork::host::shared::{self, Step, Streams, Transport, waking};
+use rsnetwork::host::shared::{self, Step, Streams, Transport, Turn, waking};
 use rsnetwork::host::{Io, Pools};
 use rsnetwork::time::Instant;
 
@@ -67,10 +67,9 @@ impl<S: Tcp, C: Io + Streams> Shared<S, C> {
     /// Calls `call` with the time now until it gives a value, as [`Socket::until`] does, for one
     /// of the handles of the connection. When it gives `None`, the handle waits for `waits`.
     ///
-    /// A call whose output waits for room in the send queue holds its value until the queue took
-    /// each region of the connection, as [`Socket::turn`] says. No change of its stream tells
-    /// that, and a wait for a place can stay behind another one. So such a call waits for the
-    /// connection from then on, and wakes at each move of the connection.
+    /// A call whose output waits for room in the send queue holds its value, as [`Socket::turn`]
+    /// says, only while no other call of the connection waits: then no other call moves that
+    /// output. With another call that waits, it gives its value at once, and that call drives.
     pub(crate) async fn until<T>(
         &self,
         waits: Waits,
@@ -80,20 +79,22 @@ impl<S: Tcp, C: Io + Streams> Shared<S, C> {
             |wait: shared::Registration| waking(|wakes| S::with(&self.state, |state| state.leave(&wait, wakes)));
         // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
         let mut wait = DropGuard::new(S::with(&self.state, |state| state.register(waits)), leave);
-        // The value of a call whose output waits for room in the send queue, whether the call
-        // waits for the connection because of it, and the timer.
-        let (mut kept, mut held, mut timer) = (None, false, None);
+        // The value of a call whose output waits for room in the send queue, and the timer.
+        let (mut kept, mut timer) = (None, None);
         poll_fn(|cx| {
             for _ in 0..TURNS_PER_POLL {
                 let next = waking(|wakes| {
                     S::with(&self.state, |state| {
-                        let step = state.turn(&mut wait, cx.waker(), |link| link.0.turn(&mut call, &mut kept), wakes);
-                        if !matches!(step, Step::Ready(_)) && kept.is_some() && !core::mem::replace(&mut held, true) {
-                            state.leave(&wait, wakes);
-                            *wait = state.register(Waits::Connection);
-                            return None;
-                        }
-                        match step {
+                        let alone = state.alone(&wait);
+                        let turn = |link: &mut Link<S, C>| {
+                            let turn = link.0.turn(&mut call, &mut kept)?;
+                            Ok(match (kept.take_if(|_| !alone), turn) {
+                                (Some(value), Turn::Wait(interest)) => Turn::Done(Some(value), Some(interest)),
+                                (Some(value), _) => Turn::Done(Some(value), None),
+                                (None, turn) => turn,
+                            })
+                        };
+                        match state.turn(&mut wait, cx.waker(), turn, wakes) {
                             Step::Ready(result) => Some(Poll::Ready(result)),
                             Step::Now => None,
                             Step::Pending => Some(Poll::Pending),
