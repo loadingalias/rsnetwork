@@ -58,8 +58,9 @@ os-entropy = ["tls", "rscrypto-rustls/getrandom"]
 tcp = []
 # The operating system resolver on a host's blocking service.
 os-resolver = []
-# QUIC datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`).
-udp = ["tls", "dep:rsnetwork-udp"]
+# Datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`). With
+# `tls`, its QUIC calls too.
+udp = ["dep:rsnetwork-udp"]
 
 [dev-dependencies]
 axum.workspace = true

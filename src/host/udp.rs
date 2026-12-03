@@ -1,4 +1,7 @@
-//! QUIC datagrams on a nonblocking UDP socket. The caller supplies the buffers and the event loop.
+//! Datagrams on a nonblocking UDP socket: each batch to send and each receive carries its
+//! [`Endpoint`], the addresses, ECN mark, and segment size of its datagrams. With the `tls`
+//! feature, QUIC takes its batches from [`Udp::transmit`] and opens each receive with
+//! [`Received::packets`]. The caller supplies the buffers and the event loop.
 
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
@@ -8,15 +11,17 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
 use rsnetwork_udp::{BATCH, Refused, ScopedIp, Transmit};
 
-use crate::buffer::{Backing, Buffer as _, BufferMut as _};
 use crate::drive::{Ecn, Endpoint};
-use crate::quic::packet::Datagrams;
-use crate::quic::{Connection, Path, Transmission};
-use crate::time::Instant;
+#[cfg(feature = "tls")]
+use crate::{
+    buffer::{Backing, Buffer as _, BufferMut as _},
+    quic::packet::Datagrams,
+    quic::{Connection, Path},
+    time::Instant,
+};
 
-/// The largest payload of one UDP send, which the QUIC engine gets as its buffer: an IPv4 packet
-/// of 65,535 bytes less its 20-byte header and the 8-byte UDP header. A segmented send of more
-/// fails.
+/// The largest payload of one UDP send, and of one [`Batch`]: an IPv4 packet of 65,535 bytes less
+/// its 20-byte header and the 8-byte UDP header. A segmented send of more fails.
 pub const BATCH_BYTES_MAX: usize = 65_507;
 
 /// The counts of successful socket operations. Each segment is one UDP datagram on the wire.
@@ -41,30 +46,33 @@ pub struct Report {
     pub oversized_datagrams: u64,
 }
 
-/// The unsent part of one QUIC transmission. It borrows the bytes through the last send.
+/// The unsent part of the datagrams of one send. It borrows the bytes through the last send.
 #[derive(Debug)]
 pub struct Batch<'a> {
     bytes: &'a [u8],
     segment: NonZeroUsize,
-    path: Path,
+    local: SocketAddr,
+    peer: SocketAddr,
     ecn: Ecn,
 }
 
 impl<'a> Batch<'a> {
-    /// Takes the initialized prefix and the segment boundaries of an engine transmission.
-    pub fn new(buffer: &'a [u8], transmission: Transmission) -> io::Result<Self> {
-        let segment = NonZeroUsize::new(transmission.segment_bytes)
-            .filter(|n| n.get() <= transmission.len && u16::try_from(n.get()).is_ok())
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let bytes = buffer
-            .get(..transmission.len)
-            .filter(|b| b.len() <= BATCH_BYTES_MAX)
+    /// The datagrams of `bytes` from `endpoint.local` to `endpoint.peer`, each with the mark
+    /// `endpoint.ecn`: one datagram, or with `endpoint.segment` datagrams of that size, of which the
+    /// last can be shorter. It refuses with `InvalidInput` empty bytes, more than
+    /// [`BATCH_BYTES_MAX`], or a segment above the bytes or above 65,535.
+    pub fn new(bytes: &'a [u8], endpoint: Endpoint) -> io::Result<Self> {
+        let segment = endpoint
+            .segment
+            .or_else(|| NonZeroUsize::new(bytes.len()))
+            .filter(|n| n.get() <= bytes.len() && u16::try_from(n.get()).is_ok() && bytes.len() <= BATCH_BYTES_MAX)
             .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
             bytes,
             segment,
-            path: transmission.path,
-            ecn: transmission.ecn,
+            local: endpoint.local,
+            peer: endpoint.peer,
+            ecn: endpoint.ecn,
         })
     }
 
@@ -83,6 +91,7 @@ pub struct Received {
     pub len: usize,
 }
 
+#[cfg(feature = "tls")]
 impl Received {
     /// Opens the received prefix of its backing in place, with its path and packet metadata.
     pub fn packets(self, mut buffer: Backing, short_dcid_len: usize) -> io::Result<(Path, Datagrams)> {
@@ -165,6 +174,7 @@ impl Udp {
     }
 
     /// Builds the next bounded transmission. Keep the returned batch until its remaining slice is empty.
+    #[cfg(feature = "tls")]
     pub fn transmit<'a>(
         &self,
         connection: &mut Connection,
@@ -176,7 +186,15 @@ impl Udp {
         connection
             .transmit_ecn(buffer, self.segments(), now)
             .map_err(io::Error::other)?
-            .map(|transmission| Batch::new(buffer, transmission))
+            .map(|transmission| {
+                let endpoint = Endpoint {
+                    local: transmission.path.local,
+                    peer: transmission.path.peer,
+                    ecn: transmission.ecn,
+                    segment: NonZeroUsize::new(transmission.segment_bytes),
+                };
+                Batch::new(&buffer[..transmission.len], endpoint)
+            })
             .transpose()
     }
 
@@ -188,15 +206,15 @@ impl Udp {
         if batch.bytes.is_empty() {
             return Ok(0);
         }
-        if batch.path.local.port() != self.local.port() || self.peer.is_some_and(|peer| peer != batch.path.peer) {
+        if batch.local.port() != self.local.port() || self.peer.is_some_and(|peer| peer != batch.peer) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let segment = batch.segment.get();
         let segmented = batch.bytes.len() > segment;
         let mut message = Transmit {
-            destination: self.peer.is_none().then_some(batch.path.peer),
+            destination: self.peer.is_none().then_some(batch.peer),
             // The zone of a link-local source selects the interface.
-            source: (!batch.path.local.ip().is_unspecified()).then(|| ScopedIp::from(batch.path.local)),
+            source: (!batch.local.ip().is_unspecified()).then(|| ScopedIp::from(batch.local)),
             contents: batch.bytes,
             segment_size: None,
             ecn: match batch.ecn {

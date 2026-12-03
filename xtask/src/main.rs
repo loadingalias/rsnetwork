@@ -116,8 +116,8 @@ const HTTP_CLOSURE: &[&str] = &["http", "bytes", "itoa"];
 /// The service and body traits used by the optional Tower adapter.
 const TOWER_CLOSURE: &[&str] = &["tower-service", "http-body"];
 
-/// The driver-free datagram I/O of the runtime family that the `udp` feature adds (N311). It is
-/// owned and has no dependency of its own.
+/// The driver-free datagram I/O of the runtime family that the `udp` feature adds (N311, N503). It
+/// is owned and has no dependency of its own.
 const UDP_CLOSURE: &[&str] = &["rsnetwork-udp"];
 
 /// The crates that the Tokio binding adds to the core with all its features: Tokio with `rt`,
@@ -421,9 +421,9 @@ impl Repo {
             ),
             (
                 "rsnetwork",
-                "the QUIC datagram path",
+                "the datagram path",
                 &["--no-default-features", "--features", "udp"][..],
-                &[TLS_CLOSURE, UDP_CLOSURE][..],
+                &[UDP_CLOSURE][..],
             ),
             (
                 "rsnetwork-tokio",

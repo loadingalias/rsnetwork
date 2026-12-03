@@ -2,16 +2,17 @@
 //! carries the datagrams of a QUIC pair of `quic_path` through the sockets of a binding.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::{io, net::UdpSocket};
 
 use crate::quic_path::{Flight, Net};
 use rsnetwork::buffer::Backing;
-use rsnetwork::drive::Ecn;
+use rsnetwork::drive::{Ecn, Endpoint};
 use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Report, Udp};
+use rsnetwork::quic::Path;
 use rsnetwork::quic::packet::Datagrams;
-use rsnetwork::quic::{Path, Transmission};
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(3);
 
@@ -38,20 +39,13 @@ pub(crate) fn wildcard<S: Socket>() {
         };
         assert_eq!(&bytes[..received.len], b"request");
         assert_eq!((received.endpoint.local, received.endpoint.peer), (destination, peer));
-        let path = Path {
-            local: received.endpoint.local,
-            peer: received.endpoint.peer,
+        // The reply goes back on the endpoint of the request: from its destination to its source.
+        let endpoint = Endpoint {
+            ecn: Ecn::Ect0,
+            segment: None,
+            ..received.endpoint
         };
-        let mut reply = Batch::new(
-            b"response",
-            Transmission {
-                len: 8,
-                segment_bytes: 8,
-                ecn: Ecn::Ect0,
-                path,
-            },
-        )
-        .unwrap();
+        let mut reply = Batch::new(b"response", endpoint).unwrap();
         assert_eq!(server.send(&mut reply).unwrap(), 1);
         assert!(reply.remaining().is_empty());
         let (len, from) = client.recv_from(&mut bytes).unwrap();
@@ -104,24 +98,17 @@ pub(crate) fn scoped_destination<S: Socket>() {
 pub(crate) fn segments<S: Socket>() {
     let mut sender = S::open(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let mut receiver = S::open(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-    let path = Path {
-        local: sender.path().local_addr(),
-        peer: receiver.path().local_addr(),
-    };
     let segment_bytes = 1_200;
     let payload: Vec<_> = (0..15 * segment_bytes + 73)
         .map(|n| u8::try_from(n % 251).unwrap())
         .collect();
-    let mut batch = Batch::new(
-        &payload,
-        Transmission {
-            len: payload.len(),
-            segment_bytes,
-            ecn: Ecn::Ect1,
-            path,
-        },
-    )
-    .unwrap();
+    let endpoint = Endpoint {
+        local: sender.path().local_addr(),
+        peer: receiver.path().local_addr(),
+        ecn: Ecn::Ect1,
+        segment: NonZeroUsize::new(segment_bytes),
+    };
+    let mut batch = Batch::new(&payload, endpoint).unwrap();
     assert_eq!(sender.send(&mut batch).unwrap(), 16);
     assert!(batch.remaining().is_empty());
     let mut bytes = vec![0; payload.len()];
@@ -131,7 +118,10 @@ pub(crate) fn segments<S: Socket>() {
             panic!("the full batch fits")
         };
         assert_eq!(packet.endpoint.ecn, Ecn::Ect1);
-        assert_eq!((packet.endpoint.local, packet.endpoint.peer), (path.peer, path.local));
+        assert_eq!(
+            (packet.endpoint.local, packet.endpoint.peer),
+            (endpoint.peer, endpoint.local)
+        );
         let size = packet.endpoint.segment.map_or(packet.len, |size| size.get());
         for datagram in bytes[..packet.len].chunks(size) {
             let expected = payload
@@ -164,22 +154,18 @@ pub(crate) fn oversized<S: Socket>() {
     let mut sender = S::open(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     receiver.set_read_timeout(Some(PATIENCE)).unwrap();
-    let path = Path {
+    let one = Endpoint {
         local: sender.path().local_addr(),
         peer: receiver.local_addr().unwrap(),
-    };
-    let one = |len: usize| Transmission {
-        len,
-        segment_bytes: len,
         ecn: Ecn::NotEct,
-        path,
+        segment: None,
     };
     let large = vec![1; 12_000];
-    let mut batch = Batch::new(&large, one(large.len())).unwrap();
+    let mut batch = Batch::new(&large, one).unwrap();
     assert_eq!(sender.send(&mut batch).unwrap(), 0);
     assert!(batch.remaining().is_empty());
     assert_eq!(sender.path().report().oversized_datagrams, 1);
-    let mut next = Batch::new(b"next", one(4)).unwrap();
+    let mut next = Batch::new(b"next", one).unwrap();
     assert_eq!(sender.send(&mut next).unwrap(), 1);
     let mut bytes = [0; 64];
     let (len, _) = receiver.recv_from(&mut bytes).unwrap();
@@ -280,13 +266,13 @@ impl<S: Socket> Net for Sockets<S> {
                     break;
                 }
             }
-            let transmission = Transmission {
-                len: bytes.len(),
-                segment_bytes: segment,
+            let endpoint = Endpoint {
+                local: from,
+                peer: to,
                 ecn: first.mark,
-                path: Path { local: from, peer: to },
+                segment: NonZeroUsize::new(segment),
             };
-            let mut batch = Batch::new(&bytes, transmission).unwrap();
+            let mut batch = Batch::new(&bytes, endpoint).unwrap();
             let sender = self.sockets.get_mut(&first.path.peer).unwrap();
             let oversized = sender.path().report().oversized_datagrams;
             while !batch.remaining().is_empty() {

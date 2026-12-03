@@ -81,18 +81,19 @@ pub enum Ecn {
     Ce,
 }
 
-/// The endpoint facts of a received region.
+/// The endpoint facts of a region: of the bytes that it received, or of the datagrams that a host
+/// sends from it (`host::udp::Batch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
-    /// The address of the peer that sent the bytes.
+    /// The address of the peer: the source of received bytes, and the destination of sent ones.
     pub peer: SocketAddr,
-    /// The local address that the bytes came to: for a datagram, its destination address.
+    /// The local address: the destination of received bytes, and the source of sent ones.
     pub local: SocketAddr,
-    /// The ECN codepoint of the datagram.
+    /// The ECN codepoint of each datagram.
     pub ecn: Ecn,
     /// The size of each datagram when one region holds several datagrams of one size, as a
-    /// coalesced receive gives them. The last datagram can be shorter. `None` for one datagram or
-    /// a byte stream.
+    /// coalesced receive gives them and a segmented send takes them. The last datagram can be
+    /// shorter. `None` for one datagram or a byte stream.
     pub segment: Option<NonZeroUsize>,
 }
 
