@@ -239,7 +239,9 @@ as an `Outstanding`:
   stream. `close` gives an empty `Outstanding`.
 - Before the release, or with output left, for example at a shutdown of your process, `close`
   resets the connection. Thus the peer cannot read the close as the end of the data, for example
-  of a body that the close delimits. The `Outstanding` tells what did not go.
+  of a body that the close delimits. The `Outstanding` tells what did not go. On macOS, the kernel
+  of the peer can drop a reset that follows bytes that it did not acknowledge yet. The peer then
+  reads no end until it writes, or until its own deadline expires.
 
 ### Example
 

@@ -321,7 +321,9 @@ from it. To bound a wait, give the exchange a deadline, or drop the future of th
 A client, a server connection, or a TLS stream that drops before its close resets the connection,
 so the peer cannot read the cut as the end of the data. Its output that did not go is lost. A
 connection with exchanges resets when its last handle drops before its close. An exchange that
-drops ends only its own stream: see [the calls](#the-calls).
+drops ends only its own stream: see [the calls](#the-calls). On macOS, the kernel of the peer can
+drop a reset that follows bytes that it did not acknowledge yet. The peer then reads no end until
+it writes, or until its own deadline expires.
 
 ## Blocking jobs and host lookups
 

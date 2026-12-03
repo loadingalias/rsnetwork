@@ -64,6 +64,22 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
 
     use rsasync::runtime::Runtime;
 
+    /// The output of `future`, or `None` when it waits for half a second.
+    async fn quiet<F: Future>(future: F) -> Option<F::Output> {
+        use core::pin::{Pin, pin};
+        use core::task::Poll;
+
+        let mut future = pin!(future);
+        let mut timer = rsasync::task::timer(Clock.deadline(core::time::Duration::from_millis(500))).unwrap();
+        core::future::poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(Some(output));
+            }
+            Pin::new(&mut timer).poll(cx).map(|_| None)
+        })
+        .await
+    }
+
     const RECORDS: usize = 32;
     // The peer, on a runtime of its own, reads nothing until the runtime of the writer ended.
     let (addresses, address) = mpsc::channel();
@@ -88,12 +104,24 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
             })
             .await;
             let mut bytes = 0;
-            let end = loop {
-                match support::within(stream.next()).await.unwrap() {
-                    Part::Data(data) => bytes += data.initialized(),
-                    Part::End(end) => break end,
+            // macOS can lose the reset of the writer when it follows bytes that the peer did not
+            // acknowledge yet: the peer answers it with a challenge ACK (RFC 5961), and the closed
+            // port answers that with no second reset (N132). A write of the peer after a quiet
+            // time draws a reset from the closed port. A writer that did not close draws none.
+            let end = support::within(async {
+                loop {
+                    match quiet(stream.next()).await {
+                        Some(part) => match part.unwrap() {
+                            Part::Data(data) => bytes += data.initialized(),
+                            Part::End(end) => break end,
+                        },
+                        None => {
+                            let _reset = stream.write(&Lease::from(vec![0])).await;
+                        }
+                    }
                 }
-            };
+            })
+            .await;
             outcome = Some((bytes, end, stream.closure()));
         });
         outcome.unwrap()

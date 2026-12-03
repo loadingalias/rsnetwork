@@ -209,7 +209,9 @@ The send queue of each stream holds 16 regions.
 A clean close sends `close_notify` over TLS, waits until the kernel took each byte, `close_notify`
 too, and then shuts down the write side, so the peer reads each byte and a clean end. A connection
 that drops before its release, or whose runtime ends before its close, resets: the peer cannot read
-the cut as the end of the data. Over TLS, the peer reads no `close_notify`.
+the cut as the end of the data. Over TLS, the peer reads no `close_notify`. On macOS, the kernel
+of the peer can drop a reset that follows bytes that it did not acknowledge yet. The peer then
+reads no end until it writes, or until its own deadline expires.
 
 ## Blocking jobs
 
