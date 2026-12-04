@@ -51,14 +51,7 @@ fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) -> Result<Res
     let [b' ', hundreds, tens, ones, rest @ ..] = rest else {
         return Err(ParseError::Malformed);
     };
-    let digits = [*hundreds, *tens, *ones];
-    if !digits.iter().all(u8::is_ascii_digit) {
-        return Err(ParseError::Malformed);
-    }
-    let code = digits
-        .iter()
-        .fold(0_u16, |code, &digit| code * 10 + u16::from(digit - b'0'));
-    let status = Status::new(code).map_err(|_| ParseError::Malformed)?;
+    let status = Status::parse(&[*hundreds, *tens, *ones]).ok_or(ParseError::Malformed)?;
     let reason = match rest {
         [] => rest,
         [b' ', reason @ ..] => reason,

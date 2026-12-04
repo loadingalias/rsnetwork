@@ -121,6 +121,16 @@ pub enum Framing {
     Close,
 }
 
+impl Framing {
+    /// The length of the body, if the framing gives it.
+    pub(crate) const fn length(self) -> Option<u64> {
+        match self {
+            Self::Length(length) => Some(length),
+            Self::Chunked | Self::Close => None,
+        }
+    }
+}
+
 /// The framing of a body to send: its length when it is known, and chunks when it is not.
 impl From<&Body> for Framing {
     fn from(body: &Body) -> Self {

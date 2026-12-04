@@ -223,6 +223,14 @@ fn list(value: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|element| !element.is_empty())
 }
 
+/// Whether a `Connection` field of `fields` has `option`.
+pub(super) fn has_option(fields: &[Field<'_>], option: &[u8]) -> bool {
+    fields.iter().any(|field| {
+        field.name.eq_ignore_ascii_case(b"connection")
+            && list(field.value).any(|each| each.eq_ignore_ascii_case(option))
+    })
+}
+
 /// Takes one field from a block that the protocol has already checked.
 pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
     let (name, rest) = block.split_once(|&byte| byte == b':')?;

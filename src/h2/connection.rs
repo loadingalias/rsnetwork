@@ -17,7 +17,7 @@ use super::frame::{
 };
 use super::stream::{self, Drain, Flow, INITIAL_WINDOW, Section, Streams};
 use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
-use crate::drive::{Blocked, Error, Inbound, Kind as ErrorKind, Outbound, Progress, Turn, TurnLimits, Work};
+use crate::drive::{Blocked, Error, Inbound, Kind as ErrorKind, Outbound, Progress, Turn, TurnLimits, Work, storage};
 use crate::hpack::{self, Block, DecodeError, Decoder, Encoder, FieldLine, Lines};
 use crate::priority::Priority;
 
@@ -945,17 +945,14 @@ impl Connection {
     /// of TLS that the transport has not accepted each hold at most the entries of the queue, so
     /// the marks never fill while the transport accepts the output.
     pub(crate) fn track(&mut self, outbound: &Outbound, budget: &Budget) -> Result<(), Error> {
-        let capacity = outbound.limit().saturating_mul(2);
-        let bytes = Layout::array::<Mark>(capacity)
-            .map_err(|_| Error::new(ErrorKind::Overload, "the marks of the output are too large"))?
-            .size();
-        let charge = budget
-            .reserve(bytes as u64)
-            .map_err(|_| Error::new(ErrorKind::Overload, "the budget refused the marks of the output"))?;
-        let mut ring = VecDeque::new();
-        ring.try_reserve_exact(capacity)
-            .map_err(|_| Error::new(ErrorKind::Overload, "the memory for the marks is not available"))?;
-        self.marks = Some(Marks { ring, _charge: charge });
+        let (ring, charge) = storage(outbound.limit().saturating_mul(2), budget).ok_or(Error::new(
+            ErrorKind::Overload,
+            "the budget or the memory refused the marks of the output",
+        ))?;
+        self.marks = Some(Marks {
+            ring: VecDeque::from(ring),
+            _charge: charge,
+        });
         Ok(())
     }
 

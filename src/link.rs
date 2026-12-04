@@ -2,15 +2,16 @@
 //! client and server drive their engine through it, and the host moves its bytes with the same
 //! calls as a [`Connection`].
 
-use core::num::NonZeroUsize;
+use core::alloc::Layout;
+use core::num::{NonZeroU32, NonZeroUsize};
 
-use rstypes::buffer::{Backing, Pool};
+use rstypes::buffer::{Backing, Pool, PoolRefused};
 use rstypes::capacity::Budget;
 use rstypes::time::{Deadline, Instant};
 
-#[cfg(feature = "tls")]
-use crate::drive::Kind;
-use crate::drive::{Accepted, AckError, ActionId, Endpoint, Error, Inbound, Outbound, Output, Outstanding, Received};
+use crate::drive::{
+    Accepted, AckError, ActionId, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, misuse,
+};
 use crate::host::{Connection, Engine, Io, Wait};
 #[cfg(feature = "tls")]
 use crate::tls::{Closure, ExportError, Negotiated, Tls};
@@ -65,16 +66,8 @@ impl<E: Engine> Link<E> {
         each!(self, connection => connection.drive(Some(now)))
     }
 
-    /// The refusal, with `reason`, of a TLS connection on which ALPN selected a protocol other
-    /// than HTTP/1.1.
-    #[cfg_attr(
-        not(feature = "tls"),
-        expect(
-            unused_variables,
-            reason = "a connection with no TLS has no ALPN, so it never refuses"
-        )
-    )]
-    pub(crate) fn refused(&mut self, reason: &'static str) -> Option<Error> {
+    /// The refusal of a TLS connection on which ALPN selected a protocol other than HTTP/1.1.
+    pub(crate) fn refused(&mut self) -> Option<Error> {
         #[cfg(feature = "tls")]
         if let Some(Negotiated {
             protocol: Some(protocol),
@@ -82,7 +75,10 @@ impl<E: Engine> Link<E> {
         }) = self.negotiated()
             && protocol != b"http/1.1"
         {
-            return Some(Error::new(Kind::Unsupported, reason));
+            return Some(Error::new(
+                Kind::Unsupported,
+                "the server selected a protocol other than HTTP/1.1",
+            ));
         }
         None
     }
@@ -158,11 +154,6 @@ impl<E: Engine> Link<E> {
         }
     }
 
-    /// The bytes of the plaintext output that the engine queued.
-    pub(crate) fn pushed(&mut self) -> u64 {
-        self.engine().1.pushed()
-    }
-
     /// What the TLS handshake negotiated, or `None` before it completed and over TCP.
     #[cfg(feature = "tls")]
     pub(crate) fn negotiated(&mut self) -> Option<Negotiated<'_>> {
@@ -193,6 +184,23 @@ impl<E: Engine> Link<E> {
             Self::Tls(connection) => connection.parts().0.closure(),
         }
     }
+}
+
+/// Two slots, for a pool of heads.
+pub(crate) const TWO: NonZeroU32 = NonZeroU32::new(2).expect("two is not zero");
+
+/// The pool of the regions of heads: `slots` slots of `head_bytes`, charged to `budget`.
+pub(crate) fn heads(head_bytes: usize, budget: &Budget, slots: NonZeroU32) -> Result<Pool, Error> {
+    let too_large = || misuse("the head region is too large");
+    let slot = Layout::array::<u8>(head_bytes).map_err(|_| too_large())?;
+    Pool::new(budget, slots, slot).map_err(|refused| match refused {
+        PoolRefused::Budget(_) => Error::new(Kind::Overload, "the budget refused the regions of the heads"),
+        PoolRefused::Layout => too_large(),
+        PoolRefused::Allocation => Error::new(
+            Kind::Overload,
+            "the memory for the regions of the heads is not available",
+        ),
+    })
 }
 
 /// The two queues of one connection, each for at most `limit` regions.

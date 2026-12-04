@@ -278,10 +278,11 @@ impl<'a> Parser<'a> {
         if !self.eat(b'"') {
             return Err(Malformed);
         }
-        let mut utf8 = Utf8::default();
+        // The bytes of a partial UTF-8 sequence, which has at most three bytes.
+        let (mut partial, mut len) = ([0; 4], 0);
         loop {
             let byte = match self.next()? {
-                b'"' if utf8.complete() => return Ok(()),
+                b'"' if len == 0 => return Ok(()),
                 b'%' => {
                     let hex = |byte: u8| match byte {
                         b'0'..=b'9' => Ok(byte - b'0'),
@@ -293,50 +294,14 @@ impl<'a> Parser<'a> {
                 byte @ 0x20..=0x7e if byte != b'"' => byte,
                 _ => return Err(Malformed),
             };
-            if !utf8.push(byte) {
-                return Err(Malformed);
+            partial[len] = byte;
+            len += 1;
+            // An error with no length is a sequence that can still complete.
+            match core::str::from_utf8(&partial[..len]) {
+                Ok(_) => len = 0,
+                Err(error) if error.error_len().is_none() => {}
+                Err(_) => return Err(Malformed),
             }
         }
-    }
-}
-
-/// A check of UTF-8 one byte at a time: the well-formed sequences of the Unicode Standard,
-/// table 3-7.
-#[derive(Default)]
-struct Utf8 {
-    /// The continuation bytes that the sequence still needs.
-    needs: u8,
-    /// The range of the next continuation byte.
-    low: u8,
-    high: u8,
-}
-
-impl Utf8 {
-    /// Takes the next byte. Gives `false` when the bytes are not UTF-8.
-    fn push(&mut self, byte: u8) -> bool {
-        if self.needs == 0 {
-            (self.needs, self.low, self.high) = match byte {
-                0x00..=0x7f => return true,
-                0xc2..=0xdf => (1, 0x80, 0xbf),
-                0xe0 => (2, 0xa0, 0xbf),
-                0xe1..=0xec | 0xee..=0xef => (2, 0x80, 0xbf),
-                0xed => (2, 0x80, 0x9f),
-                0xf0 => (3, 0x90, 0xbf),
-                0xf1..=0xf3 => (3, 0x80, 0xbf),
-                0xf4 => (3, 0x80, 0x8f),
-                _ => return false,
-            };
-            return true;
-        }
-        if !(self.low..=self.high).contains(&byte) {
-            return false;
-        }
-        (self.needs, self.low, self.high) = (self.needs - 1, 0x80, 0xbf);
-        true
-    }
-
-    /// Whether the bytes end at the end of a sequence.
-    const fn complete(&self) -> bool {
-        self.needs == 0
     }
 }

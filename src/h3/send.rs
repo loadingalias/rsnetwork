@@ -8,8 +8,9 @@ use super::connection::{Code, Connection, Error, Limits, MethodKind, Phase, ROOM
 use super::frame::{Header, Kind};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
-use crate::drive::{Error as HostError, Kind as HostKind};
+use crate::drive::{Error as HostError, Kind as HostKind, storage};
 use crate::h2::message;
+use crate::message::{charged, region};
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
 use crate::varint;
@@ -74,10 +75,8 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let count = limits.requests.checked_add(3).ok_or(ROOM)?;
-        let layout = core::alloc::Layout::array::<Write>(count).map_err(|_| ROOM)?;
-        let places = budget.reserve(layout.size() as u64).map_err(|_| ROOM)?;
-        let mut writes = VecDeque::new();
-        writes.try_reserve_exact(count).map_err(|_| ROOM)?;
+        let (writes, places) = storage::<Write>(count, budget).ok_or(ROOM)?;
+        let writes = VecDeque::from(writes);
         Ok(Self {
             critical: [
                 Critical::new(limits.control_bytes, budget)?,
@@ -304,7 +303,7 @@ impl Connection {
         let needed = self.encoder.needed(lines());
         let cap = PREFIX_ROOM.checked_add(needed).ok_or(ROOM)?;
         self.out.check(cap)?;
-        let (mut bytes, charge) = message::region(cap, &self.budget).ok_or(ROOM)?;
+        let (mut bytes, charge) = region(cap, &self.budget).ok_or(ROOM)?;
         bytes.resize(PREFIX_ROOM, 0);
         let mut section = WriteLoan::new(bytes);
         let credit = self.out.encoder_room;
@@ -330,7 +329,7 @@ impl Connection {
         let start = prefix_at - n;
         bytes[start..prefix_at].copy_from_slice(&header[..n]);
         bytes[prefix_at..PREFIX_ROOM].copy_from_slice(prefix.bytes());
-        let first = message::charged(bytes, charge)
+        let first = charged(bytes, charge)
             .view(start..)
             .expect("the encoded header and fields share a region");
         self.out.push(Write {
@@ -371,11 +370,11 @@ impl Connection {
         .write(&mut header)
         .map_err(|_| ROOM)?;
         self.out.check(len.checked_add(n).ok_or(ROOM)?)?;
-        let (mut bytes, charge) = message::region(n, &self.budget).ok_or(ROOM)?;
+        let (mut bytes, charge) = region(n, &self.budget).ok_or(ROOM)?;
         bytes.extend_from_slice(&header[..n]);
         self.out.push(Write {
             id,
-            first: message::charged(bytes, charge),
+            first: charged(bytes, charge),
             second: (len != 0).then(|| data.clone()),
             fin: end,
         });

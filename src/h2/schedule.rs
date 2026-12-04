@@ -97,12 +97,12 @@ impl Schedule {
         let urgency = usize::from(priority.urgency.get());
         let (turns, groups) = self.start(urgency);
         let (own, grouped) = self.runs[urgency];
-        let (queue, start, len, member) = if priority.incremental {
-            (&mut self.turns, turns, own, id)
+        let (queue, start, len) = if priority.incremental {
+            (&mut self.turns, turns, own)
         } else {
-            (&mut self.groups, groups, grouped, id)
+            (&mut self.groups, groups, grouped)
         };
-        let at = queue.range(start..start + len).position(|&other| other == member);
+        let at = queue.range(start..start + len).position(|&other| other == id);
         let at = at.expect("each stream of the schedule is in the run of its priority");
         queue.remove(start + at);
         if priority.incremental {
@@ -111,17 +111,11 @@ impl Schedule {
         }
         self.runs[urgency].1 -= 1;
         if grouped == 1 {
-            self.remove_turn(urgency, turns, GROUP);
+            let at = self.turns.range(turns..turns + own).position(|&other| other == GROUP);
+            self.turns
+                .remove(turns + at.expect("each group with a stream has its turn"));
+            self.runs[urgency].0 -= 1;
         }
-    }
-
-    /// Removes the turn `member` from the run of `urgency`, which starts at `turns`.
-    fn remove_turn(&mut self, urgency: usize, turns: usize, member: u32) {
-        let own = self.runs[urgency].0;
-        let at = self.turns.range(turns..turns + own).position(|&other| other == member);
-        self.turns
-            .remove(turns + at.expect("each group with a stream has its turn"));
-        self.runs[urgency].0 -= 1;
     }
 
     /// The stream that sends next: of the first turn of the highest urgency, the stream of its

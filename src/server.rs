@@ -48,24 +48,23 @@
 mod http1;
 mod http2;
 
-use core::alloc::Layout;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, PoolRefused, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::Budget;
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use crate::body::{Collect, Part, Read};
 use crate::drive::{
     AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, Turn,
-    TurnLimits,
+    TurnLimits, misuse, queued,
 };
 use crate::h1::{self, BodyLimits, ServerEvent};
 use crate::h2::session::{Session, Step};
 use crate::h2::{self, Role};
 use crate::host::{Connection, Engine, Io, Wait};
-use crate::link::{Link, earliest, queues};
+use crate::link::{Link, TWO, earliest, heads, queues};
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
@@ -281,7 +280,7 @@ impl Http {
     /// [`Limits::cleartext`] selects. Each part of the connection is charged to `budget`. Refuses
     /// with [`Kind::Overload`], and allocates nothing, when the budget cannot pay.
     pub fn plain(limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
-        let heads = heads(&limits, budget)?;
+        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let engine = match limits.cleartext {
             Cleartext::Http1 => Protocol::H1(h1_engine(&limits, &outbound, budget)?, H1::new()),
@@ -291,7 +290,7 @@ impl Http {
             ),
         };
         let connection = Connection::new(engine, inbound, outbound, Some(clock))?;
-        Ok(Self::new(Link::Plain(connection), heads, (clock, limits, budget), true))
+        Ok(Self::new(Link::Plain(connection), heads, (clock, limits, budget)))
     }
 
     /// Makes a server connection over TLS, with `config`. ALPN selects the version: `h2` for
@@ -307,20 +306,21 @@ impl Http {
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let heads = heads(&limits, budget)?;
+        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let tls = Tls::server(config, Protocol::Pending, (inbound, outbound), tls, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let connection = Connection::new(tls, inbound, outbound, Some(clock))?;
-        Ok(Self::new(Link::Tls(connection), heads, (clock, limits, budget), false))
+        Ok(Self::new(Link::Tls(connection), heads, (clock, limits, budget)))
     }
 
-    fn new(
-        link: Link<Protocol>,
-        heads: Pool,
-        (clock, limits, budget): (ClockDomain, Limits, &Budget),
-        secure: bool,
-    ) -> Self {
+    fn new(link: Link<Protocol>, heads: Pool, (clock, limits, budget): (ClockDomain, Limits, &Budget)) -> Self {
+        // A connection with no TLS has no handshake.
+        let secure = match link {
+            Link::Plain(_) => true,
+            #[cfg(feature = "tls")]
+            Link::Tls(_) => false,
+        };
         Self {
             link,
             heads,
@@ -392,10 +392,7 @@ impl Http {
         self.fill(stream, now)?;
         match self.link.engine().0 {
             Protocol::H2(_, h2) => h2.next(stream),
-            Protocol::H1(_, h1) => Ok(match h1.body.take() {
-                Some(data) => Some(Part::Data(data)),
-                None => h1.body.outcome().cloned().map(Part::End),
-            }),
+            Protocol::H1(_, h1) => Ok(h1.body.next()),
             Protocol::Pending => Err(not_open()),
         }
     }
@@ -441,10 +438,11 @@ impl Http {
     pub fn accept(&mut self, stream: Stream, now: Instant) -> Result<bool, Error> {
         self.writable(now)?;
         match self.link.engine_ref() {
-            Protocol::H1(..) => match self.h1_accept(stream) {
-                Err(error) if error.kind() == Kind::Overload => return Ok(false),
-                result => result?,
-            },
+            Protocol::H1(..) => {
+                if queued(self.h1_accept(stream))?.is_none() {
+                    return Ok(false);
+                }
+            }
             Protocol::H2(..) => self.h2_accept(stream)?,
             Protocol::Pending => return Err(not_open()),
         }
@@ -1030,24 +1028,6 @@ impl Io for Http {
 /// The HTTP/1.1 engine of a connection, with the head timeout of `limits`.
 fn h1_engine(limits: &Limits, outbound: &Outbound, budget: &Budget) -> Result<h1::Server, Error> {
     Ok(h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?.head_timeout(limits.head_timeout))
-}
-
-/// The pool of the regions of response heads and trailer sections: two slots of `head_bytes`.
-fn heads(limits: &Limits, budget: &Budget) -> Result<Pool, Error> {
-    let slot = Layout::array::<u8>(limits.head.head_bytes)
-        .map_err(|_| misuse("the head region of a response is too large"))?;
-    Pool::new(budget, NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN), slot).map_err(|refused| match refused {
-        PoolRefused::Budget(_) => Error::new(Kind::Overload, "the budget refused the regions of response heads"),
-        PoolRefused::Layout => misuse("the head region of a response is too large"),
-        PoolRefused::Allocation => Error::new(
-            Kind::Overload,
-            "the memory for the regions of response heads is not available",
-        ),
-    })
-}
-
-fn misuse(reason: &'static str) -> Error {
-    Error::new(Kind::Misuse, reason)
 }
 
 /// The refusal of a call on a stream that the server does not carry.

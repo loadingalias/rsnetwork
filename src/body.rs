@@ -86,6 +86,7 @@ impl fmt::Debug for Trailers {
 /// body. Each copy goes straight from the received region into the caller's region, and the
 /// caller's [`WriteLoan`] records its exact extent. The outcome shows only after the last waiting
 /// byte, so the body is complete only after its bytes, its trailers, and its outcome.
+#[derive(Default)]
 pub struct Consumer {
     /// The part whose bytes wait for a read.
     waiting: Option<Lease>,
@@ -210,15 +211,18 @@ impl Consumer {
         self.waiting.is_none().then_some(self.outcome.as_ref()).flatten()
     }
 
+    /// Takes the waiting bytes as [`take`](Self::take) does, or gives the outcome after them, or
+    /// `None` when neither is ready.
+    pub(crate) fn next(&mut self) -> Option<Part> {
+        match self.take() {
+            Some(data) => Some(Part::Data(data)),
+            None => self.outcome().cloned().map(Part::End),
+        }
+    }
+
     /// The body bytes that the consumer copied or gave so far.
     pub fn delivered(&self) -> u64 {
         self.delivered
-    }
-}
-
-impl Default for Consumer {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

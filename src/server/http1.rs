@@ -3,8 +3,9 @@
 use rstypes::buffer::Lease;
 use rstypes::time::Instant;
 
-use super::{Delivery, Http, Protocol, Response, misuse};
+use super::{Delivery, Http, Protocol, Response};
 use crate::body::{Consumer, Outcome};
+use crate::drive::misuse;
 use crate::drive::{Accepted, Error, Kind, Outbound};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
 use crate::message::{RequestHead, Stream};
@@ -188,11 +189,9 @@ impl Http {
     /// Accepts the body of `stream` at its first read: a request that waits for `100 Continue`
     /// gets it then.
     pub(super) fn h1_accept(&mut self, stream: Stream) -> Result<(), Error> {
-        let h1 = self.h1();
-        if !h1.is(stream) || !h1.open || h1.state != State::Exchange {
-            return Err(misuse("no request body of the stream waits"));
-        }
-        if !h1.accepted && !self.closed {
+        self.h1_current(stream)
+            .map_err(|_| misuse("no request body of the stream waits"))?;
+        if !self.h1().accepted && !self.closed {
             let (engine, outbound) = self.h1_parts();
             engine.accept_body(outbound)?;
             self.h1().accepted = true;
@@ -279,7 +278,7 @@ impl Http {
 
     /// Records the end of the response in the output: the response is finished.
     fn h1_finished(&mut self) {
-        let end = self.link.pushed();
+        let end = self.link.engine().1.pushed();
         let h1 = self.h1();
         if let Some(track) = &mut h1.response {
             track.end = Some(end);

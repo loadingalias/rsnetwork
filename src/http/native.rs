@@ -1,6 +1,5 @@
 //! Native views of application-owned HTTP types.
 
-use core::alloc::Layout;
 use core::fmt;
 use std::borrow::Cow;
 
@@ -8,6 +7,7 @@ use super::{
     Adapter, Error, FIELD, HeaderMap, Kind, OriginalTarget, ROOM, Request, Response, Target, URI, Uri, Version,
 };
 use crate::capacity::Permit;
+use crate::drive::storage;
 use crate::value::{Authority, Field, Method, Status, decimal};
 use crate::{client, server};
 
@@ -226,10 +226,7 @@ impl Adapter {
         if n > self.limits.fields {
             return Err(ROOM);
         }
-        let size = Layout::array::<Field<'_>>(n).map_err(|_| ROOM)?.size();
-        let charge = self.budget.reserve(size as u64).map_err(|_| ROOM)?;
-        let mut lines = Vec::new();
-        lines.try_reserve_exact(n).map_err(|_| ROOM)?;
+        let (lines, charge) = storage(n, &self.budget).ok_or(ROOM)?;
         Ok(Fields { lines, _charge: charge })
     }
 

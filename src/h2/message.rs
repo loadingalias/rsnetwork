@@ -16,7 +16,7 @@ use rstypes::capacity::{Budget, Permit};
 
 use crate::drive::{Error, Kind};
 use crate::hpack::{Block, FieldLine};
-use crate::message::Fields;
+use crate::message::{Fields, charged, region};
 use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm, decimal};
 
 /// Why a received header section has no head.
@@ -29,8 +29,6 @@ pub(crate) enum Refusal {
     Capacity,
 }
 
-/// The fields that RFC 9113, section 8.2.2, forbids, because they are specific to a connection.
-/// `te` is allowed only with the value `trailers`.
 /// The refusal of a write while the chunk before waits for the output, which the vocabularies of
 /// both roles give.
 pub(crate) const CHUNK_WAITS: Error = Error::new(
@@ -38,6 +36,8 @@ pub(crate) const CHUNK_WAITS: Error = Error::new(
     "the chunk before waits for the output: send the output, and write again",
 );
 
+/// The fields that RFC 9113, section 8.2.2, forbids, because they are specific to a connection.
+/// `te` is allowed only with the value `trailers`.
 const CONNECTION_FIELDS: [&[u8]; 5] = [
     b"connection",
     b"keep-alive",
@@ -51,18 +51,6 @@ const CONNECTION_FIELDS: [&[u8]; 5] = [
 struct Span {
     start: usize,
     end: usize,
-}
-
-/// The bytes of a head: one charged region of their exact size.
-struct Owned {
-    bytes: Vec<u8>,
-    _charge: Permit,
-}
-
-impl AsRef<[u8]> for Owned {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 /// A received request head: its pseudo-header values and fields, in one charged region.
@@ -350,12 +338,7 @@ impl ResponseFields {
             b"status" => once(&mut status, value),
             _ => Err(Refusal::Malformed),
         })?;
-        let status = status
-            .filter(|status| status.len() == 3)
-            .and_then(decimal)
-            .and_then(|code| u16::try_from(code).ok())
-            .and_then(|code| Status::new(code).ok())
-            .ok_or(Refusal::Malformed)?;
+        let status = status.and_then(Status::parse).ok_or(Refusal::Malformed)?;
         if status.code() == 101 {
             return Err(Refusal::Malformed);
         }
@@ -436,24 +419,6 @@ impl Out {
 }
 
 /// Charges the bytes and the reference-counted owner of the lease.
-pub(crate) fn lease_charge(len: usize, budget: &Budget) -> Option<Permit> {
-    let total = len.checked_add(Lease::owner_layout::<Owned>().size())?;
-    budget.reserve(total as u64).ok()
-}
-
-pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
-    let charge = lease_charge(len, budget)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).ok()?;
-    Some((bytes, charge))
-}
-
-/// A lease of `bytes`, which keeps `charge` until its last view drops.
-pub(crate) fn charged(bytes: Vec<u8>, charge: Permit) -> Lease {
-    let capacity = bytes.capacity();
-    Lease::from_owner(Owned { bytes, _charge: charge }, capacity)
-}
-
 /// Refuses each field of `fields` that a sender of HTTP/2 must not send (RFC 9113, section
 /// 8.2.2), and each field that the connection writes itself: `host`, which the authority gives,
 /// and `content-length`, which the length gives.

@@ -38,19 +38,18 @@ mod http2;
 
 pub use establish::{Operation, ResponseDeadline};
 
-use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, PoolRefused, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::Budget;
 use rstypes::time::{ClockDomain, Instant};
 
 use crate::body::{Collect, Consumer, Outcome, Part, Read};
-use crate::drive::{AckError, ActionId, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits};
+use crate::drive::{AckError, ActionId, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits, misuse};
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
 use crate::host::{Connection, Io, Wait};
-use crate::link::{Link, earliest, queues};
+use crate::link::{Link, earliest, heads, queues};
 use crate::message::ResponseHead;
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Closure, Negotiated, Tls};
@@ -135,7 +134,7 @@ impl Http1 {
     /// connection is charged to `budget`. Refuses with [`Kind::Overload`], and allocates nothing,
     /// when the budget cannot pay.
     pub fn plain(limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
-        let heads = heads(&limits, budget, 1)?;
+        let heads = heads(limits.head.head_bytes, budget, NonZeroU32::MIN)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, &outbound, budget)?;
         let connection = Connection::new(engine, inbound, outbound, Some(clock))?;
@@ -155,7 +154,7 @@ impl Http1 {
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let heads = heads(&limits, budget, 1)?;
+        let heads = heads(limits.head.head_bytes, budget, NonZeroU32::MIN)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, &outbound, budget)?;
         let tls = Tls::client(config, name, engine, (inbound, outbound), tls, budget)?;
@@ -324,10 +323,7 @@ impl Http1 {
     /// [`wait`](Self::wait) says, and call again. Refuses as [`read_into`](Self::read_into) does.
     pub fn next(&mut self, now: Instant) -> Result<Option<Part>, Error> {
         self.fill(now)?;
-        Ok(match self.body.take() {
-            Some(data) => Some(Part::Data(data)),
-            None => self.body.outcome().cloned().map(Part::End),
-        })
+        Ok(self.body.next())
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. Gives
@@ -528,7 +524,7 @@ impl Http1 {
     /// HTTP/1.1 ends the client.
     fn link_drive(&mut self, now: Instant) -> Result<Option<ClientEvent>, Error> {
         let event = self.link.drive(now)?;
-        if let Some(error) = self.link.refused("the server selected a protocol other than HTTP/1.1") {
+        if let Some(error) = self.link.refused() {
             self.end = Some(error);
             return Err(error);
         }
@@ -634,22 +630,4 @@ impl Io for Http1 {
             None => self.link.release(),
         }
     }
-}
-
-/// The pool of the regions of request heads: `slots` slots of `head_bytes`.
-fn heads(limits: &Limits, budget: &Budget, slots: u32) -> Result<Pool, Error> {
-    let slot =
-        Layout::array::<u8>(limits.head.head_bytes).map_err(|_| misuse("the head region of a request is too large"))?;
-    Pool::new(budget, NonZeroU32::new(slots).unwrap_or(NonZeroU32::MIN), slot).map_err(|refused| match refused {
-        PoolRefused::Budget(_) => Error::new(Kind::Overload, "the budget refused the region of a request head"),
-        PoolRefused::Layout => misuse("the head region of a request is too large"),
-        PoolRefused::Allocation => Error::new(
-            Kind::Overload,
-            "the memory for the region of a request head is not available",
-        ),
-    })
-}
-
-fn misuse(reason: &'static str) -> Error {
-    Error::new(Kind::Misuse, reason)
 }

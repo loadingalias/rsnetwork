@@ -14,8 +14,7 @@ use super::{Adapter, HeaderMap, Request};
 use crate::body::{Outcome, Part, Trailers};
 use crate::buffer::Lease;
 use crate::drive::{Error, Kind};
-use crate::h2::message;
-use crate::message::RequestHead;
+use crate::message::{RequestHead, charged, lease_charge, region};
 
 /// The native input of a Tower request. A pending read registers the task's waker with the host.
 pub trait ReadBody {
@@ -212,14 +211,14 @@ impl Adapter {
             })
             .filter(|&n| n <= self.limits.head_bytes)
             .ok_or(ROOM)?;
-        let (mut bytes, charge) = message::region(len, &self.budget).ok_or(ROOM)?;
+        let (mut bytes, charge) = region(len, &self.budget).ok_or(ROOM)?;
         for field in fields.as_slice() {
             for part in [field.name(), b": ", field.value(), b"\r\n"] {
                 bytes.extend_from_slice(part);
             }
         }
         Ok(Trailers {
-            lines: message::charged(bytes, charge),
+            lines: charged(bytes, charge),
         })
     }
 
@@ -229,26 +228,26 @@ impl Adapter {
             return Ok(Lease::from(&[][..]));
         }
         // A segmented Buf can allocate when it joins its chunks. Admit that storage first.
-        let charge = message::lease_charge(len, &self.budget).ok_or(ROOM)?;
+        let charge = lease_charge(len, &self.budget).ok_or(ROOM)?;
         let bytes = data.copy_to_bytes(len);
         drop(data);
         if bytes.is_unique() {
             let vec = Vec::from(bytes);
             if vec.capacity() == len {
-                return Ok(message::charged(vec, charge));
+                return Ok(charged(vec, charge));
             }
             drop(charge);
-            if let Some(full) = message::lease_charge(vec.capacity(), &self.budget) {
-                return Ok(message::charged(vec, full));
+            if let Some(full) = lease_charge(vec.capacity(), &self.budget) {
+                return Ok(charged(vec, full));
             }
-            let (mut owned, charge) = message::region(len, &self.budget).ok_or(ROOM)?;
+            let (mut owned, charge) = region(len, &self.budget).ok_or(ROOM)?;
             owned.extend_from_slice(&vec);
-            return Ok(message::charged(owned, charge));
+            return Ok(charged(owned, charge));
         }
         // A shared slice can pin an allocation of unknown size. Admit only its visible bytes.
         let mut owned = Vec::new();
         owned.try_reserve_exact(len).map_err(|_| ROOM)?;
         owned.extend_from_slice(&bytes);
-        Ok(message::charged(owned, charge))
+        Ok(charged(owned, charge))
     }
 }

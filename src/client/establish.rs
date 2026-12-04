@@ -1,6 +1,5 @@
 //! Address establishment under one operation deadline and attempt budget.
 
-use core::alloc::Layout;
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -10,7 +9,7 @@ use core::time::Duration;
 use std::io;
 
 use crate::capacity::{Budget, Permit};
-use crate::drive::{Error, Kind};
+use crate::drive::{Error, Kind, misuse, storage};
 use crate::time::{Deadline, Instant};
 
 const EXPIRED: Error = Error::new(Kind::Deadline, "the operation reached its deadline");
@@ -102,7 +101,7 @@ impl Operation {
     pub fn with_body_idle(mut self, idle: Duration) -> Result<Self, Error> {
         let nanos = u64::try_from(idle.as_nanos()).unwrap_or(u64::MAX);
         self.time.idle_ns =
-            Some(NonZeroU64::new(nanos).ok_or_else(|| super::misuse("a response body idle limit must be positive"))?);
+            Some(NonZeroU64::new(nanos).ok_or_else(|| misuse("a response body idle limit must be positive"))?);
         Ok(self)
     }
 
@@ -128,7 +127,7 @@ impl Operation {
         if self
             .deadline()
             .is_reached(now)
-            .map_err(|_| super::misuse("the time is not on the operation clock"))?
+            .map_err(|_| misuse("the time is not on the operation clock"))?
         {
             return Err(EXPIRED);
         }
@@ -228,9 +227,7 @@ impl Dial {
     pub fn check(&self, operation: &Operation, now: Instant) -> Result<(), Error> {
         operation.check(now)?;
         if self.delay < MIN_DELAY {
-            return Err(super::misuse(
-                "address attempts need at least ten milliseconds between starts",
-            ));
+            return Err(misuse("address attempts need at least ten milliseconds between starts"));
         }
         if operation.remaining() == 0 {
             return Err(SPENT);
@@ -254,10 +251,7 @@ impl Dial {
         let first = addresses
             .first()
             .ok_or(ConnectError::Io(io::ErrorKind::AddrNotAvailable))?;
-        let indices = Layout::array::<usize>(addresses.len()).map_err(|_| ROOM)?;
-        let order_charge = memory.reserve(indices.size() as u64).map_err(|_| ROOM)?;
-        let mut order = Vec::new();
-        order.try_reserve_exact(addresses.len()).map_err(|_| ROOM)?;
+        let (mut order, order_charge) = storage(addresses.len(), memory).ok_or(ROOM)?;
         order.extend(0..addresses.len());
         order.sort_unstable_by_key(|&i| (addresses[i], i));
         order.dedup_by_key(|i| addresses[*i]);
@@ -265,10 +259,7 @@ impl Dial {
         let boundary = order.partition_point(|&i| addresses[i].is_ipv4() == first.is_ipv4());
         let groups = [0..boundary, boundary..order.len()];
         let slots = operation.remaining().min(order.len());
-        let handles = Layout::array::<A>(slots).map_err(|_| ROOM)?;
-        let handle_charge = memory.reserve(handles.size() as u64).map_err(|_| ROOM)?;
-        let mut active = Vec::new();
-        active.try_reserve_exact(slots).map_err(|_| ROOM)?;
+        let (active, handle_charge) = storage(slots, memory).ok_or(ROOM)?;
         Ok(Race {
             operation,
             addresses,
@@ -297,7 +288,7 @@ impl<A> Race<'_, A> {
         poll: impl FnMut(&mut A) -> Poll<Result<S, io::ErrorKind>>,
     ) -> Result<Step<S>, ConnectError> {
         if self.ended {
-            return Err(super::misuse("the address race has ended").into());
+            return Err(misuse("the address race has ended").into());
         }
         let step = self.turn(now, start, poll);
         if !matches!(step, Ok(Step::Wait(_))) {

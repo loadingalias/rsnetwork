@@ -22,10 +22,17 @@
 //! its dynamic table. [`h2`] is HTTP/2: the frame codec, and the engine of one connection with
 //! its streams and flow control. [`qpack`] is the field compression of HTTP/3, with its encoder
 //! and decoder streams.
-//! [`h3::frame`] reads HTTP/3 frames from successive regions of a single QUIC stream.
+//! [`h3`] is HTTP/3: [`h3::frame`] reads HTTP/3 frames from successive regions of one QUIC
+//! stream. With the `tls` feature, `h3::Connection` exchanges requests and responses over one QUIC
+//! connection.
 //!
 //! [`tls`] is TLS 1.3 (the default `tls` feature): the configuration of each end, and the engine
-//! that runs an HTTP engine over TLS records, with the cryptography of rscrypto.
+//! that runs an HTTP engine over TLS records, with the cryptography of rscrypto. [`quic`] is the
+//! QUIC transport of the family, on the QUIC API of rustls, with the `tls` feature.
+//!
+//! The `http` feature adds `http`, which converts checked messages to the types of the `http`
+//! crate. The `tower` feature adds `tower`, which dispatches Tower services on a host that drives
+//! the native exchange.
 //!
 //! [`host`] is the caller-driven host: one connection that the application drives from its own
 //! event loop, with no runtime.

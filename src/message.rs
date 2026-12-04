@@ -17,6 +17,9 @@
 
 use core::fmt;
 
+use rstypes::buffer::Lease;
+use rstypes::capacity::{Budget, Permit};
+
 use crate::h1::{self, RetainedRequest, RetainedResponse};
 use crate::h2::message::{Request as H2Request, Response as H2Response};
 use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm};
@@ -78,11 +81,8 @@ impl<'a> Iterator for Fields<'a> {
         if self.known_remaining != 0 {
             return self.known_remaining;
         }
-        // Each checked line has one LF. The count cannot exceed the length of the remaining block.
-        self.block
-            .iter()
-            .map(|&byte| usize::from(byte == b'\n'))
-            .fold(0, usize::wrapping_add)
+        // Each checked line has one LF.
+        self.block.iter().filter(|&&byte| byte == b'\n').count()
     }
 }
 
@@ -118,13 +118,9 @@ impl RequestHead {
         Self(RequestForm::H1(head))
     }
 
-    pub(crate) fn h2_form(head: H2Request) -> Self {
-        Self(RequestForm::Multiplexed(head, Version::Http2))
-    }
-
-    #[cfg(feature = "tls")]
-    pub(crate) fn h3_form(head: H2Request) -> Self {
-        Self(RequestForm::Multiplexed(head, Version::Http3))
+    /// The head of an HTTP/2 or HTTP/3 request.
+    pub(crate) fn multiplexed(head: H2Request, version: Version) -> Self {
+        Self(RequestForm::Multiplexed(head, version))
     }
 
     /// The method. An unknown method stays as it is.
@@ -179,10 +175,7 @@ impl RequestHead {
     /// last chunk or with its stream.
     pub fn length(&self) -> Option<u64> {
         match &self.0 {
-            RequestForm::H1(head) => match head.head().framing() {
-                h1::Framing::Length(length) => Some(length),
-                h1::Framing::Chunked | h1::Framing::Close => None,
-            },
+            RequestForm::H1(head) => head.head().framing().length(),
             RequestForm::Multiplexed(head, _) => head.length(),
         }
     }
@@ -239,13 +232,9 @@ impl ResponseHead {
         Self(ResponseForm::H1(head))
     }
 
-    pub(crate) fn h2_form(head: H2Response) -> Self {
-        Self(ResponseForm::Multiplexed(head, Version::Http2))
-    }
-
-    #[cfg(feature = "tls")]
-    pub(crate) fn h3_form(head: H2Response) -> Self {
-        Self(ResponseForm::Multiplexed(head, Version::Http3))
+    /// The head of an HTTP/2 or HTTP/3 response.
+    pub(crate) fn multiplexed(head: H2Response, version: Version) -> Self {
+        Self(ResponseForm::Multiplexed(head, version))
     }
 
     /// The status.
@@ -269,10 +258,7 @@ impl ResponseHead {
     /// a 204 or 304 response, has `Some(0)`.
     pub fn length(&self) -> Option<u64> {
         match &self.0 {
-            ResponseForm::H1(head) => match head.head().framing() {
-                h1::Framing::Length(length) => Some(length),
-                h1::Framing::Chunked | h1::Framing::Close => None,
-            },
+            ResponseForm::H1(head) => head.head().framing().length(),
             ResponseForm::Multiplexed(head, _) => head.length(),
         }
     }
@@ -302,4 +288,37 @@ impl fmt::Debug for ResponseHead {
             .field("length", &self.length())
             .finish_non_exhaustive()
     }
+}
+
+/// The owner of the bytes of a lease: one charged region. The last view of the lease drops it,
+/// which frees the bytes and releases their charge.
+pub(crate) struct Owned {
+    bytes: Vec<u8>,
+    _charge: Permit,
+}
+
+impl AsRef<[u8]> for Owned {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Charges `budget` for `len` bytes and the one allocation of the lease that they become.
+pub(crate) fn lease_charge(len: usize, budget: &Budget) -> Option<Permit> {
+    let total = len.checked_add(Lease::owner_layout::<Owned>().size())?;
+    budget.reserve(total as u64).ok()
+}
+
+/// An empty buffer with space for `len` bytes, and the charge of its lease.
+pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
+    let charge = lease_charge(len, budget)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    Some((bytes, charge))
+}
+
+/// A lease of `bytes`, which keeps `charge` until its last view drops.
+pub(crate) fn charged(bytes: Vec<u8>, charge: Permit) -> Lease {
+    let capacity = bytes.capacity();
+    Lease::from_owner(Owned { bytes, _charge: charge }, capacity)
 }

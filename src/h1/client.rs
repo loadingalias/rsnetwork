@@ -6,12 +6,13 @@ use core::ops::Range;
 use rstypes::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rstypes::capacity::Budget;
 
-use super::body::{BodyReader, BodyWriter, Read, cut, full, misuse, write_error};
-use super::head::{BodyLimits, Limits, ParseError};
+use super::body::{BodyReader, BodyWriter, Read, cut, full, write_error};
+use super::head::{BodyLimits, Limits, ParseError, has_option};
 use super::join::{Join, Step, join};
 use super::write::write_request_head;
 use super::{Framing, ResponseHead, ResponseParser, RetainedResponse};
 use crate::body::Outcome;
+use crate::drive::misuse;
 use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
 use crate::value::{Authority, Field, Method, Target};
 
@@ -206,17 +207,9 @@ impl Client {
         } else {
             Method::GET
         };
-        let option = |known: &[u8]| {
-            fields.iter().any(|field| {
-                field.name.eq_ignore_ascii_case(b"connection")
-                    && field
-                        .value
-                        .split(|&byte| byte == b',')
-                        .any(|option| option.trim_ascii().eq_ignore_ascii_case(known))
-            })
-        };
-        self.close = option(b"close");
-        self.upgrade = option(b"upgrade") && fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"upgrade"));
+        self.close = has_option(fields, b"close");
+        self.upgrade =
+            has_option(fields, b"upgrade") && fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"upgrade"));
         self.writer.open(framing);
         self.write = Write::Body;
         self.read = ReadState::Head;
@@ -533,9 +526,7 @@ impl Client {
         if code < 200 {
             return Ok(ClientEvent::Informational(retained));
         }
-        if let Framing::Length(length) = framing
-            && length > self.body.body_bytes
-        {
+        if framing.length().is_some_and(|length| length > self.body.body_bytes) {
             return Err(ParseError::BodyTooLarge);
         }
         self.close |= !head.persistent();

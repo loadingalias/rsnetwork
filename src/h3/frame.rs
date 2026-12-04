@@ -23,14 +23,18 @@ impl StreamType {
     /// Reads the type and its byte count. Keep an incomplete prefix for the next call.
     pub fn read(input: &[u8]) -> Option<(Self, usize)> {
         let (id, n) = varint::read(input)?;
-        let ty = match id {
+        Some((Self::new(id), n))
+    }
+
+    /// The type of the identifier `id`.
+    pub(crate) const fn new(id: u64) -> Self {
+        match id {
             0 => Self::Control,
             1 => Self::Push,
             2 => Self::QpackEncoder,
             3 => Self::QpackDecoder,
             _ => Self::Extension(id),
-        };
-        Some((ty, n))
+        }
     }
 }
 

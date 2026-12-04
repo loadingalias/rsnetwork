@@ -59,6 +59,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use core::alloc::Layout;
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
@@ -543,19 +544,35 @@ impl Outstanding {
 /// Makes an empty queue with space for `limit` items. It charges that memory to `budget` before
 /// it allocates, and the permit pays for the queue until it drops.
 pub(crate) fn reserve<T>(limit: NonZeroUsize, budget: &Budget) -> Result<(VecDeque<T>, Permit), Error> {
-    let bytes = limit
-        .get()
-        .checked_mul(size_of::<T>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| Error::new(Kind::Overload, "the queue is too large"))?;
-    let charge = budget
-        .reserve(bytes)
-        .map_err(|_| Error::new(Kind::Overload, "the budget refused the queue"))?;
-    let mut queue = VecDeque::new();
-    queue
-        .try_reserve_exact(limit.get())
-        .map_err(|_| Error::new(Kind::Overload, "the memory for the queue is not available"))?;
-    Ok((queue, charge))
+    // The conversion keeps the buffer of the `Vec`, with no new allocation.
+    storage(limit.get(), budget)
+        .map(|(items, charge)| (VecDeque::from(items), charge))
+        .ok_or(Error::new(Kind::Overload, "the budget or the memory refused the queue"))
+}
+
+/// Makes an empty `Vec` with space for `n` items. It charges that memory to `budget` before it
+/// allocates, and the permit pays for the memory until it drops. Gives `None` when the budget or
+/// the allocator refuses.
+pub(crate) fn storage<T>(n: usize, budget: &Budget) -> Option<(Vec<T>, Permit)> {
+    let size = Layout::array::<T>(n).ok()?.size();
+    let charge = budget.reserve(size as u64).ok()?;
+    let mut items = Vec::new();
+    items.try_reserve_exact(n).ok()?;
+    Some((items, charge))
+}
+
+/// Gives `None` when `result` refused with [`Kind::Overload`]: the output queue or the budget has
+/// no room, and the work waits for the next drive.
+pub(crate) fn queued<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Err(error) if error.kind() == Kind::Overload => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// A refusal of a call that the state of the connection does not permit.
+pub(crate) const fn misuse(reason: &'static str) -> Error {
+    Error::new(Kind::Misuse, reason)
 }
 
 /// A refused acknowledgement. It changed nothing.

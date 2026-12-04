@@ -7,13 +7,13 @@ use rstypes::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rstypes::capacity::Budget;
 use rstypes::time::{Deadline, Instant};
 
-use super::body::{BodyReader, BodyWriter, Read, cut, full, misuse, write_error};
-use super::head::{BodyLimits, Limits, ParseError};
+use super::body::{BodyReader, BodyWriter, Read, cut, full, write_error};
+use super::head::{BodyLimits, Limits, ParseError, has_option};
 use super::join::{Join, Step, join};
 use super::write::write_response;
 use super::{Framing, RequestHead, RequestParser, RetainedRequest};
 use crate::body::Outcome;
-use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
+use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work, misuse};
 use crate::message::Version;
 use crate::value::{Field, Method, Status};
 
@@ -448,9 +448,7 @@ impl Server {
             return Err(ParseError::HeadTooLarge);
         }
         let framing = head.framing();
-        if let Framing::Length(length) = framing
-            && length > self.body.body_bytes
-        {
+        if framing.length().is_some_and(|length| length > self.body.body_bytes) {
             return Err(ParseError::BodyTooLarge);
         }
         // A request has no close framing.
@@ -612,13 +610,7 @@ impl Server {
             Framing::Chunked if http10 => Framing::Close,
             framing => framing,
         };
-        let close_option = fields.iter().any(|field| {
-            field.name.eq_ignore_ascii_case(b"connection")
-                && field
-                    .value
-                    .split(|&byte| byte == b',')
-                    .any(|option| option.trim_ascii().eq_ignore_ascii_case(b"close"))
-        });
+        let close_option = has_option(fields, b"close");
         let unread = match &self.read {
             ReadState::Body(reader) => {
                 self.request.expect || reader.left().is_some_and(|left| left > self.body.drain_bytes)

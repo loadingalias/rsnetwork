@@ -285,6 +285,12 @@ impl Status {
     pub const fn code(self) -> u16 {
         self.0
     }
+
+    /// Checks a status code of exactly three decimal digits, or gives `None`.
+    pub(crate) fn parse(digits: &[u8]) -> Option<Self> {
+        let code = decimal(digits).filter(|_| digits.len() == 3)?;
+        Self::new(u16::try_from(code).ok()?).ok()
+    }
 }
 
 /// One checked field line: a name and a value, as bytes.

@@ -6,22 +6,21 @@
 //!
 //! [`Blocked::Streams`]: crate::drive::Blocked::Streams
 
-use core::alloc::Layout;
 use core::time::Duration;
 
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
-use super::{Delivery, EmptyBody, Http, Limits, Protocol, Response, misuse, not_open};
+use super::{Delivery, EmptyBody, Http, Limits, Protocol, Response, not_open};
 use crate::body::{Collect, Outcome, Part, Read, Trailers};
-use crate::drive::{Error, Kind, Outbound};
+use crate::drive::{Error, Kind, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
 use crate::h2::session::{Inflow, Session, Step};
 use crate::hpack::FieldLine;
-use crate::message::{RequestHead, Stream};
+use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
 use crate::value::{Field, Method, Status};
 
@@ -160,18 +159,10 @@ impl H2 {
     /// `budget`.
     pub(super) fn new(limits: &Limits, budget: &Budget) -> Result<Self, Error> {
         let count = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
-        let too_large = Error::new(Kind::Overload, "the table of the streams is too large");
-        let bytes = Layout::array::<Exchange>(count).map_err(|_| too_large)?.size();
-        let charge = budget
-            .reserve(bytes as u64)
-            .map_err(|_| Error::new(Kind::Overload, "the budget refused the table of the streams"))?;
-        let mut exchanges = Vec::new();
-        exchanges.try_reserve_exact(count).map_err(|_| {
-            Error::new(
-                Kind::Overload,
-                "the memory for the table of the streams is not available",
-            )
-        })?;
+        let (exchanges, charge) = storage(count, budget).ok_or(Error::new(
+            Kind::Overload,
+            "the budget or the memory refused the table of the streams",
+        ))?;
         Ok(Self {
             exchanges,
             _charge: charge,
@@ -216,11 +207,7 @@ impl H2 {
     }
 
     pub(super) fn next(&mut self, stream: Stream) -> Result<Option<Part>, Error> {
-        let consumer = self.given(stream)?.inflow.consumer();
-        Ok(match consumer.take() {
-            Some(data) => Some(Part::Data(data)),
-            None => consumer.outcome().cloned().map(Part::End),
-        })
+        Ok(self.given(stream)?.inflow.consumer().next())
     }
 
     pub(super) fn collect<B: BufferMut>(
@@ -379,13 +366,14 @@ impl Http {
             never_indexed: false,
         };
         let (session, outbound) = self.h2_parts();
-        match session
-            .connection()
-            .headers(outbound, id, [line].into_iter(), false, region)
+        if queued(
+            session
+                .connection()
+                .headers(outbound, id, [line].into_iter(), false, region),
+        )?
+        .is_none()
         {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(false),
-            Err(error) => return Err(error),
+            return Ok(false);
         }
         self.h2().exchanges[index].expect = Expect::None;
         Ok(true)
@@ -409,10 +397,8 @@ impl Http {
         }
         if self.h2().goaway {
             let (session, outbound) = self.h2_parts();
-            match session.connection().shutdown(outbound) {
-                Ok(()) => self.h2().goaway = false,
-                Err(error) if error.kind() == Kind::Overload => {}
-                Err(error) => return Err(error),
+            if queued(session.connection().shutdown(outbound))?.is_some() {
+                self.h2().goaway = false;
             }
         }
         Ok(())
@@ -420,13 +406,6 @@ impl Http {
 
     /// The work of the stream at `index` before a drive.
     fn h2_settle(&mut self, index: usize) -> Result<Settled, Error> {
-        let budget_room = |error: Error| {
-            if error.kind() == Kind::Overload {
-                Ok(Settled::Full)
-            } else {
-                Err(error)
-            }
-        };
         // The credit of the bytes that the application read goes back to the peer.
         let exchange = &mut self.h2().exchanges[index];
         let id = exchange.id;
@@ -435,7 +414,7 @@ impl Http {
             let (session, outbound) = self.h2_parts();
             if let Err(error) = session.connection().release(outbound, id, credit) {
                 self.h2().exchanges[index].inflow.untake_credit(credit);
-                return budget_room(error);
+                return queued::<()>(Err(error)).map(|_| Settled::Full);
             }
         }
         // An accepted body gets its 100 before its final head.
@@ -480,8 +459,8 @@ impl Http {
             } else {
                 connection.reset(outbound, id, code)
             };
-            if let Err(error) = result {
-                return budget_room(error);
+            if queued(result)?.is_none() {
+                return Ok(Settled::Full);
             }
             let exchange = &mut self.h2().exchanges[index];
             exchange.reset = None;
@@ -509,7 +488,7 @@ impl Http {
             && let Err(error) = connection.release(outbound, id, rest)
         {
             self.h2().exchanges[index].inflow.untake_credit(rest);
-            return budget_room(error);
+            return queued::<()>(Err(error)).map(|_| Settled::Full);
         }
         if connection.is_held(id) {
             connection.close(id)?;
@@ -533,13 +512,14 @@ impl Http {
             never_indexed: false,
         };
         let (session, outbound) = self.h2_parts();
-        match session
-            .connection()
-            .headers(outbound, id, [line].into_iter(), true, region)
+        if queued(
+            session
+                .connection()
+                .headers(outbound, id, [line].into_iter(), true, region),
+        )?
+        .is_none()
         {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(Settled::Full),
-            Err(error) => return Err(error),
+            return Ok(Settled::Full);
         }
         let exchange = &mut self.h2().exchanges[index];
         exchange.stage = Stage::Refused(ErrorCode::NO_ERROR);
@@ -588,7 +568,7 @@ impl Http {
                         if expects && !end_stream {
                             exchange.expect = Expect::Waits;
                         }
-                        Stage::Fresh(RequestHead::h2_form(head))
+                        Stage::Fresh(RequestHead::multiplexed(head, Version::Http2))
                     }
                 };
                 match exchange.stage {
@@ -828,10 +808,8 @@ impl Http {
             return Ok(false);
         };
         let (session, outbound) = self.h2_parts();
-        match session.connection().headers(outbound, id, lines, end_stream, region) {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(false),
-            Err(error) => return Err(error),
+        if queued(session.connection().headers(outbound, id, lines, end_stream, region))?.is_none() {
+            return Ok(false);
         }
         // A body that still waits gets no 100 after the final head.
         self.h2().exchanges[index].expect = Expect::None;
@@ -850,7 +828,7 @@ impl Http {
         Ok(true)
     }
 
-    /// The response of the stream at `index`, open for its body.
+    /// The index and the response of `stream`, open for its body.
     fn h2_body(&mut self, stream: Stream) -> Result<(usize, Out), Error> {
         let index = self.h2_live(stream)?;
         let out = self.h2().exchanges[index].out.ok_or_else(|| misuse("respond first"))?;
@@ -860,8 +838,8 @@ impl Http {
         Ok((index, out))
     }
 
-    /// Waits for the `Event::Sent` of the chunk before, with one drive. Refuses with
-    /// [`Kind::Overload`] while it waits.
+    /// Waits for the `Event::Sent` of the chunk before, with one drive. Gives `None` while it
+    /// waits.
     fn h2_chunk_sent(&mut self, stream: Stream, now: Instant) -> Result<Option<usize>, Error> {
         let (index, out) = self.h2_body(stream)?;
         if !out.chunk {
@@ -921,13 +899,9 @@ impl Http {
             return Ok(false);
         }
         let (session, outbound) = self.h2_parts();
-        match session
-            .connection()
-            .data(outbound, id, Lease::from(<&[u8]>::default()), true)
-        {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(true),
-            Err(error) => return Err(error),
+        let end = Lease::from(<&[u8]>::default());
+        if queued(session.connection().data(outbound, id, end, true))?.is_none() {
+            return Ok(true);
         }
         if let Some(out) = &mut self.h2().exchanges[index].out {
             out.ended = true;
@@ -963,10 +937,8 @@ impl Http {
             return Ok(false);
         };
         let (session, outbound) = self.h2_parts();
-        match session.connection().headers(outbound, id, lines, true, region) {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(false),
-            Err(error) => return Err(error),
+        if queued(session.connection().headers(outbound, id, lines, true, region))?.is_none() {
+            return Ok(false);
         }
         if let Some(out) = &mut self.h2().exchanges[index].out {
             out.finished = true;

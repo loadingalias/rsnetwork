@@ -5,6 +5,7 @@ use rstypes::capacity::{Budget, Permit};
 
 use super::head::ParseError;
 use crate::drive::Inbound;
+use crate::message::{Owned, charged, region};
 
 /// The joined bytes of one head or trailer section, and the charge that pays for them.
 ///
@@ -15,19 +16,6 @@ use crate::drive::Inbound;
 pub(super) struct Join {
     bytes: Vec<u8>,
     permit: Permit,
-}
-
-/// The owner of the bytes of a complete join, inside its lease. The last view of the lease drops
-/// it, which frees the bytes and releases their charge.
-struct Joined {
-    bytes: Vec<u8>,
-    _permit: Permit,
-}
-
-impl AsRef<[u8]> for Joined {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 /// What a step of a join found.
@@ -64,14 +52,10 @@ pub(super) fn join(
             Some(join) => join,
             None => {
                 // The section, and the one allocation of the lease that it becomes.
-                let units = limit as u64 + Lease::owner_layout::<Joined>().size() as u64;
-                let Ok(permit) = budget.reserve(units) else {
+                let units = limit as u64 + Lease::owner_layout::<Owned>().size() as u64;
+                let Some((bytes, permit)) = region(limit, budget) else {
                     return Ok(Step::Capacity(units));
                 };
-                let mut bytes = Vec::new();
-                if bytes.try_reserve_exact(limit).is_err() {
-                    return Ok(Step::Capacity(units));
-                }
                 slot.insert(Join { bytes, permit })
             }
         };
@@ -86,11 +70,7 @@ pub(super) fn join(
                     return Ok(Step::Wait);
                 };
                 bytes.truncate(len);
-                let size = bytes.capacity();
-                return Ok(Step::Complete(Lease::from_owner(
-                    Joined { bytes, _permit: permit },
-                    size,
-                )));
+                return Ok(Step::Complete(charged(bytes, permit)));
             }
             // A full join with no end is over the limit of the section.
             None if take == 0 => return Err(ParseError::HeadTooLarge),

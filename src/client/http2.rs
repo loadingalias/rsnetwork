@@ -1,15 +1,16 @@
 //! The HTTP/2 client: many requests at a time on one connection.
 
-use core::alloc::Layout;
-
 use super::ResponseDeadline;
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Limits, Request, heads, misuse};
+use super::{Limits, Request};
 use crate::body::{Collect, Outcome, Part, Read, Trailers};
-use crate::drive::{AckError, ActionId, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, Turn};
+use crate::drive::{
+    AckError, ActionId, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, Turn, misuse, queued,
+    storage,
+};
 use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
@@ -17,8 +18,8 @@ use crate::h2::message::{self, Answer, CHUNK_WAITS, Refusal};
 use crate::h2::session::{Inflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::hpack::FieldLine;
-use crate::link::{Link, earliest, queues};
-use crate::message::{ResponseHead, Stream};
+use crate::link::{Link, TWO, earliest, heads, queues};
+use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Negotiated, Tls};
@@ -192,7 +193,7 @@ impl Http2 {
 
     /// A client connection with no TLS of its own, whose requests have `scheme`.
     fn over(scheme: Scheme<'static>, limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
-        let heads = heads(&limits, budget, 2)?;
+        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
         let connection = Connection::new(session, inbound, outbound, Some(clock))?;
@@ -212,7 +213,7 @@ impl Http2 {
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let heads = heads(&limits, budget, 2)?;
+        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
         let tls = Tls::client(config, name, session, (inbound, outbound), tls, budget)?;
@@ -228,18 +229,10 @@ impl Http2 {
         scheme: Scheme<'static>,
     ) -> Result<Self, Error> {
         let count = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
-        let too_large = Error::new(Kind::Overload, "the table of the streams is too large");
-        let bytes = Layout::array::<Exchange>(count).map_err(|_| too_large)?.size();
-        let charge = budget
-            .reserve(bytes as u64)
-            .map_err(|_| Error::new(Kind::Overload, "the budget refused the table of the streams"))?;
-        let mut exchanges = Vec::new();
-        exchanges.try_reserve_exact(count).map_err(|_| {
-            Error::new(
-                Kind::Overload,
-                "the memory for the table of the streams is not available",
-            )
-        })?;
+        let (exchanges, charge) = storage(count, budget).ok_or(Error::new(
+            Kind::Overload,
+            "the budget or the memory refused the table of the streams",
+        ))?;
         Ok(Self {
             link,
             heads,
@@ -333,10 +326,8 @@ impl Http2 {
         };
         let end_stream = length == Some(0);
         let (session, outbound) = self.link.engine();
-        let id = match session.connection().open(outbound, lines, end_stream, region) {
-            Ok(id) => id,
-            Err(error) if error.kind() == Kind::Overload => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(id) = queued(session.connection().open(outbound, lines, end_stream, region))? else {
+            return Ok(None);
         };
         self.exchanges.push(Exchange {
             id,
@@ -435,10 +426,8 @@ impl Http2 {
         };
         let id = self.exchanges[index].id;
         let (session, outbound) = self.link.engine();
-        match session.connection().headers(outbound, id, lines, true, region) {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(false),
-            Err(error) => return Err(error),
+        if queued(session.connection().headers(outbound, id, lines, true, region))?.is_none() {
+            return Ok(false);
         }
         let out = &mut self.exchanges[index].out;
         out.finished = true;
@@ -456,13 +445,9 @@ impl Http2 {
             return Ok(false);
         }
         let (session, outbound) = self.link.engine();
-        match session
-            .connection()
-            .data(outbound, id, Lease::from(<&[u8]>::default()), true)
-        {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(true),
-            Err(error) => return Err(error),
+        let end = Lease::from(<&[u8]>::default());
+        if queued(session.connection().data(outbound, id, end, true))?.is_none() {
+            return Ok(true);
         }
         self.exchanges[index].out.ended = true;
         Ok(false)
@@ -510,11 +495,7 @@ impl Http2 {
     /// [`wait`](Self::wait) says, and call again. Refuses as [`read_into`](Self::read_into) does.
     pub fn next(&mut self, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
         let index = self.fill(stream, now)?;
-        let consumer = self.exchanges[index].inflow.consumer();
-        Ok(match consumer.take() {
-            Some(data) => Some(Part::Data(data)),
-            None => consumer.outcome().cloned().map(Part::End),
-        })
+        Ok(self.exchanges[index].inflow.consumer().next())
     }
 
     /// Collects the response body of `stream` into `region`, whose free capacity bounds it. Gives
@@ -566,10 +547,8 @@ impl Http2 {
         if ended || !connection.is_open(id) {
             return Ok(true);
         }
-        match connection.priority_update(outbound, id, priority) {
-            Ok(()) => {}
-            Err(error) if error.kind() == Kind::Overload => return Ok(false),
-            Err(error) => return Err(error),
+        if queued(connection.priority_update(outbound, id, priority))?.is_none() {
+            return Ok(false);
         }
         self.pump(now)?;
         Ok(true)
@@ -704,8 +683,8 @@ impl Http2 {
         Ok((index, exchange.out))
     }
 
-    /// Waits for the `Event::Sent` of the chunk before, with one drive. Refuses with
-    /// [`Kind::Overload`] while it waits.
+    /// Waits for the `Event::Sent` of the chunk before, with one drive. Gives `None` while it
+    /// waits.
     fn chunk_sent(&mut self, stream: Stream, index: usize, now: Instant) -> Result<Option<usize>, Error> {
         if !self.exchanges[index].out.chunk {
             return Ok(Some(index));
@@ -758,13 +737,11 @@ impl Http2 {
                 && let Err(error) = connection.release(outbound, id, credit)
             {
                 exchange.inflow.untake_credit(credit);
-                return room(error);
+                return queued::<()>(Err(error)).map(drop);
             }
             if let Some(code) = exchange.reset {
-                if connection.is_open(id)
-                    && let Err(error) = connection.reset(outbound, id, code)
-                {
-                    return room(error);
+                if connection.is_open(id) && queued(connection.reset(outbound, id, code))?.is_none() {
+                    return Ok(());
                 }
                 exchange.reset = None;
             }
@@ -802,7 +779,7 @@ impl Http2 {
             && let Err(error) = connection.release(outbound, id, rest)
         {
             exchange.inflow.untake_credit(rest);
-            return room(error).map(|()| false);
+            return queued::<()>(Err(error)).map(|_| false);
         }
         if connection.is_held(id) {
             connection.close(id)?;
@@ -869,7 +846,7 @@ impl Http2 {
                         };
                         let declared = response.length();
                         exchange.declared = declared;
-                        exchange.head = Some(ResponseHead::h2_form(response));
+                        exchange.head = Some(ResponseHead::multiplexed(response, Version::Http2));
                         exchange.deadline.progress(now);
                         if end_stream {
                             if declared.is_some_and(|declared| declared != 0) {
@@ -1098,14 +1075,5 @@ impl Io for Http2 {
             Some(_) => None,
             None => self.link.release(),
         }
-    }
-}
-
-/// The result of a call that found no room in the output queue: the work waits for the next drive.
-fn room(error: Error) -> Result<(), Error> {
-    if error.kind() == Kind::Overload {
-        Ok(())
-    } else {
-        Err(error)
     }
 }

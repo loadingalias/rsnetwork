@@ -12,7 +12,7 @@ use super::join::{Join, Step, join};
 use super::write::{begin_chunk, last_chunk};
 use super::{ChunkDecoder, ChunkStep, Framing, WriteError};
 use crate::body::{Outcome, Trailers};
-use crate::drive::{Error, Inbound, Kind, Outbound, Work};
+use crate::drive::{Error, Inbound, Kind, Outbound, Work, misuse};
 use crate::value::Field;
 
 /// The size of a slot of the chunk-size line pool: 14 hexadecimal digits and CR LF.
@@ -130,14 +130,14 @@ impl BodyReader {
         if matches!(self.state, State::Close) && self.draining() {
             return Ok(Read::Overdrawn);
         }
+        if matches!(self.state, State::Length(0)) {
+            self.state = State::Done;
+            return Ok(Read::End(None));
+        }
         let Some(front) = inbound.front() else {
             return Ok(match self.state {
                 // A reset is no proof that the peer ended the body.
                 State::Close if inbound.ended() && !inbound.is_reset() => {
-                    self.state = State::Done;
-                    Read::End(None)
-                }
-                State::Length(0) => {
                     self.state = State::Done;
                     Read::End(None)
                 }
@@ -148,10 +148,6 @@ impl BodyReader {
         let region = front.region.clone();
         let available = region.initialized();
         match &mut self.state {
-            State::Length(0) => {
-                self.state = State::Done;
-                Ok(Read::End(None))
-            }
             State::Length(left) => {
                 let len = usize::try_from(*left).map_or(available, |left| left.min(available));
                 *left -= len as u64;
@@ -237,17 +233,8 @@ impl BodyReader {
 /// chunk with no trailers are static regions.
 pub(super) struct BodyWriter {
     pool: Pool,
-    /// The open body, if one is open.
-    open: Option<Open>,
-}
-
-/// The framing of an open body.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Open {
-    /// This many more bytes.
-    Length(u64),
-    Chunked,
-    Close,
+    /// The framing of the open body, if one is open: a length is the bytes that remain.
+    open: Option<Framing>,
 }
 
 impl BodyWriter {
@@ -264,11 +251,7 @@ impl BodyWriter {
 
     /// Opens a body with `framing`. `Length(0)` is a body with no byte.
     pub(super) fn open(&mut self, framing: Framing) {
-        self.open = Some(match framing {
-            Framing::Length(length) => Open::Length(length),
-            Framing::Chunked => Open::Chunked,
-            Framing::Close => Open::Close,
-        });
+        self.open = Some(framing);
     }
 
     /// Closes the open body with no end, after a cancellation.
@@ -282,16 +265,16 @@ impl BodyWriter {
         match self.open {
             None => Err(misuse("no body is open")),
             Some(_) if len == 0 => Ok(()),
-            Some(Open::Length(left)) => {
+            Some(Framing::Length(left)) => {
                 if len as u64 > left {
                     return Err(misuse("the data passes the end of the body"));
                 }
                 outbound.push_payload(data.clone()).map_err(|_| full())?;
-                self.open = Some(Open::Length(left - len as u64));
+                self.open = Some(Framing::Length(left - len as u64));
                 Ok(())
             }
-            Some(Open::Close) => outbound.push_payload(data.clone()).map_err(|_| full()),
-            Some(Open::Chunked) => {
+            Some(Framing::Close) => outbound.push_payload(data.clone()).map_err(|_| full()),
+            Some(Framing::Chunked) => {
                 if outbound.free() < 3 {
                     return Err(full());
                 }
@@ -310,9 +293,9 @@ impl BodyWriter {
     pub(super) fn finish(&mut self, outbound: &mut Outbound) -> Result<(), Error> {
         match self.open {
             None => return Err(misuse("no body is open")),
-            Some(Open::Length(0) | Open::Close) => {}
-            Some(Open::Length(_)) => return Err(misuse("the body is shorter than its Content-Length")),
-            Some(Open::Chunked) => outbound.push(Lease::from(&b"0\r\n\r\n"[..])).map_err(|_| full())?,
+            Some(Framing::Length(0) | Framing::Close) => {}
+            Some(Framing::Length(_)) => return Err(misuse("the body is shorter than its Content-Length")),
+            Some(Framing::Chunked) => outbound.push(Lease::from(&b"0\r\n\r\n"[..])).map_err(|_| full())?,
         }
         self.open = None;
         Ok(())
@@ -325,7 +308,7 @@ impl BodyWriter {
         trailers: &[Field<'_>],
         region: Backing,
     ) -> Result<(), Error> {
-        if self.open != Some(Open::Chunked) {
+        if self.open != Some(Framing::Chunked) {
             return Err(misuse("only a chunked body has trailers"));
         }
         if outbound.free() == 0 {
@@ -350,11 +333,6 @@ impl fmt::Debug for BodyWriter {
 /// The refusal of a full output queue or pool.
 pub(super) fn full() -> Error {
     Error::new(Kind::Overload, "the output queue or the chunk-line pool is full")
-}
-
-/// A refusal of a call that the state of the engine does not permit.
-pub(super) fn misuse(reason: &'static str) -> Error {
-    Error::new(Kind::Misuse, reason)
 }
 
 /// The error of a refused head write.

@@ -223,7 +223,7 @@ impl Inflow {
                 Some(charge) if need <= bytes.capacity() => charge,
                 _ => {
                     let capacity = need.max(bytes.capacity().saturating_mul(2));
-                    let more = message::lease_charge(capacity, budget).ok_or_else(overload)?;
+                    let more = crate::message::lease_charge(capacity, budget).ok_or_else(overload)?;
                     bytes
                         .try_reserve_exact(capacity - bytes.len())
                         .map_err(|_| overload())?;
@@ -282,7 +282,9 @@ impl Inflow {
             self.count -= 1;
             view
         } else {
-            self.spill.take().map(|(bytes, charge)| message::charged(bytes, charge))
+            self.spill
+                .take()
+                .map(|(bytes, charge)| crate::message::charged(bytes, charge))
         };
         match part {
             Some(part) => {

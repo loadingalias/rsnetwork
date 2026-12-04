@@ -1,21 +1,20 @@
 //! The HTTP/3 connection on the stream and flow-control state of one QUIC connection.
 
-use core::alloc::Layout;
 use core::fmt;
 use core::mem;
 
 use crate::body::{Outcome, Part as BodyPart, Trailers};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
-use crate::drive::{Error as HostError, Kind};
+use crate::drive::{Error as HostError, Kind, storage};
 use crate::h2::message::{self, Refusal, ResponseFields};
-use crate::message::{RequestHead, ResponseHead};
+use crate::message::{RequestHead, ResponseHead, Version, charged, region};
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
 use crate::time::{Deadline, Instant};
 use crate::value::Method;
 
-use super::frame::{self, Integer, Kind as Frame, Part, Stream};
+use super::frame::{self, Integer, Kind as Frame, Part, Stream, StreamType};
 use super::send::{CONTROL, DECODER, ENCODER, Output};
 
 /// Local limits for an HTTP/3 connection. QUIC owns stream and connection flow control.
@@ -185,21 +184,13 @@ pub(super) fn misuse(reason: &'static str) -> Error {
     HostError::new(Kind::Misuse, reason).into()
 }
 
-fn storage<T>(n: usize, budget: &Budget) -> Result<(Vec<T>, Permit), HostError> {
-    let size = Layout::array::<T>(n).map_err(|_| ROOM)?.size();
-    let permit = budget.reserve(size as u64).map_err(|_| ROOM)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(n).map_err(|_| ROOM)?;
-    Ok((bytes, permit))
-}
-
 pub(super) struct Scratch {
     pub(super) loan: WriteLoan<Vec<u8>>,
     charge: Permit,
 }
 impl Scratch {
     pub(super) fn new(cap: usize, budget: &Budget) -> Result<Self, HostError> {
-        let (bytes, charge) = message::region(cap, budget).ok_or(ROOM)?;
+        let (bytes, charge) = region(cap, budget).ok_or(ROOM)?;
         Ok(Self {
             loan: WriteLoan::new(bytes),
             charge,
@@ -212,9 +203,9 @@ impl Scratch {
             assert_eq!(out.fill_from(data), data.len());
             Lease::from(out.into_inner())
         } else {
-            let (mut bytes, charge) = message::region(data.len(), budget)?;
+            let (mut bytes, charge) = region(data.len(), budget)?;
             bytes.extend_from_slice(data);
-            message::charged(bytes, charge)
+            charged(bytes, charge)
         };
         let mut buffer = mem::replace(&mut self.loan, WriteLoan::new(Vec::new())).into_inner();
         buffer.clear();
@@ -222,7 +213,7 @@ impl Scratch {
         Some(lease)
     }
     fn lease(self) -> Lease {
-        message::charged(self.loan.into_inner(), self.charge)
+        charged(self.loan.into_inner(), self.charge)
     }
 }
 
@@ -411,11 +402,9 @@ impl Connection {
             .min(transport.local_limits().turn.visits)
             .min(limits.blocked_bytes / 2);
         let side = transport.side();
-        let (requests, r) = storage(limits.requests, budget)?;
-        let (uni, u) = storage(
-            usize::try_from(transport.local_limits().streams_uni_max).map_err(|_| ROOM)?,
-            budget,
-        )?;
+        let (requests, r) = storage(limits.requests, budget).ok_or(ROOM)?;
+        let uni_max = usize::try_from(transport.local_limits().streams_uni_max).map_err(|_| ROOM)?;
+        let (uni, u) = storage(uni_max, budget).ok_or(ROOM)?;
         Ok(Self {
             side,
             limits,
@@ -821,7 +810,7 @@ impl Connection {
                 let head = message::request(block, &self.budget)?;
                 r.method = MethodKind::of(head.method().as_bytes());
                 r.recv = Phase::Body(head.length());
-                Ok(Some(Event::Request(id, RequestHead::h3_form(head))))
+                Ok(Some(Event::Request(id, RequestHead::multiplexed(head, Version::Http3))))
             } else {
                 let mut fields = ResponseFields::check(block.lines())?;
                 let status = fields.status.code();
@@ -830,10 +819,16 @@ impl Connection {
                 }
                 let head = fields.retain(block, &self.budget)?;
                 if status < 200 {
-                    return Ok(Some(Event::Informational(id, ResponseHead::h3_form(head))));
+                    return Ok(Some(Event::Informational(
+                        id,
+                        ResponseHead::multiplexed(head, Version::Http3),
+                    )));
                 }
                 r.recv = Phase::Body(head.length());
-                Ok(Some(Event::Response(id, ResponseHead::h3_form(head))))
+                Ok(Some(Event::Response(
+                    id,
+                    ResponseHead::multiplexed(head, Version::Http3),
+                )))
             }
         })();
         match result {
@@ -964,13 +959,13 @@ impl Connection {
         match &mut self.uni[i].1 {
             Uni::Type(prefix) => {
                 if let Some(ty) = prefix.read(&mut bytes) {
-                    let (kind, critical) = match ty {
-                        0 => (Uni::Control, Some(CONTROL)),
-                        2 => (Uni::Encoder, Some(ENCODER)),
-                        3 => (Uni::Decoder, Some(DECODER)),
-                        1 if self.side == Side::Client => return Err(Code::Id.into()),
-                        1 => return Err(Code::StreamCreation.into()),
-                        _ => (Uni::Ignore, None),
+                    let (kind, critical) = match StreamType::new(ty) {
+                        StreamType::Control => (Uni::Control, Some(CONTROL)),
+                        StreamType::QpackEncoder => (Uni::Encoder, Some(ENCODER)),
+                        StreamType::QpackDecoder => (Uni::Decoder, Some(DECODER)),
+                        StreamType::Push if self.side == Side::Client => return Err(Code::Id.into()),
+                        StreamType::Push => return Err(Code::StreamCreation.into()),
+                        StreamType::Extension(_) => (Uni::Ignore, None),
                     };
                     if let Some(k) = critical
                         && self.peer_streams[k].replace(r.id).is_some()
