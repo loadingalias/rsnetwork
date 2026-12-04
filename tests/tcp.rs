@@ -791,21 +791,21 @@ fn the_end_of_the_stream_ends_a_body_truncated_and_a_reset_ends_it_reset() {
         assert!(request[..count].ends_with(b"\r\n\r\n"), "one read takes the request");
         peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n0123456789")
             .unwrap();
+        // The client has the head before the peer ends: Windows drops the received bytes that
+        // the application did not read when a reset arrives.
+        while client.response(clock.now()).unwrap().is_none() {
+            clock.guard();
+            pump(&mut socket, &mut client);
+        }
         if reset {
             peer.set_linger(Some(Duration::ZERO)).unwrap();
             drop(peer);
         } else {
             peer.shutdown(Shutdown::Write).unwrap();
         }
-        let mut head = None;
         let end = loop {
             clock.guard();
-            if head.is_none() {
-                head = client.response(clock.now()).unwrap();
-            }
-            if head.is_some()
-                && let Some(Part::End(outcome)) = client.next(clock.now()).unwrap()
-            {
+            if let Some(Part::End(outcome)) = client.next(clock.now()).unwrap() {
                 break outcome;
             }
             pump(&mut socket, &mut client);

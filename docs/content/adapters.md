@@ -200,6 +200,10 @@ To share one connection among handles:
 9. When the transport sends with no call, as a send queue does, a call can hold its value until
    the transport took its output. Hold it only while `Shared::alone` is true for the call: then
    no other call moves that output. Else give the value at once, and the driver moves the output.
+10. Give a body read of a call as `host::shared::BodyStep::of(&read)`: the step holds no borrow,
+    so the call can end its turn and act on the step after it. Give a call that queues output
+    through `drive::queued`: `Ok(None)` means that the queue or the budget has no room, so the
+    call waits for the driver to send the output, and turns again.
 
 The [Tokio binding](tokio.md#http2-streams-in-tasks-of-their-own) does so with a mutex, the
 readiness of its socket, and its timer, and starts no task.
