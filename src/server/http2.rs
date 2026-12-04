@@ -18,8 +18,9 @@ use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Inflow, Session, Step};
+use crate::h2::session::{Breach, Inflow, Outflow, Session, Step};
 use crate::hpack::FieldLine;
+use crate::link::Link;
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 use crate::value::{Field, Method, Status};
@@ -40,16 +41,8 @@ enum Stage {
 /// The response of a stream.
 #[derive(Clone, Copy, Debug)]
 struct Out {
-    /// The length of the body: `Some(0)` for a response with no body.
-    length: Option<u64>,
-    written: u64,
-    /// A chunk of the body waits for its `Event::Sent`.
-    chunk: bool,
-    /// The application finished the response.
-    finished: bool,
-    /// The frame that ends the stream is in the output queue. After a `finish` while a chunk
-    /// waits, it goes after the `Event::Sent` of the chunk.
-    ended: bool,
+    /// The body, whose length is `Some(0)` for a response with no body.
+    flow: Outflow,
     /// The body bytes of the DATA frames that the transport accepted whole.
     accepted: u64,
     /// The body bytes that the transport accepted of the first DATA frame that it did not accept
@@ -59,6 +52,22 @@ struct Out {
     complete: bool,
     error: Option<Error>,
 }
+
+/// The engine, the exchanges, and the plaintext output queue of the HTTP/2 connection of `link`. It
+/// borrows only the link, so a call can borrow the other fields of the server with it.
+#[expect(
+    clippy::unreachable,
+    reason = "`Http` calls an HTTP/2 method only after it matched `Protocol::H2`"
+)]
+fn h2_of(link: &mut Link<Protocol>) -> (&mut Session, &mut H2, &mut Outbound) {
+    match link.engine() {
+        (Protocol::H2(session, h2), outbound) => (session, h2, outbound),
+        _ => unreachable!("an HTTP/2 call comes only on an HTTP/2 connection"),
+    }
+}
+
+/// A finish of a body that its length does not allow.
+const SHORT: Error = misuse("the body is shorter than the length of the response");
 
 /// One stream of the connection.
 #[derive(Debug)]
@@ -118,7 +127,7 @@ impl Exchange {
     fn end(&mut self, outcome: Outcome, error: Error) {
         self.inflow.end(outcome);
         if let Some(out) = &mut self.out
-            && !(out.finished && out.complete)
+            && !(out.flow.finished && out.complete)
         {
             out.error.get_or_insert(error);
         }
@@ -234,13 +243,13 @@ impl H2 {
         let accepted = out.accepted + out.partial;
         Some(match out.error {
             Some(error) => Delivery::Partial {
-                finished: out.finished,
+                finished: out.flow.finished,
                 accepted,
                 error,
             },
-            None if out.finished && out.complete => Delivery::Complete { accepted },
+            None if out.flow.finished && out.complete => Delivery::Complete { accepted },
             None => Delivery::Sending {
-                finished: out.finished,
+                finished: out.flow.finished,
                 accepted,
             },
         })
@@ -257,7 +266,7 @@ impl H2 {
     pub(super) fn busy(&self) -> bool {
         self.exchanges.iter().any(|exchange| {
             matches!(exchange.stage, Stage::Given)
-                && (!exchange.inflow.ended() || exchange.out.is_none_or(|out| !(out.finished && out.complete)))
+                && (!exchange.inflow.ended() || exchange.out.is_none_or(|out| !(out.flow.finished && out.complete)))
         })
     }
 
@@ -265,7 +274,7 @@ impl H2 {
     pub(super) fn fail(&mut self, error: Error) {
         for exchange in &mut self.exchanges {
             if let Some(out) = &mut exchange.out
-                && !(out.finished && out.complete)
+                && !(out.flow.finished && out.complete)
             {
                 out.error.get_or_insert(error);
             }
@@ -294,16 +303,9 @@ impl Http {
         }
     }
 
-    /// The engine and the plaintext output queue.
-    #[expect(
-        clippy::unreachable,
-        reason = "`Http` calls an HTTP/2 method only after it matched `Protocol::H2`"
-    )]
-    fn h2_parts(&mut self) -> (&mut Session, &mut Outbound) {
-        match self.link.engine() {
-            (Protocol::H2(session, _), outbound) => (session, outbound),
-            _ => unreachable!("an HTTP/2 call comes only on an HTTP/2 connection"),
-        }
+    /// The engine, the exchanges, and the plaintext output queue.
+    fn h2_parts(&mut self) -> (&mut Session, &mut H2, &mut Outbound) {
+        h2_of(&mut self.link)
     }
 
     /// Whether the engine ended, so it takes no more calls.
@@ -365,7 +367,7 @@ impl Http {
             value: b"100",
             never_indexed: false,
         };
-        let (session, outbound) = self.h2_parts();
+        let (session, _, outbound) = self.h2_parts();
         if queued(
             session
                 .connection()
@@ -396,7 +398,7 @@ impl Http {
             }
         }
         if self.h2().goaway {
-            let (session, outbound) = self.h2_parts();
+            let (session, _, outbound) = self.h2_parts();
             if queued(session.connection().shutdown(outbound))?.is_some() {
                 self.h2().goaway = false;
             }
@@ -407,15 +409,11 @@ impl Http {
     /// The work of the stream at `index` before a drive.
     fn h2_settle(&mut self, index: usize) -> Result<Settled, Error> {
         // The credit of the bytes that the application read goes back to the peer.
-        let exchange = &mut self.h2().exchanges[index];
+        let (session, h2, outbound) = self.h2_parts();
+        let exchange = &mut h2.exchanges[index];
         let id = exchange.id;
-        let credit = exchange.inflow.take_credit();
-        if credit > 0 {
-            let (session, outbound) = self.h2_parts();
-            if let Err(error) = session.connection().release(outbound, id, credit) {
-                self.h2().exchanges[index].inflow.untake_credit(credit);
-                return queued::<()>(Err(error)).map(|_| Settled::Full);
-            }
+        if !exchange.inflow.credit(session.connection(), outbound, id)? {
+            return Ok(Settled::Full);
         }
         // An accepted body gets its 100 before its final head.
         let exchange = &self.h2().exchanges[index];
@@ -434,13 +432,17 @@ impl Http {
         if exchange.closed
             && matches!(exchange.stage, Stage::Given)
             && !exchange.ended
-            && exchange.out.is_none_or(|out| !out.finished)
+            && exchange.out.is_none_or(|out| !out.flow.finished)
         {
             exchange.refuse(ErrorCode::CANCEL, Outcome::Cancelled);
         }
         // A finished response of a closed stream ends the request too (RFC 9113, section 8.1).
         let exchange = &mut self.h2().exchanges[index];
-        if exchange.closed && exchange.reset.is_none() && !exchange.ended && exchange.out.is_some_and(|out| out.ended) {
+        if exchange.closed
+            && exchange.reset.is_none()
+            && !exchange.ended
+            && exchange.out.is_some_and(|out| out.flow.ended)
+        {
             exchange.reset = Some(ErrorCode::NO_ERROR);
         }
         if let Stage::Answer(status) = self.h2().exchanges[index].stage {
@@ -450,7 +452,7 @@ impl Http {
             }
         }
         if let Some(code) = self.h2().exchanges[index].reset {
-            let (session, outbound) = self.h2_parts();
+            let (session, _, outbound) = self.h2_parts();
             let connection = session.connection();
             let result = if !connection.is_open(id) {
                 Ok(())
@@ -467,7 +469,7 @@ impl Http {
             exchange.ended = true;
         }
         // A stream whose sides both ended holds its slot in the engine until the close.
-        let (session, _) = self.h2_parts();
+        let (session, ..) = self.h2_parts();
         let open = session.connection().is_open(id);
         let exchange = &mut self.h2().exchanges[index];
         exchange.ended |= !open;
@@ -481,19 +483,11 @@ impl Http {
         }
         // The stream ends: the credit of each byte that the application did not read goes back,
         // and its slot is free.
-        let rest = exchange.inflow.drop_rest();
-        let (session, outbound) = self.h2_parts();
-        let connection = session.connection();
-        if rest > 0
-            && let Err(error) = connection.release(outbound, id, rest)
-        {
-            self.h2().exchanges[index].inflow.untake_credit(rest);
-            return queued::<()>(Err(error)).map(|_| Settled::Full);
+        let (session, h2, outbound) = self.h2_parts();
+        if !h2.exchanges[index].inflow.retire(session.connection(), outbound, id)? {
+            return Ok(Settled::Full);
         }
-        if connection.is_held(id) {
-            connection.close(id)?;
-        }
-        self.h2().exchanges.remove(index);
+        h2.exchanges.remove(index);
         Ok(Settled::Removed)
     }
 
@@ -511,7 +505,7 @@ impl Http {
             value: code,
             never_indexed: false,
         };
-        let (session, outbound) = self.h2_parts();
+        let (session, _, outbound) = self.h2_parts();
         if queued(
             session
                 .connection()
@@ -537,8 +531,8 @@ impl Http {
             self.h2().exchanges[index].changed = true;
         }
         let shutdown = self.shutdown.is_some();
-        let budget = self.budget.clone();
-        let h2 = self.h2();
+        let budget = &self.budget;
+        let (_, h2, _) = h2_of(&mut self.link);
         let body_bytes = h2.body_bytes;
         match step {
             Step::Request {
@@ -617,7 +611,7 @@ impl Http {
                 }
                 match exchange
                     .inflow
-                    .receive(data, end_stream, exchange.declared, body_bytes, &budget)
+                    .receive(data, end_stream, exchange.declared, body_bytes, budget)
                 {
                     Ok(()) => {}
                     Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
@@ -643,7 +637,7 @@ impl Http {
                 if let Some(index) = h2.find(Stream(u64::from(stream)))
                     && let Some(out) = &mut h2.exchanges[index].out
                 {
-                    out.chunk = false;
+                    out.flow.chunk = false;
                 }
             }
             // The engine drains the streams up to the last one, and then ends.
@@ -670,8 +664,8 @@ impl Http {
                 exchange.inflow.end(outcome);
             }
             if let Some(out) = &mut exchange.out
-                && !(out.finished && out.complete)
-                && (failed || !out.ended)
+                && !(out.flow.finished && out.complete)
+                && (failed || !out.flow.ended)
             {
                 out.error.get_or_insert(error);
             }
@@ -690,7 +684,7 @@ impl Http {
         }
         let accepted = self.link.accepted().bytes;
         loop {
-            let (session, _) = self.h2_parts();
+            let (session, ..) = self.h2_parts();
             let Some(mark) = session.connection().take_mark(accepted) else {
                 break;
             };
@@ -703,7 +697,7 @@ impl Http {
                 out.complete |= mark.end_stream;
             }
         }
-        let (session, _) = self.h2_parts();
+        let (session, ..) = self.h2_parts();
         if let Some(mark) = session.connection().front_mark() {
             let start = mark.end - u64::from(mark.payload);
             let h2 = self.h2();
@@ -722,7 +716,7 @@ impl Http {
         h2.given(stream)?;
         let index = h2.find(stream).ok_or(NOT_OPEN)?;
         let exchange = &h2.exchanges[index];
-        if exchange.ended && exchange.out.is_none_or(|out| !out.finished) {
+        if exchange.ended && exchange.out.is_none_or(|out| !out.flow.finished) {
             return Err(Error::new(
                 Kind::Partial,
                 "the stream ended before the end of the response",
@@ -771,7 +765,7 @@ impl Http {
             .chain(message::lines(fields))
             .chain(length_line);
         let end_stream = bodiless || (length == Some(0) && empty == EmptyBody::Finish);
-        let (session, _) = self.h2_parts();
+        let (session, ..) = self.h2_parts();
         if session.connection().block_room(lines.clone()) > self.limits.head.head_bytes {
             return Err(Error::new(
                 Kind::Overload,
@@ -785,18 +779,14 @@ impl Http {
         let Ok(region) = self.heads.acquire() else {
             return Ok(false);
         };
-        let (session, outbound) = self.h2_parts();
+        let (session, _, outbound) = self.h2_parts();
         if queued(session.connection().headers(outbound, id, lines, end_stream, region))?.is_none() {
             return Ok(false);
         }
         // A body that still waits gets no 100 after the final head.
         self.h2().exchanges[index].expect = Expect::None;
         self.h2().exchanges[index].out = Some(Out {
-            length: if bodiless { Some(0) } else { length },
-            written: 0,
-            chunk: false,
-            finished: end_stream,
-            ended: end_stream,
+            flow: Outflow::new(if bodiless { Some(0) } else { length }, end_stream),
             accepted: 0,
             partial: 0,
             complete: false,
@@ -810,7 +800,7 @@ impl Http {
     fn h2_body(&mut self, stream: Stream) -> Result<(usize, Out), Error> {
         let index = self.h2_live(stream)?;
         let out = self.h2().exchanges[index].out.ok_or_else(|| misuse("respond first"))?;
-        if out.finished {
+        if out.flow.finished {
             return Err(misuse("the response is finished"));
         }
         Ok((index, out))
@@ -820,12 +810,12 @@ impl Http {
     /// waits.
     fn h2_chunk_sent(&mut self, stream: Stream, now: Instant) -> Result<Option<usize>, Error> {
         let (index, out) = self.h2_body(stream)?;
-        if !out.chunk {
+        if !out.flow.chunk {
             return Ok(Some(index));
         }
         self.pump(now)?;
         let (index, out) = self.h2_body(stream)?;
-        Ok((!out.chunk).then_some(index))
+        Ok((!out.flow.chunk).then_some(index))
     }
 
     pub(super) fn h2_write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
@@ -834,21 +824,15 @@ impl Http {
         if len == 0 {
             return Ok(());
         }
-        if out
-            .length
-            .is_some_and(|length| out.written.saturating_add(len) > length)
-        {
+        if out.flow.passes(len) {
             return Err(misuse("the body passes the length of the response"));
         }
         let index = self.h2_chunk_sent(stream, now)?.ok_or(CHUNK_WAITS)?;
-        let id = self.h2().exchanges[index].id;
-        // A chunk with bytes waits in its stream, so a full output queue cannot refuse it, and
-        // no drive moves this exchange.
-        let (session, outbound) = self.h2_parts();
-        session.connection().data(outbound, id, data.clone(), false)?;
-        if let Some(out) = &mut self.h2().exchanges[index].out {
-            out.written += len;
-            out.chunk = true;
+        // No drive moves this exchange.
+        let (session, h2, outbound) = self.h2_parts();
+        let exchange = &mut h2.exchanges[index];
+        if let Some(out) = &mut exchange.out {
+            out.flow.write(session.connection(), outbound, exchange.id, data)?;
         }
         self.pump(now).map(drop)
     }
@@ -857,11 +841,11 @@ impl Http {
     /// after it, at a later drive.
     pub(super) fn h2_finish(&mut self, stream: Stream, now: Instant) -> Result<(), Error> {
         let (index, out) = self.h2_body(stream)?;
-        if out.length.is_some_and(|length| out.written != length) {
-            return Err(misuse("the body is shorter than the length of the response"));
+        if out.flow.short() {
+            return Err(SHORT);
         }
         if let Some(out) = &mut self.h2().exchanges[index].out {
-            out.finished = true;
+            out.flow.finished = true;
         }
         self.h2_end(index)?;
         self.pump(now).map(drop)
@@ -870,21 +854,12 @@ impl Http {
     /// Queues the frame that ends the stream at `index`, after the application finished its body
     /// and its last chunk went. Gives whether the output queue had no room.
     fn h2_end(&mut self, index: usize) -> Result<bool, Error> {
-        let exchange = &self.h2().exchanges[index];
-        let id = exchange.id;
-        let Some(out) = exchange.out else { return Ok(false) };
-        if !out.finished || out.ended || out.chunk || exchange.ended {
-            return Ok(false);
+        let (session, h2, outbound) = self.h2_parts();
+        let exchange = &mut h2.exchanges[index];
+        match &mut exchange.out {
+            Some(out) if !exchange.ended => out.flow.end(session.connection(), outbound, exchange.id),
+            _ => Ok(false),
         }
-        let (session, outbound) = self.h2_parts();
-        let end = Lease::from(<&[u8]>::default());
-        if queued(session.connection().data(outbound, id, end, true))?.is_none() {
-            return Ok(true);
-        }
-        if let Some(out) = &mut self.h2().exchanges[index].out {
-            out.ended = true;
-        }
-        Ok(false)
     }
 
     pub(super) fn h2_finish_with_trailers(
@@ -894,33 +869,25 @@ impl Http {
         now: Instant,
     ) -> Result<bool, Error> {
         let (_, out) = self.h2_body(stream)?;
-        if out.length.is_some_and(|length| out.written != length) {
-            return Err(misuse("the body is shorter than the length of the response"));
+        if out.flow.short() {
+            return Err(SHORT);
         }
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
         let Some(index) = self.h2_chunk_sent(stream, now)? else {
             return Ok(false);
         };
-        let id = self.h2().exchanges[index].id;
-        let lines = message::lines(trailers);
-        let (session, _) = self.h2_parts();
-        if session.connection().block_room(lines.clone()) > self.limits.head.head_bytes {
-            return Err(Error::new(
-                Kind::Overload,
-                "the trailer section is larger than the head region: give a larger head_bytes",
-            ));
-        }
-        let Ok(region) = self.heads.acquire() else {
+        let heads = (&mut self.heads, self.limits.head.head_bytes);
+        let (session, h2, outbound) = h2_of(&mut self.link);
+        let exchange = &mut h2.exchanges[index];
+        let Some(out) = &mut exchange.out else {
             return Ok(false);
         };
-        let (session, outbound) = self.h2_parts();
-        if queued(session.connection().headers(outbound, id, lines, true, region))?.is_none() {
+        if !out
+            .flow
+            .trailers((session.connection(), outbound), exchange.id, trailers, heads)?
+        {
             return Ok(false);
-        }
-        if let Some(out) = &mut self.h2().exchanges[index].out {
-            out.finished = true;
-            out.ended = true;
         }
         self.pump(now)?;
         Ok(true)
@@ -930,7 +897,8 @@ impl Http {
         let h2 = self.h2();
         let Some(index) = h2.find(stream) else { return };
         let exchange = &mut h2.exchanges[index];
-        if !matches!(exchange.stage, Stage::Given) || exchange.out.is_some_and(|out| out.finished && out.complete) {
+        if !matches!(exchange.stage, Stage::Given) || exchange.out.is_some_and(|out| out.flow.finished && out.complete)
+        {
             return;
         }
         exchange.refuse(ErrorCode::CANCEL, Outcome::Cancelled);
@@ -942,7 +910,7 @@ impl Http {
     pub(super) fn h2_prioritize(&mut self, stream: Stream, priority: Priority) {
         let Some(index) = self.h2().find(stream) else { return };
         let id = self.h2().exchanges[index].id;
-        let (session, _) = self.h2_parts();
+        let (session, ..) = self.h2_parts();
         // A stream that the engine closed, at the end of its response or at a reset of the
         // client, has nothing left to send: the engine refuses it, and nothing changes.
         let _closed = session.connection().prioritize(id, priority);

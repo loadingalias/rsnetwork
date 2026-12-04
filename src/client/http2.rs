@@ -15,7 +15,7 @@ use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Inflow, Session, Step};
+use crate::h2::session::{Breach, Inflow, Outflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::hpack::FieldLine;
 use crate::link::{Link, TWO, earliest, heads, queues};
@@ -26,6 +26,8 @@ use crate::tls::{self, ClientConfig, Negotiated, Tls};
 use crate::value::{Field, Method, Scheme};
 
 const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
+
+const SHORT: Error = misuse("the body is shorter than the length of the request");
 
 /// The text of the HTTP/1.1 client for the same limit.
 const TOO_LARGE: Error = Error::new(Kind::Overload, "the body is longer than its limit");
@@ -45,26 +47,13 @@ impl Engine for Session {
     }
 }
 
-/// The request of a stream: its body, which the application sends.
-#[derive(Clone, Copy, Debug)]
-struct Out {
-    length: Option<u64>,
-    written: u64,
-    /// A chunk of the body waits for its `Event::Sent`.
-    chunk: bool,
-    /// The application finished the body.
-    finished: bool,
-    /// The frame that ends the stream is in the output queue. After a `finish` while a chunk
-    /// waits, it goes after the `Event::Sent` of the chunk.
-    ended: bool,
-}
-
 /// One exchange of the connection.
 #[derive(Debug)]
 struct Exchange {
     id: u32,
     deadline: ResponseDeadline,
-    out: Out,
+    /// The request body, which the application sends.
+    out: Outflow,
     head: Option<ResponseHead>,
     /// The request is HEAD: its response has no body.
     bodiless: bool,
@@ -340,13 +329,7 @@ impl Http2 {
         self.exchanges.push(Exchange {
             id,
             deadline,
-            out: Out {
-                length,
-                written: 0,
-                chunk: false,
-                finished: end_stream,
-                ended: end_stream,
-            },
+            out: Outflow::new(length, end_stream),
             head: None,
             bodiless: method == Method::HEAD,
             declared: None,
@@ -371,19 +354,13 @@ impl Http2 {
         if len == 0 {
             return Ok(());
         }
-        if out
-            .length
-            .is_some_and(|length| out.written.saturating_add(len) > length)
-        {
+        if out.passes(len) {
             return Err(misuse("the body passes the length of the request"));
         }
         let index = self.chunk_sent(stream, index, now)?.ok_or(CHUNK_WAITS)?;
-        let id = self.exchanges[index].id;
+        let exchange = &mut self.exchanges[index];
         let (session, outbound) = self.link.engine();
-        session.connection().data(outbound, id, data.clone(), false)?;
-        let out = &mut self.exchanges[index].out;
-        out.written += len;
-        out.chunk = true;
+        exchange.out.write(session.connection(), outbound, exchange.id, data)?;
         self.pump(now).map(drop)
     }
 
@@ -392,8 +369,8 @@ impl Http2 {
     /// the length of the request.
     pub fn finish(&mut self, stream: Stream, now: Instant) -> Result<(), Error> {
         let (index, out) = self.body(stream, now)?;
-        if out.length.is_some_and(|length| out.written != length) {
-            return Err(misuse("the body is shorter than the length of the request"));
+        if out.short() {
+            return Err(SHORT);
         }
         self.exchanges[index].out.finished = true;
         self.end_body(index)?;
@@ -413,33 +390,23 @@ impl Http2 {
         now: Instant,
     ) -> Result<bool, Error> {
         let (index, out) = self.body(stream, now)?;
-        if out.length.is_some_and(|length| out.written != length) {
-            return Err(misuse("the body is shorter than the length of the request"));
+        if out.short() {
+            return Err(SHORT);
         }
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
         let Some(index) = self.chunk_sent(stream, index, now)? else {
             return Ok(false);
         };
-        let lines = message::lines(trailers);
-        let (session, _) = self.link.engine();
-        if session.connection().block_room(lines.clone()) > self.limits.head.head_bytes {
-            return Err(Error::new(
-                Kind::Overload,
-                "the trailer section is larger than the head region: give a larger head_bytes",
-            ));
-        }
-        let Ok(region) = self.heads.acquire() else {
-            return Ok(false);
-        };
-        let id = self.exchanges[index].id;
+        let exchange = &mut self.exchanges[index];
         let (session, outbound) = self.link.engine();
-        if queued(session.connection().headers(outbound, id, lines, true, region))?.is_none() {
+        let heads = (&mut self.heads, self.limits.head.head_bytes);
+        if !exchange
+            .out
+            .trailers((session.connection(), outbound), exchange.id, trailers, heads)?
+        {
             return Ok(false);
         }
-        let out = &mut self.exchanges[index].out;
-        out.finished = true;
-        out.ended = true;
         self.pump(now)?;
         Ok(true)
     }
@@ -447,18 +414,12 @@ impl Http2 {
     /// Queues the frame that ends the stream at `index`, after the application finished its body
     /// and its last chunk went. Gives whether the output queue had no room.
     fn end_body(&mut self, index: usize) -> Result<bool, Error> {
-        let exchange = &self.exchanges[index];
-        let (id, out) = (exchange.id, exchange.out);
-        if !out.finished || out.ended || out.chunk || exchange.ended || exchange.reset.is_some() {
+        let exchange = &mut self.exchanges[index];
+        if exchange.ended || exchange.reset.is_some() {
             return Ok(false);
         }
         let (session, outbound) = self.link.engine();
-        let end = Lease::from(<&[u8]>::default());
-        if queued(session.connection().data(outbound, id, end, true))?.is_none() {
-            return Ok(true);
-        }
-        self.exchanges[index].out.ended = true;
-        Ok(false)
+        exchange.out.end(session.connection(), outbound, exchange.id)
     }
 
     /// Gives the response head of `stream`, or `None` when it has not arrived: wait as
@@ -671,7 +632,7 @@ impl Http2 {
     }
 
     /// The request of `stream`, open for its body.
-    fn body(&mut self, stream: Stream, now: Instant) -> Result<(usize, Out), Error> {
+    fn body(&mut self, stream: Stream, now: Instant) -> Result<(usize, Outflow), Error> {
         self.live(now)?;
         // The bytes of a request body cannot go after the transport failed.
         if self.link.is_reset() {
@@ -740,12 +701,8 @@ impl Http2 {
             let connection = session.connection();
             let exchange = &mut self.exchanges[index];
             let id = exchange.id;
-            let credit = exchange.inflow.take_credit();
-            if credit > 0
-                && let Err(error) = connection.release(outbound, id, credit)
-            {
-                exchange.inflow.untake_credit(credit);
-                return queued::<()>(Err(error)).map(drop);
+            if !exchange.inflow.credit(connection, outbound, id)? {
+                return Ok(());
             }
             if let Some(code) = exchange.reset {
                 if connection.is_open(id) && queued(connection.reset(outbound, id, code))?.is_none() {
@@ -781,16 +738,8 @@ impl Http2 {
         let (session, outbound) = self.link.engine();
         let connection = session.connection();
         let exchange = &mut self.exchanges[index];
-        let id = exchange.id;
-        let rest = exchange.inflow.drop_rest();
-        if rest > 0
-            && let Err(error) = connection.release(outbound, id, rest)
-        {
-            exchange.inflow.untake_credit(rest);
-            return queued::<()>(Err(error)).map(|_| false);
-        }
-        if connection.is_held(id) {
-            connection.close(id)?;
+        if !exchange.inflow.retire(connection, outbound, exchange.id)? {
+            return Ok(false);
         }
         self.exchanges.remove(index);
         Ok(true)
