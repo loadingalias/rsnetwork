@@ -6,8 +6,8 @@ use core::num::NonZeroU64;
 use rstypes::buffer::Buffer as _;
 use rstypes::capacity::Budget;
 
-use super::{Answer, Refusal, request, response, trailers};
-use crate::hpack::{Decoder, Limits, Lines};
+use super::{Head, Refusal, Section};
+use crate::hpack::{Decoder, Limits};
 
 const LIMITS: Limits = Limits {
     table_bytes: 4096,
@@ -20,7 +20,7 @@ fn budget() -> Budget {
 }
 
 /// The field lines of a section, each a name and a value.
-type Section = Vec<(&'static [u8], &'static [u8])>;
+type Lines = Vec<(&'static [u8], &'static [u8])>;
 
 /// A header block of `lines`, each a literal with no indexing and a new name (RFC 7541, section
 /// 6.2.2).
@@ -36,13 +36,13 @@ fn block(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
     block
 }
 
-/// Decodes `lines`, and runs `check` on the block.
-fn checked<T>(lines: &[(&[u8], &[u8])], check: impl FnOnce(crate::hpack::Block<'_>, &Budget) -> T) -> T {
+/// Decodes `lines` into the head of a `section`, and ends the head with `end`.
+fn checked<T>(lines: &[(&[u8], &[u8])], section: Section, end: impl FnOnce(Head) -> T) -> T {
     let budget = budget();
     let mut decoder = Decoder::new(LIMITS, &budget).unwrap();
-    let mut decoded = Lines::new(LIMITS, &budget).unwrap();
-    let bytes = block(lines);
-    check(decoder.decode(&bytes, &mut decoded).unwrap(), &budget)
+    let mut head = Head::new(section, 0, LIMITS.list_bytes, &budget).unwrap();
+    decoder.decode(&block(lines), &mut head).unwrap();
+    end(head)
 }
 
 /// The request pseudo-header fields of RFC 9113, section 8.3.1, and then `fields`.
@@ -59,7 +59,7 @@ fn get(fields: &[(&'static [u8], &'static [u8])]) -> Vec<(&'static [u8], &'stati
 
 #[test]
 fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
-    let malformed: [(&str, Section); 24] = [
+    let malformed: [(&str, Lines); 24] = [
         ("an uppercase name", get(&[(b"Accept", b"x")])),
         ("a name that is not a token", get(&[(b"a b", b"x")])),
         ("a value with whitespace at its start", get(&[(b"accept", b" x")])),
@@ -129,7 +129,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         ),
     ];
     for (case, lines) in malformed {
-        let checked = checked(&lines, request);
+        let checked = checked(&lines, Section::Request, Head::request);
         assert!(matches!(checked, Err(Refusal::Malformed)), "{case}");
     }
 
@@ -139,7 +139,8 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
             (b"te", b"trailers"),
             (b"content-length", b"5"),
         ]),
-        request,
+        Section::Request,
+        Head::request,
     )
     .unwrap();
     assert_eq!(head.method().as_bytes(), b"GET");
@@ -164,12 +165,16 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         (b"host", b"h.test"),
     ];
     assert_eq!(
-        checked(&lines, request).unwrap().authority().unwrap().as_bytes(),
+        checked(&lines, Section::Request, Head::request)
+            .unwrap()
+            .authority()
+            .unwrap()
+            .as_bytes(),
         b"h.test"
     );
     // A CONNECT request has only its method and its authority, which is its target.
     let lines: Vec<(&[u8], &[u8])> = vec![(b":method", b"CONNECT"), (b":authority", b"a.test:443")];
-    let connect = checked(&lines, request).unwrap();
+    let connect = checked(&lines, Section::Request, Head::request).unwrap();
     assert_eq!(connect.target().as_bytes(), b"a.test:443");
     assert!(connect.scheme().is_none());
     // An asterisk is the target of OPTIONS for the server as a whole.
@@ -179,12 +184,12 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         (b":authority", b"a"),
         (b":path", b"*"),
     ];
-    checked(&lines, request).unwrap();
+    checked(&lines, Section::Request, Head::request).unwrap();
 }
 
 #[test]
 fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
-    let malformed: [(&str, Section); 6] = [
+    let malformed: [(&str, Lines); 6] = [
         ("no :status", vec![(b"server", b"x")]),
         ("a status of two digits", vec![(b":status", b"20")]),
         ("a status that is not a number", vec![(b":status", b"2x0")]),
@@ -193,20 +198,20 @@ fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
         ("an uppercase name", vec![(b":status", b"200"), (b"Server", b"x")]),
     ];
     for (case, lines) in malformed {
-        let checked = checked(&lines, response);
+        let checked = checked(&lines, Section::Response, Head::response);
         assert!(matches!(checked, Err(Refusal::Malformed)), "{case}");
     }
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"103"), (b"link", b"</a>")];
-    assert!(matches!(checked(&lines, response), Ok(Answer::Interim)));
+    assert!(checked(&lines, Section::Response, Head::response).is_ok_and(|head| head.status().code() == 103));
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"200"), (b"content-length", b"7")];
-    let Ok(Answer::Final(head)) = checked(&lines, response) else {
+    let Ok(head) = checked(&lines, Section::Response, Head::response) else {
         panic!("a final response")
     };
     assert_eq!((head.status().code(), head.length()), (200, Some(7)));
     assert_eq!(head.bodiless().length(), Some(0));
     // A 204 response has no body, whatever its fields say.
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"204")];
-    let Ok(Answer::Final(head)) = checked(&lines, response) else {
+    let Ok(head) = checked(&lines, Section::Response, Head::response) else {
         panic!("a final response")
     };
     assert_eq!(head.length(), Some(0));
@@ -215,8 +220,11 @@ fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
 #[test]
 fn a_trailer_section_has_no_pseudo_header_and_keeps_its_fields_in_order() {
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"200")];
-    assert!(matches!(checked(&lines, trailers), Err(Refusal::Malformed)));
+    assert!(matches!(
+        checked(&lines, Section::Trailers, Head::trailers),
+        Err(Refusal::Malformed)
+    ));
     let lines: Vec<(&[u8], &[u8])> = vec![(b"grpc-status", b"0"), (b"grpc-message", b"ok")];
-    let lease = checked(&lines, trailers).unwrap();
+    let lease = checked(&lines, Section::Trailers, Head::trailers).unwrap();
     assert_eq!(lease.bytes(), b"grpc-status: 0\r\ngrpc-message: ok\r\n");
 }

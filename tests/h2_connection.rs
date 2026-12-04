@@ -14,8 +14,8 @@ use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h2::frame::{ErrorCode, PREFACE};
-use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
-use rsnetwork::hpack::{self, Block, FieldLine, Lines};
+use rsnetwork::h2::{Connection, Event, Limits, Message, Refusal, Role, Settings};
+use rsnetwork::hpack::{self, FieldLine};
 use rsnetwork::priority::{Priority, Urgency};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 
@@ -158,8 +158,8 @@ fn payloads(bytes: &[u8], stream: u32) -> Vec<usize> {
 /// What the layer above saw: each event, with its bytes copied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
-    Headers(u32, bool, Option<Vec<(Vec<u8>, Vec<u8>)>>),
-    Trailers(u32, Option<Vec<(Vec<u8>, Vec<u8>)>>),
+    Headers(u32, bool, Result<Lines, Refusal>),
+    Trailers(u32, Result<Lines, Refusal>),
     Data(u32, Vec<u8>, bool),
     Reset(u32, ErrorCode),
     Sent(u32),
@@ -169,22 +169,55 @@ enum Seen {
     StreamError(u32, ErrorCode),
 }
 
-fn seen(event: Event<'_>) -> Seen {
-    let copy = |lines: Option<Block<'_>>| {
-        lines.map(|block| {
-            block
-                .lines()
-                .map(|line| (line.name.to_vec(), line.value.to_vec()))
-                .collect()
-        })
+/// The lines of a section, each a name and a value.
+type Lines = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The lines of a checked head: its pseudo-header fields, in the order of RFC 7541, Appendix
+/// C.3.1, and then its fields.
+fn message(message: Message) -> Lines {
+    let mut lines: Lines = Vec::new();
+    let mut line = |name: &[u8], value: &[u8]| lines.push((name.to_vec(), value.to_vec()));
+    let fields = match &message {
+        Message::Request(head) => {
+            line(b":method", head.method().as_bytes());
+            if let Some(scheme) = head.scheme() {
+                line(b":scheme", scheme.as_bytes());
+            }
+            if head.method().as_bytes() != b"CONNECT" {
+                line(b":path", head.target().as_bytes());
+            }
+            if let Some(authority) = head.authority() {
+                line(b":authority", authority.as_bytes());
+            }
+            head.fields()
+        }
+        Message::Response(head) => {
+            line(b":status", head.status().code().to_string().as_bytes());
+            head.fields()
+        }
     };
+    for field in fields {
+        line(field.name(), field.value());
+    }
+    lines
+}
+
+fn seen(event: Event) -> Seen {
     match event {
         Event::Headers {
             stream,
             end_stream,
-            lines,
-        } => Seen::Headers(stream, end_stream, copy(lines)),
-        Event::Trailers { stream, lines } => Seen::Trailers(stream, copy(lines)),
+            message,
+        } => Seen::Headers(stream, end_stream, message.map(self::message)),
+        Event::Trailers { stream, trailers } => Seen::Trailers(
+            stream,
+            trailers.map(|trailers| {
+                trailers
+                    .fields()
+                    .map(|field| (field.name().to_vec(), field.value().to_vec()))
+                    .collect()
+            }),
+        ),
         Event::Data {
             stream,
             data,
@@ -199,13 +232,11 @@ fn seen(event: Event<'_>) -> Seen {
     }
 }
 
-fn lines(lines: &[(&str, &str)]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    Some(
-        lines
-            .iter()
-            .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
-            .collect(),
-    )
+fn lines(lines: &[(&str, &str)]) -> Result<Lines, Refusal> {
+    Ok(lines
+        .iter()
+        .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
+        .collect())
 }
 
 /// One endpoint, its queues, and the lines of its drives.
@@ -214,7 +245,6 @@ struct Peer {
     connection: Connection,
     inbound: Inbound,
     outbound: Outbound,
-    lines: Lines,
     now: Option<Instant>,
 }
 
@@ -231,13 +261,11 @@ impl Peer {
         let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
         let connection =
             Connection::new(role, limits, TURN, &mut outbound, &budget).expect("the budget pays for the connection");
-        let lines = Lines::new(connection.header_limits(), &budget).expect("the budget pays for the lines");
         Self {
             budget,
             connection,
             inbound,
             outbound,
-            lines,
             now: NOW,
         }
     }
@@ -266,17 +294,13 @@ impl Peer {
     }
 
     fn drive(&mut self) -> (Option<Seen>, Progress) {
-        let (event, turn) = self
-            .connection
-            .drive(&mut self.inbound, &mut self.outbound, &mut self.lines, self.now);
+        let (event, turn) = self.connection.drive(&mut self.inbound, &mut self.outbound, self.now);
         (event.map(seen), turn.progress)
     }
 
     /// Drives one time, and gives the deadline of the turn.
     fn deadline(&mut self) -> Option<Deadline> {
-        let (_, turn) = self
-            .connection
-            .drive(&mut self.inbound, &mut self.outbound, &mut self.lines, self.now);
+        let (_, turn) = self.connection.drive(&mut self.inbound, &mut self.outbound, self.now);
         turn.deadline
     }
 
@@ -362,9 +386,7 @@ impl Peer {
     fn flood(&mut self) -> (usize, Progress) {
         let mut events = 0;
         for _ in 0..100_000 {
-            let (event, turn) = self
-                .connection
-                .drive(&mut self.inbound, &mut self.outbound, &mut self.lines, self.now);
+            let (event, turn) = self.connection.drive(&mut self.inbound, &mut self.outbound, self.now);
             match (event, turn.progress) {
                 (Some(_), _) => events += 1,
                 (None, Progress::Pending) => {}
@@ -622,10 +644,7 @@ fn a_frame_over_the_declared_size_refuses_before_any_allocation() {
         let mut server = Peer::server();
         server.receive(&head(SETTINGS.max_frame_size + 1, kind, 0x4, 1));
         let ((event, turn), count) = allocations(|| {
-            let (event, turn) =
-                server
-                    .connection
-                    .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW);
+            let (event, turn) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
             (event.is_some(), turn)
         });
         assert_eq!(count, 0, "type {kind}");
@@ -654,7 +673,7 @@ fn a_header_block_past_its_bound_refuses_before_any_allocation() {
         let (turn, count) = allocations(|| {
             server
                 .connection
-                .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW)
+                .drive(&mut server.inbound, &mut server.outbound, NOW)
                 .1
         });
         assert_eq!(count, 0);
@@ -677,7 +696,7 @@ fn a_joined_header_block_is_charged_before_its_copy() {
     let (turn, count) = allocations(|| {
         server
             .connection
-            .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW)
+            .drive(&mut server.inbound, &mut server.outbound, NOW)
             .1
     });
     assert_eq!(count, 0);
@@ -733,23 +752,20 @@ fn frames_parse_in_place_with_no_copy() {
     server.receive(&[plain_request(1, false), data].concat());
     let address = server.inbound.front().expect("a region").region.as_ptr();
     let (headers, count) = allocations(|| {
-        let (event, _) = server
-            .connection
-            .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW);
+        let (event, _) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
         matches!(
             event,
             Some(Event::Headers {
                 stream: 1,
-                lines: Some(_),
+                message: Ok(_),
                 ..
             })
         )
     });
     assert!(headers, "the header block");
-    assert_eq!(count, 0);
-    let (event, _) = server
-        .connection
-        .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW);
+    // Only the head of the request allocates: its region and its lease.
+    assert_eq!(count, 2);
+    let (event, _) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
     let Some(Event::Data { data, .. }) = event else {
         panic!("the data")
     };
@@ -899,19 +915,18 @@ fn a_smaller_table_holds_after_the_acknowledgement() {
     };
     // A literal with incremental indexing (RFC 7541, section 6.2.1): the name `x-a` and a value
     // of 300 bytes. Its entry has 335 bytes, so it fits only in the initial table of 4096.
-    let value = vec![b'v'; 300];
-    let insert = [b"\x40\x03x-a\x7f\xad\x01".as_slice(), value.as_slice()].concat();
-    let line = vec![(b"x-a".to_vec(), value)];
+    let value = "v".repeat(300);
+    let insert = [STATIC, b"\x40\x03x-a\x7f\xad\x01", value.as_bytes()].concat();
     // Index 62 is the newest entry of the dynamic table (RFC 7541, section 2.3.3).
-    let reference = frame(0x1, 0x5, 3, b"\xbe");
+    let reference = frame(0x1, 0x5, 3, &[STATIC, b"\xbe"].concat());
     let expected = vec![
-        Seen::Headers(1, true, Some(line.clone())),
-        Seen::Headers(3, true, Some(line)),
+        Seen::Headers(1, true, get(&[("x-a", &value)])),
+        Seen::Headers(3, true, get(&[("x-a", &value)])),
     ];
-    // A size update to 256 (RFC 7541, section 6.3), and then `:method: GET`.
-    let updated = frame(0x1, 0x5, 5, b"\x3f\xe1\x01\x82");
+    // A size update to 256 (RFC 7541, section 6.3), and then a request.
+    let updated = frame(0x1, 0x5, 5, &[b"\x3f\xe1\x01", STATIC].concat());
     for (after, result) in [
-        (updated, Ok(Seen::Headers(5, true, lines(&[(":method", "GET")])))),
+        (updated, Ok(Seen::Headers(5, true, get(&[])))),
         (frame(0x1, 0x5, 5, b"\x82"), Err(ErrorCode::COMPRESSION_ERROR)),
     ] {
         let mut server = Peer::server_with(limits);
@@ -938,9 +953,7 @@ fn settings_with_no_acknowledgement_end_the_connection_at_their_deadline() {
     let mut prompt = Peer::server();
     prompt.receive(SETTINGS_ACK);
     assert_eq!(prompt.run(), (vec![], WAIT));
-    let (_, turn) = late
-        .connection
-        .drive(&mut late.inbound, &mut late.outbound, &mut late.lines, NOW);
+    let (_, turn) = late.connection.drive(&mut late.inbound, &mut late.outbound, NOW);
     let deadline = turn.deadline.expect("a deadline").instant();
     assert_eq!(deadline, Instant::new(CLOCK, 10_000_000_000));
     for peer in [&mut late, &mut prompt] {
@@ -998,7 +1011,6 @@ fn a_turn_stops_at_its_frame_limit() {
         visits: 3,
     };
     let mut server = Connection::new(Role::Server, LIMITS, turn, &mut outbound, &budget).expect("the budget pays");
-    let mut lines = Lines::new(server.header_limits(), &budget).expect("the budget pays");
     let unknown = frame(0xfa, 0, 0, b"");
     let input = [PREFACE.as_slice(), EMPTY_SETTINGS, &unknown.repeat(10)[..]].concat();
     let received = Received {
@@ -1007,16 +1019,16 @@ fn a_turn_stops_at_its_frame_limit() {
         capacity: 1 << 20,
     };
     assert!(inbound.push(received).is_ok(), "the queue has room");
-    let (event, _) = server.drive(&mut inbound, &mut outbound, &mut lines, NOW);
+    let (event, _) = server.drive(&mut inbound, &mut outbound, NOW);
     assert_matches!(event, Some(Event::Settings(_)), "the peer's settings");
     // Ten frames of 9 bytes, in turns of 3 frames: 3, 3, 3, and then the last frame and a wait.
     for left in [63, 36, 9] {
-        let (event, turn) = server.drive(&mut inbound, &mut outbound, &mut lines, NOW);
+        let (event, turn) = server.drive(&mut inbound, &mut outbound, NOW);
         assert!(event.is_none());
         assert_eq!(turn.progress, Progress::Pending);
         assert_eq!(inbound.front().map(|front| front.region.initialized()), Some(left));
     }
-    let (_, turn) = server.drive(&mut inbound, &mut outbound, &mut lines, NOW);
+    let (_, turn) = server.drive(&mut inbound, &mut outbound, NOW);
     assert_eq!(turn.progress, WAIT);
 }
 
@@ -1032,6 +1044,21 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
         FieldLine {
             name: b":method",
             value: b"GET",
+            never_indexed: false,
+        },
+        FieldLine {
+            name: b":scheme",
+            value: b"http",
+            never_indexed: false,
+        },
+        FieldLine {
+            name: b":path",
+            value: b"/",
+            never_indexed: false,
+        },
+        FieldLine {
+            name: b":authority",
+            value: b"a.test",
             never_indexed: false,
         },
         FieldLine {
@@ -1076,7 +1103,7 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
         (
             vec![
                 Seen::Settings(SETTINGS),
-                Seen::Headers(1, true, lines(&[(":method", "GET"), ("x-large", value)])),
+                Seen::Headers(1, true, get(&[("x-large", value)])),
             ],
             WAIT
         )
@@ -1108,9 +1135,21 @@ const INSERT: &[u8] = b"\x40\x03x-a\x01v";
 /// A block that reads the newest entry of the dynamic table: index 62 (RFC 7541, section 2.3.3).
 const NEWEST: &[u8] = b"\xbe";
 
-/// A block of `:method: GET`, `:scheme: http`, and `:path: /`, all in the static table, so it
-/// changes no dynamic table (RFC 7541, Appendix A).
-const STATIC: &[u8] = b"\x82\x86\x84";
+/// A request block of `:method: GET`, `:scheme: http`, and `:path: /`, all in the static table, and
+/// `:authority: a.test`, a literal that is not indexed, so it changes no dynamic table (RFC 7541,
+/// Appendix A and section 6.2.2).
+const STATIC: &[u8] = b"\x82\x86\x84\x01\x06a.test";
+
+/// The lines of the request of [`STATIC`], and then `fields`.
+fn get(fields: &[(&str, &str)]) -> Result<Lines, Refusal> {
+    let request = [
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/"),
+        (":authority", "a.test"),
+    ];
+    lines(&[request.as_slice(), fields].concat())
+}
 
 /// A PRIORITY frame on `stream` that depends on stream 0 (RFC 9113, figure 5).
 fn priority(stream: u32) -> Vec<u8> {
@@ -1208,11 +1247,7 @@ fn each_stream_state_transition_gives_the_rfc_result() {
             "5.1.1 a stream below the last stream of the client is an unexpected identifier: PROTOCOL_ERROR",
             Role::Server,
             [frame(0x1, 0x5, 5, STATIC), frame(0x1, 0x5, 3, INSERT)].concat(),
-            vec![Seen::Headers(
-                5,
-                true,
-                lines(&[(":method", "GET"), (":scheme", "http"), (":path", "/")]),
-            )],
+            vec![Seen::Headers(5, true, get(&[]))],
             Err((5, ErrorCode::PROTOCOL_ERROR)),
         ),
         (
@@ -1312,20 +1347,25 @@ fn a_refused_stream_still_updates_hpack_state_and_the_next_stream_decodes() {
         ]
         .concat(),
     );
-    let get = lines(&[(":method", "GET"), (":scheme", "http"), (":path", "/")]);
-    assert_eq!(server.run(), (vec![Seen::Headers(1, false, get)], WAIT));
+    assert_eq!(server.run(), (vec![Seen::Headers(1, false, get(&[]))], WAIT));
     // The peer cannot know the limit before it acknowledges the settings, so the code permits a
     // retry (section 8.7).
     assert_eq!(server.sent(), [rst(3, refused), rst(5, refused)].concat());
     // Indices 62 and 63 are the two newest entries (RFC 7541, section 2.3.3). Stream 7 waits for
     // the slot of stream 1 until the handler of stream 1 ends.
     let slot = Progress::Blocked(Blocked::Streams);
-    server.receive(&[rst(1, ErrorCode::CANCEL), frame(0x1, 0x5, 7, b"\xbe\xbf")].concat());
+    server.receive(
+        &[
+            rst(1, ErrorCode::CANCEL),
+            frame(0x1, 0x5, 7, &[STATIC, b"\xbe\xbf"].concat()),
+        ]
+        .concat(),
+    );
     assert_eq!(server.run(), (vec![Seen::Reset(1, ErrorCode::CANCEL)], slot));
     server.connection.close(1).expect("a reset holds the slot");
     assert_eq!(
         server.run(),
-        (vec![Seen::Headers(7, true, lines(&[("x-b", "w"), ("x-a", "v")]))], WAIT)
+        (vec![Seen::Headers(7, true, get(&[("x-b", "w"), ("x-a", "v")]))], WAIT)
     );
     // After the acknowledgement, the peer knows the limit: PROTOCOL_ERROR. Stream 9 adds
     // `x-c: u`, and stream 11 reads it.
@@ -1334,7 +1374,7 @@ fn a_refused_stream_still_updates_hpack_state_and_the_next_stream_decodes() {
             SETTINGS_ACK,
             &frame(0x1, 0x5, 9, b"\x40\x03x-c\x01u"),
             &rst(7, ErrorCode::CANCEL),
-            &frame(0x1, 0x5, 11, NEWEST),
+            &frame(0x1, 0x5, 11, &[STATIC, NEWEST].concat()),
         ]
         .concat(),
     );
@@ -1342,7 +1382,7 @@ fn a_refused_stream_still_updates_hpack_state_and_the_next_stream_decodes() {
     server.connection.close(7).expect("a reset holds the slot");
     assert_eq!(
         server.run(),
-        (vec![Seen::Headers(11, true, lines(&[("x-c", "u")]))], WAIT)
+        (vec![Seen::Headers(11, true, get(&[("x-c", "u")]))], WAIT)
     );
     // The last stream of the GOAWAY is 11, which went up, and not the refused stream 13.
     server.receive(&[frame(0x1, 0x5, 13, STATIC), frame(0x6, 0, 1, &[0; 8])].concat());
@@ -1391,11 +1431,8 @@ fn frames_after_a_reset_keep_hpack_and_the_connection_window_in_step() {
     assert_eq!(server.run(), (vec![], WAIT));
     let returned: u32 = grants(&server.sent(), 0).iter().sum();
     assert!(returned > 0 && returned <= 65_535, "{returned} bytes returned");
-    server.receive(&frame(0x1, 0x5, 3, NEWEST));
-    assert_eq!(
-        server.run(),
-        (vec![Seen::Headers(3, true, lines(&[("x-a", "v")]))], WAIT)
-    );
+    server.receive(&frame(0x1, 0x5, 3, &[STATIC, NEWEST].concat()));
+    assert_eq!(server.run(), (vec![Seen::Headers(3, true, get(&[("x-a", "v")]))], WAIT));
 }
 
 /// The limits of a server whose streams each admit `window` bytes.
@@ -1851,7 +1888,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
             let (progress, count) = allocations(|| {
                 server
                     .connection
-                    .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW)
+                    .drive(&mut server.inbound, &mut server.outbound, NOW)
                     .1
                     .progress
             });
@@ -1930,9 +1967,7 @@ fn a_stream_that_the_application_ends_frees_its_slot_at_once() {
 /// each `Headers` event (each handler start) to `started`, and of each reset to `reset`.
 fn starts(server: &mut Peer, started: &mut Vec<u32>, reset: &mut Vec<u32>) -> Progress {
     for _ in 0..100_000 {
-        let (event, turn) = server
-            .connection
-            .drive(&mut server.inbound, &mut server.outbound, &mut server.lines, NOW);
+        let (event, turn) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
         match (event, turn.progress) {
             (Some(Event::Headers { stream, .. }), _) => started.push(stream),
             (Some(Event::Reset { stream, .. } | Event::StreamError { stream, .. }), _) => reset.push(stream),
@@ -1957,7 +1992,8 @@ fn starts(server: &mut Peer, started: &mut Vec<u32>, reset: &mut Vec<u32>) -> Pr
 ///   6.9.1).
 ///
 /// The client is within its limit, so the server refuses no stream: its input waits for a free
-/// slot. The flood allocates nothing and charges nothing. Its header blocks insert no entry, so
+/// slot. The flood allocates only the head of each stream that goes up, and charges nothing that
+/// stays. Its header blocks insert no entry, so
 /// the dynamic table takes no room: the growth of the table has tests of its own.
 #[test]
 fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
@@ -2006,7 +2042,8 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
         assert_eq!(started, first, "{form}: the handler starts");
         assert_eq!(reset, first, "{form}");
         assert_eq!(progress, Progress::Blocked(Blocked::Streams), "{form}");
-        assert_eq!(count, 0, "{form}");
+        // Only the head of each stream that went up allocates: its region and its lease.
+        assert_eq!(count, 2 * first.len() as u64, "{form}");
         assert_eq!(server.budget.available(), available, "{form}");
         // The server reset each second stream with the code of the form.
         let errors: Vec<u8> = (0..50).flat_map(|n| rst(4 * n + 3, code)).collect();

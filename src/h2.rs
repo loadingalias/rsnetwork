@@ -35,21 +35,20 @@
 //! use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 //! use rsnetwork::capacity::Budget;
 //! use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
-//! use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
-//! use rsnetwork::hpack::{FieldLine, Lines};
+//! use rsnetwork::h2::{Connection, Event, Limits, Message, Role, Settings};
+//! use rsnetwork::hpack::FieldLine;
 //! use rsnetwork::time::{ClockDomain, Instant, Suspend};
 //!
 //! let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 //! let queue = NonZeroUsize::new(16).expect("not zero");
 //! let (mut inbound, mut outbound) = (Inbound::new(queue, &budget)?, Outbound::new(queue, &budget)?);
 //! // Local settings choose each bound that the budget pays for. RFC 9113, section 6.5.2,
-//! // recommends at least 100 concurrent streams. A header list of 16 KiB costs lines of 32 KiB.
+//! // recommends at least 100 concurrent streams. A header list of 16 KiB bounds each head.
 //! let settings = Settings { max_concurrent_streams: 100, max_header_list_size: 16 * 1024, ..Settings::INITIAL };
 //! let limits = Limits { settings, work: 64 * 1024, encoder_table_bytes: 4096, connection_window: 1 << 20 };
 //! let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
 //! // The server sends its SETTINGS frame, and a WINDOW_UPDATE that raises the connection window.
 //! let mut server = Connection::new(Role::Server, limits, turn, &mut outbound, &budget)?;
-//! let mut lines = Lines::new(server.header_limits(), &budget)?;
 //! let now = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
 //!
 //! // The client preface, its empty SETTINGS frame, and a request on stream 1: a HEADERS frame
@@ -66,24 +65,24 @@
 //! inbound.push(Received { region: Lease::from(input), endpoint, capacity: 64 * 1024 }).expect("room");
 //!
 //! // The first drive applies the peer's settings and acknowledges them.
-//! let (Some(Event::Settings(peer)), _) = server.drive(&mut inbound, &mut outbound, &mut lines, now) else {
+//! let (Some(Event::Settings(peer)), _) = server.drive(&mut inbound, &mut outbound, now) else {
 //!     panic!("the peer's settings")
 //! };
 //! assert_eq!(peer, Settings::INITIAL);
-//! let (Some(Event::Headers { stream: 1, end_stream: true, lines: Some(block) }), _) =
-//!     server.drive(&mut inbound, &mut outbound, &mut lines, now)
+//! // The request comes as a checked head, which the application owns.
+//! let (Some(Event::Headers { stream: 1, end_stream: true, message: Ok(Message::Request(head)) }), _) =
+//!     server.drive(&mut inbound, &mut outbound, now)
 //! else {
 //!     panic!("a request")
 //! };
-//! let fields: Vec<_> = block.lines().map(|line| (line.name, line.value)).collect();
-//! assert_eq!(fields[3], (&b":authority"[..], &b"www.example.com"[..]));
+//! assert_eq!(head.authority().map(|authority| authority.as_bytes()), Some(&b"www.example.com"[..]));
 //!
 //! // The response on stream 1: a header section, and its body, which ends the stream. The next
 //! // drive sends the body in one DATA frame.
 //! let status = FieldLine { name: b":status", value: b"200", never_indexed: false };
 //! server.headers(&mut outbound, 1, [status].into_iter(), false, Backing::from(Vec::with_capacity(64)))?;
 //! server.data(&mut outbound, 1, Lease::from(b"hello".to_vec()), true)?;
-//! assert!(server.drive(&mut inbound, &mut outbound, &mut lines, now).0.is_none());
+//! assert!(server.drive(&mut inbound, &mut outbound, now).0.is_none());
 //!
 //! // The output: the server's SETTINGS frame and WINDOW_UPDATE, the acknowledgement of the
 //! // client's SETTINGS frame, the HEADERS frame, and last the DATA frame.
@@ -105,7 +104,8 @@ mod stream;
 
 use core::time::Duration;
 
-pub use connection::{Connection, Event, SHUTDOWN_PING};
+pub use connection::{Connection, Event, Message, SHUTDOWN_PING};
+pub use message::Refusal;
 
 use frame::{HEADER_TABLE_SIZE, INITIAL_WINDOW_SIZE, MAX_CONCURRENT_STREAMS, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE};
 
@@ -151,9 +151,8 @@ impl Settings {
     /// The initial values of RFC 9113, section 6.5.2: the settings of a peer before its SETTINGS
     /// frame. Local settings must give `max_concurrent_streams` and `max_header_list_size`
     /// finite values, because the budget pays for them: [`Connection::new`] charges a stream
-    /// table of `max_concurrent_streams` entries, and [`Lines::new`](crate::hpack::Lines::new)
-    /// charges space for a header list of `max_header_list_size` bytes. With `u32::MAX`, the
-    /// budget refuses.
+    /// table of `max_concurrent_streams` entries, and each received head charges space for a header
+    /// list of `max_header_list_size` bytes while it decodes. With `u32::MAX`, the budget refuses.
     pub const INITIAL: Self = Self {
         header_table_size: 4096,
         max_concurrent_streams: u32::MAX,

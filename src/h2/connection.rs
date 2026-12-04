@@ -15,12 +15,15 @@ use super::frame::{
     self, ACK, ENABLE_PUSH, END_HEADERS, END_STREAM, Entries, ErrorCode, Fixed, Frame, FrameError, HEAD, Head,
     INITIAL_WINDOW_SIZE, Kind, MAX_STREAM, NO_RFC7540_PRIORITIES, PREFACE, flag,
 };
+use super::message::{self, Discard, Refusal};
 use super::stream::{self, Drain, Flow, INITIAL_WINDOW, Section, Streams};
 use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
+use crate::body::Trailers;
 use crate::drive::{
     Blocked, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Turn, TurnLimits, Work, storage,
 };
-use crate::hpack::{self, Block, DecodeError, Decoder, Encoder, FieldLine, Lines};
+use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
+use crate::message::{RequestHead, ResponseHead, Version};
 use crate::priority::Priority;
 
 /// The size of a slot of the frame pool. The largest frame from the pool is the SETTINGS frame of
@@ -91,6 +94,9 @@ pub struct Connection {
     encoder: Encoder,
     /// The limits of the decoder.
     header: hpack::Limits,
+    /// The size of the last received head, and of the last trailer section: the room that the
+    /// next one starts with.
+    predicted: [usize; 2],
     turn: TurnLimits,
     pool: Pool,
     budget: Budget,
@@ -142,28 +148,35 @@ impl Marks {
     }
 }
 
+/// The checked head of a received header section (RFC 9113, section 8).
+#[derive(Clone, Debug)]
+pub enum Message {
+    /// A request, on a new stream of a server.
+    Request(RequestHead),
+    /// A response, on a stream of a client: an interim (1xx) response, with more to come, or
+    /// the final response.
+    Response(ResponseHead),
+}
+
 /// An event of the connection.
-pub enum Event<'l> {
-    /// A header section on a stream: a HEADERS frame and its CONTINUATION frames, decoded. For a
-    /// server, it is a request on a new stream. For a client, it is a response: an interim (1xx)
-    /// response, with more to come, or the final response.
+pub enum Event {
+    /// A header section on a stream: a HEADERS frame and its CONTINUATION frames, decoded into the
+    /// head of its message, which the application owns.
     Headers {
         /// The stream.
         stream: u32,
         /// The flag END_STREAM of the HEADERS frame: the message has no body.
         end_stream: bool,
-        /// The decoded lines, which borrow the [`Lines`] of the drive. `None` when they are larger
-        /// than `SETTINGS_MAX_HEADER_LIST_SIZE`: the decode kept the HPACK state in step, so the
-        /// connection continues. Refuse the stream.
-        lines: Option<Block<'l>>,
+        /// The head, or why the section has none. The decode kept the HPACK state in step, so
+        /// the connection continues: refuse the stream.
+        message: Result<Message, Refusal>,
     },
     /// The trailer section of a stream (RFC 9113, section 8.1). It ends the body.
     Trailers {
         /// The stream.
         stream: u32,
-        /// The decoded lines, as in [`Event::Headers`]. `None` when they are larger than
-        /// `SETTINGS_MAX_HEADER_LIST_SIZE`: the message is not complete.
-        lines: Option<Block<'l>>,
+        /// The checked fields, or why the section has none: then the message is not complete.
+        trailers: Result<Trailers, Refusal>,
     },
     /// Bytes of a DATA frame: a view of a received region, with no copy. A frame can give more
     /// than one event, one for each region that holds its bytes. Give the bytes back to flow
@@ -214,23 +227,23 @@ pub enum Event<'l> {
     },
 }
 
-impl fmt::Debug for Event<'_> {
+impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Headers {
                 stream,
                 end_stream,
-                lines,
+                message,
             } => f
                 .debug_struct("Headers")
                 .field("stream", stream)
                 .field("end_stream", end_stream)
-                .field("lines", lines)
+                .field("message", message)
                 .finish(),
-            Self::Trailers { stream, lines } => f
+            Self::Trailers { stream, trailers } => f
                 .debug_struct("Trailers")
                 .field("stream", stream)
-                .field("lines", lines)
+                .field("complete", &trailers.is_ok())
                 .finish(),
             Self::Data {
                 stream,
@@ -380,8 +393,8 @@ impl Fault {
 }
 
 /// What a step of the reader found.
-enum Next<'l> {
-    Event(Event<'l>),
+enum Next {
+    Event(Event),
     Wait(Blocked),
     /// The turn reached a limit, and work remains.
     Limit,
@@ -456,6 +469,7 @@ impl Connection {
             decoder: Decoder::new(header, budget)?,
             encoder: Encoder::new(limits.encoder_table_bytes, budget)?,
             header,
+            predicted: [0; 2],
             turn,
             pool,
             budget: budget.clone(),
@@ -529,31 +543,30 @@ impl Connection {
         self.peer
     }
 
-    /// The limits of the HPACK decoder. Make the [`Lines`] of each drive with them.
+    /// The limits of the HPACK decoder.
     pub fn header_limits(&self) -> hpack::Limits {
         self.header
     }
 
     /// Reads the frames in `inbound`, and gives the next event and the [`Turn`].
     ///
-    /// The decoded lines of a header block go into `lines`, which the event borrows. A host can
-    /// take them from a pool for each drive. Drive again after each event, and after more bytes
+    /// A header block decodes into the head of its message, which the event gives. Drive again
+    /// after each event, and after more bytes
     /// arrive. When the turn is terminal, send the rest of `outbound`, and then close the
     /// connection.
-    pub fn drive<'l>(
+    pub fn drive(
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
-        lines: &'l mut Lines,
         now: Option<Instant>,
-    ) -> (Option<Event<'l>>, Turn) {
+    ) -> (Option<Event>, Turn) {
         self.expire(now);
         let (mut event, mut progress) = (None, Progress::Blocked(Blocked::Output));
         if self.flush(outbound) && self.end.is_none() {
             if self.streams.drained() {
                 self.finish();
             } else {
-                match self.step(inbound, outbound, lines) {
+                match self.step(inbound, outbound) {
                     Ok(Next::Event(next)) => (event, progress) = (Some(next), Progress::Pending),
                     Ok(Next::Wait(blocked)) => progress = Progress::Blocked(blocked),
                     Ok(Next::Limit) => progress = Progress::Pending,
@@ -1169,12 +1182,7 @@ impl Connection {
     }
 
     /// Reads frames from `inbound` until an event, a wait, or a limit of the turn.
-    fn step<'l>(
-        &mut self,
-        inbound: &mut Inbound,
-        outbound: &mut Outbound,
-        lines: &'l mut Lines,
-    ) -> Result<Next<'l>, Fault> {
+    fn step(&mut self, inbound: &mut Inbound, outbound: &mut Outbound) -> Result<Next, Fault> {
         let mut work = Work::default();
         loop {
             if !self.flush(outbound) {
@@ -1269,7 +1277,7 @@ impl Connection {
                         self.block = None;
                         self.read = Read::Head;
                         let bytes = inbound.front().map_or(&[][..], |front| front.region.bytes());
-                        let decoded = self.decoder.decode(&bytes[..left as usize], lines);
+                        let decoded = self.decode(stream, end_stream, &bytes[..left as usize]);
                         consume(inbound, rest, &mut work)?;
                         return self.decoded(stream, end_stream, decoded);
                     }
@@ -1389,7 +1397,7 @@ impl Connection {
                         Fixed::Headers { .. } | Fixed::Continuation if head.flags & END_HEADERS != 0 => {
                             let assembly = self.block.take().ok_or(internal())?;
                             let bytes = assembly.join.as_ref().map_or(&[][..], |join| &join.bytes[..]);
-                            let decoded = self.decoder.decode(bytes, lines);
+                            let decoded = self.decode(assembly.stream, assembly.end_stream, bytes);
                             return self.decoded(assembly.stream, assembly.end_stream, decoded);
                         }
                         _ => {}
@@ -1432,7 +1440,7 @@ impl Connection {
 
     /// Acts on the fixed fields of a frame, and sets the place of its variable part of `variable`
     /// bytes. Gives the event of a frame that has no variable part.
-    fn fixed(&mut self, head: &Head, fixed: Fixed, variable: u32) -> Result<Option<Event<'static>>, Fault> {
+    fn fixed(&mut self, head: &Head, fixed: Fixed, variable: u32) -> Result<Option<Event>, Fault> {
         self.read = Read::Body(*head, fixed, variable);
         let event = match fixed {
             Fixed::Data { .. } => {
@@ -1555,17 +1563,41 @@ impl Connection {
         Ok(event)
     }
 
-    /// The event of a decoded header block, or `Next::Limit` when no event goes up: one header
-    /// block decodes in each drive.
-    fn decoded<'l>(
+    /// Decodes the header block `block` of `stream` into the head of its section: a request, a
+    /// response, or the trailer section of a stream that receives its body. A block that no
+    /// section can take, and a head that the budget cannot pay for, take no line: the block still
+    /// keeps the HPACK state in step.
+    fn decode(
         &mut self,
         stream: u32,
         end_stream: bool,
-        decoded: Result<Block<'l>, DecodeError>,
-    ) -> Result<Next<'l>, Fault> {
-        let lines = match decoded {
-            Ok(block) => Some(block),
-            Err(DecodeError::TooLarge) => None,
+        block: &[u8],
+    ) -> (Result<(), DecodeError>, Result<message::Head, Refusal>) {
+        let section = match (self.streams.expects(stream, end_stream), self.role) {
+            (Section::Trailers, _) => message::Section::Trailers,
+            (Section::Head, Role::Server) => message::Section::Request,
+            (Section::Head, Role::Client) => message::Section::Response,
+            // No event goes up, so the refusal is never read.
+            _ => return (self.decoder.decode(block, &mut Discard), Err(Refusal::Malformed)),
+        };
+        let predicted = self.predicted[usize::from(section == message::Section::Trailers)];
+        match message::Head::new(section, predicted, self.header.list_bytes, &self.budget) {
+            Ok(mut head) => (self.decoder.decode(block, &mut head), Ok(head)),
+            Err(refusal) => (self.decoder.decode(block, &mut Discard), Err(refusal)),
+        }
+    }
+
+    /// The event of a decoded header block, or `Next::Limit` when no event goes up: one header
+    /// block decodes in each drive.
+    fn decoded(
+        &mut self,
+        stream: u32,
+        end_stream: bool,
+        (decoded, head): (Result<(), DecodeError>, Result<message::Head, Refusal>),
+    ) -> Result<Next, Fault> {
+        let head = match decoded {
+            Ok(()) => head,
+            Err(DecodeError::TooLarge) => Err(Refusal::TooLarge),
             Err(DecodeError::Malformed) => {
                 return Err(Fault::peer(
                     ErrorCode::COMPRESSION_ERROR,
@@ -1579,13 +1611,6 @@ impl Connection {
                     reason: "a header block needs more work than its limit",
                 });
             }
-            Err(DecodeError::Misuse) => {
-                return Err(Fault {
-                    code: ErrorCode::INTERNAL_ERROR,
-                    kind: ErrorKind::Misuse,
-                    reason: "the lines of the drive are smaller than the header limits need",
-                });
-            }
             Err(DecodeError::Memory) => {
                 return Err(Fault {
                     code: ErrorCode::INTERNAL_ERROR,
@@ -1594,28 +1619,42 @@ impl Connection {
                 });
             }
         };
-        let first = lines.as_ref().and_then(|block| block.lines().next());
+        let interim = head.as_ref().is_ok_and(message::Head::interim);
         // The priority of a request (RFC 9218, section 5), which a new stream of a server takes.
-        let priority = match (&lines, self.role) {
-            (Some(block), Role::Server) => Priority::of_lines(
-                block
-                    .lines()
-                    .filter(|line| line.name == b"priority")
-                    .map(|line| line.value),
-            ),
+        let priority = match (&head, self.role) {
+            (Ok(head), Role::Server) => head.priority(),
             _ => Priority::DEFAULT,
         };
         Ok(
             match self
                 .streams
-                .headers(stream, end_stream, (first, priority), self.acknowledged)?
+                .headers(stream, end_stream, (interim, priority), self.acknowledged)?
             {
-                Section::Head => Next::Event(Event::Headers {
-                    stream,
-                    end_stream,
-                    lines,
-                }),
-                Section::Trailers => Next::Event(Event::Trailers { stream, lines }),
+                Section::Head => {
+                    if let Ok(head) = &head {
+                        self.predicted[0] = head.len();
+                    }
+                    let message = head.and_then(|head| match self.role {
+                        Role::Server => head
+                            .request()
+                            .map(|head| Message::Request(RequestHead::multiplexed(head, Version::Http2))),
+                        Role::Client => head
+                            .response()
+                            .map(|head| Message::Response(ResponseHead::multiplexed(head, Version::Http2))),
+                    });
+                    Next::Event(Event::Headers {
+                        stream,
+                        end_stream,
+                        message,
+                    })
+                }
+                Section::Trailers => {
+                    if let Ok(head) = &head {
+                        self.predicted[1] = head.len();
+                    }
+                    let trailers = head.and_then(message::Head::trailers).map(|lines| Trailers { lines });
+                    Next::Event(Event::Trailers { stream, trailers })
+                }
                 Section::Discard => Next::Limit,
                 Section::Refuse(code) => {
                     self.owed = Some(Owed::Reset(stream, code));
@@ -1628,7 +1667,7 @@ impl Connection {
 
     /// The event of DATA bytes that the peer sent on `stream`, or `None` when the stream no
     /// longer receives: the application reset it inside the frame.
-    fn delivered(&mut self, stream: u32, data: Lease, end_stream: bool) -> Option<Event<'static>> {
+    fn delivered(&mut self, stream: u32, data: Lease, end_stream: bool) -> Option<Event> {
         if !self.streams.receive(stream, narrow(data.initialized())) {
             return None;
         }
@@ -1644,7 +1683,7 @@ impl Connection {
 
     /// Queues the RST_STREAM of a stream error of `code` on `stream`, which the stream layer
     /// ended, and gives its event.
-    fn reset_by_error(&mut self, stream: u32, code: ErrorCode) -> Event<'static> {
+    fn reset_by_error(&mut self, stream: u32, code: ErrorCode) -> Event {
         self.owed = Some(Owed::Reset(stream, code));
         Event::StreamError { stream, code }
     }
@@ -1665,7 +1704,7 @@ impl Connection {
 
     /// The result of a read that needs more input: a wait, or the end when the transport gives no
     /// more bytes. The end at a frame boundary (`boundary`) ends the connection with no error.
-    fn wait(&mut self, inbound: &Inbound, boundary: bool) -> Next<'static> {
+    fn wait(&mut self, inbound: &Inbound, boundary: bool) -> Next {
         if inbound.ended() && inbound.front().is_none() {
             self.end = Some(match (boundary, self.streams.active()) {
                 (true, false) => Ok(()),

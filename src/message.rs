@@ -237,6 +237,15 @@ impl ResponseHead {
         Self(ResponseForm::Multiplexed(head, version))
     }
 
+    /// The response to a HEAD request on HTTP/2 or HTTP/3: its body has no byte, whatever its
+    /// `content-length`.
+    pub(crate) fn bodiless(self) -> Self {
+        match self.0 {
+            ResponseForm::Multiplexed(head, version) => Self(ResponseForm::Multiplexed(head.bodiless(), version)),
+            form @ ResponseForm::H1(_) => Self(form),
+        }
+    }
+
     /// The status.
     pub fn status(&self) -> Status {
         match &self.0 {
@@ -303,10 +312,14 @@ impl AsRef<[u8]> for Owned {
     }
 }
 
+/// The charge of a lease of `len` bytes: the bytes, and the one allocation of its owner.
+pub(crate) fn lease_size(len: usize) -> Option<usize> {
+    len.checked_add(Lease::owner_layout::<Owned>().size())
+}
+
 /// Charges `budget` for `len` bytes and the one allocation of the lease that they become.
 pub(crate) fn lease_charge(len: usize, budget: &Budget) -> Option<Permit> {
-    let total = len.checked_add(Lease::owner_layout::<Owned>().size())?;
-    budget.reserve(total as u64).ok()
+    budget.reserve(lease_size(len)? as u64).ok()
 }
 
 /// An empty buffer with space for `len` bytes, and the charge of its lease.

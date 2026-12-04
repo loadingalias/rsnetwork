@@ -7,7 +7,7 @@ use crate::body::{Outcome, Part as BodyPart, Trailers};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::drive::{Error as HostError, Kind, storage};
-use crate::h2::message::{self, Refusal, ResponseFields};
+use crate::h2::message::{self, Discard, Refusal, Section};
 use crate::message::{RequestHead, ResponseHead, Version, charged, region};
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
@@ -340,7 +340,9 @@ pub struct Connection {
     pub(super) budget: Budget,
     pub(super) encoder: qpack::Encoder,
     decoder: qpack::Decoder,
-    lines: qpack::Lines,
+    /// The size of the last received head, and of the last trailer section: the room that the
+    /// next one starts with.
+    predicted: [usize; 2],
     pub(super) out: Output,
     pub(super) requests: Vec<Request>,
     _requests: Permit,
@@ -415,7 +417,7 @@ impl Connection {
             budget: budget.clone(),
             encoder: qpack::Encoder::new(limits.encoder, budget)?,
             decoder: qpack::Decoder::new(limits.decoder, budget)?,
-            lines: qpack::Lines::new(limits.decoder, budget)?,
+            predicted: [0; 2],
             out: Output::new(limits, budget)?,
             requests,
             _requests: r,
@@ -770,60 +772,69 @@ impl Connection {
     fn decode(&mut self, q: &mut quic::Connection, i: usize, section: Lease) -> Result<Option<Event>, Error> {
         let r = &mut self.requests[i];
         let id = r.id;
-        let block =
-            match self
+        let kind = match (r.recv, self.side) {
+            (Phase::Head, Side::Server) => Section::Request,
+            (Phase::Head, Side::Client) => Section::Response,
+            _ => Section::Trailers,
+        };
+        let predicted = self.predicted[usize::from(kind == Section::Trailers)];
+        let mut head = message::Head::new(kind, predicted, self.limits.decoder.list_bytes, &self.budget);
+        let loan = self.out.loan(DECODER);
+        let decoded = match &mut head {
+            Ok(head) => self.decoder.decode_section(id.get(), section.bytes(), head, loan, None),
+            Err(_) => self
                 .decoder
-                .decode_section(id.get(), section.bytes(), &mut self.lines, self.out.loan(DECODER), None)
-            {
-                Ok(block) => block,
-                Err(qpack::DecodeError::Blocked) => {
-                    let size = section.initialized();
-                    if size > self.limits.blocked_bytes - self.blocked_used {
-                        return self.refuse(q, i, Code::ExcessiveLoad);
-                    }
-                    let Ok(mut owned) = Scratch::new(size, &self.budget) else {
-                        return self.refuse(q, i, Code::ExcessiveLoad);
-                    };
-                    self.blocked_used += size;
-                    assert_eq!(owned.loan.fill_from(section.bytes()), section.initialized());
-                    r.blocked = Some(owned.lease());
-                    return Ok(None);
+                .decode_section(id.get(), section.bytes(), &mut Discard, loan, None),
+        };
+        match decoded {
+            Ok(()) => {}
+            Err(qpack::DecodeError::Blocked) => {
+                let size = section.initialized();
+                if size > self.limits.blocked_bytes - self.blocked_used {
+                    return self.refuse(q, i, Code::ExcessiveLoad);
                 }
-                Err(qpack::DecodeError::TooLarge) => return self.refuse(q, i, Code::ExcessiveLoad),
-                Err(qpack::DecodeError::Full(_)) => return Err(Code::ExcessiveLoad.into()),
-                Err(qpack::DecodeError::Misuse) => return Err(Code::Internal.into()),
-                Err(qpack::DecodeError::Malformed | qpack::DecodeError::TooManyBlocked) => {
-                    return Err(Code::Decompression.into());
-                }
-            };
+                let Ok(mut owned) = Scratch::new(size, &self.budget) else {
+                    return self.refuse(q, i, Code::ExcessiveLoad);
+                };
+                self.blocked_used += size;
+                assert_eq!(owned.loan.fill_from(section.bytes()), section.initialized());
+                r.blocked = Some(owned.lease());
+                return Ok(None);
+            }
+            Err(qpack::DecodeError::TooLarge) => return self.refuse(q, i, Code::ExcessiveLoad),
+            Err(qpack::DecodeError::Full(_)) => return Err(Code::ExcessiveLoad.into()),
+            Err(qpack::DecodeError::Malformed | qpack::DecodeError::TooManyBlocked) => {
+                return Err(Code::Decompression.into());
+            }
+        }
         let result: Result<Option<Event>, Refusal> = (|| {
-            if r.recv != Phase::Head {
+            let head = head?;
+            if kind == Section::Trailers {
                 r.recv.finish().map_err(|_| Refusal::Malformed)?;
+                self.predicted[1] = head.len();
                 r.trailers = Some(Trailers {
-                    lines: message::trailers(block, &self.budget)?,
+                    lines: head.trailers()?,
                 });
                 r.recv = Phase::Trailers;
                 return Ok(None);
             }
+            self.predicted[0] = head.len();
             if self.side == Side::Server {
-                let head = message::request(block, &self.budget)?;
+                let head = head.request()?;
                 r.method = MethodKind::of(head.method().as_bytes());
                 r.recv = Phase::Body(head.length());
                 Ok(Some(Event::Request(id, RequestHead::multiplexed(head, Version::Http3))))
             } else {
-                let mut fields = ResponseFields::check(block.lines())?;
-                let status = fields.status.code();
-                if status >= 200 {
-                    fields.length = r.method.length(status, fields.length);
-                }
-                let head = fields.retain(block, &self.budget)?;
+                let mut head = head.response()?;
+                let status = head.status().code();
                 if status < 200 {
                     return Ok(Some(Event::Informational(
                         id,
                         ResponseHead::multiplexed(head, Version::Http3),
                     )));
                 }
-                r.recv = Phase::Body(head.length());
+                head.length = r.method.length(status, head.length);
+                r.recv = Phase::Body(head.length);
                 Ok(Some(Event::Response(
                     id,
                     ResponseHead::multiplexed(head, Version::Http3),
@@ -833,7 +844,7 @@ impl Connection {
         match result {
             Ok(e) => Ok(e),
             Err(Refusal::Malformed) => self.refuse(q, i, Code::Message),
-            Err(Refusal::Capacity) => self.refuse(q, i, Code::ExcessiveLoad),
+            Err(Refusal::TooLarge | Refusal::Capacity) => self.refuse(q, i, Code::ExcessiveLoad),
         }
     }
 

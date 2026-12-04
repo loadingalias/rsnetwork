@@ -33,8 +33,8 @@ use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received};
 use rsnetwork::h2::frame::{ErrorCode, HEAD, Head, Kind as Type, PREFACE};
-use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
-use rsnetwork::hpack::{Block, FieldLine, Lines};
+use rsnetwork::h2::{Connection, Event, Limits, Message, Refusal, Role, Settings};
+use rsnetwork::hpack::FieldLine;
 use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, allocated};
 
 /// Work limits, table sizes, and region sizes that the control byte selects.
@@ -71,14 +71,41 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     assert_eq!(whole, cut, "a cut input gave another result");
 });
 
-/// One decoded field line: its name, its value, and its never-indexed mark.
-type Line = (Vec<u8>, Vec<u8>, bool);
+/// One checked field line of a head: its name and its value.
+type Line = (Vec<u8>, Vec<u8>);
+
+/// The lines of a checked head: its pseudo-header fields and then its fields.
+fn lines(message: &Message) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut line = |name: &[u8], value: &[u8]| lines.push((name.to_vec(), value.to_vec()));
+    let fields = match message {
+        Message::Request(head) => {
+            line(b":method", head.method().as_bytes());
+            line(b":target", head.target().as_bytes());
+            if let Some(scheme) = head.scheme() {
+                line(b":scheme", scheme.as_bytes());
+            }
+            if let Some(authority) = head.authority() {
+                line(b":authority", authority.as_bytes());
+            }
+            head.fields()
+        }
+        Message::Response(head) => {
+            line(b":status", &head.status().code().to_be_bytes());
+            head.fields()
+        }
+    };
+    for field in fields {
+        line(field.name(), field.value());
+    }
+    lines
+}
 
 /// What the layer above saw, with the bytes of each event copied.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
-    Headers(u32, bool, Option<Vec<Line>>),
-    Trailers(u32, Option<Vec<Line>>),
+    Headers(u32, bool, Result<Vec<Line>, Refusal>),
+    Trailers(u32, Result<Vec<Line>, Refusal>),
     /// The joined bytes of consecutive DATA events of one stream, and the end.
     Data(u32, Vec<u8>, bool),
     Reset(u32, ErrorCode),
@@ -147,7 +174,6 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
         let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
         let mut connection =
             Connection::new(role, limits, H2_TURN, &mut outbound, &budget).expect("the budget pays for the connection");
-        let mut lines = Lines::new(connection.header_limits(), &budget).expect("the budget pays for the lines");
         let mut consumer = Consumer::default();
         if role == Role::Client {
             let get = FieldLine {
@@ -172,7 +198,6 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
                 &mut connection,
                 &mut inbound,
                 &mut outbound,
-                &mut lines,
                 limits.work,
                 &mut result,
                 &mut consumer,
@@ -236,12 +261,11 @@ fn drive(
     connection: &mut Connection,
     inbound: &mut Inbound,
     outbound: &mut Outbound,
-    lines: &mut Lines,
     work: usize,
     result: &mut Run,
     consumer: &mut Consumer,
 ) -> (Progress, Option<u32>) {
-    let ((event, turn), bytes) = allocated(move || connection.drive(inbound, outbound, lines, NOW));
+    let ((event, turn), bytes) = allocated(move || connection.drive(inbound, outbound, NOW));
     assert!(
         bytes <= work,
         "a drive allocated {bytes} bytes, past the work limit {work}"
@@ -249,20 +273,12 @@ fn drive(
     let Some(event) = event else {
         return (turn.progress, None);
     };
-    let copy = |lines: Option<Block<'_>>| {
-        lines.map(|block| {
-            block
-                .lines()
-                .map(|line| (line.name.to_vec(), line.value.to_vec(), line.never_indexed))
-                .collect()
-        })
-    };
     // The stream whose body the event ends, or that it resets.
     let (seen, ended) = match event {
         Event::Headers {
             stream,
             end_stream,
-            lines,
+            message,
         } => {
             // A client opened each of its streams, so a new stream is a request to a server.
             if consumer.opened.insert(stream) {
@@ -276,13 +292,23 @@ fn drive(
             );
             consumer.headed.insert(stream);
             (
-                Seen::Headers(stream, end_stream, copy(lines)),
+                Seen::Headers(
+                    stream,
+                    end_stream,
+                    message.as_ref().map(lines).map_err(|refusal| *refusal),
+                ),
                 end_stream.then_some(stream),
             )
         }
-        Event::Trailers { stream, lines } => {
+        Event::Trailers { stream, trailers } => {
             consumer.live(stream, true);
-            (Seen::Trailers(stream, copy(lines)), Some(stream))
+            let trailers = trailers.map(|trailers| {
+                trailers
+                    .fields()
+                    .map(|field| (field.name().to_vec(), field.value().to_vec()))
+                    .collect()
+            });
+            (Seen::Trailers(stream, trailers), Some(stream))
         }
         Event::Data {
             stream,

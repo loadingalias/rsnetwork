@@ -37,7 +37,7 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Inbound, Outbound, Progress, Received};
 use rsnetwork::h2::frame::{HEAD, Head, Kind as Type, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
-use rsnetwork::hpack::{FieldLine, Lines};
+use rsnetwork::hpack::FieldLine;
 use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, allocated};
 
 /// The body sizes that the control byte selects: the last one is past the initial window.
@@ -261,7 +261,6 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
         let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
         let mut connection =
             Connection::new(role, limits, H2_TURN, &mut outbound, &budget).expect("the budget pays for the connection");
-        let mut lines = Lines::new(connection.header_limits(), &budget).expect("the budget pays for the lines");
         let mut model = Model {
             plan,
             role,
@@ -300,8 +299,8 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
         };
         let (mut chunks, mut pushed) = (input.chunks(cut), 0);
         loop {
-            let (to, from, into, with) = (&mut connection, &mut inbound, &mut outbound, &mut lines);
-            let ((event, turn), bytes) = allocated(move || to.drive(from, into, with, NOW));
+            let (to, from, into) = (&mut connection, &mut inbound, &mut outbound);
+            let ((event, turn), bytes) = allocated(move || to.drive(from, into, NOW));
             assert!(
                 bytes <= WORK,
                 "a drive allocated {bytes} bytes, past the work limit {WORK}"

@@ -1,21 +1,20 @@
-//! The decoder: one header block at a time, into the lines that the caller lends for the call.
+//! The decoder: one header block at a time, into a sink of the caller.
 
 use core::fmt;
 
 use rstypes::capacity::{Budget, Permit};
 
-use super::huffman::{Case, put};
-use super::index::zeros;
+use super::huffman::{self, Output, Partial};
 use super::table::{Bytes, OVERHEAD, STATIC, Table};
-use super::{DecodeError, FieldLine, Limits, huffman, integer};
+use super::{DecodeError, Limits, integer};
 use crate::drive::{Error, Kind};
 use crate::qpack::table::STATIC as QPACK_STATIC;
 
 /// The HPACK decoder of one connection: the one owner of its dynamic table.
 ///
 /// [`new`](Self::new) charges the memory of its largest dynamic table, which is all of its memory,
-/// and the table allocates only as a valid insertion fills it. [`decode`](Self::decode) writes the
-/// lines into the [`Lines`] that the caller lends for the call.
+/// and the table allocates only as a valid insertion fills it. [`decode`](Self::decode) gives
+/// each line of a block to the [`Sink`] of the caller, and keeps no decoded line.
 pub struct Decoder {
     table: Table,
     limits: Limits,
@@ -29,195 +28,145 @@ pub struct Decoder {
     _charge: Permit,
 }
 
-/// The space for the decoded lines of one header block, which the caller lends to
-/// [`Decoder::decode`].
+/// Where [`Decoder::decode`] puts the field lines of a block, in their order.
 ///
-/// [`new`](Self::new) charges and allocates it for the limits of a decoder. Between two blocks, a
-/// connection needs only its decoder. Thus a host can take lines from a pool for each block, and
-/// give them back while the connection is idle.
-pub struct Lines {
-    /// The room for the bytes of the lines, or for the bytes of one line on its way to the table.
-    pub(crate) out: Vec<u8>,
-    pub(crate) spans: Vec<Span>,
-    /// The capacity of `spans` that the charge pays for.
-    pub(crate) count: usize,
-    _charge: Permit,
+/// The decoder keeps no decoded line: the sink takes each name and each value before the next one
+/// decodes. A view of the dynamic table is valid only for its call, because a later line of the
+/// same block can change the table. A Huffman string decodes into the room of the sink, so its
+/// bytes are already in their place when the sink takes them.
+pub trait Sink {
+    /// The free room after the bytes of the sink, of at least `len` bytes: the decoder writes the
+    /// next Huffman string to its start. `None` when the memory for it is not available: the
+    /// decoder then gives the sink no more lines, and keeps its table in step.
+    fn room(&mut self, len: usize) -> Option<&mut [u8]>;
+
+    /// Takes the name of the next line.
+    fn name(&mut self, name: Text<'_>) -> Flow;
+
+    /// Takes the value of the line of the last name, with its mark (RFC 7541, section 6.2.3),
+    /// and ends the line.
+    fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow;
 }
 
-/// The lines of the block that a decode writes, and the work of the block.
-pub(crate) struct Buffer<'l> {
-    /// The room of the lines. Its first `len` bytes hold the lines of the block so far.
-    pub(crate) out: &'l mut [u8],
-    pub(crate) len: usize,
-    lines: &'l mut Vec<Span>,
-    /// The size of the decoded list so far (RFC 7541, section 4.1), while it is at most
-    /// `list_bytes`.
-    list: usize,
-    list_bytes: usize,
-    /// The work of the block so far, and its limit.
-    work: usize,
-    limit: usize,
-}
-
-/// Where one decoded line is: its name and its value, in 20 bytes.
+/// The bytes of a name or a value that a decode gives to a [`Sink`].
 #[derive(Clone, Copy)]
-pub(crate) struct Span {
-    pub(crate) name: Text,
-    pub(crate) value: Text,
-    pub(crate) never_indexed: bool,
+pub enum Text<'a> {
+    /// A view of a static table, of the block, or of the dynamic table, in two parts. The second
+    /// part is empty, except for an entry that wraps around the end of the table.
+    Bytes(&'a [u8], &'a [u8]),
+    /// The first bytes of the last room of the sink, where the decoder wrote a Huffman string:
+    /// their number.
+    Room(usize),
 }
 
-/// The bytes of a name or a value of a decoded line: `len` bytes at `at` in the bytes of the
-/// lines, or in [`TEXT`] when `at` has the bit [`IN_TEXT`]. So a static entry needs no copy.
-#[derive(Clone, Copy)]
-pub(crate) struct Text {
-    at: u32,
-    len: u32,
-}
-
-/// The bit of [`Text::at`] for a position in [`TEXT`]. The bytes of [`Lines`] are fewer.
-const IN_TEXT: u32 = 1 << 31;
-
-/// The names and the values of the static tables of HPACK and then of QPACK, one after another.
-static TEXT: [u8; TEXT_LEN] = text();
-
-const TEXT_LEN: usize = len(&STATIC) + len(&QPACK_STATIC);
-
-/// The name and the value of each entry of the static table of HPACK, in [`TEXT`].
-static HPACK_TEXTS: [(Text, Text); STATIC.len()] = texts(&STATIC, 0);
-
-/// The name and the value of each entry of the static table of QPACK, in [`TEXT`].
-pub(crate) static QPACK_TEXTS: [(Text, Text); QPACK_STATIC.len()] = texts(&QPACK_STATIC, len(&STATIC));
-
-/// The bytes of the names and the values of `table`.
-const fn len(table: &[(&[u8], &[u8])]) -> usize {
-    let (mut entry, mut len) = (0, 0);
-    while entry < table.len() {
-        len += table[entry].0.len() + table[entry].1.len();
-        entry += 1;
-    }
-    len
-}
-
-/// The texts of the entries of `table`, whose bytes start at `at` in [`TEXT`].
-const fn texts<const N: usize>(table: &[(&[u8], &[u8]); N], mut at: usize) -> [(Text, Text); N] {
-    let mut texts = [(Text { at: 0, len: 0 }, Text { at: 0, len: 0 }); N];
-    let mut entry = 0;
-    while entry < N {
-        let (name, value) = table[entry];
-        texts[entry] = (Text::fixed(at, name.len()), Text::fixed(at + name.len(), value.len()));
-        at += name.len() + value.len();
-        entry += 1;
-    }
-    texts
-}
-
-const fn text() -> [u8; TEXT_LEN] {
-    let mut text = [0; TEXT_LEN];
-    let mut at = 0;
-    let tables: [&[(&[u8], &[u8])]; 2] = [&STATIC, &QPACK_STATIC];
-    let mut table = 0;
-    while table < tables.len() {
-        let mut entry = 0;
-        while entry < tables[table].len() {
-            let (name, value) = tables[table][entry];
-            let (place, rest) = text.split_at_mut(at).1.split_at_mut(name.len());
-            place.copy_from_slice(name);
-            rest.split_at_mut(value.len()).0.copy_from_slice(value);
-            at += name.len() + value.len();
-            entry += 1;
-        }
-        table += 1;
-    }
-    text
-}
-
-impl Text {
-    /// `len` bytes at `at` in [`TEXT`].
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the assertion keeps each position in 31 bits"
-    )]
-    const fn fixed(at: usize, len: usize) -> Self {
-        assert!(at + len <= TEXT_LEN && TEXT_LEN < IN_TEXT as usize);
-        Self {
-            at: at as u32 | IN_TEXT,
-            len: len as u32,
+impl Text<'_> {
+    /// The number of bytes.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bytes(first, second) => first.len() + second.len(),
+            Self::Room(len) => *len,
         }
     }
 
-    /// `len` bytes at `at` in the bytes of the lines: [`Lines::with_room`] keeps them below
-    /// [`IN_TEXT`].
-    fn lines(at: usize, len: usize) -> Self {
-        let position = |at: usize| {
-            u32::try_from(at)
-                .ok()
-                .filter(|&at| at < IN_TEXT)
-                .expect("the lines have fewer bytes than IN_TEXT")
+    /// Whether the text has no byte.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let place = match self {
+            Self::Bytes(..) => "Bytes",
+            Self::Room(_) => "Room",
         };
-        Self {
-            at: position(at),
-            len: position(len),
-        }
-    }
-
-    pub(crate) fn len(self) -> usize {
-        self.len as usize
-    }
-
-    /// The first `at` bytes, and the bytes after them.
-    fn split(self, at: usize) -> (Self, Self) {
-        let at = u32::try_from(at)
-            .ok()
-            .filter(|&at| at <= self.len)
-            .expect("the split is in the text");
-        (
-            Self { at: self.at, len: at },
-            Self {
-                at: self.at + at,
-                len: self.len - at,
-            },
-        )
-    }
-
-    /// The bytes, in `bytes`, the bytes of the lines, or in [`TEXT`].
-    fn of(self, bytes: &[u8]) -> &[u8] {
-        let (bytes, at) = if self.at < IN_TEXT {
-            (bytes, self.at)
-        } else {
-            (&TEXT[..], self.at ^ IN_TEXT)
-        };
-        &bytes[at as usize..][..self.len as usize]
+        f.debug_struct(place).field("len", &self.len()).finish()
     }
 }
 
-/// The source of the bytes of a name or a value.
+/// What a [`Sink`] takes next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    /// The next name or value.
+    Next,
+    /// No more lines. The decoder keeps the dynamic table in step to the end of the block.
+    Stop,
+}
+
+/// The static tables, as statics: a view of an entry needs no copy of the table.
+static HPACK: [(&[u8], &[u8]); STATIC.len()] = STATIC;
+pub(crate) static QPACK: [(&[u8], &[u8]); QPACK_STATIC.len()] = QPACK_STATIC;
+
+/// The source of the bytes of a name or a value: a view, or a Huffman string of the block.
 #[derive(Clone, Copy)]
 pub(crate) enum Part<'a> {
-    /// A name or a value of a static table.
-    Static(Text),
-    /// Bytes in the block or the dynamic table.
+    /// A view of a static table, of the block, or of the dynamic table.
     Plain(Bytes<'a>),
     /// A Huffman string in the block.
     Huffman(&'a [u8]),
 }
 
-/// One line of a block, as its representation gives it (RFC 7541, section 6).
-pub(crate) struct Representation<'a> {
-    pub(crate) name: Part<'a>,
-    pub(crate) value: Part<'a>,
+/// The name of a literal line of HPACK: of a static entry, of a dynamic entry, or a string.
+#[derive(Clone, Copy)]
+enum Name<'b> {
+    Static(&'static [u8]),
+    /// The position of a dynamic entry, where 0 is the newest.
+    Entry(usize),
+    String(Part<'b>),
+}
+
+impl<'b> Name<'b> {
+    /// The source of the name, with the entries of `table`.
+    fn part<'t>(self, table: &'t Table) -> Result<Part<'t>, DecodeError>
+    where
+        'b: 't,
+    {
+        Ok(match self {
+            Self::Static(name) => Part::Plain(Bytes(name, &[])),
+            Self::Entry(position) => Part::Plain(table.get(position).ok_or(DecodeError::Malformed)?.0),
+            Self::String(part) => part,
+        })
+    }
+}
+
+/// One literal line of a block (RFC 7541, section 6.2).
+struct Literal<'b> {
+    name: Name<'b>,
+    value: Part<'b>,
     /// The line goes into the dynamic table.
-    pub(crate) insert: bool,
-    pub(crate) never_indexed: bool,
+    insert: bool,
+    never_indexed: bool,
+}
+
+/// The bytes that a Huffman string of an insertion writes into the free room of a table.
+pub(crate) struct Staged<'a> {
+    pub(crate) table: &'a mut Table,
+    pub(crate) len: usize,
+}
+
+impl Output for Staged<'_> {
+    fn filled(&self) -> usize {
+        self.len
+    }
+
+    fn add(&mut self, bytes: &[u8]) -> bool {
+        let at = self.len;
+        self.len += bytes.len();
+        // The end of a string past its room appends no byte, and needs no room.
+        bytes.is_empty() || self.table.stage(at, bytes)
+    }
 }
 
 impl Decoder {
-    /// Makes a decoder for `limits`. It charges its dynamic table of `table_bytes`, and the
-    /// positions of at most `table_bytes / 32` entries, to `budget` before it allocates. It
-    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay, or when
-    /// `table_bytes` is above `u32::MAX`. The maximum size of the table starts at `table_bytes`.
+    /// Makes a decoder for `limits`. It charges its dynamic table of `table_bytes`, the positions
+    /// of at most `table_bytes / 32` entries, and the room of one entry in progress, to `budget`
+    /// before it allocates. It refuses with [`Kind::Overload`], with no allocation, when the
+    /// budget cannot pay, or when `table_bytes` is above `u32::MAX`. The maximum size of the table
+    /// starts at `table_bytes`.
     pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
-        let memory = Table::memory(limits.table_bytes).ok_or(Error::new(Kind::Overload, "the decoder is too large"))?;
+        let memory = Table::memory(limits.table_bytes)
+            .and_then(|table| table.checked_add(limits.table_bytes))
+            .ok_or(Error::new(Kind::Overload, "the decoder is too large"))?;
         let charge = budget
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the decoder"))?;
@@ -243,35 +192,28 @@ impl Decoder {
     }
 
     /// Decodes one complete header block, the bytes of a HEADERS frame and its CONTINUATION
-    /// frames, into `lines`.
+    /// frames, and gives each line to `sink`, in order.
     ///
-    /// Gives the lines of the block, or an error. The block borrows `lines`. A block whose lines
-    /// are larger than `list_bytes` still changes the table as the encoder expects, and then gives
-    /// [`DecodeError::TooLarge`], so the next block decodes. After [`DecodeError::Malformed`] or
-    /// [`DecodeError::Overload`], the state of the table is not known, and the decoder gives the
-    /// same error for each later block. Lines that are smaller than the limits of the decoder
-    /// need give [`DecodeError::Misuse`], and the decoder does not change.
-    pub fn decode<'l>(&mut self, block: &[u8], lines: &'l mut Lines) -> Result<Block<'l>, DecodeError> {
+    /// A block whose lines are larger than `list_bytes` still changes the table as the encoder
+    /// expects, gives the sink no more lines, and then gives [`DecodeError::TooLarge`], so the
+    /// next block decodes. A sink that stops does the same, and the block gives `Ok`. After
+    /// [`DecodeError::Malformed`] or [`DecodeError::Overload`], the state of the table is not
+    /// known, and the decoder gives the same error for each later block.
+    pub fn decode(&mut self, block: &[u8], sink: &mut impl Sink) -> Result<(), DecodeError> {
         if let Some(error) = self.failed {
             return Err(error);
         }
-        if lines.out.len() < self.limits.list_bytes.max(self.limits.table_bytes)
-            || lines.count < self.limits.list_bytes / OVERHEAD
-        {
-            return Err(DecodeError::Misuse);
-        }
-        let mut buffer = lines.buffer(self.limits.list_bytes, self.limits.work);
+        let mut out = Out::new(sink, self.limits.list_bytes, self.limits.work);
         let result = if self.update && block.first().is_none_or(|&byte| byte & 0xe0 != 0x20) {
             Err(DecodeError::Malformed)
         } else {
-            run(&mut self.table, &mut buffer, self.limit, block)
+            run(&mut self.table, &mut out, self.limit, block)
         };
         // A block that decodes started with its size update. After any other result, the decoder
         // failed.
         self.update = false;
         match result {
-            Ok(()) => Ok(lines.block()),
-            Err(DecodeError::TooLarge) => Err(DecodeError::TooLarge),
+            Ok(()) | Err(DecodeError::TooLarge) => result,
             Err(error) => {
                 self.failed = Some(error);
                 Err(error)
@@ -280,10 +222,9 @@ impl Decoder {
     }
 }
 
-/// Decodes `block` with `table` into `buffer`, with size updates to at most `limit`.
-fn run(table: &mut Table, buffer: &mut Buffer, limit: usize, block: &[u8]) -> Result<(), DecodeError> {
-    buffer.charge(block.len())?;
-    let mut too_large = false;
+/// Decodes `block` with `table` into `out`, with size updates to at most `limit`.
+fn run<S: Sink>(table: &mut Table, out: &mut Out<'_, S>, limit: usize, block: &[u8]) -> Result<(), DecodeError> {
+    out.charge(block.len())?;
     let mut rest = block;
     let mut first = true;
     while let Some(&byte) = rest.first() {
@@ -301,66 +242,36 @@ fn run(table: &mut Table, buffer: &mut Buffer, limit: usize, block: &[u8]) -> Re
         }
         first = false;
         if byte >= 0x80 {
-            // An indexed line (RFC 7541, section 6.1): a static entry needs no copy, and the name
-            // and the value of a dynamic entry copy as one string.
+            // An indexed line (RFC 7541, section 6.1): a view of its entry.
             let (index, used) = integer::decode(rest, 7).ok_or(DecodeError::Malformed)?;
             rest = &rest[used..];
             let index = usize::try_from(index).map_err(|_| DecodeError::Malformed)?;
-            let texts = match index.checked_sub(1) {
-                Some(position) if position < STATIC.len() => Some(HPACK_TEXTS[position]),
+            match index.checked_sub(1) {
+                Some(position) if position < HPACK.len() => {
+                    let (name, value) = HPACK[position];
+                    out.views(Bytes(name, &[]), Bytes(value, &[]), false)?;
+                }
                 Some(position) => {
-                    let entry = table.line(position - STATIC.len()).ok_or(DecodeError::Malformed)?;
-                    if too_large {
-                        continue;
-                    }
-                    buffer.entry(entry)?
+                    let (name, value) = table.get(position - HPACK.len()).ok_or(DecodeError::Malformed)?;
+                    out.views(name, value, false)?;
                 }
                 None => return Err(DecodeError::Malformed),
-            };
-            too_large = too_large || !buffer.emit(texts, false);
+            }
             continue;
         }
-        let line = representation(table, &mut rest)?;
-        // After the list is too large, a line that does not go into the table needs no bytes.
-        // The decoder still checks its Huffman strings.
-        let room = if too_large && !line.insert {
-            0
-        } else {
-            buffer.out.len() - buffer.len
-        };
-        let mut texts = buffer.stage(&line, room)?;
-        if !too_large && !buffer.emit(texts, line.never_indexed) {
-            // The line for the table goes to the start of the buffer again.
-            too_large = true;
-            if line.insert {
-                texts = buffer.stage(&line, buffer.out.len())?;
-            }
-        }
+        let line = literal(table, &mut rest)?;
         if line.insert {
-            if let Some((name, value)) = texts {
-                buffer.charge(name.len() + value.len())?;
-                // The charge of the decoder pays for this room: only the allocator can refuse.
-                if !table.reserve(name.len() + value.len()) {
-                    return Err(DecodeError::Memory);
-                }
-                table.insert(name.of(buffer.out), value.of(buffer.out), Case::Same);
-            } else {
-                // The line is larger than the buffer, so it is larger than the table, and its
-                // insertion empties the table (RFC 7541, section 4.4).
-                table.clear();
-            }
-        }
-        if too_large {
-            buffer.len = 0;
+            insert(table, out, line)?;
+        } else {
+            out.literal(line.name.part(table)?, line.value, line.never_indexed)?;
         }
     }
-    if too_large { Err(DecodeError::TooLarge) } else { Ok(()) }
+    out.end()
 }
 
-/// Reads the representation of one literal line from the start of `rest`. An indexed line takes
-/// the path of [`run`].
+/// Reads one literal line from the start of `rest`. An indexed line takes the path of [`run`].
 #[inline(always)]
-fn representation<'r, 'b: 'r>(table: &'r Table, rest: &mut &'b [u8]) -> Result<Representation<'r>, DecodeError> {
+fn literal<'b>(table: &Table, rest: &mut &'b [u8]) -> Result<Literal<'b>, DecodeError> {
     let byte = rest.first().copied().ok_or(DecodeError::Malformed)?;
     let (prefix, insert, never_indexed) = match byte {
         0x40.. => (6, true, false),
@@ -369,12 +280,18 @@ fn representation<'r, 'b: 'r>(table: &'r Table, rest: &mut &'b [u8]) -> Result<R
     };
     let (index, used) = integer::decode(rest, prefix).ok_or(DecodeError::Malformed)?;
     *rest = &rest[used..];
-    let name = if index == 0 {
-        string(rest, 7).ok_or(DecodeError::Malformed)?
-    } else {
-        entry(table, index)?.0
+    // The name of index 0 is a string, and an index past the tables is malformed (RFC 7541,
+    // section 2.3.3).
+    let name = match usize::try_from(index)
+        .map_err(|_| DecodeError::Malformed)?
+        .checked_sub(1)
+    {
+        None => Name::String(string(rest, 7).ok_or(DecodeError::Malformed)?),
+        Some(position) if position < HPACK.len() => Name::Static(HPACK[position].0),
+        Some(position) if position - HPACK.len() < table.len() => Name::Entry(position - HPACK.len()),
+        Some(_) => return Err(DecodeError::Malformed),
     };
-    Ok(Representation {
+    Ok(Literal {
         name,
         value: string(rest, 7).ok_or(DecodeError::Malformed)?,
         insert,
@@ -382,28 +299,71 @@ fn representation<'r, 'b: 'r>(table: &'r Table, rest: &mut &'b [u8]) -> Result<R
     })
 }
 
-/// The name and the value at `index` in the static table and then in the dynamic table (RFC
-/// 7541, section 2.3.3). Index 0 and an index past the tables are malformed.
-#[inline(always)]
-fn entry(table: &Table, index: u64) -> Result<(Part<'_>, Part<'_>), DecodeError> {
-    let index = usize::try_from(index).map_err(|_| DecodeError::Malformed)?;
-    match index.checked_sub(1) {
-        Some(position) if position < STATIC.len() => {
-            let (name, value) = HPACK_TEXTS[position];
-            Ok((Part::Static(name), Part::Static(value)))
+/// Takes a literal line with incremental indexing (RFC 7541, section 6.2.1). Its name and its
+/// value go into the free room of the table, which makes them its newest entry with no copy, and
+/// the sink takes a view of the entry. An entry larger than the maximum size empties the table
+/// after the sink took the line (section 4.4).
+fn insert<S: Sink>(table: &mut Table, out: &mut Out<'_, S>, line: Literal<'_>) -> Result<(), DecodeError> {
+    let room = table.max().saturating_sub(OVERHEAD);
+    let name = match line.name {
+        Name::Static(name) => stage(table, Part::Plain(Bytes(name, &[])), 0, room)?,
+        Name::Entry(position) => {
+            let len = table.get(position).ok_or(DecodeError::Malformed)?.0.len();
+            if len <= room && !table.stage_entry(position, len) {
+                return Err(DecodeError::Memory);
+            }
+            len
         }
-        Some(position) => table
-            .get(position - STATIC.len())
-            .map(|(name, value)| (Part::Plain(name), Part::Plain(value)))
-            .ok_or(DecodeError::Malformed),
-        None => Err(DecodeError::Malformed),
+        Name::String(part) => stage(table, part, 0, room)?,
+    };
+    let value = stage(table, line.value, name, room)?;
+    if name.saturating_add(value) > room {
+        // The entry is larger than the table: the line goes to the sink as a line that does not
+        // go into the table, and then its insertion empties the table.
+        out.literal(line.name.part(table)?, line.value, line.never_indexed)?;
+        table.clear();
+        return Ok(());
+    }
+    out.charge(name + value)?;
+    // The charge of the decoder pays for this room: only the allocator can refuse.
+    if !table.adopt(name, value) {
+        return Err(DecodeError::Memory);
+    }
+    let (name, value) = table.get(0).ok_or(DecodeError::Memory)?;
+    out.views(name, value, line.never_indexed)
+}
+
+/// Writes `part` into the free room of `table`, `at` bytes after the entries, while the entry
+/// holds at most `room` bytes, and gives its length. A Huffman string gives its whole length,
+/// also past `room`, after the check of each of its codes.
+fn stage(table: &mut Table, part: Part<'_>, at: usize, room: usize) -> Result<usize, DecodeError> {
+    match part {
+        Part::Plain(bytes) => {
+            let len = bytes.len();
+            if at + len <= room
+                && !(table.stage(at, bytes.0) && (bytes.1.is_empty() || table.stage(at + bytes.0.len(), bytes.1)))
+            {
+                return Err(DecodeError::Memory);
+            }
+            Ok(len)
+        }
+        Part::Huffman(code) => {
+            let mut staged = Staged { table, len: at };
+            let len = Partial::default()
+                .decode(code, &mut staged, room, true)
+                .map_err(|refused| match refused {
+                    huffman::Refused::Invalid => DecodeError::Malformed,
+                    huffman::Refused::Memory => DecodeError::Memory,
+                })?;
+            Ok(len)
+        }
     }
 }
 
 /// Reads one string literal (RFC 7541, section 5.2) from the start of `rest`: the Huffman bit,
 /// a length with a prefix of `prefix` bits, and the bytes. QPACK also starts strings in the
 /// middle of a byte (RFC 9204, section 4.1.2). Gives `None` for a length past the end of `rest`,
-/// before any copy.
+/// before any work.
 pub(crate) fn string<'a>(rest: &mut &'a [u8], prefix: u32) -> Option<Part<'a>> {
     let huffman = rest.first().is_some_and(|&byte| byte & (1 << prefix) != 0);
     let (len, used) = integer::decode(rest, prefix)?;
@@ -417,50 +377,29 @@ pub(crate) fn string<'a>(rest: &mut &'a [u8], prefix: u32) -> Option<Part<'a>> {
     })
 }
 
-impl Lines {
-    /// Makes the lines for a decoder with `limits`: a buffer of `list_bytes` or `table_bytes`,
-    /// whichever is larger, and the positions of at most `list_bytes / 32` lines. It charges them
-    /// to `budget` before it allocates, and refuses with [`Kind::Overload`], with no allocation,
-    /// when the budget cannot pay or the buffer is 2 GiB or more.
-    pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
-        Self::with_room(
-            limits.list_bytes.max(limits.table_bytes),
-            limits.list_bytes / OVERHEAD,
-            budget,
-        )
-    }
+/// The lines of one block on their way to a sink, with the list and the work of the block.
+pub(crate) struct Out<'s, S> {
+    sink: &'s mut S,
+    /// The sink takes lines: the list fits, and the sink did not stop.
+    give: bool,
+    /// The list passed `list_bytes`.
+    too_large: bool,
+    /// The size of the decoded list so far (RFC 7541, section 4.1), and its limit.
+    list: usize,
+    list_bytes: usize,
+    /// The work of the block so far, and its limit.
+    work: usize,
+    limit: usize,
+}
 
-    /// Makes lines with a buffer of `room` bytes and the positions of `count` lines, charged to
-    /// `budget`. QPACK sizes its lines with it. A buffer of 2 GiB or more is too large.
-    pub(crate) fn with_room(room: usize, count: usize, budget: &Budget) -> Result<Self, Error> {
-        let memory = count
-            .checked_mul(size_of::<Span>())
-            .and_then(|spans| spans.checked_add(room))
-            .filter(|_| room < IN_TEXT as usize)
-            .ok_or(Error::new(Kind::Overload, "the lines are too large"))?;
-        let charge = budget
-            .reserve(memory as u64)
-            .map_err(|_| Error::new(Kind::Overload, "the budget refused the lines"))?;
-        let unavailable = Error::new(Kind::Overload, "the memory for the lines is not available");
-        let out = zeros(room).ok_or(unavailable)?;
-        let mut spans = Vec::new();
-        spans.try_reserve_exact(count).map_err(|_| unavailable)?;
-        Ok(Self {
-            out,
-            spans,
-            count,
-            _charge: charge,
-        })
-    }
-
-    /// The empty lines of the next block, whose list is at most `list_bytes`, with a work limit
-    /// of `limit`.
-    pub(crate) fn buffer(&mut self, list_bytes: usize, limit: usize) -> Buffer<'_> {
-        self.spans.clear();
-        Buffer {
-            out: &mut self.out,
-            len: 0,
-            lines: &mut self.spans,
+impl<'s, S: Sink> Out<'s, S> {
+    /// The lines of a block for `sink`, whose list is at most `list_bytes`, with a work limit of
+    /// `limit`.
+    pub(crate) fn new(sink: &'s mut S, list_bytes: usize, limit: usize) -> Self {
+        Self {
+            sink,
+            give: true,
+            too_large: false,
             list: 0,
             list_bytes,
             work: 0,
@@ -468,110 +407,13 @@ impl Lines {
         }
     }
 
-    /// The lines that the last decode wrote.
-    pub(crate) fn block(&self) -> Block<'_> {
-        Block {
-            bytes: &self.out,
-            lines: &self.spans,
+    /// The end of the block: [`DecodeError::TooLarge`] after a list that passed its limit.
+    pub(crate) fn end(&self) -> Result<(), DecodeError> {
+        if self.too_large {
+            Err(DecodeError::TooLarge)
+        } else {
+            Ok(())
         }
-    }
-}
-
-impl fmt::Debug for Lines {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Lines")
-            .field("room", &self.out.len())
-            .field("count", &self.count)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Buffer<'_> {
-    /// Copies the name and then the value of `line` after the `len` bytes of the lines, in at
-    /// most `room` bytes. Gives their texts when both fit. A part that does not fit leaves no
-    /// byte.
-    #[inline(always)]
-    pub(crate) fn stage(
-        &mut self,
-        line: &Representation<'_>,
-        room: usize,
-    ) -> Result<Option<(Text, Text)>, DecodeError> {
-        let end = self.len + room;
-        let name = self.copy(line.name, end)?;
-        let value = self.copy(line.value, end)?;
-        Ok(name.zip(value))
-    }
-
-    /// Copies the name and the value of a dynamic entry, its bytes and the length of its name, as
-    /// one string. Gives their texts when they fit.
-    #[inline(always)]
-    pub(crate) fn entry(&mut self, (bytes, name): (Bytes<'_>, usize)) -> Result<Option<(Text, Text)>, DecodeError> {
-        Ok(self
-            .copy(Part::Plain(bytes), self.out.len())?
-            .map(|text| text.split(name)))
-    }
-
-    /// Puts out the line of `texts` while the list stays at most `list_bytes`, and gives `true`.
-    /// Else it empties the lines and gives `false`: the list is too large. A line with no texts
-    /// did not fit in the free bytes, so it is too large too, because the room is at least
-    /// `list_bytes`.
-    #[inline(always)]
-    pub(crate) fn emit(&mut self, texts: Option<(Text, Text)>, never_indexed: bool) -> bool {
-        let sum = texts
-            .and_then(|(name, value)| self.list.checked_add(name.len() + value.len() + OVERHEAD))
-            .filter(|&sum| sum <= self.list_bytes);
-        if let (Some(sum), Some((name, value))) = (sum, texts) {
-            self.list = sum;
-            self.lines.push(Span {
-                name,
-                value,
-                never_indexed,
-            });
-            return true;
-        }
-        self.len = 0;
-        self.lines.clear();
-        false
-    }
-
-    /// Copies `part` after the `len` bytes of the lines while they hold at most `end` bytes.
-    /// Gives its text when it fits.
-    #[inline(always)]
-    fn copy(&mut self, part: Part<'_>, end: usize) -> Result<Option<Text>, DecodeError> {
-        let start = self.len;
-        let room = end.saturating_sub(start);
-        let len = match part {
-            Part::Static(text) => return Ok(Some(text)),
-            Part::Plain(bytes) => {
-                if bytes.len() > room {
-                    return Ok(None);
-                }
-                self.charge(bytes.len())?;
-                let (front, back) = self.out[start..start + bytes.len()].split_at_mut(bytes.0.len());
-                put(front, bytes.0);
-                put(back, bytes.1);
-                bytes.len()
-            }
-            Part::Huffman(code) => {
-                // The decoded bytes stop at the work limit, so no copy passes it.
-                let limit = room.min(self.limit - self.work);
-                let len =
-                    huffman::decode(code, &mut self.out[start..start + limit]).map_err(|refused| match refused {
-                        huffman::Refused::Invalid => DecodeError::Malformed,
-                        huffman::Refused::Memory => DecodeError::Memory,
-                    })?;
-                self.work += len.min(limit);
-                if len > room {
-                    return Ok(None);
-                }
-                if len > limit {
-                    return Err(DecodeError::Overload);
-                }
-                len
-            }
-        };
-        self.len += len;
-        Ok(Some(Text::lines(start, len)))
     }
 
     /// Charges `bytes` of work, or refuses before the work.
@@ -584,6 +426,112 @@ impl Buffer<'_> {
             .ok_or(DecodeError::Overload)?;
         Ok(())
     }
+
+    /// The bytes that the rest of a line can have after `before` bytes, while the sink takes
+    /// lines. A line past the list ends them: the list is too large.
+    #[inline(always)]
+    fn left(&mut self, before: usize) -> Option<usize> {
+        if !self.give {
+            return None;
+        }
+        let left = self
+            .list_bytes
+            .checked_sub(self.list)
+            .and_then(|left| left.checked_sub(OVERHEAD + before));
+        if left.is_none() {
+            (self.too_large, self.give) = (true, false);
+        }
+        left
+    }
+
+    /// Gives the line of the views `name` and `value` to the sink.
+    #[inline(always)]
+    pub(crate) fn views(&mut self, name: Bytes<'_>, value: Bytes<'_>, never_indexed: bool) -> Result<(), DecodeError> {
+        let len = name.len() + value.len();
+        match self.left(0) {
+            Some(left) if len <= left => {}
+            Some(_) => (self.too_large, self.give) = (true, false),
+            None => {}
+        }
+        if !self.give {
+            return Ok(());
+        }
+        self.charge(len)?;
+        self.list += len + OVERHEAD;
+        self.give = self.sink.name(Text::Bytes(name.0, name.1)) == Flow::Next
+            && self.sink.value(Text::Bytes(value.0, value.1), never_indexed) == Flow::Next;
+        Ok(())
+    }
+
+    /// Gives a literal line to the sink: each Huffman string decodes into the room of the sink.
+    /// After the sink stopped or the list passed its limit, it still checks each Huffman string.
+    #[inline(always)]
+    pub(crate) fn literal(&mut self, name: Part<'_>, value: Part<'_>, never_indexed: bool) -> Result<(), DecodeError> {
+        let Some(name) = self.text(name, 0)? else {
+            return check(value);
+        };
+        let before = name.len();
+        if self.sink.name(name) == Flow::Stop {
+            self.give = false;
+            return check(value);
+        }
+        let Some(value) = self.text(value, before)? else {
+            return Ok(());
+        };
+        self.list += before + value.len() + OVERHEAD;
+        self.give = self.sink.value(value, never_indexed) == Flow::Next;
+        Ok(())
+    }
+
+    /// The text of `part` for the sink, after `before` bytes of its line: a view, or a Huffman
+    /// string that decodes into the room of the sink. Gives `None`, after the check of a Huffman
+    /// string, when the sink takes no more lines.
+    #[inline(always)]
+    fn text<'p>(&mut self, part: Part<'p>, before: usize) -> Result<Option<Text<'p>>, DecodeError> {
+        let Some(left) = self.left(before) else {
+            return check(part).map(|()| None);
+        };
+        match part {
+            Part::Plain(bytes) if bytes.len() > left => {
+                (self.too_large, self.give) = (true, false);
+                Ok(None)
+            }
+            Part::Plain(bytes) => {
+                self.charge(bytes.len())?;
+                Ok(Some(Text::Bytes(bytes.0, bytes.1)))
+            }
+            Part::Huffman(code) => {
+                // The decoded bytes stop at the list and at the work limit, so no write passes
+                // either, and a code of 5 bits is the shortest.
+                let work = self.limit - self.work;
+                let room = left.min(work).min(code.len().saturating_mul(8) / 5);
+                let Some(out) = self.sink.room(room) else {
+                    self.give = false;
+                    return check(part).map(|()| None);
+                };
+                let len = huffman::decode(code, &mut out[..room]).map_err(|_| DecodeError::Malformed)?;
+                if len > left {
+                    (self.too_large, self.give) = (true, false);
+                    return Ok(None);
+                }
+                if len > work {
+                    return Err(DecodeError::Overload);
+                }
+                self.work += len;
+                Ok(Some(Text::Room(len)))
+            }
+        }
+    }
+}
+
+/// Checks the codes of `part` when it is a Huffman string that no sink takes.
+fn check(part: Part<'_>) -> Result<(), DecodeError> {
+    match part {
+        Part::Plain(_) => Ok(()),
+        Part::Huffman(code) => huffman::decode(code, &mut [])
+            .map(drop)
+            .map_err(|_| DecodeError::Malformed),
+    }
 }
 
 impl fmt::Debug for Decoder {
@@ -593,44 +541,6 @@ impl fmt::Debug for Decoder {
             .field("limit", &self.limit)
             .field("entries", &self.table.len())
             .field("failed", &self.failed)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The decoded field lines of one header block, in their order. They borrow the [`Lines`] that
-/// the decode wrote.
-#[derive(Clone, Copy)]
-pub struct Block<'a> {
-    bytes: &'a [u8],
-    lines: &'a [Span],
-}
-
-impl<'a> Block<'a> {
-    /// The number of lines.
-    pub fn len(&self) -> usize {
-        self.lines.len()
-    }
-
-    /// Whether the block has no line.
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
-    }
-
-    /// The lines, in their order.
-    pub fn lines(&self) -> impl ExactSizeIterator<Item = FieldLine<'a>> + Clone + 'a {
-        let bytes = self.bytes;
-        self.lines.iter().map(move |span| FieldLine {
-            name: span.name.of(bytes),
-            value: span.value.of(bytes),
-            never_indexed: span.never_indexed,
-        })
-    }
-}
-
-impl fmt::Debug for Block<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Block")
-            .field("lines", &self.lines.len())
             .finish_non_exhaustive()
     }
 }

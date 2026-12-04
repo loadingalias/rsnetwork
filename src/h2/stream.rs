@@ -438,14 +438,14 @@ impl Streams {
         &mut self,
         id: u32,
         end_stream: bool,
-        (first, priority): (Option<FieldLine<'_>>, Priority),
+        (interim, priority): (bool, Priority),
         acknowledged: bool,
     ) -> Result<Section, Fault> {
         let Some(index) = self.find(id) else {
             return self.open_remote(id, end_stream, priority, acknowledged);
         };
         let stream = &mut self.table[index];
-        let interim = stream.receiving == Part::Head && interim(first);
+        let interim = stream.receiving == Part::Head && interim;
         let (section, next) = match stream.receiving {
             // Section 5.1: half-closed (remote).
             Part::Done => (Section::Reset(ErrorCode::STREAM_CLOSED), None),
@@ -466,6 +466,19 @@ impl Streams {
             None => self.hold(index, Closed::Ours),
         }
         Ok(section)
+    }
+
+    /// The section that a header block on stream `id` can give, before its decode: `Head`,
+    /// `Trailers`, or `Discard` when no section of the block can go up, as [`headers`](Self::headers)
+    /// finds after it. Then the block only keeps the HPACK state, and needs no head.
+    pub(super) fn expects(&self, id: u32, end_stream: bool) -> Section {
+        match self.find(id).map(|index| self.table[index].receiving) {
+            Some(Part::Head) => Section::Head,
+            Some(Part::Body) if end_stream => Section::Trailers,
+            Some(_) => Section::Discard,
+            None if self.idle(id) => Section::Head,
+            None => Section::Discard,
+        }
     }
 
     /// Whether a HEADERS frame on stream `id` opens a new stream of the peer that must wait for

@@ -5,7 +5,7 @@ use criterion::{Criterion, Throughput};
 use rstypes::buffer::WriteLoan;
 
 use super::{budget, records};
-use crate::hpack::{self, Block, FieldLine, huffman};
+use crate::hpack::{self, FieldLine, Flow, Sink, Text, huffman};
 use crate::qpack;
 
 const REQUESTS: usize = 256;
@@ -36,11 +36,76 @@ fn fields(records: &[Vec<u8>]) -> Vec<Vec<FieldLine<'_>>> {
     requests
 }
 
-fn check(block: Block<'_>, fields: &[FieldLine<'_>]) {
+/// The lines of one block, each name and value copied, for the checks.
+#[derive(Default)]
+struct Collect {
+    lines: Vec<(Vec<u8>, Vec<u8>)>,
+    name: Vec<u8>,
+    room: Vec<u8>,
+}
+
+impl Collect {
+    fn text(&self, text: Text<'_>) -> Vec<u8> {
+        match text {
+            Text::Bytes(first, second) => [first, second].concat(),
+            Text::Room(len) => self.room[..len].to_vec(),
+        }
+    }
+}
+
+impl Sink for Collect {
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.room.resize(len, 0);
+        Some(&mut self.room)
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        self.name = self.text(name);
+        Flow::Next
+    }
+
+    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+        let value = self.text(value);
+        self.lines.push((core::mem::take(&mut self.name), value));
+        Flow::Next
+    }
+}
+
+/// A sink that takes the view of each name and value and copies no byte: the work of the decoder
+/// alone, as the decoders of the rivals give their lines.
+struct Views {
+    room: Vec<u8>,
+}
+
+impl Sink for Views {
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.room.get_mut(..len)
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        black_box(name);
+        Flow::Next
+    }
+
+    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+        black_box(value);
+        Flow::Next
+    }
+}
+
+fn views() -> Views {
+    Views { room: vec![0; LIST] }
+}
+
+/// Checks that `decode` gives the lines of `fields`.
+fn check(decode: impl FnOnce(&mut Collect), fields: &[FieldLine<'_>]) {
+    let mut lines = Collect::default();
+    decode(&mut lines);
     assert!(
-        block
-            .lines()
-            .map(|f| (f.name, f.value))
+        lines
+            .lines
+            .iter()
+            .map(|(name, value)| (&name[..], &value[..]))
             .eq(fields.iter().map(|f| (f.name, f.value)))
     );
 }
@@ -61,22 +126,23 @@ fn hpack(c: &mut Criterion, name: &str, requests: &[Vec<FieldLine<'_>>]) {
     let budget = budget();
     let decoder = || hpack::Decoder::new(HPACK, &budget).unwrap();
     let encoder = || hpack::Encoder::new(TABLE, &budget).unwrap();
-    let mut lines = hpack::Lines::new(HPACK, &budget).unwrap();
     let (mut peer, mut local, mut send) = (decoder(), decoder(), encoder());
     let mut out = output();
     for (input, fields) in encoded.iter().zip(requests) {
-        check(peer.decode(input, &mut lines).unwrap(), fields);
+        check(|lines| peer.decode(input, lines).unwrap(), fields);
         send.encode(fields.iter().copied(), &mut out).unwrap();
-        check(local.decode(out.filled(), &mut lines).unwrap(), fields);
+        check(|lines| local.decode(out.filled(), lines).unwrap(), fields);
         out = reuse(out);
     }
+    let mut lines = views();
     let mut group = c.benchmark_group("hpack");
     group.throughput(Throughput::Elements(REQUESTS as u64));
     group.bench_function(format!("decode_{name}"), |b| {
         b.iter(|| {
             let mut decoder = decoder();
             for block in black_box(&encoded) {
-                black_box(decoder.decode(block, &mut lines).unwrap());
+                let _: () = decoder.decode(block, &mut lines).unwrap();
+                black_box(());
             }
         })
     });
@@ -124,7 +190,6 @@ fn qpack(c: &mut Criterion, name: &str, requests: &[Vec<FieldLine<'_>>], table: 
             .unwrap();
         encoder
     };
-    let mut lines = qpack::Lines::new(limits, &budget).unwrap();
     let (mut peer, mut local, mut send) = (decoder(), decoder(), encoder());
     let mut feedback = Vec::new();
     let (mut response, mut control, mut section) = (output(), output(), output());
@@ -132,7 +197,10 @@ fn qpack(c: &mut Criterion, name: &str, requests: &[Vec<FieldLine<'_>>], table: 
     for (i, ([instructions, encoded], fields)) in pairs.iter().zip(requests).enumerate() {
         let stream = i as u64 * 4;
         assert_eq!(peer.receive(instructions, &mut response).unwrap(), instructions.len());
-        check(peer.decode(stream, encoded, &mut lines, &mut response).unwrap(), fields);
+        check(
+            |lines| peer.decode(stream, encoded, lines, &mut response).unwrap(),
+            fields,
+        );
         response = reuse(response);
         let prefix = send
             .encode(stream, fields.iter().copied(), &mut section, &mut control)
@@ -145,13 +213,14 @@ fn qpack(c: &mut Criterion, name: &str, requests: &[Vec<FieldLine<'_>>], table: 
             control.filled().len()
         );
         check(
-            local.decode(stream, &prefixed, &mut lines, &mut response).unwrap(),
+            |lines| local.decode(stream, &prefixed, lines, &mut response).unwrap(),
             fields,
         );
         send.receive(response.filled()).unwrap();
         feedback.push(response.filled().to_vec());
         (response, section, control) = (reuse(response), reuse(section), reuse(control));
     }
+    let mut lines = views();
     let mut group = c.benchmark_group("qpack");
     group.throughput(Throughput::Elements(REQUESTS as u64));
     group.bench_function(format!("decode_{mode}_{name}"), |b| {
@@ -162,11 +231,10 @@ fn qpack(c: &mut Criterion, name: &str, requests: &[Vec<FieldLine<'_>>], table: 
                 if !instructions.is_empty() {
                     black_box(decoder.receive(instructions, &mut response).unwrap());
                 }
-                black_box(
-                    decoder
-                        .decode(i as u64 * 4, section, &mut lines, &mut response)
-                        .unwrap(),
-                );
+                let _: () = decoder
+                    .decode(i as u64 * 4, section, &mut lines, &mut response)
+                    .unwrap();
+                black_box(());
                 response = reuse(response);
             }
         })
@@ -211,7 +279,8 @@ fn qpack(c: &mut Criterion, name: &str, requests: &[Vec<FieldLine<'_>>], table: 
             ));
             assert_eq!(decoder.receive(&instructions, &mut out).unwrap(), instructions.len());
             assert_eq!(decoder.unblocked(), Some(stream));
-            black_box(decoder.decode(stream, section, &mut lines, &mut out).unwrap());
+            decoder.decode(stream, section, &mut lines, &mut out).unwrap();
+            black_box(());
         };
         delayed();
         group.throughput(Throughput::Elements(1));

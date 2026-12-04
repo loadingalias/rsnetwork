@@ -12,21 +12,56 @@ need HPACK alone.
 ## Example
 
 The code runs in a function that returns `Result<(), Box<dyn std::error::Error>>`. The module
-documentation of `rsnetwork::hpack` runs the same example as a test.
+documentation of `rsnetwork::hpack` runs the same example as a test. The sink `Collect` copies
+each line for the example. The HTTP/2 engine has a sink of its own: the head of the message.
 
 ```rust
 use core::num::NonZeroU64;
 
 use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::hpack::{Decoder, Encoder, FieldLine, Limits, Lines};
+use rsnetwork::hpack::{Decoder, Encoder, FieldLine, Flow, Limits, Sink, Text};
+
+/// The lines of a block, each name and value copied into one `Vec`.
+#[derive(Default)]
+struct Collect {
+    bytes: Vec<u8>,
+    room: Vec<u8>,
+    name: Vec<u8>,
+    lines: Vec<(Vec<u8>, Vec<u8>, bool)>,
+}
+
+impl Collect {
+    fn take(&mut self, text: Text<'_>) -> Vec<u8> {
+        match text {
+            Text::Bytes(first, second) => [first, second].concat(),
+            Text::Room(len) => self.room[..len].to_vec(),
+        }
+    }
+}
+
+impl Sink for Collect {
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.room.resize(len, 0);
+        Some(&mut self.room)
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        self.name = self.take(name);
+        Flow::Next
+    }
+
+    fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
+        let value = self.take(value);
+        self.lines.push((core::mem::take(&mut self.name), value, never_indexed));
+        Flow::Next
+    }
+}
 
 let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 let mut encoder = Encoder::new(4096, &budget)?;
 let limits = Limits { table_bytes: 4096, list_bytes: 16 * 1024, work: 64 * 1024 };
 let mut decoder = Decoder::new(limits, &budget)?;
-// The space for the decoded lines of one block, which a host can take from a pool for each block.
-let mut lines = Lines::new(limits, &budget)?;
 
 let line = |name, value| FieldLine { name, value, never_indexed: false };
 let request = [
@@ -37,11 +72,11 @@ let request = [
 let mut out = WriteLoan::new(Backing::from(Vec::with_capacity(256)));
 encoder.encode(request.iter().copied(), &mut out)?;
 
-let block = decoder.decode(out.filled(), &mut lines)?;
-let decoded: Vec<_> = block.lines().map(|line| (line.name, line.value, line.never_indexed)).collect();
-assert_eq!(decoded[1], (&b":path"[..], &b"/notes"[..], false));
+let mut lines = Collect::default();
+decoder.decode(out.filled(), &mut lines)?;
+assert_eq!(lines.lines[1], (b":path".to_vec(), b"/notes".to_vec(), false));
 // The rule sent the credential as never indexed, and the decoder keeps the mark.
-assert_eq!(decoded[2], (&b"authorization"[..], &b"Bearer mF_9.B5f-4.1JqM"[..], true));
+assert_eq!(lines.lines[2], (b"authorization".to_vec(), b"Bearer mF_9.B5f-4.1JqM".to_vec(), true));
 ```
 
 ## Encode a header block
@@ -83,37 +118,49 @@ HTTP/2 client and server refuse an uppercase name in a received section.
 ## Decode a header block
 
 1. Make one decoder for each connection with `Decoder::new(limits, &budget)`.
-2. Make the space for the decoded lines with `Lines::new(limits, &budget)`, with the limits of the
-   decoder. One `Lines` serves one decode at a time. Keep one for each connection, or take one from
-   a pool for each block and give it back after you read the lines.
+2. Implement `Sink` on the place where the lines go, for example the head of a message. The decoder
+   calls `name` and then `value` for each line, in order, and `room` before a Huffman string.
 3. Join the payloads of a HEADERS frame and its CONTINUATION frames into one block.
-4. Call `decoder.decode(&block, &mut lines)`. On success, `block.lines()` gives the field lines in
-   their order.
+4. Call `decoder.decode(&block, &mut sink)`.
 5. When the peer acknowledges a new `SETTINGS_HEADER_TABLE_SIZE`, give it to
    `Decoder::set_limit(limit)`, at most `table_bytes`. The HTTP/2 engine calls it for
    you. A later size update above it is malformed.
    When the table is larger than the new limit, the next block must start with a size update to at
    most the limit (RFC 9113, section 4.3.1), or it is malformed.
 
-The block borrows the `Lines`. Copy each value that you keep before the next decode into them. A line has the
-`never_indexed` mark when the peer sent it as a literal that is never indexed. HPACK carries any
-bytes, so check the names and the values of a block for HTTP/2 after the decode.
+The decoder keeps no decoded line. Each name and value is a `Text`:
+
+- `Text::Bytes(first, second)` is a view of a static table, of the block, or of the dynamic table.
+  The second part is empty, except for an entry that wraps around the end of the table. A view of
+  the dynamic table is valid only for its call, because a later line of the block can change the
+  table: copy what you keep in the call.
+- `Text::Room(len)` is a Huffman string of `len` bytes, which the decoder wrote at the start of the
+  last room of the sink. So a sink that gives the free end of its own buffer as the room gets each
+  string in its place, with no copy.
+
+`value` gets the `never_indexed` mark when the peer sent the line as a literal that is never
+indexed. A sink that gives `Flow::Stop` takes no more lines, and `room` that gives `None` does the
+same: the decoder still decodes the block to its end, so the table stays in step. HPACK carries any
+bytes, so check the names and the values for HTTP/2 in the sink. The HTTP/2 engine does: its event
+gives the checked head.
 
 ## Limits
 
-`hpack::Limits` sets the limits of a decoder. `Decoder::new` and `Lines::new` charge their largest
-memory to your budget when you make them. So no charge can fail later, also after a peer changed
+`hpack::Limits` sets the limits of a decoder. `Decoder::new` charges its largest memory to your
+budget when you make it. So no charge can fail later, also after a peer changed
 the table. The dynamic table allocates only as it fills, from that charge: its bytes and its entry
 positions grow in quarter steps, at most to the room of the maximum size. Each growth takes the
 least size of 1, 1.25, 1.5, or 1.75 times a power of two that holds the need, so at most a quarter
-of that memory is free. Only a valid insertion grows the table. Between blocks, a connection needs only its decoder, so an idle connection holds only
-the entries of its dynamic table there.
+of that memory is free. Only a valid insertion grows the table. An insertion writes its entry into
+the free room of the table before it evicts the oldest entries, so the bytes of each live entry stay
+until the entry is complete: the room can grow to twice `table_bytes`. A connection keeps no
+decoded line, so an idle connection holds only the entries of its dynamic table.
 
 | Limit | Bounds | Memory that it sets |
 | --- | --- | --- |
-| `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes`, and 12 bytes for the position of each of at most `table_bytes / 32` entries |
-| `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | `Lines::new` charges the larger of `list_bytes` and `table_bytes`, and 20 bytes for the position of each of at most `list_bytes / 32` lines. A line on its way to the dynamic table also uses this space, so it has at least `table_bytes`. A space of 2 GiB or more refuses with `Kind::Overload` |
-| `work` | The work of one block: its bytes, and each byte that the decoder copies to the decoded lines and to the dynamic table. A name or a value of the static table goes out with no copy, so it adds no work | None. The decoder checks the work before each copy |
+| `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges two times `table_bytes`, the table and the room of one entry in progress, and 12 bytes for the position of each of at most `table_bytes / 32` entries |
+| `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | None in the decoder. A Huffman string decodes into at most the rest of the list in the room of the sink. The head of an HTTP/2 message charges `list_bytes` while it decodes, and keeps the charge of its bytes |
+| `work` | The work of one block: its bytes, each byte that the decoder gives to the sink, and each byte that it writes into the dynamic table | None. The decoder checks the work before each write |
 
 A block of lines that fit in `list_bytes` costs at most its own bytes and two times `list_bytes`.
 Set `work` to at least that sum for your largest block. The work limit stops a block that copies a
@@ -127,8 +174,8 @@ for the literals that it keeps while the table has no room, and 2,048 bytes more
 `table_bytes` is below 2,048. The table and its index grow as the encoder inserts entries: the
 table in the same quarter steps, and the index to the least power of two of slots that holds the
 entry positions. A table with no room holds no bytes. A `table_bytes` of 2,097,120 or more refuses
-with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or
-`Lines::new` with `Kind::Overload`, and nothing is allocated.
+with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new` or `Decoder::new` with
+`Kind::Overload`, and nothing is allocated.
 
 The kept literals take their memory, 2,368 bytes, at the first line that the encoder keeps while
 its table has no room. They hold it only while the connection is in use:
@@ -144,14 +191,13 @@ its table has no room. They hold it only while the connection is in use:
 
 `decode` refuses a block with a `DecodeError`. Only a valid insertion can grow the table, so the
 line that breaks a block allocates nothing. A string or an integer that goes past the end of the
-block refuses before the decoder copies it.
+block refuses before the decoder writes it.
 
 | `DecodeError` | Cause | What to do |
 | --- | --- | --- |
 | `TooLarge` | The decoded lines are larger than `list_bytes` | Refuse the stream, for example with a 431 response (RFC 9113, section 10.5.1). The block still changed the dynamic table as the encoder expects, so the connection continues, and the next block decodes |
 | `Malformed` | The block breaks RFC 7541: a bad index, a string or an integer past the end of the block, an EOS symbol or bad padding in a Huffman string, a size update after a line or above the limit, or no size update at the start of the block after `set_limit` lowered the limit below the table | End the connection with `COMPRESSION_ERROR` |
 | `Overload` | The block needs more work than `work` | End the connection: the table cannot stay in step with the encoder |
-| `Misuse` | The `Lines` are smaller than the limits of the decoder need | Make the lines with `Lines::new` and the limits of the decoder. The decoder did not change, so decode the block again |
 | `Memory` | The allocator did not give the memory that the charge of the decoder reserved for its table | End the connection: the table cannot stay in step with the encoder. HTTP/2 ends it with `INTERNAL_ERROR` |
 
 After `Malformed`, `Overload`, or `Memory`, the state of the table is not known. The decoder then

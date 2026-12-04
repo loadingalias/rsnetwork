@@ -4,6 +4,7 @@
 mod counting;
 #[expect(dead_code, reason = "the HPACK data has no boolean")]
 mod json;
+mod sink;
 
 use core::assert_matches;
 use core::num::NonZeroU64;
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::hpack::{Block, DecodeError, Decoder, EncodeError, Encoder, FieldLine, Limits, Lines};
+use rsnetwork::hpack::{DecodeError, Decoder, EncodeError, Encoder, FieldLine, Limits};
 
 use counting::allocations;
 use json::Json;
@@ -249,19 +250,20 @@ fn hex(text: &str) -> Vec<u8> {
 /// A decoder and the lines that it decodes into.
 struct Peer {
     decoder: Decoder,
-    lines: Lines,
+    lines: sink::Collect,
 }
 
 impl Peer {
     fn new(limits: Limits, budget: &Budget) -> Self {
         Self {
             decoder: Decoder::new(limits, budget).expect("the budget pays for the decoder"),
-            lines: Lines::new(limits, budget).expect("the budget pays for the lines"),
+            lines: sink::Collect::new(limits.list_bytes),
         }
     }
 
-    fn decode(&mut self, block: &[u8]) -> Result<Block<'_>, DecodeError> {
-        self.decoder.decode(block, &mut self.lines)
+    fn decode(&mut self, block: &[u8]) -> Result<&sink::Collect, DecodeError> {
+        self.decoder.decode(block, self.lines.clear())?;
+        Ok(&self.lines)
     }
 }
 
@@ -274,7 +276,7 @@ fn decoder(table_bytes: usize, budget: &Budget) -> Peer {
     Peer::new(limits, budget)
 }
 
-fn lines(block: Block<'_>) -> Decoded {
+fn lines(block: &sink::Collect) -> Decoded {
     block
         .lines()
         .map(|line| (line.name.to_vec(), line.value.to_vec()))
@@ -585,10 +587,16 @@ fn a_block_past_the_list_limit_refuses_and_keeps_the_table_in_step() {
     decoder
         .decode(&indexed_literal(b'x', 10, b'X', 30))
         .expect("the second entry");
-    // Two lines of the same sizes: 144 is past the limit of 100. They evict the two entries, so
-    // the table needs no more room, and the refused block allocates nothing.
-    let mut block = indexed_literal(b'a', 10, b'b', 30);
-    block.extend(indexed_literal(b'c', 10, b'd', 30));
+    // Two lines of the same sizes: 144 is past the limit of 100. They evict the two entries. Each
+    // entry goes into the free room of the ring before its evictions, so the first such block
+    // grows the ring one time, and a second one allocates nothing.
+    let refused = |name: u8, value: u8| {
+        let mut block = indexed_literal(name, 10, value, 30);
+        block.extend(indexed_literal(name + 2, 10, value + 2, 30));
+        block
+    };
+    assert_eq!(decoder.decode(&refused(b'e', b'f')).err(), Some(DecodeError::TooLarge));
+    let block = refused(b'a', b'b');
     let (refused, count) = allocations(|| decoder.decode(&block).err());
     assert_eq!(refused, Some(DecodeError::TooLarge));
     assert_eq!(count, 0, "allocations");
@@ -718,6 +726,9 @@ fn a_block_past_the_work_limit_ends_the_decoder() {
     entry.extend(core::iter::repeat_n(b'n', 3000));
     entry.push(0x00);
     decoder.decode(&entry).expect("one entry with a name of 3000 bytes");
+    // The first copy goes into the free room of the ring before it evicts the entry, so it grows
+    // the ring one time.
+    decoder.decode(&[0x7e, 0x00]).expect("one copy of the name");
     let block: Vec<u8> = core::iter::repeat_n([0x7e, 0x00], 20).flatten().collect();
     let (refused, count) = allocations(|| decoder.decode(&block).err());
     assert_eq!(refused, Some(DecodeError::Overload));
@@ -737,8 +748,6 @@ fn a_codec_that_the_budget_cannot_pay_allocates_nothing() {
     };
     let (decoder, count) = allocations(|| Decoder::new(limits, &budget).err().map(|error| error.kind()));
     assert_eq!((decoder, count), (Some(rsnetwork::drive::Kind::Overload), 0));
-    let (lines, count) = allocations(|| Lines::new(limits, &budget).err().map(|error| error.kind()));
-    assert_eq!((lines, count), (Some(rsnetwork::drive::Kind::Overload), 0));
     let (encoder, count) = allocations(|| Encoder::new(4096, &budget).err().map(|error| error.kind()));
     assert_eq!((encoder, count), (Some(rsnetwork::drive::Kind::Overload), 0));
     assert_eq!(budget.available(), 4096);
@@ -964,31 +973,4 @@ fn a_smaller_and_then_larger_peer_limit_signals_both_sizes() {
     encoder.set_peer_limit(4096);
     let block = encode(&mut encoder, [line(b":method", b"GET")].into_iter());
     assert_eq!(block, [0x3f, 0xe1, 0x07, 0x3f, 0xe1, 0x1f, 0x82]);
-}
-
-/// Lines that a pool made for smaller limits cannot hold a line on its way to the table, so the
-/// decoder refuses them before it reads the block, and its table does not change. The same block
-/// then decodes into lines for its limits.
-#[test]
-fn lines_smaller_than_the_limits_refuse_and_change_nothing() {
-    let budget = budget();
-    let limits = Limits {
-        table_bytes: 4096,
-        list_bytes: 1024,
-        work: 1 << 20,
-    };
-    let mut decoder = Decoder::new(limits, &budget).expect("the budget pays for the decoder");
-    let small = Limits {
-        table_bytes: 256,
-        list_bytes: 256,
-        ..limits
-    };
-    let mut small = Lines::new(small, &budget).expect("the budget pays for the lines");
-    let block = hex(C3[0].wire);
-    assert_eq!(decoder.decode(&block, &mut small).err(), Some(DecodeError::Misuse));
-    let mut lines = Lines::new(limits, &budget).expect("the budget pays for the lines");
-    let decoded = decoder.decode(&block, &mut lines).expect("the block decodes");
-    assert_eq!(self::lines(decoded), expected(C3[0].lines));
-    let table = decoder.decode(&[0xbe], &mut lines).expect("one entry");
-    assert_eq!(self::lines(table), expected(C3[0].table));
 }

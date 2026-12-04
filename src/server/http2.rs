@@ -20,7 +20,7 @@ use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
 use crate::h2::session::{Breach, Inflow, Session, Step};
 use crate::hpack::FieldLine;
-use crate::message::{RequestHead, Stream, Version};
+use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 use crate::value::{Field, Method, Status};
 
@@ -531,8 +531,7 @@ impl Http {
         if let Step::Trailers { stream, .. }
         | Step::Data { stream, .. }
         | Step::Reset { stream, .. }
-        | Step::Sent { stream }
-        | Step::TooLarge { stream } = step
+        | Step::Sent { stream } = step
             && let Some(index) = self.h2().find(Stream(u64::from(stream)))
         {
             self.h2().exchanges[index].changed = true;
@@ -549,6 +548,8 @@ impl Http {
             } => {
                 let mut exchange = Exchange::new(stream, Stage::Given);
                 exchange.stage = match head {
+                    // A section larger than the list limit gets its status before it goes up.
+                    Err(Refusal::TooLarge) => Stage::Answer(Status(431)),
                     _ if shutdown => Stage::Refused(ErrorCode::REFUSED_STREAM),
                     Err(Refusal::Malformed) => Stage::Refused(ErrorCode::PROTOCOL_ERROR),
                     Err(Refusal::Capacity) => Stage::Refused(ErrorCode::REFUSED_STREAM),
@@ -568,7 +569,7 @@ impl Http {
                         if expects && !end_stream {
                             exchange.expect = Expect::Waits;
                         }
-                        Stage::Fresh(RequestHead::multiplexed(head, Version::Http2))
+                        Stage::Fresh(head)
                     }
                 };
                 match exchange.stage {
@@ -582,23 +583,14 @@ impl Http {
                 );
                 h2.exchanges.push(exchange);
             }
-            Step::TooLarge { stream } => match h2.find(Stream(u64::from(stream))) {
-                // A trailer section larger than the list limit: the body is not complete.
-                Some(index) => h2.exchanges[index].refuse(ErrorCode::CANCEL, Outcome::Malformed),
-                None => {
-                    assert!(
-                        h2.exchanges.len() < h2.exchanges.capacity(),
-                        "the engine carries at most as many streams as the table holds"
-                    );
-                    h2.exchanges.push(Exchange::new(stream, Stage::Answer(Status(431))));
-                }
-            },
             Step::Trailers { stream, trailers } => {
                 if let Some(index) = h2.find(Stream(u64::from(stream))) {
                     let exchange = &mut h2.exchanges[index];
                     match exchange.inflow.trailers(trailers, exchange.declared) {
                         Ok(()) => {}
                         Err(Refusal::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
+                        // A trailer section larger than the list limit: the body is not complete.
+                        Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed),
                         Err(Refusal::Capacity) => exchange.refuse(
                             ErrorCode::INTERNAL_ERROR,
                             Outcome::Reset(Some(u64::from(ErrorCode::INTERNAL_ERROR.0))),

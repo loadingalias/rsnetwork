@@ -1,5 +1,5 @@
-//! The decoder: the encoder stream into the dynamic table, and one field section at a time into
-//! the lines that the caller lends.
+//! The decoder: the encoder stream into the dynamic table, and one field section at a time into a
+//! sink of the caller.
 
 use core::fmt;
 
@@ -7,20 +7,20 @@ use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
 use super::table::{Dynamic, STATIC};
-use super::{Block, DecodeError, Full, Limits, Stash, StreamError, free, put};
+use super::{DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack;
-use crate::hpack::decoder::{Part, QPACK_TEXTS, Representation, string};
-use crate::hpack::huffman::{Output, Partial, Refused};
+use crate::hpack::Sink;
+use crate::hpack::decoder::{Out, Part, QPACK, Staged, string};
+use crate::hpack::huffman::{Partial, Refused};
 use crate::hpack::integer;
-use crate::hpack::table::{OVERHEAD, Table};
+use crate::hpack::table::{Bytes, OVERHEAD, Table};
 
 /// The QPACK decoder of one connection: the one owner of its dynamic table.
 ///
 /// [`new`](Self::new) charges all of its memory, and allocates the list of blocked streams. The
 /// dynamic table allocates only as it fills, from that charge. An instruction decodes its entry
 /// into the free room of the ring of the table, so an insertion has no buffer and no copy. A
-/// field section allocates nothing.
+/// field section allocates nothing: it gives each line to the [`Sink`] of the caller.
 pub struct Decoder {
     table: Dynamic,
     limits: Limits,
@@ -36,14 +36,21 @@ pub struct Decoder {
     _charge: Permit,
 }
 
-/// The space for the decoded lines of one field section, which the caller lends to
-/// [`Decoder::decode`].
-///
-/// [`new`](Self::new) charges and allocates it for the limits of a decoder. Between two
-/// sections, a connection needs only its decoder, so a host can take lines from a pool for each
-/// section.
-#[derive(Debug)]
-pub struct Lines(hpack::Lines);
+/// The refusal of a section for a refusal of its lines: the list is too large, or a Huffman
+/// string breaks RFC 7541.
+fn lines(error: crate::hpack::DecodeError) -> DecodeError {
+    match error {
+        crate::hpack::DecodeError::TooLarge => DecodeError::TooLarge,
+        _ => DecodeError::Malformed,
+    }
+}
+
+/// One field line of a section (RFC 9204, section 4.5), as its representation gives it.
+struct Representation<'a> {
+    name: Part<'a>,
+    value: Part<'a>,
+    never_indexed: bool,
+}
 
 /// The reader of the encoder stream: where it is in an instruction that the end of a read cut.
 struct Reader {
@@ -53,25 +60,6 @@ struct Reader {
     /// The bytes of the entry that the instruction inserts, its name and then its value, which
     /// the ring of the table holds after its entries until the instruction completes.
     staged: usize,
-}
-
-/// The entry that an instruction inserts, in the ring of `table` after its entries: the output of
-/// a Huffman string.
-struct Staged<'a> {
-    table: &'a mut Table,
-    len: usize,
-}
-
-impl Output for Staged<'_> {
-    fn filled(&self) -> usize {
-        self.len
-    }
-
-    fn add(&mut self, bytes: &[u8]) -> bool {
-        let at = self.len;
-        self.len += bytes.len();
-        self.table.stage(at, bytes)
-    }
 }
 
 /// The next part of an instruction on the encoder stream (RFC 9204, section 4.3).
@@ -321,42 +309,40 @@ impl Decoder {
         Ok(())
     }
 
-    /// Decodes one complete field section of `stream`, the payload of a HEADERS frame, into
-    /// `lines`.
+    /// Decodes one complete field section of `stream`, the payload of a HEADERS frame, and gives
+    /// each line to `sink`, in order, as [`hpack::Decoder::decode`](crate::hpack::Decoder::decode)
+    /// does.
     ///
-    /// Gives the lines of the section, or an error. The block borrows `lines`. A section whose
-    /// lines are larger than `list_bytes` gives [`DecodeError::TooLarge`]. A section that names
-    /// entries that did not arrive gives [`DecodeError::Blocked`], and the stream waits.
+    /// A section whose lines are larger than `list_bytes` gives the sink no more lines, and then
+    /// [`DecodeError::TooLarge`]. A section that names entries that did not arrive gives
+    /// [`DecodeError::Blocked`] before any line, and the stream waits. A section that breaks RFC
+    /// 9204 can give lines before it gives [`DecodeError::Malformed`].
     ///
     /// After a section with references to the dynamic table, the decoder writes its Section
     /// Acknowledgment into `out` (RFC 9204, section 4.4.1). A section that needs one refuses
     /// with [`DecodeError::Full`] when `out` has no room for it.
-    pub fn decode<'l, B: BufferMut>(
+    pub fn decode<B: BufferMut>(
         &mut self,
         stream: u64,
         section: &[u8],
-        lines: &'l mut Lines,
+        sink: &mut impl Sink,
         out: &mut WriteLoan<B>,
-    ) -> Result<Block<'l>, DecodeError> {
+    ) -> Result<(), DecodeError> {
         let previous = self.blocked.iter().position(|&(id, _)| id == stream);
-        self.decode_section(stream, section, lines, out, previous)
+        self.decode_section(stream, section, sink, out, previous)
     }
 
     /// HTTP supplies a fresh section or one already removed by `unblocked`.
-    pub(crate) fn decode_section<'l, B: BufferMut>(
+    pub(crate) fn decode_section<B: BufferMut>(
         &mut self,
         stream: u64,
         section: &[u8],
-        lines: &'l mut Lines,
+        sink: &mut impl Sink,
         out: &mut WriteLoan<B>,
         previous: Option<usize>,
-    ) -> Result<Block<'l>, DecodeError> {
+    ) -> Result<(), DecodeError> {
         if self.failed.is_some() {
             return Err(DecodeError::Malformed);
-        }
-        let lines = &mut lines.0;
-        if lines.out.len() < self.limits.list_bytes || lines.count < self.limits.list_bytes / OVERHEAD {
-            return Err(DecodeError::Misuse);
         }
         let mut rest = section;
         let (required, base) = self.prefix(&mut rest).ok_or(DecodeError::Malformed)?;
@@ -379,7 +365,7 @@ impl Decoder {
         if let Some(i) = previous {
             self.remove_blocked(i);
         }
-        let result = self.lines(rest, required, base, lines);
+        let result = self.lines(rest, required, base, sink);
         if result == Err(DecodeError::Malformed) {
             return Err(DecodeError::Malformed);
         }
@@ -388,7 +374,7 @@ impl Decoder {
             self.known = self.known.max(required);
         }
         self.increment(out);
-        result.map(|()| lines.block())
+        result
     }
 
     /// Reads the prefix of a field section (RFC 9204, section 4.5.1), and gives its Required
@@ -431,22 +417,23 @@ impl Decoder {
         Some((required, base))
     }
 
-    /// Decodes the lines of a section after its prefix into `lines`.
-    fn lines(&self, mut rest: &[u8], required: u64, base: u64, lines: &mut hpack::Lines) -> Result<(), DecodeError> {
-        // A section copies at most `room` bytes, so its work needs no other limit.
-        let mut buffer = lines.buffer(self.limits.list_bytes, usize::MAX);
-        let mut too_large = false;
+    /// Gives the lines of a section after its prefix to `sink`.
+    fn lines(&self, mut rest: &[u8], required: u64, base: u64, sink: &mut impl Sink) -> Result<(), DecodeError> {
+        // A section is bounded by its bytes and its list, so its work needs no other limit.
+        let mut out = Out::new(sink, self.limits.list_bytes, usize::MAX);
         // One more than the largest absolute index of a reference.
         let mut needed = 0;
         while let Some(&byte) = rest.first() {
             if byte >= 0x80 {
-                // An indexed field line (RFC 9204, section 4.5.2): a static entry needs no copy,
-                // and the name and the value of a dynamic entry copy as one string.
+                // An indexed field line (RFC 9204, section 4.5.2): a view of its entry.
                 let (index, used) = integer::decode(rest, 6).ok_or(DecodeError::Malformed)?;
                 rest = &rest[used..];
-                let texts = if byte & 0x40 != 0 {
-                    let texts = usize::try_from(index).ok().and_then(|index| QPACK_TEXTS.get(index));
-                    Some(*texts.ok_or(DecodeError::Malformed)?)
+                if byte & 0x40 != 0 {
+                    let &(name, value) = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| QPACK.get(index))
+                        .ok_or(DecodeError::Malformed)?;
+                    out.views(Bytes(name, &[]), Bytes(value, &[]), false).map_err(lines)?;
                 } else {
                     let absolute = base
                         .checked_sub(index)
@@ -454,24 +441,16 @@ impl Decoder {
                         .filter(|&absolute| absolute < required)
                         .ok_or(DecodeError::Malformed)?;
                     needed = needed.max(absolute + 1);
-                    let entry = self.table.line(absolute).ok_or(DecodeError::Malformed)?;
-                    if too_large {
-                        continue;
-                    }
-                    buffer.entry(entry).map_err(|_| DecodeError::Malformed)?
-                };
-                too_large = too_large || !buffer.emit(texts, false);
+                    let (name, value) = self.table.get(absolute).ok_or(DecodeError::Malformed)?;
+                    out.views(name, value, false).map_err(lines)?;
+                }
                 continue;
             }
             let (line, index) = self.representation(&mut rest, required, base)?;
             if let Some(index) = index {
                 needed = needed.max(index + 1);
             }
-            // After the list is too large, a line needs no bytes. The decoder still checks its
-            // Huffman strings.
-            let room = if too_large { 0 } else { buffer.out.len() - buffer.len };
-            let texts = buffer.stage(&line, room).map_err(|_| DecodeError::Malformed)?;
-            too_large = too_large || !buffer.emit(texts, line.never_indexed);
+            out.literal(line.name, line.value, line.never_indexed).map_err(lines)?;
         }
         // The Required Insert Count is one more than the largest reference (RFC 9204, section
         // 2.1.2). A larger count is an error too, selected on 2026-11-18 (section 2.2.1 permits
@@ -479,7 +458,7 @@ impl Decoder {
         if needed != required {
             return Err(DecodeError::Malformed);
         }
-        if too_large { Err(DecodeError::TooLarge) } else { Ok(()) }
+        out.end().map_err(lines)
     }
 
     /// Reads one field line representation (RFC 9204, section 4.5) from the start of `rest`, and
@@ -508,7 +487,6 @@ impl Decoder {
                 Representation {
                     name,
                     value,
-                    insert: false,
                     never_indexed,
                 },
                 None,
@@ -519,9 +497,9 @@ impl Decoder {
         let (name, value, reference) = if table != 0 {
             let &(name, value) = usize::try_from(index)
                 .ok()
-                .and_then(|index| QPACK_TEXTS.get(index))
+                .and_then(|index| QPACK.get(index))
                 .ok_or(DecodeError::Malformed)?;
-            (Part::Static(name), Part::Static(value), None)
+            (Part::Plain(Bytes(name, &[])), Part::Plain(Bytes(value, &[])), None)
         } else {
             // A relative index counts down from the Base, and a post-Base index counts up from it.
             let absolute = if byte >= 0x40 {
@@ -543,7 +521,6 @@ impl Decoder {
             Representation {
                 name,
                 value,
-                insert: false,
                 never_indexed,
             },
             reference,
@@ -608,16 +585,6 @@ impl Reader {
     fn start(&mut self, left: usize, huffman: bool, name: Option<usize>) {
         self.huffman = Partial::default();
         self.step = Step::String { left, huffman, name };
-    }
-}
-
-impl Lines {
-    /// Makes the lines for a decoder with `limits`: a buffer of `list_bytes`, and the positions of
-    /// at most `list_bytes / 32` lines. It charges them to `budget` before it allocates, and
-    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay or
-    /// `list_bytes` is 2 GiB or more.
-    pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
-        hpack::Lines::with_room(limits.list_bytes, limits.list_bytes / OVERHEAD, budget).map(Self)
     }
 }
 

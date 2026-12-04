@@ -13,8 +13,8 @@ use core::num::NonZeroU64;
 
 use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::hpack::{DecodeError, Decoder, Encoder, FieldLine, Limits, Lines};
-use rsnetwork_fuzz::allocated;
+use rsnetwork::hpack::{DecodeError, Decoder, Encoder, FieldLine, Limits};
+use rsnetwork_fuzz::{Collect, allocated};
 
 /// Table sizes, list sizes, work limits, and peer limits that the control bytes select.
 const TABLES: [usize; 4] = [0, 64, 256, 4096];
@@ -34,8 +34,11 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         work: WORK[pick(*control, 4)],
     };
     let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
+    let available = budget.available();
     let mut decoder = Decoder::new(limits, &budget).expect("the budget pays for the decoder");
-    let mut lines = Lines::new(limits, &budget).expect("the budget pays for the lines");
+    // The charge of the decoder pays for each growth of its table.
+    let charge = usize::try_from(available - budget.available()).expect("a charge fits");
+    let mut lines = Collect::new(limits.list_bytes);
     let mut encoder = Encoder::new(TABLES[pick(*peer, 0)], &budget).expect("the budget pays for the encoder");
     encoder.set_peer_limit(PEERS[pick(*peer, 2)]);
     let wide = Limits {
@@ -44,18 +47,18 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         work: 1 << 24,
     };
     let mut second = Decoder::new(wide, &budget).expect("the budget pays for the second decoder");
-    let mut second_lines = Lines::new(wide, &budget).expect("the budget pays for the second lines");
+    let mut second_lines = Collect::new(wide.list_bytes);
     let mut failed = None;
     while let &[high, low, ref after @ ..] = rest {
         let len = usize::from(u16::from_be_bytes([high, low])).min(after.len());
         let (block, next) = after.split_at(len);
         rest = next;
         let available = budget.available();
-        let (result, bytes) = allocated(|| decoder.decode(block, &mut lines));
-        assert_eq!(bytes, 0, "a decode allocated");
+        let (result, bytes) = allocated(|| decoder.decode(block, lines.clear()));
+        assert!(bytes <= charge, "a decode allocated past the charge of the decoder");
         assert_eq!(budget.available(), available, "a decode changed the charge");
-        let block = match (result, failed) {
-            (Ok(block), None) => block,
+        match (result, failed) {
+            (Ok(()), None) => {}
             (Err(error), Some(earlier)) => {
                 assert_eq!(error, earlier, "a later block gave another error");
                 continue;
@@ -66,8 +69,8 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
                 continue;
             }
             (Ok(_), Some(earlier)) => panic!("a block decoded after {earlier}"),
-        };
-        let received: Vec<FieldLine<'_>> = block.lines().collect();
+        }
+        let received: Vec<FieldLine<'_>> = lines.lines().collect();
         let size: usize = received
             .iter()
             .map(|line| line.name.len() + line.value.len() + 32)
@@ -77,10 +80,10 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         encoder
             .encode(received.iter().copied(), &mut out)
             .expect("the region holds the block");
-        let decoded = second
-            .decode(out.filled(), &mut second_lines)
+        second
+            .decode(out.filled(), second_lines.clear())
             .expect("the second decoder reads the encoder");
-        let again: Vec<FieldLine<'_>> = decoded.lines().collect();
+        let again: Vec<FieldLine<'_>> = second_lines.lines().collect();
         assert_eq!(
             again.len(),
             received.len(),

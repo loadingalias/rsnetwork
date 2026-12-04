@@ -23,11 +23,10 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | `Outbound` queue | `limit` entries of an output region | `Outbound::new(limit, &budget)` |
 | Chunk-size line pool of an engine | A pool of one 16-byte slot for each `Outbound` entry | `Server::new` and `Client::new` |
 | Join of a head or a trailer section that continues in the next received region | `head_bytes` or `trailer_bytes`, and the one allocation of the lease that owns the join | When the section continues in a later region, until the last view of it drops |
-| HPACK decoder | Its dynamic table: see [HPACK](hpack.md#limits) | `hpack::Decoder::new(limits, &budget)` |
-| HPACK lines | The space for the decoded lines of one block, which you lend to each decode | `hpack::Lines::new(limits, &budget)` |
+| HPACK decoder | Its dynamic table and the room of one entry in progress: see [HPACK](hpack.md#limits) | `hpack::Decoder::new(limits, &budget)` |
+| Received head of HTTP/2 or HTTP/3 | `max_header_list_size` while its section decodes, then its own bytes and the one allocation of its lease | Each header section, until the application drops the head |
 | HPACK encoder | Its dynamic table | `hpack::Encoder::new(table_bytes, &budget)` |
 | QPACK decoder | Its dynamic table, the space for one inserted entry, and its list of blocked streams: see [QPACK](qpack.md#limits) | `qpack::Decoder::new(limits, &budget)` |
-| QPACK lines | The space for the decoded lines of one field section, which you lend to each decode | `qpack::Lines::new(limits, &budget)` |
 | QPACK encoder | Its dynamic table and its list of sections that wait for their acknowledgement | `qpack::Encoder::new(limits, &budget)` |
 | HTTP/2 connection | Its HPACK decoder of at least 4096 bytes, its HPACK encoder, a stream table of `max_concurrent_streams` entries, three lists of as many 4-byte identifiers (the send scheduler: its turns, its groups, and the streams whose `Sent` event waits), three lists of as many 8-byte records (the reset streams that hold a slot, the last closed streams, and the priorities of idle streams of RFC 9218), and a frame pool of one 64-byte slot for each `Outbound` entry and one more | `h2::Connection::new` |
 | Join of an HTTP/2 header block that does not decode in place | Its bytes for a block in one frame, or `work` for a block that continues: see [HTTP/2](http2.md#header-blocks) | When the block arrives, until its decode |

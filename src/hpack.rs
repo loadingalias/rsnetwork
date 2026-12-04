@@ -8,10 +8,11 @@
 //! Each charges the memory of its largest dynamic table to the caller's budget when it is made,
 //! and the table allocates only as it fills, from that charge: it grows in quarter steps, at most
 //! to its maximum size. So no charge can fail after the bytes of a peer changed a table, and an
-//! idle connection holds only the entries that it uses. The decoder writes the lines of a block
-//! into the [`Lines`] that the caller lends for the call. Only a valid insertion grows a table, so
-//! the line that breaks a block allocates nothing. The decoder checks the work of each block
-//! before each copy.
+//! idle connection holds only the entries that it uses. The decoder gives each line of a block to
+//! the [`Sink`] of its caller, and keeps no decoded line: a name or a value is a view of a table or
+//! of the block, or a Huffman string that decodes into the room of the sink. So the sink writes
+//! each byte one time, into its own place. Only a valid insertion grows a table, so the line that
+//! breaks a block allocates nothing. The decoder checks the work of each block before each write.
 //!
 //! A field line that is sensitive goes as a literal that is never indexed (RFC 7541, section
 //! 6.2.3): it never goes into a dynamic table, so a peer on the same connection cannot find it by
@@ -26,14 +27,48 @@
 //!
 //! use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 //! use rsnetwork::capacity::Budget;
-//! use rsnetwork::hpack::{Decoder, Encoder, FieldLine, Limits, Lines};
+//! use rsnetwork::hpack::{Decoder, Encoder, FieldLine, Flow, Limits, Sink, Text};
+//!
+//! /// The lines of a block, each name and value copied into one `Vec`.
+//! #[derive(Default)]
+//! struct Collect {
+//!     bytes: Vec<u8>,
+//!     room: Vec<u8>,
+//!     name: Vec<u8>,
+//!     lines: Vec<(Vec<u8>, Vec<u8>, bool)>,
+//! }
+//!
+//! impl Collect {
+//!     fn take(&mut self, text: Text<'_>) -> Vec<u8> {
+//!         match text {
+//!             Text::Bytes(first, second) => [first, second].concat(),
+//!             Text::Room(len) => self.room[..len].to_vec(),
+//!         }
+//!     }
+//! }
+//!
+//! impl Sink for Collect {
+//!     fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+//!         self.room.resize(len, 0);
+//!         Some(&mut self.room)
+//!     }
+//!
+//!     fn name(&mut self, name: Text<'_>) -> Flow {
+//!         self.name = self.take(name);
+//!         Flow::Next
+//!     }
+//!
+//!     fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
+//!         let value = self.take(value);
+//!         self.lines.push((core::mem::take(&mut self.name), value, never_indexed));
+//!         Flow::Next
+//!     }
+//! }
 //!
 //! let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 //! let mut encoder = Encoder::new(4096, &budget)?;
 //! let limits = Limits { table_bytes: 4096, list_bytes: 16 * 1024, work: 64 * 1024 };
 //! let mut decoder = Decoder::new(limits, &budget)?;
-//! // The space for the decoded lines of one block, which a host can take from a pool for each block.
-//! let mut lines = Lines::new(limits, &budget)?;
 //!
 //! let line = |name, value| FieldLine { name, value, never_indexed: false };
 //! let request = [
@@ -44,11 +79,11 @@
 //! let mut out = WriteLoan::new(Backing::from(Vec::with_capacity(256)));
 //! encoder.encode(request.iter().copied(), &mut out)?;
 //!
-//! let block = decoder.decode(out.filled(), &mut lines)?;
-//! let decoded: Vec<_> = block.lines().map(|line| (line.name, line.value, line.never_indexed)).collect();
-//! assert_eq!(decoded[1], (&b":path"[..], &b"/notes"[..], false));
+//! let mut lines = Collect::default();
+//! decoder.decode(out.filled(), &mut lines)?;
+//! assert_eq!(lines.lines[1], (b":path".to_vec(), b"/notes".to_vec(), false));
 //! // The rule sent the credential as never indexed, and the decoder keeps the mark.
-//! assert_eq!(decoded[2], (&b"authorization"[..], &b"Bearer mF_9.B5f-4.1JqM"[..], true));
+//! assert_eq!(lines.lines[2], (b"authorization".to_vec(), b"Bearer mF_9.B5f-4.1JqM".to_vec(), true));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -63,7 +98,7 @@ pub(crate) mod table;
 use core::fmt;
 pub(crate) use huffman::Case;
 
-pub use decoder::{Block, Decoder, Lines};
+pub use decoder::{Decoder, Flow, Sink, Text};
 pub use encoder::Encoder;
 
 /// The time with no open stream after which the HTTP/2 and HTTP/3 engines rest their encoders:
@@ -90,8 +125,8 @@ pub(crate) fn rest_due(rest: &mut Option<crate::time::Deadline>, now: crate::tim
 
 /// One field line of a header block: a name and a value, as bytes, and its mark.
 ///
-/// HPACK carries any bytes. HTTP/2 checks the names and the values of a block after the decode
-/// (RFC 9113, section 8.2).
+/// HPACK carries any bytes. The head of an HTTP/2 message checks the names and the values of a
+/// block as it takes them (RFC 9113, section 8.2).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FieldLine<'a> {
     /// The name.
@@ -186,8 +221,8 @@ pub struct Limits {
     /// each name and value, and 32 for each line. It is the `SETTINGS_MAX_HEADER_LIST_SIZE` that
     /// the endpoint sends.
     pub list_bytes: usize,
-    /// The most work of one block: its bytes, and each byte that the decoder copies to the
-    /// decoded lines and to the dynamic table.
+    /// The most work of one block: its bytes, and each byte that the decoder gives to its sink
+    /// and writes into the dynamic table.
     pub work: usize,
 }
 
@@ -202,9 +237,6 @@ pub enum DecodeError {
     /// The block needs more work than `work`. The dynamic table cannot stay in step with the
     /// encoder, so end the connection.
     Overload,
-    /// The lines are smaller than the limits of the decoder need. Make them with [`Lines::new`]
-    /// and the limits of the decoder. The decoder did not change.
-    Misuse,
     /// The allocator did not give the memory that the charge of the decoder reserved for its
     /// table. The dynamic table cannot stay in step with the encoder, so end the connection.
     Memory,
@@ -216,7 +248,6 @@ impl fmt::Display for DecodeError {
             Self::TooLarge => "the decoded field lines are larger than the list limit",
             Self::Malformed => "the header block breaks RFC 7541",
             Self::Overload => "the header block needs more work than the work limit",
-            Self::Misuse => "the lines are smaller than the limits of the decoder need",
             Self::Memory => "the memory of the dynamic table is not available",
         })
     }

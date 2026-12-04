@@ -14,12 +14,12 @@ use crate::drive::{
 use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
-use crate::h2::message::{self, Answer, CHUNK_WAITS, Refusal};
+use crate::h2::message::{self, CHUNK_WAITS, Refusal};
 use crate::h2::session::{Breach, Inflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::hpack::FieldLine;
 use crate::link::{Link, TWO, earliest, heads, queues};
-use crate::message::{ResponseHead, Stream, Version};
+use crate::message::{ResponseHead, Stream};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Negotiated, Tls};
@@ -29,6 +29,9 @@ const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malforme
 
 /// The text of the HTTP/1.1 client for the same limit.
 const TOO_LARGE: Error = Error::new(Kind::Overload, "the body is longer than its limit");
+
+/// A response head or trailer section larger than the list limit.
+const HEAD_TOO_LARGE: Error = Error::new(Kind::Overload, "the response head is larger than the list limit");
 
 impl Engine for Session {
     type Event = Step;
@@ -835,20 +838,21 @@ impl Http2 {
             Step::Response {
                 stream,
                 end_stream,
-                answer,
+                head,
             } => {
                 let Some(index) = at(&mut self.exchanges, stream) else {
                     return Ok(true);
                 };
                 let exchange = &mut self.exchanges[index];
-                match answer {
-                    Ok(Answer::Interim) => {}
-                    Ok(Answer::Final(response))
+                match head {
+                    // The client discards an interim response.
+                    Ok(response) if response.status().code() < 200 => {}
+                    Ok(response)
                         if !exchange.bodiless && response.length().is_some_and(|length| length > body_bytes) =>
                     {
                         exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed);
                     }
-                    Ok(Answer::Final(response)) => {
+                    Ok(response) => {
                         let response = if exchange.bodiless {
                             response.bodiless()
                         } else {
@@ -856,7 +860,7 @@ impl Http2 {
                         };
                         let declared = response.length();
                         exchange.declared = declared;
-                        exchange.head = Some(ResponseHead::multiplexed(response, Version::Http2));
+                        exchange.head = Some(response);
                         exchange.deadline.progress(now);
                         if end_stream {
                             if declared.is_some_and(|declared| declared != 0) {
@@ -869,20 +873,12 @@ impl Http2 {
                     Err(Refusal::Malformed) => {
                         exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
                     }
+                    Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, HEAD_TOO_LARGE, Outcome::Malformed),
                     Err(Refusal::Capacity) => exchange.refuse(
                         ErrorCode::CANCEL,
                         Error::new(Kind::Overload, "the budget refused the response head"),
                         Outcome::Cancelled,
                     ),
-                }
-            }
-            Step::TooLarge { stream } => {
-                if let Some(index) = at(&mut self.exchanges, stream) {
-                    self.exchanges[index].refuse(
-                        ErrorCode::CANCEL,
-                        Error::new(Kind::Overload, "the response head is larger than the list limit"),
-                        Outcome::Malformed,
-                    );
                 }
             }
             Step::Trailers { stream, trailers } => {
@@ -892,6 +888,9 @@ impl Http2 {
                         Ok(()) => {}
                         Err(Refusal::Malformed) => {
                             exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
+                        }
+                        Err(Refusal::TooLarge) => {
+                            exchange.refuse(ErrorCode::CANCEL, HEAD_TOO_LARGE, Outcome::Malformed);
                         }
                         Err(Refusal::Capacity) => exchange.refuse(
                             ErrorCode::CANCEL,

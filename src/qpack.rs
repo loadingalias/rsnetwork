@@ -30,12 +30,44 @@
 //!
 //! use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 //! use rsnetwork::capacity::Budget;
-//! use rsnetwork::qpack::{Decoder, Encoder, EncoderLimits, FieldLine, Limits, Lines, Settings};
+//! use rsnetwork::qpack::{Decoder, Encoder, EncoderLimits, FieldLine, Flow, Limits, Settings, Sink, Text};
+//!
+//! /// The lines of a section as text, `name: value` and LF for each.
+//! #[derive(Default)]
+//! struct Lines {
+//!     text: Vec<u8>,
+//!     room: Vec<u8>,
+//! }
+//!
+//! impl Lines {
+//!     fn take(&mut self, text: Text<'_>, end: &[u8]) -> Flow {
+//!         match text {
+//!             Text::Bytes(first, second) => self.text.extend([first, second].concat()),
+//!             Text::Room(len) => self.text.extend_from_slice(&self.room[..len]),
+//!         }
+//!         self.text.extend_from_slice(end);
+//!         Flow::Next
+//!     }
+//! }
+//!
+//! impl Sink for Lines {
+//!     fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+//!         self.room.resize(len, 0);
+//!         Some(&mut self.room)
+//!     }
+//!
+//!     fn name(&mut self, name: Text<'_>) -> Flow {
+//!         self.take(name, b": ")
+//!     }
+//!
+//!     fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+//!         self.take(value, b"\n")
+//!     }
+//! }
 //!
 //! let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 //! let limits = Limits { table_bytes: 4096, blocked_streams: 16, list_bytes: 16 * 1024, work: 64 * 1024 };
 //! let mut decoder = Decoder::new(limits, &budget)?;
-//! let mut lines = Lines::new(limits, &budget)?;
 //! let mut encoder = Encoder::new(EncoderLimits { table_bytes: 4096, sections: 64 }, &budget)?;
 //! // The settings that the peer's decoder sent.
 //! encoder.set_peer(Settings { table_bytes: 4096, blocked_streams: 16 })?;
@@ -49,9 +81,9 @@
 //! let bytes = [prefix.bytes(), section.filled()].concat();
 //!
 //! decoder.receive(encoder_stream.filled(), &mut decoder_stream)?;
-//! let block = decoder.decode(0, &bytes, &mut lines, &mut decoder_stream)?;
-//! let decoded: Vec<_> = block.lines().map(|line| (line.name, line.value)).collect();
-//! assert_eq!(decoded[2], (&b"x-trace"[..], &b"7f3a"[..]));
+//! let mut lines = Lines::default();
+//! decoder.decode(0, &bytes, &mut lines, &mut decoder_stream)?;
+//! assert_eq!(lines.text, b":method: GET\n:path: /notes\nx-trace: 7f3a\n");
 //! // The acknowledgement goes back to the encoder on the decoder stream.
 //! encoder.receive(decoder_stream.filled())?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -65,11 +97,11 @@ use core::fmt;
 
 use rstypes::buffer::{BufferMut, WriteLoan};
 
-pub use decoder::{Decoder, Lines};
+pub use decoder::Decoder;
 pub use encoder::Encoder;
 
 use crate::hpack::integer;
-pub use crate::hpack::{Block, FieldLine};
+pub use crate::hpack::{FieldLine, Flow, Sink, Text};
 
 /// The limits of a [`Decoder`], which the caller sets. HTTP/3 sends the first three in its
 /// SETTINGS frame.
@@ -174,9 +206,6 @@ pub enum DecodeError {
     /// The region for the decoder stream has no room for the Section Acknowledgment. Write the
     /// decoder stream, and decode the section again.
     Full(Full),
-    /// The lines are smaller than the limits of the decoder need. Make them with [`Lines::new`]
-    /// and the limits of the decoder. Nothing changed.
-    Misuse,
 }
 
 impl fmt::Display for DecodeError {
@@ -187,7 +216,6 @@ impl fmt::Display for DecodeError {
             Self::TooManyBlocked => f.write_str("the field section blocks more streams than the limit"),
             Self::Malformed => f.write_str("the field section breaks RFC 9204"),
             Self::Full(full) => full.fmt(f),
-            Self::Misuse => f.write_str("the lines are smaller than the limits of the decoder need"),
         }
     }
 }

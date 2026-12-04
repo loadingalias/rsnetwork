@@ -16,9 +16,9 @@ use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2::frame::ErrorCode;
-use rsnetwork::h2::{self, Connection, Event, Role};
+use rsnetwork::h2::{self, Connection, Event, Message, Role};
 use rsnetwork::host::{Io, Wait};
-use rsnetwork::hpack::{FieldLine, Lines};
+use rsnetwork::hpack::FieldLine;
 use rsnetwork::message::{Stream, Version};
 use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
 use rsnetwork::time::{Deadline, Instant};
@@ -946,13 +946,12 @@ struct Raw {
     connection: Connection,
     inbound: Inbound,
     outbound: Outbound,
-    lines: Lines,
 }
 
 /// What a raw client saw on a stream.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
-    Status(u32, Vec<u8>),
+    Status(u32, u16),
     Reset(u32, ErrorCode),
 }
 
@@ -962,12 +961,10 @@ impl Raw {
         let inbound = Inbound::new(QUEUE, &budget).unwrap();
         let mut outbound = Outbound::new(QUEUE, &budget).unwrap();
         let connection = Connection::new(role, H2, TURN, &mut outbound, &budget).unwrap();
-        let lines = Lines::new(connection.header_limits(), &budget).unwrap();
         Self {
             connection,
             inbound,
             outbound,
-            lines,
         }
     }
 
@@ -1008,19 +1005,13 @@ impl Raw {
         for _ in 0..64 {
             let (event, _) = self
                 .connection
-                .drive(&mut self.inbound, &mut self.outbound, &mut self.lines, Some(at(0)));
+                .drive(&mut self.inbound, &mut self.outbound, Some(at(0)));
             match event {
                 Some(Event::Headers {
                     stream,
-                    lines: Some(block),
+                    message: Ok(Message::Response(head)),
                     ..
-                }) => {
-                    let status = block.lines().find(|line| line.name == b":status");
-                    seen.push(Seen::Status(
-                        stream,
-                        status.map(|line| line.value.to_vec()).unwrap_or_default(),
-                    ));
-                }
+                }) => seen.push(Seen::Status(stream, head.status().code())),
                 Some(Event::Reset { stream, code }) => {
                     seen.push(Seen::Reset(stream, code));
                     self.connection.close(stream).unwrap();
@@ -1076,7 +1067,7 @@ fn a_request_that_waits_for_100_continue_gets_it_at_its_accept_or_first_read_and
         assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
         assert_eq!(
             raw.input(take(&mut server)),
-            [Seen::Status(id, b"100".to_vec()), Seen::Status(id, b"200".to_vec())],
+            [Seen::Status(id, 100), Seen::Status(id, 200)],
             "{case}"
         );
     }
@@ -1086,7 +1077,7 @@ fn a_request_that_waits_for_100_continue_gets_it_at_its_accept_or_first_read_and
     let (stream, _) = server.request(at(0)).unwrap().expect("a request");
     assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
     assert!(server.accept(stream, at(0)).unwrap());
-    assert_eq!(raw.input(take(&mut server)), [Seen::Status(id, b"200".to_vec())]);
+    assert_eq!(raw.input(take(&mut server)), [Seen::Status(id, 200)]);
 }
 
 /// The check of each rule of RFC 9113, section 8, is in the unit tests of `h2::message`. This
@@ -1116,12 +1107,12 @@ fn a_request_that_breaks_rfc_9113_section_8_resets_only_its_stream() {
         (
             "a header list past its limit",
             request(&[(b"x-long", long)]),
-            Seen::Status(0, b"431".to_vec()),
+            Seen::Status(0, 431),
         ),
         (
             "a content-length past the body limit",
             request(&[(b"content-length", b"2000000")]),
-            Seen::Status(0, b"413".to_vec()),
+            Seen::Status(0, 413),
         ),
     ];
     let mut raw = Raw::new(Role::Client);

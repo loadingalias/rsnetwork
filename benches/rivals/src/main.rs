@@ -27,7 +27,7 @@ use std::time::Duration;
 #[cfg(feature = "cycles")]
 use criterion::measurement::{Measurement, ValueFormatter};
 use criterion::{Bencher, Criterion, Throughput};
-use rsnetwork::hpack::{self, Block, FieldLine};
+use rsnetwork::hpack::{self, FieldLine, Flow, Sink, Text};
 use rsnetwork::qpack;
 use rstypes::buffer::WriteLoan;
 use rstypes::capacity::Budget;
@@ -762,13 +762,68 @@ impl Set {
     }
 }
 
-/// The fields of the block `block` of `request`, after `fields`.
-fn keep(fields: &mut Vec<Field>, request: usize, block: Block<'_>) {
-    fields.extend(
-        block
-            .lines()
-            .map(|line| (request, line.name.to_vec(), line.value.to_vec())),
-    );
+/// The sink of the field check: each line of our decoder, with the index of its request, after
+/// `fields`.
+struct Keep<'f> {
+    fields: &'f mut Vec<Field>,
+    request: usize,
+    name: Vec<u8>,
+    room: Vec<u8>,
+}
+
+impl Keep<'_> {
+    fn text(&self, text: Text<'_>) -> Vec<u8> {
+        match text {
+            Text::Bytes(first, second) => [first, second].concat(),
+            Text::Room(len) => self.room[..len].to_vec(),
+        }
+    }
+}
+
+impl Sink for Keep<'_> {
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.room.resize(len, 0);
+        Some(&mut self.room)
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        self.name = self.text(name);
+        Flow::Next
+    }
+
+    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+        let value = self.text(value);
+        self.fields.push((self.request, mem::take(&mut self.name), value));
+        Flow::Next
+    }
+}
+
+/// The timed sink: it takes the view of each name and value and copies no byte, the work of one
+/// pass of each rival, whose decoders give their lines as views.
+struct Views {
+    room: Vec<u8>,
+}
+
+impl Views {
+    fn new() -> Self {
+        Self { room: vec![0; LIST] }
+    }
+}
+
+impl Sink for Views {
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.room.get_mut(..len)
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        black_box(name);
+        Flow::Next
+    }
+
+    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+        black_box(value);
+        Flow::Next
+    }
 }
 
 fn output() -> WriteLoan<Vec<u8>> {
@@ -880,36 +935,44 @@ fn huffman_encode(
     group(c, &format!("huffman/encode_{name}"), 1, ours_first, ours, theirs.into());
 }
 
-/// One pass of a new HPACK decoder of ours over `blocks`. It gives each block with its index.
-fn hpack_pass(
+/// One pass of a new HPACK decoder of ours over `blocks`, into `sink`. `next` gives the sink the
+/// index of each block before its decode.
+fn hpack_pass<S: Sink>(
     budget: &Budget,
     blocks: &[Vec<u8>],
-    lines: &mut hpack::Lines,
-    mut keep: impl FnMut(usize, Block<'_>),
+    sink: &mut S,
+    mut next: impl FnMut(&mut S, usize),
 ) -> hpack::Decoder {
     let mut decoder = hpack::Decoder::new(HPACK, budget).unwrap();
     for (i, block) in blocks.iter().enumerate() {
-        keep(i, decoder.decode(block, lines).unwrap());
+        next(sink, i);
+        decoder.decode(block, sink).unwrap();
     }
     decoder
+}
+
+/// The fields of each block of a pass, with the index of its request.
+fn kept(pass: impl FnOnce(&mut Keep<'_>, fn(&mut Keep<'_>, usize))) -> Vec<Field> {
+    let mut fields = Vec::new();
+    let mut keep = Keep {
+        fields: &mut fields,
+        request: 0,
+        name: Vec::new(),
+        room: Vec::new(),
+    };
+    pass(&mut keep, |keep, i| keep.request = i);
+    fields
 }
 
 fn hpack_decode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget: &Budget) {
     let case = format!("hpack/decode_{}", set.name);
     let blocks = &records(&format!("hpack_{}", set.name));
-    let mut lines = hpack::Lines::new(HPACK, budget).unwrap();
-    let mut fields = Vec::new();
-    drop(hpack_pass(budget, blocks, &mut lines, |i, block| {
-        keep(&mut fields, i, block)
-    }));
+    let fields = kept(|keep, next| drop(hpack_pass(budget, blocks, keep, next)));
     same(&fields, &set.fields).unwrap_or_else(|cause| panic!("rsnetwork's {case}: {cause}"));
-    held(&case, "rsnetwork", || hpack_pass(budget, blocks, &mut lines, |_, _| {}));
+    let mut views = Views::new();
+    held(&case, "rsnetwork", || hpack_pass(budget, blocks, &mut views, |_, _| {}));
     let ours: Timed<'_> = Box::new(move |b| {
-        b.iter(|| {
-            black_box(hpack_pass(budget, black_box(blocks), &mut lines, |_, block| {
-                black_box(block);
-            }))
-        });
+        b.iter(|| black_box(hpack_pass(budget, black_box(blocks), &mut views, |_, _| {})));
     });
     let blobs: Vec<_> = blocks.iter().map(|block| c::Blob::new(block)).collect();
     let blobs = &blobs;
@@ -1107,21 +1170,22 @@ fn qpack_limits(table: usize) -> qpack::Limits {
 }
 
 /// One pass of a new QPACK decoder of ours over `pairs`, the encoder-stream bytes and the section
-/// of each request. It gives each block with its index.
-fn qpack_pass(
+/// of each request, into `sink`. `next` gives the sink the index of each section before its decode.
+fn qpack_pass<S: Sink>(
     table: usize,
     budget: &Budget,
     pairs: &[[Vec<u8>; 2]],
-    lines: &mut qpack::Lines,
+    sink: &mut S,
     response: &mut WriteLoan<Vec<u8>>,
-    mut keep: impl FnMut(usize, Block<'_>),
+    mut next: impl FnMut(&mut S, usize),
 ) -> qpack::Decoder {
     let mut decoder = qpack::Decoder::new(qpack_limits(table), budget).unwrap();
     for (i, [instructions, section]) in pairs.iter().enumerate() {
         if !instructions.is_empty() {
             decoder.receive(instructions, response).unwrap();
         }
-        keep(i, decoder.decode(i as u64 * 4, section, lines, response).unwrap());
+        next(sink, i);
+        decoder.decode(i as u64 * 4, section, sink, response).unwrap();
         clear(response);
     }
     decoder
@@ -1137,20 +1201,12 @@ fn qpack_decode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first
     let wire = records(&format!("qpack_{mode}_{}", set.name));
     let (pairs, tail) = wire.as_chunks::<2>();
     assert!(tail.is_empty() && pairs.len() == REQUESTS);
-    let mut lines = qpack::Lines::new(qpack_limits(table), budget).unwrap();
     let mut response = output();
-    let mut fields = Vec::new();
-    drop(qpack_pass(
-        table,
-        budget,
-        pairs,
-        &mut lines,
-        &mut response,
-        |i, block| keep(&mut fields, i, block),
-    ));
+    let fields = kept(|keep, next| drop(qpack_pass(table, budget, pairs, keep, &mut response, next)));
     same(&fields, &set.fields).unwrap_or_else(|cause| panic!("rsnetwork's {case}: {cause}"));
+    let mut views = Views::new();
     held(&case, "rsnetwork", || {
-        qpack_pass(table, budget, pairs, &mut lines, &mut response, |_, _| {})
+        qpack_pass(table, budget, pairs, &mut views, &mut response, |_, _| {})
     });
     let ours: Timed<'_> = Box::new(move |b| {
         b.iter(|| {
@@ -1158,11 +1214,9 @@ fn qpack_decode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first
                 table,
                 budget,
                 black_box(pairs),
-                &mut lines,
+                &mut views,
                 &mut response,
-                |_, block| {
-                    black_box(block);
-                },
+                |_, _| {},
             ))
         })
     });

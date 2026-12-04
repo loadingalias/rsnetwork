@@ -6,13 +6,13 @@ use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::Instant;
 
-use super::connection::{Connection, Event};
+use super::connection::{Connection, Event, Message};
 use super::frame::ErrorCode;
-use super::message::{self, Answer, Refusal, Request};
+use super::message::Refusal;
 use super::{Limits, Role};
 use crate::body::{Consumer, Outcome, Trailers};
 use crate::drive::{Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits};
-use crate::hpack::Lines;
+use crate::message::{RequestHead, ResponseHead};
 
 /// An event of a [`Session`].
 pub(crate) enum Step {
@@ -20,23 +20,18 @@ pub(crate) enum Step {
     Request {
         stream: u32,
         end_stream: bool,
-        head: Result<Request, Refusal>,
+        head: Result<RequestHead, Refusal>,
     },
-    /// A response section on a stream of a client.
+    /// A response section on a stream of a client: interim (1xx) or final.
     Response {
         stream: u32,
         end_stream: bool,
-        answer: Result<Answer, Refusal>,
+        head: Result<ResponseHead, Refusal>,
     },
-    /// The trailer section of a stream: its fields as `name: value` and CR LF.
+    /// The trailer section of a stream.
     Trailers {
         stream: u32,
-        trailers: Result<Lease, Refusal>,
-    },
-    /// A header section larger than `SETTINGS_MAX_HEADER_LIST_SIZE`. The HPACK state stayed in
-    /// step, so the connection goes on.
-    TooLarge {
-        stream: u32,
+        trailers: Result<Trailers, Refusal>,
     },
     Data {
         stream: u32,
@@ -57,10 +52,9 @@ pub(crate) enum Step {
     },
 }
 
-/// One HTTP/2 connection of the vocabulary, with the one decode buffer of its header blocks.
+/// One HTTP/2 connection of the vocabulary.
 pub(crate) struct Session {
     connection: Connection,
-    lines: Lines,
     budget: Budget,
 }
 
@@ -79,10 +73,8 @@ impl Session {
         if role == Role::Server {
             connection.track(outbound, budget)?;
         }
-        let lines = Lines::new(connection.header_limits(), budget)?;
         Ok(Self {
             connection,
-            lines,
             budget: budget.clone(),
         })
     }
@@ -103,44 +95,35 @@ impl Session {
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<Step>, Turn) {
-        let Self {
-            connection,
-            lines,
-            budget,
-        } = self;
-        let server = connection.role() == Role::Server;
-        let (event, mut turn) = connection.drive(inbound, outbound, lines, now);
+        let (event, mut turn) = self.connection.drive(inbound, outbound, now);
         let step = match event {
             Some(Event::Headers {
                 stream,
                 end_stream,
-                lines: Some(block),
-            }) => Some(if server {
-                Step::Request {
+                message,
+            }) => Some(match message {
+                Ok(Message::Request(head)) => Step::Request {
                     stream,
                     end_stream,
-                    head: message::request(block, budget),
-                }
-            } else {
-                Step::Response {
+                    head: Ok(head),
+                },
+                Ok(Message::Response(head)) => Step::Response {
                     stream,
                     end_stream,
-                    answer: message::response(block, budget),
-                }
+                    head: Ok(head),
+                },
+                Err(refusal) if self.connection.role() == Role::Server => Step::Request {
+                    stream,
+                    end_stream,
+                    head: Err(refusal),
+                },
+                Err(refusal) => Step::Response {
+                    stream,
+                    end_stream,
+                    head: Err(refusal),
+                },
             }),
-            Some(
-                Event::Headers {
-                    stream, lines: None, ..
-                }
-                | Event::Trailers { stream, lines: None },
-            ) => Some(Step::TooLarge { stream }),
-            Some(Event::Trailers {
-                stream,
-                lines: Some(block),
-            }) => Some(Step::Trailers {
-                stream,
-                trailers: message::trailers(block, budget),
-            }),
+            Some(Event::Trailers { stream, trailers }) => Some(Step::Trailers { stream, trailers }),
             Some(Event::Data {
                 stream,
                 data,
@@ -243,12 +226,16 @@ impl Inflow {
     }
 
     /// Takes the trailer section, which ends a body of `declared` bytes.
-    pub(crate) fn trailers(&mut self, trailers: Result<Lease, Refusal>, declared: Option<u64>) -> Result<(), Refusal> {
-        let lines = trailers?;
+    pub(crate) fn trailers(
+        &mut self,
+        trailers: Result<Trailers, Refusal>,
+        declared: Option<u64>,
+    ) -> Result<(), Refusal> {
+        let trailers = trailers?;
         if declared.is_some_and(|declared| declared != self.received) {
             return Err(Refusal::Malformed);
         }
-        self.end(Outcome::Complete(Some(Trailers { lines })));
+        self.end(Outcome::Complete(Some(trailers)));
         Ok(())
     }
 

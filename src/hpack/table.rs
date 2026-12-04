@@ -85,7 +85,7 @@ const FIRST_ENTRIES: usize = 2;
 
 /// The least size of 1, 1.25, 1.5, or 1.75 times a power of two that is `need` or more. A growth
 /// to it leaves at most a quarter of the new capacity free, where doubling left up to half.
-fn quarter(need: usize) -> usize {
+pub(crate) fn quarter(need: usize) -> usize {
     let Some(power) = need.checked_ilog2() else {
         return 0;
     };
@@ -254,15 +254,6 @@ impl Table {
         let (start, name) = (entry.start as usize, entry.name as usize);
         let value = self.wrap(start + name);
         Some((self.span(start, name), self.span(value, entry.value as usize)))
-    }
-
-    /// The name and the value of entry `index`, where 0 is the newest, as one string, and the
-    /// length of the name.
-    #[inline(always)]
-    pub(crate) fn line(&self, index: usize) -> Option<(Bytes<'_>, usize)> {
-        let entry = self.entries.get(index)?;
-        let name = entry.name as usize;
-        Some((self.span(entry.start as usize, name + entry.value as usize), name))
     }
 
     /// Whether entry `index`, where 0 is the newest, has the name `name` and the value `value`. One

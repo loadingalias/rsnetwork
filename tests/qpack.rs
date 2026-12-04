@@ -3,6 +3,7 @@
 //! the sensitive-field rule.
 
 mod counting;
+mod sink;
 
 use core::assert_matches;
 use core::num::NonZeroU64;
@@ -13,7 +14,7 @@ use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Kind;
 use rsnetwork::qpack::{
-    DecodeError, Decoder, EncodeError, Encoder, EncoderLimits, FieldLine, Full, Limits, Lines, Settings, StreamError,
+    DecodeError, Decoder, EncodeError, Encoder, EncoderLimits, FieldLine, Full, Limits, Settings, StreamError,
 };
 
 use counting::allocations;
@@ -92,7 +93,7 @@ fn encode(encoder: &mut Encoder, stream: u64, lines: &[FieldLine<'_>]) -> (Vec<u
 /// A decoder, the lines that it decodes into, and the bytes that it wrote on the decoder stream.
 struct Peer {
     decoder: Decoder,
-    lines: Lines,
+    lines: sink::Collect,
     stream: WriteLoan<Backing>,
 }
 
@@ -100,7 +101,7 @@ impl Peer {
     fn new(limits: Limits, budget: &Budget) -> Self {
         Self {
             decoder: Decoder::new(limits, budget).expect("the budget pays for the decoder"),
-            lines: Lines::new(limits, budget).expect("the budget pays for the lines"),
+            lines: sink::Collect::new(limits.list_bytes),
             stream: region(1 << 20),
         }
     }
@@ -121,10 +122,10 @@ impl Peer {
     }
 
     fn decode(&mut self, stream: u64, section: &[u8]) -> Result<Section, DecodeError> {
-        let block = self
-            .decoder
-            .decode(stream, section, &mut self.lines, &mut self.stream)?;
-        Ok(block
+        self.decoder
+            .decode(stream, section, self.lines.clear(), &mut self.stream)?;
+        Ok(self
+            .lines
             .lines()
             .map(|line| (line.name.to_vec(), line.value.to_vec()))
             .collect())
@@ -519,11 +520,10 @@ fn a_sensitive_line_never_enters_the_dynamic_table() {
         assert_eq!(instructions, expected);
         let bytes = [prefix, section].concat();
         peer.receive(&instructions);
-        let block = peer
-            .decoder
-            .decode(stream, &bytes, &mut peer.lines, &mut peer.stream)
+        peer.decoder
+            .decode(stream, &bytes, peer.lines.clear(), &mut peer.stream)
             .expect("the section decodes");
-        let marks: Vec<_> = block.lines().map(|line| (line.name, line.never_indexed)).collect();
+        let marks: Vec<_> = peer.lines.lines().map(|line| (line.name, line.never_indexed)).collect();
         assert_eq!(
             marks,
             [
@@ -555,11 +555,10 @@ fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
             let (prefix, section, instructions) = encode(&mut encoder, stream, &lines);
             peer.receive(&instructions);
             let bytes = [prefix, section].concat();
-            let block = peer
-                .decoder
-                .decode(stream, &bytes, &mut peer.lines, &mut peer.stream)
+            peer.decoder
+                .decode(stream, &bytes, peer.lines.clear(), &mut peer.stream)
                 .expect("the section decodes");
-            let marks: Vec<_> = block.lines().map(|line| line.never_indexed).collect();
+            let marks: Vec<_> = peer.lines.lines().map(|line| line.never_indexed).collect();
             assert_eq!(
                 marks,
                 [mark, mark],
@@ -730,8 +729,6 @@ fn a_codec_that_the_budget_cannot_pay_allocates_nothing() {
     let budget = Budget::new(NonZeroU64::new(64).expect("not zero"));
     let (decoder, count) = allocations(|| Decoder::new(limits(4096, 16), &budget).map(|_| ()));
     assert_eq!((decoder.map_err(|error| error.kind()), count), (Err(Kind::Overload), 0));
-    let (lines, count) = allocations(|| Lines::new(limits(4096, 16), &budget).map(|_| ()));
-    assert_eq!((lines.map_err(|error| error.kind()), count), (Err(Kind::Overload), 0));
     let encoder_limits = EncoderLimits {
         table_bytes: 4096,
         sections: 8,

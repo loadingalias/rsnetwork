@@ -24,19 +24,52 @@ that it names. Its stream is then blocked: the section waits until the insertion
 ## Example
 
 The code runs in a function that returns `Result<(), Box<dyn std::error::Error>>`. The module
-documentation of `rsnetwork::qpack` runs the same example as a test.
+documentation of `rsnetwork::qpack` runs the same example as a test. The sink `Lines` writes the
+section as text for the example. The HTTP/3 engine has a sink of its own: the head of the message.
 
 ```rust
 use core::num::NonZeroU64;
 
 use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::qpack::{Decoder, Encoder, EncoderLimits, FieldLine, Limits, Lines, Settings};
+use rsnetwork::qpack::{Decoder, Encoder, EncoderLimits, FieldLine, Flow, Limits, Settings, Sink, Text};
+
+/// The lines of a section as text, `name: value` and LF for each.
+#[derive(Default)]
+struct Lines {
+    text: Vec<u8>,
+    room: Vec<u8>,
+}
+
+impl Lines {
+    fn take(&mut self, text: Text<'_>, end: &[u8]) -> Flow {
+        match text {
+            Text::Bytes(first, second) => self.text.extend([first, second].concat()),
+            Text::Room(len) => self.text.extend_from_slice(&self.room[..len]),
+        }
+        self.text.extend_from_slice(end);
+        Flow::Next
+    }
+}
+
+impl Sink for Lines {
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.room.resize(len, 0);
+        Some(&mut self.room)
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        self.take(name, b": ")
+    }
+
+    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+        self.take(value, b"\n")
+    }
+}
 
 let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 let limits = Limits { table_bytes: 4096, blocked_streams: 16, list_bytes: 16 * 1024, work: 64 * 1024 };
 let mut decoder = Decoder::new(limits, &budget)?;
-let mut lines = Lines::new(limits, &budget)?;
 let mut encoder = Encoder::new(EncoderLimits { table_bytes: 4096, sections: 64 }, &budget)?;
 // The settings that the peer's decoder sent.
 encoder.set_peer(Settings { table_bytes: 4096, blocked_streams: 16 })?;
@@ -50,9 +83,9 @@ let prefix = encoder.encode(0, request.iter().copied(), &mut section, &mut encod
 let bytes = [prefix.bytes(), section.filled()].concat();
 
 decoder.receive(encoder_stream.filled(), &mut decoder_stream)?;
-let block = decoder.decode(0, &bytes, &mut lines, &mut decoder_stream)?;
-let decoded: Vec<_> = block.lines().map(|line| (line.name, line.value)).collect();
-assert_eq!(decoded[2], (&b"x-trace"[..], &b"7f3a"[..]));
+let mut lines = Lines::default();
+decoder.decode(0, &bytes, &mut lines, &mut decoder_stream)?;
+assert_eq!(lines.text, b":method: GET\n:path: /notes\nx-trace: 7f3a\n");
 // The acknowledgement goes back to the encoder on the decoder stream.
 encoder.receive(decoder_stream.filled())?;
 ```
@@ -107,13 +140,12 @@ lowercase names (RFC 9114, section 4.2).
 
 1. Make one decoder for each connection with `Decoder::new(limits, &budget)`. Send the first three
    limits in your SETTINGS frame: see [Limits](#limits).
-2. Make the space for the decoded lines with `Lines::new(limits, &budget)`, with the limits of the
-   decoder. One `Lines` serves one decode at a time.
+2. Implement `Sink` on the place where the lines go, as for [HPACK](hpack.md#decode-a-header-block).
 3. Give each byte of the encoder stream, in its order, to
    `decoder.receive(bytes, &mut decoder_stream)`. It gives the number of bytes that it read. When
    that is less than `bytes`, the call stopped at its work limit: give the rest in a later call.
-4. Give each complete field section to `decoder.decode(stream, &section, &mut lines, &mut decoder_stream)`.
-   On success, `block.lines()` gives the field lines in their order.
+4. Give each complete field section to `decoder.decode(stream, &section, &mut sink, &mut decoder_stream)`.
+   The sink takes the lines in their order.
 5. When `decode` gives `DecodeError::Blocked`, keep the bytes of the section. After each
    `receive`, call `decoder.unblocked()` until it gives `None`, and decode the section of each
    stream that it gives.
@@ -132,8 +164,10 @@ When a region has no room for an acknowledgement or a cancellation, the call ref
 and it changes nothing. Send the decoder stream, and call again with room. An instruction has at
 most 11 bytes.
 
-The block borrows the `Lines`. Copy each value that you keep before the next decode into them. A
-line has the `never_indexed` mark when the peer sent it as a literal that is never indexed.
+The sink takes each line as a view or as a Huffman string in its room, as
+[HPACK](hpack.md#decode-a-header-block) gives them. A section that blocks gives no line, and a
+section that breaks RFC 9204 can give lines before its refusal: drop them. `value` gets the
+`never_indexed` mark when the peer sent the line as a literal that is never indexed.
 
 ## Limits
 
@@ -143,7 +177,7 @@ later, also after a peer changed the table. The state of each codec allocates on
 from that charge, at most to its limit. The dynamic table and its entry positions grow in quarter
 steps: each growth takes the least size of 1, 1.25, 1.5, or 1.75 times a power of two that holds
 the need. The index of the encoder and the list of the sections that wait grow by doubling. A
-field section allocates nothing. A budget that cannot pay refuses `Decoder::new`, `Lines::new`, or
+field section allocates nothing. A budget that cannot pay refuses `Decoder::new` or
 `Encoder::new` with `Kind::Overload`, and nothing is allocated.
 
 An encoder whose table has no room holds no state of a dynamic table: `Encoder::new` allocates
@@ -174,7 +208,7 @@ hold the entries and one entry in progress, at most twice `table_bytes`.
 | --- | --- | --- |
 | `Limits::table_bytes` | The capacity of the dynamic table. Send it as your `SETTINGS_QPACK_MAX_TABLE_CAPACITY`. A larger capacity on the encoder stream is an error of the encoder stream. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes` for the table, 12 bytes for the position of each of at most `table_bytes / 32` entries, and `table_bytes` for the entry of an instruction in progress, which the table holds after its entries |
 | `Limits::blocked_streams` | The streams that wait for insertions at one time. Send it as your `SETTINGS_QPACK_BLOCKED_STREAMS`. One stream more is a connection error | `Decoder::new` charges 16 bytes for each blocked stream |
-| `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | `Lines::new` charges `list_bytes`, and 20 bytes for the position of each of at most `list_bytes / 32` lines. A `list_bytes` of 2 GiB or more refuses with `Kind::Overload` |
+| `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | None in the decoder. A Huffman string decodes into at most the rest of the list in the room of the sink. The head of an HTTP/3 message charges `list_bytes` while it decodes, and keeps the charge of its bytes |
 | `Limits::work` | The work of one call to `receive`: the bytes that it reads, and each byte that it copies to the dynamic table | None |
 | `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it keeps while the table has no room, and 2,048 bytes more for a `table_bytes` below 2,048. The kept literals take their memory when you make the encoder, because its capacity starts at zero |
 | `EncoderLimits::sections` | The sections with references to the dynamic table that wait for their acknowledgement. When this many wait, the next sections use only the static table and literals | `Encoder::new` charges 24 bytes for each section. The list grows only when each of its places holds a section that waits |
@@ -182,8 +216,8 @@ hold the entries and one entry in progress, at most twice `table_bytes`.
 A call to `receive` stops at the first step after its work reaches `work`, and then it read fewer
 bytes than you gave. A step is one part of an instruction, and it copies at most two entries of the
 table. Thus a call does at most `work` and two times `table_bytes`. Each call makes at least one
-step, so a small limit slows the encoder stream but cannot stop it. A field section copies at most
-`list_bytes`, so the frame size of the section and `list_bytes` bound the work of `decode`.
+step, so a small limit slows the encoder stream but cannot stop it. A field section gives the sink
+at most `list_bytes`, so the frame size of the section and `list_bytes` bound the work of `decode`.
 
 The encoder reads each decoder instruction with at most one pass over the sections that wait, so
 `sections` bounds the work of each byte of the decoder stream.
@@ -197,7 +231,6 @@ The encoder reads each decoder instruction with at most one pass over the sectio
 | `DecodeError::TooManyBlocked` | The section would block one stream more than `blocked_streams` | End the connection with `QPACK_DECOMPRESSION_FAILED` |
 | `DecodeError::Malformed` | The section breaks RFC 9204: an index past a table, a reference to an evicted entry or at the Required Insert Count, a Base below zero, a string past the end, an EOS symbol or bad padding in a Huffman string, or a Required Insert Count that is not one more than the largest reference. It also follows a refused encoder stream | End the connection with `QPACK_DECOMPRESSION_FAILED` |
 | `DecodeError::Full` | The region for the decoder stream has no room for the Section Acknowledgment | Send the decoder stream, and decode again |
-| `DecodeError::Misuse` | The `Lines` are smaller than the limits of the decoder need | Make the lines with `Lines::new` and the limits of the decoder |
 | `StreamError::Encoder` | An encoder instruction breaks RFC 9204: a capacity above `table_bytes`, an entry larger than the capacity, a reference to no entry, or a bad integer or Huffman string | End the connection with `QPACK_ENCODER_STREAM_ERROR` |
 | `StreamError::Decoder` | A decoder instruction breaks RFC 9204: an acknowledgement of a stream with no section that waits, or an Insert Count Increment of zero or past the insertions | End the connection with `QPACK_DECODER_STREAM_ERROR` |
 | `StreamError::Memory` | The allocator did not give the memory that the charge of the decoder reserved for its table or for an instruction | End the connection with `H3_INTERNAL_ERROR` |

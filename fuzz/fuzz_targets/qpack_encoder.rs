@@ -20,9 +20,9 @@ use core::num::NonZeroU64;
 use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::qpack::{
-    DecodeError, Decoder, EncodeError, Encoder, EncoderLimits, FieldLine, Limits, Lines, Settings, StreamError,
+    DecodeError, Decoder, EncodeError, Encoder, EncoderLimits, FieldLine, Limits, Settings, StreamError,
 };
-use rsnetwork_fuzz::allocated;
+use rsnetwork_fuzz::{Collect, allocated};
 
 /// Table capacities, blocked streams, section limits, and rooms that the control bytes select.
 const TABLES: [usize; 4] = [0, 64, 256, 4096];
@@ -78,7 +78,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         work: 1 << 24,
     };
     let mut decoder = Decoder::new(decoder_limits, &budget).expect("the budget pays for the decoder");
-    let mut decoded_lines = Lines::new(decoder_limits, &budget).expect("the budget pays for the lines");
+    let mut decoded_lines = Collect::new(decoder_limits.list_bytes);
     let mut rest = records;
     while let &[kind, high, low, ref after @ ..] = rest {
         let len = usize::from(u16::from_be_bytes([high, low])).min(after.len());
@@ -114,13 +114,17 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             .expect("the decoder reads the encoder stream");
         assert_eq!(read, instructions.filled().len(), "the decoder stopped early");
         let bytes = [prefix.bytes(), section.filled()].concat();
-        let block = match decoder.decode(stream, &bytes, &mut decoded_lines, &mut back) {
-            Ok(block) => block,
+        match decoder.decode(stream, &bytes, decoded_lines.clear(), &mut back) {
+            Ok(()) => {}
             Err(DecodeError::Blocked) => panic!("a section waits after its instructions"),
             Err(error) => panic!("the decoder refused the section: {error}"),
-        };
-        assert_eq!(block.len(), lines.len(), "the decoder read another number of lines");
-        for (line, again) in lines.iter().zip(block.lines()) {
+        }
+        assert_eq!(
+            decoded_lines.lines().count(),
+            lines.len(),
+            "the decoder read another number of lines"
+        );
+        for (line, again) in lines.iter().zip(decoded_lines.lines()) {
             assert_eq!((line.name, line.value), (again.name, again.value), "a line changed");
             assert!(
                 !line.never_indexed || again.never_indexed,

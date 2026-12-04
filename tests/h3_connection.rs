@@ -4,6 +4,8 @@
 mod counting;
 #[expect(dead_code, reason = "the QUIC suites share the path and its impairment profiles")]
 mod quic_path;
+#[expect(dead_code, reason = "the case decodes one section, so it clears no lines")]
+mod sink;
 
 /// The datagrams of each pair move in memory.
 type Net = quic_path::Memory;
@@ -864,11 +866,11 @@ fn a_field_section_uses_literals_when_an_insertion_exceeds_encoder_stream_credit
     assert_eq!(bytes[..2], [0, 0], "the section requires no insertion");
     let limits = h3::Limits::default().decoder;
     let mut qpack = rsnetwork::qpack::Decoder::new(limits, &budget()).unwrap();
-    let mut lines = rsnetwork::qpack::Lines::new(limits, &budget()).unwrap();
+    let mut lines = sink::Collect::new(limits.list_bytes);
     let mut feedback = rsnetwork::buffer::WriteLoan::new(Vec::new());
-    let block = qpack.decode(id.get(), bytes, &mut lines, &mut feedback).unwrap();
+    qpack.decode(id.get(), bytes, &mut lines, &mut feedback).unwrap();
     assert!(
-        block
+        lines
             .lines()
             .any(|line| line.name == b"x-result" && line.value == value)
     );

@@ -1,5 +1,7 @@
 //! HTTP/3 frame boundaries and stream placement from RFC 9114, sections 6 and 7.
 
+mod sink;
+
 use rsnetwork::h3::frame::{Decoder, Error, Header, Kind, Part, Stream, StreamType, WriteError};
 
 #[test]
@@ -31,7 +33,7 @@ fn early_hints_and_the_final_response_have_separate_qpack_sections() {
     };
     let budget = Budget::new(NonZeroU64::new(64 << 10).unwrap());
     let mut qpack = qpack::Decoder::new(limits, &budget).unwrap();
-    let mut lines = qpack::Lines::new(limits, &budget).unwrap();
+    let mut lines = sink::Collect::new(limits.list_bytes);
     let mut feedback = WriteLoan::new(Vec::<u8>::new());
     let mut frames = Decoder::new(Stream::Response);
     let mut sections = Vec::new();
@@ -43,9 +45,9 @@ fn early_hints_and_the_final_response_have_separate_qpack_sections() {
                 bytes,
                 end: true,
             } => {
-                let block = qpack.decode(0, bytes, &mut lines, &mut feedback).unwrap();
+                qpack.decode(0, bytes, lines.clear(), &mut feedback).unwrap();
                 sections.push(
-                    block
+                    lines
                         .lines()
                         .map(|line| (line.name.to_vec(), line.value.to_vec()))
                         .collect::<Vec<_>>(),

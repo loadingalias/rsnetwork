@@ -20,8 +20,8 @@ use core::num::NonZeroU64;
 
 use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::qpack::{DecodeError, Decoder, Encoder, EncoderLimits, FieldLine, Limits, Lines, Settings, StreamError};
-use rsnetwork_fuzz::allocated;
+use rsnetwork::qpack::{DecodeError, Decoder, Encoder, EncoderLimits, FieldLine, Limits, Settings, StreamError};
+use rsnetwork_fuzz::{Collect, allocated};
 
 /// Table capacities, blocked streams, list sizes, work limits, and rooms that the control bytes
 /// select.
@@ -39,7 +39,7 @@ fn region(capacity: usize) -> WriteLoan<Backing> {
 struct Echo {
     encoder: Encoder,
     decoder: Decoder,
-    lines: Lines,
+    lines: Collect,
 }
 
 impl Echo {
@@ -67,7 +67,7 @@ impl Echo {
         Self {
             encoder,
             decoder: Decoder::new(limits, budget).expect("the budget pays for the second decoder"),
-            lines: Lines::new(limits, budget).expect("the budget pays for the second lines"),
+            lines: Collect::new(limits.list_bytes),
         }
     }
 
@@ -84,16 +84,15 @@ impl Echo {
             .expect("the second decoder reads the encoder stream");
         assert_eq!(read, instructions.filled().len(), "the second decoder stopped early");
         let bytes = [prefix.bytes(), section.filled()].concat();
-        let decoded = self
-            .decoder
-            .decode(stream, &bytes, &mut self.lines, &mut back)
+        self.decoder
+            .decode(stream, &bytes, self.lines.clear(), &mut back)
             .expect("the second decoder reads the encoder");
         assert_eq!(
-            decoded.len(),
+            self.lines.lines().count(),
             received.len(),
             "the second decoder read another number of lines"
         );
-        for (line, again) in received.iter().zip(decoded.lines()) {
+        for (line, again) in received.iter().zip(self.lines.lines()) {
             assert_eq!((line.name, line.value), (again.name, again.value), "a line changed");
             assert!(
                 !line.never_indexed || again.never_indexed,
@@ -120,7 +119,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     let room = ROOMS[pick(*room, 0)];
     let budget = Budget::new(NonZeroU64::new(1 << 26).expect("not zero"));
     let mut decoder = Decoder::new(limits, &budget).expect("the budget pays for the decoder");
-    let mut lines = Lines::new(limits, &budget).expect("the budget pays for the lines");
+    let mut lines = Collect::new(limits.list_bytes);
     let mut echo = Echo::new(&budget);
     // The streams that wait, with their sections.
     let mut waiting: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -151,7 +150,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
                                 Err(StreamError::Encoder),
                                 "a later read"
                             );
-                            let later = decoder.decode(stream, &[0, 0], &mut lines, &mut out).map(|_| ());
+                            let later = decoder.decode(stream, &[0, 0], lines.clear(), &mut out).map(|_| ());
                             assert_eq!(later, Err(DecodeError::Malformed), "a later section");
                             // A connection error ends the connection.
                             return;
@@ -184,18 +183,20 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         }
         for (stream, section) in ready {
             let mut small = region(room);
-            let (result, allocations) = allocated(|| decoder.decode(stream, &section, &mut lines, &mut small));
+            let (result, allocations) = allocated(|| decoder.decode(stream, &section, lines.clear(), &mut small));
             assert_eq!(allocations, 0, "a decode allocated");
-            let owned = |block: rsnetwork::qpack::Block<'_>| -> Vec<(Vec<u8>, Vec<u8>, bool)> {
-                block
+            let owned = |lines: &Collect| -> Vec<(Vec<u8>, Vec<u8>, bool)> {
+                lines
                     .lines()
                     .map(|line| (line.name.to_vec(), line.value.to_vec(), line.never_indexed))
                     .collect()
             };
-            let mut result = result.map(owned);
+            let mut result = result.map(|()| owned(&lines));
             if let Err(DecodeError::Full(_)) = result {
                 // A new region: earlier reads of the record can fill `out` with increments.
-                result = decoder.decode(stream, &section, &mut lines, &mut region(64)).map(owned);
+                result = decoder
+                    .decode(stream, &section, lines.clear(), &mut region(64))
+                    .map(|()| owned(&lines));
                 assert!(
                     !matches!(
                         result,
@@ -242,7 +243,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
                     return;
                 }
                 Err(DecodeError::Malformed) => return,
-                Err(error @ (DecodeError::Misuse | DecodeError::Full(_))) => panic!("a decode refused with {error}"),
+                Err(error @ DecodeError::Full(_)) => panic!("a decode refused with {error}"),
             }
         }
         assert_eq!(budget.available(), available, "a call changed the charge");

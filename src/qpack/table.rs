@@ -142,14 +142,6 @@ impl Dynamic {
         self.ring.get(usize::try_from(position).ok()?)
     }
 
-    /// The name and the value of the entry with absolute index `index` as one string, and the
-    /// length of the name, if the table holds it.
-    #[inline(always)]
-    pub(crate) fn line(&self, index: u64) -> Option<(Bytes<'_>, usize)> {
-        let position = self.inserted.checked_sub(index)?.checked_sub(1)?;
-        self.ring.line(usize::try_from(position).ok()?)
-    }
-
     /// Adds an entry after it evicts the oldest entries until the entry fits. The caller checks
     /// that the entry is at most the capacity.
     pub(crate) fn insert(&mut self, name: &[u8], value: &[u8]) {

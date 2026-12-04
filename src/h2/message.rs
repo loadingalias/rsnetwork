@@ -7,24 +7,32 @@
 //! missing, a field is connection-specific (section 8.2.2), or `content-length` is not one
 //! decimal number. Its stream ends with a stream error `PROTOCOL_ERROR`.
 //!
-//! A checked head copies its decoded lines into one charged region of their exact size: the
-//! values of its pseudo-header fields, and then each field as `name: value` and CR LF, which
-//! [`Fields`] reads. The HPACK decoder of the connection keeps its own buffer for the next block.
+//! A received head is the [`Sink`] of its decode (N219): it checks each line one time and writes
+//! it one time into one charged region, the values of its pseudo-header fields and then each field
+//! as `name: value` and CR LF, which [`Fields`] reads. The region starts at the size of the last
+//! section of its connection, grows in quarter steps, and keeps the size of its bytes at the end.
 
 use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 
 use crate::drive::{Error, Kind};
-use crate::hpack::{Block, FieldLine};
-use crate::message::{Fields, charged, region};
+use crate::hpack::huffman::put;
+use crate::hpack::table::quarter;
+use crate::hpack::{FieldLine, Flow, Sink, Text};
+use crate::message::{Fields, charged, lease_charge, lease_size};
+use crate::priority::Priority;
 use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm, decimal};
 
 /// Why a received header section has no head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    /// The section breaks RFC 9113, section 8. Reset the stream with `PROTOCOL_ERROR`.
+pub enum Refusal {
+    /// The section breaks RFC 9113, section 8, or RFC 9114, section 4.2. Reset the stream with
+    /// `PROTOCOL_ERROR`, or `H3_MESSAGE_ERROR`.
     Malformed,
-    /// The budget cannot pay for the copy of the lines. The stream did not go up: reset it with
+    /// The decoded lines are larger than the header list limit. The decode kept the compression
+    /// state in step, so the connection continues: refuse the stream.
+    TooLarge,
+    /// The budget cannot pay for the head. The stream did not go up: reset it with
     /// `REFUSED_STREAM`, so the peer can send it again.
     Capacity,
 }
@@ -99,12 +107,12 @@ impl Request {
     }
 }
 
-/// A received final response head.
+/// A received response head: an interim (1xx) or a final response.
 #[derive(Clone)]
 pub(crate) struct Response {
     pub(crate) bytes: Lease,
     status: Status,
-    length: Option<u64>,
+    pub(crate) length: Option<u64>,
 }
 
 impl Response {
@@ -130,54 +138,53 @@ impl Response {
     }
 }
 
-/// A received response section: an interim (1xx) response, which the client discards, or the
-/// final response.
-pub(crate) enum Answer {
-    Interim,
-    Final(Response),
-}
-
 /// The facts of the fields of a section, after the checks of each field.
+#[cfg(feature = "tls")]
 #[derive(Default)]
 struct Facts<'a> {
     length: Option<u64>,
     host: Option<&'a [u8]>,
-    /// The bytes of the fields as `name: value` and CR LF.
-    bytes: usize,
 }
 
-/// Checks the field (not pseudo-header) `line`, and adds its facts.
-fn field<'a>(line: FieldLine<'a>, facts: &mut Facts<'a>) -> Result<(), Refusal> {
-    let (name, value) = (line.name, line.value);
+/// Checks the field (not pseudo-header) `name: value` of a received section: the RFC 9110 syntax,
+/// a lowercase name, and no connection-specific field.
+fn checked(name: &[u8], value: &[u8]) -> Result<(), Refusal> {
     if Field::new(name, value).is_err() || name.iter().any(u8::is_ascii_uppercase) {
         return Err(Refusal::Malformed);
     }
     if CONNECTION_FIELDS.contains(&name) || (name == b"te" && value != b"trailers") {
         return Err(Refusal::Malformed);
     }
+    Ok(())
+}
+
+/// Takes `value`, a `content-length` value, into `length`: one decimal number, the same in each
+/// line.
+fn length(length: &mut Option<u64>, value: &[u8]) -> Result<(), Refusal> {
+    let value = decimal(value).ok_or(Refusal::Malformed)?;
+    if length.replace(value).is_some_and(|earlier| earlier != value) {
+        return Err(Refusal::Malformed);
+    }
+    Ok(())
+}
+
+/// Checks the field (not pseudo-header) `line`, and adds its facts.
+#[cfg(feature = "tls")]
+fn field<'a>(line: FieldLine<'a>, facts: &mut Facts<'a>) -> Result<(), Refusal> {
+    let (name, value) = (line.name, line.value);
+    checked(name, value)?;
     if name == b"content-length" {
-        let length = decimal(value).ok_or(Refusal::Malformed)?;
-        if facts.length.is_some_and(|earlier| earlier != length) {
-            return Err(Refusal::Malformed);
-        }
-        facts.length = Some(length);
+        length(&mut facts.length, value)?;
     }
-    if name == b"host" {
-        if facts.host.is_some() {
-            return Err(Refusal::Malformed);
-        }
-        facts.host = Some(value);
+    if name == b"host" && facts.host.replace(value).is_some() {
+        return Err(Refusal::Malformed);
     }
-    facts.bytes = facts
-        .bytes
-        .saturating_add(name.len())
-        .saturating_add(value.len())
-        .saturating_add(4);
     Ok(())
 }
 
 /// The pseudo-header fields of `block`, which come first, and the facts of its other fields.
 /// `pseudo` takes each pseudo-header field, and refuses one that the message does not have.
+#[cfg(feature = "tls")]
 fn section<'a>(
     lines: impl Iterator<Item = FieldLine<'a>>,
     mut pseudo: impl FnMut(&'a [u8], &'a [u8]) -> Result<(), Refusal>,
@@ -199,6 +206,7 @@ fn section<'a>(
 }
 
 /// Sets `slot` to `value`, and refuses a pseudo-header field that came before.
+#[cfg(feature = "tls")]
 fn once<'a>(slot: &mut Option<&'a [u8]>, value: &'a [u8]) -> Result<(), Refusal> {
     if slot.replace(value).is_some() {
         return Err(Refusal::Malformed);
@@ -206,57 +214,21 @@ fn once<'a>(slot: &mut Option<&'a [u8]>, value: &'a [u8]) -> Result<(), Refusal>
     Ok(())
 }
 
-/// Checks the request section `block` (RFC 9113, section 8.3.1), and copies it into a head
-/// charged to `budget`.
-pub(crate) fn request(block: Block<'_>, budget: &Budget) -> Result<Request, Refusal> {
-    let RequestFields {
-        method,
-        path,
-        authority,
-        scheme,
-        facts,
-    } = request_fields(block.lines())?;
-    let mut out = Out::new(
-        [Some(method), path, authority, scheme]
-            .into_iter()
-            .flatten()
-            .map(<[u8]>::len)
-            .sum::<usize>()
-            .saturating_add(facts.bytes),
-        budget,
-    )?;
-    let method = out.put(method);
-    let path = path.map(|path| out.put(path));
-    let authority = authority.map(|authority| out.put(authority));
-    let scheme = scheme.map(|scheme| out.put(scheme));
-    let fields = out.fields(block);
-    Ok(Request {
-        method,
-        target: path.or(authority).unwrap_or(method),
-        authority,
-        scheme,
-        fields,
-        length: facts.length,
-        bytes: out.lease(),
-    })
-}
-
-/// The checked pseudo-fields and length of an HTTP/2 or HTTP/3 request.
+/// The checked method and length of an HTTP/2 or HTTP/3 request that the application sends.
+#[cfg(feature = "tls")]
 pub(crate) struct RequestFields<'a> {
     pub(crate) method: &'a [u8],
-    path: Option<&'a [u8]>,
-    authority: Option<&'a [u8]>,
-    scheme: Option<&'a [u8]>,
     facts: Facts<'a>,
 }
 
+#[cfg(feature = "tls")]
 impl RequestFields<'_> {
-    #[cfg(feature = "tls")]
     pub(crate) fn length(&self) -> Option<u64> {
         self.facts.length
     }
 }
 
+#[cfg(feature = "tls")]
 pub(crate) fn request_fields<'a>(lines: impl Iterator<Item = FieldLine<'a>>) -> Result<RequestFields<'a>, Refusal> {
     let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
     let facts = section(lines, |name, value| match name {
@@ -267,6 +239,18 @@ pub(crate) fn request_fields<'a>(lines: impl Iterator<Item = FieldLine<'a>>) -> 
         _ => Err(Refusal::Malformed),
     })?;
     let method = method.ok_or(Refusal::Malformed)?;
+    request(method, scheme, authority, path, facts.host)?;
+    Ok(RequestFields { method, facts })
+}
+
+/// Checks the pseudo-header fields of a request (RFC 9113, section 8.3.1), with its `host`.
+fn request(
+    method: &[u8],
+    scheme: Option<&[u8]>,
+    authority: Option<&[u8]>,
+    path: Option<&[u8]>,
+    host: Option<&[u8]>,
+) -> Result<(), Refusal> {
     Method::new(method).map_err(|_| Refusal::Malformed)?;
     let connect = method == Method::CONNECT.as_bytes();
     // A CONNECT request has only the method and the authority (section 8.5).
@@ -288,49 +272,33 @@ pub(crate) fn request_fields<'a>(lines: impl Iterator<Item = FieldLine<'a>>) -> 
         }
         // A scheme with an authority component needs an authority (RFC 9110, section 7.2).
         let web = Scheme(scheme) == Scheme::HTTP || Scheme(scheme) == Scheme::HTTPS;
-        if web && authority.is_none() && facts.host.is_none() {
+        if web && authority.is_none() && host.is_none() {
             return Err(Refusal::Malformed);
         }
     }
     // The Host field gives the authority when the request has no `:authority`, and it must not
     // name another one.
-    match (authority, facts.host) {
+    match (authority, host) {
         (Some(authority), Some(host)) if !authority.eq_ignore_ascii_case(host) => return Err(Refusal::Malformed),
         _ => {}
     }
-    let authority = authority.or(facts.host);
-    if let Some(authority) = authority {
+    if let Some(authority) = authority.or(host) {
         let valid = Authority::new(authority).map_err(|_| Refusal::Malformed)?;
         if connect && valid.port().is_none() {
             return Err(Refusal::Malformed);
         }
     }
-    Ok(RequestFields {
-        method,
-        path,
-        authority,
-        scheme,
-        facts,
-    })
-}
-
-/// Checks the response section `block` (RFC 9113, section 8.3.2). A final response copies into
-/// a head charged to `budget`. A 204 or 304 response has the length 0.
-pub(crate) fn response(block: Block<'_>, budget: &Budget) -> Result<Answer, Refusal> {
-    let fields = ResponseFields::check(block.lines())?;
-    if fields.status.code() < 200 {
-        return Ok(Answer::Interim);
-    }
-    fields.retain(block, budget).map(Answer::Final)
+    Ok(())
 }
 
 /// Checked response semantics shared by the two multiplexed protocols.
+#[cfg(feature = "tls")]
 pub(crate) struct ResponseFields {
     pub(crate) status: Status,
     pub(crate) length: Option<u64>,
-    bytes: usize,
 }
 
+#[cfg(feature = "tls")]
 impl ResponseFields {
     pub(crate) fn check<'a>(lines: impl Iterator<Item = FieldLine<'a>>) -> Result<Self, Refusal> {
         let mut status = None;
@@ -338,40 +306,24 @@ impl ResponseFields {
             b"status" => once(&mut status, value),
             _ => Err(Refusal::Malformed),
         })?;
-        let status = status.and_then(Status::parse).ok_or(Refusal::Malformed)?;
-        if status.code() == 101 {
-            return Err(Refusal::Malformed);
-        }
-        let length = if status.code() < 200 || matches!(status.code(), 204 | 304) {
-            Some(0)
-        } else {
-            facts.length
-        };
-        Ok(Self {
-            status,
-            length,
-            bytes: facts.bytes,
-        })
-    }
-
-    pub(crate) fn retain(self, block: Block<'_>, budget: &Budget) -> Result<Response, Refusal> {
-        let mut out = Out::new(self.bytes, budget)?;
-        out.fields(block);
-        Ok(Response {
-            bytes: out.lease(),
-            status: self.status,
-            length: self.length,
-        })
+        let (status, length) = response(status.and_then(Status::parse), facts.length)?;
+        Ok(Self { status, length })
     }
 }
 
-/// Checks the trailer section `block` (RFC 9113, section 8.1), which has no pseudo-header field,
-/// and copies its fields into a region charged to `budget`, as `name: value` and CR LF.
-pub(crate) fn trailers(block: Block<'_>, budget: &Budget) -> Result<Lease, Refusal> {
-    let facts = section(block.lines(), |_, _| Err(Refusal::Malformed))?;
-    let mut out = Out::new(facts.bytes, budget)?;
-    out.fields(block);
-    Ok(out.lease())
+/// The status and the length of a response (RFC 9113, section 8.3.2): `:status`, which is not
+/// 101, and the `content-length`. A 1xx, 204, or 304 response has the length 0.
+fn response(status: Option<Status>, length: Option<u64>) -> Result<(Status, Option<u64>), Refusal> {
+    let status = status.ok_or(Refusal::Malformed)?;
+    if status.code() == 101 {
+        return Err(Refusal::Malformed);
+    }
+    let length = if status.code() < 200 || matches!(status.code(), 204 | 304) {
+        Some(0)
+    } else {
+        length
+    };
+    Ok((status, length))
 }
 
 #[cfg(feature = "tls")]
@@ -379,43 +331,344 @@ pub(crate) fn check_trailers<'a>(lines: impl Iterator<Item = FieldLine<'a>>) -> 
     section(lines, |_, _| Err(Refusal::Malformed)).map(drop)
 }
 
-/// The region of one head, which takes exactly the bytes that its checks counted.
-struct Out {
-    bytes: Vec<u8>,
-    charge: Permit,
+/// The kind of a received header section, which its head checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Section {
+    Request,
+    Response,
+    Trailers,
 }
 
-impl Out {
-    fn new(len: usize, budget: &Budget) -> Result<Self, Refusal> {
-        let (bytes, charge) = region(len, budget).ok_or(Refusal::Capacity)?;
-        Ok(Self { bytes, charge })
+/// A pseudo-header field of a request, in the order of [`Head::pseudos`], or `:status`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pseudo {
+    Method,
+    Scheme,
+    Authority,
+    Path,
+    Status,
+}
+
+/// The room of a head before the first section of its connection.
+const FIRST: usize = 256;
+
+/// A received header section, which its decode writes one line at a time (N219). It checks each
+/// line one time and writes it one time into one charged region: the values of the pseudo-header
+/// fields of a request, and then each field as `name: value` and CR LF.
+///
+/// It charges the largest head, `list_bytes`, before the decode, so no growth needs a charge,
+/// and the end of the section gives back the charge of the room that it does not use.
+pub(crate) struct Head {
+    section: Section,
+    /// The region: its first `len` bytes hold the head, and the zero bytes after them are its room.
+    bytes: Vec<u8>,
+    len: usize,
+    /// The largest region, which `charge` pays for.
+    max: usize,
+    charge: Permit,
+    /// The pseudo-header field of the line in progress, or `None` for a field with the name
+    /// `name`.
+    pseudo: Option<Pseudo>,
+    name: Span,
+    /// The values of `:method`, `:scheme`, `:authority`, and `:path`.
+    pseudos: [Option<Span>; 4],
+    status: Option<Status>,
+    /// Where the fields start, after the pseudo-header fields.
+    fields: Option<usize>,
+    length: Option<u64>,
+    host: Option<Span>,
+    /// The value of the first `priority` field, and whether another one came.
+    priority: Option<Span>,
+    priorities: bool,
+    /// The first line is a status of 1xx: an interim response (RFC 9110, section 15.2).
+    interim: bool,
+    lines: usize,
+    refusal: Option<Refusal>,
+}
+
+impl Head {
+    /// A head of `section` whose decoded list is at most `max` bytes, with room for `predicted`
+    /// bytes, the size of the last head of its connection. Refuses with [`Refusal::Capacity`]
+    /// when the budget cannot pay for `max` bytes, or the memory for the room is not available.
+    pub(crate) fn new(section: Section, predicted: usize, max: usize, budget: &Budget) -> Result<Self, Refusal> {
+        let charge = lease_charge(max, budget).ok_or(Refusal::Capacity)?;
+        let room = quarter(predicted.max(FIRST)).min(max);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(room).map_err(|_| Refusal::Capacity)?;
+        bytes.resize(room, 0);
+        let none = Span { start: 0, end: 0 };
+        Ok(Self {
+            section,
+            bytes,
+            len: 0,
+            max,
+            charge,
+            pseudo: None,
+            name: none,
+            pseudos: [None; 4],
+            status: None,
+            fields: None,
+            length: None,
+            host: None,
+            priority: None,
+            priorities: false,
+            interim: false,
+            lines: 0,
+            refusal: None,
+        })
     }
 
-    fn put(&mut self, part: &[u8]) -> Span {
-        let start = self.bytes.len();
-        self.bytes.extend_from_slice(part);
-        Span {
-            start,
-            end: self.bytes.len(),
-        }
+    /// The bytes of the head so far: the size that the next head of the connection starts with.
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
-    /// Writes each field of `block`, which the checks passed.
-    fn fields(&mut self, block: Block<'_>) -> Span {
-        let start = self.bytes.len();
-        for line in block.lines().filter(|line| !line.name.starts_with(b":")) {
-            for part in [line.name, b": ", line.value, b"\r\n"] {
-                self.bytes.extend_from_slice(part);
+    /// Whether the section is an interim response: its first line is a `:status` of 1xx.
+    pub(crate) fn interim(&self) -> bool {
+        self.interim
+    }
+
+    /// The priority that the `priority` fields of a request give (RFC 9218, section 5).
+    pub(crate) fn priority(&self) -> Priority {
+        let part = |span: Span| &self.bytes[span.start..span.end];
+        match (self.priority, self.priorities) {
+            (None, _) => Priority::DEFAULT,
+            (Some(span), false) => Priority::of_lines([part(span)]),
+            (Some(_), true) => {
+                let fields = Fields {
+                    block: &self.bytes[self.fields.unwrap_or(self.len)..self.len],
+                    known_remaining: 0,
+                };
+                Priority::of_lines(
+                    fields
+                        .filter(|field| field.name() == b"priority")
+                        .map(|field| field.value()),
+                )
             }
         }
-        Span {
-            start,
-            end: self.bytes.len(),
-        }
     }
 
-    fn lease(self) -> Lease {
-        charged(self.bytes, self.charge)
+    /// The checked request (RFC 9113, section 8.3.1).
+    pub(crate) fn request(self) -> Result<Request, Refusal> {
+        let part = |span: Option<Span>| span.map(|span| &self.bytes[span.start..span.end]);
+        let [method, scheme, authority, path] = self.pseudos;
+        if self.refusal.is_none() {
+            let method = part(method).ok_or(Refusal::Malformed)?;
+            request(method, part(scheme), part(authority), part(path), part(self.host))?;
+        }
+        let (fields, length, end) = (self.fields.unwrap_or(self.len), self.length, self.len);
+        let method = method.unwrap_or(Span { start: 0, end: 0 });
+        let authority = authority.or(self.host);
+        Ok(Request {
+            method,
+            target: path.or(authority).unwrap_or(method),
+            authority,
+            scheme,
+            fields: Span { start: fields, end },
+            length,
+            bytes: self.lease()?,
+        })
+    }
+
+    /// The checked response, interim or final (RFC 9113, section 8.3.2).
+    pub(crate) fn response(self) -> Result<Response, Refusal> {
+        let (status, length) = match self.refusal {
+            Some(refusal) => return Err(refusal),
+            None => response(self.status, self.length)?,
+        };
+        Ok(Response {
+            bytes: self.lease()?,
+            status,
+            length,
+        })
+    }
+
+    /// The checked trailer section, as `name: value` and CR LF (RFC 9113, section 8.1).
+    pub(crate) fn trailers(self) -> Result<Lease, Refusal> {
+        self.lease()
+    }
+
+    /// The bytes of the head as one lease, which keeps the charge of its capacity.
+    fn lease(self) -> Result<Lease, Refusal> {
+        if let Some(refusal) = self.refusal {
+            return Err(refusal);
+        }
+        let Self {
+            mut bytes,
+            len,
+            mut charge,
+            ..
+        } = self;
+        bytes.truncate(len);
+        if bytes.capacity() > quarter(len.max(FIRST)) {
+            bytes.shrink_to(quarter(len.max(FIRST)));
+        }
+        let kept = lease_size(bytes.capacity()).ok_or(Refusal::Capacity)? as u64;
+        if let Some(rest) = charge.amount().checked_sub(kept).filter(|&rest| rest > 0) {
+            drop(charge.split(rest));
+        }
+        Ok(charged(bytes, charge))
+    }
+
+    fn refuse(&mut self, refusal: Refusal) -> Flow {
+        self.refusal.get_or_insert(refusal);
+        Flow::Stop
+    }
+
+    /// Whether the region has `more` bytes of room after the head, after a growth when it needs
+    /// one.
+    #[inline(always)]
+    fn reserve(&mut self, more: usize) -> bool {
+        self.len + more <= self.bytes.len() || self.grow(self.len + more)
+    }
+
+    /// The growth of [`reserve`](Self::reserve), in quarter steps, at most to `max`, out of line:
+    /// a head that its prediction holds needs none.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, need: usize) -> bool {
+        if need > self.max {
+            return false;
+        }
+        let len = quarter(need).clamp(need, self.max);
+        if self.bytes.try_reserve_exact(len - self.bytes.len()).is_err() {
+            return false;
+        }
+        self.bytes.resize(len, 0);
+        true
+    }
+
+    /// Writes `text` after the head, and gives its place, or `None` when the memory for it is not
+    /// available. The bytes of a room are already there.
+    #[inline(always)]
+    fn put(&mut self, text: Text<'_>) -> Option<Span> {
+        let start = self.len;
+        match text {
+            Text::Bytes(first, second) => {
+                if !self.reserve(first.len() + second.len()) {
+                    return None;
+                }
+                let middle = start + first.len();
+                put(&mut self.bytes[start..middle], first);
+                put(&mut self.bytes[middle..middle + second.len()], second);
+                self.len = middle + second.len();
+            }
+            Text::Room(len) => self.len += len,
+        }
+        Some(Span { start, end: self.len })
+    }
+
+    /// Checks the field whose value is at `value`, after its name, and ends its line.
+    fn field(&mut self, value: Span) -> Result<(), Refusal> {
+        let name = &self.bytes[self.name.start..self.name.end];
+        let bytes = &self.bytes[value.start..value.end];
+        checked(name, bytes)?;
+        match name {
+            b"content-length" => length(&mut self.length, bytes)?,
+            b"host" if self.host.replace(value).is_some() => return Err(Refusal::Malformed),
+            b"priority" => self.priorities |= self.priority.replace(value).is_some(),
+            _ => {}
+        }
+        if !self.reserve(2) {
+            return Err(Refusal::Capacity);
+        }
+        self.bytes[self.len..self.len + 2].copy_from_slice(b"\r\n");
+        self.len += 2;
+        Ok(())
+    }
+}
+
+impl Sink for Head {
+    #[inline(always)]
+    fn room(&mut self, len: usize) -> Option<&mut [u8]> {
+        if !self.reserve(len) {
+            return None;
+        }
+        Some(&mut self.bytes[self.len..self.len + len])
+    }
+
+    fn name(&mut self, name: Text<'_>) -> Flow {
+        if self.refusal.is_some() {
+            return Flow::Stop;
+        }
+        let Some(span) = self.put(name) else {
+            return self.refuse(Refusal::Capacity);
+        };
+        if let Some(pseudo) = self.bytes[span.start..span.end].strip_prefix(b":") {
+            // Each pseudo-header field comes before the fields, and only its message has it.
+            let pseudo = match (self.section, pseudo) {
+                _ if self.fields.is_some() => return self.refuse(Refusal::Malformed),
+                (Section::Request, b"method") => Pseudo::Method,
+                (Section::Request, b"scheme") => Pseudo::Scheme,
+                (Section::Request, b"authority") => Pseudo::Authority,
+                (Section::Request, b"path") => Pseudo::Path,
+                (Section::Response, b"status") => Pseudo::Status,
+                _ => return self.refuse(Refusal::Malformed),
+            };
+            // The name of a pseudo-header field stays out of the head.
+            self.len = span.start;
+            self.pseudo = Some(pseudo);
+            return Flow::Next;
+        }
+        self.fields.get_or_insert(span.start);
+        (self.pseudo, self.name) = (None, span);
+        if !self.reserve(2) {
+            return self.refuse(Refusal::Capacity);
+        }
+        self.bytes[self.len..self.len + 2].copy_from_slice(b": ");
+        self.len += 2;
+        Flow::Next
+    }
+
+    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+        if self.refusal.is_some() {
+            return Flow::Stop;
+        }
+        let Some(span) = self.put(value) else {
+            return self.refuse(Refusal::Capacity);
+        };
+        let first = self.lines == 0;
+        self.lines += 1;
+        let checked = match self.pseudo.take() {
+            Some(Pseudo::Status) => {
+                // A response keeps only its fields: its status goes into its head as a number.
+                let value = &self.bytes[span.start..span.end];
+                self.interim = first && value.len() == 3 && value[0] == b'1';
+                let status = Status::parse(value);
+                self.len = span.start;
+                match status {
+                    Some(status) if self.status.replace(status).is_none() => Ok(()),
+                    _ => Err(Refusal::Malformed),
+                }
+            }
+            Some(pseudo) => match self.pseudos[pseudo as usize].replace(span) {
+                None => Ok(()),
+                Some(_) => Err(Refusal::Malformed),
+            },
+            None => self.field(span),
+        };
+        match checked {
+            Ok(()) => Flow::Next,
+            Err(refusal) => self.refuse(refusal),
+        }
+    }
+}
+
+/// The sink of a section that has no head: it takes no line, and its decode still keeps the
+/// compression state in step.
+pub(crate) struct Discard;
+
+impl Sink for Discard {
+    fn room(&mut self, _len: usize) -> Option<&mut [u8]> {
+        None
+    }
+
+    fn name(&mut self, _name: Text<'_>) -> Flow {
+        Flow::Stop
+    }
+
+    fn value(&mut self, _value: Text<'_>, _never_indexed: bool) -> Flow {
+        Flow::Stop
     }
 }
 
