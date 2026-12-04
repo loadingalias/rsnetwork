@@ -401,18 +401,21 @@ fn soa(message: &[u8], start: usize, end: usize) -> Option<Soa<'_>> {
     let bounded = message.get(..end)?;
     let mailbox_at = skip_name(bounded, start, Compression::Allowed)?;
     let fields = skip_name(bounded, mailbox_at, Compression::Allowed)?;
-    (fields.checked_add(20)? == end).then_some(())?;
+    // The five counters fill the rest of the data, with no byte after them.
+    let ([serial, refresh, retry, expire, minimum], []) = bounded.get(fields..)?.as_chunks::<4>() else {
+        return None;
+    };
     Some(Soa {
         primary: Name { message, at: start },
         mailbox: Name {
             message,
             at: mailbox_at,
         },
-        serial: u32_at(message, fields)?,
-        refresh: u32_at(message, fields.checked_add(4)?)?,
-        retry: u32_at(message, fields.checked_add(8)?)?,
-        expire: u32_at(message, fields.checked_add(12)?)?,
-        minimum: u32_at(message, fields.checked_add(16)?)?,
+        serial: u32::from_be_bytes(*serial),
+        refresh: u32::from_be_bytes(*refresh),
+        retry: u32::from_be_bytes(*retry),
+        expire: u32::from_be_bytes(*expire),
+        minimum: u32::from_be_bytes(*minimum),
     })
 }
 

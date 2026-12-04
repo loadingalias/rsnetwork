@@ -94,7 +94,7 @@ pub use stream::{Stream, StreamLimits};
 use crate::drive::{
     Accepted, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, Turn, TurnLimits, Work,
 };
-use crate::host::Engine;
+use crate::host::{Engine, try_copy};
 use crate::time::Instant;
 
 /// The largest TLS 1.3 record that a peer can send: a 5-byte header, 2^14 bytes of plaintext,
@@ -1136,14 +1136,12 @@ impl Facts {
                     Kind::Unsupported,
                     "the key algorithm of the peer is not one that the provider verifies",
                 ))?;
-                let mut certificate = Vec::new();
-                certificate.try_reserve_exact(der.len()).map_err(|_| {
+                let certificate = try_copy(der).map_err(|_| {
                     Error::new(
                         Kind::Overload,
                         "the memory for the certificate of the peer is not available",
                     )
                 })?;
-                certificate.extend_from_slice(der);
                 Some(Evidence {
                     certificate,
                     authentication,
@@ -1246,25 +1244,16 @@ impl Region {
         added
     }
 
-    /// Freezes the bytes before `end`, the end of the opened records, into a lease, with no copy.
-    /// The rest of the region stays writable.
-    fn freeze_prefix(&mut self, end: usize) -> Lease {
-        assert!(
-            end == self.start && end <= self.backing.initialized(),
-            "a region freezes at the end of its opened records"
-        );
+    /// Freezes the opened records, the bytes before `start`, into a lease, with no copy. The rest
+    /// of the region stays writable.
+    fn freeze_opened(&mut self) -> Lease {
         let backing = core::mem::replace(&mut self.backing, Backing::from(Vec::new()));
-        match backing.freeze_prefix(end) {
-            Ok((lease, rest)) => {
-                self.backing = rest;
-                self.start = 0;
-                lease
-            }
-            Err(backing) => {
-                self.backing = backing;
-                Lease::from(Vec::new())
-            }
-        }
+        let (lease, rest) = backing
+            .freeze_prefix(self.start)
+            .expect("the opened records are received bytes");
+        self.backing = rest;
+        self.start = 0;
+        lease
     }
 }
 
@@ -2036,12 +2025,12 @@ impl<E: Engine> Tls<E> {
                 Content::Data => {
                     let before = done.as_mut().unwrap_or(&mut *region);
                     if !in_first.is_empty()
-                        && let Some(plaintext) = before.freeze_prefix(before.start).view(in_first)
+                        && let Some(plaintext) = before.freeze_opened().view(in_first)
                     {
                         push(&mut self.inbound, plaintext, endpoint, self.capacity);
                     }
                     if !in_second.is_empty()
-                        && let Some(plaintext) = region.freeze_prefix(region.start).view(in_second)
+                        && let Some(plaintext) = region.freeze_opened().view(in_second)
                     {
                         if self.inbound.free() > 0 {
                             push(&mut self.inbound, plaintext, endpoint, self.capacity);
@@ -2287,33 +2276,27 @@ impl<E: Engine> Engine for Tls<E> {
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<E::Event>, Turn) {
-        if let Some(end) = self.end {
-            self.flush(outbound);
-            return (
-                None,
-                Turn {
-                    progress: self.ending(end),
-                    deadline: None,
-                },
-            );
-        }
-        match self.turn(inbound, outbound, now) {
-            Ok(result) => result,
-            Err(fault) => {
-                let error = self.fail(fault);
-                // The alert goes out before the end, and no `close_notify` follows it.
-                self.notify = false;
-                self.end = Some(Err(error));
-                self.flush(outbound);
-                (
-                    None,
-                    Turn {
-                        progress: self.ending(Err(error)),
-                        deadline: None,
-                    },
-                )
-            }
-        }
+        let end = match self.end {
+            Some(end) => end,
+            None => match self.turn(inbound, outbound, now) {
+                Ok(result) => return result,
+                Err(fault) => {
+                    let error = self.fail(fault);
+                    // The alert goes out before the end, and no `close_notify` follows it.
+                    self.notify = false;
+                    self.end = Some(Err(error));
+                    Err(error)
+                }
+            },
+        };
+        self.flush(outbound);
+        (
+            None,
+            Turn {
+                progress: self.ending(end),
+                deadline: None,
+            },
+        )
     }
 
     fn timed(&self) -> bool {

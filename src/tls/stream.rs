@@ -251,27 +251,25 @@ impl Stream {
         if now.domain() != self.clock {
             return Err(misuse("the time is not on the clock of the stream"));
         }
-        if self.handshake.is_none() && self.negotiated().is_none() {
-            self.handshake = self
-                .timeout
-                .and_then(|timeout| now.checked_add(timeout).ok())
-                .map(Deadline::at);
-        }
         if self.negotiated().is_some() {
             self.handshake = None;
-        } else if self
-            .handshake
-            .is_some_and(|deadline| deadline.is_reached(now) == Ok(true))
-        {
-            self.end.get_or_insert(Error::new(
-                Kind::Deadline,
-                "the TLS handshake did not complete before its deadline",
-            ));
+        } else {
+            self.handshake = self.handshake.or_else(|| {
+                self.timeout
+                    .and_then(|timeout| now.checked_add(timeout).ok())
+                    .map(Deadline::at)
+            });
+            if self
+                .handshake
+                .is_some_and(|deadline| deadline.is_reached(now) == Ok(true))
+            {
+                self.end.get_or_insert(Error::new(
+                    Kind::Deadline,
+                    "the TLS handshake did not complete before its deadline",
+                ));
+            }
         }
-        match self.end {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        self.end.map_or(Ok(()), Err)
     }
 
     /// Drives the connection until the stream has received bytes or its end for a read, or until
@@ -385,10 +383,7 @@ impl Io for Stream {
     /// each output. At the deadline of the handshake, it does not wait for the output. Gives
     /// `None` before that.
     fn release(&self) -> Option<Result<(), Error>> {
-        match self.end {
-            Some(error) => Some(Err(error)),
-            None => self.connection.release(),
-        }
+        self.end.map(Err).or_else(|| self.connection.release())
     }
 }
 

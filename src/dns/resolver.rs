@@ -13,6 +13,7 @@ use super::cache::{Answer, Cache, Stored};
 use super::wire::{self, Class, Data, Message, NameBuf, Rcode, Service, Type};
 use crate::capacity::{Budget, Permit};
 use crate::drive::{Error, Kind};
+use crate::host::try_copy;
 use crate::time::{Deadline, Instant};
 
 /// The most servers of a resolver.
@@ -396,13 +397,10 @@ fn after(now: Instant, seconds: u32, max: Duration) -> Instant {
 }
 
 /// What an answer holds for a question.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a value lives on the stack for one answer, so a box would add an allocation and save nothing"
-)]
 enum Taken {
-    /// The records of the type, after `followed` aliases, with the least TTL of them.
-    Records { ttl: u32, followed: u8 },
+    /// The records of the type for `owner`, the name after the aliases, with the least TTL of
+    /// them.
+    Records { ttl: u32, owner: NameBuf },
     /// An alias to `target` with no record of the type after it.
     Alias { target: NameBuf, followed: u8 },
     /// No record of the type and no alias: the name has no record of the type.
@@ -432,7 +430,7 @@ fn take<'m>(message: &Message<'m>, name: &NameBuf, kind: Type, chain: u8, mut ke
                 least = least.min(record.ttl);
             }
             set.for_each(|record| keep(record.data));
-            return Taken::Records { ttl: least, followed };
+            return Taken::Records { ttl: least, owner };
         }
         let Some(alias) = message
             .answers()
@@ -496,9 +494,7 @@ impl Resolver {
             .reserve(bytes)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the DNS resolver"))?;
         let unavailable = |_| Error::new(Kind::Overload, "the memory for the DNS resolver is not available");
-        let mut servers = Vec::new();
-        servers.try_reserve_exact(config.servers.len()).map_err(unavailable)?;
-        servers.extend_from_slice(config.servers);
+        let servers = try_copy(config.servers).map_err(unavailable)?;
         let mut slots = Vec::new();
         slots.try_reserve_exact(lookups).map_err(unavailable)?;
         slots.resize_with(lookups, || None);
@@ -567,9 +563,9 @@ impl Resolver {
                             keep(&mut lookup.addresses, data);
                         });
                         if *kind == Type::HTTPS
-                            && let Taken::Records { followed, .. } = taken
+                            && let Taken::Records { owner, .. } = taken
                         {
-                            lookup.https = https(&self.budget, stored, name, followed);
+                            lookup.https = https(&self.budget, stored, owner);
                         }
                     }
                     Answer::NoData => {}
@@ -899,12 +895,12 @@ impl Resolver {
                     keep(&mut found.addresses, data);
                 });
                 match taken {
-                    Taken::Records { ttl, followed } => {
+                    Taken::Records { ttl, owner } => {
                         let expires = after(now, ttl, limits.ttl_max);
                         cache.insert(&question.name, question.kind, Stored::Records(bytes), expires, now);
                         found.expires = Some(earlier(found.expires, expires));
                         if question.kind == Type::HTTPS {
-                            found.https = https(budget, bytes, &question.name, followed);
+                            found.https = https(budget, bytes, owner);
                         }
                         question.state = State::Answered;
                     }
@@ -1013,26 +1009,12 @@ fn keep(addresses: &mut Vec<IpAddr>, data: Data<'_>) {
     }
 }
 
-/// A copy of the response `bytes` for the HTTPS records of `name` after `chain` aliases, charged to
-/// `budget`, or `None` when the budget or the memory refuse it.
-fn https(budget: &Budget, bytes: &[u8], name: &NameBuf, chain: u8) -> Option<Https> {
-    let message = Message::parse(bytes).ok()?;
-    let mut owner = name.clone();
-    for _ in 0..chain {
-        let alias = message
-            .answers()
-            .find(|record| record.kind == Type::CNAME && record.name.eq_ignore_case(&owner))?;
-        let Data::Cname(target) = alias.data else {
-            return None;
-        };
-        owner = target.to_buf();
-    }
+/// A copy of the response `bytes` for the HTTPS records of `owner`, charged to `budget`, or
+/// `None` when the budget or the memory refuse it.
+fn https(budget: &Budget, bytes: &[u8], owner: NameBuf) -> Option<Https> {
     let charge = budget.reserve(u64::try_from(bytes.len()).ok()?).ok()?;
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(bytes.len()).ok()?;
-    copy.extend_from_slice(bytes);
     Some(Https {
-        message: copy.into_boxed_slice(),
+        message: try_copy(bytes).ok()?.into_boxed_slice(),
         owner,
         _charge: charge,
     })

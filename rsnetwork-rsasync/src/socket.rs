@@ -25,7 +25,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _};
 use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
 use rsasync::task::{TimerRefused, timer};
 use rsasync::timer::{Refused as Storage, Timer};
-use rsnetwork::drive::{ActionId, Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
+use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Pools, Wait};
 use rsnetwork::time::{Deadline, Instant};
@@ -586,7 +586,9 @@ impl Link {
                         admitted = end;
                     }
                     Err(refused) => {
-                        ack(connection, output.id, 0);
+                        connection
+                            .ack(output.id, 0)
+                            .expect("the connection offered the output that the stream refused");
                         if refused.reason() == Reason::Full {
                             full = Some(len);
                             return None;
@@ -688,11 +690,4 @@ impl Link {
 fn output<C: Io>(connection: &C) -> u64 {
     let outstanding = connection.outstanding();
     outstanding.bytes.strict_add(outstanding.unqueued_bytes)
-}
-
-/// Acknowledges that the stream accepted the first `sent` bytes of output `id`.
-fn ack<C: Io>(connection: &mut C, id: ActionId, sent: usize) {
-    connection
-        .ack(id, sent)
-        .expect("the stream accepts at most the bytes of the output that it took");
 }

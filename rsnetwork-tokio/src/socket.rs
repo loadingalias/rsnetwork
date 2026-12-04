@@ -41,7 +41,6 @@ pub struct Socket<C: Io> {
     tcp: Option<Tcp<Stream>>,
     /// The receive regions of the connection, and the regions that TLS seals its records into.
     pools: Pools,
-    clock: Clock,
 }
 
 /// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
@@ -66,6 +65,24 @@ impl shared::Interest for Interest {
     }
 }
 
+/// What `next` waits for, or `None` when it does not wait.
+fn interest(next: Next) -> Option<Interest> {
+    match next {
+        Next::Wait {
+            read,
+            write,
+            slot,
+            deadline,
+        } => Some(Interest {
+            read,
+            write,
+            slot,
+            deadline,
+        }),
+        Next::Now | Next::Released => None,
+    }
+}
+
 impl<C: Io> Socket<C> {
     /// Binds `connection`, a connection of the core on the domain of the [`Clock`], to `stream`, a
     /// connected Tokio TCP socket, with `TCP_NODELAY`.
@@ -78,7 +95,6 @@ impl<C: Io> Socket<C> {
             connection,
             tcp: Some(Tcp::new(Stream(stream))?),
             pools,
-            clock: Clock,
         })
     }
 
@@ -137,49 +153,27 @@ impl<C: Io> Socket<C> {
         slot: &mut SlotWait,
     ) -> Result<Turn<T, Interest>, Error> {
         let tcp = self.tcp.as_mut().expect("the socket is there until the close");
-        if let Some(value) = call(&mut self.connection, self.clock.now())? {
+        if let Some(value) = call(&mut self.connection, Clock.now())? {
             // The output of the call goes now, also when the next call comes late. A pump
             // refuses only an input region, after its writes, and the next call meets that.
             let pumped = self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool));
-            let after = match pumped.and_then(|next| next) {
-                Ok(Next::Wait {
-                    read,
-                    write,
-                    slot,
-                    deadline,
-                }) => Some(Interest {
-                    read,
-                    write,
-                    slot,
-                    deadline,
-                }),
-                Ok(Next::Now | Next::Released) | Err(_) => None,
-            };
-            return Ok(Turn::Done(Some(value), after));
+            return Ok(Turn::Done(
+                Some(value),
+                pumped.and_then(|next| next).ok().and_then(interest),
+            ));
         }
-        Ok(
-            match self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool))?? {
-                Next::Now => Turn::Now,
-                Next::Wait {
-                    read: false,
-                    write: false,
-                    slot: false,
-                    deadline: None,
-                } => return Err(CAPACITY),
-                Next::Wait {
-                    read,
-                    write,
-                    slot,
-                    deadline,
-                } => Turn::Wait(Interest {
-                    read,
-                    write,
-                    slot,
-                    deadline,
-                }),
-                Next::Released => Turn::Done(call(&mut self.connection, self.clock.now())?, None),
-            },
-        )
+        let next = self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool))??;
+        Ok(match interest(next) {
+            Some(Interest {
+                read: false,
+                write: false,
+                slot: false,
+                deadline: None,
+            }) => return Err(CAPACITY),
+            Some(interest) => Turn::Wait(interest),
+            None if next == Next::Now => Turn::Now,
+            None => Turn::Done(call(&mut self.connection, Clock.now())?, None),
+        })
     }
 
     /// Makes `cx` wake at each event of `interest`, with `sleep` for its deadline and `slot` for a
@@ -222,7 +216,7 @@ impl<C: Io> Socket<C> {
         let Some(deadline) = deadline else {
             return Ok(false);
         };
-        let at = self.clock.tokio(deadline);
+        let at = Clock.tokio(deadline);
         match sleep.as_mut().as_pin_mut() {
             Some(timer) if timer.deadline() == at => {}
             Some(timer) => timer.reset(at),

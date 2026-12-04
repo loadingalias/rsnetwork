@@ -33,6 +33,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::server::{ServerSessionKey, StoresServerSessions};
 
 use crate::drive::{Error, Kind};
+use crate::host::try_copy;
 
 /// The bytes that one call of a client can decode for each byte that it reads. rustls decodes the
 /// ECH retry configurations of EncryptedExtensions also when the client offered no ECH: 112 bytes
@@ -608,11 +609,9 @@ impl StoresServerSessions for ServerStore {
         let Ok(charge) = self.budget.reserve(SESSION + (key.len() + value.capacity()) as u64) else {
             return false;
         };
-        let mut owned = Vec::new();
-        if owned.try_reserve_exact(key.len()).is_err() {
+        let Ok(owned) = try_copy(key) else {
             return false;
-        }
-        owned.extend_from_slice(key);
+        };
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|session| session.key != owned);
         if sessions.len() == sessions.capacity() {

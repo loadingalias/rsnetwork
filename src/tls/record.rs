@@ -222,15 +222,7 @@ impl Protection {
     /// their order, at most [`CONTENT_MAX`] bytes. The caller reserved the capacity of the
     /// record, so `out` does not grow. Refuses, and adds nothing, when the cipher refuses.
     pub(super) fn seal(&mut self, content: Content, plaintext: &[&[u8]], out: &mut Vec<u8>) -> Result<(), SealRefused> {
-        let len: usize = plaintext.iter().map(|part| part.len()).sum();
-        assert!(
-            len <= CONTENT_MAX,
-            "a sealed record holds at most one record of content"
-        );
-        // The content, its type, and the tag. The length fits in the 2 bytes of the header.
-        let inner = len + 1;
-        let [high, low] = u16::try_from(inner + TAG).map_err(|_| SealRefused)?.to_be_bytes();
-        let header = [OUTER[0], OUTER[1], OUTER[2], high, low];
+        let (header, inner) = record_header(plaintext)?;
         let kind = [content as u8];
         let parts = plaintext.iter().copied().chain(iter::once(&kind[..]));
         let nonce = self.nonce();
@@ -262,14 +254,7 @@ impl Protection {
         plaintext: &[&[u8]],
         out: &mut WriteLoan<Backing>,
     ) -> Result<(), SealRefused> {
-        let len: usize = plaintext.iter().map(|part| part.len()).sum();
-        assert!(
-            len <= CONTENT_MAX,
-            "a sealed record holds at most one record of content"
-        );
-        let inner = len + 1;
-        let [high, low] = u16::try_from(inner + TAG).map_err(|_| SealRefused)?.to_be_bytes();
-        let header = [OUTER[0], OUTER[1], OUTER[2], high, low];
+        let (header, inner) = record_header(plaintext)?;
         if out.capacity() - out.filled().len() < HEADER + inner + TAG {
             return Err(SealRefused);
         }
@@ -286,6 +271,20 @@ impl Protection {
         self.seq = self.seq.checked_add(1).ok_or(SealRefused)?;
         Ok(())
     }
+}
+
+/// The header of the record that seals `plaintext`, at most [`CONTENT_MAX`] bytes, and the length
+/// of its inner plaintext: the content and its type.
+fn record_header(plaintext: &[&[u8]]) -> Result<([u8; HEADER], usize), SealRefused> {
+    let len: usize = plaintext.iter().map(|part| part.len()).sum();
+    assert!(
+        len <= CONTENT_MAX,
+        "a sealed record holds at most one record of content"
+    );
+    // The content, its type, and the tag. The length fits in the 2 bytes of the header.
+    let inner = len + 1;
+    let [high, low] = u16::try_from(inner + TAG).map_err(|_| SealRefused)?.to_be_bytes();
+    Ok(([OUTER[0], OUTER[1], OUTER[2], high, low], inner))
 }
 
 /// Writes `bytes` at the start of the spare capacity of `out`.

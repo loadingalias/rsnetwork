@@ -79,8 +79,8 @@ impl<C: Io + Streams> Shared<C> {
         look(self.lock().transport_mut().connection_mut())
     }
 
-    /// Runs `change`, a call that changes more than one stream, such as a cancel, a close, or a
-    /// shutdown, as [`shared::Shared::change`] says.
+    /// Runs `change`, a call that does not wait, such as a cancel, the close of a stream, or a
+    /// shutdown, as [`shared::Shared::change`] says: the driver wakes, and moves its bytes.
     pub(crate) fn change<T>(&self, change: impl FnOnce(&mut C) -> T) -> T {
         waking(|wakes| self.lock().change(change, wakes))
     }

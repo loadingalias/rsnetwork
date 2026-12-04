@@ -17,6 +17,8 @@ use std::sync::{Mutex, PoisonError};
 
 use rsasync::runtime::GroupError;
 
+use crate::server::wake_at;
+
 /// The result of the bind of the listener of the acceptor.
 type Bound = Result<SocketAddr, GroupError>;
 
@@ -42,14 +44,6 @@ struct Inbox {
 /// Takes the lock of `mutex`. Only the binding takes it, in calls that do not panic.
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Keeps the waker of `cx` in `place`, with no clone when it holds that waker already.
-fn wake_at(place: &mut Option<Waker>, cx: &Context<'_>) {
-    match place {
-        Some(waker) => waker.clone_from(cx.waker()),
-        None => *place = Some(cx.waker().clone()),
-    }
 }
 
 impl Hand {

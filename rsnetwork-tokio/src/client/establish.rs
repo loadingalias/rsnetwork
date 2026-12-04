@@ -30,10 +30,9 @@ pub async fn connect(
     }
     let deadline = operation.deadline();
     runtime()?;
-    let size = core::alloc::Layout::array::<SocketAddr>(dial.addresses_max.get())
-        .map_err(|_| NO_ROOM)?
-        .size()
-        .checked_add(host.len())
+    let size = size_of::<SocketAddr>()
+        .checked_mul(dial.addresses_max.get())
+        .and_then(|bytes| bytes.checked_add(host.len()))
         .ok_or(NO_ROOM)?;
     let lookup = resolver.lookup_with(host, port, dial.addresses_max, || {
         let bytes = memory.reserve(size as u64).map_err(|_| NO_ROOM)?;
@@ -45,9 +44,10 @@ pub async fn connect(
     operation.check(Clock.now())?;
     let (addresses, (lookup, mut bytes)) = result?.map_err(|e| ConnectError::Io(e.kind()))?;
     drop(lookup);
-    let retained = core::alloc::Layout::array::<SocketAddr>(addresses.capacity())
-        .map_err(|_| NO_ROOM)?
-        .size();
+    let retained = addresses
+        .capacity()
+        .checked_mul(size_of::<SocketAddr>())
+        .ok_or(NO_ROOM)?;
     let _addresses = bytes.split(retained as u64).map_err(|_| NO_ROOM)?;
     drop(bytes);
     connect_addresses(&addresses, dial, operation, memory).await

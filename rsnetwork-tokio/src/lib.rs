@@ -126,8 +126,6 @@ pub mod udp;
 use core::time::Duration;
 use std::sync::OnceLock;
 
-use rsnetwork::body::Read;
-use rsnetwork::drive::{Error, Kind};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 
 pub use blocking::Blocking;
@@ -169,11 +167,17 @@ impl Clock {
         Deadline::at(Instant::new(self.domain(), now.as_nanos().saturating_add(nanos)))
     }
 
-    /// The Tokio time of `deadline`.
+    /// The Tokio time of `deadline`. A deadline after the end of the Tokio time gives a time that
+    /// no deadline of the process reaches: about thirty years after the start, as Tokio itself
+    /// uses for a timer with no end.
     fn tokio(self, deadline: Deadline) -> tokio::time::Instant {
+        const THIRTY_YEARS: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
         let after = Duration::from_nanos(deadline.instant().as_nanos());
         let start = start();
-        start.checked_add(after).unwrap_or_else(|| far_future(start))
+        start
+            .checked_add(after)
+            .or_else(|| start.checked_add(THIRTY_YEARS))
+            .unwrap_or(start)
     }
 }
 
@@ -181,41 +185,4 @@ impl Clock {
 fn start() -> tokio::time::Instant {
     static START: OnceLock<tokio::time::Instant> = OnceLock::new();
     *START.get_or_init(tokio::time::Instant::now)
-}
-
-/// A time that no deadline of the process reaches: about thirty years after `start`, as Tokio
-/// itself uses for a timer with no end.
-fn far_future(start: tokio::time::Instant) -> tokio::time::Instant {
-    const THIRTY_YEARS: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
-    start.checked_add(THIRTY_YEARS).unwrap_or(start)
-}
-
-/// What a body read gave, with no borrow: the outcome stays in the connection, which gives it
-/// again.
-enum Step {
-    Bytes(usize),
-    Full,
-    Done,
-}
-
-impl Step {
-    /// The step of `read`, or `None` when no byte waits.
-    fn of(read: &Read<'_>) -> Option<Self> {
-        match read {
-            Read::Bytes(count) => Some(Self::Bytes(*count)),
-            Read::Full => Some(Self::Full),
-            Read::Done(_) => Some(Self::Done),
-            Read::Wait => None,
-        }
-    }
-}
-
-/// The result of a call that queues output: `None` while the output queue is full, so the
-/// binding sends the output and calls again.
-fn queued(result: Result<(), Error>) -> Result<Option<()>, Error> {
-    match result {
-        Ok(()) => Ok(Some(())),
-        Err(error) if error.kind() == Kind::Overload => Ok(None),
-        Err(error) => Err(error),
-    }
 }

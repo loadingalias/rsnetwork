@@ -7,6 +7,7 @@ use core::num::NonZeroUsize;
 use super::wire::{NameBuf, Type};
 use crate::capacity::{Budget, Permit};
 use crate::drive::{Error, Kind};
+use crate::host::try_copy;
 use crate::time::Instant;
 
 /// An answer to keep: the bytes of a response, or a negative answer.
@@ -126,11 +127,9 @@ impl Cache {
         };
         let answer = match stored {
             Stored::Records(bytes) => {
-                let mut copy = Vec::new();
-                if copy.try_reserve_exact(bytes.len()).is_err() {
+                let Ok(copy) = try_copy(bytes) else {
                     return;
-                }
-                copy.extend_from_slice(bytes);
+                };
                 Answer::Records(copy.into_boxed_slice())
             }
             Stored::NoData => Answer::NoData,

@@ -23,7 +23,8 @@ use core::cell::Cell;
 use core::task::Waker;
 use std::collections::VecDeque;
 
-use crate::drive::Error;
+use crate::body::Read;
+use crate::drive::{Error, Kind};
 use crate::message::Stream;
 
 /// A connection of the core that tells which of its streams changed: [`client::Http2`] and
@@ -417,6 +418,40 @@ pub fn waking<R>(collect: impl FnOnce(&mut Vec<Waker>) -> R) -> R {
     // A waker that ran a turn of its own put its list back: this one takes its place.
     let _replaced = WAKES.try_with(|list| list.set(wakes));
     result
+}
+
+/// What a body read gave, with no borrow: the outcome stays in the connection, which gives it
+/// again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyStep {
+    /// The read copied this many bytes.
+    Bytes(usize),
+    /// The region of the read has no free capacity.
+    Full,
+    /// The body ended.
+    Done,
+}
+
+impl BodyStep {
+    /// The step of `read`, or `None` when no byte waits.
+    pub fn of(read: &Read<'_>) -> Option<Self> {
+        match read {
+            Read::Bytes(count) => Some(Self::Bytes(*count)),
+            Read::Full => Some(Self::Full),
+            Read::Done(_) => Some(Self::Done),
+            Read::Wait => None,
+        }
+    }
+}
+
+/// The result of a call that queues output: `None` while the output queue is full, so the
+/// binding sends the output and calls again.
+pub fn queued(result: Result<(), Error>) -> Result<Option<()>, Error> {
+    match result {
+        Ok(()) => Ok(Some(())),
+        Err(error) if error.kind() == Kind::Overload => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Only the connections of this crate give their changed streams.

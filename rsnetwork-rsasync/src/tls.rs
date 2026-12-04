@@ -6,11 +6,12 @@ use std::io;
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::shared::{BodyStep, queued};
 use rsnetwork::host::{Io as _, Pools};
 use rsnetwork::tls::{Closure, ExportError, Negotiated, Stream as Core};
 
 use crate::tcp::Tcp;
-use crate::{Clock, Socket, Step, queued};
+use crate::{Clock, Socket};
 
 /// The refusal of a call after the stream ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the stream ended");
@@ -60,12 +61,12 @@ impl<S: Tcp> Stream<S> {
     pub async fn read_into<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Read<'_>, Error> {
         let step = self
             .socket
-            .until(|stream, now| Ok(Step::of(&stream.read_into(now, region)?)));
+            .until(|stream, now| Ok(BodyStep::of(&stream.read_into(now, region)?)));
         match step.await?.ok_or(ENDED)? {
-            Step::Bytes(count) => Ok(Read::Bytes(count)),
-            Step::Full => Ok(Read::Full),
+            BodyStep::Bytes(count) => Ok(Read::Bytes(count)),
+            BodyStep::Full => Ok(Read::Full),
             // The outcome stays in the stream, so the read gives it again.
-            Step::Done => self.socket.connection_mut().read_into(Clock.now(), region),
+            BodyStep::Done => self.socket.connection_mut().read_into(Clock.now(), region),
         }
     }
 

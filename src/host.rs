@@ -545,3 +545,12 @@ impl<E: Engine> Io for Connection<E> {
         }
     }
 }
+
+/// A copy of `items` in a new list, or the refusal of the allocator.
+#[cfg(any(feature = "tls", feature = "dns"))]
+pub(crate) fn try_copy<T: Copy>(items: &[T]) -> Result<Vec<T>, std::collections::TryReserveError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(items.len())?;
+    copy.extend_from_slice(items);
+    Ok(copy)
+}

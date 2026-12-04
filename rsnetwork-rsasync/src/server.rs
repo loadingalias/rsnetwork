@@ -16,6 +16,7 @@ use rsasync::task::CancelHandle;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::shared::{BodyStep, queued};
 use rsnetwork::host::{Io as _, Pools, Wait};
 use rsnetwork::message::{RequestHead, Stream, Version};
 use rsnetwork::priority::Priority;
@@ -24,11 +25,11 @@ use rsnetwork::time::Deadline;
 use rsnetwork::tls::{ExportError, Negotiated};
 use rsnetwork::value::Field;
 
+use crate::Clock;
 use crate::hand::Hand;
 use crate::shared::{Shared, Waits};
 use crate::socket;
 use crate::tcp::Tcp;
-use crate::{Clock, Step, queued};
 
 #[cfg(feature = "http")]
 mod http;
@@ -264,12 +265,12 @@ impl<S: Tcp> Exchange<S> {
             if let Read::Done(outcome) = read {
                 *end = Some(outcome.clone());
             }
-            Ok(Step::of(&read))
+            Ok(BodyStep::of(&read))
         });
         Ok(match step.await?.ok_or(ENDED)? {
-            Step::Bytes(count) => Read::Bytes(count),
-            Step::Full => Read::Full,
-            Step::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
+            BodyStep::Bytes(count) => Read::Bytes(count),
+            BodyStep::Full => Read::Full,
+            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
         })
     }
 
@@ -439,7 +440,7 @@ impl Signal {
 }
 
 /// Keeps the waker of `cx` in `place`, with no clone when it holds that waker already.
-fn wake_at(place: &mut Option<Waker>, cx: &Context<'_>) {
+pub(crate) fn wake_at(place: &mut Option<Waker>, cx: &Context<'_>) {
     match place {
         Some(waker) => waker.clone_from(cx.waker()),
         None => *place = Some(cx.waker().clone()),

@@ -243,11 +243,11 @@ impl Udp {
         message.segment_size = None;
         let sent = if segmented {
             let mut messages = [message; BATCH];
-            let mut count = 0;
-            for (place, bytes) in messages.iter_mut().zip(batch.bytes.chunks(segment)) {
-                place.contents = bytes;
-                count += 1;
-            }
+            let count = messages
+                .iter_mut()
+                .zip(batch.bytes.chunks(segment))
+                .map(|(place, bytes)| place.contents = bytes)
+                .count();
             rssocket::udp::send_batch(self.socket.as_fd(), &messages[..count])
         } else {
             rssocket::udp::send(self.socket.as_fd(), &message)

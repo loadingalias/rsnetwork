@@ -22,7 +22,6 @@ use std::thread::{self, JoinHandle};
 use rsasync::driver::TcpOptions;
 use rsasync::event::Event;
 use rsasync::runtime::{ReceiveBuffers, Runtime};
-use rsnetwork::body::Collect;
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::TurnLimits;
@@ -321,17 +320,6 @@ pub(crate) async fn once<F: Future>(mut call: Pin<&mut F>) -> Option<F::Output> 
         })
     })
     .await
-}
-
-/// The trailer fields of a complete body, as owned pairs.
-pub(crate) fn trailer_fields(collected: &Collect) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let Collect::Complete(Some(trailers)) = collected else {
-        panic!("the body is not complete with trailers: {collected:?}");
-    };
-    trailers
-        .fields()
-        .map(|field| (field.name().to_vec(), field.value().to_vec()))
-        .collect()
 }
 
 /// What a [`Proxy`] does with the last record that the server sends before the end of its stream.

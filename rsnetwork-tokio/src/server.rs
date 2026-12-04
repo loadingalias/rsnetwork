@@ -13,6 +13,7 @@ use std::sync::Arc;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::shared::{BodyStep, queued};
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::message::{RequestHead, Stream, Version};
 use rsnetwork::priority::Priority;
@@ -25,7 +26,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use crate::shared::{Shared, Waits};
-use crate::{Clock, Pools, Socket, Step, queued};
+use crate::{Clock, Pools, Socket};
 
 #[cfg(feature = "http")]
 mod http;
@@ -243,12 +244,12 @@ impl Exchange {
             if let Read::Done(outcome) = read {
                 *end = Some(outcome.clone());
             }
-            Ok(Step::of(&read))
+            Ok(BodyStep::of(&read))
         });
         Ok(match step.await?.ok_or(ENDED)? {
-            Step::Bytes(count) => Read::Bytes(count),
-            Step::Full => Read::Full,
-            Step::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
+            BodyStep::Bytes(count) => Read::Bytes(count),
+            BodyStep::Full => Read::Full,
+            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
         })
     }
 

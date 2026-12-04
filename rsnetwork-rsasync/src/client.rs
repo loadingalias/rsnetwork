@@ -12,6 +12,7 @@ use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::client::{Http1 as Core, Http2 as Core2, Request, ResponseDeadline};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::shared::{BodyStep, queued};
 use rsnetwork::host::{Io as _, Pools};
 use rsnetwork::message::{ResponseHead, Stream};
 use rsnetwork::priority::Priority;
@@ -21,7 +22,7 @@ use rsnetwork::value::Field;
 
 use crate::shared::{Shared, Waits};
 use crate::tcp::Tcp;
-use crate::{Clock, Socket, Step, queued, socket};
+use crate::{Clock, Socket, socket};
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
@@ -103,12 +104,12 @@ impl<S: Tcp> Http1<S> {
     pub async fn read_into<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Read<'_>, Error> {
         let step = self
             .socket
-            .until(|client, now| Ok(Step::of(&client.read_into(now, region)?)));
+            .until(|client, now| Ok(BodyStep::of(&client.read_into(now, region)?)));
         match step.await?.ok_or(ENDED)? {
-            Step::Bytes(count) => Ok(Read::Bytes(count)),
-            Step::Full => Ok(Read::Full),
+            BodyStep::Bytes(count) => Ok(Read::Bytes(count)),
+            BodyStep::Full => Ok(Read::Full),
             // The outcome stays in the client, so the read gives it again.
-            Step::Done => self.socket.connection_mut().read_into(Clock.now(), region),
+            BodyStep::Done => self.socket.connection_mut().read_into(Clock.now(), region),
         }
     }
 
@@ -378,12 +379,12 @@ impl<S: Tcp> Exchange<S> {
             if let Read::Done(outcome) = read {
                 *end = Some(outcome.clone());
             }
-            Ok(Step::of(&read))
+            Ok(BodyStep::of(&read))
         });
         Ok(match step.await?.ok_or(ENDED)? {
-            Step::Bytes(count) => Read::Bytes(count),
-            Step::Full => Read::Full,
-            Step::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
+            BodyStep::Bytes(count) => Read::Bytes(count),
+            BodyStep::Full => Read::Full,
+            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
         })
     }
 
