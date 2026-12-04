@@ -13,11 +13,12 @@ use core::future::poll_fn;
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::task::Poll;
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
+use std::task::Wake;
 use std::thread;
 use std::time::Instant;
 
@@ -231,6 +232,74 @@ fn a_slow_body_meets_its_deadline_on_its_stream_while_another_task_drives_the_co
             assert_eq!(within(driving).await.unwrap(), Ok(()), "{transport:?}");
             within(server.close(Clock.deadline(PATIENCE))).await;
         }
+    });
+}
+
+/// A waker that counts its wakes.
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The call that drives the connection drops before its end, for example in a `select!` with a
+/// timeout. The handle of another task wakes, drives the connection, and gets its response. A
+/// call that keeps its place after its drop stalls each other handle.
+#[test]
+fn a_call_that_drops_while_it_drives_wakes_another_handle_to_drive() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        // The server answers the second request at `answer`, and ends the first at `release`.
+        let (answer, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let handler = {
+            let (answer, release) = (Arc::clone(&answer), Arc::clone(&release));
+            move |mut exchange: Exchange| {
+                let (answer, release) = (Arc::clone(&answer), Arc::clone(&release));
+                async move {
+                    if exchange.head().target().as_bytes() == b"/first" {
+                        release.notified().await;
+                        return Ok(());
+                    }
+                    answer.notified().await;
+                    exchange.respond(&ok(Some(0))).await
+                }
+            }
+        };
+        let server = serve(Transport::Plain, listener, handler);
+        let client = support::h2_client(Transport::Plain, address).await;
+        let deadline = Clock.deadline(PATIENCE);
+        let mut first = within(client.send(&request(b"/first", Some(0)), deadline))
+            .await
+            .unwrap();
+        let mut second = within(client.send(&request(b"/second", Some(0)), deadline))
+            .await
+            .unwrap();
+        // The call of the first exchange waits for its response, and drives the connection.
+        let mut driving = Box::pin(first.response());
+        let noop = &mut Context::from_waker(Waker::noop());
+        assert!(
+            driving.as_mut().poll(noop).is_pending(),
+            "a response came before the server sent it"
+        );
+        // The call of the second exchange waits for its stream, with a waker of the test.
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut waiting = Box::pin(second.response());
+        assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(driving);
+        assert_eq!(
+            wakes.0.load(Ordering::Relaxed),
+            1,
+            "the drop of the driver woke no handle to drive"
+        );
+        answer.notify_one();
+        assert_eq!(within(waiting).await.unwrap().status().code(), 200);
+        drop((first, second));
+        release.notify_one();
+        within(client.close()).await.unwrap();
+        within(server.close(Clock.deadline(PATIENCE))).await;
     });
 }
 

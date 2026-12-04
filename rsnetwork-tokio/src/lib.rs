@@ -16,6 +16,8 @@
 //!   the blocking pool of Tokio, which has no bound of its own.
 //! - [`Socket`] is the step of each call: a connection of the core, its socket, and the [`Clock`].
 //!   It drives each vocabulary of the core, also a [`Connection`](rsnetwork::host::Connection).
+//!   It gives the effects of Tokio to [`rsnetwork::bind`], so each type above is an alias of a
+//!   type of that module on it, which has the reference of each call.
 //!
 //! The binding starts no runtime and no thread. Call it in a task of a Tokio runtime whose I/O
 //! driver and timer are on, for example a runtime that `Builder::enable_all` made. The socket
@@ -113,7 +115,6 @@
 mod blocking;
 pub mod client;
 pub mod server;
-mod shared;
 mod socket;
 mod stream;
 pub mod tls;

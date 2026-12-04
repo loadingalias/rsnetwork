@@ -1,10 +1,11 @@
 //! One connection of the core on one Tokio TCP socket.
 
-use core::future::poll_fn;
-use core::pin::{Pin, pin};
-use core::task::{Context, Poll, ready};
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::io;
+use std::sync::{self, Arc, Mutex, PoisonError};
 
+use rsnetwork::bind::{self, Hold, Share, Transport};
 use rsnetwork::drive::{Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Next, Pools, SlotWait, Tcp};
@@ -46,11 +47,11 @@ pub struct Socket<C: Io> {
 /// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
 /// to the pool of the thread (`slot`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Interest {
-    pub(crate) read: bool,
-    pub(crate) write: bool,
-    pub(crate) slot: bool,
-    pub(crate) deadline: Option<Deadline>,
+pub struct Interest {
+    read: bool,
+    write: bool,
+    slot: bool,
+    deadline: Option<Deadline>,
 }
 
 impl shared::Interest for Interest {
@@ -115,44 +116,77 @@ impl<C: Io> Socket<C> {
     /// Gives `None` when the connection released, and a call after the release gave `None` too.
     ///
     /// After the call that gives the value, it writes the output of that call, with no wait.
-    /// Each turn that does not wait takes from the cooperative budget of the task, so a busy
-    /// connection lets the other tasks of its thread run. Refuses with the error of `call` or of
-    /// the socket, and with [`Kind::Overload`] when the connection waits only for capacity, which
-    /// no event of the socket gives back: drop the views of its received bytes, and call again.
+    /// Each turn that does not wait takes from the cooperative budget of the task. After 32 turns
+    /// in one poll, the call lets the other tasks of its thread run. Refuses with the error of
+    /// `call` or of the socket, and with [`Kind::Overload`] when the connection waits only for
+    /// capacity, which no event of the socket gives back: drop the views of its received bytes,
+    /// and call again.
     ///
     /// Drop the future to stop waiting: the connection keeps its state, and the next call goes
     /// on from it.
     pub async fn until<T>(
         &mut self,
-        mut call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+        call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
-        let mut sleep = pin!(None);
-        let mut slot = SlotWait::default();
-        poll_fn(|cx| {
-            loop {
-                match self.turn(&mut call, &mut slot)? {
-                    Turn::Done(value, _) => return Poll::Ready(Ok(value)),
-                    Turn::Now => ready!(coop::poll_proceed(cx)).made_progress(),
-                    Turn::Wait(interest) => {
-                        if !self.ready(cx, interest, sleep.as_mut(), &mut slot)? {
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            }
-        })
-        .await
+        bind::until(self, call).await
     }
 
-    /// Calls `call` one time with the time now, and moves the bytes of the connection. After the
-    /// call that gives a value, it writes the output of that call, with no wait. `slot` is the wait
-    /// of the call for a slot. Refuses as [`until`](Self::until) says.
-    pub(crate) fn turn<T>(
+    /// Closes the socket, and gives the output of the connection that the socket did not accept.
+    /// After the release of a connection with no such output, the peer reads the end of the
+    /// stream. Else the close resets the socket, so the peer cannot read the cut as an end.
+    pub fn close(mut self) -> Outstanding {
+        self.shut()
+    }
+
+    /// Closes the socket one time, as [`close`](Self::close) says.
+    fn shut(&mut self) -> Outstanding {
+        match self.tcp.take() {
+            Some(tcp) => tcp.close(&self.connection),
+            None => self.connection.outstanding(),
+        }
+    }
+}
+
+impl<C: Io> Drop for Socket<C> {
+    fn drop(&mut self) {
+        // The output that did not go is lost with the connection: the reset tells the peer.
+        let _lost = self.shut();
+    }
+}
+
+impl<C: Io> Transport for Socket<C> {
+    type Connection = C;
+    type Stream = TcpStream;
+    type Interest = Interest;
+    /// The wait of the call for a slot of the pool of its thread.
+    type Call<T> = SlotWait;
+    type Timer = Option<Sleep>;
+
+    fn new(connection: C, stream: TcpStream, pools: Pools) -> io::Result<Self> {
+        Self::new(connection, stream, pools)
+    }
+
+    fn connection(&self) -> &C {
+        &self.connection
+    }
+
+    fn connection_mut(&mut self) -> &mut C {
+        &mut self.connection
+    }
+
+    /// After the call that gives a value, it writes the output of that call, with no wait, so it
+    /// holds no value.
+    fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
         slot: &mut SlotWait,
+        _: Hold,
     ) -> Result<Turn<T, Interest>, Error> {
-        let tcp = self.tcp.as_mut().expect("the socket is there until the close");
+        let Some(tcp) = self.tcp.as_mut() else {
+            // A shared connection closes its socket after its release, while other handles can
+            // still call: such a call gives what a call after the release gives.
+            return Ok(Turn::Done(call(&mut self.connection, Clock.now())?, None));
+        };
         if let Some(value) = call(&mut self.connection, Clock.now())? {
             // The output of the call goes now, also when the next call comes late. A pump
             // refuses only an input region, after its writes, and the next call meets that.
@@ -176,11 +210,9 @@ impl<C: Io> Socket<C> {
         })
     }
 
-    /// Makes `cx` wake at each event of `interest`, with `sleep` for its deadline and `slot` for a
-    /// returned slot. Gives whether one of them is ready now: then turn again. Refuses when the
-    /// thread has no pool.
-    pub(crate) fn ready(
-        &self,
+    /// Refuses when the thread has no pool.
+    fn ready<T>(
+        &mut self,
         cx: &mut Context<'_>,
         Interest {
             read,
@@ -188,15 +220,14 @@ impl<C: Io> Socket<C> {
             slot: pool,
             deadline,
         }: Interest,
-        mut sleep: Pin<&mut Option<Sleep>>,
+        timer: Pin<&mut Option<Sleep>>,
         slot: &mut SlotWait,
     ) -> Result<bool, Error> {
-        let stream = &self
-            .tcp
-            .as_ref()
-            .expect("the socket is there until the close")
-            .socket()
-            .0;
+        let Some(tcp) = self.tcp.as_ref() else {
+            // The socket closed after the turn: the next turn gives the end of the call.
+            return Ok(true);
+        };
+        let stream = &tcp.socket().0;
         if (read && stream.poll_read_ready(cx).is_ready()) || (write && stream.poll_write_ready(cx).is_ready()) {
             return Ok(true);
         }
@@ -213,46 +244,51 @@ impl<C: Io> Socket<C> {
                 return Ok(true);
             }
         }
-        let Some(deadline) = deadline else {
-            return Ok(false);
-        };
+        deadline.map_or(Ok(false), |deadline| Self::expired(cx, deadline, timer))
+    }
+
+    fn expired(cx: &mut Context<'_>, deadline: Deadline, mut timer: Pin<&mut Option<Sleep>>) -> Result<bool, Error> {
         let at = Clock.tokio(deadline);
-        match sleep.as_mut().as_pin_mut() {
-            Some(timer) if timer.deadline() == at => {}
-            Some(timer) => timer.reset(at),
-            None => sleep.set(Some(tokio::time::sleep_until(at))),
+        match timer.as_mut().as_pin_mut() {
+            Some(sleep) if sleep.deadline() == at => {}
+            Some(sleep) => sleep.reset(at),
+            None => timer.set(Some(tokio::time::sleep_until(at))),
         }
-        Ok(sleep.as_pin_mut().is_some_and(|timer| timer.poll(cx).is_ready()))
+        Ok(timer.as_pin_mut().is_some_and(|sleep| sleep.poll(cx).is_ready()))
     }
 
-    /// Moves the bytes of the connection until its release: its end, after the transport
-    /// accepted each output. Gives the end of the connection. It gives the connection no time,
-    /// so it is only for a connection whose release waits for no deadline, for example a client
-    /// after its close.
-    pub(crate) async fn release(&mut self) -> Result<C::End, Error> {
-        let released = self.until(|connection, _| Ok(connection.release())).await?;
-        released.ok_or(Error::new(Kind::Misuse, "the connection released with no end"))
+    fn proceed(cx: &mut Context<'_>) -> Poll<()> {
+        coop::poll_proceed(cx).map(|progress| progress.made_progress())
     }
 
-    /// Closes the socket, and gives the output of the connection that the socket did not accept.
-    /// After the release of a connection with no such output, the peer reads the end of the
-    /// stream. Else the close resets the socket, so the peer cannot read the cut as an end.
-    pub fn close(mut self) -> Outstanding {
-        self.shut()
+    fn now() -> Instant {
+        Clock.now()
     }
 
-    /// Closes the socket one time, as [`close`](Self::close) says.
-    fn shut(&mut self) -> Outstanding {
-        match self.tcp.take() {
-            Some(tcp) => tcp.close(&self.connection),
-            None => self.connection.outstanding(),
-        }
+    fn close(&mut self) -> impl Future<Output = Outstanding> + use<C> {
+        core::future::ready(self.shut())
     }
 }
 
-impl<C: Io> Drop for Socket<C> {
-    fn drop(&mut self) {
-        // The output that did not go is lost with the connection: the reset tells the peer.
-        let _lost = self.shut();
+impl<C: Io> Share for Socket<C> {
+    type Shared<X> = Arc<Mutex<X>>;
+    type Weak<X> = sync::Weak<Mutex<X>>;
+
+    fn share<X>(value: X) -> Arc<Mutex<X>> {
+        Arc::new(Mutex::new(value))
+    }
+
+    fn with<X, R>(shared: &Arc<Mutex<X>>, f: impl FnOnce(&mut X) -> R) -> R {
+        // A panic is a defect. The other handles go on from the state that it left, as the next
+        // call of one handle would.
+        f(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn downgrade<X>(shared: &Arc<Mutex<X>>) -> sync::Weak<Mutex<X>> {
+        Arc::downgrade(shared)
+    }
+
+    fn upgrade<X>(weak: &sync::Weak<Mutex<X>>) -> Option<Arc<Mutex<X>>> {
+        weak.upgrade()
     }
 }

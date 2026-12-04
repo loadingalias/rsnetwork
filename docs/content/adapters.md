@@ -3,10 +3,14 @@
 A binding connects the rsnetwork protocol engines to a host: a runtime, or the event loop of your
 application. It moves received bytes, output, time, and wakes between the host and each
 connection: a `host::Connection`, a `client::Http1`, a `client::Http2`, a `server::Http`, or a
-`tls::Stream`. These
-connections have the same calls, which the sealed trait `host::Io` names. Thus one binding takes
-any `C: Io` and moves the bytes of each. The binding calls the connection directly. It implements
-no trait of rsnetwork, and no dispatch layer is between the two.
+`tls::Stream`. These connections have the same calls, which the sealed trait `host::Io` names.
+Thus one binding takes any `C: Io` and moves the bytes of each. The binding calls the connection
+directly, and no dispatch layer is between the two.
+
+A binding for an async runtime also gives each connection its awaited calls, such as `send`,
+`response`, and `collect`. It does not write them. It implements two traits of `rsnetwork::bind`
+for its socket, which name only the effects of the runtime. Each awaited call comes from
+rsnetwork: see [write an async binding](#write-an-async-binding).
 
 This page is a first draft of the adapter guide. rsnetwork is in development and has no release.
 It has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
@@ -21,7 +25,7 @@ complete example.
 
 | Package | Contents | Dependencies |
 | --- | --- | --- |
-| `rsnetwork` | The protocol engines and the caller-driven host, `rsnetwork::host` | `rstypes`, the shared buffer, capacity, and time types of the runtime family, with no scheduler and no driver |
+| `rsnetwork` | The protocol engines, the caller-driven host, `rsnetwork::host`, and the awaited calls of an async binding, `rsnetwork::bind` | `rstypes`, the shared buffer, capacity, and time types of the runtime family, with no scheduler and no driver |
 | `rsnetwork` with the `tls` feature, on by default | Also [TLS 1.3](tls.md), `rsnetwork::tls` | Also rustls and the `rscrypto-rustls` provider, with their dependencies: no C, and no cryptography other than rscrypto |
 | `rsnetwork` with the `os-entropy` feature, on by default | Also `tls::Entropy::System`, the generator of the operating system | Also `getrandom`, with `cfg-if`, `libc`, and `r-efi`. A build with `default-features = false` and `tls` has none of them: each configuration then takes `Entropy::Seeded` |
 | `rsnetwork` with the `tcp` feature, off by default | Also `host::Tcp`, the binding of a caller-driven host to a nonblocking TCP socket, and `host::Socket`, the calls of that socket | No new crate. Until `Read::read_buf` and `TcpStream::set_linger` are stable in std, it needs the nightly toolchain that rsnetwork pins |
@@ -29,7 +33,7 @@ complete example.
 | `rsnetwork` with the optional `http` feature | Convert native heads and bodies to ecosystem types. [HTTP conversions](http-conversions.md) | `http`, `bytes`, and `itoa` |
 | `rsnetwork` with the optional `tower` feature | Run a service in the host's existing event loop. [Tower services](tower.md) | The `http` feature plus `tower-service` and `http-body` |
 | `rsnetwork-tokio` | The [Tokio binding](tokio.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on Tokio, a `Server` that owns its tasks, and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
-| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 client and server and the TLS stream on the local workers and on the movable pool of rsasync, a local `Server` on the local workers, a movable `Server` with one listener, and blocking jobs on the blocking service of the runtime. Linux and macOS | `rsnetwork`, and rsasync with `movable`: no C |
+| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on the local workers and on the movable pool of rsasync, a local `Server` on the local workers, a movable `Server` with one listener, and blocking jobs on the blocking service of the runtime. Linux and macOS | `rsnetwork`, and rsasync with `movable`: no C |
 
 A binding that needs a runtime is a package of its own, which depends on `rsnetwork` and on that
 runtime. `rsnetwork` never depends on a binding. Thus:
@@ -181,33 +185,78 @@ first handle of each one:
   before them, and that chunk waits for the window of the peer. So a call that woke and waits
   again gives the wake to the next call of this order.
 
-To share one connection among handles:
+The calls of `rsnetwork::bind` keep these rules for each binding. A binding that implements
+`bind::Share` writes none of them.
 
-1. Implement `host::shared::Transport` for the type that holds the connection and its socket.
-2. Implement `host::shared::Interest` for what the driver waits for, for example readiness and a
-   deadline.
-3. Keep one `Shared` under the lock of the binding. Use no lock when the handles stay on one
-   thread, and a mutex when they run on several threads.
-4. Give each call of a handle a `Registration` from `register(waits)`.
-5. Turn the call with `Shared::turn` inside `host::shared::waking`. Release the lock before
-   `waking` returns, because a woken handle can call the connection.
-6. Act on the `Step` that the turn gives. At `Ready`, end the call. At `Now`, turn again. At
-   `Pending`, wait for a wake. At `Drive(interest)`, make the task wake at each event of the
-   interest, and turn again when an event is ready now.
-7. When the future of a call drops before its end, call `leave` with its registration.
-8. Make a call that changes the connection with no wait, such as a cancel, with `Shared::change`
-   inside `waking`.
-9. When the transport sends with no call, as a send queue does, a call can hold its value until
-   the transport took its output. Hold it only while `Shared::alone` is true for the call: then
-   no other call moves that output. Else give the value at once, and the driver moves the output.
-10. Give a body read of a call as `host::shared::BodyStep::of(&read)`: the step holds no borrow,
-    so the call can end its turn and act on the step after it. Give a collect of a call as
-    `collect.ended()`: `None` while the body goes on, so the call waits. Give a call that queues
-    output through `drive::queued`: `Ok(None)` means that the queue or the budget has no room, so
-    the call waits for the driver to send the output, and turns again.
+## Write an async binding
 
-The [Tokio binding](tokio.md#http2-streams-in-tasks-of-their-own) does so with a mutex, the
-readiness of its socket, and its timer, and starts no task.
+`rsnetwork::bind` has each awaited call of the clients, the server, and the TLS stream, one time
+for each runtime. A binding implements two traits for its socket type, and gets each call. The
+calls hold futures only: rsnetwork adds no executor, socket, or thread. Thus each fix of a call
+reaches each binding at once.
+
+1. Implement `bind::Transport` for the socket type of the binding, generic over the connection
+   `C: host::Io`. It holds the effects of the runtime on one connection that one task owns.
+2. Implement `bind::Share` for the same type. It holds the lock and the pointer of a connection
+   that many handles share.
+3. Name the types of the binding as aliases of the types of `rsnetwork::bind`, on the socket of
+   each connection of the core.
+4. Mount a handler on an exchange of the server. Use `Exchange::mount(&adapter, &handler)` for an
+   `http`-typed handler, and `Exchange::mount_tower(&adapter, &service, reader)` for a Tower
+   service.
+
+The Tokio binding names its clients so:
+
+```rust
+pub type Http1 = rsnetwork::bind::client::Http1<Socket<rsnetwork::client::Http1>>;
+pub type Http2 = rsnetwork::bind::client::Http2<Socket<rsnetwork::client::Http2>>;
+pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::Http2>>;
+```
+
+Each type of `rsnetwork::bind` has `new(connection, stream, pools)`, which calls
+`Transport::new`. For a Tower service, `reader` makes the `ReadBody` of the binding from the
+`server::Incoming` body. Its `poll_part` calls `Incoming::poll_next(cx, timer)` with a timer that
+it keeps between its polls.
+
+`bind::Transport` has these items:
+
+| Item | What the binding gives |
+| --- | --- |
+| `Connection` | The connection of the core, `C` |
+| `Stream`, `new(connection, stream, pools)` | What the binding makes its socket from, for example a connected TCP stream of the runtime. `new` sets up the socket, and refuses with its `io::Error` |
+| `connection()`, `connection_mut()` | The connection, for the calls that do not wait |
+| `turn(call, state, hold)` | One turn with no wait and no waker. Give the connection the received bytes, call `call(&mut connection, now)`, and move the output on the I/O path of the binding. Give `Turn::Done(value, interest)`, `Turn::Now` when bytes moved, or `Turn::Wait(interest)`. After the close of the socket, give `Done` with what `call` gives |
+| `Interest` | What the connection waits for: the events of the socket, and a deadline. Its `host::shared::Interest::covers(other)` tells whether a wait for it wakes at each event of `other`, or before it |
+| `ready(cx, interest, timer, state)` | Make `cx` wake at each event of `interest`, and give `true` when one is ready now. Only one call of a connection waits for the socket at a time |
+| `Call<T>` | The state of one call between its polls, for example a wait for a slot of the pool. Its `Default` is the state of a new call |
+| `Timer`, `expired(cx, deadline, timer)` | The timer of one call, and whether `deadline` came. Each call pins its timer, so a timer of the runtime that must not move can be it |
+| `proceed(cx)` | One unit of the cooperative budget of the task, for a turn that does not wait. A runtime with no budget gives `Poll::Ready(())` |
+| `now()` | The time now, on the clock of the connection |
+| `close()` | Close the socket now, and give the output that did not go. The future ends after the close. After a clean release, the peer reads the end of the stream. Else the close resets |
+
+`hold` is for a socket that sends with no call, as a send queue does. With `Hold::Output`, no
+other call of the connection waits. Then the call can keep its value in `state` until the socket
+took the output of the call. With `Hold::Never`, another call waits and moves that output, so give
+the value at once. A socket that sends the output in the turn of the call does not use `hold`. A
+socket that drops before the release of its connection resets the connection.
+
+`bind::Share` has these items:
+
+| Item | What the binding gives |
+| --- | --- |
+| `Shared<X>`, `share(value)` | A value under its lock, which each handle holds: for example `Arc<Mutex<X>>`, or `Rc<RefCell<X>>` for handles that stay on one thread. A clone is one more handle |
+| `with(shared, f)` | Calls `f` with the value under its lock. No wait holds the lock: each call takes it for one turn |
+| `Weak<X>`, `downgrade(shared)`, `upgrade(weak)` | A pointer that does not keep the value. The request body of an exchange holds it, because the exchange owns the connection |
+
+Each call does at most 32 turns in one poll. Then it lets the other tasks of its thread run, and
+goes on in its next poll. The response loop of a mount lets the other tasks run after each 32
+regions of a body. A runtime with a cooperative budget also takes one unit of it through
+`proceed`, at each turn that does not wait and at each region.
+
+The [Tokio binding](tokio.md) implements both traits for `rsnetwork_tokio::Socket`. It gives a
+mutex, the readiness of its socket, the slots of `host::Pools`, and its timer. The
+[rsasync binding](rsasync.md) implements them for `rsnetwork_rsasync::Socket`. It gives a cell or
+a mutex, the selected receive and the send queue of its stream, and the timers of its worker.
 
 ## Threads
 

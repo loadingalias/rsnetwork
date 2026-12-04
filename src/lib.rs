@@ -35,7 +35,9 @@
 //! the native exchange.
 //!
 //! [`host`] is the caller-driven host: one connection that the application drives from its own
-//! event loop, with no runtime.
+//! event loop, with no runtime. [`bind`] is the awaited calls of a runtime binding: a binding
+//! implements the effects of its runtime, and each call of the clients, the server, and the TLS
+//! stream comes from this crate.
 //!
 //! [`buffer`], [`capacity`], and [`time`] are the buffer, capacity, and time modules of the
 //! runtime family, which the public API uses. They are the same modules that `rsasync` gives, so
@@ -55,6 +57,7 @@
 
 pub use rstypes::{buffer, capacity, time};
 
+pub mod bind;
 pub mod body;
 pub mod client;
 #[cfg(feature = "dns")]

@@ -4,7 +4,9 @@
 //! - `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` are the connections of
 //!   the core on a TCP stream of rsasync. Each call awaits the progress that it needs, so a body
 //!   read moves its own bytes: no task and no second object to poll. `Socket` is the step of each
-//!   call, and it drives each vocabulary of the core.
+//!   call, and it drives each vocabulary of the core. It gives the effects of rsasync to
+//!   `rsnetwork::bind`, so each of these types is an alias of a type of that module on it, which
+//!   has the reference of each call.
 //! - The streams of an HTTP/2 connection run in tasks of their own. The handles of the connection
 //!   share it: the handle that awaits drives it, and each handle puts its own output into the send
 //!   queue of the stream.
@@ -40,7 +42,6 @@ mod hand;
 pub mod local;
 pub mod movable;
 pub mod server;
-mod shared;
 mod socket;
 mod tcp;
 pub mod tls;

@@ -165,8 +165,9 @@ record.
 `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` each bind one connection of the
 core to one Tokio `TcpStream`, with `new(connection, stream, pools)`. `new` sets `TCP_NODELAY`, and
 refuses with the `io::Error` of the socket. An exchange is the handle of one stream: a request and
-its response. Each call has the rules of its call in the core, and awaits what the core call says
-to wait for:
+its response. Each type is an alias of a type of `rsnetwork::bind` on `rsnetwork_tokio::Socket`.
+Thus the reference of each call is on that type. Each call has the rules of its call in the core, and
+awaits what the core call says to wait for:
 
 | Type | Calls that await | Calls that do not wait |
 | --- | --- | --- |
@@ -206,8 +207,10 @@ to wait for:
   still reads, for example the reply to a request. It waits until the transport took each byte
   before the `close_notify`.
 - `close` ends the connection, and waits until the transport accepted each output. Over TLS, the
-  end sends `close_notify`. `client::Http1` and `tls::Stream` then close the socket. A connection
-  with exchanges closes its socket when its last handle drops.
+  end sends `close_notify`. Then it closes the socket. A call of an exchange after the close gives
+  what a call after the release gives.
+- A call does at most 32 turns in one poll. Each turn that does not wait takes from the
+  cooperative budget of the task. Thus a busy connection lets the other tasks of its thread run.
 
 The rules of each core call are on the pages of the [client](client.md), the [server](server.md),
 and the [TLS stream](tls-stream.md).
@@ -263,8 +266,8 @@ client.close().await?;
 - **Deadline.** The deadline of a request ends only its stream, with `RST_STREAM` and `CANCEL`,
   also when no call of that stream runs. The calls of the stream then refuse with
   `Kind::Deadline`, and `delivered()` gives the part of the body that arrived.
-- **Close.** `close()` ends each exchange in flight, sends GOAWAY, and over TLS `close_notify`. A
-  connection whose last handle drops before its close resets.
+- **Close.** `close()` ends each exchange in flight, sends GOAWAY, and over TLS `close_notify`.
+  Then it closes the socket. A connection whose last handle drops before its close resets.
 
 The rules of each stream are those of the core [HTTP/2 client](client.md#http2). The
 [multiplexed connection example](multiplexed-example.md) is a complete program with these rules
@@ -367,9 +370,9 @@ See [errors](errors.md) for each kind.
 clock. `socket.until(call)` calls `call(&mut connection, now)` until it gives a value. After each
 call that gives `None`, it moves the bytes with the rules of `host::Tcp`, and waits until the
 socket can read or write what the connection waits for, until a slot returns to the pool of its
-thread, or until its next deadline. Each turn that
-does not wait takes from the cooperative budget of the task, so a busy connection lets the other
-tasks of its thread run. Use it to drive a `host::Connection` of your own engine: call
+thread, or until its next deadline. Each turn that does not wait takes from the cooperative
+budget of the task. After 32 turns in one poll, the call lets the other tasks of its thread run.
+Use it to drive a `host::Connection` of your own engine: call
 `connection.drive(now)` in `call`. `socket.close()` closes the socket and gives the output that did
 not go, as `host::Tcp::close` does.
 

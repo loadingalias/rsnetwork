@@ -1,36 +1,17 @@
 //! Mounts an HTTP-typed handler on the existing Tokio server.
 
 use core::num::NonZeroUsize;
-use std::sync::{Arc, Weak};
 
-use rsnetwork::body::Part;
-use rsnetwork::buffer::Lease;
 use rsnetwork::drive::Error;
-use rsnetwork::http::{Adapter, Body, Request, Respond, Response};
-use rsnetwork::message::{RequestHead, Stream};
-use rsnetwork::server::{self, Http as Core};
-use rsnetwork::value::Field;
+use rsnetwork::http::{Adapter, Body, Request, Response};
+use rsnetwork::server::Http as Core;
 use tokio::net::TcpListener;
 
-use super::{ENDED, Exchange, Server, next_part};
-use crate::Pools;
-use crate::shared::Shared;
+use super::Server;
+use crate::{Pools, Socket};
 
 /// The streaming request body given to a mounted handler. Its exchange owns the connection.
-#[derive(Debug)]
-pub struct Incoming {
-    shared: Weak<Shared<Core>>,
-    stream: Stream,
-    /// One count of the token of its mount: the mount sees that the handler still holds the body.
-    _held: Arc<()>,
-}
-
-impl Body for Incoming {
-    async fn next(&mut self) -> Result<Part, Error> {
-        let shared = self.shared.upgrade().ok_or(ENDED)?;
-        next_part(&shared, self.stream).await
-    }
-}
+pub type Incoming = rsnetwork::bind::server::Incoming<Socket<Core>>;
 
 impl Server {
     /// Serves an `http`-typed handler with the task ownership and shutdown rules of [`Self::serve`].
@@ -49,50 +30,8 @@ impl Server {
         F: Future<Output = Result<Response<B>, Error>> + Send + 'static,
         B: Body<next(..): Send> + Send + 'static,
     {
-        Self::serve(listener, connections_max, pools, make, move |mut exchange| {
-            let held = Arc::new(());
-            let body = Incoming {
-                shared: Arc::downgrade(&exchange.shared),
-                stream: exchange.stream,
-                _held: Arc::clone(&held),
-            };
-            let result = adapter.handle(exchange.head(), body, &handler);
-            let adapter = adapter.clone();
-            async move {
-                let response = result?.await?;
-                exchange.accept_held(&held).await?;
-                adapter.respond(&mut exchange, response).await
-            }
+        Self::serve(listener, connections_max, pools, make, move |exchange| {
+            exchange.mount(&adapter, &handler)
         })
-    }
-}
-
-impl Respond for Exchange {
-    fn head(&self) -> &RequestHead {
-        Self::head(self)
-    }
-
-    async fn respond(&mut self, response: &server::Response<'_>) -> Result<(), Error> {
-        Self::respond(self, response).await
-    }
-
-    async fn respond_streaming(&mut self, response: &server::Response<'_>) -> Result<(), Error> {
-        Self::respond_streaming(self, response).await
-    }
-
-    async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        Self::write(self, data).await
-    }
-
-    async fn finish(&mut self) -> Result<(), Error> {
-        Self::finish(self).await
-    }
-
-    async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
-        Self::finish_with_trailers(self, trailers).await
-    }
-
-    async fn yield_now(&mut self) {
-        tokio::task::consume_budget().await;
     }
 }

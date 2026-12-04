@@ -270,7 +270,7 @@ impl Server {
         F: Future<Output = Result<rsnetwork::http::Response<B>, Error>> + 'static,
         B: rsnetwork::http::Body + 'static,
     {
-        let handler = move |exchange| server::mount_http(&adapter, &handler, exchange);
+        let handler = move |exchange: Exchange<TcpStream>| exchange.mount(&adapter, &handler);
         Self::serve(handle, address, accept, pools, make, handler).await
     }
 
@@ -301,7 +301,8 @@ impl Server {
             + 'static,
         B: rsnetwork::tower::Body + 'static,
     {
-        let handler = move |exchange| server::mount_tower(&adapter, &service, exchange);
+        let handler =
+            move |exchange: Exchange<TcpStream>| exchange.mount_tower(&adapter, &service, server::TowerReader::new);
         Self::serve(handle, address, accept, pools, make, handler).await
     }
 

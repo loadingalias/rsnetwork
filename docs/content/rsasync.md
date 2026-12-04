@@ -251,10 +251,12 @@ mount of each server, and ends a request body with a reset.
 ## The calls
 
 `client::Http1<S>`, `client::Http2<S>`, `server::Http<S>`, and `tls::Stream<S>` each bind one
-connection of the core to one TCP stream `S`, with `new(connection, stream, pools)`. `new` takes the mode from the stream,
-so a call site names no mode. `Socket<S, C>` drives a connection of your own engine in the same
-way. `new` sets `TCP_NODELAY`, reads the two addresses of the stream, and gives the stream a send
-queue. It refuses with the `io::Error` of the stream, and with these:
+connection of the core to one TCP stream `S`, with `new(connection, stream, pools)`. `new` takes
+the mode from the stream, so a call site names no mode. Each type is an alias of a type of
+`rsnetwork::bind` on `Socket<S, C>`, which has the reference of each call. The calls are those of
+the [Tokio binding](tokio.md#the-calls). `Socket<S, C>` drives a connection of your
+own engine in the same way. `new` sets `TCP_NODELAY`, reads the two addresses of the stream, and
+gives the stream a send queue. It refuses with the `io::Error` of the stream, and with these:
 
 | `io::ErrorKind` | Cause | Recovery |
 | --- | --- | --- |
@@ -262,9 +264,10 @@ queue. It refuses with the `io::Error` of the stream, and with these:
 | `AlreadyExists` | The stream has a send queue already | Give the binding a stream with no send queue |
 | `NotFound` | No driver of this thread can own the send queue | Make the connection in a task of the runtime, on the worker of a local stream |
 
-Each call has the rules of its call in the core, and awaits what the core call says to wait for, as
-on [Tokio](tokio.md#the-calls). A future that you drop changes nothing: the next call goes on from
-the state of the connection.
+Each call has the rules of its call in the core, and awaits what the core call says to wait for.
+A future that you drop changes nothing: the next call goes on from the state of the connection. A
+call does at most 32 turns in one poll. Then it lets the other tasks of the worker run, and goes
+on in its next poll.
 
 On a movable stream, a call keeps its receive across the polls of its task. When the task moves
 while the receive runs, the receive ends at its home worker, and the call takes the result on the
