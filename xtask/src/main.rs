@@ -141,8 +141,8 @@ const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rssocket"];
 
 /// The packages with code only on Linux: the io_uring proof of the core (`tests/cross_boundary.rs`),
 /// the listener group of the rsasync binding (N130), and the segmentation offload of the datagram
-/// path, which the Tokio binding builds with its datagram tests (N311). On another host, `check`
-/// also lints and documents them for [`LINUX_TARGET`].
+/// path, which the Tokio binding builds with its datagram tests (N311). On another Unix host,
+/// `check` also lints and documents them for [`LINUX_TARGET`].
 const LINUX_PACKAGES: &[&str] = &["rsnetwork", "rsnetwork-rsasync", "rsnetwork-tokio"];
 
 /// The Linux target of `check` on another host. `rust-toolchain.toml` installs it. A Linux test run
@@ -150,7 +150,7 @@ const LINUX_PACKAGES: &[&str] = &["rsnetwork", "rsnetwork-rsasync", "rsnetwork-t
 const LINUX_TARGET: &str = "aarch64-unknown-linux-musl";
 
 /// The C compiler and the archiver of [`LINUX_TARGET`] in the lint and the rustdoc of `check` on
-/// another host: `true` stands for both. A test dependency of the core builds one C file
+/// another Unix host: `true` stands for both. A test dependency of the core builds one C file
 /// (`alloca`, through Criterion), and this host has no C compiler for Linux. A lint and a rustdoc
 /// link nothing, so they need no object of that file.
 const LINUX_C_TOOLS: [&str; 2] = ["CC_aarch64_unknown_linux_musl", "AR_aarch64_unknown_linux_musl"];
@@ -370,8 +370,9 @@ impl Repo {
             "rustdoc",
             self.cargo(&["doc", "--locked", "--no-deps", "--quiet"]).args(&scope),
         )?;
-        // On Linux, the steps above already lint and document LINUX_PACKAGES.
-        if !cfg!(target_os = "linux") {
+        // On Linux, the steps above already lint and document LINUX_PACKAGES. Windows has no
+        // `true` to stand for the C tools of LINUX_TARGET, so a Linux host lints that code there.
+        if cfg!(all(unix, not(target_os = "linux"))) {
             for (name, command) in [
                 ("clippy", &["clippy", "--all-targets"][..]),
                 ("rustdoc", &["doc", "--no-deps"][..]),
