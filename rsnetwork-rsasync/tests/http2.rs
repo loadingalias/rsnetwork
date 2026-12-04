@@ -877,11 +877,18 @@ each_mode! {
                     exchange.write(&Lease::from(&b"hello"[..])).await.unwrap();
                     exchange.finish().await.unwrap();
                     // The connection drives the rest of the delivery after the handler finished.
+                    // On the movable pool, the connection can learn that the transport took the
+                    // last bytes in a turn after the client read them: it drives until then.
                     let mut request = core::pin::pin!(server.request());
                     let mut collected = core::pin::pin!(collected.reach(1));
+                    let mut read = false;
                     core::future::poll_fn(|cx| {
                         assert!(request.as_mut().poll(cx).is_pending(), "the client sends no other request");
-                        collected.as_mut().poll(cx)
+                        read = read || collected.as_mut().poll(cx).is_ready();
+                        match exchange.delivery() {
+                            Some(Delivery::Complete { .. }) if read => core::task::Poll::Ready(()),
+                            _ => core::task::Poll::Pending,
+                        }
                     })
                     .await;
                     exchange.delivery()
