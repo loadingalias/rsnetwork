@@ -49,6 +49,10 @@ pub(crate) struct Buffer<'l> {
     pub(crate) out: &'l mut [u8],
     pub(crate) len: usize,
     pub(crate) lines: &'l mut Vec<Span>,
+    /// The size of the decoded list so far (RFC 7541, section 4.1), while it is at most
+    /// `list_bytes`.
+    pub(crate) list: usize,
+    pub(crate) list_bytes: usize,
     /// The work of the block so far, and its limit.
     pub(crate) work: usize,
     pub(crate) limit: usize,
@@ -263,13 +267,15 @@ impl Decoder {
             out: &mut lines.out,
             len: 0,
             lines: &mut lines.spans,
+            list: 0,
+            list_bytes: self.limits.list_bytes,
             work: 0,
             limit: self.limits.work,
         };
         let result = if self.update && block.first().is_none_or(|&byte| byte & 0xe0 != 0x20) {
             Err(DecodeError::Malformed)
         } else {
-            run(&mut self.table, &mut buffer, self.limits.list_bytes, self.limit, block)
+            run(&mut self.table, &mut buffer, self.limit, block)
         };
         // A block that decodes started with its size update. After any other result, the decoder
         // failed.
@@ -285,19 +291,10 @@ impl Decoder {
     }
 }
 
-/// Decodes `block` with `table` into `buffer`, within a list of `list_bytes` and size updates to at
-/// most `limit`.
-fn run(
-    table: &mut Table,
-    buffer: &mut Buffer,
-    list_bytes: usize,
-    limit: usize,
-    block: &[u8],
-) -> Result<(), DecodeError> {
+/// Decodes `block` with `table` into `buffer`, with size updates to at most `limit`.
+fn run(table: &mut Table, buffer: &mut Buffer, limit: usize, block: &[u8]) -> Result<(), DecodeError> {
     buffer.lines.clear();
     buffer.charge(block.len())?;
-    // The size of the decoded list (RFC 7541, section 4.1), while it is at most `list_bytes`.
-    let mut list = 0_usize;
     let mut too_large = false;
     let mut rest = block;
     let mut first = true;
@@ -324,36 +321,15 @@ fn run(
             let texts = match index.checked_sub(1) {
                 Some(position) if position < STATIC.len() => Some(HPACK_TEXTS[position]),
                 Some(position) => {
-                    let (bytes, name) = table.line(position - STATIC.len()).ok_or(DecodeError::Malformed)?;
+                    let entry = table.line(position - STATIC.len()).ok_or(DecodeError::Malformed)?;
                     if too_large {
                         continue;
                     }
-                    let text = buffer.copy(Part::Plain(bytes), buffer.out.len())?;
-                    text.map(|text| text.split(name))
+                    buffer.entry(entry)?
                 }
                 None => return Err(DecodeError::Malformed),
             };
-            if too_large {
-                continue;
-            }
-            let sum = texts
-                .and_then(|(name, value)| list.checked_add(name.len() + value.len() + OVERHEAD))
-                .filter(|&sum| sum <= list_bytes);
-            match (sum, texts) {
-                (Some(sum), Some((name, value))) => {
-                    list = sum;
-                    buffer.lines.push(Span {
-                        name,
-                        value,
-                        never_indexed: false,
-                    });
-                }
-                _ => {
-                    too_large = true;
-                    buffer.len = 0;
-                    buffer.lines.clear();
-                }
-            }
+            too_large = too_large || !buffer.emit(texts, false);
             continue;
         }
         let line = representation(table, &mut rest)?;
@@ -365,30 +341,11 @@ fn run(
             buffer.out.len() - buffer.len
         };
         let mut texts = buffer.stage(&line, room)?;
-        if !too_large {
-            let sum = texts
-                .and_then(|(name, value)| list.checked_add(name.len() + value.len() + OVERHEAD))
-                .filter(|&sum| sum <= list_bytes);
-            match (sum, texts) {
-                (Some(sum), Some((name, value))) => {
-                    list = sum;
-                    buffer.lines.push(Span {
-                        name,
-                        value,
-                        never_indexed: line.never_indexed,
-                    });
-                }
-                _ => {
-                    // No line goes out now. A line that does not fit in the free bytes is too
-                    // large too, because `room` is at least `list_bytes`. The line for the table
-                    // goes to the start of the buffer again.
-                    too_large = true;
-                    buffer.len = 0;
-                    buffer.lines.clear();
-                    if line.insert {
-                        texts = buffer.stage(&line, buffer.out.len())?;
-                    }
-                }
+        if !too_large && !buffer.emit(texts, line.never_indexed) {
+            // The line for the table goes to the start of the buffer again.
+            too_large = true;
+            if line.insert {
+                texts = buffer.stage(&line, buffer.out.len())?;
             }
         }
         if line.insert {
@@ -543,8 +500,7 @@ impl fmt::Debug for Lines {
 impl Buffer<'_> {
     /// Copies the name and then the value of `line` after the `len` bytes of the lines, in at
     /// most `room` bytes. Gives their texts when both fit. A part that does not fit leaves no
-    /// byte. A line that does not fit in the free bytes of the lines is larger than the list
-    /// limit, so its length is of no use.
+    /// byte.
     #[inline(always)]
     pub(crate) fn stage(
         &mut self,
@@ -555,6 +511,38 @@ impl Buffer<'_> {
         let name = self.copy(line.name, end)?;
         let value = self.copy(line.value, end)?;
         Ok(name.zip(value))
+    }
+
+    /// Copies the name and the value of a dynamic entry, its bytes and the length of its name, as
+    /// one string. Gives their texts when they fit.
+    #[inline(always)]
+    pub(crate) fn entry(&mut self, (bytes, name): (Bytes<'_>, usize)) -> Result<Option<(Text, Text)>, DecodeError> {
+        Ok(self
+            .copy(Part::Plain(bytes), self.out.len())?
+            .map(|text| text.split(name)))
+    }
+
+    /// Puts out the line of `texts` while the list stays at most `list_bytes`, and gives `true`.
+    /// Else it empties the lines and gives `false`: the list is too large. A line with no texts
+    /// did not fit in the free bytes, so it is too large too, because the room is at least
+    /// `list_bytes`.
+    #[inline(always)]
+    pub(crate) fn emit(&mut self, texts: Option<(Text, Text)>, never_indexed: bool) -> bool {
+        let sum = texts
+            .and_then(|(name, value)| self.list.checked_add(name.len() + value.len() + OVERHEAD))
+            .filter(|&sum| sum <= self.list_bytes);
+        if let (Some(sum), Some((name, value))) = (sum, texts) {
+            self.list = sum;
+            self.lines.push(Span {
+                name,
+                value,
+                never_indexed,
+            });
+            return true;
+        }
+        self.len = 0;
+        self.lines.clear();
+        false
     }
 
     /// Copies `part` after the `len` bytes of the lines while they hold at most `end` bytes.

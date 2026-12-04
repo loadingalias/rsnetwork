@@ -10,7 +10,7 @@ use super::table::{Dynamic, STATIC};
 use super::{Block, DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
 use crate::hpack;
-use crate::hpack::decoder::{Buffer, Part, QPACK_TEXTS, Representation, Span, string};
+use crate::hpack::decoder::{Buffer, Part, QPACK_TEXTS, Representation, string};
 use crate::hpack::huffman::{Output, Partial, Refused};
 use crate::hpack::integer;
 use crate::hpack::table::{OVERHEAD, Table};
@@ -443,17 +443,41 @@ impl Decoder {
             out: &mut lines.out,
             len: 0,
             lines: &mut lines.spans,
+            list: 0,
+            list_bytes: self.limits.list_bytes,
             work: 0,
             // A section copies at most `room` bytes, so its work needs no other limit.
             limit: usize::MAX,
         };
         buffer.lines.clear();
-        // The size of the decoded list, while it is at most `list_bytes`.
-        let mut list = 0_usize;
         let mut too_large = false;
         // One more than the largest absolute index of a reference.
         let mut needed = 0;
-        while !rest.is_empty() {
+        while let Some(&byte) = rest.first() {
+            if byte >= 0x80 {
+                // An indexed field line (RFC 9204, section 4.5.2): a static entry needs no copy,
+                // and the name and the value of a dynamic entry copy as one string.
+                let (index, used) = integer::decode(rest, 6).ok_or(DecodeError::Malformed)?;
+                rest = &rest[used..];
+                let texts = if byte & 0x40 != 0 {
+                    let texts = usize::try_from(index).ok().and_then(|index| QPACK_TEXTS.get(index));
+                    Some(*texts.ok_or(DecodeError::Malformed)?)
+                } else {
+                    let absolute = base
+                        .checked_sub(index)
+                        .and_then(|index| index.checked_sub(1))
+                        .filter(|&absolute| absolute < required)
+                        .ok_or(DecodeError::Malformed)?;
+                    needed = needed.max(absolute + 1);
+                    let entry = self.table.line(absolute).ok_or(DecodeError::Malformed)?;
+                    if too_large {
+                        continue;
+                    }
+                    buffer.entry(entry).map_err(|_| DecodeError::Malformed)?
+                };
+                too_large = too_large || !buffer.emit(texts, false);
+                continue;
+            }
             let (line, index) = self.representation(&mut rest, required, base)?;
             if let Some(index) = index {
                 needed = needed.max(index + 1);
@@ -462,27 +486,7 @@ impl Decoder {
             // Huffman strings.
             let room = if too_large { 0 } else { buffer.out.len() - buffer.len };
             let texts = buffer.stage(&line, room).map_err(|_| DecodeError::Malformed)?;
-            if too_large {
-                continue;
-            }
-            let sum = texts
-                .and_then(|(name, value)| list.checked_add(name.len() + value.len() + OVERHEAD))
-                .filter(|&sum| sum <= self.limits.list_bytes);
-            match (sum, texts) {
-                (Some(sum), Some((name, value))) => {
-                    list = sum;
-                    buffer.lines.push(Span {
-                        name,
-                        value,
-                        never_indexed: line.never_indexed,
-                    });
-                }
-                _ => {
-                    too_large = true;
-                    buffer.len = 0;
-                    buffer.lines.clear();
-                }
-            }
+            too_large = too_large || !buffer.emit(texts, line.never_indexed);
         }
         // The Required Insert Count is one more than the largest reference (RFC 9204, section
         // 2.1.2). A larger count is an error too, selected on 2026-11-18 (section 2.2.1 permits
@@ -494,7 +498,8 @@ impl Decoder {
     }
 
     /// Reads one field line representation (RFC 9204, section 4.5) from the start of `rest`, and
-    /// gives the absolute index of its reference to the dynamic table.
+    /// gives the absolute index of its reference to the dynamic table. An indexed field line
+    /// takes the path of [`lines`](Self::lines).
     #[inline(always)]
     fn representation<'r, 'b: 'r>(
         &'r self,
@@ -505,7 +510,6 @@ impl Decoder {
         let byte = rest.first().copied().ok_or(DecodeError::Malformed)?;
         // The prefix of the index, the flag of the static table, and the never-indexed flag.
         let (prefix, table, never_indexed) = match byte {
-            0x80.. => (6, byte & 0x40, false),
             0x40.. => (4, byte & 0x10, byte & 0x20 != 0),
             0x20.. => (3, 0, byte & 0x10 != 0),
             0x10.. => (4, 0, false),
@@ -545,7 +549,7 @@ impl Decoder {
             let (name, value) = self.table.get(absolute).ok_or(DecodeError::Malformed)?;
             (Part::Plain(name), Part::Plain(value), Some(absolute))
         };
-        let value = if (0x40..0x80).contains(&byte) || byte < 0x10 {
+        let value = if !(0x10..0x40).contains(&byte) {
             string(rest, 7).ok_or(DecodeError::Malformed)?
         } else {
             value
