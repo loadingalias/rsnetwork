@@ -1,7 +1,7 @@
 //! The Huffman code of RFC 7541, Appendix B, for string literals. QPACK uses the same code
 //! (RFC 9204, section 4.1.2).
 //!
-//! The decoder reads 12 bits at a time through a table, which gives one or two bytes. A longer
+//! The decoder reads 14 bits at a time through a table, which gives one or two bytes. A longer
 //! code and the end of a piece use a search of the code lengths. The code is canonical: in the
 //! order of length and then symbol, each code is the next value. Thus the search needs only the
 //! limit of the codes of each length. The compiler makes both tables from [`CODES`].
@@ -273,11 +273,16 @@ pub(crate) const CODES: [(u32, u8); 257] = [
 const LONGEST: usize = 30;
 
 /// The bits of each lookup in [`Tables::used`]. Most strings use codes of 5 to 8 bits, so one
-/// lookup gives two bytes for most windows.
-const FAST_BITS: usize = 12;
+/// lookup gives two bytes for most windows. 14 bits, not 12, also take the codes of 13 and 14
+/// bits with no search: Huffman `long` took about 0.8 of the time on Graviton4, Granite Rapids, and
+/// the M1 Pro, and no case took more (N230).
+const FAST_BITS: usize = 14;
+
+// A round of four lookups follows a refill of at least 56 bits.
+const _: () = assert!(4 * FAST_BITS <= 56);
 
 /// The decode tables, which the compiler makes from [`CODES`]. On a 64-bit target, `used` is
-/// 4,096 bytes, `bytes` 8,192, and the tables of the canonical search 1,167. `used` is first:
+/// 16,384 bytes, `bytes` 32,768, and the tables of the canonical search 1,167. `used` is first:
 /// each lookup waits for its load, and at the address of the tables the load needs no addition.
 #[repr(C)]
 struct Tables {
@@ -563,7 +568,7 @@ impl Chain<'_> {
         self.bits += 8 * whole;
     }
 
-    /// Decodes four lookups after a refill, which gives 4 × 12 bits before the end of the piece.
+    /// Decodes four lookups after a refill, which gives 4 × 14 bits before the end of the piece.
     /// Gives false, maybe after some of the lookups, for a code longer than [`FAST_BITS`] or a
     /// code past the end of the bits.
     #[inline(always)]
