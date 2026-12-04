@@ -30,8 +30,9 @@ use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use {
     rsnetwork::tls::{
         CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
-        ServerConfig, ServerOptions, TimeProvider, UnixTime,
+        ServerConfig, ServerOptions, Stream as TlsStream, StreamLimits, TimeProvider, UnixTime,
     },
+    rsnetwork::value::Scheme,
     std::sync::Arc,
 };
 
@@ -1281,4 +1282,72 @@ fn the_client_learns_which_requests_the_server_did_not_process_and_refuses_a_mal
         ..get(b"/5")
     };
     assert_matches!(client.send(&request, later(), at(0)), Err(error) if error.kind() == Kind::Misuse);
+}
+
+/// A caller that owns its TLS runs the client over it (N216). Here the caller is the test: it
+/// runs a TLS stream of its own to a TLS server, verifies the server with its roots, and reads
+/// that the server selected `h2`. Then it carries the bytes of the client in that stream. The
+/// server reads `:scheme: https`, as from a client that owns its TLS. The case
+/// `http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls` holds the
+/// schemes of `plain` and `tls`.
+#[cfg(feature = "os-entropy")]
+#[test]
+fn a_client_over_a_transport_that_the_caller_secured_sends_the_https_scheme() {
+    let limits = StreamLimits {
+        tls: TLS,
+        queue: QUEUE,
+        handshake_timeout: None,
+    };
+    let config = client_config(&[b"h2"]);
+    let mut tunnel = TlsStream::connect(&config, "server.test", limits, clock(), &budget()).unwrap();
+    let config = server_config(&[b"h2", b"http/1.1"]);
+    let mut server = Http::tls(&config, (SERVER_LIMITS, TLS), clock(), &budget()).unwrap();
+    let mut client = client::Http2::secured(CLIENT_LIMITS, clock(), &budget()).unwrap();
+    let now = at(0);
+    // One round of the transport of the caller: the records of each end go to the other one, and
+    // the plaintext of the tunnel goes to the client. Gives the request that the server read.
+    let mut round = |client: &mut client::Http2, carry: bool| {
+        if carry {
+            client.drive(now).unwrap();
+            let frames = take(client);
+            if !frames.is_empty() {
+                tunnel.write(&Lease::from(frames), now).unwrap();
+            }
+        }
+        tunnel.drive(now).unwrap();
+        let records = take(&mut tunnel);
+        give(&mut server, records);
+        let request = server.request(now).unwrap();
+        let records = take(&mut server);
+        give(&mut tunnel, records);
+        tunnel.drive(now).unwrap();
+        while let Some(Part::Data(data)) = tunnel.next(now).unwrap() {
+            give(client, data.bytes().to_vec());
+        }
+        (
+            request,
+            tunnel
+                .negotiated()
+                .map(|negotiated| negotiated.protocol == Some(&b"h2"[..])),
+        )
+    };
+    // The caller negotiates HTTP/2 before the first byte of the client goes out.
+    let negotiated = (0..16).find_map(|_| round(&mut client, false).1);
+    assert_eq!(
+        negotiated,
+        Some(true),
+        "the server selected h2 in the TLS of the caller"
+    );
+    for target in [&b"/first"[..], b"/second"] {
+        let request = Request {
+            target: Target::new(target).unwrap(),
+            ..get(b"/")
+        };
+        client.send(&request, later(), now).unwrap().expect("a free stream");
+        let (_, head) = (0..16)
+            .find_map(|_| round(&mut client, true).0)
+            .expect("the request came to the server");
+        assert_eq!(head.target().as_bytes(), target);
+        assert_eq!(head.scheme(), Some(Scheme::HTTPS));
+    }
 }

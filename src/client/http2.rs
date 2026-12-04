@@ -173,11 +173,30 @@ impl Http2 {
     /// charged to `budget`. Refuses with [`Kind::Overload`], and allocates nothing, when the
     /// budget cannot pay.
     pub fn plain(limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
+        Self::over(Scheme::HTTP, limits, clock, budget)
+    }
+
+    /// Makes a client connection over a transport that the caller secured, for example a TLS
+    /// session of its own, a tunnel, or a socket of the local host. It is [`plain`](Self::plain)
+    /// with the scheme `https` in each request (RFC 9113, section 8.3.1): the client gives its
+    /// bytes to the caller, and the caller carries them.
+    ///
+    /// The caller keeps what [`tls`](Self::tls) does for a connection of its own: it verifies the
+    /// peer, and it negotiates HTTP/2 before the first byte of the client goes out, with ALPN
+    /// `h2` on TLS (RFC 9113, section 3.2). The connection has no TLS, so
+    /// [`negotiated`](Self::negotiated) gives `None`, and [`export`](Self::export) refuses: take
+    /// both from the transport.
+    pub fn secured(limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
+        Self::over(Scheme::HTTPS, limits, clock, budget)
+    }
+
+    /// A client connection with no TLS of its own, whose requests have `scheme`.
+    fn over(scheme: Scheme<'static>, limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
         let heads = heads(&limits, budget, 2)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
         let connection = Connection::new(session, inbound, outbound, Some(clock))?;
-        Self::new(Link::Plain(connection), heads, (clock, limits, budget), Scheme::HTTP)
+        Self::new(Link::Plain(connection), heads, (clock, limits, budget), scheme)
     }
 
     /// Makes a client connection over TLS to the server `name`, a DNS name or an IP address. The

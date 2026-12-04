@@ -245,6 +245,7 @@ fn both(
 | Fields | A connection-specific field, `te` other than `trailers`, `host`, and `content-length` refuse with `Kind::Misuse`. The client sends `:method`, `:scheme`, `:authority`, and `:path`, and each field name in lowercase. CONNECT refuses with `Kind::Unsupported`: the client opens no tunnel |
 | TCP | `Http2::plain` uses prior knowledge (RFC 9113, section 3.3): the server must take HTTP/2 over TCP |
 | TLS | List `h2` in the protocols of the configuration. The server must select `h2`: another protocol, also no protocol, ends the client with `Kind::Unsupported` |
+| A secure transport of your own | `Http2::secured(limits, clock, &budget)` is `plain` with the scheme `https` in each request. Use it when you own the security of the transport: your own TLS session, a tunnel, or a socket of the local host. You verify the peer, and you negotiate HTTP/2 before the first byte of the client goes out, with ALPN `h2` on TLS. Carry the bytes of the client as for `plain`. `negotiated()` gives `None` and `export` refuses with `Unavailable`: take both from your transport. The test `a_client_over_a_transport_that_the_caller_secured_sends_the_https_scheme` of `tests/http2.rs` runs it in a TLS stream of its own |
 
 The client checks each response section as RFC 9113, section 8, says. A response that breaks a
 rule ends its stream with `Kind::Malformed`, and a body whose DATA does not match its
