@@ -112,8 +112,8 @@ the entries of its dynamic table there.
 | Limit | Bounds | Memory that it sets |
 | --- | --- | --- |
 | `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges `table_bytes`, and 12 bytes for the position of each of at most `table_bytes / 32` entries |
-| `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | `Lines::new` charges the larger of `list_bytes` and `table_bytes`, and the positions of at most `list_bytes / 32` lines. A line on its way to the dynamic table also uses this space, so it has at least `table_bytes` |
-| `work` | The work of one block: its bytes, and each byte that the decoder copies to the decoded lines and to the dynamic table | None. The decoder checks the work before each copy |
+| `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | `Lines::new` charges the larger of `list_bytes` and `table_bytes`, and 20 bytes for the position of each of at most `list_bytes / 32` lines. A line on its way to the dynamic table also uses this space, so it has at least `table_bytes`. A space of 2 GiB or more refuses with `Kind::Overload` |
+| `work` | The work of one block: its bytes, and each byte that the decoder copies to the decoded lines and to the dynamic table. A name or a value of the static table goes out with no copy, so it adds no work | None. The decoder checks the work before each copy |
 
 A block of lines that fit in `list_bytes` costs at most its own bytes and two times `list_bytes`.
 Set `work` to at least that sum for your largest block. The work limit stops a block that copies a

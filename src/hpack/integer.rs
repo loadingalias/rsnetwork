@@ -6,13 +6,22 @@
 ///
 /// Gives `None` when the bytes end before the integer, or when the value does not fit in a
 /// `u64`. Thus an integer has at most 10 continuation bytes, also when they add only zeros.
+///
+/// Most integers of a block fit in their prefix, so that byte is read at each caller.
+#[inline(always)]
 pub(crate) fn decode(bytes: &[u8], prefix: u32) -> Option<(u64, usize)> {
     let max = (1_u64 << prefix) - 1;
     let value = u64::from(*bytes.first()?) & max;
     if value < max {
         return Some((value, 1));
     }
-    let mut value = value;
+    decode_long(bytes, max)
+}
+
+/// Decodes the integer at the start of `bytes`, whose first byte has a full prefix of value `max`.
+#[inline(never)]
+fn decode_long(bytes: &[u8], max: u64) -> Option<(u64, usize)> {
+    let mut value = max;
     for (position, &byte) in bytes.iter().enumerate().skip(1) {
         let shift = 7 * u32::try_from(position - 1).ok()?;
         let bits = u64::from(byte & 0x7f)

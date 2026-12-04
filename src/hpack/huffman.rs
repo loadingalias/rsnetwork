@@ -397,16 +397,51 @@ pub(crate) trait Output {
     fn add(&mut self, bytes: &[u8]) -> bool;
 }
 
-/// A `Vec` takes the bytes in its capacity: its owner gives it the room of the `limit` of each
-/// decode, so no decode allocates.
-impl Output for Vec<u8> {
+/// Copies `from` into `to`, of the same length, with no call to `memcpy`. A string of at most 32
+/// bytes copies in two loads and two stores that overlap. A longer string copies in steps of 32
+/// bytes, and then its last 32 bytes.
+// Here, not in `table` next to `same`, because the rival harness compiles this file alone.
+#[inline(always)]
+pub(crate) fn put(to: &mut [u8], from: &[u8]) {
+    assert_eq!(to.len(), from.len(), "the caller gives equal lengths");
+    let len = from.len();
+    if let Some(last) = from.last_chunk::<32>() {
+        let (steps, _) = from.as_chunks::<32>();
+        let (places, _) = to.as_chunks_mut::<32>();
+        for (place, step) in places.iter_mut().zip(steps) {
+            *place = *step;
+        }
+        to[len - 32..].copy_from_slice(last);
+    } else if let (Some(front), Some(back)) = (from.first_chunk::<16>(), from.last_chunk::<16>()) {
+        to[..16].copy_from_slice(front);
+        to[len - 16..].copy_from_slice(back);
+    } else if let (Some(front), Some(back)) = (from.first_chunk::<8>(), from.last_chunk::<8>()) {
+        to[..8].copy_from_slice(front);
+        to[len - 8..].copy_from_slice(back);
+    } else if let (Some(front), Some(back)) = (from.first_chunk::<4>(), from.last_chunk::<4>()) {
+        to[..4].copy_from_slice(front);
+        to[len - 4..].copy_from_slice(back);
+    } else if len > 0 {
+        (to[0], to[len / 2], to[len - 1]) = (from[0], from[len / 2], from[len - 1]);
+    }
+}
+
+/// A slice and the bytes that fill its start.
+struct Fill<'a> {
+    out: &'a mut [u8],
+    len: usize,
+}
+
+/// A slice takes the bytes of a decode whose `limit` is its length.
+impl Output for Fill<'_> {
     fn filled(&self) -> usize {
-        self.len()
+        self.len
     }
 
     #[inline(always)]
     fn add(&mut self, bytes: &[u8]) -> bool {
-        self.extend_from_slice(bytes);
+        put(&mut self.out[self.len..self.len + bytes.len()], bytes);
+        self.len += bytes.len();
         true
     }
 }
@@ -419,13 +454,14 @@ impl From<Invalid> for Refused {
 
 /// Decodes the Huffman string `code` to its end, and gives the number of decoded bytes.
 ///
-/// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes, so the
-/// caller can check a string longer than its space and keep the bytes in a fixed capacity.
+/// It writes the decoded bytes that fit in `out` to its start, so the caller can check a string
+/// longer than its space.
 // Out of line, as the loop was before it took a generic output: inline, the loop changed the
 // decode loop of its caller, which cost up to 11% of the cycles of an HPACK decode (N227).
 #[inline(never)]
-pub(crate) fn decode(code: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, Refused> {
-    Partial::default().decode(code, out, limit, true)
+pub(crate) fn decode(code: &[u8], out: &mut [u8]) -> Result<usize, Refused> {
+    let limit = out.len();
+    Partial::default().decode(code, &mut Fill { out, len: 0 }, limit, true)
 }
 
 /// A Huffman string that arrives in pieces: the bits of the last piece after its last complete

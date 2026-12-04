@@ -10,10 +10,10 @@ use super::table::{Dynamic, STATIC};
 use super::{Block, DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
 use crate::hpack;
-use crate::hpack::decoder::{Buffer, Part, Representation, Span, string};
+use crate::hpack::decoder::{Buffer, Part, QPACK_TEXTS, Representation, Span, string};
 use crate::hpack::huffman::{Output, Partial, Refused};
 use crate::hpack::integer;
-use crate::hpack::table::{Bytes, OVERHEAD, Table};
+use crate::hpack::table::{OVERHEAD, Table};
 
 /// The QPACK decoder of one connection: the one owner of its dynamic table.
 ///
@@ -361,7 +361,7 @@ impl Decoder {
             return Err(DecodeError::Malformed);
         }
         let lines = &mut lines.0;
-        if lines.room < self.limits.list_bytes || lines.count < self.limits.list_bytes / OVERHEAD {
+        if lines.out.len() < self.limits.list_bytes || lines.count < self.limits.list_bytes / OVERHEAD {
             return Err(DecodeError::Misuse);
         }
         let mut rest = section;
@@ -441,13 +441,12 @@ impl Decoder {
     fn lines(&self, mut rest: &[u8], required: u64, base: u64, lines: &mut hpack::Lines) -> Result<(), DecodeError> {
         let mut buffer = Buffer {
             out: &mut lines.out,
-            room: lines.room,
+            len: 0,
             lines: &mut lines.spans,
             work: 0,
             // A section copies at most `room` bytes, so its work needs no other limit.
             limit: usize::MAX,
         };
-        buffer.out.clear();
         buffer.lines.clear();
         // The size of the decoded list, while it is at most `list_bytes`.
         let mut list = 0_usize;
@@ -461,29 +460,26 @@ impl Decoder {
             }
             // After the list is too large, a line needs no bytes. The decoder still checks its
             // Huffman strings.
-            let at = buffer.out.len();
-            let room = if too_large { 0 } else { buffer.room - at };
-            let (name, value, fits) = buffer.stage(&line, room).map_err(|_| DecodeError::Malformed)?;
+            let room = if too_large { 0 } else { buffer.out.len() - buffer.len };
+            let texts = buffer.stage(&line, room).map_err(|_| DecodeError::Malformed)?;
             if too_large {
                 continue;
             }
-            let size = name.saturating_add(value).saturating_add(OVERHEAD);
-            match list
-                .checked_add(size)
-                .filter(|&sum| fits && sum <= self.limits.list_bytes)
-            {
-                Some(sum) => {
+            let sum = texts
+                .and_then(|(name, value)| list.checked_add(name.len() + value.len() + OVERHEAD))
+                .filter(|&sum| sum <= self.limits.list_bytes);
+            match (sum, texts) {
+                (Some(sum), Some((name, value))) => {
                     list = sum;
                     buffer.lines.push(Span {
-                        start: at,
                         name,
                         value,
                         never_indexed: line.never_indexed,
                     });
                 }
-                None => {
+                _ => {
                     too_large = true;
-                    buffer.out.clear();
+                    buffer.len = 0;
                     buffer.lines.clear();
                 }
             }
@@ -499,6 +495,7 @@ impl Decoder {
 
     /// Reads one field line representation (RFC 9204, section 4.5) from the start of `rest`, and
     /// gives the absolute index of its reference to the dynamic table.
+    #[inline(always)]
     fn representation<'r, 'b: 'r>(
         &'r self,
         rest: &mut &'b [u8],
@@ -533,9 +530,9 @@ impl Decoder {
         let (name, value, reference) = if table != 0 {
             let &(name, value) = usize::try_from(index)
                 .ok()
-                .and_then(|index| STATIC.get(index))
+                .and_then(|index| QPACK_TEXTS.get(index))
                 .ok_or(DecodeError::Malformed)?;
-            (Bytes(name, &[]), Bytes(value, &[]), None)
+            (Part::Static(name), Part::Static(value), None)
         } else {
             // A relative index counts down from the Base, and a post-Base index counts up from it.
             let absolute = if byte >= 0x40 {
@@ -546,16 +543,16 @@ impl Decoder {
             .filter(|&absolute| absolute < required)
             .ok_or(DecodeError::Malformed)?;
             let (name, value) = self.table.get(absolute).ok_or(DecodeError::Malformed)?;
-            (name, value, Some(absolute))
+            (Part::Plain(name), Part::Plain(value), Some(absolute))
         };
         let value = if (0x40..0x80).contains(&byte) || byte < 0x10 {
             string(rest, 7).ok_or(DecodeError::Malformed)?
         } else {
-            Part::Plain(value)
+            value
         };
         Ok((
             Representation {
-                name: Part::Plain(name),
+                name,
                 value,
                 insert: false,
                 never_indexed,
@@ -628,7 +625,8 @@ impl Reader {
 impl Lines {
     /// Makes the lines for a decoder with `limits`: a buffer of `list_bytes`, and the positions of
     /// at most `list_bytes / 32` lines. It charges them to `budget` before it allocates, and
-    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay.
+    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay or
+    /// `list_bytes` is 2 GiB or more.
     pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         hpack::Lines::with_room(limits.list_bytes, limits.list_bytes / OVERHEAD, budget).map(Self)
     }

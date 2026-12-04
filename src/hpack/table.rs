@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use super::huffman::put;
 use super::index::Static;
 
 /// The entries of the static table: index 1 is the first row. The rows are the rows of RFC 7541,
@@ -250,6 +251,15 @@ impl Table {
         Some((self.span(start, name), self.span(value, entry.value as usize)))
     }
 
+    /// The name and the value of entry `index`, where 0 is the newest, as one string, and the
+    /// length of the name.
+    #[inline(always)]
+    pub(crate) fn line(&self, index: usize) -> Option<(Bytes<'_>, usize)> {
+        let entry = self.entries.get(index)?;
+        let name = entry.name as usize;
+        Some((self.span(entry.start as usize, name + entry.value as usize), name))
+    }
+
     /// Whether entry `index`, where 0 is the newest, has the name `name` and the value `value`. One
     /// call with each compare inlined: a line that a prediction finds makes no other call.
     #[inline(never)]
@@ -483,8 +493,8 @@ impl Table {
         let at = self.wrap(self.head + self.used);
         let first = bytes.len().min(len - at);
         let (front, back) = bytes.split_at(first);
-        self.ring[at..at + first].copy_from_slice(front);
-        self.ring[..back.len()].copy_from_slice(back);
+        put(&mut self.ring[at..at + first], front);
+        put(&mut self.ring[..back.len()], back);
         if fold {
             self.ring[at..at + first].make_ascii_lowercase();
             self.ring[..back.len()].make_ascii_lowercase();

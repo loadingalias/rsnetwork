@@ -59,7 +59,7 @@
 
 mod decoder;
 mod encoder;
-mod table;
+pub(crate) mod table;
 
 use core::fmt;
 

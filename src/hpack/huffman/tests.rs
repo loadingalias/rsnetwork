@@ -22,28 +22,24 @@ fn the_padding_is_at_most_seven_one_bits_and_eos_refuses() {
             let string = [prefix, &vec![b'a'; count]].concat();
             let mut code = encoded(&string);
             let padding = code.len() * 8 - 7 * prefix.len() - 5 * count;
-            let mut out = Vec::new();
-            assert_eq!(
-                decode(&code, &mut out, usize::MAX),
-                Ok(string.len()),
-                "padding {padding}"
-            );
+            let mut out = vec![0; string.len()];
+            assert_eq!(decode(&code, &mut out), Ok(string.len()), "padding {padding}");
             assert_eq!(out, string, "padding {padding}");
             // A zero bit makes the padding a code or a refusal, never the end of the same string.
             for bit in 0..padding {
                 let mut zero = code.clone();
                 *zero.last_mut().unwrap() ^= 1 << bit;
-                let decoded = decode(&zero, &mut Vec::new(), usize::MAX);
+                let decoded = decode(&zero, &mut [0; 64]);
                 assert_ne!(decoded, Ok(string.len()), "padding {padding}, bit {bit}");
             }
             code.push(0xff);
-            let decoded = decode(&code, &mut Vec::new(), usize::MAX);
+            let decoded = decode(&code, &mut [0; 64]);
             assert_eq!(decoded, Err(Refused::Invalid), "padding {}", padding + 8);
         }
     }
     let x = encoded(&[b'x'; 16]);
     let eos = [&x[..], &[0xff; 4], &x].concat();
-    assert_eq!(decode(&eos, &mut Vec::new(), usize::MAX), Err(Refused::Invalid), "EOS");
+    assert_eq!(decode(&eos, &mut [0; 64]), Err(Refused::Invalid), "EOS");
 }
 
 /// RFC 7541, Appendix B, gives a canonical code: in the order of length and then symbol, each
@@ -80,8 +76,8 @@ fn each_byte_value_survives_a_round_trip() {
     for string in strings {
         let code = encoded(&string);
         assert_eq!(code.len(), encoded_len(string.iter().copied()));
-        let mut out = Vec::new();
-        assert_eq!(decode(&code, &mut out, usize::MAX), Ok(string.len()));
+        let mut out = vec![0; string.len()];
+        assert_eq!(decode(&code, &mut out), Ok(string.len()));
         assert_eq!(out, string);
     }
 }

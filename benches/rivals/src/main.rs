@@ -822,13 +822,12 @@ fn huffman_cases(c: &mut Criterion<Measured>, ours_first: bool) {
 }
 
 fn huffman_decode(c: &mut Criterion<Measured>, name: &str, input: &[u8], code: &[u8], ours_first: bool) {
-    let mut out = Vec::with_capacity(input.len().max(code.len()));
-    assert_eq!(huffman::decode(code, &mut out, input.len()), Ok(input.len()));
+    let mut out = vec![0; input.len()];
+    assert_eq!(huffman::decode(code, &mut out), Ok(input.len()));
     assert_eq!(out, input);
     let ours: Timed<'_> = Box::new(move |b| {
         b.iter(|| {
-            out.clear();
-            huffman::decode(black_box(code), &mut out, input.len()).unwrap();
+            huffman::decode(black_box(code), &mut out).unwrap();
             black_box(&out);
         })
     });

@@ -254,13 +254,12 @@ pub(super) fn huffman(c: &mut Criterion) {
                 [0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
             );
         }
-        let mut out = Vec::with_capacity(input.len().max(code.len()));
-        huffman::decode(&code, &mut out, input.len()).unwrap();
+        let mut out = vec![0; input.len()];
+        huffman::decode(&code, &mut out).unwrap();
         assert_eq!(out, input);
         group.bench_function(format!("decode_{name}"), |b| {
             b.iter(|| {
-                out.clear();
-                huffman::decode(black_box(&code), &mut out, input.len()).unwrap();
+                huffman::decode(black_box(&code), &mut out).unwrap();
                 black_box(&out);
             })
         });
