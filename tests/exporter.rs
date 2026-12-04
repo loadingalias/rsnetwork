@@ -10,6 +10,8 @@ mod quic_path;
 /// The datagrams of the QUIC pair move in memory.
 type Net = quic_path::Memory;
 
+use quic_path::{At, CA, SERVER, VALID, budget, now};
+
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
@@ -24,18 +26,12 @@ use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::host::Io as _;
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::{ClockDomain, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Closure, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX,
     Entropy, ExportError, Handshake, Identity, Limits, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
-    ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
+    ServerOptions, Stream, StreamLimits,
 };
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
 
 const LIMITS: StreamLimits = StreamLimits {
     tls: Limits {
@@ -64,26 +60,8 @@ const LABEL: &[u8] = b"EXPERIMENTAL-example-possession";
 /// A proof of possession: 32 bytes of exporter material.
 type Proof = [u8; 32];
 
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
 fn clock() -> ClockDomain {
     ClockDomain::new(1, Suspend::Pauses)
-}
-
-fn now() -> Instant {
-    Instant::new(clock(), 0)
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
 }
 
 /// The configurations of a client and of a server, with `resumption`.

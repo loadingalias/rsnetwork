@@ -34,43 +34,19 @@ use std::collections::BTreeMap;
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Outbound, Progress, Received, TurnLimits};
-use rsnetwork::h2::frame::{HEAD, Head, PREFACE};
+use rsnetwork::drive::{Blocked, Inbound, Outbound, Progress, Received};
+use rsnetwork::h2::frame::{HEAD, Head, Kind as Type, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
 use rsnetwork::hpack::{FieldLine, Lines};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
-use rsnetwork_fuzz::allocated;
+use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, allocated};
 
 /// The body sizes that the control byte selects: the last one is past the initial window.
 const BODIES: [usize; 4] = [1, 1000, 20_000, 70_000];
-const CUTS: [usize; 8] = [1, 2, 3, 7, 16, 64, 512, 4096];
-
-/// Small turns, so that a turn stops at a limit inside the input.
-const TURN: TurnLimits = TurnLimits {
-    bytes: 512,
-    frames: 4,
-    visits: 64,
-};
 
 /// The work limit of a header block.
 const WORK: usize = 16 * 1024;
 
-/// The time of the host, which stays at the start of its clock.
-const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::new(192, 0, 2, 1)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-/// The frame types and flags that the model reads (RFC 9113, section 6).
-const DATA: u8 = 0x0;
-const HEADERS: u8 = 0x1;
-const RST_STREAM: u8 = 0x3;
-const GOAWAY: u8 = 0x7;
-const WINDOW_UPDATE: u8 = 0x8;
+/// The END_STREAM flag that the model reads (RFC 9113, section 6.1).
 const END_STREAM: u8 = 0x1;
 
 /// The largest DATA frame of the scheduler.
@@ -159,13 +135,15 @@ impl Model {
                 return;
             };
             self.read = start + payload.len();
-            match (head.kind.code(), payload.len()) {
-                (WINDOW_UPDATE, 4) if head.stream == 0 => self.connection += i64::from(word(payload) & 0x7fff_ffff),
-                (WINDOW_UPDATE, 4) => {
+            match (head.kind, payload.len()) {
+                (Type::WindowUpdate, 4) if head.stream == 0 => {
+                    self.connection += i64::from(word(payload) & 0x7fff_ffff);
+                }
+                (Type::WindowUpdate, 4) => {
                     self.streams.entry(head.stream).or_default().updates += i64::from(word(payload) & 0x7fff_ffff);
                 }
-                (RST_STREAM, 4) => self.streams.entry(head.stream).or_default().ended = true,
-                (GOAWAY, 8..) if self.role == Role::Client => {
+                (Type::RstStream, 4) => self.streams.entry(head.stream).or_default().ended = true,
+                (Type::GoAway, 8..) if self.role == Role::Client => {
                     let last = word(payload) & 0x7fff_ffff;
                     for (_, stream) in self.streams.range_mut(last + 1..) {
                         stream.ended = true;
@@ -187,8 +165,8 @@ impl Model {
             };
             at += HEAD + payload.len();
             let stream = self.streams.entry(head.stream).or_default();
-            match head.kind.code() {
-                DATA => {
+            match head.kind {
+                Type::Data => {
                     let id = head.stream;
                     assert!(!self.away, "DATA on {id} after a GOAWAY");
                     assert!(!stream.ended, "DATA on {id} after its end");
@@ -214,9 +192,9 @@ impl Model {
                     assert_eq!(head.flags & END_STREAM != 0, last, "END_STREAM of {id}");
                     stream.ended = last;
                 }
-                HEADERS if head.flags & END_STREAM != 0 => stream.ended = true,
-                RST_STREAM => stream.ended = true,
-                GOAWAY => self.away = true,
+                Type::Headers if head.flags & END_STREAM != 0 => stream.ended = true,
+                Type::RstStream => stream.ended = true,
+                Type::GoAway => self.away = true,
                 _ => {}
             }
         }
@@ -282,7 +260,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
         let mut inbound = Inbound::new(queue, &budget).expect("the budget pays for the queue");
         let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
         let mut connection =
-            Connection::new(role, limits, TURN, &mut outbound, &budget).expect("the budget pays for the connection");
+            Connection::new(role, limits, H2_TURN, &mut outbound, &budget).expect("the budget pays for the connection");
         let mut lines = Lines::new(connection.header_limits(), &budget).expect("the budget pays for the lines");
         let mut model = Model {
             plan,

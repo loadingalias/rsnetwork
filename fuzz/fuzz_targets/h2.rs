@@ -31,45 +31,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
-use rsnetwork::h2::frame::{ErrorCode, HEAD, Head, PREFACE};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received};
+use rsnetwork::h2::frame::{ErrorCode, HEAD, Head, Kind as Type, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
 use rsnetwork::hpack::{Block, FieldLine, Lines};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
-use rsnetwork_fuzz::allocated;
+use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, allocated};
 
 /// Work limits, table sizes, and region sizes that the control byte selects.
 const WORK: [usize; 4] = [64, 1024, 16 * 1024, 64 * 1024];
 const TABLES: [u32; 4] = [0, 256, 4096, 65_536];
-const CUTS: [usize; 8] = [1, 2, 3, 7, 16, 64, 512, 4096];
-
-/// Small turns, so that a turn stops at a limit inside the input.
-const TURN: TurnLimits = TurnLimits {
-    bytes: 512,
-    frames: 4,
-    visits: 64,
-};
-
-/// The time of the host, which stays at the start of its clock. The settings timeout never ends
-/// a run.
-const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::new(192, 0, 2, 1)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
 
 /// The streams that a client opens before it reads.
 const CLIENT_STREAMS: [u32; 2] = [1, 3];
-
-/// The frame types that the checks read (RFC 9113, section 6).
-const DATA: u8 = 0x0;
-const HEADERS: u8 = 0x1;
-const RST_STREAM: u8 = 0x3;
-const GOAWAY: u8 = 0x7;
-const WINDOW_UPDATE: u8 = 0x8;
 
 libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     let [control, rest @ ..] = input else {
@@ -173,7 +146,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
         let mut inbound = Inbound::new(queue, &budget).expect("the budget pays for the queue");
         let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
         let mut connection =
-            Connection::new(role, limits, TURN, &mut outbound, &budget).expect("the budget pays for the connection");
+            Connection::new(role, limits, H2_TURN, &mut outbound, &budget).expect("the budget pays for the connection");
         let mut lines = Lines::new(connection.header_limits(), &budget).expect("the budget pays for the lines");
         let mut consumer = Consumer::default();
         if role == Role::Client {
@@ -399,9 +372,9 @@ fn check_output(role: Role, input: &[u8], result: &Run) {
     let mut rest = peer;
     while let Some(&head) = rest.first_chunk::<HEAD>() {
         let head = Head::parse(head);
-        match head.kind.code() {
-            DATA => *flow.entry(head.stream).or_default() += u64::from(head.length),
-            HEADERS if role == Role::Server => {
+        match head.kind {
+            Type::Data => *flow.entry(head.stream).or_default() += u64::from(head.length),
+            Type::Headers if role == Role::Server => {
                 streams.insert(head.stream);
             }
             _ => {}
@@ -415,16 +388,15 @@ fn check_output(role: Role, input: &[u8], result: &Run) {
     let mut reset = BTreeSet::new();
     let (mut last, mut goaway) = (None, None::<u32>);
     for (head, payload) in sent {
-        let kind = head.kind.code();
-        assert_ne!(last, Some(GOAWAY), "a frame follows a GOAWAY");
-        last = Some(kind);
+        assert_ne!(last, Some(Type::GoAway), "a frame follows a GOAWAY");
+        last = Some(head.kind);
         assert!(
             !reset.contains(&head.stream),
             "a frame follows the reset of {}",
             head.stream
         );
-        match kind {
-            RST_STREAM => {
+        match head.kind {
+            Type::RstStream => {
                 assert!(
                     streams.contains(&head.stream),
                     "a reset of the idle stream {}",
@@ -432,8 +404,8 @@ fn check_output(role: Role, input: &[u8], result: &Run) {
                 );
                 reset.insert(head.stream);
             }
-            WINDOW_UPDATE => *granted.entry(head.stream).or_default() += u64::from(word(payload)),
-            GOAWAY => {
+            Type::WindowUpdate => *granted.entry(head.stream).or_default() += u64::from(word(payload)),
+            Type::GoAway => {
                 let stream = word(payload);
                 assert!(
                     goaway.is_none_or(|earlier| stream <= earlier),
@@ -457,7 +429,9 @@ fn check_output(role: Role, input: &[u8], result: &Run) {
         );
     }
     match result.end {
-        Some(Err(Kind::Malformed | Kind::Overload)) => assert_eq!(last, Some(GOAWAY), "no GOAWAY ends the connection"),
+        Some(Err(Kind::Malformed | Kind::Overload)) => {
+            assert_eq!(last, Some(Type::GoAway), "no GOAWAY ends the connection")
+        }
         Some(Err(Kind::Misuse)) => panic!("the connection broke its own contract"),
         _ => {}
     }

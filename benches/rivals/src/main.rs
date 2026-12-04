@@ -1,5 +1,5 @@
 //! The same-host comparison of rsnetwork's Huffman, HPACK, and QPACK codecs with the two fastest
-//! rivals of each kernel (N217, N224). `run.py` fetches the rivals and the corpus, builds this
+//! rivals of each kernel (N217, N224). `run.py` fetches the rivals, unpacks the corpus, builds this
 //! program, and runs it. `rivals <first>` times rsnetwork and the rivals of each case. `<first>` is
 //! `rsnetwork` or `rivals`: the side that each case times first. With `RIVALS_QUICK` set, each case
 //! has a short warm-up and measurement, for a direction only (N223). A build with the `cycles`

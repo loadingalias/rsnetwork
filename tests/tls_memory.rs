@@ -7,7 +7,6 @@
 #![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
-use core::cell::{Cell, RefCell};
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
@@ -26,8 +25,10 @@ use rsnetwork::tls::{
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
+mod charges;
 mod counting;
 
+use charges::{CLIENT_END, EXCESS, SERVER_END, budget, check, owned};
 use counting::allocations;
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -78,50 +79,6 @@ const ENDPOINT: Endpoint = Endpoint {
     ecn: Ecn::NotEct,
     segment: None,
 };
-
-/// The owners of the test allocator.
-const CLIENT_END: usize = 1;
-const SERVER_END: usize = 2;
-
-thread_local! {
-    /// The budgets of each end.
-    static BUDGETS: RefCell<[Vec<Budget>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
-    /// The most bytes by which the live heap of each end passed its charges.
-    static EXCESS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
-}
-
-/// The check of the allocator: the live heap of `owner` against the charges of its budgets.
-fn check(owner: usize, live: u64) {
-    // The registration of a budget borrows the list, and the allocator then skips the check.
-    let Ok(charged) = BUDGETS.with(|budgets| {
-        budgets.try_borrow().map(|budgets| {
-            budgets[owner - 1]
-                .iter()
-                .map(|budget| budget.bound() - budget.available())
-                .sum::<u64>()
-        })
-    }) else {
-        return;
-    };
-    let mut excess = EXCESS.get();
-    excess[owner - 1] = excess[owner - 1].max(live.saturating_sub(charged));
-    EXCESS.set(excess);
-}
-
-/// Runs `f` with each allocation in it owned by `owner`.
-fn owned<T>(owner: usize, f: impl FnOnce() -> T) -> T {
-    let before = counting::OWNER.replace(owner);
-    let result = f();
-    counting::OWNER.set(before);
-    result
-}
-
-/// A budget of `bound` units for `owner`, whose charges the check counts.
-fn budget(owner: usize, bound: u64) -> Budget {
-    let budget = Budget::new(NonZeroU64::new(bound).unwrap());
-    BUDGETS.with_borrow_mut(|budgets| budgets[owner - 1].push(budget.clone()));
-    budget
-}
 
 /// A wall clock that stays at one time.
 #[derive(Debug)]

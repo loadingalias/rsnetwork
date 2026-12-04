@@ -66,12 +66,14 @@ fn http_conversion_charges_descriptors_and_borrows_the_original_field_bytes() {
     assert_eq!(copies, 5, "two map arrays, an extra-value array, and two value copies");
 
     for raw in ["/p%2f//?", "*", "[::1]:443", "https://Example.test/x%2Fy?q=&q="] {
+        // Only the absolute form has a scheme and an authority to copy.
+        let absolute = raw.starts_with("https://");
         let target = Target::new(raw.as_bytes()).unwrap();
         let (uri, forward) = counting::allocations(|| Uri::try_from(target).unwrap());
-        assert_eq!(forward, if uri.scheme().is_some() { 2 } else { 1 }, "{raw}");
+        assert_eq!(forward, if absolute { 2 } else { 1 }, "{raw}");
         let (native, allocs) = counting::allocations(|| adapter.target(&uri).unwrap());
         assert_eq!(native.target().as_bytes(), raw.as_bytes());
-        assert_eq!(allocs, u64::from(uri.scheme().is_some()));
+        assert_eq!(allocs, u64::from(absolute));
     }
     Uri::try_from(Target::new(b"HTTP://Example.test").unwrap()).unwrap_err();
 }

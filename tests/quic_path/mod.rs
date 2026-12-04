@@ -47,7 +47,7 @@ pub(crate) const VALID: u64 = 1_798_761_600;
 
 /// A wall clock that stays at one time.
 #[derive(Debug)]
-pub(crate) struct At(u64);
+pub(crate) struct At(pub(crate) u64);
 
 impl TimeProvider for At {
     fn current_time(&self) -> Option<UnixTime> {

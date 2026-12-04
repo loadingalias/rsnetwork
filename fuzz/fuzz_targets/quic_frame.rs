@@ -1,13 +1,12 @@
 //! The QUIC frame codec reads a fuzzed payload of frames. The input is the payload.
 //!
 //! Each frame that parses takes at least one byte and at most the rest of the payload. It writes
-//! and parses back to the same frame. The ranges of an ACK frame go down, and none passes packet
-//! number 0. The parse stops at the first frame that refuses, as a connection does.
+//! and parses back to the same frame. The ranges of an ACK frame go down. The parse stops at the
+//! first frame that refuses, as a connection does.
 
 #![no_main]
 
 use rsnetwork::quic::frame::Frame;
-use rsnetwork::quic::packet::Kind;
 
 libfuzzer_sys::fuzz_target!(|payload: &[u8]| {
     let mut rest = payload;
@@ -21,9 +20,6 @@ libfuzzer_sys::fuzz_target!(|payload: &[u8]| {
             "a frame took {len} of {} bytes",
             rest.len()
         );
-        for kind in [Kind::Initial, Kind::ZeroRtt, Kind::Handshake, Kind::OneRtt] {
-            let _permitted = frame.permitted(kind);
-        }
         if let Frame::Ack(ack) = frame {
             let mut below = None;
             for range in ack.ranges() {

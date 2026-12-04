@@ -43,22 +43,24 @@ def git(*args, cwd):
     subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.DEVNULL)
 
 
+def head(path):
+    """The commit that the checkout at `path` holds."""
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True).stdout.strip()
+
+
 def fetch():
     for name, (url, commit, *paths) in RIVALS.items():
         path = SOURCES / name
-        if (path / ".git").exists():
-            have = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True).stdout
-            if have.strip() == commit:
-                continue
+        if (path / ".git").exists() and head(path) == commit:
+            continue
         path.mkdir(parents=True, exist_ok=True)
         git("init", "-q", cwd=path)
         if paths:
             git("sparse-checkout", "set", "--no-cone", *paths[0], cwd=path)
         git("fetch", "-q", "--depth", "1", *(["--filter=blob:none"] if paths else []), url, commit, cwd=path)
         git("checkout", "-q", "--force", commit, cwd=path)
-        have = subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True).stdout
-        if have.strip() != commit:
-            raise SystemExit(f"{name}: fetched {have.strip()}, expected {commit}")
+        if (have := head(path)) != commit:
+            raise SystemExit(f"{name}: fetched {have}, expected {commit}")
         print(name, commit[:12], flush=True)
 
 

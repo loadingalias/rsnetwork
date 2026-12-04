@@ -3,19 +3,20 @@
 //! limits that the test sets, not from the code under test.
 
 use core::assert_matches;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Framing, Limits, Server, ServerEvent};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::Status;
 
 mod counting;
+mod plumbing;
 
 use counting::allocations;
+use plumbing::{ENDPOINT, received};
 
 const LIMITS: Limits = Limits {
     head_bytes: 1024,
@@ -34,21 +35,6 @@ const BODY: BodyLimits = BodyLimits {
 
 /// The time of the host, which the tests keep at the start of their clock.
 const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-fn received(bytes: &[u8]) -> Received {
-    Received {
-        region: Lease::from(bytes.to_vec()),
-        endpoint: ENDPOINT,
-        capacity: 1 << 16,
-    }
-}
 
 /// The queues of a connection, with a budget of their own, so that a test of an engine budget
 /// sees only the charges of the engine.

@@ -12,7 +12,6 @@
 
 use core::alloc::Layout;
 use core::fmt;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,11 +19,14 @@ use std::sync::{Arc, Mutex};
 use rsnetwork::body::Outcome as BodyOutcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Ecn, Endpoint, Error, Inbound, Kind, Outbound, Received, TurnLimits};
+use rsnetwork::drive::{Error, Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Authority, Method, Status, Target};
+
+#[path = "../plumbing/mod.rs"]
+mod plumbing;
 
 /// One message as the application saw it: its head, its body bytes, and the end of its body.
 #[derive(Clone, PartialEq, Eq)]
@@ -844,13 +846,6 @@ pub(crate) const TURN: TurnLimits = TurnLimits {
 
 pub(crate) const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
 
-pub(crate) const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
 /// The most rounds of one run. A run that needs more makes no progress.
 pub(crate) const ROUNDS: usize = 10_000;
 
@@ -936,13 +931,8 @@ pub(crate) fn run<E: Engine>(
         if read < available {
             let size = schedule.region(read).min(available - read);
             let region = &input[read..read + size];
-            let received = Received {
-                region: Lease::from(region.to_vec()),
-                endpoint: ENDPOINT,
-                capacity: 1 << 16,
-            };
             // A full queue gives the region back, and the transport gives it again later.
-            if connection.receive(received).is_ok() {
+            if connection.receive(plumbing::received(region)).is_ok() {
                 progress.set_read(read + size);
                 steps.push(Step::Region(region.to_vec()));
             }

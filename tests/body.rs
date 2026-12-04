@@ -3,20 +3,21 @@
 //! and outcome comes from RFC 9112 and the bytes that the test gives, not from the code under test.
 
 use core::assert_matches;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use rsnetwork::body::{Collect, Consumer, Outcome, Read};
 use rsnetwork::buffer::{Backing, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
+use rsnetwork::drive::{Inbound, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Authority, Method, Target};
 
 mod counting;
+mod plumbing;
 
 use counting::allocations;
+use plumbing::received;
 
 const LIMITS: Limits = Limits {
     head_bytes: 1024,
@@ -41,21 +42,6 @@ const TURN: TurnLimits = TurnLimits {
 
 /// The time of the host, which the tests keep at the start of their clock.
 const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-fn received(bytes: &[u8]) -> Received {
-    Received {
-        region: Lease::from(bytes.to_vec()),
-        endpoint: ENDPOINT,
-        capacity: 1 << 16,
-    }
-}
 
 fn queues() -> (Inbound, Outbound, Budget) {
     let limit = NonZeroUsize::new(8).unwrap();

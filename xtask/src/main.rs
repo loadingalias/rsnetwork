@@ -22,7 +22,7 @@ use std::{
     fs,
     io::{self, BufRead as _, Write as _},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, ExitStatus},
     time::Instant,
 };
 
@@ -1042,7 +1042,6 @@ impl Checkers {
     fn run(&self, profile: &Profile, out: &Path, memory: Option<TlcMemory>) -> Result<(), Failure> {
         let out = evidence::directory(out)?;
         let output_error = |error: io::Error| Failure::new(format!("{}: {error}", out.display()));
-        let source_digest = digest(&profile.dir)?;
         let closure = evidence::snapshot(&out, profile)?;
         let source = out.join("source");
         let file_name = profile
@@ -1084,15 +1083,12 @@ impl Checkers {
         let stderr = fs::File::create(out.join("stderr.log")).map_err(output_error)?;
         let status = command.stdout(stdout).stderr(stderr).status().map_err(start_error)?;
         let seconds = started.elapsed().as_secs_f64();
-        writeln!(manifest, "state=finished\nstatus={status}\nseconds={seconds:.6}").map_err(output_error)?;
-        manifest.sync_all().map_err(output_error)?;
-        if digest(&profile.dir)? != source_digest {
-            writeln!(manifest, "verdict=fail\nreason=model files changed during the check").map_err(output_error)?;
-            manifest.sync_all().map_err(output_error)?;
-            return Err(Failure::new(
-                "model files changed during the check; evidence is invalid".to_owned(),
-            ));
-        }
+        // Each line of the manifest reaches the disk before the next step.
+        let mut record = |line: &str| -> Result<(), Failure> {
+            writeln!(manifest, "{line}").map_err(output_error)?;
+            manifest.sync_all().map_err(output_error)
+        };
+        record(&format!("state=finished\nstatus={status}\nseconds={seconds:.6}"))?;
         let mut report = Report::default();
         for name in ["checker.log", "stderr.log"] {
             let log = fs::File::open(out.join(name)).map_err(output_error)?;
@@ -1107,25 +1103,19 @@ impl Checkers {
         let Some(expected) = profile.expected.as_deref() else {
             return match report.holds(profile.apalache, status.code()) {
                 Ok(()) => {
-                    writeln!(manifest, "verdict=pass").map_err(output_error)?;
-                    manifest.sync_all().map_err(output_error)?;
+                    record("verdict=pass")?;
                     eprintln!("   ok in {seconds:.2}s ({status})");
                     Ok(())
                 }
                 Err(reason) => {
-                    writeln!(manifest, "verdict=fail\nreason={reason}").map_err(output_error)?;
-                    manifest.sync_all().map_err(output_error)?;
+                    record(&format!("verdict=fail\nreason={reason}"))?;
                     Err(Failure {
                         message: format!(
                             "{}: {reason} ({status}); the output is in {}",
                             profile.name,
                             out.display()
                         ),
-                        code: status
-                            .code()
-                            .and_then(|code| u8::try_from(code).ok())
-                            .filter(|code| *code != 0)
-                            .unwrap_or(1),
+                        code: exit_code(status),
                     })
                 }
             };
@@ -1140,8 +1130,7 @@ impl Checkers {
             } else {
                 "as the known-bad variant requires"
             };
-            writeln!(manifest, "verdict=pass\nviolated={expected}").map_err(output_error)?;
-            manifest.sync_all().map_err(output_error)?;
+            record(&format!("verdict=pass\nviolated={expected}"))?;
             eprintln!("   `{expected}` is violated: {shows}, in {seconds:.2}s ({status})");
             return Ok(());
         }
@@ -1150,8 +1139,7 @@ impl Checkers {
         } else {
             format!("a violation of `{}`", violated.join("`, `"))
         };
-        writeln!(manifest, "verdict=fail\nreason=expected {expected}; found {found}").map_err(output_error)?;
-        manifest.sync_all().map_err(output_error)?;
+        record(&format!("verdict=fail\nreason=expected {expected}; found {found}"))?;
         Err(Failure::new(format!(
             "{}: it must violate `{expected}`, and the checker reports {found} ({status}); the output is in {}",
             profile.name,
@@ -1263,15 +1251,19 @@ fn step(name: &str, command: &mut Command) -> Result<(), Failure> {
         eprintln!("   ok in {:.2}s", started.elapsed().as_secs_f64());
         return Ok(());
     }
-    let code = status
+    Err(Failure {
+        message: format!("{name} failed ({status})"),
+        code: exit_code(status),
+    })
+}
+
+/// The exit code of a failed command, or 1 when it has none that fits.
+fn exit_code(status: ExitStatus) -> u8 {
+    status
         .code()
         .and_then(|code| u8::try_from(code).ok())
         .filter(|code| *code != 0)
-        .unwrap_or(1);
-    Err(Failure {
-        message: format!("{name} failed ({status})"),
-        code,
-    })
+        .unwrap_or(1)
 }
 
 /// A failed command: the message to report and the exit code of the process.

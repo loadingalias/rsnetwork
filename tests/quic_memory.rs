@@ -6,11 +6,12 @@
 //! (N116).
 #![cfg(feature = "os-entropy")]
 
+mod charges;
 mod counting;
 
+use charges::{BUDGETS, CLIENT_END, EXCESS, SERVER_END, budget, check, owned};
 use counting::allocations;
 
-use core::cell::{Cell, RefCell};
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,49 +38,6 @@ const MLDSA65: (&[u8], &[u8]) = (include_bytes!("tls/mldsa65.der"), include_byte
 const MLDSA87: (&[u8], &[u8]) = (include_bytes!("tls/mldsa87.der"), include_bytes!("tls/mldsa87.key.der"));
 /// 2027-01-01, inside the validity of each certificate.
 const VALID: u64 = 1_798_761_600;
-const CLIENT_END: usize = 1;
-const SERVER_END: usize = 2;
-
-thread_local! {
-    /// The budgets of each end.
-    static BUDGETS: RefCell<[Vec<Budget>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
-    /// The most bytes by which the live heap of each end passed its charges.
-    static EXCESS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
-}
-
-/// The check of the allocator: the live heap of `owner` against the charges of its budgets.
-fn check(owner: usize, live: u64) {
-    // The registration of a budget borrows the list, and the allocator then skips the check.
-    let Ok(charged) = BUDGETS.with(|budgets| {
-        budgets.try_borrow().map(|budgets| {
-            budgets[owner - 1]
-                .iter()
-                .map(|budget| budget.bound() - budget.available())
-                .sum::<u64>()
-        })
-    }) else {
-        return;
-    };
-    let mut excess = EXCESS.get();
-    excess[owner - 1] = excess[owner - 1].max(live.saturating_sub(charged));
-    EXCESS.set(excess);
-}
-
-/// Runs `f` with each allocation in it owned by `owner`.
-fn owned<T>(owner: usize, f: impl FnOnce() -> T) -> T {
-    let before = counting::OWNER.replace(owner);
-    let result = f();
-    counting::OWNER.set(before);
-    result
-}
-
-/// A budget for `owner`, whose charges the check counts.
-fn budget(owner: usize) -> Budget {
-    let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
-    BUDGETS.with_borrow_mut(|budgets| budgets[owner - 1].push(budget.clone()));
-    budget
-}
-
 /// A wall clock that stays at one time.
 #[derive(Debug)]
 struct At(u64);
@@ -230,7 +188,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
             identity: None,
             protocols: &protocols,
             resumption: profile.resumption,
-            budget: &budget(CLIENT_END),
+            budget: &budget(CLIENT_END, 1 << 24),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
         })
@@ -247,7 +205,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
             client_roots: None,
             protocols: &[b"h3"],
             resumption: profile.resumption,
-            budget: &budget(SERVER_END),
+            budget: &budget(SERVER_END, 1 << 24),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
         })
@@ -265,8 +223,8 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
     let mut handshakes = Vec::new();
     let mut live = [0; 2];
     for _ in 0..profile.connections {
-        let client_budget = budget(CLIENT_END);
-        let server_budget = budget(SERVER_END);
+        let client_budget = budget(CLIENT_END, 1 << 24);
+        let server_budget = budget(SERVER_END, 1 << 24);
         let mut client = owned(CLIENT_END, || {
             let route = path(4301, 443);
             Connection::client(
@@ -545,7 +503,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
     // connection, the client is squeezed when it checks the certificate of the server. In the
     // second, the server is squeezed when it checks the ticket age in the ClientHello, up to its
     // first flight. A session that a squeezed connection cannot pay for stays in its store.
-    let (client_budget, server_budget) = (budget(CLIENT_END), budget(SERVER_END));
+    let (client_budget, server_budget) = (budget(CLIENT_END, 1 << 24), budget(SERVER_END, 1 << 24));
     let (client_clock, server_clock) = (Taking::new(&client_budget), Taking::new(&server_budget));
     let sessions = Resumption::Process(NonZeroUsize::new(8).unwrap());
     let client_config = ClientConfig::new(ClientOptions {

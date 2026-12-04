@@ -2,13 +2,16 @@
 //! and errors with no peer text. Each expected address, length, and byte comes from the bytes that
 //! the test gives, not from the code under test.
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{AckError, Ecn, Endpoint, Error, Inbound, Kind, Outbound, Received};
+use rsnetwork::drive::{AckError, Error, Inbound, Kind, Outbound};
 use rsnetwork::h1::{Framing, Limits, RequestParser};
+
+mod plumbing;
+
+use plumbing::received;
 
 const LIMIT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
@@ -23,21 +26,6 @@ const LIMITS: Limits = Limits {
     name_bytes: 64,
     value_bytes: 256,
 };
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8080),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-fn received(bytes: &[u8]) -> Received {
-    Received {
-        region: Lease::from(bytes.to_vec()),
-        endpoint: ENDPOINT,
-        capacity: 1 << 16,
-    }
-}
 
 /// The offset of the front region of `inbound` in a region that starts at `base`, and its bytes.
 fn front(inbound: &Inbound, base: *const u8) -> Option<(usize, &[u8])> {

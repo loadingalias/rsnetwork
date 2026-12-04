@@ -6,18 +6,21 @@
 
 use core::alloc::Layout;
 use core::assert_matches;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::value::{Authority, Method, Status, Target};
+
+mod plumbing;
+
+use plumbing::received;
 
 const LIMITS: Limits = Limits {
     head_bytes: 1024,
@@ -42,24 +45,9 @@ const TURN: TurnLimits = TurnLimits {
 
 const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
 
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
 /// The time `seconds` after the start of the test clock.
 fn at(seconds: u64) -> Instant {
     Instant::new(CLOCK, seconds * 1_000_000_000)
-}
-
-fn received(bytes: &[u8]) -> Received {
-    Received {
-        region: Lease::from(bytes.to_vec()),
-        endpoint: ENDPOINT,
-        capacity: 1 << 16,
-    }
 }
 
 fn queues(budget: &Budget) -> (Inbound, Outbound) {

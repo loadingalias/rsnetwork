@@ -9,7 +9,7 @@
 mod cells;
 #[expect(
     dead_code,
-    reason = "only the memory test of `tests/quic_streams.rs` reads the client budget"
+    reason = "the cells do not read the client budget, which only the path tests of `streams.rs` read"
 )]
 mod quic_path;
 

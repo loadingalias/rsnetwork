@@ -88,6 +88,17 @@ pub const TURN: TurnLimits = TurnLimits {
     visits: 64,
 };
 
+/// The turn limits of the HTTP/2 targets: small turns, so that a turn stops at a limit inside the
+/// input.
+pub const H2_TURN: TurnLimits = TurnLimits {
+    bytes: 512,
+    frames: 4,
+    visits: 64,
+};
+
+/// The region sizes of a cut input that the control byte of an HTTP/2 target selects.
+pub const CUTS: [usize; 8] = [1, 2, 3, 7, 16, 64, 512, 4096];
+
 /// The largest section that an engine joins or copies: a head or a trailer section. The limits
 /// page permits one charged join of it.
 const SECTION: usize = if LIMITS.head_bytes > BODY.trailer_bytes {
@@ -99,11 +110,12 @@ const SECTION: usize = if LIMITS.head_bytes > BODY.trailer_bytes {
 /// The most bytes of the record that holds a joined section in its lease.
 const RECORD: usize = 256;
 
-/// The time of each drive. It stays at the start of the clock, so the head timer never expires
-/// and the time cannot change a result.
-const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
+/// The time of each drive. It stays at the start of the clock, so no timer expires and the time
+/// cannot change a result.
+pub const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
 
-const ENDPOINT: Endpoint = Endpoint {
+/// The addresses of each region. An engine does not read them.
+pub const ENDPOINT: Endpoint = Endpoint {
     peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
     local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
     ecn: Ecn::NotEct,
