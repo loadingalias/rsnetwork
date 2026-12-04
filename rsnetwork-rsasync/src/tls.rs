@@ -5,8 +5,7 @@ use std::io;
 
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
-use rsnetwork::drive::queued;
-use rsnetwork::drive::{Error, Kind};
+use rsnetwork::drive::{Error, Kind, queued};
 use rsnetwork::host::shared::BodyStep;
 use rsnetwork::host::{Io as _, Pools};
 use rsnetwork::tls::{Closure, ExportError, Negotiated, Stream as Core};
