@@ -293,7 +293,7 @@ mod uring {
 
     /// Accepts one connection, receives its request into an owned buffer until the head is
     /// complete, and replies.
-    fn serve_owned(driver: &mut Driver, listener: &mut TcpListener, buffers: &mut Pool) {
+    fn serve_owned(driver: &mut Driver, listener: &mut TcpListener, buffers: &mut LocalPool) {
         let accept = driver.accept(listener).unwrap();
         let (mut stream, _) = drive(driver, accept).unwrap().unwrap();
         let mut parser = RequestParser::new(LIMITS);
