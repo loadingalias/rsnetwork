@@ -13,7 +13,7 @@ use super::{ClientConfig, Closure, ExportError, Limits, Negotiated, ServerConfig
 use crate::body::{Consumer, Outcome, Part, Read};
 use crate::drive::{
     AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress, Received,
-    Turn,
+    Turn, misuse,
 };
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::link::{earliest, queues};
@@ -447,8 +447,4 @@ impl Engine for Raw {
     fn timed(&self) -> bool {
         false
     }
-}
-
-fn misuse(reason: &'static str) -> Error {
-    Error::new(Kind::Misuse, reason)
 }

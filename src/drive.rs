@@ -562,8 +562,8 @@ pub(crate) fn storage<T>(n: usize, budget: &Budget) -> Option<(Vec<T>, Permit)> 
 }
 
 /// Gives `None` when `result` refused with [`Kind::Overload`]: the output queue or the budget has
-/// no room, and the work waits for the next drive.
-pub(crate) fn queued<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+/// no room, and the work waits for the next drive. A binding sends the output and calls again.
+pub fn queued<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     match result {
         Err(error) if error.kind() == Kind::Overload => Ok(None),
         result => result.map(Some),

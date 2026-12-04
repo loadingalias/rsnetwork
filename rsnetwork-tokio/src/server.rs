@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
+use rsnetwork::drive::queued;
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::host::shared::{BodyStep, queued};
+use rsnetwork::host::shared::BodyStep;
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::message::{RequestHead, Stream, Version};
 use rsnetwork::priority::Priority;
