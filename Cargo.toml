@@ -33,7 +33,7 @@ rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std
 # The driver-free datagram I/O of the runtime family (the `udp` feature), on the targets of
 # `host::udp`. It has no dependency of its own.
 [target.'cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
-rsnetwork-udp = { git = "https://github.com/loadingalias/rsasync", branch = "main", optional = true }
+rssocket = { git = "https://github.com/loadingalias/rsasync", branch = "main", optional = true }
 
 [features]
 default = ["tls", "os-entropy"]
@@ -63,7 +63,7 @@ os-resolver = []
 dns = ["rscrypto/chacha20-rng"]
 # Datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`). With
 # `tls`, its QUIC calls too.
-udp = ["dep:rsnetwork-udp"]
+udp = ["dep:rssocket"]
 
 [dev-dependencies]
 axum.workspace = true

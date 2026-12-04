@@ -9,7 +9,7 @@ use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
-use rsnetwork_udp::{BATCH, Refused, ScopedIp, Transmit};
+use rssocket::udp::{BATCH, Refused, ScopedIp, Transmit};
 
 use crate::drive::{Ecn, Endpoint};
 #[cfg(feature = "tls")]
@@ -141,10 +141,10 @@ impl Udp {
             Err(error) if error.kind() == io::ErrorKind::NotConnected => None,
             Err(error) => return Err(error),
         };
-        rsnetwork_udp::configure(socket.as_fd())?;
-        rsnetwork_udp::set_dont_fragment(socket.as_fd())?;
+        rssocket::udp::configure(socket.as_fd())?;
+        rssocket::udp::set_dont_fragment(socket.as_fd())?;
         #[cfg(target_os = "linux")]
-        rsnetwork_udp::set_gro(socket.as_fd(), true)?;
+        rssocket::udp::set_gro(socket.as_fd(), true)?;
         Ok(Self {
             socket,
             local,
@@ -219,9 +219,9 @@ impl Udp {
             segment_size: None,
             ecn: match batch.ecn {
                 Ecn::NotEct => None,
-                Ecn::Ect0 => Some(rsnetwork_udp::Ecn::Ect0),
-                Ecn::Ect1 => Some(rsnetwork_udp::Ecn::Ect1),
-                Ecn::Ce => Some(rsnetwork_udp::Ecn::Ce),
+                Ecn::Ect0 => Some(rssocket::udp::Ecn::Ect0),
+                Ecn::Ect1 => Some(rssocket::udp::Ecn::Ect1),
+                Ecn::Ce => Some(rssocket::udp::Ecn::Ce),
             },
         };
         if segmented && self.segments().get() > 1 {
@@ -229,7 +229,7 @@ impl Udp {
             // Linux accepts at most 64 segments in one UDP_SEGMENT operation.
             message.contents = &batch.bytes[..batch.bytes.len().min(segment * self.segments().get())];
             message.segment_size = Some(size);
-            match rsnetwork_udp::send(self.socket.as_fd(), &message) {
+            match rssocket::udp::send(self.socket.as_fd(), &message) {
                 Ok(sent) => {
                     self.report.offloaded_datagrams = self.report.offloaded_datagrams.saturating_add(sent as u64);
                     batch.bytes = &batch.bytes[message.contents.len()..];
@@ -248,9 +248,9 @@ impl Udp {
                 place.contents = bytes;
                 count += 1;
             }
-            rsnetwork_udp::send_batch(self.socket.as_fd(), &messages[..count])
+            rssocket::udp::send_batch(self.socket.as_fd(), &messages[..count])
         } else {
-            rsnetwork_udp::send(self.socket.as_fd(), &message)
+            rssocket::udp::send(self.socket.as_fd(), &message)
         };
         let sent = match sent {
             Ok(sent) => sent,
@@ -278,7 +278,7 @@ impl Udp {
 
     /// Receives once into initialized storage. On `WouldBlock`, wait for read readiness.
     pub fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Arrival> {
-        let received = rsnetwork_udp::recv(self.socket.as_fd(), buffer)?;
+        let received = rssocket::udp::recv(self.socket.as_fd(), buffer)?;
         if received.truncated {
             self.report.truncated_receives = self.report.truncated_receives.saturating_add(1);
             return Ok(Arrival::Truncated);
@@ -304,9 +304,9 @@ impl Udp {
         }
         let ecn = match received.metadata.ecn {
             None => Ecn::NotEct,
-            Some(rsnetwork_udp::Ecn::Ect0) => Ecn::Ect0,
-            Some(rsnetwork_udp::Ecn::Ect1) => Ecn::Ect1,
-            Some(rsnetwork_udp::Ecn::Ce) => Ecn::Ce,
+            Some(rssocket::udp::Ecn::Ect0) => Ecn::Ect0,
+            Some(rssocket::udp::Ecn::Ect1) => Ecn::Ect1,
+            Some(rssocket::udp::Ecn::Ce) => Ecn::Ce,
         };
         Ok(Arrival::Received(Received {
             endpoint: Endpoint {

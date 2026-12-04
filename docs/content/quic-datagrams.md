@@ -18,7 +18,7 @@ which is on by default. Without it, the socket sends and receives plain datagram
 its datagrams.
 
 Both run the same datagram code, the driver-free datagram I/O of the runtime family
-(`rsnetwork-udp`), and neither starts a task or a thread. They have run evidence on Linux x86_64,
+(`rssocket::udp`), and neither starts a task or a thread. They have run evidence on Linux x86_64,
 with GSO and GRO, and on macOS aarch64. They also build for Linux on aarch64, with no run evidence
 there yet.
 

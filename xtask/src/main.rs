@@ -118,7 +118,7 @@ const TOWER_CLOSURE: &[&str] = &["tower-service", "http-body"];
 
 /// The driver-free datagram I/O of the runtime family that the `udp` feature adds (N311, N503). It
 /// is owned and has no dependency of its own.
-const UDP_CLOSURE: &[&str] = &["rsnetwork-udp"];
+const UDP_CLOSURE: &[&str] = &["rssocket"];
 
 /// The crates that the Tokio binding adds to the core with all its features: Tokio with `rt`,
 /// `net`, `sync`, and `time`, socket2, and their dependencies (N107). None builds C. A new crate
@@ -137,7 +137,7 @@ const TOKIO_CLOSURE: &[&str] = &[
 /// The crates that the rsasync binding adds to the core: the binding, the local workers of rsasync,
 /// and the UDP layer of rsasync (N108). Each is owned. A new crate here needs the approval of the
 /// user.
-const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rsnetwork-udp"];
+const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rssocket"];
 
 /// The packages with code only on Linux: the listener group of the rsasync binding (N130), and the
 /// segmentation offload of the datagram path, which the Tokio binding builds with its datagram
