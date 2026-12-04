@@ -716,7 +716,11 @@ mod example {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod tests {
     /// Each case of the example gives its expected outcome on each mode. The example is a program,
     /// so its `main` runs here on a thread with the stack of a main thread, 8 MiB on Linux and
