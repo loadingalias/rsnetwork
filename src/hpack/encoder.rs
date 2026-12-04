@@ -24,7 +24,8 @@ const ALLOWED: u8 = 3;
 ///
 /// [`new`](Self::new) charges the memory of its largest dynamic table, and the table and its
 /// index allocate only as they fill, from that charge. [`encode`](Self::encode) writes into the
-/// free capacity of the caller's region, and allocates only when an entry needs more room.
+/// free capacity of the caller's region. It allocates only when an entry needs more room, and
+/// when a table with no room keeps its first line after a [`rest`](Self::rest).
 pub struct Encoder {
     table: Table,
     /// The index of `table`.
@@ -39,8 +40,9 @@ pub struct Encoder {
 
 impl Encoder {
     /// Makes an encoder whose dynamic table holds at most `table_bytes`. It charges the table, its
-    /// index, and the store of the lines of the last block to `budget` before it allocates, and refuses with [`Kind::Overload`], with no
-    /// allocation, when the budget cannot pay, or when `table_bytes` is 2,097,120 or more.
+    /// index, and the store of the lines of the last block to `budget` before it allocates, and
+    /// refuses with [`Kind::Overload`], with no allocation, when the budget cannot pay, or when
+    /// `table_bytes` is 2,097,120 or more.
     ///
     /// The peer's limit starts at 4096, the initial `SETTINGS_HEADER_TABLE_SIZE` of HTTP/2. The
     /// maximum size of the table is the smaller of the two limits. When it is not 4096, the
@@ -56,16 +58,12 @@ impl Encoder {
         let unavailable = || Error::new(Kind::Overload, "the memory for the encoder is not available");
         let mut table = Table::new(table_bytes).ok_or_else(unavailable)?;
         let entries = Entries::new(table_bytes, ALLOWED).ok_or_else(unavailable)?;
-        let mut kept = Kept::new();
         let max = table_bytes.min(INITIAL);
         table.set_max(max);
-        if max == 0 {
-            kept.ready(&mut table);
-        }
         Ok(Self {
             table,
             entries,
-            kept,
+            kept: Kept::new(),
             low: (max != INITIAL).then_some(max),
             _charge: charge,
         })
@@ -78,12 +76,23 @@ impl Encoder {
         let max = limit.min(self.table.limit());
         if max != self.table.max() {
             self.table.set_max(max);
-            self.kept.forget();
-            if max == 0 {
-                self.kept.ready(&mut self.table);
-            }
+            // The lines that a table with no room kept end here: a table with room keeps none.
+            self.kept.rest();
             self.low = Some(self.low.map_or(max, |low| low.min(max)));
         }
+    }
+
+    /// Whether the encoder holds memory that [`rest`](Self::rest) frees.
+    pub fn rests(&self) -> bool {
+        self.kept.holds()
+    }
+
+    /// Frees the memory that the encoder holds only to encode faster: the lines that it keeps
+    /// while its table has no room. The compression state stays, so each later block has the
+    /// same bytes. The next block keeps lines again. Call it when the connection had no open
+    /// stream for some time, as the HTTP/2 engine does after [`REST_DELAY`](super::REST_DELAY).
+    pub fn rest(&mut self) {
+        self.kept.rest();
     }
 
     /// The longest block that [`encode`](Self::encode) can give for `lines` now: the free bytes
@@ -219,7 +228,7 @@ impl Encoder {
         // While the table has no room, a line of the last block gives the same bytes again.
         if !line.never_indexed
             && self.table.max() == 0
-            && let Some(kept) = self.kept.recall(&self.table, index, line.name, line.value)
+            && let Some(kept) = self.kept.recall(index, line.name, line.value)
         {
             out[..kept.len()].copy_from_slice(kept);
             return kept.len();
@@ -287,7 +296,7 @@ impl Encoder {
         let named = first.map(|first| first + 1).or_else(|| entry.map(dynamic));
         let len = literal(named, name, Case::Same, value, insert, never_indexed, out);
         if !never_indexed && self.table.max() == 0 {
-            self.kept.keep(&mut self.table, index, line.name, value, &out[..len]);
+            self.kept.keep(index, line.name, value, &out[..len]);
         }
         if insert {
             self.table.insert(name, value);

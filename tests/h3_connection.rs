@@ -1155,3 +1155,55 @@ fn a_fragmented_blocked_body_replays_exactly_after_a_qpack_duplicate() {
         .unwrap();
     assert!(n.client.http.as_mut().unwrap().retire(&mut n.client.quic, id).unwrap());
 }
+
+/// A peer that gives no table capacity leaves the encoder with the static table, so the encoder
+/// keeps the lines of its sections. The engine frees them when no request was open for the rest
+/// delay, and not before: a second request within the delay starts the delay again at its end.
+/// The engine gives the rest as its deadline. A table with room keeps no line, so its engine
+/// waits for no rest.
+#[test]
+fn the_encoder_rests_at_the_rest_delay_after_the_last_request_and_not_before() {
+    // One exchange: a request whose `:authority` line is a literal, and a response with no body.
+    // The last pump drives the client with no open request.
+    fn exchange(n: &mut Network) {
+        counting::OWNER.set(1);
+        let id = n.client.request();
+        counting::OWNER.set(0);
+        n.pump().unwrap();
+        n.server.headers(id, &[field(b":status", b"200")], true);
+        n.pump().unwrap();
+        for p in [&mut n.client, &mut n.server] {
+            assert!(p.http.as_mut().unwrap().retire(&mut p.quic, id).unwrap());
+        }
+        n.pump().unwrap();
+    }
+    // The heap of the encoder: the allocations of each call that sends a request.
+    let heap = || counting::LIVE.get()[1];
+    let deadline = |n: &Network| n.client.http.as_ref().unwrap().deadline();
+    let mut no_table = h3::Limits::default();
+    no_table.decoder.table_bytes = 0;
+    let mut n = Network::configured(Setup::default(), Some(h3::Limits::default()), Some(no_table));
+    exchange(&mut n);
+    let held = heap();
+    assert!(
+        held > 0 && deadline(&n).is_some(),
+        "the encoder keeps the lines of the request"
+    );
+    n.ticks += 500;
+    exchange(&mut n);
+    assert_eq!(heap(), held, "the second request found the kept lines");
+    // After the delay of the first request, and before that of the second one.
+    n.ticks += 500;
+    n.pump().unwrap();
+    assert!(
+        heap() == held && deadline(&n).is_some(),
+        "the lines stay until the delay after the last request"
+    );
+    n.ticks += 500;
+    n.pump().unwrap();
+    assert!(heap() < held && deadline(&n).is_none(), "the lines went at the delay");
+
+    let mut n = Network::new(true, true);
+    exchange(&mut n);
+    assert_eq!(deadline(&n), None, "a table with room keeps no line");
+}

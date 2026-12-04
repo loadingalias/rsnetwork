@@ -69,7 +69,8 @@ entry:
 - A string is Huffman coded only when that makes it shorter.
 - While the dynamic table has no room, for example while the peer's limit is 0, the encoder keeps
   the bytes of each literal of the first 32 lines of a block. When the next block has a line with
-  the same name and value at the same place, the encoder copies those bytes.
+  the same name and value at the same place, the encoder copies those bytes. `encoder.rest()`
+  frees the kept lines, and the next block keeps lines again: see [Limits](#limits).
 - When the size of the table changed, the next block starts with the size updates of RFC 7541,
   section 4.2.
 
@@ -125,11 +126,19 @@ entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also 
 for the literals that it keeps while the table has no room, and 2,048 bytes more when
 `table_bytes` is below 2,048. The table and its index grow as the encoder inserts entries: the
 table in the same quarter steps, and the index to the least power of two of slots that holds the
-entry positions. The
-kept literals take their memory only when the table has no room: when you make the encoder with no
-room, or when the limit of the peer takes it. A `table_bytes` of 2,097,120 or more refuses with
-`Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or `Lines::new`
-with `Kind::Overload`, and nothing is allocated.
+entry positions. A table with no room holds no bytes. A `table_bytes` of 2,097,120 or more refuses
+with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new`, `Decoder::new`, or
+`Lines::new` with `Kind::Overload`, and nothing is allocated.
+
+The kept literals take their memory, 2,368 bytes, at the first line that the encoder keeps while
+its table has no room. They hold it only while the connection is in use:
+
+- `encoder.rest()` frees it. The compression state stays, so each later block has the same bytes.
+  The next block keeps lines again.
+- `encoder.rests()` tells whether a rest frees memory now.
+- The HTTP/2 engine calls `rest` when no stream was open for `hpack::REST_DELAY`, 1 second: see
+  [HTTP/2](http2.md#rest). An encoder of your own engine needs the call from you.
+- A table that gets room frees the kept lines too.
 
 ## Refusals
 

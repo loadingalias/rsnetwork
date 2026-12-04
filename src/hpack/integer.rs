@@ -58,6 +58,9 @@ pub(crate) fn write(value: u64, prefix: u32, flags: u8, out: &mut [u8]) -> usize
 
 /// Writes the integer whose first byte is `first`, with a full prefix, and whose value is `rest`
 /// above the prefix. Gives the number of its bytes.
+// Out of line: with the choice left to the compiler, new callers in the QPACK encoder put three
+// copies of it into the miss path of the HPACK encoder, which then took 4% to 6% more cycles (N228).
+#[inline(never)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "each continuation byte holds a value that is less than 0x80"

@@ -10,9 +10,13 @@ use rstypes::capacity::{Budget, Permit};
 use super::table::{Dynamic, STATIC, STATIC_INDEX};
 use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
+use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys, PREDICTED, Prediction};
 use crate::hpack::kept::Kept;
 use crate::hpack::table::{OVERHEAD, Table};
+
+/// The bit of an entry of [`Encoder::fixed`] for the first static entry with the name of a line
+/// that was a literal.
+const NAME: u8 = 0x80;
 use crate::hpack::{Case, integer, sensitive, string};
 
 /// The lines of a name in a row with no entry that still go into the dynamic table. An insertion
@@ -39,29 +43,47 @@ const FIRST_SECTIONS: usize = 4;
 /// The QPACK encoder of one connection: the one owner of its dynamic table.
 ///
 /// [`new`](Self::new) charges all of its memory: the largest dynamic table and its index, and the
-/// list of field sections that wait for their acknowledgement. They allocate only as they fill,
-/// from that charge: an insertion, and a section that can wait.
+/// list of field sections that wait for their acknowledgement. While the table has no room, the
+/// encoder holds none of that state. It makes the table, its index, and the list in one
+/// allocation when the capacity instruction goes out, and they allocate only as they fill, from
+/// that charge: an insertion, and a section that can wait.
 pub struct Encoder {
-    table: Dynamic,
-    /// The index of `table`.
-    entries: Entries,
-    /// The lines of the last section, while `table` has no room.
-    kept: Kept,
     limits: EncoderLimits,
-    /// The Known Received Count: the insertions that the decoder acknowledged (RFC 9204, section
-    /// 2.1.4).
-    known: u64,
     peer: Option<Settings>,
     /// The capacity that the next Set Dynamic Table Capacity sets, until it goes out.
     capacity: Option<usize>,
-    /// Each field section with references to the dynamic table that waits for its
-    /// acknowledgement, oldest first. It holds at most `sections`.
-    sections: VecDeque<Section>,
+    /// The lines of the last section, while the table has no room.
+    kept: Kept,
+    /// What each of the first lines of the last section found in the static table, while the
+    /// table has no room: the index + 1 of its entry, or of the first entry of its name with
+    /// [`NAME`], or 0.
+    fixed: [u8; PREDICTED],
     stash: Stash,
-    scan: Option<FeedbackScan>,
     /// An instruction on the decoder stream failed.
     failed: bool,
+    /// The state of a table with room, from the capacity instruction on: none or one, so that the
+    /// allocator can refuse it.
+    dynamic: Vec<Indexed>,
     _charge: Permit,
+}
+
+/// The dynamic table of an encoder with its index and the sections that wait for their
+/// acknowledgement: the state that only a table with room needs.
+struct Indexed {
+    table: Dynamic,
+    /// The index of `table`.
+    entries: Entries,
+    /// The settings of the decoder of the peer.
+    peer: Settings,
+    /// The most sections that wait at one time: `EncoderLimits::sections`.
+    sections_max: usize,
+    /// The Known Received Count: the insertions that the decoder acknowledged (RFC 9204, section
+    /// 2.1.4).
+    known: u64,
+    /// Each field section with references to the dynamic table that waits for its
+    /// acknowledgement, oldest first. It holds at most `sections_max`.
+    sections: VecDeque<Section>,
+    scan: Option<FeedbackScan>,
 }
 
 /// A field section that waits for its acknowledgement.
@@ -104,11 +126,10 @@ struct Encode {
 }
 
 impl Encoder {
-    /// Makes an encoder for `limits`. It charges its dynamic table of `table_bytes`, the index of
-    /// the table, the store of the lines of the last section, and a list of `sections` sections to
-    /// `budget` before it allocates. It refuses
-    /// with [`Kind::Overload`], with no allocation, when the budget cannot pay, or when
-    /// `table_bytes` is 2,097,120 or more.
+    /// Makes an encoder for `limits`, and allocates nothing. It charges to `budget` its dynamic
+    /// table of `table_bytes`, the index of the table, the state of a table with room, the store
+    /// of the lines of the last section, and a list of `sections` sections. It refuses with
+    /// [`Kind::Overload`] when the budget cannot pay, or when `table_bytes` is 2,097,120 or more.
     ///
     /// Until [`set_peer`](Self::set_peer), the capacity of the peer is zero, so the encoder uses
     /// only the static table and literals (RFC 9204, section 3.2.3).
@@ -121,35 +142,73 @@ impl Encoder {
                     .checked_mul(size_of::<Section>())?
                     .checked_add(table)?
                     .checked_add(index)?
+                    .checked_add(size_of::<Indexed>())?
                     .checked_add(Kept::memory(limits.table_bytes))
             })
             .ok_or(Error::new(Kind::Overload, "the encoder is too large"))?;
         let charge = budget
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
-        let unavailable = Error::new(Kind::Overload, "the memory for the encoder is not available");
-        let mut table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
-        let mut entries = Entries::new(limits.table_bytes, ALLOWED).ok_or(unavailable)?;
-        // The capacity starts at zero, so the table has no room.
-        let mut kept = Kept::new();
-        kept.ready(&mut table.ring);
+        // The capacity starts at zero, so the table has no room, and the encoder allocates nothing.
+        Ok(Self {
+            limits,
+            peer: None,
+            capacity: None,
+            kept: Kept::new(),
+            fixed: [0; PREDICTED],
+            stash: Stash::default(),
+            failed: false,
+            dynamic: Vec::new(),
+            _charge: charge,
+        })
+    }
+
+    /// Makes the dynamic table with the capacity `capacity`, its index, and its list of sections,
+    /// in one allocation, and frees the kept lines: a table with room keeps none. The ring of the
+    /// table starts with the room of `first`, the bytes of the lines of the section that comes
+    /// now: its insertions then grow the ring in no small steps. Gives `false` when the memory is
+    /// not available: then the capacity instruction waits for the next section.
+    fn index(&mut self, capacity: usize, first: usize) -> bool {
+        let Some(mut table) = Dynamic::new(self.limits.table_bytes) else {
+            return false;
+        };
+        let Some(mut entries) = Entries::new(self.limits.table_bytes, ALLOWED) else {
+            return false;
+        };
+        if self.dynamic.try_reserve_exact(1).is_err() {
+            return false;
+        }
+        table.ring.set_max(capacity);
+        // A ring that does not grow now grows with its first insertion.
+        let _grown = table.ring.reserve(first.min(capacity - OVERHEAD));
         for first in NEW_VALUES.iter().filter_map(|name| STATIC_INDEX.name(name)) {
             entries.expect_new_values(first);
         }
-        Ok(Self {
+        self.dynamic.push(Indexed {
             table,
             entries,
-            kept,
-            limits,
+            peer: self.peer.unwrap_or_default(),
+            sections_max: self.limits.sections,
             known: 0,
-            peer: None,
-            capacity: None,
             sections: VecDeque::new(),
-            stash: Stash::default(),
             scan: None,
-            failed: false,
-            _charge: charge,
-        })
+        });
+        self.kept.rest();
+        true
+    }
+
+    /// Whether the encoder holds memory that [`rest`](Self::rest) frees.
+    pub fn rests(&self) -> bool {
+        self.kept.holds()
+    }
+
+    /// Frees the memory that the encoder holds only to encode faster: the lines that it keeps
+    /// while its table has no room. The compression state stays, so each later section has the
+    /// same bytes. The next section keeps lines again. Call it when the connection had no open
+    /// stream for some time, as the HTTP/3 engine does after
+    /// [`REST_DELAY`](crate::hpack::REST_DELAY).
+    pub fn rest(&mut self) {
+        self.kept.rest();
     }
 
     /// Sets the settings that the peer's decoder sent. The capacity of the table becomes the
@@ -172,7 +231,7 @@ impl Encoder {
     /// free bytes that it needs in its region.
     pub(crate) fn needed<'a>(&self, lines: impl Iterator<Item = FieldLine<'a>>) -> usize {
         // The largest index: the static table, or the entries of the largest table.
-        let index = (STATIC.len() + self.table.ring.limit() / OVERHEAD) as u64;
+        let index = (STATIC.len() + self.limits.table_bytes / OVERHEAD) as u64;
         lines.fold(0, |needed: usize, line| {
             needed
                 .saturating_add(integer::len(index.max(line.name.len() as u64), 3))
@@ -236,13 +295,104 @@ impl Encoder {
         let instruction_end = instructions.filled().len() + room;
         if let Some(capacity) = self.capacity
             && integer::len(capacity as u64, 5) <= room
+            && self.index(capacity, needed)
         {
             put(instructions, capacity as u64, 5, 0x20);
-            self.table.ring.set_max(capacity);
-            self.kept.forget();
             self.capacity = None;
         }
-        let peer = self.peer.unwrap_or_default();
+        if let Some(dynamic) = self.dynamic.first_mut() {
+            return Ok(dynamic.encode(stream, lines, section, instructions, instruction_end, needed));
+        }
+        // The table has no room: each line is an index of the static table or a literal, and the
+        // section names no entry of the dynamic table.
+        let mut len = 0;
+        let filled = section.fill_with(|free| {
+            let lines_bytes = free[..needed].write_filled(0);
+            let mut lower = [0; FOLDED];
+            for (index, line) in lines.enumerate() {
+                len += self.fixed_line(index, line, &mut lower, &mut lines_bytes[len..]);
+            }
+            &mut lines_bytes[..len]
+        });
+        assert_eq!(filled, len, "the lines start at the first free byte");
+        Ok(Prefix { bytes: [0; 22], len: 2 })
+    }
+
+    /// Writes line `index` of a section while the table has no room, at the start of `out`, which
+    /// holds its longest form: an index of the static table, the bytes that the last section
+    /// kept, or a literal (RFC 9204, section 4.5). `lower` is the room for its name in lowercase.
+    /// Gives its length.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the static table has 99 entries, so each index + 1 is below the name bit"
+    )]
+    fn fixed_line(&mut self, index: usize, line: FieldLine<'_>, lower: &mut [u8; FOLDED], out: &mut [u8]) -> usize {
+        // A sender often sends the lines of the last section again in the same order.
+        let predicted = self.fixed.get(index).copied().unwrap_or(0);
+        let entry = usize::from(predicted & !NAME).checked_sub(1);
+        if !line.never_indexed
+            && predicted & NAME == 0
+            && let Some(entry) = entry
+            && index::is(STATIC[entry], line.name, line.value)
+        {
+            return integer::write(entry as u64, 6, 0xc0, out);
+        }
+        if !line.never_indexed
+            && let Some(kept) = self.kept.recall(index, line.name, line.value)
+        {
+            out[..kept.len()].copy_from_slice(kept);
+            return kept.len();
+        }
+        // A line with the static name of its prediction needs no search of its name. Each
+        // sensitive name is shorter than a name that does not fold on the stack, and a static
+        // name is in lowercase.
+        let known = entry.and_then(|entry| STATIC_INDEX.named(entry, line.name));
+        let sensitive = match known {
+            Some(_) => sensitive(line.name, line.value),
+            None => index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value)),
+        };
+        let never_indexed = line.never_indexed || sensitive;
+        let named = known.or_else(|| STATIC_INDEX.name(line.name));
+        let found = named.and_then(|first| STATIC_INDEX.value(first, line.value));
+        let (len, found) = match found.filter(|_| !never_indexed) {
+            Some(entry) => (integer::write(entry as u64, 6, 0xc0, out), entry as u8 + 1),
+            None => {
+                let flag = |set: u8| if never_indexed { set } else { 0 };
+                let room = "the section has the room of the longest line";
+                let at = match named {
+                    Some(first) => integer::write(first as u64, 4, 0x50 | flag(0x20), out),
+                    None => string(line.name, Case::Same, 3, 0x20 | flag(0x10), out).expect(room),
+                };
+                let len = at + string(line.value, Case::Same, 7, 0x00, &mut out[at..]).expect(room);
+                if !never_indexed {
+                    self.kept.keep(index, line.name, line.value, &out[..len]);
+                }
+                (len, named.map_or(0, |first| (first as u8 + 1) | NAME))
+            }
+        };
+        if let Some(place) = self.fixed.get_mut(index) {
+            *place = found;
+        }
+        len
+    }
+}
+
+impl Indexed {
+    /// Encodes `lines` as the field section of `stream`, as [`Encoder::encode`] says, with the
+    /// dynamic table. `instruction_end` is the end of the bytes of the encoder stream that the
+    /// caller can send, and `needed` the room of the longest lines.
+    // Inline in its one caller: as a call, a short section took 4% more cycles (N228).
+    #[inline(always)]
+    fn encode<'a, B: BufferMut, C: BufferMut>(
+        &mut self,
+        stream: u64,
+        lines: impl Iterator<Item = FieldLine<'a>>,
+        section: &mut WriteLoan<B>,
+        instructions: &mut WriteLoan<C>,
+        instruction_end: usize,
+        needed: usize,
+    ) -> Prefix {
+        let peer = self.peer;
         let entries = peer.table_bytes / OVERHEAD as u64;
         let known = self.known;
         let waits = |section: &&Section| section.required > known;
@@ -305,7 +455,7 @@ impl Encoder {
                 oldest: encode.oldest,
             });
         }
-        Ok(prefix)
+        prefix
     }
 
     /// Writes line `index` of a section (RFC 9204, section 4.5) at the start of `out`, which
@@ -370,30 +520,17 @@ impl Encoder {
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
     ) -> usize {
-        // While the table has no room, a line of the last section gives the same bytes again.
-        if !line.never_indexed
-            && self.table.ring.max() == 0
-            && let Some(kept) = self.kept.recall(&self.table.ring, index, line.name, line.value)
-        {
-            out[..kept.len()].copy_from_slice(kept);
-            return kept.len();
-        }
-        let (len, found) = self.search(index, line, known, encode, lower, out, instructions);
+        let (len, found) = self.search(line, known, encode, lower, out, instructions);
         self.entries.predict(index, found);
         len
     }
 
-    /// Writes `line`, line `index` of the section, as [`line`](Self::line) does. `known` is the
+    /// Writes `line` as [`line`](Self::line) does. `known` is the
     /// first static entry with its name, when the prediction gave it. Gives its length, and the
     /// entry of the dynamic table that it names or inserted, or the static entry that it indexed
     /// or of its name.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "`miss` calls it with the state of the line and of the section"
-    )]
     fn search<C: BufferMut>(
         &mut self,
-        index: usize,
         line: FieldLine<'_>,
         known: Option<usize>,
         encode: &mut Encode,
@@ -460,10 +597,6 @@ impl Encoder {
             (None, None) => string(line.name, Case::Same, 3, 0x20 | flag(0x10), out).expect(room),
         };
         let len = at + string(line.value, Case::Same, 7, 0x00, &mut out[at..]).expect(room);
-        if !never_indexed && self.table.ring.max() == 0 {
-            self.kept
-                .keep(&mut self.table.ring, index, line.name, line.value, &out[..len]);
-        }
         (
             len,
             entry.or_else(|| named_static.map(|first| Prediction::Name(Entry::Static(first)))),
@@ -558,10 +691,10 @@ impl Encoder {
         if len < room {
             return true;
         }
-        if len >= self.limits.sections {
+        if len >= self.sections_max {
             return false;
         }
-        let grown = (room * 2).max(FIRST_SECTIONS).min(self.limits.sections);
+        let grown = (room * 2).max(FIRST_SECTIONS).min(self.sections_max);
         self.sections.try_reserve_exact(grown - len).is_ok()
     }
 
@@ -591,6 +724,68 @@ impl Encoder {
         }
     }
 
+    /// Visits the sections of the scan in progress, at most `visits` of them, and takes the visits
+    /// from `visits`. Gives `false` when the scan needs more visits.
+    fn scan(&mut self, visits: &mut usize) -> Result<bool, ()> {
+        let Some(scan) = &mut self.scan else {
+            return Ok(true);
+        };
+        while scan.left > 0 && *visits > 0 {
+            let section = self.sections.pop_front().expect("the scan owns its unvisited prefix");
+            *visits -= 1;
+            scan.left -= 1;
+            match scan.action {
+                Feedback::Acknowledge(id) if section.stream == id => {
+                    self.known = self.known.max(section.required);
+                    // An acknowledgement of the front entry leaves the FIFO in order.
+                    if !scan.rotated {
+                        scan.left = 0;
+                    }
+                    scan.action = Feedback::Restore;
+                }
+                Feedback::Cancel(id) if section.stream == id => {}
+                _ => {
+                    self.sections.push_back(section);
+                    scan.rotated = true;
+                }
+            }
+        }
+        if scan.left != 0 {
+            return Ok(false);
+        }
+        if matches!(scan.action, Feedback::Acknowledge(_)) {
+            return Err(());
+        }
+        self.scan = None;
+        Ok(true)
+    }
+
+    /// Takes the instruction of the decoder stream with the first byte `first` and the integer
+    /// `value`: an Insert Count Increment, or the start of the scan of the sections for a Section
+    /// Acknowledgement or a Stream Cancellation.
+    fn feedback(&mut self, first: u8, value: u64) -> Result<(), ()> {
+        let action = match first {
+            0x80.. => Feedback::Acknowledge(value),
+            0x40.. => Feedback::Cancel(value),
+            _ => {
+                self.known = self
+                    .known
+                    .checked_add(value)
+                    .filter(|&known| value > 0 && known <= self.table.inserted)
+                    .ok_or(())?;
+                return Ok(());
+            }
+        };
+        self.scan = Some(FeedbackScan {
+            action,
+            left: self.sections.len(),
+            rotated: false,
+        });
+        Ok(())
+    }
+}
+
+impl Encoder {
     /// Reads the next bytes of the decoder stream (RFC 9204, section 4.4). An instruction can end
     /// in a later call. Each instruction costs at most one pass over the sections that wait.
     ///
@@ -601,15 +796,14 @@ impl Encoder {
         loop {
             let used = self.receive_part(rest, usize::MAX, usize::MAX)?;
             rest = &rest[used..];
-            if rest.is_empty() && self.scan.is_none() {
+            if rest.is_empty() && !self.feedback_pending() {
                 return Ok(());
             }
         }
     }
 
-    #[cfg(feature = "tls")]
     pub(crate) fn feedback_pending(&self) -> bool {
-        self.scan.is_some()
+        self.dynamic.first().is_some_and(|dynamic| dynamic.scan.is_some())
     }
 
     /// Advances a bounded number of instructions and section visits. An unfinished scan also accepts empty input.
@@ -623,63 +817,31 @@ impl Encoder {
             return Err(StreamError::Decoder);
         }
         let mut rest = bytes;
+        let mut dynamic = self.dynamic.first_mut();
+        let stash = &mut self.stash;
         let result = (|| {
             loop {
-                if let Some(scan) = &mut self.scan {
-                    while scan.left > 0 && visits > 0 {
-                        let section = self.sections.pop_front().expect("the scan owns its unvisited prefix");
-                        visits -= 1;
-                        scan.left -= 1;
-                        match scan.action {
-                            Feedback::Acknowledge(id) if section.stream == id => {
-                                self.known = self.known.max(section.required);
-                                // An acknowledgement of the front entry leaves the FIFO in order.
-                                if !scan.rotated {
-                                    scan.left = 0;
-                                }
-                                scan.action = Feedback::Restore;
-                            }
-                            Feedback::Cancel(id) if section.stream == id => {}
-                            _ => {
-                                self.sections.push_back(section);
-                                scan.rotated = true;
-                            }
-                        }
-                    }
-                    if scan.left != 0 {
-                        break;
-                    }
-                    if matches!(scan.action, Feedback::Acknowledge(_)) {
-                        return Err(());
-                    }
-                    self.scan = None;
+                if let Some(dynamic) = &mut dynamic
+                    && !dynamic.scan(&mut visits)?
+                {
+                    break;
                 }
                 if instructions == 0 || rest.is_empty() {
                     break;
                 }
-                let first = self.stash.first(rest).expect("the input has at least one byte");
+                let first = stash.first(rest).expect("the input has at least one byte");
                 let prefix = if first >= 0x80 { 7 } else { 6 };
-                let Some((value, first)) = self.stash.integer(&mut rest, prefix)? else {
+                let Some((value, first)) = stash.integer(&mut rest, prefix)? else {
                     break;
                 };
                 instructions -= 1;
-                let action = match first {
-                    0x80.. => Feedback::Acknowledge(value),
-                    0x40.. => Feedback::Cancel(value),
-                    _ => {
-                        self.known = self
-                            .known
-                            .checked_add(value)
-                            .filter(|&known| value > 0 && known <= self.table.inserted)
-                            .ok_or(())?;
-                        continue;
-                    }
-                };
-                self.scan = Some(FeedbackScan {
-                    action,
-                    left: self.sections.len(),
-                    rotated: false,
-                });
+                match (&mut dynamic, first) {
+                    (Some(dynamic), _) => dynamic.feedback(first, value)?,
+                    // With no dynamic table, no section waits and no insertion went. So only a
+                    // Stream Cancellation is valid (RFC 9204, section 4.4.2).
+                    (None, 0x40..=0x7f) => {}
+                    (None, _) => return Err(()),
+                }
             }
             Ok(bytes.len() - rest.len())
         })();
@@ -715,10 +877,10 @@ impl fmt::Debug for Encoder {
         f.debug_struct("Encoder")
             .field("limits", &self.limits)
             .field("peer", &self.peer)
-            .field("inserted", &self.table.inserted)
-            .field("known", &self.known)
-            .field("entries", &self.table.ring.len())
-            .field("sections", &self.sections.len())
+            .field("inserted", &self.dynamic.first().map(|dynamic| dynamic.table.inserted))
+            .field("known", &self.dynamic.first().map(|dynamic| dynamic.known))
+            .field("entries", &self.dynamic.first().map(|dynamic| dynamic.table.ring.len()))
+            .field("sections", &self.dynamic.first().map(|dynamic| dynamic.sections.len()))
             .finish_non_exhaustive()
     }
 }

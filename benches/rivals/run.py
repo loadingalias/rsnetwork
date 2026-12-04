@@ -95,14 +95,14 @@ def medians(home):
 
 
 def run(binary, home, first, filter_, cpu, quick=False):
-    """One process, on logical CPU `cpu` if it is set: the medians of its cases, and its SKIP, HELD, and
-    OUTPUT lines."""
+    """One process, on logical CPU `cpu` if it is set: the medians of its cases, and its SKIP, HELD,
+    INUSE, and OUTPUT lines."""
     env = dict(os.environ, RIVALS_CORPUS=str(corpus()), RIVALS_FILTER=filter_, CRITERION_HOME=str(home))
     if quick:
         env["RIVALS_QUICK"] = "1"
     pin = [] if cpu is None else ["taskset", "-c", str(cpu)]
     out = subprocess.run([*pin, binary, first], env=env, check=True, capture_output=True, text=True)
-    notes = [line for line in out.stdout.splitlines() if line.startswith(("SKIP", "HELD", "OUTPUT"))]
+    notes = [line for line in out.stdout.splitlines() if line.startswith(("SKIP", "HELD", "INUSE", "OUTPUT"))]
     return medians(home), notes
 
 

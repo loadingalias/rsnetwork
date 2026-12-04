@@ -107,6 +107,9 @@ pub struct Connection {
     settings_timeout: Option<Duration>,
     /// The deadline of the acknowledgement of the endpoint's settings.
     deadline: Option<Deadline>,
+    /// The time at which the encoder rests: [`hpack::REST_DELAY`] after the first drive that found
+    /// no open stream, while the encoder holds lines.
+    rest: Option<Deadline>,
     /// The end of the connection.
     end: Option<Result<(), Error>>,
     /// The frames in the output that carry DATA or end a stream, when the application tracks
@@ -465,6 +468,7 @@ impl Connection {
             window_peak: INITIAL_WINDOW,
             settings_timeout: Some(SETTINGS_TIMEOUT),
             deadline: None,
+            rest: None,
             end: None,
             marks: None,
         };
@@ -588,8 +592,33 @@ impl Connection {
         {
             self.deadline = now.checked_add(timeout).ok().map(Deadline::at);
         }
-        let deadline = self.deadline.filter(|_| self.end.is_none());
+        self.rest(now);
+        let deadline = match (self.deadline, self.rest) {
+            (Some(settings), Some(rest)) if rest.instant().as_nanos() < settings.instant().as_nanos() => Some(rest),
+            (settings, rest) => settings.or(rest),
+        };
+        let deadline = deadline.filter(|_| self.end.is_none());
         (event, Turn { progress, deadline })
+    }
+
+    /// Frees the lines that the encoder keeps while its table has no room, when no stream was
+    /// open for [`hpack::REST_DELAY`]. The delay starts at the first drive that finds no open
+    /// stream, and a stream that opens ends it: a stream of the peer stays open until the
+    /// response went, and [`open`](Self::open) ends it for a stream of a client. It needs the
+    /// time of the host.
+    fn rest(&mut self, now: Option<Instant>) {
+        let Some(now) = now.filter(|_| self.encoder.rests() && !self.streams.active()) else {
+            self.rest = None;
+            return;
+        };
+        match self.rest.map(|rest| rest.is_reached(now)) {
+            None => self.rest = now.checked_add(hpack::REST_DELAY).ok().map(Deadline::at),
+            Some(Ok(false)) => {}
+            Some(_) => {
+                self.encoder.rest();
+                self.rest = None;
+            }
+        }
     }
 
     /// Sends a PING with `opaque`. Its answer comes as [`Event::PingAck`]. During the shutdown of
@@ -664,6 +693,8 @@ impl Connection {
         let stream = self.streams.next(self.peer.max_concurrent_streams)?;
         self.block(outbound, stream, lines, end_stream, region)?;
         self.streams.opened(stream, end_stream);
+        // The stream can close before the next drive: the rest delay starts again after it.
+        self.rest = None;
         Ok(stream)
     }
 

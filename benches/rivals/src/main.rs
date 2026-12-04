@@ -9,7 +9,9 @@
 //! output of each encoder to them. The program prints `SKIP <case> <rival>: <cause>` for a rival
 //! with no time, `HELD <case> <name> <bytes>` for the bytes that a codec holds after its pass (only
 //! in a build with the `count` feature), and `OUTPUT <case> <name> <bytes>` for the bytes that an
-//! encoder writes in its pass.
+//! encoder writes in its pass. An encoder of ours is at rest for `HELD`, as its engine rests it
+//! when no stream was open for the rest delay, and `INUSE <case> rsnetwork <bytes>` gives its bytes
+//! before the rest.
 
 // The AVX-512 Huffman encoder of `huffman` uses portable SIMD.
 #![cfg_attr(target_arch = "x86_64", feature(portable_simd))]
@@ -633,12 +635,17 @@ static COUNTED: Counted = Counted;
 /// In a `count` build, prints the bytes that the codec of `pass` holds after the pass: the heap
 /// bytes that the pass leaves allocated, and the size of the codec.
 fn held<T>(case: &str, name: &str, pass: impl FnOnce() -> T) {
+    counted("HELD", case, name, pass);
+}
+
+/// Prints the bytes of [`held`] as the metric `kind`.
+fn counted<T>(kind: &str, case: &str, name: &str, pass: impl FnOnce() -> T) {
     if cfg!(feature = "count") {
         c::count_start();
         let codec = pass();
         let bytes = c::count_stop() + size_of_val(&codec);
         drop(codec);
-        metric("HELD", case, name, bytes);
+        metric(kind, case, name, bytes);
     }
 }
 
@@ -956,9 +963,15 @@ fn hpack_encode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget
     hpack_send(&mut encoder(), requests, &mut out, |block| blocks.push(block.to_vec()));
     nghttp2_decodes(&blocks, set).unwrap_or_else(|cause| panic!("rsnetwork's {case}: {cause}"));
     metric("OUTPUT", &case, "rsnetwork", blocks.iter().map(Vec::len).sum());
-    held(&case, "rsnetwork", || {
+    let mut pass = || {
         let mut send = encoder();
         hpack_send(&mut send, requests, &mut out, |_| {});
+        send
+    };
+    counted("INUSE", &case, "rsnetwork", &mut pass);
+    held(&case, "rsnetwork", || {
+        let mut send = pass();
+        send.rest();
         send
     });
     let ours: Timed<'_> = Box::new(move |b| {
@@ -1241,9 +1254,15 @@ fn qpack_encode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first
         .unwrap_or_else(|cause| panic!("rsnetwork's {case}: after nghttp3 decodes it, {cause}"));
     metric("OUTPUT", &case, "rsnetwork", total);
     let feedback = &mem::take(&mut sink.feedback);
-    held(&case, "rsnetwork", || {
+    let mut pass = || {
         let mut send = encoder();
         qpack_send(&mut send, requests, feedback, &mut section, &mut instructions);
+        send
+    };
+    counted("INUSE", &case, "rsnetwork", &mut pass);
+    held(&case, "rsnetwork", || {
+        let mut send = pass();
+        send.rest();
         send
     });
     let ours: Timed<'_> = Box::new(move |b| {

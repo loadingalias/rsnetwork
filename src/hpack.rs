@@ -66,6 +66,12 @@ pub(crate) use huffman::Case;
 pub use decoder::{Block, Decoder, Lines};
 pub use encoder::Encoder;
 
+/// The time with no open stream after which the HTTP/2 and HTTP/3 engines rest their encoders:
+/// [`Encoder::rest`] and [`qpack::Encoder::rest`](crate::qpack::Encoder::rest) free the lines
+/// that an encoder keeps while its table has no room. A connection that takes requests more often
+/// keeps the lines, and an idle connection holds none of them.
+pub const REST_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
+
 /// One field line of a header block: a name and a value, as bytes, and its mark.
 ///
 /// HPACK carries any bytes. HTTP/2 checks the names and the values of a block after the decode

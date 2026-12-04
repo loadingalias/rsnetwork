@@ -90,7 +90,8 @@ The encoder writes each line in its shortest form that the state of the connecti
 - While the dynamic table has no room, as before the peer's settings or with a peer capacity of 0,
   the encoder keeps the bytes of each literal of the first 32 lines of a section. When the next
   section has a line with the same name and value at the same place, the encoder copies those
-  bytes.
+  bytes. `encoder.rest()` frees the kept lines, and the next section keeps lines again: see
+  [Limits](#limits).
 
 The encoder names an entry that the decoder did not acknowledge only when the stream waits
 already, or while fewer sections wait than the peer's `blocked_streams`. It evicts an entry only after the decoder acknowledged it, and
@@ -144,6 +145,23 @@ steps: each growth takes the least size of 1, 1.25, 1.5, or 1.75 times a power o
 the need. The index of the encoder and the list of the sections that wait grow by doubling. A
 field section allocates nothing. A budget that cannot pay refuses `Decoder::new`, `Lines::new`, or
 `Encoder::new` with `Kind::Overload`, and nothing is allocated.
+
+An encoder whose table has no room holds no state of a dynamic table: `Encoder::new` allocates
+nothing. This is the state before the settings of the peer, and with a peer capacity of 0. When
+the capacity instruction goes out, the encoder makes the table, its index, and the list of
+sections in one allocation, which `Encoder::new` charged. When that memory is not available, the instruction waits for the next
+section, and the encoder uses the static table and literals.
+
+The kept literals take their memory, 2,368 bytes, at the first line that the encoder keeps while
+its table has no room. They hold it only while the connection is in use:
+
+- `encoder.rest()` frees it. The compression state stays, so each later section has the same
+  bytes. The next section keeps lines again.
+- `encoder.rests()` tells whether a rest frees memory now.
+- The HTTP/3 engine calls `rest` when no request was open for `hpack::REST_DELAY`, 1 second: see
+  [HTTP/3](http3.md#start-and-drive-the-connection). An encoder of your own engine needs the call
+  from you.
+- A table that gets room frees the kept lines too.
 
 The decoder has no buffer for the entry of an instruction. It decodes the name and the value, also
 a Huffman string, into the free room of the table after its entries, and the complete instruction

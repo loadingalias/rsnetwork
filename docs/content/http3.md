@@ -11,6 +11,7 @@ The host supplies datagrams and time. The engine owns HTTP message order, the co
 4. Call `drive(&mut quic, &mut input, now)` with each event from QUIC. Drive with `None` after transport progress or an application write. A credit grant can arrive without a QUIC event.
 5. On `Step::Again`, drive again. On `Step::Event`, handle the event and resume. On `Step::Wait`, resume at the next transport or application event.
 6. Continue to service QUIC transmission and its deadlines. On `Event::Closed`, finish pending exchanges with the transport outcome.
+7. When `deadline()` gives a time, drive with `None` at that time, also if nothing arrives. It is the rest of the QPACK encoder: while the peer gives no table capacity, the encoder keeps the bytes of its literal lines, and the engine frees them when no request was open for `hpack::REST_DELAY`, 1 second. A request that opens ends the delay. The next request keeps lines again, and its bytes are the same. See [QPACK](qpack.md#limits).
 
 After negotiation, each endpoint opens a control stream and two QPACK streams. SETTINGS is the first control frame.
 Reserve these streams for the engine. It can receive a request before the peer’s SETTINGS arrives. [RFC 9114, section 6](https://www.rfc-editor.org/rfc/rfc9114.html#section-6)

@@ -12,7 +12,7 @@ use crate::h2::message::{self, Refusal, ResponseFields};
 use crate::message::{RequestHead, ResponseHead};
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
-use crate::time::Instant;
+use crate::time::{Deadline, Instant};
 use crate::value::Method;
 
 use super::frame::{self, Integer, Kind as Frame, Part, Stream};
@@ -367,6 +367,9 @@ pub struct Connection {
     frame_turn: usize,
     visit_turn: usize,
     byte_turn: usize,
+    /// The time at which the encoder rests: [`REST_DELAY`](crate::hpack::REST_DELAY) after the
+    /// first drive that found no open request, while the encoder holds lines.
+    rest: Option<Deadline>,
     pub(super) failed: Option<Error>,
 }
 impl fmt::Debug for Connection {
@@ -444,6 +447,7 @@ impl Connection {
             input: None,
             frame_turn: transport.local_limits().turn.frames,
             visit_turn: transport.local_limits().turn.visits,
+            rest: None,
             byte_turn: usize::try_from(transport.local_limits().turn.bytes)
                 .unwrap_or(usize::MAX)
                 .max(1),
@@ -459,6 +463,8 @@ impl Connection {
     }
     pub(super) fn insert(&mut self, id: StreamId, at: usize) {
         self.requests.insert(at, Request::new(id, self.side));
+        // The rest delay starts again after the request.
+        self.rest = None;
     }
     pub(super) fn live(&self) -> Result<(), Error> {
         self.failed.map_or(Ok(()), Err)
@@ -473,6 +479,7 @@ impl Connection {
         now: Instant,
     ) -> Result<Step, Error> {
         self.live()?;
+        self.rest(now);
         match self.turn(q, input) {
             Ok(step) => Ok(step),
             Err(error) => {
@@ -484,6 +491,30 @@ impl Connection {
                 self.failed = Some(error);
                 q.close(code as u64, now)?;
                 Err(error)
+            }
+        }
+    }
+
+    /// The time of the next work of the engine that no event of QUIC starts: the rest of its
+    /// encoder. Drive with no input when it is reached, also if nothing arrives.
+    pub fn deadline(&self) -> Option<Deadline> {
+        self.rest
+    }
+
+    /// Frees the lines that the encoder keeps while its table has no room, when no request was
+    /// open for [`REST_DELAY`](crate::hpack::REST_DELAY). The delay starts at the first drive
+    /// that finds no open request, and a request that opens ends it.
+    fn rest(&mut self, now: Instant) {
+        if !self.encoder.rests() || !self.requests.is_empty() {
+            self.rest = None;
+            return;
+        }
+        match self.rest.map(|rest| rest.is_reached(now)) {
+            None => self.rest = now.checked_add(crate::hpack::REST_DELAY).ok().map(Deadline::at),
+            Some(Ok(false)) => {}
+            Some(_) => {
+                self.encoder.rest();
+                self.rest = None;
             }
         }
     }

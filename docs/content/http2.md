@@ -169,6 +169,16 @@ the default of nghttpx. Change it with `Connection::settings_timeout`, and turn 
 `None`. The timeout needs the time of the host: with it on, a drive with `now: None` ends the
 connection with `Kind::Unsupported`.
 
+### Rest
+
+While the limit of the peer gives the HPACK encoder no room, the encoder keeps the bytes of its
+literal lines: see [HPACK](hpack.md#limits). The connection frees them when no stream was open for
+`hpack::REST_DELAY`, 1 second. The delay starts at the first drive that finds no open stream, and
+a stream that opens ends it. The turn gives the time of the rest as its deadline: drive the
+connection then, also with no input. The next request keeps lines again, and its bytes are the
+same. A drive with `now: None` rests nothing. A connection whose encoder keeps no line gives no
+such deadline.
+
 ## Read frames
 
 Each drive gives at most one event. A frame with no event, such as a PING, a PRIORITY, a

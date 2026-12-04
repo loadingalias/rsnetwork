@@ -241,34 +241,6 @@ impl Table {
         self.entries.capacity()
     }
 
-    /// The ring, while the maximum size is 0: then the table holds no entry, and the table writes
-    /// no byte of the ring until the maximum size changes.
-    pub(crate) fn spare(&self) -> Option<&[u8]> {
-        (self.max == 0).then_some(&self.ring)
-    }
-
-    /// The ring, as [`spare`](Self::spare) gives it, for writes.
-    pub(crate) fn spare_mut(&mut self) -> Option<&mut [u8]> {
-        (self.max == 0).then_some(&mut self.ring)
-    }
-
-    /// Grows the ring to `bytes`, at most the limit, while the maximum size is 0, so that
-    /// [`spare`](Self::spare) gives that room. The ring holds no entry then, so no byte moves.
-    /// Gives `false` when the memory is not available.
-    pub(crate) fn spare_room(&mut self, bytes: usize) -> bool {
-        let bytes = bytes.min(self.limit);
-        if self.max != 0 || self.ring.len() >= bytes {
-            return true;
-        }
-        let mut ring = Vec::new();
-        if ring.try_reserve_exact(bytes).is_err() {
-            return false;
-        }
-        ring.resize(bytes, 0);
-        self.ring = ring;
-        true
-    }
-
     /// The name and the value of entry `index`, where 0 is the newest.
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> Option<(Bytes<'_>, Bytes<'_>)> {
@@ -304,6 +276,11 @@ impl Table {
         self.max = max;
         while self.size > self.max {
             self.evict();
+        }
+        if max == 0 {
+            // A table with no room holds no ring, and it grows from its first size when it gets
+            // room again. The charge of the ring pays for the kept lines of an encoder then.
+            self.ring = Vec::new();
         }
     }
 

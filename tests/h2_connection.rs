@@ -15,9 +15,9 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h2::frame::{ErrorCode, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
-use rsnetwork::hpack::{Block, FieldLine, Lines};
+use rsnetwork::hpack::{self, Block, FieldLine, Lines};
 use rsnetwork::priority::{Priority, Urgency};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 
 mod counting;
 
@@ -270,6 +270,14 @@ impl Peer {
             .connection
             .drive(&mut self.inbound, &mut self.outbound, &mut self.lines, self.now);
         (event.map(seen), turn.progress)
+    }
+
+    /// Drives one time, and gives the deadline of the turn.
+    fn deadline(&mut self) -> Option<Deadline> {
+        let (_, turn) = self
+            .connection
+            .drive(&mut self.inbound, &mut self.outbound, &mut self.lines, self.now);
+        turn.deadline
     }
 
     /// Drives until the connection waits or ends, and gives each event and the last progress.
@@ -2738,4 +2746,45 @@ fn a_stalled_consumer_holds_back_only_its_own_stream_with_priorities_set() {
             2 * index + 1
         );
     }
+}
+
+/// A peer with a table size of 0 gives the encoder no room, so the encoder keeps the lines of its
+/// blocks. The engine frees them when no stream was open for the rest delay, and not before: a
+/// second request within the delay starts the delay again at its end. The engine gives the rest
+/// as the deadline of its turn.
+#[test]
+fn the_encoder_rests_at_the_rest_delay_after_the_last_stream_and_not_before() {
+    let at = |ms: u64| Instant::new(CLOCK, ms * 1_000_000);
+    let mut client = Peer::new(Role::Client, LIMITS);
+    // `SETTINGS_HEADER_TABLE_SIZE` (0x1) of 0, and the acknowledgement of the settings of the client.
+    client.receive(&[frame(0x4, 0, 0, &[0, 1, 0, 0, 0, 0]).as_slice(), SETTINGS_ACK].concat());
+    client.run();
+    client.sent();
+    // The heap of the encoder: the allocations of each call that opens a stream.
+    let heap = || counting::LIVE.get()[1];
+    // One exchange at `ms`: a request whose `:authority` line is a literal, and a response with no
+    // body, `:status: 200`, which closes the stream. Gives the deadline of the turn after it.
+    let exchange = |client: &mut Peer, ms: u64| {
+        client.now = Some(at(ms));
+        counting::OWNER.set(1);
+        let stream = client.open(true);
+        counting::OWNER.set(0);
+        client.sent();
+        client.receive(&frame(0x1, 0x5, stream, b"\x88"));
+        client.run();
+        client.deadline()
+    };
+    let rest = |ms: u64| at(ms).checked_add(hpack::REST_DELAY).ok().map(Deadline::at);
+    assert_eq!(exchange(&mut client, 0), rest(0));
+    let held = heap();
+    assert!(held > 0, "the encoder keeps the lines of the request");
+    assert_eq!(exchange(&mut client, 600), rest(600), "the delay starts again");
+    assert_eq!(heap(), held, "the second request found the kept lines");
+    // After the delay of the first request, and before that of the second one.
+    client.now = Some(at(1_100));
+    assert_eq!(client.deadline(), rest(600));
+    assert_eq!(heap(), held, "the lines stay until the delay after the last stream");
+    client.now = rest(600).map(|deadline| deadline.instant());
+    assert_eq!(client.deadline(), None, "the encoder rested");
+    assert_eq!(heap(), 0, "the lines went at the delay");
 }
