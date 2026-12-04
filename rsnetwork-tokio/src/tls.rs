@@ -6,6 +6,7 @@ use std::io;
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{BufferMut, Lease, WriteLoan};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::Io as _;
 use rsnetwork::tls::{Closure, ExportError, Negotiated, Stream as Core};
 use tokio::net::TcpStream;
 
@@ -79,6 +80,19 @@ impl Stream {
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
         let written = self.socket.until(|stream, now| queued(stream.write(data, now)));
         written.await?.ok_or(ENDED)
+    }
+
+    /// Ends the bytes of this end, and keeps the reads, as
+    /// [`Stream::finish`](rsnetwork::tls::Stream::finish) does: it sends `close_notify` after the
+    /// bytes that the stream took, so the peer reads a clean end, and this end still reads, for
+    /// example the reply to a request. It waits until the transport took each byte before the
+    /// `close_notify`. A write after it refuses with [`Kind::Misuse`].
+    pub async fn finish(&mut self) -> Result<(), Error> {
+        let finished = self.socket.until(|stream, now| {
+            stream.finish(now)?;
+            Ok(stream.outstanding().is_empty().then_some(()))
+        });
+        finished.await?.ok_or(ENDED)
     }
 
     /// The bytes that [`write`](Self::write) took.

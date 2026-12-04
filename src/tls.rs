@@ -1477,8 +1477,12 @@ pub struct Tls<E> {
     closure: Option<Closure>,
     /// The end of the connection, after this end wrote its last bytes.
     end: Option<Result<(), Error>>,
-    /// The inner engine ended: `close_notify` goes after the last plaintext that it queued.
+    /// This end owes a `close_notify`, which goes after the last plaintext that the inner engine
+    /// queued: the inner engine ended, or this end ended its bytes.
     notify: bool,
+    /// This end ended its bytes with [`finish`](Self::finish): its `close_notify` went, or goes,
+    /// and the connection still reads.
+    finished: bool,
 }
 
 impl<E: Engine> Tls<E> {
@@ -1602,6 +1606,7 @@ impl<E: Engine> Tls<E> {
             closure: None,
             end: None,
             notify: false,
+            finished: false,
         }
     }
 
@@ -1629,6 +1634,20 @@ impl<E: Engine> Tls<E> {
     /// How the input ended, or `None` before its end.
     pub fn closure(&self) -> Option<Closure> {
         self.closure
+    }
+
+    /// Ends the bytes of this end, and keeps its reads (RFC 8446, section 6.1): `close_notify`
+    /// goes after the last plaintext that the inner engine queued, and the inner engine queues no
+    /// more. The connection still opens the records of the peer, to its end.
+    pub(crate) fn finish(&mut self) {
+        if !self.finished && self.end.is_none() {
+            (self.finished, self.notify) = (true, true);
+        }
+    }
+
+    /// Whether this end ended its bytes with [`finish`](Self::finish).
+    pub(crate) const fn finished(&self) -> bool {
+        self.finished
     }
 
     /// The plaintext whose records the transport accepted, when it accepted `accepted` bytes of
@@ -1712,8 +1731,9 @@ impl<E: Engine> Tls<E> {
             ..
         }) = inner
         {
-            // `close_notify` goes after the last plaintext of the engine.
-            self.notify = true;
+            // `close_notify` goes after the last plaintext of the engine, one time: an end that
+            // ended its bytes before sends no second one.
+            self.notify |= !self.finished;
             self.end = Some(end);
         }
         self.flush(outbound);

@@ -48,8 +48,10 @@ pub struct StreamLimits {
 ///   copy. [`written`](Self::written) counts the bytes that the stream took, and
 ///   [`sent`](Self::sent) the bytes whose records the transport accepted, so a write that ends
 ///   early reports its exact progress.
-/// - **Close.** [`close`](Self::close) ends the stream: it sends `close_notify` after the bytes
-///   that it took, and reads no more.
+/// - **Close.** [`finish`](Self::finish) ends only the bytes of this end: it sends
+///   `close_notify` after the bytes that it took, and the stream still reads, for example the
+///   reply to a request. [`close`](Self::close) ends the stream: it sends `close_notify`, if
+///   none went, and reads no more.
 /// - **Evidence.** [`negotiated`](Self::negotiated) gives the key-exchange group and the
 ///   authentication of the peer.
 #[derive(Debug)]
@@ -166,6 +168,9 @@ impl Stream {
         if self.closed {
             return Err(misuse("the stream is closed"));
         }
+        if self.connection.engine().finished() {
+            return Err(misuse("the stream ended its bytes"));
+        }
         // The bytes cannot go after the transport failed.
         if self.connection.is_reset() {
             return Err(crate::drive::TRANSPORT_FAILED);
@@ -192,10 +197,30 @@ impl Stream {
             .bytes
     }
 
+    /// Ends the bytes of this end at `now`, and keeps the reads (RFC 8446, section 6.1): the
+    /// connection sends `close_notify` after the bytes that it took, and the peer reads a clean
+    /// end. The stream still gives the bytes of the peer, to its end, for example the reply to a
+    /// request. Send the output as [`wait`](Self::wait) says. A [`write`](Self::write) after it
+    /// refuses with [`Kind::Misuse`], and an [`export`](Self::export) with
+    /// [`ExportError::Closed`]. A second call does nothing. After the end of the peer,
+    /// [`close`](Self::close) the stream to release it. Refuses as [`write`](Self::write) does.
+    pub fn finish(&mut self, now: Instant) -> Result<(), Error> {
+        self.live(now)?;
+        if self.closed {
+            return Err(misuse("the stream is closed"));
+        }
+        if self.connection.is_reset() {
+            return Err(crate::drive::TRANSPORT_FAILED);
+        }
+        self.connection.parts().0.finish();
+        self.pump(now).map(drop)
+    }
+
     /// Ends the stream at `now`: the connection sends `close_notify` after the bytes that it
-    /// took, and reads no more. Drive it as [`wait`](Self::wait) says, send the rest of the
-    /// output, and then [`release`](Self::release) the stream. A read after it ends
-    /// `Outcome::Cancelled`, unless the peer closed first.
+    /// took, if [`finish`](Self::finish) sent none, and reads no more. Drive it as
+    /// [`wait`](Self::wait) says, send the rest of the output, and then
+    /// [`release`](Self::release) the stream. A read after it ends `Outcome::Cancelled`, unless
+    /// the peer closed first.
     pub fn close(&mut self, now: Instant) -> Result<(), Error> {
         self.live(now)?;
         self.closed = true;

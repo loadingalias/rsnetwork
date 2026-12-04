@@ -191,6 +191,39 @@ each_mode! {
         Stream::new(core, tcp, support::pools()).unwrap()
     }
 
+    /// A client derives its proof, sends its request, and ends only its own bytes: it still
+    /// reads. The server reads the request to that clean end, derives the proof of the connection
+    /// after it, and sends the proof as its reply. The client reads the reply, which is its own
+    /// proof, to the clean end of the server (rsauthnz A407).
+    #[test]
+    fn a_client_that_ended_its_bytes_reads_the_reply_that_the_server_derives_after_that_end() {
+        const LABEL: &[u8] = b"EXPERIMENTAL-example-possession";
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let serving = mode::spawn(async move {
+                let mut stream = accept(&mut listener).await;
+                assert_eq!(read(&mut stream, 4).await, b"ping");
+                let end = stream.next().await.unwrap();
+                assert!(matches!(end, Part::End(Outcome::Complete(None))), "{end:?}");
+                let mut proof = [0; 32];
+                stream.export(LABEL, b"instance 1", &mut proof).unwrap();
+                stream.write(&Lease::from(proof.to_vec())).await.unwrap();
+                stream.close().await.unwrap();
+            });
+            let mut stream = connect(address).await;
+            stream.handshake().await.unwrap();
+            let mut proof = [0; 32];
+            stream.export(LABEL, b"instance 1", &mut proof).unwrap();
+            stream.write(&Lease::from(&b"ping"[..])).await.unwrap();
+            stream.finish().await.unwrap();
+            assert_eq!(read(&mut stream, 32).await, proof);
+            let end = stream.next().await.unwrap();
+            assert!(matches!(end, Part::End(Outcome::Complete(None))), "{end:?}");
+            stream.close().await.unwrap();
+            assert!(matches!(serving.join().await, rsasync::task::Outcome::Completed(())));
+        });
+    }
+
     #[test]
     fn a_tls_stream_carries_bytes_each_way_and_ends_complete_after_close_notify() {
         mode::run(|| async {

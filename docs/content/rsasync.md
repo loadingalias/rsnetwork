@@ -310,6 +310,12 @@ The send queue of each stream holds 16 regions.
 
 ## Close
 
+`tls::Stream::finish()` ends only the bytes of your end: it sends `close_notify`, the peer reads a
+clean end, and the stream still reads, for example the reply to a request. It waits until the
+kernel took each byte before the `close_notify`. The test
+`a_client_that_ended_its_bytes_reads_the_reply_that_the_server_derives_after_that_end` of
+`rsnetwork-rsasync/tests/stream.rs` runs it in both modes.
+
 A clean close sends `close_notify` over TLS, waits until the kernel took each byte, `close_notify`
 too, and then shuts down the write side, so the peer reads each byte and a clean end. A connection
 that drops before its release, or whose runtime ends before its close, resets: the peer cannot read

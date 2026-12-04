@@ -31,8 +31,8 @@ pub enum ExportError {
     Handshake,
     /// The connection has no TLS, so it has no exporter.
     Unavailable,
-    /// The connection ended: this end closed or failed, or the input of the peer ended with no
-    /// `close_notify`. Only a new connection gives new material.
+    /// The connection ended: this end closed, ended its bytes, or failed, or the input of the
+    /// peer ended with no `close_notify`. Only a new connection gives new material.
     Closed,
     /// The label is empty, longer than [`EXPORT_LABEL_MAX`], or starts with
     /// [`RESERVED_LABEL_PREFIX`].
@@ -68,9 +68,10 @@ impl<E> Tls<E> {
     /// The exporter secret stays in rustls. A derivation is not authorization, and not freshness:
     /// bind a fresh context, for example an authentication instance, into each proof.
     ///
-    /// A derivation goes on after the `close_notify` of the peer, until this end closes: this end
-    /// can still send on the connection, for example its answer to a proof that it read to its
-    /// end. After an end with no `close_notify`, no byte can go, and the derivation refuses.
+    /// A derivation goes on after the `close_notify` of the peer, until this end closes or ends
+    /// its bytes: this end can still send on the connection, for example its answer to a proof
+    /// that it read to its end. After an end with no `close_notify`, no byte can go, and the
+    /// derivation refuses.
     ///
     /// Refuses with the [`ExportError`] of each case, and then writes zeros to `output`.
     pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), ExportError> {
@@ -89,8 +90,10 @@ impl<E> Tls<E> {
             Phase::Failed => return Err(ExportError::Closed),
             Phase::Records(records) => records,
         };
-        // After the `close_notify` of the peer, this end can still send, so it still derives.
-        if self.end.is_some() || matches!(self.closure, Some(Closure::Unnotified | Closure::Reset)) {
+        // After the `close_notify` of the peer, this end can still send, so it still derives. An
+        // end that ended its own bytes sends no more.
+        let cut = matches!(self.closure, Some(Closure::Unnotified | Closure::Reset));
+        if self.end.is_some() || self.finished || cut {
             return Err(ExportError::Closed);
         }
         derive(&records.exporter, label, context, output);

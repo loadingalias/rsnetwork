@@ -56,10 +56,12 @@ other secrets.
 A proof does not verify on another connection, also between the same client and server. It does
 not verify for another context, so a renewal with a new instance needs a new proof.
 
-A derivation goes on after the `close_notify` of the peer, until your end closes. So a client can
-send its proof and close, and the server derives the proof that it expects after it read that
-clean end. After an end with no `close_notify`, or a reset, no byte can go on the connection, and
-`export` refuses with `Closed`.
+A derivation goes on after the `close_notify` of the peer, until your end closes or ends its
+bytes. So a client can derive its proof, send it, end its bytes with `finish` of the TLS stream,
+and read the reply. The server derives the proof that it expects after it read that clean end, and
+sends its reply on the same connection. After an end with no `close_notify`, or a reset, no byte
+can go on the connection, and `export` refuses with `Closed`. An end that ended its own bytes
+sends no more, so its `export` refuses with `Closed` too: derive before `finish`.
 
 ## The call
 
@@ -100,7 +102,7 @@ A refusal writes zeros to `output`, so the buffer holds no material.
 | --- | --- | --- |
 | `Handshake` | The handshake did not complete, also on a resumed connection | Derive after it, for example after the first response or after `negotiated()` gives a value |
 | `Unavailable` | The connection runs over TCP with no TLS | Use a TLS connection |
-| `Closed` | The connection ended: this end closed or failed, the transport failed, or the input of the peer ended with no `close_notify` | Make a new connection, and a new proof on it |
+| `Closed` | The connection ended: this end closed, ended its bytes, or failed, the transport failed, or the input of the peer ended with no `close_notify` | Make a new connection, and a new proof on it |
 | `Label` | The label is empty, longer than 249 bytes, or starts with the reserved prefix | Use a label that the table above allows |
 | `Context` | The context is longer than 1,024 bytes | Hash a longer context, and pass its digest |
 | `Length` | The output has 0 bytes or more than 8,160 bytes | Derive a shorter output, and expand it with your own KDF |

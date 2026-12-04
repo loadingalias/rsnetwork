@@ -175,7 +175,7 @@ to wait for:
 | `client::Exchange` | `write`, `finish`, `finish_with_trailers`, `response`, `next`, `read_into`, `collect`, `prioritize` | `delivered` |
 | `server::Http` | `request`, `close` | `shutdown` |
 | `server::Exchange` | `accept`, `respond`, `write`, `finish`, `finish_with_trailers`, `next`, `read_into`, `collect` | `head`, `cancel`, `prioritize`, `delivery`, `negotiated`, `export` |
-| `tls::Stream` | `handshake`, `read_into`, `next`, `write`, `close` | `written`, `sent`, `closure`, `export` |
+| `tls::Stream` | `handshake`, `read_into`, `next`, `write`, `finish`, `close` | `written`, `sent`, `closure`, `export` |
 
 - A call gives its value when the core gives one. `read_into` never gives `Read::Wait`, and
   `collect` never gives `Collect::More`.
@@ -202,6 +202,9 @@ to wait for:
 - `export(label, context, &mut output)` derives keying material from the regular exporter of the
   TLS connection: see [bind a proof to a TLS connection](exporter.md).
 - `tls::Stream::handshake` waits until the handshake completed, and gives what it negotiated.
+- `tls::Stream::finish` ends only the bytes of your end: the peer reads a clean end, and the stream
+  still reads, for example the reply to a request. It waits until the transport took each byte
+  before the `close_notify`.
 - `close` ends the connection, and waits until the transport accepted each output. Over TLS, the
   end sends `close_notify`. `client::Http1` and `tls::Stream` then close the socket. A connection
   with exchanges closes its socket when its last handle drops.

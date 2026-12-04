@@ -95,7 +95,8 @@ cancel, and a clean close.
 | `next(now)` | `body::Part::Data(view)`: the next received bytes as a view of their received region, with no copy. `Part::End(outcome)` at the end |
 | `write(&data, now)` | Queues a view of your region, with no copy. Before the handshake completes, the bytes wait for it. The next `output(&mut pool)` seals them into records. When the queue is full, the write refuses with `Kind::Overload`, and takes nothing: send the output, and write again |
 | `written()`, `sent()` | The bytes that `write` took, and the bytes whose records the transport accepted: see [write progress](#write-progress) |
-| `close(now)` | Ends the stream: it sends `close_notify` after the bytes that it took, and reads no more. A read after it ends `Outcome::Cancelled`, unless the peer closed first |
+| `finish(now)` | Ends only the bytes of your end (RFC 8446, section 6.1): it sends `close_notify` after the bytes that it took, and the peer reads a clean end. The stream still reads, for example the reply to a request. A `write` after it refuses with `Kind::Misuse`, and an `export` with `ExportError::Closed`. After the end of the peer, call `close(now)` to release the stream |
+| `close(now)` | Ends the stream: it sends `close_notify` after the bytes that it took, if `finish` sent none, and reads no more. A read after it ends `Outcome::Cancelled`, unless the peer closed first |
 | `drive(now)` | Drives the stream: the handshake and the close. Call it each time that `wait()` says. Each read also drives the stream |
 | `negotiated()` | The security evidence after the handshake: see [evidence](#evidence) |
 | `export(label, context, &mut output)` | Keying material from the regular exporter of the stream, the same at both ends: see [bind a proof to a TLS connection](exporter.md) |

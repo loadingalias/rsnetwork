@@ -20,7 +20,7 @@ use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Http1};
-use rsnetwork::drive::{Ecn, Endpoint, Received, TurnLimits};
+use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::host::Io as _;
@@ -302,6 +302,57 @@ fn a_derivation_goes_on_after_the_clean_end_of_the_peer_and_refuses_after_a_cut(
     cut.1.drive(now()).unwrap();
     assert_eq!(cut.1.closure(), Some(Closure::Unnotified));
     assert_eq!(cut.1.export(LABEL, b"", &mut output), Err(ExportError::Closed));
+}
+
+/// The check of rsauthnz A407 (EXPORT-AFTER-CLOSE). A client derives its proof, sends it, and ends
+/// only its own bytes with `close_notify`: it still reads. The server reads the proof to that
+/// clean end, derives the proof that it expects, and sends its reply on the same connection.
+/// The client reads the reply to the clean end of the server. An end that ended its bytes sends
+/// no more, so it writes and derives no more.
+#[test]
+fn a_client_ends_its_bytes_and_reads_the_reply_of_a_server_that_derives_after_that_end() {
+    let initial = context(b"initial", 1);
+    let mut output = [0; 32];
+    let mut pair = connect(&configs(Resumption::Off));
+    let reference = prove(&pair.0, &initial);
+    pair.0.write(&Lease::from(reference.to_vec()), now()).unwrap();
+    pair.0.finish(now()).unwrap();
+    assert_eq!(
+        pair.0.write(&Lease::from(vec![0]), now()).unwrap_err().kind(),
+        Kind::Misuse
+    );
+    assert_eq!(pair.0.export(LABEL, &initial, &mut output), Err(ExportError::Closed));
+    run(&mut pair);
+
+    // Each byte of `from` until its end, and the outcome of that end.
+    fn read(from: &mut Stream) -> (Vec<u8>, Option<Part>) {
+        let mut bytes = Vec::new();
+        loop {
+            match from.next(now()).unwrap() {
+                Some(Part::Data(data)) => bytes.extend_from_slice(data.bytes()),
+                end => return (bytes, end),
+            }
+        }
+    }
+    let (proof, end) = read(&mut pair.1);
+    assert_matches!(end, Some(Part::End(Outcome::Complete(None))));
+    assert_eq!(
+        proof,
+        prove(&pair.1, &initial),
+        "the server derives after the end of the client"
+    );
+    pair.1.write(&Lease::from(b"accepted".to_vec()), now()).unwrap();
+    pair.1.close(now()).unwrap();
+    run(&mut pair);
+
+    let (reply, end) = read(&mut pair.0);
+    assert_eq!(reply, b"accepted");
+    assert_matches!(end, Some(Part::End(Outcome::Complete(None))));
+    // The close of the client sends no second `close_notify`, and both ends release with no error.
+    pair.0.close(now()).unwrap();
+    assert!(pair.0.output(&mut own_regions()).is_none(), "one close_notify");
+    run(&mut pair);
+    assert_eq!((pair.0.release(), pair.1.release()), (Some(Ok(())), Some(Ok(()))));
 }
 
 #[test]
