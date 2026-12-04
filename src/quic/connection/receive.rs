@@ -649,11 +649,9 @@ impl Connection {
     /// `level` (RFC 9001, section 6.6).
     fn authentication_failed(&mut self, level: Level) -> Result<(), Failure> {
         self.failures = self.failures.saturating_add(1);
-        let limit = match level {
-            Level::Data => self.one_rtt.as_ref().map(|keys| &keys.remote),
-            _ => self.spaces[level as usize].keys.as_ref().map(|keys| &keys.remote),
-        }
-        .map_or(u64::MAX, |remote| remote.packet.integrity_limit());
+        let limit = self
+            .keys(level)
+            .map_or(u64::MAX, |(_, remote)| remote.packet.integrity_limit());
         if self.failures > limit {
             return Err(Failure::transport(
                 ErrorCode::AEAD_LIMIT_REACHED,
@@ -693,8 +691,7 @@ impl Connection {
                             // A server validates the path from its preferred address before it
                             // sends there (RFC 9000, section 9.6.2).
                             if self.to_preferred(reading.path) {
-                                self.probe_preferred(reading.path, reading.received_at)
-                                    .map_err(Failure::local)?;
+                                self.probe_preferred(reading.path, reading.received_at)?;
                             } else {
                                 self.moved(reading.path, reading.received_at)?;
                             }
@@ -769,7 +766,7 @@ impl Connection {
                 }
                 Frame::HandshakeDone if !server && !handshake_level => {
                     self.confirm();
-                    self.prefer(reading.received_at).map_err(Failure::local)?;
+                    self.prefer(reading.received_at)?;
                     Ok(None)
                 }
                 Frame::HandshakeDone => {
@@ -928,7 +925,7 @@ impl Connection {
         space.received = space.received.max(end);
         space.receive.insert(offset, data).map_err(|refused| {
             Failure::transport(
-                refused.code(),
+                ErrorCode::CRYPTO_BUFFER_EXCEEDED,
                 0x06,
                 match refused {
                     Refused::Bound => Error::new(

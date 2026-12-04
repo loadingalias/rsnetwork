@@ -343,6 +343,15 @@ enum Sending {
     },
 }
 
+/// The direction of a stream that a frame of the peer acts on.
+#[derive(Clone, Copy)]
+enum Part {
+    /// The receive direction: the data that the peer sends.
+    Receive,
+    /// The send direction: the data that this end sends.
+    Send,
+}
+
 #[derive(Debug)]
 struct Recv {
     window: Window,
@@ -520,6 +529,18 @@ pub(super) fn fit(space: usize, want: usize) -> usize {
         .map_or(0, |(_, len)| len)
 }
 
+/// The most data bytes of a STREAM frame of stream `id` at `offset` that fit in `space` bytes
+/// with the header of the frame, at most `want`.
+pub(super) fn fit_stream(space: usize, id: u64, offset: u64, want: usize) -> usize {
+    let offset_bytes = if offset == 0 {
+        0
+    } else {
+        varint_len(offset).unwrap_or(8)
+    };
+    let header = 1 + varint_len(id).unwrap_or(8) + offset_bytes;
+    fit(space.saturating_sub(header), want)
+}
+
 impl Streams {
     pub(super) fn new(side: Side, config: Config, budget: &Budget) -> Self {
         let remote = |streams: u64| Remote {
@@ -668,11 +689,16 @@ impl Streams {
     }
 
     /// The entry of the stream `id` that a frame of type `frame` of the peer names, which it
-    /// makes for a stream that the frame opens. `None` for a stream that ended and left the table:
-    /// the frame then changes nothing.
-    fn named(&mut self, id: StreamId, frame: u64) -> Result<Option<usize>, Stop> {
+    /// makes for a stream that the frame opens. The frame acts on `part` of the stream. `None` for
+    /// a stream that ended and left the table: the frame then changes nothing.
+    fn named(&mut self, id: StreamId, frame: u64, part: Part) -> Result<Option<usize>, Stop> {
         let direction = id.direction() as usize;
-        if id.opened_by(self.side) {
+        let local = id.opened_by(self.side);
+        // A unidirectional stream has only the send direction of the end that opened it.
+        if id.direction() == Direction::Unidirectional && local == matches!(part, Part::Receive) {
+            return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, frame));
+        }
+        if local {
             // The peer cannot name a stream of this end that this end did not open.
             if id.index() >= self.local[direction].next {
                 return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, frame));
@@ -718,7 +744,7 @@ impl Streams {
         Ok(Some(slot as usize))
     }
 
-    /// Puts stream `slot` at the end of the list `list` when it is not in it.
+    /// Puts stream `slot` at the end of the list `which` when it is not in it.
     fn push(&mut self, which: usize, slot: usize) {
         let stream = &mut self.slots[slot];
         if stream.linked & (1 << which) != 0 {
@@ -967,10 +993,7 @@ impl Streams {
     ) -> Result<Option<Event>, Stop> {
         const FRAME: u64 = 0x08;
         let id = StreamId(id);
-        if id.direction() == Direction::Unidirectional && id.opened_by(self.side) {
-            return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, FRAME));
-        }
-        let Some(slot) = self.named(id, FRAME)? else {
+        let Some(slot) = self.named(id, FRAME, Part::Receive)? else {
             return Ok(None);
         };
         let end = offset + range.len() as u64;
@@ -1029,10 +1052,7 @@ impl Streams {
     pub(super) fn reset_in(&mut self, id: u64, code: u64, final_size: u64) -> Result<(), Stop> {
         const FRAME: u64 = 0x04;
         let id = StreamId(id);
-        if id.direction() == Direction::Unidirectional && id.opened_by(self.side) {
-            return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, FRAME));
-        }
-        let Some(slot) = self.named(id, FRAME)? else {
+        let Some(slot) = self.named(id, FRAME, Part::Receive)? else {
             return Ok(());
         };
         let grown = self.admit(slot, final_size, true, FRAME)?;
@@ -1067,10 +1087,7 @@ impl Streams {
     pub(super) fn stop_in(&mut self, id: u64, code: u64) -> Result<(), Stop> {
         const FRAME: u64 = 0x05;
         let id = StreamId(id);
-        if id.direction() == Direction::Unidirectional && !id.opened_by(self.side) {
-            return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, FRAME));
-        }
-        let Some(slot) = self.named(id, FRAME)? else {
+        let Some(slot) = self.named(id, FRAME, Part::Send)? else {
             return Ok(());
         };
         if self.abandon(slot, code, true) {
@@ -1110,10 +1127,7 @@ impl Streams {
     pub(super) fn max_stream_data_in(&mut self, id: u64, max: u64) -> Result<(), Stop> {
         const FRAME: u64 = 0x11;
         let id = StreamId(id);
-        if id.direction() == Direction::Unidirectional && !id.opened_by(self.side) {
-            return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, FRAME));
-        }
-        let Some(slot) = self.named(id, FRAME)? else {
+        let Some(slot) = self.named(id, FRAME, Part::Send)? else {
             return Ok(());
         };
         if let Some(send) = &mut self.slots[slot].send
@@ -1140,10 +1154,7 @@ impl Streams {
     pub(super) fn blocked_in(&mut self, id: u64) -> Result<(), Stop> {
         const FRAME: u64 = 0x15;
         let id = StreamId(id);
-        if id.direction() == Direction::Unidirectional && id.opened_by(self.side) {
-            return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, FRAME));
-        }
-        self.named(id, FRAME).map(drop)
+        self.named(id, FRAME, Part::Receive).map(drop)
     }
 
     /// A DATAGRAM frame of `frame_bytes` bytes, whose data is at `range` of `payload`.
@@ -1883,14 +1894,8 @@ impl Streams {
             let bytes = region.lease.as_ref().map_or(&[][..], |lease| lease.bytes());
             let bytes = bytes.get(send.head_at..).unwrap_or_default();
             let credit = (send.max - send.offset).min(self.send_max - self.send_used);
-            let offset_bytes = if send.offset == 0 {
-                0
-            } else {
-                varint_len(send.offset).unwrap_or(8)
-            };
-            let head = 1 + varint_len(id).unwrap_or(8) + offset_bytes;
             let want = bytes.len().min(usize::try_from(credit).unwrap_or(usize::MAX));
-            let len = fit(builder.room().saturating_sub(head), want);
+            let len = fit_stream(builder.room(), id, send.offset, want);
             let fin = send.state == Sending::Finishing && len as u64 == send.queued;
             let frame = Frame::Stream {
                 stream: id,

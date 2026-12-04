@@ -346,8 +346,7 @@ impl<'a> Frame<'a> {
             0x18 => {
                 let sequence = reader.varint()?;
                 let retire_prior_to = Some(reader.varint()?).filter(|&prior| prior <= sequence)?;
-                let len = usize::from(reader.u8()?);
-                let id = ConnectionId::new(reader.take(len)?).filter(|_| (1..=ConnectionId::MAX).contains(&len))?;
+                let id = ConnectionId::new(reader.prefixed()?).filter(|id| !id.as_bytes().is_empty())?;
                 Self::NewConnectionId {
                     sequence,
                     retire_prior_to,
@@ -555,10 +554,10 @@ impl<'a> Frame<'a> {
             }
             Self::MaxData { max } => one(writer, 0x10, max),
             Self::MaxStreamData { stream, max } => two(writer, 0x11, stream, max),
-            Self::MaxStreams { direction, max } => one(writer, 0x12 | bit(direction), max),
+            Self::MaxStreams { direction, max } => one(writer, 0x12 | direction as u8, max),
             Self::DataBlocked { limit } => one(writer, 0x14, limit),
             Self::StreamDataBlocked { stream, limit } => two(writer, 0x15, stream, limit),
-            Self::StreamsBlocked { direction, limit } => one(writer, 0x16 | bit(direction), limit),
+            Self::StreamsBlocked { direction, limit } => one(writer, 0x16 | direction as u8, limit),
             Self::NewConnectionId {
                 sequence,
                 retire_prior_to,
@@ -566,8 +565,7 @@ impl<'a> Frame<'a> {
                 reset_token,
             } => {
                 two(writer, 0x18, sequence, retire_prior_to)?;
-                writer.u8(u8::try_from(id.as_bytes().len()).ok()?)?;
-                writer.bytes(id.as_bytes())?;
+                writer.prefixed(id.as_bytes())?;
                 writer.bytes(&reset_token)
             }
             Self::RetireConnectionId { sequence } => one(writer, 0x19, sequence),
@@ -709,14 +707,6 @@ const fn direction(kind: u64) -> Direction {
         Direction::Bidirectional
     } else {
         Direction::Unidirectional
-    }
-}
-
-/// The low bit of the type of a frame with `direction`.
-const fn bit(direction: Direction) -> u8 {
-    match direction {
-        Direction::Bidirectional => 0,
-        Direction::Unidirectional => 1,
     }
 }
 

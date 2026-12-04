@@ -5,7 +5,7 @@ use core::fmt;
 use core::time::Duration;
 
 use super::frame::STREAMS_MAX;
-use super::{ConnectionId, Reader, VARINT_MAX, Writer, varint_len};
+use super::{ConnectionId, Reader, Writer, varint_len};
 
 /// Whether the peer can move the connection to a new address (RFC 9000, section 9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,7 +271,7 @@ impl Parameters {
     pub fn encoded_len(&self) -> Option<usize> {
         let mut len = 0_usize;
         self.each(|id, value| {
-            len = len.checked_add(varint_len(id)? + varint_len(value.len() as u64)? + value.len())?;
+            len = len.checked_add(varint_len(id)? + varint_len(value.len as u64)? + value.len)?;
             Some(())
         })?;
         Some(len)
@@ -284,7 +284,7 @@ impl Parameters {
         let mut writer = Writer::new(out);
         self.each(|id, value| {
             writer.varint(id)?;
-            writer.varint(value.len() as u64)?;
+            writer.varint(value.len as u64)?;
             writer.bytes(value.bytes())
         })?;
         Some(writer.len())
@@ -376,18 +376,11 @@ impl Value {
     }
 
     fn integer(integer: u64) -> Option<Self> {
-        if integer > VARINT_MAX {
-            return None;
-        }
         let mut value = Self { bytes: [0; 61], len: 0 };
         let mut writer = Writer::new(&mut value.bytes);
         writer.varint(integer)?;
         value.len = writer.len();
         Some(value)
-    }
-
-    const fn len(&self) -> usize {
-        self.len
     }
 
     fn bytes(&self) -> &[u8] {
@@ -401,8 +394,7 @@ fn preferred(value: &[u8]) -> Option<PreferredAddress> {
     let mut reader = Reader::new(value);
     let ipv4 = (reader.array()?, u16::from_be_bytes(reader.array()?));
     let ipv6 = (reader.array()?, u16::from_be_bytes(reader.array()?));
-    let len = usize::from(reader.u8()?);
-    let connection_id = ConnectionId::new(reader.take(len)?).filter(|cid| !cid.as_bytes().is_empty())?;
+    let connection_id = ConnectionId::new(reader.prefixed()?).filter(|cid| !cid.as_bytes().is_empty())?;
     let reset_token = reader.array()?;
     reader.rest().is_empty().then_some(PreferredAddress {
         ipv4,
@@ -414,15 +406,13 @@ fn preferred(value: &[u8]) -> Option<PreferredAddress> {
 
 fn encode_preferred(address: &PreferredAddress) -> Value {
     let mut value = Value { bytes: [0; 61], len: 0 };
-    let cid = address.connection_id.as_bytes();
     let mut writer = Writer::new(&mut value.bytes);
     let written = (|| {
         writer.bytes(&address.ipv4.0)?;
         writer.bytes(&address.ipv4.1.to_be_bytes())?;
         writer.bytes(&address.ipv6.0)?;
         writer.bytes(&address.ipv6.1.to_be_bytes())?;
-        writer.u8(u8::try_from(cid.len()).ok()?)?;
-        writer.bytes(cid)?;
+        writer.prefixed(address.connection_id.as_bytes())?;
         writer.bytes(&address.reset_token)
     })();
     assert!(written.is_some(), "a preferred address takes at most 61 bytes");

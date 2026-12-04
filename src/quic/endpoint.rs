@@ -75,7 +75,6 @@ pub enum Route {
     Refused,
 }
 
-#[derive(Clone)]
 pub(super) struct Issuer {
     keys: Arc<EndpointKeys>,
     worker: u64,
@@ -447,10 +446,13 @@ impl Endpoint {
 }
 
 pub(super) fn reset_suffix(datagram: &[u8]) -> Option<&[u8; 16]> {
-    if datagram.len() < 21 {
-        return None;
-    }
-    datagram.last_chunk()
+    datagram.last_chunk().filter(|_| datagram.len() >= 21)
+}
+
+/// Whether `tail` is the stateless reset token `expected`. The check compares their HMACs under
+/// `key`, so its time tells nothing of the token.
+pub(super) fn reset_matches(key: &[u8], expected: &[u8; 16], tail: &[u8; 16]) -> bool {
+    rscrypto::HmacSha256::verify_tag(key, tail, &rscrypto::HmacSha256::mac(key, expected)).is_ok()
 }
 
 fn build(error: packet::BuildError) -> Error {

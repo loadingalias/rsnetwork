@@ -42,12 +42,13 @@ use rustls::quic::{
 use rustls::{ClientSide, ServerSide};
 
 use super::cid::{Id, Ids};
-use super::crypto::{self, Refused};
+use super::crypto;
 use super::endpoint::{self, Issuer};
 use super::frame::{Ack, Direction, Frame, STREAMS_MAX};
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
 use super::params::{Migration, Parameters, PreferredAddress, Sender};
 use super::path::{Path, Probe, Validation};
+use super::reassembly::Refused;
 use super::recovery::{self, DataRange, History, Output, PathState, Paths, Received, Record, RecoveryStats, Sent};
 use super::stream::{self, Event, Priority, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
@@ -346,14 +347,7 @@ impl Space {
                         self.retry.pop_front();
                         continue;
                     };
-                    let header = 1
-                        + super::varint_len(id.get()).unwrap_or(8)
-                        + if offset == 0 {
-                            0
-                        } else {
-                            super::varint_len(offset).unwrap_or(8)
-                        };
-                    let count = stream::fit(out.room().saturating_sub(header), len);
+                    let count = stream::fit_stream(out.room(), id.get(), offset, len);
                     if count == 0 {
                         break;
                     }
@@ -899,9 +893,7 @@ pub(super) fn check(limits: &Limits, protocols: &[rustls::enums::ApplicationProt
 fn random_cid(random: &dyn rustls::crypto::SecureRandom, len: usize) -> Result<ConnectionId, Error> {
     let mut bytes = [0; ConnectionId::MAX];
     let bytes = &mut bytes[..len];
-    random
-        .fill(bytes)
-        .map_err(|_| Error::new(Kind::Unsupported, "the entropy source failed"))?;
+    random.fill(bytes).map_err(|_| endpoint::RANDOM)?;
     ConnectionId::new(bytes).ok_or(Error::new(Kind::Misuse, "a QUIC connection ID has more than 20 bytes"))
 }
 
@@ -1472,7 +1464,7 @@ impl Connection {
             self.datagram_top(),
             self.limits.congestion_control,
         );
-        let left = self.paths.switch(next).map_err(Failure::local)?;
+        let left = self.paths.switch(next)?;
         self.paths.validation = None;
         if let Some(old) = self.ids.peer(left.remote_cid) {
             self.ids.retire_peer(old.sequence).map_err(violation)?;
@@ -1675,10 +1667,7 @@ impl Connection {
     fn matches_reset(&self, tail: &[u8; 16], from: SocketAddr) -> bool {
         let key = self.reset_mask.as_bytes();
         let mut tokens = self.resets().into_iter().flatten().filter(|(peer, _)| *peer == from);
-        tokens.any(|(_, expected)| {
-            let expected = rscrypto::HmacSha256::mac(key, &expected);
-            rscrypto::HmacSha256::verify_tag(key, tail, &expected).is_ok()
-        })
+        tokens.any(|(_, expected)| endpoint::reset_matches(key, &expected, tail))
     }
 
     /// Starts the draining period of a connection that the peer reset (RFC 9000, section 10.3.1).
@@ -2005,25 +1994,25 @@ impl Connection {
 const QUIC: &[u8; 8] = b"quic-con";
 
 /// A failure of the connection: the error, and the code of its CONNECTION_CLOSE frame with the
-/// type of the frame that caused it, or `None` for a failure that sends no frame.
+/// type of the frame that caused it.
 #[derive(Clone, Copy, Debug)]
 struct Failure {
     error: Error,
-    code: Option<(u64, u64)>,
+    code: (u64, u64),
 }
 
 impl Failure {
     const fn local(error: Error) -> Self {
         Self {
             error,
-            code: Some((ErrorCode::INTERNAL_ERROR.0, 0)),
+            code: (ErrorCode::INTERNAL_ERROR.0, 0),
         }
     }
 
     const fn transport(code: ErrorCode, frame_type: u64, error: Error) -> Self {
         Self {
             error,
-            code: Some((code.0, frame_type)),
+            code: (code.0, frame_type),
         }
     }
 
@@ -2033,7 +2022,7 @@ impl Failure {
             .map_or(ErrorCode::INTERNAL_ERROR.0, |alert| CRYPTO_ERROR + u64::from(alert.0));
         Self {
             error: tls::refused(error),
-            code: Some((code, 0x06)),
+            code: (code, 0x06),
         }
     }
 }
@@ -2042,12 +2031,4 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::local(error)
     }
-}
-
-fn client(handshake: ClientHandshake) -> Tls {
-    Tls::Client(handshake)
-}
-
-fn server(handshake: ServerHandshake) -> Tls {
-    Tls::Server(handshake)
 }

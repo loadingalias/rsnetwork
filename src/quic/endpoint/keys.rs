@@ -117,9 +117,8 @@ impl Redeemed {
         }
         // The nonce came from the entropy of the service, and a token that opens proves that the
         // service drew it, so its halves give the places of the bits with no hash.
-        let (low, high) = nonce.split_at(NONCE_BYTES / 2);
-        let start = u64::from_le_bytes(low.try_into().expect("a half nonce has 8 bytes"));
-        let step = u64::from_le_bytes(high.try_into().expect("a half nonce has 8 bytes"));
+        let nonce = u128::from_le_bytes(*nonce);
+        let (start, step) = ((nonce & 0xffff_ffff_ffff_ffff) as u64, (nonce >> 64) as u64);
         let mut redeemed = true;
         for probe in 0..PROBES {
             let hash = start.wrapping_add(probe.wrapping_mul(step));
@@ -233,8 +232,7 @@ impl EndpointKeys {
     }
 
     pub(super) fn matches_reset(&self, expected: &[u8; 16], tail: &[u8; 16]) -> bool {
-        let key = self.lookup.as_bytes();
-        rscrypto::HmacSha256::verify_tag(key, tail, &rscrypto::HmacSha256::mac(key, expected)).is_ok()
+        super::reset_matches(self.lookup.as_bytes(), expected, tail)
     }
 
     pub(super) fn seal(
@@ -299,10 +297,7 @@ impl EndpointKeys {
         if now.checked_sub(issued).is_none_or(|age| age > lifetime) {
             return Ok(None);
         }
-        let mut cid = || {
-            let len = usize::from(r.u8()?);
-            ConnectionId::new(r.take(len)?)
-        };
+        let mut cid = || ConnectionId::new(r.prefixed()?);
         let proof = if tag == RETRY {
             let (Some(original), Some(retry)) = (cid(), cid()) else {
                 return Ok(None);

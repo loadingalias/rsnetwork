@@ -225,6 +225,12 @@ impl<'a> Reader<'a> {
         self.array().map(u32::from_be_bytes)
     }
 
+    /// The bytes after a one-byte length, as of a connection ID.
+    pub(crate) fn prefixed(&mut self) -> Option<&'a [u8]> {
+        let len = usize::from(self.u8()?);
+        self.take(len)
+    }
+
     /// A variable-length integer (RFC 9000, section 16), and the length of its encoding.
     pub(crate) fn varint_with_len(&mut self) -> Option<(u64, usize)> {
         let field = crate::varint::read(self.rest())?;
@@ -266,6 +272,13 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn u32(&mut self, value: u32) -> Option<()> {
         self.bytes(&value.to_be_bytes())
+    }
+
+    /// `bytes` after a one-byte length, as of a connection ID. `None` past 255 bytes or with no
+    /// room.
+    pub(crate) fn prefixed(&mut self, bytes: &[u8]) -> Option<()> {
+        self.u8(u8::try_from(bytes.len()).ok()?)?;
+        self.bytes(bytes)
     }
 
     /// `value` in its shortest encoding. `None` above [`VARINT_MAX`] or with no room.

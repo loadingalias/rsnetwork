@@ -117,15 +117,15 @@ impl Connection {
         events: &'a mut Vec<QuicEvent>,
     ) -> impl FnOnce() -> Result<Tls, rustls::Error> + 'a {
         move || match tls {
-            Tls::Client(ClientHandshake::NeedsInput(needs)) => needs.process(input, events).map(client),
-            Tls::Client(ClientHandshake::VerifyServerIdentity(verify)) => verify.with_config(events).map(client),
-            Tls::Server(ServerHandshake::NeedsInput(needs)) => needs.process(input, events).map(server),
+            Tls::Client(ClientHandshake::NeedsInput(needs)) => needs.process(input, events).map(Tls::Client),
+            Tls::Client(ClientHandshake::VerifyServerIdentity(verify)) => verify.with_config(events).map(Tls::Client),
+            Tls::Server(ServerHandshake::NeedsInput(needs)) => needs.process(input, events).map(Tls::Server),
             Tls::Server(ServerHandshake::Accepted(accepted)) => {
                 let (config, parameters) = config.expect("a server has its configuration");
                 let parameters = parameters.take().unwrap_or_default();
-                accepted.choose_config(config, parameters, events).map(server)
+                accepted.choose_config(config, parameters, events).map(Tls::Server)
             }
-            Tls::Server(ServerHandshake::VerifyClientIdentity(verify)) => verify.with_config(events).map(server),
+            Tls::Server(ServerHandshake::VerifyClientIdentity(verify)) => verify.with_config(events).map(Tls::Server),
             Tls::ClientDone(mut connection) => {
                 let read = connection.read_hs(input);
                 events.extend(connection.events());
@@ -148,9 +148,7 @@ impl Connection {
         f: impl FnOnce(&mut Vec<QuicEvent>) -> Result<Tls, rustls::Error>,
     ) -> Result<Tls, Failure> {
         let own = self.own.get();
-        self.output
-            .charge(output(&own))
-            .map_err(|_| Failure::local(OUTPUT_REFUSED))?;
+        self.output.charge(output(&own)).map_err(|_| OUTPUT_REFUSED)?;
         let (held, output, stream, events) = (&mut self.held, &mut self.output, self.stream.as_ref(), &mut self.events);
         let started = memory::handshake(held, output, || tls::scoped(stream, || f(events)));
         let taken = self.take_events();
@@ -171,9 +169,7 @@ impl Connection {
             assert!(refunded.is_ok(), "a credit refunds at most its charged units");
         } else {
             // Only a call that wrote past the bound of its reservation gets here.
-            self.output
-                .charge(kept - charged)
-                .map_err(|_| Failure::local(OUTPUT_REFUSED))?;
+            self.output.charge(kept - charged).map_err(|_| OUTPUT_REFUSED)?;
         }
         if self.events.capacity() > EVENTS {
             return Err(Failure::local(Error::new(
@@ -192,7 +188,7 @@ impl Connection {
                 QuicEvent::Message(message) => self.spaces[self.write as usize]
                     .send
                     .push(message)
-                    .map_err(|_| Failure::local(OUTPUT_REFUSED))?,
+                    .map_err(|_| OUTPUT_REFUSED)?,
                 QuicEvent::KeyChange(KeyChange::Handshake { keys }) => {
                     self.spaces[Level::Handshake as usize].install(keys);
                     self.write = Level::Handshake;
@@ -217,14 +213,13 @@ impl Connection {
     /// server the confirmation and its HANDSHAKE_DONE.
     fn completed(&mut self) -> Result<(), Failure> {
         // rustls gives the regular exporter one time, when the handshake completed.
-        let done = |exporter: Result<rustls::KeyingMaterialExporter, rustls::Error>| exporter.ok();
         self.tls = match core::mem::replace(&mut self.tls, Tls::Failed) {
             Tls::Client(ClientHandshake::Complete(mut connection)) => {
-                self.exporter = done(connection.exporter());
+                self.exporter = connection.exporter().ok();
                 Tls::ClientDone(connection)
             }
             Tls::Server(ServerHandshake::Complete(mut connection)) => {
-                self.exporter = done(connection.exporter());
+                self.exporter = connection.exporter().ok();
                 Tls::ServerDone(connection)
             }
             other => other,
@@ -241,12 +236,10 @@ impl Connection {
         let parameters = Parameters::parse(parameters.ok_or_else(invalid)?, sender).map_err(|_| invalid())?;
         let identity = common.peer_identity();
         let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
-        let facts = Facts::of(common, self.if_classical)
-            .map_err(Failure::local)?
-            .ok_or(Failure::local(Error::new(
-                Kind::Unsupported,
-                "rustls did not give the facts of the QUIC handshake",
-            )))?;
+        let facts = Facts::of(common, self.if_classical)?.ok_or(Error::new(
+            Kind::Unsupported,
+            "rustls did not give the facts of the QUIC handshake",
+        ))?;
         self.facts = Some(facts);
         self.held.finished(peer, evidence, &self.own.get());
         self.validate(&parameters)?;
@@ -337,15 +330,15 @@ impl Connection {
         }
         self.reading = None;
         let keys = self.spaces.iter().any(|space| space.keys.is_some()) || self.one_rtt.is_some();
-        match failure.code {
-            Some((code, frame_type)) if keys => {
-                let close = Close {
-                    code,
-                    frame_type: Some(frame_type),
-                };
-                self.end_with(Err(failure.error), Some(close), now);
-            }
-            _ => self.outcome = Some(Err(failure.error)),
+        if keys {
+            let (code, frame_type) = failure.code;
+            let close = Close {
+                code,
+                frame_type: Some(frame_type),
+            };
+            self.end_with(Err(failure.error), Some(close), now);
+        } else {
+            self.outcome = Some(Err(failure.error));
         }
     }
 }

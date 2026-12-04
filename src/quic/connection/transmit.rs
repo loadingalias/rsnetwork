@@ -187,12 +187,7 @@ impl Connection {
 
     fn wants(&self, level: Level, admitted: bool) -> bool {
         let space = &self.spaces[level as usize];
-        let keyed = if level == Level::Data {
-            self.one_rtt.is_some()
-        } else {
-            space.keys.is_some()
-        };
-        keyed && (space.ranges.due || space.probe || (self.has_data(level) && admitted))
+        self.keys(level).is_some() && (space.ranges.due || space.probe || (self.has_data(level) && admitted))
     }
 
     /// Builds a datagram of the packets that wait, at most one for each level.
@@ -242,7 +237,7 @@ impl Connection {
     /// the frame in each level that has keys (RFC 9000, section 10.2.1). Each copy after the first
     /// one is the same protected datagram, so the copies use no packet key. An end with no closing
     /// period ends when its frame is out.
-    fn closing(&mut self, out: &mut [u8], SendAt { now, mark, .. }: SendAt) -> Option<Transmission> {
+    fn closing(&mut self, out: &mut [u8], send: SendAt) -> Option<Transmission> {
         let ending = self.ending?;
         let close = ending.close.filter(|_| ending.send)?;
         let room = self.room();
@@ -254,10 +249,7 @@ impl Connection {
             out[..len].copy_from_slice(&sealed[..len]);
             len
         } else {
-            let keyed = Level::ALL.map(|level| match level {
-                Level::Data => self.one_rtt.is_some(),
-                _ => self.spaces[level as usize].keys.is_some(),
-            });
+            let keyed = Level::ALL.map(|level| self.keys(level).is_some());
             // A datagram with an Initial packet has 1,200 bytes, so the frame waits for that credit.
             if room < if keyed[0] { DATAGRAM_MIN } else { 1 } {
                 self.amplification_blocked();
@@ -272,11 +264,6 @@ impl Connection {
                 let pad = last
                     .filter(|_| keyed[0])
                     .map(|i| (DATAGRAM_MIN.saturating_sub(at), Level::ALL[i]));
-                let send = SendAt {
-                    now,
-                    mark,
-                    admitted: false,
-                };
                 // The frame goes in one datagram with each level, or it waits: for the credit of
                 // that datagram, and at most to the deadline.
                 let Ok(Some(len)) = self.packet_out(level, &mut out[at..room], pad, Some(close), send) else {
@@ -306,7 +293,7 @@ impl Connection {
         }
         let path = &mut self.paths.active;
         path.charge(len as u64);
-        (len > 0).then_some(Transmission::one(len, mark, path.addresses))
+        (len > 0).then_some(Transmission::one(len, send.mark, path.addresses))
     }
 
     /// The number of the next packet of `level`, and the bytes of its encoding.
@@ -327,6 +314,15 @@ impl Connection {
                 number_len
             },
         ))
+    }
+
+    /// The keys of `level`, of this end and of the peer, when the level has them.
+    pub(super) fn keys(&self, level: Level) -> Option<(&DirectionalKeys, &DirectionalKeys)> {
+        let space = &self.spaces[level as usize];
+        match level {
+            Level::Data => self.one_rtt.as_ref().map(|keys| (&keys.local, &keys.remote)),
+            _ => space.keys.as_ref().map(|keys| (&keys.local, &keys.remote)),
+        }
     }
 
     /// The packets that the keys of `level` sealed, and the most that they seal: for 1-RTT keys
@@ -354,14 +350,9 @@ impl Connection {
                 Error::new(Kind::Overload, "the QUIC packet key sealed each packet of its limit"),
             ));
         }
-        let keys = match level {
-            Level::Data => self.one_rtt.as_ref().map(|keys| &keys.local),
-            _ => self.spaces[level as usize].keys.as_ref().map(|keys| &keys.local),
-        };
-        let keys = keys.ok_or(Failure::local(Error::new(
-            Kind::Unsupported,
-            "a QUIC level has no keys for its packet",
-        )))?;
+        let (keys, _) = self
+            .keys(level)
+            .ok_or(Error::new(Kind::Unsupported, "a QUIC level has no keys for its packet"))?;
         let len = builder.seal(keys).map_err(|_| {
             Failure::local(Error::new(
                 Kind::Unsupported,
@@ -494,7 +485,7 @@ impl Connection {
         }
         let (path, dcid) = (probe.path, probe.remote_cid);
         // A probe of a path goes no more often than an Initial packet (RFC 9000, section 8.2.1).
-        let next = after(send.now, self.pto().max(PTO_INITIAL)).map_err(Failure::local)?;
+        let next = after(send.now, self.pto().max(PTO_INITIAL))?;
         let active = &self.paths.active;
         let validated = matches!(self.end, End::Client { .. })
             || (path.peer == active.addresses.peer && active.amplification_credit.is_none());

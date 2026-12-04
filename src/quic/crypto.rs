@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use rstypes::capacity::{Budget, Credit};
 use rustls::TlsInputBuffer;
 
-use super::ErrorCode;
+use super::reassembly::Refused;
 
 /// The CRYPTO bytes that one level buffers past the first byte that rustls did not consume: the
 /// largest handshake message that rustls reads, 2^16 - 1 bytes, with its 4-byte header. So no
@@ -25,22 +25,6 @@ pub const CRYPTO_BUFFER_BYTES_MAX: usize = 4 + 0xffff;
 const RANGES_MAX: usize = 64;
 /// The smallest growth of a receive buffer.
 const GROWTH_MIN: usize = 4096;
-
-/// Why CRYPTO data refused: the connection closes with `code`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Refused {
-    /// The data passed the bound, or its pieces passed [`RANGES_MAX`]: `CRYPTO_BUFFER_EXCEEDED`.
-    Bound,
-    /// The budget refused the memory: `CRYPTO_BUFFER_EXCEEDED` too, because this end cannot
-    /// buffer the data.
-    Budget,
-}
-
-impl Refused {
-    pub(super) const fn code(self) -> ErrorCode {
-        ErrorCode::CRYPTO_BUFFER_EXCEEDED
-    }
-}
 
 /// The received CRYPTO bytes of one level.
 #[derive(Debug)]
@@ -101,10 +85,8 @@ impl Receive {
         }
         let needed = usize::try_from(end - self.base).map_err(|_| Refused::Bound)?;
         if needed > self.bytes.capacity() {
-            let target = needed
-                .max(self.bytes.capacity().saturating_mul(2))
-                .clamp(GROWTH_MIN, CRYPTO_BUFFER_BYTES_MAX)
-                .max(needed);
+            let doubled = self.bytes.capacity().saturating_mul(2);
+            let target = doubled.clamp(GROWTH_MIN, CRYPTO_BUFFER_BYTES_MAX).max(needed);
             let growth = target - self.bytes.capacity();
             self.credit.charge(growth as u64).map_err(|_| Refused::Budget)?;
             if self.bytes.try_reserve_exact(target - self.bytes.len()).is_err() {

@@ -281,8 +281,8 @@ pub fn initial_keys(dcid: &ConnectionId, side: Side) -> Keys {
 /// Why a packet did not open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// The packet has no room for the sample of its header protection, or carries no frames:
-    /// discard it.
+    /// The packet has no room for the sample of its header protection, or its type carries no
+    /// frames, such as a Retry: discard it.
     Short,
     /// The packet key refused the packet: discard it (RFC 9001, section 5.5). The peer, or anyone
     /// on the path, can send such a packet, so it does not end the connection.
@@ -701,8 +701,7 @@ impl<'a> Builder<'a> {
             writer.u8(LONG | FIXED | (kind << 4) | low)?;
             writer.u32(Version::V1.0)?;
             for id in [dcid, scid] {
-                writer.u8(u8::try_from(id.as_bytes().len()).ok()?)?;
-                writer.bytes(id.as_bytes())?;
+                writer.prefixed(id.as_bytes())?;
             }
             Some(())
         };
@@ -846,8 +845,7 @@ pub fn retry(
         writer.u8(LONG | FIXED | (3 << 4) | (unused[0] & 0x0f))?;
         writer.u32(Version::V1.0)?;
         for id in [dcid, scid] {
-            writer.u8(u8::try_from(id.as_bytes().len()).ok()?)?;
-            writer.bytes(id.as_bytes())?;
+            writer.prefixed(id.as_bytes())?;
         }
         writer.bytes(token)
     })();
@@ -892,8 +890,7 @@ pub fn negotiation(
         writer.u32(Version::NEGOTIATION.0)?;
         // The connection IDs of the packet, each in the place of the other.
         for id in [&packet[scid.clone()], &packet[dcid.clone()]] {
-            writer.u8(u8::try_from(id.len()).ok()?)?;
-            writer.bytes(id)?;
+            writer.prefixed(id)?;
         }
         writer.u32(Version::V1.0)?;
         writer.u32(reserved)
