@@ -222,7 +222,7 @@ mod uring {
     use std::sync::mpsc;
     use std::thread;
 
-    use rsasync::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
+    use rsasync::buffer::{Backing, Buffer as _, Lease, LocalPool, WriteLoan};
     use rsasync::capacity::Budget;
     use rsasync::driver::{Backend, Config, Driver, TcpListener, TcpOptions, TcpStream};
 
@@ -253,11 +253,12 @@ mod uring {
         drive(driver, bind).unwrap().unwrap()
     }
 
-    /// A pool of `slots` buffers of one head each, charged to a budget of its own.
-    fn pool(slots: u32) -> Pool {
+    /// A pool of this thread with `slots` buffers of one head each, charged to a budget of its
+    /// own. The driver takes a pool of its thread (rsasync R331).
+    fn pool(slots: u32) -> LocalPool {
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
         let slot = Layout::from_size_align(LIMITS.head_bytes, 4096).unwrap();
-        Pool::new(&budget, NonZeroU32::new(slots).unwrap(), slot).unwrap()
+        LocalPool::new(&budget, NonZeroU32::new(slots).unwrap(), slot).unwrap()
     }
 
     /// Sends all of `lease`. After a partial send, it sends a view of the rest, with no copy.
