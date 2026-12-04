@@ -139,15 +139,21 @@ const TOKIO_CLOSURE: &[&str] = &[
 /// user.
 const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rssocket"];
 
-/// The packages with code only on Linux: the listener group of the rsasync binding (N130), and the
-/// segmentation offload of the datagram path, which the Tokio binding builds with its datagram
-/// tests (N311). On another host, `check` also lints and documents them for [`LINUX_TARGET`].
-/// `rsnetwork` itself is not in the list: a dependency of its benchmarks builds C.
-const LINUX_PACKAGES: &[&str] = &["rsnetwork-rsasync", "rsnetwork-tokio"];
+/// The packages with code only on Linux: the io_uring proof of the core (`tests/cross_boundary.rs`),
+/// the listener group of the rsasync binding (N130), and the segmentation offload of the datagram
+/// path, which the Tokio binding builds with its datagram tests (N311). On another host, `check`
+/// also lints and documents them for [`LINUX_TARGET`].
+const LINUX_PACKAGES: &[&str] = &["rsnetwork", "rsnetwork-rsasync", "rsnetwork-tokio"];
 
 /// The Linux target of `check` on another host. `rust-toolchain.toml` installs it. A Linux test run
 /// on the Mac uses it in the Docker VM (`.cargo/linux-runner.sh`).
 const LINUX_TARGET: &str = "aarch64-unknown-linux-musl";
+
+/// The C compiler and the archiver of [`LINUX_TARGET`] in the lint and the rustdoc of `check` on
+/// another host: `true` stands for both. A test dependency of the core builds one C file
+/// (`alloca`, through Criterion), and this host has no C compiler for Linux. A lint and a rustdoc
+/// link nothing, so they need no object of that file.
+const LINUX_C_TOOLS: [&str; 2] = ["CC_aarch64_unknown_linux_musl", "AR_aarch64_unknown_linux_musl"];
 
 /// Environment variables that change compilation without notice. Each command
 /// removes them, so only the checked-in configuration applies. Each variable
@@ -374,6 +380,7 @@ impl Repo {
                 for package in LINUX_PACKAGES {
                     command.args(["--package", package]);
                 }
+                command.envs(LINUX_C_TOOLS.map(|tool| (tool, "true")));
                 step(
                     &format!("{name} {LINUX_TARGET}"),
                     command.args(["--locked", "--all-features", "--target", LINUX_TARGET, "--quiet"]),
