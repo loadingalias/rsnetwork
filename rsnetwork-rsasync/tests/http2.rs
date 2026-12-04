@@ -330,7 +330,9 @@ each_mode! {
     fn on_a_shared_connection_a_write_that_waits_for_its_chunk_returns_in_a_task_that_does_not_drive() {
         // The regions of the body are more than the kernel and the connection take while the peer
         // reads nothing, so a write waits for the chunk before it. Each region is one small frame.
-        const REGIONS: usize = 4096;
+        // Linux takes up to 4 MiB in the send buffer of a socket (`tcp_wmem`), so the body has
+        // 16 MiB.
+        const REGIONS: usize = 16 * 1024;
         const SIZE: usize = 1024;
         const PREFACE: usize = 24;
         // The peer gives each stream and the connection the largest window, so only the send
@@ -352,10 +354,13 @@ each_mode! {
             resume.recv_timeout(PATIENCE).unwrap();
             let (mut bytes, mut chunk) = (Vec::new(), vec![0; 256 * 1024]);
             loop {
-                let body = bodies(bytes.get(PREFACE..).unwrap_or_default()).pop();
-                if body.as_ref().is_some_and(|body| body.len() == REGIONS * SIZE) {
-                    all.raise();
-                    return body;
+                // A complete body has at least its regions, so a shorter read needs no parse.
+                if bytes.len() >= PREFACE + REGIONS * SIZE {
+                    let body = bodies(&bytes[PREFACE..]).pop();
+                    if body.as_ref().is_some_and(|body| body.len() == REGIONS * SIZE) {
+                        all.raise();
+                        return body;
+                    }
                 }
                 let count = socket.read(&mut chunk).unwrap();
                 assert!(count > 0, "the stream ended after {} bytes", bytes.len());
