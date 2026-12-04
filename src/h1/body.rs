@@ -145,25 +145,28 @@ impl BodyReader {
                 _ => Read::Wait,
             });
         };
-        let region = front.region.clone();
+        let region = &front.region;
         let available = region.initialized();
         match &mut self.state {
             State::Length(left) => {
                 let len = usize::try_from(*left).map_or(available, |left| left.min(available));
                 *left -= len as u64;
                 work.add(len, 0);
-                self.take(inbound, &region, 0, len)
+                let data = region.view(0..len);
+                self.take(inbound, data, len)
             }
             State::Close => {
                 work.add(available, 0);
-                self.take(inbound, &region, 0, available)
+                let data = region.view(0..available);
+                self.take(inbound, data, available)
             }
             State::Chunked(decoder) => match decoder.decode(region.bytes())? {
                 // The trailer section continues in the next region.
                 ChunkStep::More => self.trailers(inbound, budget),
                 ChunkStep::Data { framing, data } => {
                     work.add(framing + data, usize::from(data > 0));
-                    self.take(inbound, &region, framing, data)
+                    let view = region.view(framing..framing + data);
+                    self.take(inbound, view, framing + data)
                 }
                 ChunkStep::End { len, trailers } => {
                     let lines = (!trailers.is_empty())
@@ -209,13 +212,12 @@ impl BodyReader {
         })
     }
 
-    /// Consumes `framing` bytes and then `len` body bytes of `region`, the front region of
-    /// `inbound`, and gives the body bytes. A drain charges them to its limit instead.
-    fn take(&mut self, inbound: &mut Inbound, region: &Lease, framing: usize, len: usize) -> Result<Read, ParseError> {
-        let data = region
-            .view(framing..framing + len)
-            .filter(|data| data.initialized() > 0);
-        inbound.consume(framing + len).map_err(|_| ParseError::Framing)?;
+    /// Consumes `consumed` bytes of `inbound`, which end with `data`, a view of the body bytes of
+    /// its front region, and gives the body bytes. A drain charges them to its limit instead.
+    fn take(&mut self, inbound: &mut Inbound, data: Option<Lease>, consumed: usize) -> Result<Read, ParseError> {
+        let data = data.filter(|data| data.initialized() > 0);
+        let len = data.as_ref().map_or(0, |data| data.initialized());
+        inbound.consume(consumed).map_err(|_| ParseError::Framing)?;
         if let Some(drain) = &mut self.drain {
             match drain.checked_sub(len as u64) {
                 Some(left) => *drain = left,

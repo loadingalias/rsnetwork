@@ -10,7 +10,7 @@ use super::table::{Dynamic, STATIC};
 use super::{Block, DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
 use crate::hpack;
-use crate::hpack::decoder::{Buffer, Part, QPACK_TEXTS, Representation, string};
+use crate::hpack::decoder::{Part, QPACK_TEXTS, Representation, string};
 use crate::hpack::huffman::{Output, Partial, Refused};
 use crate::hpack::integer;
 use crate::hpack::table::{OVERHEAD, Table};
@@ -110,13 +110,12 @@ impl Decoder {
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the decoder"))?;
         let unavailable = Error::new(Kind::Overload, "the memory for the decoder is not available");
-        let table = Dynamic::new(limits.table_bytes).ok_or(unavailable)?;
         let mut blocked = Vec::new();
         blocked
             .try_reserve_exact(limits.blocked_streams)
             .map_err(|_| unavailable)?;
         Ok(Self {
-            table,
+            table: Dynamic::new(limits.table_bytes),
             limits,
             known: 0,
             blocked,
@@ -180,6 +179,8 @@ impl Decoder {
     /// Reads one step of an instruction from `rest`, and adds its work to `work`.
     fn step(&mut self, rest: &mut &[u8], work: &mut usize) -> Result<(), StreamError> {
         let before = rest.len();
+        // The room for the name and the value of an entry in the capacity.
+        let room = self.table.ring.max().checked_sub(OVERHEAD);
         let reader = &mut self.reader;
         match reader.step {
             Step::Start => {
@@ -196,8 +197,6 @@ impl Decoder {
                 };
                 reader.staged = 0;
                 let ring = &mut self.table.ring;
-                // The room for the name and the value of an entry in the capacity.
-                let room = ring.max().checked_sub(OVERHEAD);
                 match first {
                     0x80.. => {
                         // Insert with Name Reference (RFC 9204, section 4.3.2).
@@ -269,12 +268,7 @@ impl Decoder {
                     .min((self.limits.work.saturating_sub(*work) / 3).max(1));
                 let (piece, after) = rest.split_at(take);
                 *rest = after;
-                let room = self
-                    .table
-                    .ring
-                    .max()
-                    .checked_sub(OVERHEAD)
-                    .ok_or(StreamError::Encoder)?;
+                let room = room.ok_or(StreamError::Encoder)?;
                 let start = reader.staged;
                 if huffman {
                     // The decode gives the ring only checked bytes, at most to `room`, and it
@@ -439,17 +433,8 @@ impl Decoder {
 
     /// Decodes the lines of a section after its prefix into `lines`.
     fn lines(&self, mut rest: &[u8], required: u64, base: u64, lines: &mut hpack::Lines) -> Result<(), DecodeError> {
-        let mut buffer = Buffer {
-            out: &mut lines.out,
-            len: 0,
-            lines: &mut lines.spans,
-            list: 0,
-            list_bytes: self.limits.list_bytes,
-            work: 0,
-            // A section copies at most `room` bytes, so its work needs no other limit.
-            limit: usize::MAX,
-        };
-        buffer.lines.clear();
+        // A section copies at most `room` bytes, so its work needs no other limit.
+        let mut buffer = lines.buffer(self.limits.list_bytes, usize::MAX);
         let mut too_large = false;
         // One more than the largest absolute index of a reference.
         let mut needed = 0;

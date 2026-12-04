@@ -364,6 +364,7 @@ impl ResponseFields {
         })
     }
 }
+
 /// Checks the trailer section `block` (RFC 9113, section 8.1), which has no pseudo-header field,
 /// and copies its fields into a region charged to `budget`, as `name: value` and CR LF.
 pub(crate) fn trailers(block: Block<'_>, budget: &Budget) -> Result<Lease, Refusal> {
@@ -418,7 +419,6 @@ impl Out {
     }
 }
 
-/// Charges the bytes and the reference-counted owner of the lease.
 /// Refuses each field of `fields` that a sender of HTTP/2 must not send (RFC 9113, section
 /// 8.2.2), and each field that the connection writes itself: `host`, which the authority gives,
 /// and `content-length`, which the length gives.

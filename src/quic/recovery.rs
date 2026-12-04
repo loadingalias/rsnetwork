@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use rstypes::capacity::{Budget, Credit};
 use rstypes::time::Instant;
 
-use super::congestion::{CongestionControl, Controller};
+use super::congestion::{CongestionControl, Controller, initial_window};
 use super::connection::DATAGRAM_MIN;
 use super::frame::{Ack, EcnCounts, Frame};
 use super::packet::{BuildError, Builder};
@@ -212,8 +212,7 @@ impl PathState {
         let allowance = if self.minimum.is_some() {
             1_000_000
         } else {
-            let initial = (10 * self.controller.datagram).min((2 * self.controller.datagram).max(14_720));
-            self.interval_ns(initial.saturating_sub(bytes))
+            self.interval_ns(initial_window(self.controller.datagram).saturating_sub(bytes))
         };
         let wait = self.departure.saturating_sub(now.as_nanos());
         if wait <= allowance || self.smoothed.is_zero() {
@@ -864,7 +863,6 @@ pub(super) struct Acked {
 pub(super) struct History {
     first: usize,
     last: usize,
-    pub(super) bytes: u64,
     elicitors: usize,
     last_sent: Option<Instant>,
     pub(super) largest: Option<u64>,
@@ -912,7 +910,6 @@ impl History {
         Self {
             first: NONE,
             last: NONE,
-            bytes: 0,
             elicitors: 0,
             last_sent: None,
             largest: None,
@@ -956,7 +953,6 @@ impl History {
             last.path_next = at;
         }
         store.last = at;
-        self.bytes += bytes;
         if eliciting {
             self.elicitors += 1;
             self.last_sent = Some(time);
@@ -1069,7 +1065,6 @@ impl History {
             &mut store.tail
         };
         *after = gap.join(middle).join(*after);
-        self.bytes -= packet.bytes;
         self.elicitors -= usize::from(packet.eliciting);
         if sender == path.id {
             path.flight -= packet.bytes;

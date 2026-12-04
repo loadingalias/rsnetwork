@@ -393,7 +393,7 @@ pub(crate) enum Refused {
     Memory,
 }
 
-/// Where a decode puts its bytes: a `Vec`, or the ring of a table.
+/// Where a decode puts its bytes: a slice, or the ring of a table.
 pub(crate) trait Output {
     /// The bytes that the output holds.
     fn filled(&self) -> usize;
@@ -527,7 +527,7 @@ impl Partial {
 
     /// Checks the end of the string: the bits after the last code are the padding, at most 7
     /// bits, all of them one (RFC 7541, section 5.2).
-    pub(crate) fn finish(self) -> Result<(), Invalid> {
+    fn finish(self) -> Result<(), Invalid> {
         if self.bits < 8 && self.acc.leading_ones() as usize >= self.bits {
             Ok(())
         } else {

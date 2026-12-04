@@ -255,11 +255,7 @@ struct Stash {
 impl Stash {
     /// The first byte of the next integer: the first byte of the stash, or of `rest`.
     fn first(&self, rest: &[u8]) -> Option<u8> {
-        if self.len > 0 {
-            Some(self.bytes[0])
-        } else {
-            rest.first().copied()
-        }
+        self.bytes[..self.len].first().or_else(|| rest.first()).copied()
     }
 
     /// Moves the bytes of the next integer from `rest` to the stash until the integer is

@@ -10,8 +10,7 @@ use core::alloc::Layout;
 use core::cell::RefCell;
 use core::mem::MaybeUninit;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use core::time::Duration;
+use core::num::{NonZeroU32, NonZeroUsize};
 use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
@@ -19,19 +18,23 @@ use std::sync::Arc;
 
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Inbound, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, Limits as HeadLimits};
 use rsnetwork::host::{Connection, Io as _, Next, Socket, Tcp};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer,
-    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
+    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Tls,
 };
 
 mod counting;
 
 use counting::allocations;
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::At;
+use fixtures::budget;
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -78,22 +81,8 @@ static ANSWER: [u8; 160] = [b'a'; 160];
 /// The bytes that each direction of the in-memory transport holds at most.
 const WIRE: usize = 1 << 20;
 
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
 fn now() -> Instant {
     Instant::new(ClockDomain::new(1, Suspend::Pauses), 0)
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
 }
 
 /// One end of an in-memory stream transport, as a nonblocking socket. Each direction has its

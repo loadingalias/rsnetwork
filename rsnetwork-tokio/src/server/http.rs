@@ -61,18 +61,9 @@ impl Server {
             async move {
                 let response = result?.await?;
                 exchange.accept_held(&held).await?;
-                exchange.respond_http(&adapter, response).await
+                adapter.respond(&mut exchange, response).await
             }
         })
-    }
-}
-
-impl Exchange {
-    /// Sends the converted head and drives the response body until its terminal outcome, as
-    /// [`Adapter::respond`] does. A failed body cancels the exchange. Only a complete body can send
-    /// the end of the response.
-    pub async fn respond_http<B: Body>(mut self, adapter: &Adapter, response: Response<B>) -> Result<(), Error> {
-        adapter.respond(&mut self, response).await
     }
 }
 

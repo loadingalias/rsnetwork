@@ -3,7 +3,7 @@
 #![cfg(feature = "os-entropy")]
 
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use std::sync::Arc;
 mod endpoint;
 
 use rsnetwork::buffer::Backing;
-use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Error, Kind, Progress};
 use rsnetwork::quic::frame::Frame;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, Outgoing, Side};
@@ -20,10 +19,14 @@ use rsnetwork::quic::params::{Migration, ParameterError, Parameters, PreferredAd
 use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCode, Limits, Path, PeerClose};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    Authentication, CertificateDer, ClassicalSelection, ClientConfig, ClientOptions, Entropy, ExportError, Group,
-    Handshake, Identity, KeyExchangeProfile, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
-    ServerOptions, TimeProvider, UnixTime,
+    Authentication, ClassicalSelection, ClientConfig, ClientOptions, Entropy, ExportError, Group, Handshake, Identity,
+    KeyExchangeProfile, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions,
 };
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::budget;
+use fixtures::{At, certificate};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const OTHER_CA: &[u8] = include_bytes!("tls/other-ca.der");
@@ -43,24 +46,6 @@ type Chain = &'static [&'static [u8]];
 const VALID: u64 = 1_798_761_600;
 const ALPN: &[u8] = b"h3";
 const SESSIONS: Resumption = Resumption::Process(NonZeroUsize::new(8).unwrap());
-
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
-}
 
 /// The instant `ms` milliseconds after the start of the clock of each test.
 fn at(ms: u64) -> Instant {

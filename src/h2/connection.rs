@@ -17,7 +17,9 @@ use super::frame::{
 };
 use super::stream::{self, Drain, Flow, INITIAL_WINDOW, Section, Streams};
 use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
-use crate::drive::{Blocked, Error, Inbound, Kind as ErrorKind, Outbound, Progress, Turn, TurnLimits, Work, storage};
+use crate::drive::{
+    Blocked, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Turn, TurnLimits, Work, storage,
+};
 use crate::hpack::{self, Block, DecodeError, Decoder, Encoder, FieldLine, Lines};
 use crate::priority::Priority;
 
@@ -413,7 +415,7 @@ impl Connection {
         if local.initial_window_size > MAX_STREAM {
             return misuse("SETTINGS_INITIAL_WINDOW_SIZE is past 2^31 - 1");
         }
-        if !(frame::MIN_FRAME_SIZE..=(1 << 24) - 1).contains(&local.max_frame_size) {
+        if !(frame::MIN_FRAME_SIZE..=frame::MAX_LENGTH).contains(&local.max_frame_size) {
             return misuse("SETTINGS_MAX_FRAME_SIZE is outside 2^14 to 2^24 - 1");
         }
         if !(INITIAL_WINDOW..=MAX_STREAM).contains(&limits.connection_window) {
@@ -611,13 +613,8 @@ impl Connection {
             self.rest = None;
             return;
         };
-        match self.rest.map(|rest| rest.is_reached(now)) {
-            None => self.rest = now.checked_add(hpack::REST_DELAY).ok().map(Deadline::at),
-            Some(Ok(false)) => {}
-            Some(_) => {
-                self.encoder.rest();
-                self.rest = None;
-            }
+        if hpack::rest_due(&mut self.rest, now) {
+            self.encoder.rest();
         }
     }
 
@@ -661,7 +658,7 @@ impl Connection {
             return Err(Error::new(ErrorKind::Misuse, "the connection ended"));
         }
         if !self.streams.is_open(stream) {
-            return Err(Error::new(ErrorKind::Misuse, "the stream is not open"));
+            return Err(NOT_OPEN);
         }
         if self.preface && self.peer_priorities != Some(true) {
             return Ok(());
@@ -897,7 +894,7 @@ impl Connection {
     fn reset_stream(&mut self, outbound: &mut Outbound, stream: u32, code: ErrorCode) -> Result<(), Error> {
         self.writable(outbound)?;
         if !self.streams.is_open(stream) {
-            return Err(Error::new(ErrorKind::Misuse, "the stream is not open"));
+            return Err(NOT_OPEN);
         }
         if outbound.free() == 0 {
             return Err(full());

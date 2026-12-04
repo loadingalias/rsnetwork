@@ -312,8 +312,6 @@ pub struct ClientConfig {
     pub(crate) own: Arc<Owns>,
     /// The store of the sessions, or `None` when they do not resume.
     pub(crate) store: Option<Arc<ClientStore>>,
-    /// The number of ALPN names that the configuration offers.
-    pub(crate) protocols: usize,
 }
 
 impl ClientConfig {
@@ -366,7 +364,6 @@ impl ClientConfig {
             cost: Cost::client(options.protocols, identity),
             own: Arc::new(Owns::new(own)),
             store,
-            protocols: options.protocols.len(),
         })
     }
 
@@ -508,7 +505,7 @@ fn roots(roots: &[CertificateDer<'_>]) -> Result<Arc<RootCertStore>, Error> {
     let mut store = RootCertStore::empty();
     for root in roots {
         store
-            .add(root.clone().into_owned())
+            .add(CertificateDer::from(root.as_ref()))
             .map_err(|_| Error::new(Kind::Misuse, "a trust root is not a valid certificate"))?;
     }
     Ok(Arc::new(store))

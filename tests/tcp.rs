@@ -30,10 +30,14 @@ use rsnetwork::message::{self, ResponseHead, Version};
 use rsnetwork::server::{self, Cleartext, Delivery, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Copies, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer,
-    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
+    ClientConfig, ClientOptions, Copies, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, RECORD_BYTES_MAX,
+    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::certificate;
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const IDENTITY: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -203,10 +207,6 @@ fn sockets() -> (TcpStream, TcpStream) {
     let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (far, _) = listener.accept().unwrap();
     (near, far)
-}
-
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
 }
 
 fn server_config(protocols: &[&[u8]]) -> ServerConfig {

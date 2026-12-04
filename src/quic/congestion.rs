@@ -29,11 +29,16 @@ enum Growth {
     Cubic(Cubic),
 }
 
+/// The initial congestion window for datagrams of `datagram` bytes (RFC 9002, section 7.2).
+pub(super) fn initial_window(datagram: u64) -> u64 {
+    (10 * datagram).min((2 * datagram).max(14_720))
+}
+
 impl Controller {
     pub(super) fn new(datagram: u64, algorithm: CongestionControl) -> Self {
         Self {
             datagram,
-            window: (10 * datagram).min((2 * datagram).max(14_720)),
+            window: initial_window(datagram),
             threshold: u64::MAX,
             recovery: None,
             growth: match algorithm {

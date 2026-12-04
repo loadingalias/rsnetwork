@@ -301,7 +301,6 @@ struct Lookup {
     addresses: Vec<IpAddr>,
     https: Option<Https>,
     expires: Option<Instant>,
-    failure: Option<Error>,
     _charge: Permit,
 }
 
@@ -526,16 +525,9 @@ impl Resolver {
             .iter()
             .position(Option::is_none)
             .ok_or(Error::new(Kind::Overload, "each DNS lookup slot is in use"))?;
-        let addresses_bytes = u64::try_from(self.limits.addresses.get() * size_of::<IpAddr>())
-            .map_err(|_| Error::new(Kind::Overload, "the address bound is too large"))?;
-        let charge = self
-            .budget
-            .reserve(addresses_bytes)
-            .map_err(|_| Error::new(Kind::Overload, "the budget refused the DNS lookup"))?;
-        let mut addresses = Vec::new();
-        addresses
-            .try_reserve_exact(self.limits.addresses.get())
-            .map_err(|_| Error::new(Kind::Overload, "the memory for the DNS lookup is not available"))?;
+        let (addresses, charge) = crate::drive::storage(self.limits.addresses.get(), &self.budget).ok_or(
+            Error::new(Kind::Overload, "the budget or the memory refused the DNS lookup"),
+        )?;
         let mut lookup = Lookup {
             generation: self.generation,
             deadline,
@@ -545,7 +537,6 @@ impl Resolver {
             addresses,
             https: None,
             expires: None,
-            failure: None,
             _charge: charge,
         };
         let asked = match records {
@@ -592,13 +583,11 @@ impl Resolver {
         Ok(id)
     }
 
-    /// Ends `lookup` early: it gives [`Action::Done`] with [`Kind::Cancelled`] after its sockets
-    /// close. A lookup that ended already changes nothing.
+    /// Ends `lookup` early. After its sockets close, it gives [`Action::Done`] with what its
+    /// questions found, or with [`Kind::Cancelled`] when they found nothing. A lookup that ended
+    /// already changes nothing.
     pub fn cancel(&mut self, lookup: LookupId) {
-        if let Some(found) = self.find(lookup) {
-            found
-                .failure
-                .get_or_insert(Error::new(Kind::Cancelled, "the DNS lookup was cancelled"));
+        if let Some(found) = find(&mut self.lookups, lookup) {
             for question in found.questions.iter_mut().flatten() {
                 if !question.finished() {
                     question.state = State::Failed(Error::new(Kind::Cancelled, "the DNS lookup was cancelled"));
@@ -841,10 +830,6 @@ impl Resolver {
             let failure = Error::new(Kind::Unsupported, "the TCP exchange with the DNS server failed");
             retry(question, servers, limits.attempts, entropy, failure);
         }
-    }
-
-    fn find(&mut self, id: LookupId) -> Option<&mut Lookup> {
-        find(&mut self.lookups, id)
     }
 
     /// Takes `message`, the answer to question `index` of `lookup`, with its `bytes`.

@@ -1,5 +1,8 @@
 //! The live packet bound applies even when one old packet remains in the store. Each path takes
 //! only the feedback of its own packets (RFC 9000, section 9.4).
+//!
+//! `kernels` holds the Criterion kernels that `benches/kernels/run.py` runs. They use the helpers
+//! of this module.
 
 use core::num::NonZeroU64;
 
@@ -259,7 +262,7 @@ fn one_old_packet_and_a_million_number_span_fit_the_live_entry_budget() {
         history.remove(&mut path, history.first, Settlement::Delivered).number,
         0
     );
-    assert_eq!(history.bytes, 0);
+    assert_eq!(path.active.flight, 0);
     drop(path);
     assert_eq!(budget.available(), 1024);
 }

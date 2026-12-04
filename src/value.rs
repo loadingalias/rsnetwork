@@ -230,10 +230,9 @@ impl fmt::Debug for TargetForm<'_> {
 
 /// Splits `bytes` at its first `?` into the path and the query.
 fn split_query(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    match bytes.split_once(|&byte| byte == b'?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (bytes, None),
-    }
+    bytes
+        .split_once(|&byte| byte == b'?')
+        .map_or((bytes, None), |(path, query)| (path, Some(query)))
 }
 
 /// The first `?` starts the query. Later `?` bytes are query data (RFC 3986, sections 3.3 and 3.4).
@@ -558,7 +557,7 @@ pub(crate) fn byte_position(bytes: &[u8], matches: impl Fn(u8) -> bool) -> usize
 }
 
 /// Whether `bytes` is a token: one or more of the characters of RFC 9110, section 5.6.2.
-pub(crate) fn is_token(bytes: &[u8]) -> bool {
+fn is_token(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(|&byte| is_tchar(byte))
 }
 

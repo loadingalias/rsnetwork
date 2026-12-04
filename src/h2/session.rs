@@ -10,7 +10,7 @@ use super::connection::{Connection, Event};
 use super::frame::ErrorCode;
 use super::message::{self, Answer, Refusal, Request};
 use super::{Limits, Role};
-use crate::body::{Consumer, Outcome};
+use crate::body::{Consumer, Outcome, Trailers};
 use crate::drive::{Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits};
 use crate::hpack::Lines;
 
@@ -202,7 +202,56 @@ pub(crate) struct Inflow {
     credited: u64,
 }
 
+/// Why a received part ends its stream: reset it.
+pub(crate) enum Breach {
+    /// The body is not of its declared length.
+    Malformed,
+    /// The body is longer than the body limit of this end.
+    TooLarge,
+    /// The budget refused the copy of a part.
+    Capacity,
+}
+
 impl Inflow {
+    /// Takes `data`, the next bytes of a body of `declared` bytes and at most `limit` bytes, and
+    /// the end of the body when `end_stream`. Discards a part that breaks a length.
+    pub(crate) fn receive(
+        &mut self,
+        data: Lease,
+        end_stream: bool,
+        declared: Option<u64>,
+        limit: u64,
+        budget: &Budget,
+    ) -> Result<(), Breach> {
+        let total = self.received.saturating_add(data.initialized() as u64);
+        if declared.is_some_and(|declared| total > declared) {
+            self.discard(data);
+            return Err(Breach::Malformed);
+        }
+        if total > limit {
+            self.discard(data);
+            return Err(Breach::TooLarge);
+        }
+        self.data(data, budget).map_err(|_| Breach::Capacity)?;
+        if end_stream {
+            if declared.is_some_and(|declared| declared != total) {
+                return Err(Breach::Malformed);
+            }
+            self.end(Outcome::Complete(None));
+        }
+        Ok(())
+    }
+
+    /// Takes the trailer section, which ends a body of `declared` bytes.
+    pub(crate) fn trailers(&mut self, trailers: Result<Lease, Refusal>, declared: Option<u64>) -> Result<(), Refusal> {
+        let lines = trailers?;
+        if declared.is_some_and(|declared| declared != self.received) {
+            return Err(Refusal::Malformed);
+        }
+        self.end(Outcome::Complete(Some(Trailers { lines })));
+        Ok(())
+    }
+
     /// Takes `data`, the next bytes of the body. Refuses with [`Kind::Overload`] when the budget
     /// cannot pay for the copy of a part that has no view: reset the stream.
     pub(crate) fn data(&mut self, data: Lease, budget: &Budget) -> Result<(), Error> {
@@ -254,11 +303,6 @@ impl Inflow {
     pub(crate) fn end(&mut self, outcome: Outcome) {
         self.outcome.get_or_insert(outcome);
         self.feed();
-    }
-
-    /// The bytes that the peer sent.
-    pub(crate) fn received(&self) -> u64 {
-        self.received
     }
 
     /// Whether the end of the body came, also if bytes still wait for a read.

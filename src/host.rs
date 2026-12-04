@@ -84,6 +84,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+
 use rstypes::buffer::{Backing, Lease, Pool};
 
 use crate::drive::{
@@ -113,6 +116,27 @@ pub use pools::{Pools, SlotWait};
 pub use resolver::{Blocking, Lookup};
 #[cfg(feature = "tcp")]
 pub use tcp::{Next, Socket, Tcp};
+
+/// The first `limit` addresses of `source`, in its order: for the operating system resolver,
+/// `(host, port)`. Refuses with [`std::io::ErrorKind::OutOfMemory`] when the memory for them is not
+/// available. A host runs it on its blocking service.
+pub fn addresses(source: impl std::net::ToSocketAddrs, limit: NonZeroUsize) -> std::io::Result<Vec<SocketAddr>> {
+    let addresses = source.to_socket_addrs()?.take(limit.get());
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(addresses.size_hint().0)
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    for address in addresses {
+        if result.len() == result.capacity() {
+            let grow = result.len().max(1).min(limit.get() - result.len());
+            result
+                .try_reserve_exact(grow)
+                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        }
+        result.push(address);
+    }
+    Ok(result)
+}
 
 /// A protocol engine that a [`Connection`] drives. The engines of this crate implement it.
 pub trait Engine: sealed::Sealed {

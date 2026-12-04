@@ -26,9 +26,13 @@ use rsnetwork::quic::packet::{Datagrams, Header, Kind as PacketKind};
 use rsnetwork::quic::{Connection, Event, Limits, Path};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Handshake, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions, TimeProvider, UnixTime,
+    ClientConfig, ClientOptions, Entropy, Handshake, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
+    TimeProvider, UnixTime,
 };
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{At, certificate};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -38,19 +42,6 @@ const MLDSA65: (&[u8], &[u8]) = (include_bytes!("tls/mldsa65.der"), include_byte
 const MLDSA87: (&[u8], &[u8]) = (include_bytes!("tls/mldsa87.der"), include_bytes!("tls/mldsa87.key.der"));
 /// 2027-01-01, inside the validity of each certificate.
 const VALID: u64 = 1_798_761_600;
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
-}
 
 fn now() -> Instant {
     Instant::new(ClockDomain::new(1, Suspend::Pauses), 0)

@@ -459,11 +459,11 @@ impl Client {
         }
         if self.join.is_none() {
             let Some(front) = inbound.front() else { return Ok(None) };
-            let region = front.region.clone();
+            let region = &front.region;
             match self.parser.parse(region.bytes(), self.method) {
                 Ok(Some(head)) => {
                     let consumed = head.consumed();
-                    let event = self.accept(head, &region)?;
+                    let event = self.accept(head, region)?;
                     inbound.consume(consumed).map_err(|_| ParseError::Malformed)?;
                     return Ok(Some(event));
                 }

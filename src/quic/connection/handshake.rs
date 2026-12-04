@@ -40,7 +40,7 @@ impl Connection {
             let tls = core::mem::replace(&mut self.tls, Tls::Failed);
             let input = &mut self.spaces[level as usize].receive;
             let config = match &mut self.end {
-                End::Server { config, parameters, .. } => Some((Arc::clone(config), parameters)),
+                End::Server { config, parameters, .. } => Some((&*config, parameters)),
                 End::Client { .. } => None,
             };
             let step = Self::step(tls, input, config, &mut self.events);
@@ -113,7 +113,7 @@ impl Connection {
     fn step<'a>(
         tls: Tls,
         input: &'a mut crypto::Receive,
-        config: Option<(Arc<rustls::ServerConfig>, &'a mut Option<Vec<u8>>)>,
+        config: Option<(&'a Arc<rustls::ServerConfig>, &'a mut Option<Vec<u8>>)>,
         events: &'a mut Vec<QuicEvent>,
     ) -> impl FnOnce() -> Result<Tls, rustls::Error> + 'a {
         move || match tls {
@@ -123,7 +123,9 @@ impl Connection {
             Tls::Server(ServerHandshake::Accepted(accepted)) => {
                 let (config, parameters) = config.expect("a server has its configuration");
                 let parameters = parameters.take().unwrap_or_default();
-                accepted.choose_config(config, parameters, events).map(Tls::Server)
+                accepted
+                    .choose_config(Arc::clone(config), parameters, events)
+                    .map(Tls::Server)
             }
             Tls::Server(ServerHandshake::VerifyClientIdentity(verify)) => verify.with_config(events).map(Tls::Server),
             Tls::ClientDone(mut connection) => {

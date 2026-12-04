@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::huffman::put;
+use super::huffman::{Case, put};
 use super::index::Static;
 
 /// The entries of the static table: index 1 is the first row. The rows are the rows of RFC 7541,
@@ -193,6 +193,11 @@ pub(crate) struct Table {
     limit: usize,
 }
 
+/// The size of an entry of `name` and `value` (RFC 7541, section 4.1).
+pub(crate) fn entry_size(name: &[u8], value: &[u8]) -> usize {
+    name.len().saturating_add(value.len()).saturating_add(OVERHEAD)
+}
+
 impl Table {
     /// The memory of a table whose maximum size can reach `limit`: its ring, and the positions of
     /// its entries. `None` when 32 bits cannot address a position, or when it does not fit in a
@@ -202,11 +207,11 @@ impl Table {
         (limit / OVERHEAD).checked_mul(size_of::<Entry>())?.checked_add(limit)
     }
 
-    /// Makes an empty table whose maximum size is `limit`, with no memory, or `None` when 32 bits
-    /// cannot address its positions. Charge [`memory`](Self::memory) first.
-    pub(crate) fn new(limit: usize) -> Option<Self> {
-        u32::try_from(limit).ok()?;
-        Some(Self {
+    /// Makes an empty table whose maximum size is `limit`, with no memory. Charge
+    /// [`memory`](Self::memory) first: it refuses a limit whose positions 32 bits cannot address.
+    pub(crate) fn new(limit: usize) -> Self {
+        assert!(u32::try_from(limit).is_ok(), "`memory` refused the limit");
+        Self {
             ring: Vec::new(),
             head: 0,
             used: 0,
@@ -214,7 +219,7 @@ impl Table {
             size: 0,
             max: limit,
             limit,
-        })
+        }
     }
 
     /// The largest maximum size.
@@ -454,18 +459,9 @@ impl Table {
 
     /// Adds an entry (RFC 7541, section 4.4). It first evicts the oldest entries until the new
     /// entry fits. An entry larger than the maximum size empties the table and is not added. Call
-    /// [`reserve`](Self::reserve) first.
-    pub(crate) fn insert(&mut self, name: &[u8], value: &[u8]) {
-        self.insert_with(name, value, false);
-    }
-
-    /// Adds an entry as [`insert`](Self::insert) does, with its name in lowercase.
-    pub(crate) fn insert_folded(&mut self, name: &[u8], value: &[u8]) {
-        self.insert_with(name, value, true);
-    }
-
-    fn insert_with(&mut self, name: &[u8], value: &[u8], fold: bool) {
-        let size = name.len().saturating_add(value.len()).saturating_add(OVERHEAD);
+    /// [`reserve`](Self::reserve) first. The name goes in `case`.
+    pub(crate) fn insert(&mut self, name: &[u8], value: &[u8], case: Case) {
+        let size = entry_size(name, value);
         while !self.entries.is_empty() && self.size + size > self.max {
             self.evict();
         }
@@ -477,8 +473,8 @@ impl Table {
             "the caller reserved the room of the entry"
         );
         let start = self.wrap(self.head + self.used);
-        self.write(name, fold);
-        self.write(value, false);
+        self.write(name, case);
+        self.write(value, Case::Same);
         self.entries.push_front(Entry {
             start: position(start),
             name: position(name.len()),
@@ -487,15 +483,15 @@ impl Table {
         self.size += size;
     }
 
-    /// Writes `bytes` after the entries, in lowercase when `fold` is true.
-    fn write(&mut self, bytes: &[u8], fold: bool) {
+    /// Writes `bytes` in `case` after the entries.
+    fn write(&mut self, bytes: &[u8], case: Case) {
         let len = self.ring.len();
         let at = self.wrap(self.head + self.used);
         let first = bytes.len().min(len - at);
         let (front, back) = bytes.split_at(first);
         put(&mut self.ring[at..at + first], front);
         put(&mut self.ring[..back.len()], back);
-        if fold {
+        if case == Case::Lower {
             self.ring[at..at + first].make_ascii_lowercase();
             self.ring[..back.len()].make_ascii_lowercase();
         }

@@ -64,7 +64,7 @@ fn has_upper(bytes: &[u8]) -> bool {
 }
 
 /// The hashes of a field line for the index of a dynamic table.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Keys {
     /// The hash of the name and the value, odd.
     field: u32,
@@ -280,7 +280,7 @@ pub(crate) struct Entries {
     field_map: Vec<u16>,
     name_map: Vec<u16>,
     /// The entry of each of the first lines of the last block.
-    predicted: Vec<Predicted>,
+    predicted: [Predicted; PREDICTED],
     /// The slot of the next entry.
     next: usize,
     /// The insertions since the maps were made.
@@ -305,7 +305,6 @@ impl Entries {
         slots
             .checked_mul(2 * size_of::<u32>() + size_of::<u8>())?
             .checked_add(room.checked_mul(2 * size_of::<u16>())?)?
-            .checked_add(PREDICTED * size_of::<Predicted>())?
             .checked_add(if slots == 0 { 0 } else { size_of::<Rule>() })
     }
 
@@ -329,7 +328,7 @@ impl Entries {
             classes: Vec::new(),
             field_map: zeros(1)?,
             name_map: zeros(1)?,
-            predicted: zeros(PREDICTED)?,
+            predicted: [Predicted::default(); PREDICTED],
             next: 0,
             puts: 0,
             rule,
@@ -551,11 +550,7 @@ impl Entries {
                 *predicted = Predicted::default();
             }
         }
-        let keys = keys.unwrap_or(Keys {
-            field: 0,
-            name: 0,
-            class: 0,
-        });
+        let keys = keys.unwrap_or_default();
         (self.fields[slot], self.names[slot], self.classes[slot]) = (keys.field, keys.name, keys.class);
         self.puts += 1;
         if self.puts >= (slots / 2).max(1) {
@@ -580,10 +575,8 @@ impl Entries {
     fn rebuild(&mut self, table: &Table) {
         self.field_map.fill(0);
         self.name_map.fill(0);
-        let slots = self.fields.len();
         for back in (0..table.len()).rev() {
-            let slot = (self.next + slots - 1 - back) % slots;
-            self.put(slot);
+            self.put(self.turn(back));
         }
         self.puts = 0;
     }

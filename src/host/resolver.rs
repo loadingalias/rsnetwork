@@ -67,20 +67,6 @@ impl Lookup {
     /// Resolves on this thread. Pass `(host, port)` to use the operating system resolver.
     /// The result preserves resolver order and contains at most the admitted number of addresses.
     pub fn run(self, source: impl ToSocketAddrs) -> io::Result<Vec<SocketAddr>> {
-        let limit = self.addresses_max.get();
-        let addresses = source.to_socket_addrs()?.take(limit);
-        // The system can return more addresses than the caller wants. Retain only the admitted result.
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(addresses.size_hint().0)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        for address in addresses {
-            if result.len() == result.capacity() {
-                let grow = result.len().max(1).min(limit - result.len());
-                result.try_reserve_exact(grow).map_err(|_| io::ErrorKind::OutOfMemory)?;
-            }
-            result.push(address);
-        }
-        Ok(result)
+        super::addresses(source, self.addresses_max)
     }
 }

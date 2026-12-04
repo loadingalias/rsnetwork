@@ -7,21 +7,19 @@
 #[cfg(feature = "http")]
 mod counting;
 
-use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
 
 use rsnetwork::body::{Outcome, Part, Read};
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::capacity::Budget;
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
-use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use rsnetwork::time::Deadline;
 use rsnetwork::value::{Field, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
 #[cfg(feature = "os-entropy")]
@@ -32,12 +30,21 @@ use {
     rsnetwork::host::Connection,
     rsnetwork::message::{RequestHead, Stream},
     rsnetwork::tls::{
-        CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer,
-        Resumption, ServerConfig, ServerOptions, TimeProvider, Tls, UnixTime,
+        ClientConfig, ClientOptions, Closure, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
+        ServerConfig, ServerOptions, Tls,
     },
     rsnetwork::value::{Authority, Method, Target},
     std::sync::Arc,
 };
+
+#[cfg_attr(
+    feature = "os-entropy",
+    expect(dead_code, reason = "each test file uses some of the fixtures")
+)]
+mod fixtures;
+#[cfg(feature = "os-entropy")]
+use fixtures::{At, certificate};
+use fixtures::{at, budget, clock, own_regions};
 
 #[cfg(feature = "os-entropy")]
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -115,36 +122,6 @@ const ENDPOINT: Endpoint = Endpoint {
     ecn: Ecn::NotEct,
     segment: None,
 };
-
-/// A wall clock that stays at one time.
-#[cfg(feature = "os-entropy")]
-#[derive(Debug)]
-struct At(u64);
-
-#[cfg(feature = "os-entropy")]
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
-}
-
-/// The time `ms` milliseconds after the start of a test.
-fn at(ms: u64) -> Instant {
-    Instant::new(clock(), ms * 1_000_000)
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
-}
-
-#[cfg(feature = "os-entropy")]
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
-}
 
 #[cfg(feature = "os-entropy")]
 fn server_config(protocols: &[&[u8]]) -> ServerConfig {
@@ -293,17 +270,6 @@ fn records(mut bytes: &[u8]) -> Vec<&[u8]> {
 #[cfg(feature = "os-entropy")]
 fn full_record(record: &[u8]) -> bool {
     record.len() == 5 + RECORD + 1 + 16
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
 }
 
 #[test]

@@ -89,8 +89,8 @@ impl Server {
                 };
                 exchange.accept_held(&held).await?;
                 let body = pin!(body);
-                exchange
-                    .respond_http(adapter, Response::from_parts(parts, adapter.tower_body(body)))
+                adapter
+                    .respond(&mut exchange, Response::from_parts(parts, adapter.tower_body(body)))
                     .await
             }
         })

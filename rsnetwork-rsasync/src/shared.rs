@@ -13,9 +13,10 @@
 use core::fmt;
 use core::future::poll_fn;
 use core::mem::DropGuard;
-use core::task::Poll;
+use core::task::{Context, Poll};
 use std::io;
 
+use rsasync::timer::Timer;
 use rsnetwork::drive::Error;
 pub(crate) use rsnetwork::host::shared::Waits;
 use rsnetwork::host::shared::{self, Step, Streams, Transport, Turn, waking};
@@ -37,10 +38,17 @@ impl<S: Tcp, C: Io + Streams> Transport for Link<S, C> {
     }
 }
 
-/// One connection of the core on one stream, which the handles of the connection share. A Tower
-/// reader reaches it through the sealed [`Tcp`], so it is `pub`, and no user can name it.
-pub struct Shared<S: Tcp, C: Io + Streams> {
+/// One connection of the core on one stream, which the handles of the connection share.
+pub(crate) struct Shared<S: Tcp, C: Io + Streams> {
     state: S::Cell<shared::Shared<Link<S, C>>>,
+}
+
+/// One call of a handle: its place in the record, the value that it holds while its output waits
+/// for room in the send queue, and its timer.
+pub(crate) struct Call<T> {
+    registration: shared::Registration,
+    kept: Option<T>,
+    timer: Option<(u64, Timer)>,
 }
 
 impl<S: Tcp, C: Io + Streams> Shared<S, C> {
@@ -75,49 +83,71 @@ impl<S: Tcp, C: Io + Streams> Shared<S, C> {
         waits: Waits,
         mut call: impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
-        let leave =
-            |wait: shared::Registration| waking(|wakes| S::with(&self.state, |state| state.leave(&wait, wakes)));
         // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
-        let mut wait = DropGuard::new(S::with(&self.state, |state| state.register(waits)), leave);
-        // The value of a call whose output waits for room in the send queue, and the timer.
-        let (mut kept, mut timer) = (None, None);
-        poll_fn(|cx| {
-            for _ in 0..TURNS_PER_POLL {
-                let next = waking(|wakes| {
-                    S::with(&self.state, |state| {
-                        let alone = state.alone(&wait);
-                        let turn = |link: &mut Link<S, C>| {
-                            let turn = link.0.turn(&mut call, &mut kept)?;
-                            Ok(match (kept.take_if(|_| !alone), turn) {
-                                (Some(value), Turn::Wait(interest)) => Turn::Done(Some(value), Some(interest)),
-                                (Some(value), _) => Turn::Done(Some(value), None),
-                                (None, turn) => turn,
-                            })
-                        };
-                        match state.turn(&mut wait, cx.waker(), turn, wakes) {
-                            Step::Ready(result) => Some(Poll::Ready(result)),
-                            Step::Now => None,
-                            Step::Pending => Some(Poll::Pending),
-                            Step::Drive(interest) => match state.transport_mut().0.ready(cx, interest, &mut timer) {
-                                Ok(true) => None,
-                                Ok(false) => Some(Poll::Pending),
-                                Err(error) => {
-                                    state.leave(&wait, wakes);
-                                    Some(Poll::Ready(Err(error)))
-                                }
-                            },
-                        }
-                    })
-                });
-                if let Some(poll) = next {
-                    return poll;
-                }
+        let mut wait = DropGuard::new(self.call(waits), |wait| self.leave(&wait));
+        poll_fn(|cx| self.poll_until(cx, &mut wait, &mut call)).await
+    }
+
+    /// A new call that waits for `waits` when it gives `None`.
+    pub(crate) fn call<T>(&self, waits: Waits) -> Call<T> {
+        Call {
+            registration: S::with(&self.state, |state| state.register(waits)),
+            kept: None,
+            timer: None,
+        }
+    }
+
+    /// Ends `call` before its value: it leaves its place, and gives its drive on.
+    pub(crate) fn leave<T>(&self, call: &Call<T>) {
+        waking(|wakes| S::with(&self.state, |state| state.leave(&call.registration, wakes)));
+    }
+
+    /// One poll of [`until`](Self::until). A call that is ready left its place.
+    pub(crate) fn poll_until<T>(
+        &self,
+        cx: &mut Context<'_>,
+        wait: &mut Call<T>,
+        call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+    ) -> Poll<Result<Option<T>, Error>> {
+        let Call {
+            registration: wait,
+            kept,
+            timer,
+        } = wait;
+        for _ in 0..TURNS_PER_POLL {
+            let next = waking(|wakes| {
+                S::with(&self.state, |state| {
+                    let alone = state.alone(wait);
+                    let turn = |link: &mut Link<S, C>| {
+                        let turn = link.0.turn(call, kept)?;
+                        Ok(match (kept.take_if(|_| !alone), turn) {
+                            (Some(value), Turn::Wait(interest)) => Turn::Done(Some(value), Some(interest)),
+                            (Some(value), _) => Turn::Done(Some(value), None),
+                            (None, turn) => turn,
+                        })
+                    };
+                    match state.turn(wait, cx.waker(), turn, wakes) {
+                        Step::Ready(result) => Some(Poll::Ready(result)),
+                        Step::Now => None,
+                        Step::Pending => Some(Poll::Pending),
+                        Step::Drive(interest) => match state.transport_mut().0.ready(cx, interest, timer) {
+                            Ok(true) => None,
+                            Ok(false) => Some(Poll::Pending),
+                            Err(error) => {
+                                state.leave(wait, wakes);
+                                Some(Poll::Ready(Err(error)))
+                            }
+                        },
+                    }
+                })
+            });
+            if let Some(poll) = next {
+                return poll;
             }
-            // The call lets the other tasks of the worker run, and goes on in its next poll.
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await
+        }
+        // The call lets the other tasks of the worker run, and goes on in its next poll.
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     /// Closes the stream, as [`Socket::close`] does. A call after it refuses.

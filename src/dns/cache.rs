@@ -56,17 +56,10 @@ pub(super) struct Cache {
 impl Cache {
     /// A cache of at most `entries` answers and `bytes` bytes of messages, charged to `budget`.
     pub(super) fn new(entries: NonZeroUsize, bytes: NonZeroUsize, budget: &Budget) -> Result<Self, Error> {
-        let slots = entries
-            .get()
-            .checked_mul(size_of::<Entry>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or(Error::new(Kind::Overload, "the DNS cache is too large"))?;
-        let charge = budget
-            .reserve(slots)
-            .map_err(|_| Error::new(Kind::Overload, "the budget refused the DNS cache"))?;
-        let mut list = Vec::new();
-        list.try_reserve_exact(entries.get())
-            .map_err(|_| Error::new(Kind::Overload, "the memory for the DNS cache is not available"))?;
+        let (list, charge) = crate::drive::storage(entries.get(), budget).ok_or(Error::new(
+            Kind::Overload,
+            "the budget or the memory refused the DNS cache",
+        ))?;
         Ok(Self {
             entries: list,
             bytes: 0,

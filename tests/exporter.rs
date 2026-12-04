@@ -12,26 +12,27 @@ type Net = quic_path::Memory;
 
 use quic_path::{At, CA, SERVER, VALID, budget, now};
 
-use core::alloc::Layout;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::{Buffer as _, Lease, Pool};
-use rsnetwork::capacity::Budget;
+use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::client::{self, Http1};
 use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::host::Io as _;
-use rsnetwork::time::{ClockDomain, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Closure, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX,
     Entropy, ExportError, Handshake, Identity, Limits, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
     ServerOptions, Stream, StreamLimits,
 };
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{clock, own_regions};
 
 const LIMITS: StreamLimits = StreamLimits {
     tls: Limits {
@@ -59,10 +60,6 @@ const LABEL: &[u8] = b"EXPERIMENTAL-example-possession";
 
 /// A proof of possession: 32 bytes of exporter material.
 type Proof = [u8; 32];
-
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
-}
 
 /// The configurations of a client and of a server, with `resumption`.
 fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
@@ -155,17 +152,6 @@ fn send(pair: &mut (Stream, Stream), proof: Proof) -> Vec<u8> {
         received.extend_from_slice(data.bytes());
     }
     received
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! The transport of one connection of the application API: TCP, or TLS over TCP. The HTTP/1.1
-//! client and server drive their engine through it, and the host moves its bytes with the same
+//! The transport of one connection of the application API: TCP, or TLS over TCP. Each client and
+//! the server drive their engine through it, and the host moves its bytes with the same
 //! calls as a [`Connection`].
 
 use core::alloc::Layout;

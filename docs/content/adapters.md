@@ -25,7 +25,7 @@ complete example.
 | `rsnetwork` with the `tls` feature, on by default | Also [TLS 1.3](tls.md), `rsnetwork::tls` | Also rustls and the `rscrypto-rustls` provider, with their dependencies: no C, and no cryptography other than rscrypto |
 | `rsnetwork` with the `os-entropy` feature, on by default | Also `tls::Entropy::System`, the generator of the operating system | Also `getrandom`, with `cfg-if`, `libc`, and `r-efi`. A build with `default-features = false` and `tls` has none of them: each configuration then takes `Entropy::Seeded` |
 | `rsnetwork` with the `tcp` feature, off by default | Also `host::Tcp`, the binding of a caller-driven host to a nonblocking TCP socket, and `host::Socket`, the calls of that socket | No new crate. Until `Read::read_buf` and `TcpStream::set_linger` are stable in std, it needs the nightly toolchain that rsnetwork pins |
-| `rsnetwork` with the optional `os-resolver` feature | The host admits lookups and runs them on its blocking service. [Resolve a name](resolver.md) | No new crate |
+| `rsnetwork` with the optional `os-resolver` feature | The host admits lookups and runs them on its blocking service. [Resolve a name](resolver.md). A binding with a blocking service of its own runs `host::addresses((host, port), addresses_max)` there, with no feature: it keeps the order of the resolver and refuses with `OutOfMemory` when the memory is not available | No new crate |
 | `rsnetwork` with the optional `http` feature | Convert native heads and bodies to ecosystem types. [HTTP conversions](http-conversions.md) | `http`, `bytes`, and `itoa` |
 | `rsnetwork` with the optional `tower` feature | Run a service in the host's existing event loop. [Tower services](tower.md) | The `http` feature plus `tower-service` and `http-body` |
 | `rsnetwork-tokio` | The [Tokio binding](tokio.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on Tokio, a `Server` that owns its tasks, and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
@@ -201,9 +201,10 @@ To share one connection among handles:
    the transport took its output. Hold it only while `Shared::alone` is true for the call: then
    no other call moves that output. Else give the value at once, and the driver moves the output.
 10. Give a body read of a call as `host::shared::BodyStep::of(&read)`: the step holds no borrow,
-    so the call can end its turn and act on the step after it. Give a call that queues output
-    through `drive::queued`: `Ok(None)` means that the queue or the budget has no room, so the
-    call waits for the driver to send the output, and turns again.
+    so the call can end its turn and act on the step after it. Give a collect of a call as
+    `collect.ended()`: `None` while the body goes on, so the call waits. Give a call that queues
+    output through `drive::queued`: `Ok(None)` means that the queue or the budget has no room, so
+    the call waits for the driver to send the output, and turns again.
 
 The [Tokio binding](tokio.md#http2-streams-in-tasks-of-their-own) does so with a mutex, the
 readiness of its socket, and its timer, and starts no task.

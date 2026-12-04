@@ -7,7 +7,7 @@ use rstypes::capacity::{Budget, Permit};
 
 use super::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
 use super::kept::Kept;
-use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table};
+use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table, entry_size};
 use super::{Case, EncodeError, FieldLine, integer, sensitive, string};
 use crate::drive::{Error, Kind};
 
@@ -56,7 +56,7 @@ impl Encoder {
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the encoder"))?;
         let unavailable = || Error::new(Kind::Overload, "the memory for the encoder is not available");
-        let mut table = Table::new(table_bytes).ok_or_else(unavailable)?;
+        let mut table = Table::new(table_bytes);
         let entries = Entries::new(table_bytes, ALLOWED).ok_or_else(unavailable)?;
         let max = table_bytes.min(INITIAL);
         table.set_max(max);
@@ -271,8 +271,7 @@ impl Encoder {
             );
         }
         // The dynamic table holds no entry larger than its maximum size.
-        let insert =
-            !never_indexed && name.len().saturating_add(value.len()).saturating_add(OVERHEAD) <= self.table.max();
+        let insert = !never_indexed && entry_size(name, value) <= self.table.max();
         // An empty table has no entry of the name.
         let keys = (insert || (first.is_none() && self.table.len() > 0)).then(|| Keys::new(first, name, value));
         let dynamic = |position: usize| STATIC.len() + 1 + position;
@@ -298,11 +297,9 @@ impl Encoder {
         if !never_indexed && self.table.max() == 0 {
             self.kept.keep(index, line.name, value, &out[..len]);
         }
-        if insert {
-            self.table.insert(name, value);
-            self.entries.insert(&self.table, keys);
-        }
         let found = if insert {
+            self.table.insert(name, value, Case::Same);
+            self.entries.insert(&self.table, keys);
             Some(Prediction::Line(Entry::Dynamic(0)))
         } else {
             first
@@ -330,15 +327,12 @@ impl Encoder {
         if let Some(index) = exact.filter(|_| !never_indexed) {
             return integer::write(index as u64, 7, 0x80, out);
         }
-        let size = line
-            .name
-            .len()
-            .saturating_add(line.value.len())
-            .saturating_add(OVERHEAD);
-        let insert = !never_indexed && size <= self.table.max() && self.room(line.name.len() + line.value.len());
+        let insert = !never_indexed
+            && entry_size(line.name, line.value) <= self.table.max()
+            && self.room(line.name.len() + line.value.len());
         let len = literal(named, line.name, Case::Lower, line.value, insert, never_indexed, out);
         if insert {
-            self.table.insert_folded(line.name, line.value);
+            self.table.insert(line.name, line.value, Case::Lower);
             self.entries.insert(&self.table, None);
         }
         len

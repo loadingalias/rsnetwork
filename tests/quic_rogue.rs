@@ -28,13 +28,15 @@ use rsnetwork::quic::{
     Handle, Limits, Path, REDEEMED_BYTES_DEFAULT, Route,
 };
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
-use rsnetwork::tls::{
-    CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, TimeProvider, UnixTime,
-};
+use rsnetwork::tls::{CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
 use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::ServerName;
 use rustls::quic::{ClientHandshake, KeyChange, PacketKeySet, QuicEvent, Secrets, Version};
 use rustls::{RootCertStore, TlsInputBuffer as _, VecInput};
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::At;
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -42,16 +44,6 @@ const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!
 const VALID: u64 = 1_798_761_600;
 /// The levels of the packets: Initial, Handshake, and 1-RTT.
 const DATA: usize = 2;
-
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
 
 fn now() -> Instant {
     Instant::new(ClockDomain::new(1, Suspend::Pauses), 0)

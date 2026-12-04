@@ -1,6 +1,7 @@
 //! The static table of RFC 9204, Appendix A, and the dynamic table of one encoder or decoder,
 //! with the absolute indices of RFC 9204, section 3.2.4.
 
+use crate::hpack::Case;
 use crate::hpack::index::Static;
 use crate::hpack::table::{Bytes, Table};
 
@@ -127,13 +128,12 @@ pub(crate) struct Dynamic {
 }
 
 impl Dynamic {
-    /// Makes an empty table whose capacity can reach `limit`, with its memory, or `None` if the
-    /// memory is not available. Charge [`Table::memory`] first. The capacity starts at zero
-    /// (RFC 9204, section 3.2.2).
-    pub(crate) fn new(limit: usize) -> Option<Self> {
-        let mut ring = Table::new(limit)?;
+    /// Makes an empty table whose capacity can reach `limit`, with no memory. Charge
+    /// [`Table::memory`] first. The capacity starts at zero (RFC 9204, section 3.2.2).
+    pub(crate) fn new(limit: usize) -> Self {
+        let mut ring = Table::new(limit);
         ring.set_max(0);
-        Some(Self { ring, inserted: 0 })
+        Self { ring, inserted: 0 }
     }
 
     /// The name and the value of the entry with absolute index `index`, if the table holds it.
@@ -153,7 +153,7 @@ impl Dynamic {
     /// Adds an entry after it evicts the oldest entries until the entry fits. The caller checks
     /// that the entry is at most the capacity.
     pub(crate) fn insert(&mut self, name: &[u8], value: &[u8]) {
-        self.ring.insert(name, value);
+        self.ring.insert(name, value, Case::Same);
         self.inserted += 1;
     }
 
@@ -165,28 +165,12 @@ impl Dynamic {
         adopted
     }
 
-    /// The absolute index of the entry with `name` and `value`, and of the newest entry with
-    /// `name` whose absolute index is less than `below`.
-    pub(crate) fn find(&self, name: &[u8], value: &[u8], below: u64) -> (Option<u64>, Option<u64>) {
-        let (mut exact, mut named) = (None, None);
-        for position in 0..self.ring.len() {
-            let Some((entry_name, entry_value)) = self.ring.get(position) else {
-                break;
-            };
-            if !entry_name.is(name) {
-                continue;
-            }
+    /// The absolute index of the newest entry with `name` whose absolute index is less than
+    /// `below`.
+    pub(crate) fn named(&self, name: &[u8], below: u64) -> Option<u64> {
+        (0..self.ring.len()).find_map(|position| {
             let index = self.inserted - 1 - position as u64;
-            if exact.is_none() && entry_value.is(value) {
-                exact = Some(index);
-            }
-            if named.is_none() && index < below {
-                named = Some(index);
-            }
-            if exact.is_some() && named.is_some() {
-                break;
-            }
-        }
-        (exact, named)
+            (index < below && self.ring.get(position)?.0.is(name)).then_some(index)
+        })
     }
 }

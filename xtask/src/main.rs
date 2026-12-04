@@ -31,9 +31,10 @@ Usage: cargo xtask <command> [arguments]
 
 Commands
   fix [Cargo args]     Apply Clippy fixes, format, then fail on the lints that remain (local only)
-  check [Cargo args]   Check formatting, lints, rustdoc, all targets of rsnetwork in its
-                       default, TLS-only, and protocol-only builds, and the closure, and
-                       change no file (the CI gate)
+  check [Cargo args]   Check formatting (also of fuzz/ and benches/rivals/), lints, rustdoc,
+                       all targets of rsnetwork in its default, TLS-only, and protocol-only
+                       builds, the lints of wasm32-wasip1, the lints and rustdoc of Linux
+                       from another Unix host, and the closure, and change no file (the CI gate)
   test [Nextest args]  Run the tests; with no arguments, also run the doctests
   model [--tlc-heap-mib=N --tlc-fp-mib=N] [model[/file]]...
                        Check the TLA+ models in models/; with no argument, every profile

@@ -12,12 +12,12 @@ use super::{EncodeError, EncoderLimits, FieldLine, Full, Prefix, Settings, Stash
 use crate::drive::{Error, Kind};
 use crate::hpack::index::{self, Entries, Entry, FOLDED, Keys, PREDICTED, Prediction};
 use crate::hpack::kept::Kept;
-use crate::hpack::table::{OVERHEAD, Table};
+use crate::hpack::table::{OVERHEAD, Table, entry_size};
+use crate::hpack::{Case, integer, sensitive, string};
 
 /// The bit of an entry of [`Encoder::fixed`] for the first static entry with the name of a line
 /// that was a literal.
 const NAME: u8 = 0x80;
-use crate::hpack::{Case, integer, sensitive, string};
 
 /// The lines of a name in a row with no entry that still go into the dynamic table. An insertion
 /// costs its bytes on the encoder stream, and also in the section when the section cannot name
@@ -169,9 +169,7 @@ impl Encoder {
     /// now: its insertions then grow the ring in no small steps. Gives `false` when the memory is
     /// not available: then the capacity instruction waits for the next section.
     fn index(&mut self, capacity: usize, first: usize) -> bool {
-        let Some(mut table) = Dynamic::new(self.limits.table_bytes) else {
-            return false;
-        };
+        let mut table = Dynamic::new(self.limits.table_bytes);
         let Some(mut entries) = Entries::new(self.limits.table_bytes, ALLOWED) else {
             return false;
         };
@@ -343,15 +341,9 @@ impl Encoder {
             out[..kept.len()].copy_from_slice(kept);
             return kept.len();
         }
-        // A line with the static name of its prediction needs no search of its name. Each
-        // sensitive name is shorter than a name that does not fold on the stack, and a static
-        // name is in lowercase.
+        // A line with the static name of its prediction needs no search of its name.
         let known = entry.and_then(|entry| STATIC_INDEX.named(entry, line.name));
-        let sensitive = match known {
-            Some(_) => sensitive(line.name, line.value),
-            None => index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value)),
-        };
-        let never_indexed = line.never_indexed || sensitive;
+        let never_indexed = never_indexed(line, known.is_some(), lower);
         let named = known.or_else(|| STATIC_INDEX.name(line.name));
         let found = named.and_then(|first| STATIC_INDEX.value(first, line.value));
         let (len, found) = match found.filter(|_| !never_indexed) {
@@ -538,13 +530,7 @@ impl Indexed {
         out: &mut [u8],
         instructions: &mut WriteLoan<C>,
     ) -> (usize, Option<Prediction>) {
-        // Each sensitive name is shorter than a name that does not fold on the stack. A static name
-        // is in lowercase.
-        let sensitive = match known {
-            Some(_) => sensitive(line.name, line.value),
-            None => index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value)),
-        };
-        let never_indexed = line.never_indexed || sensitive;
+        let never_indexed = never_indexed(line, known.is_some(), lower);
         let named_static = known.or_else(|| STATIC_INDEX.name(line.name));
         if !never_indexed && let Some(index) = named_static.and_then(|first| STATIC_INDEX.value(first, line.value)) {
             return (
@@ -553,12 +539,7 @@ impl Indexed {
             );
         }
         // The dynamic table holds no entry larger than its capacity.
-        let size = line
-            .name
-            .len()
-            .saturating_add(line.value.len())
-            .saturating_add(OVERHEAD);
-        let indexed = !never_indexed && size <= self.table.ring.max();
+        let indexed = !never_indexed && entry_size(line.name, line.value) <= self.table.ring.max();
         // An empty table has no entry of the name.
         let keys = (indexed || (named_static.is_none() && self.table.ring.len() > 0))
             .then(|| Keys::new(named_static, line.name, line.value));
@@ -614,17 +595,10 @@ impl Indexed {
         encode: &Encode,
         out: &mut WriteLoan<C>,
     ) -> bool {
-        let size = line
-            .name
-            .len()
-            .saturating_add(line.value.len())
-            .saturating_add(OVERHEAD);
-        let capacity = self.table.ring.max();
-        if size > capacity {
-            return false;
-        }
-        // The oldest entries go first, and each of them must be evictable.
-        let mut room = capacity - self.table.ring.size();
+        let size = entry_size(line.name, line.value);
+        // The oldest entries go first, and each of them must be evictable. The caller checked
+        // that the entry is at most the capacity.
+        let mut room = self.table.ring.max() - self.table.ring.size();
         let mut position = self.table.ring.len();
         while room < size {
             let Some(next) = position.checked_sub(1) else {
@@ -719,7 +693,7 @@ impl Indexed {
             .name(ring, keys, |name| name.is(line.name))
             .map(|position| self.table.inserted - 1 - position as u64)
         {
-            Some(index) if index >= below => self.table.find(line.name, line.value, below).1,
+            Some(index) if index >= below => self.table.named(line.name, below),
             named => named,
         }
     }
@@ -792,16 +766,12 @@ impl Encoder {
     /// An instruction that breaks RFC 9204 gives [`StreamError::Decoder`], and the encoder
     /// refuses each later call.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<(), StreamError> {
-        let mut rest = bytes;
-        loop {
-            let used = self.receive_part(rest, usize::MAX, usize::MAX)?;
-            rest = &rest[used..];
-            if rest.is_empty() && !self.feedback_pending() {
-                return Ok(());
-            }
-        }
+        // With no limit, one part reads each byte and completes each scan.
+        self.receive_part(bytes, usize::MAX, usize::MAX).map(drop)
     }
 
+    /// Whether a scan of the sections that wait has visits left. Only HTTP/3 bounds the visits.
+    #[cfg(feature = "tls")]
     pub(crate) fn feedback_pending(&self) -> bool {
         self.dynamic.first().is_some_and(|dynamic| dynamic.scan.is_some())
     }
@@ -850,6 +820,18 @@ impl Encoder {
             StreamError::Decoder
         })
     }
+}
+
+/// Whether `line` must not go into a table: its caller marked it, or it is sensitive. `known` says
+/// that its name is static, so it is in lowercase. Each sensitive name is shorter than a name that
+/// does not fold on the stack.
+fn never_indexed(line: FieldLine<'_>, known: bool, lower: &mut [u8; FOLDED]) -> bool {
+    line.never_indexed
+        || if known {
+            sensitive(line.name, line.value)
+        } else {
+            index::lower(line.name, lower).is_some_and(|name| sensitive(name, line.value))
+        }
 }
 
 /// Writes an indexed field line (RFC 9204, section 4.5.2 or 4.5.3) for the entry with absolute

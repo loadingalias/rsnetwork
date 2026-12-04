@@ -52,28 +52,6 @@ pub enum Kind {
     OneRtt,
 }
 
-impl Kind {
-    /// The packet number space of the kind (RFC 9000, section 12.3).
-    pub const fn space(self) -> Space {
-        match self {
-            Self::Initial => Space::Initial,
-            Self::Handshake => Space::Handshake,
-            Self::ZeroRtt | Self::OneRtt => Space::Data,
-        }
-    }
-}
-
-/// A packet number space (RFC 9000, section 12.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Space {
-    /// The space of the Initial packets.
-    Initial,
-    /// The space of the Handshake packets.
-    Handshake,
-    /// The space of 0-RTT and 1-RTT packets.
-    Data,
-}
-
 /// The header of a received packet, before its protection is removed (RFC 9000, section 17).
 /// Each offset and range counts from the first byte of the packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,10 +424,9 @@ impl<'a> Protected<'a> {
             .0
             .bytes_mut(len);
         let sample_at = number + NUMBER_MAX;
-        let Some(sample) = packet.get(sample_at..sample_at + SAMPLE) else {
+        let Some(&sample) = packet.get(sample_at..).and_then(<[u8]>::first_chunk::<SAMPLE>) else {
             return Err(OpenError::Short);
         };
-        let sample: [u8; SAMPLE] = sample.try_into().expect("the sample has its length");
         let (first, rest) = packet.split_first_mut().expect("a header has its first byte");
         let numbers = &mut rest[number - 1..number - 1 + NUMBER_MAX];
         if key.decrypt_in_place(&sample, first, numbers).is_err() {
@@ -621,14 +598,16 @@ impl fmt::Debug for Outgoing<'_> {
                 .field("scid", scid)
                 .field("token_bytes", &token.len())
                 .finish(),
-            Self::Handshake { dcid, scid } | Self::ZeroRtt { dcid, scid } => {
-                let name = if matches!(self, Self::Handshake { .. }) {
-                    "Handshake"
-                } else {
-                    "ZeroRtt"
-                };
-                f.debug_struct(name).field("dcid", dcid).field("scid", scid).finish()
-            }
+            Self::Handshake { dcid, scid } => f
+                .debug_struct("Handshake")
+                .field("dcid", dcid)
+                .field("scid", scid)
+                .finish(),
+            Self::ZeroRtt { dcid, scid } => f
+                .debug_struct("ZeroRtt")
+                .field("dcid", dcid)
+                .field("scid", scid)
+                .finish(),
             Self::OneRtt { dcid, spin, key_phase } => f
                 .debug_struct("OneRtt")
                 .field("dcid", dcid)
@@ -882,11 +861,12 @@ pub fn negotiation(
     };
     let mut drawn = [0; 5];
     random.fill(&mut drawn).map_err(|_| BuildError::Seal)?;
-    let reserved = (u32::from_be_bytes([drawn[1], drawn[2], drawn[3], drawn[4]]) & 0xf0f0_f0f0) | 0x0a0a_0a0a;
+    let [kind, reserved @ ..] = drawn;
+    let reserved = (u32::from_be_bytes(reserved) & 0xf0f0_f0f0) | 0x0a0a_0a0a;
     let mut writer = Writer::new(out);
     let written = (|| {
         // The fixed bit is set, so the packet can share a port with other protocols.
-        writer.u8(LONG | FIXED | (drawn[0] & 0x3f))?;
+        writer.u8(LONG | FIXED | (kind & 0x3f))?;
         writer.u32(Version::NEGOTIATION.0)?;
         // The connection IDs of the packet, each in the place of the other.
         for id in [&packet[scid.clone()], &packet[dcid.clone()]] {

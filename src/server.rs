@@ -57,8 +57,8 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use crate::body::{Collect, Part, Read};
 use crate::drive::{
-    AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, Turn,
-    TurnLimits, misuse, queued,
+    AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, NOT_OPEN, Outbound, Output, Outstanding, Received,
+    Turn, TurnLimits, misuse, queued,
 };
 use crate::h1::{self, BodyLimits, ServerEvent};
 use crate::h2::session::{Session, Step};
@@ -380,7 +380,7 @@ impl Http {
         let read = match self.link.engine().0 {
             Protocol::H2(_, h2) => h2.read_into(stream, region)?,
             Protocol::H1(_, h1) => h1.body.read_into(region),
-            Protocol::Pending => return Err(not_open()),
+            Protocol::Pending => return Err(NOT_OPEN),
         };
         Ok(read)
     }
@@ -393,7 +393,7 @@ impl Http {
         match self.link.engine().0 {
             Protocol::H2(_, h2) => h2.next(stream),
             Protocol::H1(_, h1) => Ok(h1.body.next()),
-            Protocol::Pending => Err(not_open()),
+            Protocol::Pending => Err(NOT_OPEN),
         }
     }
 
@@ -418,7 +418,7 @@ impl Http {
             let collect = match self.link.engine().0 {
                 Protocol::H2(_, h2) => h2.collect(stream, region)?,
                 Protocol::H1(_, h1) => h1.body.collect(region),
-                Protocol::Pending => return Err(not_open()),
+                Protocol::Pending => return Err(NOT_OPEN),
             };
             if !matches!(collect, Collect::More) {
                 return Ok(collect);
@@ -444,7 +444,7 @@ impl Http {
                 }
             }
             Protocol::H2(..) => self.h2_accept(stream)?,
-            Protocol::Pending => return Err(not_open()),
+            Protocol::Pending => return Err(NOT_OPEN),
         }
         self.pump(now)?;
         Ok(true)
@@ -483,7 +483,7 @@ impl Http {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_respond(stream, response, now),
             Protocol::H2(..) => self.h2_respond(stream, response, empty, now),
-            Protocol::Pending => Err(not_open()),
+            Protocol::Pending => Err(NOT_OPEN),
         }
     }
 
@@ -496,7 +496,7 @@ impl Http {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_write(stream, data, now),
             Protocol::H2(..) => self.h2_write(stream, data, now),
-            Protocol::Pending => Err(not_open()),
+            Protocol::Pending => Err(NOT_OPEN),
         }
     }
 
@@ -508,7 +508,7 @@ impl Http {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_finish(stream, now),
             Protocol::H2(..) => self.h2_finish(stream, now),
-            Protocol::Pending => Err(not_open()),
+            Protocol::Pending => Err(NOT_OPEN),
         }
     }
 
@@ -528,7 +528,7 @@ impl Http {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_finish_with_trailers(stream, trailers, now),
             Protocol::H2(..) => self.h2_finish_with_trailers(stream, trailers, now),
-            Protocol::Pending => Err(not_open()),
+            Protocol::Pending => Err(NOT_OPEN),
         }
     }
 
@@ -717,7 +717,7 @@ impl Http {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_accept(stream)?,
             Protocol::H2(..) => self.h2_feed(stream)?,
-            Protocol::Pending => return Err(not_open()),
+            Protocol::Pending => return Err(NOT_OPEN),
         }
         while self.body_waits(stream) {
             if !self.pump(now)? {
@@ -1028,9 +1028,4 @@ impl Io for Http {
 /// The HTTP/1.1 engine of a connection, with the head timeout of `limits`.
 fn h1_engine(limits: &Limits, outbound: &Outbound, budget: &Budget) -> Result<h1::Server, Error> {
     Ok(h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?.head_timeout(limits.head_timeout))
-}
-
-/// The refusal of a call on a stream that the server does not carry.
-fn not_open() -> Error {
-    misuse("the stream is not open")
 }

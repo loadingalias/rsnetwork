@@ -177,23 +177,18 @@ impl Exchange {
     /// a response to HEAD or a status of 204 or 304 also finishes here.
     /// For other responses, send any bytes with [`write`](Self::write), then call [`finish`](Self::finish).
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        self.send_head(|server, stream, now| server.respond(stream, response, now))
-            .await
+        let stream = self.stream;
+        let responded = self.shared.until(Waits::Place(Some(stream)), |server, now| {
+            Ok(server.respond(stream, response, now)?.then_some(()))
+        });
+        responded.await?.ok_or(ENDED)
     }
 
     /// Sends a streaming head under the rules of [`Core::respond_streaming`].
     pub async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        self.send_head(|server, stream, now| server.respond_streaming(stream, response, now))
-            .await
-    }
-
-    async fn send_head(
-        &mut self,
-        mut send: impl FnMut(&mut Core, Stream, rsnetwork::time::Instant) -> Result<bool, Error>,
-    ) -> Result<(), Error> {
         let stream = self.stream;
         let responded = self.shared.until(Waits::Place(Some(stream)), |server, now| {
-            Ok(send(server, stream, now)?.then_some(()))
+            Ok(server.respond_streaming(stream, response, now)?.then_some(()))
         });
         responded.await?.ok_or(ENDED)
     }
@@ -258,10 +253,7 @@ impl Exchange {
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
         let stream = self.stream;
         let collected = self.shared.until(Waits::Stream(stream), |server, now| {
-            Ok(match server.collect(stream, now, region)? {
-                Collect::More => None,
-                collect => Some(collect),
-            })
+            Ok(server.collect(stream, now, region)?.ended())
         });
         collected.await?.ok_or(ENDED)
     }
@@ -493,8 +485,8 @@ where
 enum Next {
     Request(Result<Option<Exchange>, Error>),
     Handled(Result<Result<(), Error>, JoinError>),
-    /// The signal changed, or its server dropped (`false`).
-    Close(bool),
+    /// The signal changed: the deadline of the close, or `None` when its server dropped.
+    Close(Option<Deadline>),
 }
 
 /// How the task of a connection ended.
@@ -571,10 +563,10 @@ where
     loop {
         let next = {
             let mut request = pin!(connection.request());
-            let mut changed = pin!(signal.changed());
+            let mut changed = pin!(closed(&mut signal));
             poll_fn(|cx| {
-                if !closing && let Poll::Ready(changed) = changed.as_mut().poll(cx) {
-                    return Poll::Ready(Next::Close(changed.is_ok()));
+                if !closing && let Poll::Ready(deadline) = changed.as_mut().poll(cx) {
+                    return Poll::Ready(Next::Close(deadline));
                 }
                 if let Poll::Ready(Some(handled)) = handlers.poll_join_next(cx) {
                     return Poll::Ready(Next::Handled(handled));
@@ -584,9 +576,9 @@ where
             .await
         };
         match next {
-            Next::Close(signalled) => {
+            Next::Close(deadline) => {
                 closing = true;
-                shutdown(&connection, signalled.then(|| *signal.borrow()).flatten());
+                shutdown(&connection, deadline);
             }
             Next::Handled(handled) => failed |= !matches!(handled, Ok(Ok(()))),
             Next::Request(Ok(Some(exchange))) if exchange.head().version() == Version::Http2 => {
@@ -595,12 +587,11 @@ where
             Next::Request(Ok(Some(exchange))) => {
                 // An HTTP/1.1 handler runs in this task, and the close of the server reaches it.
                 let mut handled = pin!(handler(exchange));
-                let mut watch = signal.clone();
-                let mut changed = pin!(watch.changed());
+                let mut changed = pin!(closed(&mut signal));
                 let handled = poll_fn(|cx| {
-                    if !closing && let Poll::Ready(changed) = changed.as_mut().poll(cx) {
+                    if !closing && let Poll::Ready(deadline) = changed.as_mut().poll(cx) {
                         closing = true;
-                        shutdown(&connection, changed.is_ok().then(|| *signal.borrow()).flatten());
+                        shutdown(&connection, deadline);
                     }
                     handled.as_mut().poll(cx)
                 })
@@ -620,6 +611,12 @@ where
     }
     let closed = connection.close().await;
     !failed && closed.is_ok_and(|closed| closed.result.is_ok())
+}
+
+/// The deadline of the close of the server, when `signal` changes: `None` when the server dropped
+/// its signal.
+async fn closed(signal: &mut watch::Receiver<Option<Deadline>>) -> Option<Deadline> {
+    signal.changed().await.ok().and_then(|()| *signal.borrow())
 }
 
 /// Starts the shutdown of `connection` at the close of the server, with its `deadline`: `None`

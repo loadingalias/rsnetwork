@@ -12,13 +12,13 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
-use super::{Delivery, EmptyBody, Http, Limits, Protocol, Response, not_open};
-use crate::body::{Collect, Outcome, Part, Read, Trailers};
-use crate::drive::{Error, Kind, Outbound, misuse, queued, storage};
+use super::{Delivery, EmptyBody, Http, Limits, Protocol, Response};
+use crate::body::{Collect, Outcome, Part, Read};
+use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Inflow, Session, Step};
+use crate::h2::session::{Breach, Inflow, Session, Step};
 use crate::hpack::FieldLine;
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
@@ -190,10 +190,10 @@ impl H2 {
 
     /// The stream that the application has.
     fn given(&mut self, stream: Stream) -> Result<&mut Exchange, Error> {
-        let index = self.find(stream).ok_or_else(not_open)?;
+        let index = self.find(stream).ok_or(NOT_OPEN)?;
         let exchange = &mut self.exchanges[index];
         if !matches!(exchange.stage, Stage::Given) || exchange.closed {
-            return Err(not_open());
+            return Err(NOT_OPEN);
         }
         Ok(exchange)
     }
@@ -596,15 +596,8 @@ impl Http {
             Step::Trailers { stream, trailers } => {
                 if let Some(index) = h2.find(Stream(u64::from(stream))) {
                     let exchange = &mut h2.exchanges[index];
-                    match trailers {
-                        Ok(_)
-                            if exchange
-                                .declared
-                                .is_some_and(|declared| declared != exchange.inflow.received()) =>
-                        {
-                            exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed);
-                        }
-                        Ok(lines) => exchange.inflow.end(Outcome::Complete(Some(Trailers { lines }))),
+                    match exchange.inflow.trailers(trailers, exchange.declared) {
+                        Ok(()) => {}
                         Err(Refusal::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
                         Err(Refusal::Capacity) => exchange.refuse(
                             ErrorCode::INTERNAL_ERROR,
@@ -630,24 +623,17 @@ impl Http {
                     exchange.inflow.discard(data);
                     return Ok(());
                 }
-                let total = exchange.inflow.received().saturating_add(data.initialized() as u64);
-                if exchange.declared.is_some_and(|declared| total > declared) {
-                    exchange.inflow.discard(data);
-                    exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed);
-                } else if total > body_bytes {
-                    exchange.inflow.discard(data);
-                    exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed);
-                } else if exchange.inflow.data(data, &budget).is_err() {
-                    exchange.refuse(
+                match exchange
+                    .inflow
+                    .receive(data, end_stream, exchange.declared, body_bytes, &budget)
+                {
+                    Ok(()) => {}
+                    Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
+                    Err(Breach::TooLarge) => exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed),
+                    Err(Breach::Capacity) => exchange.refuse(
                         ErrorCode::INTERNAL_ERROR,
                         Outcome::Reset(Some(u64::from(ErrorCode::INTERNAL_ERROR.0))),
-                    );
-                } else if end_stream {
-                    if exchange.declared.is_some_and(|declared| declared != total) {
-                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed);
-                    } else {
-                        exchange.inflow.end(Outcome::Complete(None));
-                    }
+                    ),
                 }
             }
             Step::Reset { stream, code } => {
@@ -742,7 +728,7 @@ impl Http {
     fn h2_live(&mut self, stream: Stream) -> Result<usize, Error> {
         let h2 = self.h2();
         h2.given(stream)?;
-        let index = h2.find(stream).ok_or_else(not_open)?;
+        let index = h2.find(stream).ok_or(NOT_OPEN)?;
         let exchange = &h2.exchanges[index];
         if exchange.ended && exchange.out.is_none_or(|out| !out.finished) {
             return Err(Error::new(

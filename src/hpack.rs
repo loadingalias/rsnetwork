@@ -72,6 +72,22 @@ pub use encoder::Encoder;
 /// keeps the lines, and an idle connection holds none of them.
 pub const REST_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
 
+/// Whether the delay of `rest` passed at `now`: then the encoder rests, and the delay ends. The
+/// first call starts the delay.
+pub(crate) fn rest_due(rest: &mut Option<crate::time::Deadline>, now: crate::time::Instant) -> bool {
+    match rest.map(|rest| rest.is_reached(now)) {
+        None => {
+            *rest = now.checked_add(REST_DELAY).ok().map(crate::time::Deadline::at);
+            false
+        }
+        Some(Ok(false)) => false,
+        Some(_) => {
+            *rest = None;
+            true
+        }
+    }
+}
+
 /// One field line of a header block: a name and a value, as bytes, and its mark.
 ///
 /// HPACK carries any bytes. HTTP/2 checks the names and the values of a block after the decode

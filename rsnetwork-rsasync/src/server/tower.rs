@@ -13,15 +13,15 @@ use rsnetwork::server::Http as Core;
 use rsnetwork::tower::{Body, ReadBody, RequestBody, Service, dispatch};
 
 use super::{ENDED, Exchange};
-use crate::shared::Shared;
+use crate::shared::{Call, Shared, Waits};
 use crate::tcp::Tcp;
 
 /// The request reader of a mounted Tower service. Its exchange owns the connection.
 pub struct TowerReader<S: Tcp> {
     shared: S::Weak<Shared<S, Core>>,
     stream: Stream,
-    /// The read of one part that waits, which holds the call of the connection until it ends.
-    wait: Option<S::Waiting>,
+    /// The read of one part that waits, which holds its place in the connection until it ends.
+    wait: Option<Call<Part>>,
     /// One count of the token of its mount: the mount sees that the handler still holds the body.
     _held: Arc<()>,
 }
@@ -37,14 +37,22 @@ impl<S: Tcp> fmt::Debug for TowerReader<S> {
 
 impl<S: Tcp> ReadBody for TowerReader<S> {
     fn poll_part(&mut self, cx: &mut Context<'_>) -> Poll<Result<Part, Error>> {
-        if self.wait.is_none() {
-            let shared = S::upgrade(&self.shared).ok_or(ENDED)?;
-            self.wait = Some(S::waiting(shared, self.stream));
-        }
-        let wait = self.wait.as_mut().expect("the read waits");
-        let part = ready!(core::pin::Pin::new(wait).poll(cx));
+        let shared = S::upgrade(&self.shared).ok_or(ENDED)?;
+        let stream = self.stream;
+        let wait = self.wait.get_or_insert_with(|| shared.call(Waits::Stream(stream)));
+        let part = ready!(shared.poll_until(cx, wait, &mut |server, now| server.next(stream, now)));
         self.wait = None;
-        Poll::Ready(part.and_then(|part| part.ok_or(ENDED)))
+        Poll::Ready(part?.ok_or(ENDED))
+    }
+}
+
+impl<S: Tcp> Drop for TowerReader<S> {
+    fn drop(&mut self) {
+        if let Some(wait) = &self.wait
+            && let Some(shared) = S::upgrade(&self.shared)
+        {
+            shared.leave(wait);
+        }
     }
 }
 

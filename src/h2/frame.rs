@@ -17,7 +17,7 @@ pub const HEAD: usize = 9;
 pub const MAX_STREAM: u32 = (1 << 31) - 1;
 
 /// The largest payload that a frame header can give: 2^24 - 1.
-const MAX_LENGTH: u32 = (1 << 24) - 1;
+pub(crate) const MAX_LENGTH: u32 = (1 << 24) - 1;
 
 /// The initial and smallest `SETTINGS_MAX_FRAME_SIZE`: 2^14 (RFC 9113, section 4.2).
 pub const MIN_FRAME_SIZE: u32 = 1 << 14;
@@ -290,7 +290,7 @@ impl Priority {
     }
 
     fn encode(self) -> [u8; 5] {
-        let [d0, d1, d2, d3] = (self.dependency | if self.exclusive { 1 << 31 } else { 0 }).to_be_bytes();
+        let [d0, d1, d2, d3] = (self.dependency | u32::from(self.exclusive) << 31).to_be_bytes();
         [d0, d1, d2, d3, self.weight]
     }
 }
@@ -658,7 +658,7 @@ impl<'a> Frame<'a> {
     /// Refuses, and writes nothing, if a stream identifier, a window increment, or the length of
     /// the payload is past its field, or if `out` has too little free capacity.
     pub fn write<B: BufferMut>(&self, out: &mut WriteLoan<B>) -> Result<(), WriteError> {
-        let pad = |padding: Option<u8>| (padding.map_or(0, |_| 1), padding.unwrap_or(0));
+        let pad = |padding: Option<u8>| (usize::from(padding.is_some()), padding.unwrap_or(0));
         // The header, the fixed fields (at most 8 bytes), the variable part, and the padding.
         let mut fixed = [0; 8];
         let (kind, flags, stream, fixed_len, variable, padding): (Kind, u8, u32, usize, &[u8], u8) = match *self {

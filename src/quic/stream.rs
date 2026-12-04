@@ -80,11 +80,6 @@ impl StreamId {
     const fn index(self) -> u64 {
         self.0 >> 2
     }
-
-    /// Whether `side` opened the stream.
-    const fn opened_by(self, side: Side) -> bool {
-        matches!(side, Side::Server) == (self.0 & 1 == 1)
-    }
 }
 
 /// The send priority of a stream, in the terms of RFC 9218.
@@ -619,7 +614,7 @@ impl Streams {
 
     /// Makes the entry of stream `id`. A refusal changes nothing.
     fn create(&mut self, id: StreamId) -> Result<u32, Refused> {
-        let local = id.opened_by(self.side);
+        let local = id.initiator() == self.side;
         let both = id.direction() == Direction::Bidirectional;
         let index = &mut self.index;
         grow(
@@ -693,7 +688,7 @@ impl Streams {
     /// a stream that ended and left the table: the frame then changes nothing.
     fn named(&mut self, id: StreamId, frame: u64, part: Part) -> Result<Option<usize>, Stop> {
         let direction = id.direction() as usize;
-        let local = id.opened_by(self.side);
+        let local = id.initiator() == self.side;
         // A unidirectional stream has only the send direction of the end that opened it.
         if id.direction() == Direction::Unidirectional && local == matches!(part, Part::Receive) {
             return Err(Stop::Violation(ErrorCode::STREAM_STATE_ERROR, frame));
@@ -933,7 +928,7 @@ impl Streams {
         let stream = &mut self.slots[slot];
         (stream.live, stream.recv, stream.send) = (false, None, None);
         stream.next[0] = core::mem::replace(&mut self.free, link_of(slot));
-        if !id.opened_by(self.side) {
+        if id.initiator() != self.side {
             let direction = id.direction() as usize;
             self.remote[direction].closed += 1;
             self.streams_due(direction);
@@ -1673,9 +1668,8 @@ impl Streams {
 
     /// Writes the frames that wait into the packet of `builder`, as many as fit: the limits of
     /// the connection, the frames of each stream, the unreliable datagrams, and then the data of
-    /// the streams in the order of the scheduler. Gives whether it wrote a frame.
-    pub(super) fn write(&mut self, builder: &mut Output<'_, '_>) -> bool {
-        let before = builder.room();
+    /// the streams in the order of the scheduler.
+    pub(super) fn write(&mut self, builder: &mut Output<'_, '_>) {
         if self.write_limits(builder) && self.write_control(builder) {
             while let Some(data) = self.unreliable.front() {
                 if builder.builder.frame(&Frame::Datagram { data: data.bytes() }).is_err() {
@@ -1686,7 +1680,6 @@ impl Streams {
             }
             self.write_data(builder);
         }
-        builder.room() < before
     }
 
     /// Writes the frames of the connection that wait. Gives `false` when the packet is full.

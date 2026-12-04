@@ -5,15 +5,13 @@
 //! drains the accepted streams and refuses new ones, the cancel of one stream ends only that
 //! stream, and a message that breaks RFC 9113, section 8, resets only its stream.
 
-use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::capacity::Budget;
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
@@ -23,18 +21,27 @@ use rsnetwork::host::{Io, Wait};
 use rsnetwork::hpack::{FieldLine, Lines};
 use rsnetwork::message::{Stream, Version};
 use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
-use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
 #[cfg(feature = "os-entropy")]
 use {
     rsnetwork::tls::{
-        CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
-        ServerConfig, ServerOptions, Stream as TlsStream, StreamLimits, TimeProvider, UnixTime,
+        ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption, ServerConfig,
+        ServerOptions, Stream as TlsStream, StreamLimits,
     },
     rsnetwork::value::Scheme,
     std::sync::Arc,
 };
+
+#[cfg_attr(
+    feature = "os-entropy",
+    expect(dead_code, reason = "each test file uses some of the fixtures")
+)]
+mod fixtures;
+#[cfg(feature = "os-entropy")]
+use fixtures::{At, certificate};
+use fixtures::{at, budget, clock, own_regions};
 
 #[cfg(feature = "os-entropy")]
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -120,38 +127,8 @@ const ENDPOINT: Endpoint = Endpoint {
 /// The size of a DATA frame of the send scheduler: 16,384 bytes.
 const FRAME: usize = 1 << 14;
 
-/// A wall clock that stays at one time.
-#[cfg(feature = "os-entropy")]
-#[derive(Debug)]
-struct At(u64);
-
-#[cfg(feature = "os-entropy")]
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
-}
-
-/// The time `ms` milliseconds after the start of a test.
-fn at(ms: u64) -> Instant {
-    Instant::new(clock(), ms * 1_000_000)
-}
-
 fn later() -> Deadline {
     Deadline::at(at(60_000))
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
-}
-
-#[cfg(feature = "os-entropy")]
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
 }
 
 #[cfg(feature = "os-entropy")]
@@ -324,17 +301,6 @@ impl Pair {
             self.server.finish(stream, now).unwrap();
         }
     }
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
 }
 
 #[cfg(feature = "tower")]
@@ -1282,6 +1248,65 @@ fn the_client_learns_which_requests_the_server_did_not_process_and_refuses_a_mal
         ..get(b"/5")
     };
     assert_matches!(client.send(&request, later(), at(0)), Err(error) if error.kind() == Kind::Misuse);
+}
+
+/// The HTTP/2 client keeps the body limit of its `Limits`, as the HTTP/1.1 client does: a
+/// declared length past it refuses the response, and a body that grows past it ends malformed. A
+/// body of the limit completes.
+#[test]
+fn the_http2_client_refuses_a_response_body_past_its_body_limit() {
+    let limits = client::Limits {
+        body: BodyLimits { body_bytes: 4, ..BODY },
+        ..CLIENT_LIMITS
+    };
+    let mut raw = Raw::new(Role::Server);
+    let mut client = client::Http2::plain(limits, clock(), &budget()).unwrap();
+    let mut streams = Vec::new();
+    for target in [&b"/0"[..], b"/1", b"/2"] {
+        streams.push(client.send(&get(target), later(), at(0)).unwrap().unwrap());
+        raw.input(take(&mut client));
+    }
+    let id = |stream: Stream| u32::try_from(stream.id()).unwrap();
+    let respond = |raw: &mut Raw, stream: Stream, lines: &[(&[u8], &[u8])], body: &'static [u8]| {
+        let lines = lines.iter().map(|&(name, value)| FieldLine {
+            name,
+            value,
+            never_indexed: false,
+        });
+        let region = Backing::from(Vec::with_capacity(1024));
+        raw.connection
+            .headers(&mut raw.outbound, id(stream), lines, false, region)
+            .unwrap();
+        raw.connection
+            .data(&mut raw.outbound, id(stream), Lease::from(body), true)
+            .unwrap();
+        raw.input(Vec::new());
+        raw.output()
+    };
+    let mut bytes = respond(
+        &mut raw,
+        streams[0],
+        &[(b":status", b"200"), (b"content-length", b"5")],
+        b"three",
+    );
+    bytes.extend(respond(&mut raw, streams[1], &[(b":status", b"200")], b"three"));
+    bytes.extend(respond(&mut raw, streams[2], &[(b":status", b"200")], b"four"));
+    give(&mut client, bytes);
+    assert_matches!(client.response(streams[0], at(0)), Err(error) if error.kind() == Kind::Overload);
+    let collect = |client: &mut client::Http2, stream| {
+        client
+            .response(stream, at(0))
+            .unwrap()
+            .expect("the head of the response");
+        let mut region = WriteLoan::new(Vec::with_capacity(64));
+        let collect = client.collect(stream, at(0), &mut region).unwrap();
+        (collect, region.filled().len())
+    };
+    assert_matches!(
+        collect(&mut client, streams[1]),
+        (Collect::Interrupted(Outcome::Malformed), 0)
+    );
+    assert_matches!(collect(&mut client, streams[2]), (Collect::Complete(None), 4));
 }
 
 /// A caller that owns its TLS runs the client over it (N216). Here the caller is the test: it

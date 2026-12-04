@@ -3,24 +3,20 @@
 #[cfg(test)]
 mod tests;
 
-use core::alloc::Layout;
 use core::hash::{BuildHasher as _, Hash};
 
 use rscrypto::SipRandomState;
 use rstypes::capacity::{Budget, Permit};
 
 use super::NO_ROOM;
-use crate::drive::Error;
+use crate::drive::{Error, storage};
 
 pub(super) fn array<T>(
     length: usize,
     budget: &Budget,
     make: impl FnMut(usize) -> T,
 ) -> Result<(Vec<T>, Permit), Error> {
-    let layout = Layout::array::<T>(length).map_err(|_| NO_ROOM)?;
-    let permit = budget.reserve(layout.size() as u64).map_err(|_| NO_ROOM)?;
-    let mut entries = Vec::new();
-    entries.try_reserve_exact(length).map_err(|_| NO_ROOM)?;
+    let (mut entries, permit) = storage(length, budget).ok_or(NO_ROOM)?;
     entries.extend((0..length).map(make));
     Ok((entries, permit))
 }

@@ -469,16 +469,10 @@ impl fmt::Debug for ServerStore {
 
 /// A list of `count` places, with its charge to `budget`.
 fn places<T>(budget: &Budget, count: usize) -> Result<(Vec<T>, Permit), Error> {
-    let bytes = count
-        .checked_mul(size_of::<T>())
-        .ok_or(Error::new(Kind::Misuse, "the TLS session store is too large"))?;
-    let charge = budget
-        .reserve(bytes as u64)
-        .map_err(|_| Error::new(Kind::Overload, "the budget refused the TLS session store"))?;
-    let mut list = Vec::new();
-    list.try_reserve_exact(count)
-        .map_err(|_| Error::new(Kind::Overload, "the memory for the TLS session store is not available"))?;
-    Ok((list, charge))
+    crate::drive::storage(count, budget).ok_or(Error::new(
+        Kind::Overload,
+        "the budget or the memory refused the TLS session store",
+    ))
 }
 
 impl ClientStore {

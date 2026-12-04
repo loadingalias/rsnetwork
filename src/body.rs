@@ -126,6 +126,14 @@ pub enum Collect {
     Interrupted(Outcome),
 }
 
+impl Collect {
+    /// The result of a collect that ended, or `None` for [`More`](Self::More): a binding waits
+    /// for the next part then.
+    pub fn ended(self) -> Option<Self> {
+        (!matches!(self, Self::More)).then_some(self)
+    }
+}
+
 impl Consumer {
     /// Makes a consumer of one body.
     pub const fn new() -> Self {

@@ -5,21 +5,24 @@
 #![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::host::Io as _;
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     Authentication, CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Group, Identity, Limits, Peer,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
+    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits,
 };
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::At;
+use fixtures::{at, budget, clock, own_regions};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -51,35 +54,6 @@ const ENDPOINT: Endpoint = Endpoint {
     ecn: Ecn::NotEct,
     segment: None,
 };
-
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
-}
-
-/// The time `ms` milliseconds after the start of a test.
-fn at(ms: u64) -> Instant {
-    Instant::new(clock(), ms * 1_000_000)
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
-}
 
 fn identity((chain, key): (&[u8], &[u8])) -> Identity {
     Identity {

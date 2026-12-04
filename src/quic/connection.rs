@@ -674,11 +674,8 @@ impl fmt::Debug for AddressToken {
 impl AddressToken {
     fn copy(bytes: &[u8], service: [u8; 32], budget: &Budget) -> Result<Self, Error> {
         let storage = budget.reserve(bytes.len() as u64).map_err(|_| endpoint::NO_ROOM)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(bytes.len()).map_err(|_| endpoint::NO_ROOM)?;
-        data.extend_from_slice(bytes);
         Ok(Self {
-            bytes: data,
+            bytes: crate::host::try_copy(bytes).map_err(|_| endpoint::NO_ROOM)?,
             service,
             _storage: storage,
         })
@@ -948,7 +945,7 @@ impl Connection {
         now: Instant,
     ) -> Result<Self, Error> {
         check(&limits, &config.config.alpn_protocols)?;
-        if config.protocols == 0 {
+        if config.config.alpn_protocols.is_empty() {
             return Err(Error::new(Kind::Misuse, "a QUIC client offers no ALPN name"));
         }
         let input_name = name;

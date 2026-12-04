@@ -20,7 +20,9 @@ To include DNS and TCP connection time, create one `client::Operation` before lo
 - `client::Limits`: the limits of the HTTP/1.1 response head (see [HTTP/1.1](http1.md#limits)),
   the HTTP/2 connection (see [HTTP/2](http2.md#settings)), the body, the turn limits, and the size
   of each queue. `head.head_bytes` is also the size of the region of each request head and
-  trailer section, in each version.
+  trailer section, in each version. `body.body_bytes` bounds each response body, in each
+  version: a response whose `content-length` is larger refuses with `Kind::Overload`. On HTTP/2,
+  a body that grows past it resets its stream and ends with `Outcome::Malformed`.
 - A budget for each part of the connection: see [limits](limits.md).
 - Over TLS: a `tls::ClientConfig` and `tls::Limits`, as on the [TLS page](tls.md). The server must
   select ALPN `http/1.1` or no protocol.

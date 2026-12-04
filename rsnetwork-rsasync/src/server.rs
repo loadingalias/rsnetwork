@@ -252,7 +252,7 @@ impl<S: Tcp> Exchange<S> {
     /// Gives the next part of the request body as a view of its received region, with no copy,
     /// or its end with its outcome.
     pub async fn next(&mut self) -> Result<Part, Error> {
-        next_part::<S>(&self.shared, self.stream).await?.ok_or(ENDED)
+        next_part::<S>(&self.shared, self.stream).await
     }
 
     /// Copies the next bytes of the request body into the free capacity of `region`, or gives
@@ -279,10 +279,7 @@ impl<S: Tcp> Exchange<S> {
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
         let stream = self.stream;
         let collected = self.shared.until(Waits::Stream(stream), |server, now| {
-            Ok(match server.collect(stream, now, region)? {
-                Collect::More => None,
-                collect => Some(collect),
-            })
+            Ok(server.collect(stream, now, region)?.ended())
         });
         collected.await?.ok_or(ENDED)
     }
@@ -321,11 +318,12 @@ impl<S: Tcp> Exchange<S> {
     }
 }
 
-/// The next part of the request body on `stream` of `shared`, or `None` after the release.
-pub(crate) async fn next_part<S: Tcp>(shared: &Shared<S, Core>, stream: Stream) -> Result<Option<Part>, Error> {
+/// The next part of the request body on `stream` of `shared`. Refuses after the release.
+pub(crate) async fn next_part<S: Tcp>(shared: &Shared<S, Core>, stream: Stream) -> Result<Part, Error> {
     shared
         .until(Waits::Stream(stream), |server, now| server.next(stream, now))
-        .await
+        .await?
+        .ok_or(ENDED)
 }
 
 impl<S: Tcp> Drop for Exchange<S> {

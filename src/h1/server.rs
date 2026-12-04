@@ -387,10 +387,10 @@ impl Server {
                 return Ok(None);
             }
             let Some(front) = inbound.front() else { return Ok(None) };
-            let region = front.region.clone();
+            let region = &front.region;
             if let Some(head) = self.parser.parse(region.bytes())? {
                 let consumed = head.consumed();
-                let event = self.accept(head, &region)?;
+                let event = self.accept(head, region)?;
                 inbound.consume(consumed).map_err(|_| ParseError::Malformed)?;
                 return Ok(Some(event));
             }

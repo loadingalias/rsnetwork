@@ -176,21 +176,19 @@ impl Connection {
             .and_then(|keys| keys.previous.as_ref().map(|(_, until)| *until));
         let handshake = if self.confirmed { None } else { self.handshake_deadline };
         let validation = self.paths.validation.as_ref().map(|validation| validation.until);
-        let probe = self
-            .paths
-            .probe
-            .as_ref()
-            .map(|probe| earlier(Some(probe.next), Some(probe.until)));
-        Ok(earlier(
-            earlier(
-                earlier(self.idle_deadline()?, handshake),
-                earlier(validation, probe.flatten()),
-            ),
-            earlier(
-                earlier(previous, self.recovery_timer().map(|(at, _)| at)),
-                self.paths.active.pacing_wait,
-            ),
-        ))
+        let probe = self.paths.probe.as_ref();
+        Ok([
+            self.idle_deadline()?,
+            handshake,
+            validation,
+            probe.map(|probe| probe.next),
+            probe.map(|probe| probe.until),
+            previous,
+            self.recovery_timer().map(|(at, _)| at),
+            self.paths.active.pacing_wait,
+        ]
+        .into_iter()
+        .fold(None, earlier))
     }
 
     fn idle_deadline(&self) -> Result<Option<Instant>, Error> {
@@ -469,8 +467,7 @@ impl Connection {
                 let space = &mut self.spaces[0];
                 space.history.discard(&mut self.paths);
                 space.retry.clear();
-                space.keys = Some(packet::initial_keys(scid, Side::Client));
-                space.sealed = 0;
+                space.install(packet::initial_keys(scid, Side::Client));
                 space.send.rewind();
                 space.probe = false;
                 // The connection starts again, with the connection ID of the Retry packet.

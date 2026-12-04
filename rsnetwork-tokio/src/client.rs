@@ -114,12 +114,9 @@ impl Http1 {
     /// the body ends or no longer fits, so it never gives [`Collect::More`]. Only
     /// [`Collect::Complete`] holds a complete body.
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
-        let collected = self.socket.until(|client, now| {
-            Ok(match client.collect(now, region)? {
-                Collect::More => None,
-                collect => Some(collect),
-            })
-        });
+        let collected = self
+            .socket
+            .until(|client, now| Ok(client.collect(now, region)?.ended()));
         collected.await?.ok_or(ENDED)
     }
 
@@ -336,10 +333,7 @@ impl Exchange {
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
         let stream = self.stream;
         let collected = self.shared.until(Waits::Stream(stream), |client, now| {
-            Ok(match client.collect(stream, now, region)? {
-                Collect::More => None,
-                collect => Some(collect),
-            })
+            Ok(client.collect(stream, now, region)?.ended())
         });
         collected.await?.ok_or(ENDED)
     }

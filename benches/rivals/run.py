@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import tarfile
@@ -75,10 +76,13 @@ def build(feature=None):
 
 
 def corpus():
+    """The corpus of the kernel benches, extracted again after each change of its archive."""
+    archive = ROOT / "benches" / "kernels" / "corpus.tar.gz"
     path = HERE / "target" / "corpus"
-    if not path.exists():
-        with tarfile.open(ROOT / "benches" / "kernels" / "corpus.tar.gz") as archive:
-            archive.extractall(path, filter="data")
+    if not path.exists() or path.stat().st_mtime < archive.stat().st_mtime:
+        shutil.rmtree(path, ignore_errors=True)
+        with tarfile.open(archive) as tar:
+            tar.extractall(path, filter="data")
     return path
 
 

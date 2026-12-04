@@ -8,7 +8,6 @@
 use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -28,13 +27,17 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Error, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimits, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    Authentication, CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Closure, Copies, Entropy, Group,
-    Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
-    TimeProvider, Tls, UnixTime,
+    Authentication, ChaCha20Rng, ClientConfig, ClientOptions, Closure, Copies, Entropy, Group, Handshake, Identity,
+    KeyExchangeProfile, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Tls,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{At, certificate};
+use fixtures::{clock, own_regions};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const OTHER_CA: &[u8] = include_bytes!("tls/other-ca.der");
@@ -93,20 +96,6 @@ const ENDPOINT: Endpoint = Endpoint {
 
 const SESSIONS: Resumption = Resumption::Process(NonZeroUsize::new(8).unwrap());
 
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
-}
-
 fn identity((chain, key): (&[u8], &[u8])) -> Identity {
     Identity {
         chain: vec![certificate(chain)],
@@ -141,10 +130,6 @@ fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: 
     .unwrap()
 }
 
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
-}
-
 fn now() -> Option<Instant> {
     Some(Instant::new(clock(), 0))
 }
@@ -155,12 +140,6 @@ fn queues(budget: &Budget) -> (Inbound, Outbound) {
         Inbound::new(limit, budget).unwrap(),
         Outbound::new(limit, budget).unwrap(),
     )
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
 }
 
 fn budget() -> Budget {

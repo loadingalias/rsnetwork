@@ -107,7 +107,7 @@ enum RequestForm {
 
 impl RequestHead {
     #[cfg(feature = "http")]
-    pub(crate) fn backing(&self) -> &crate::buffer::Lease {
+    pub(crate) fn backing(&self) -> &Lease {
         match &self.0 {
             RequestForm::H1(head) => &head.region,
             RequestForm::Multiplexed(head, _) => &head.bytes,
@@ -221,7 +221,7 @@ enum ResponseForm {
 
 impl ResponseHead {
     #[cfg(feature = "http")]
-    pub(crate) fn backing(&self) -> &crate::buffer::Lease {
+    pub(crate) fn backing(&self) -> &Lease {
         match &self.0 {
             ResponseForm::H1(head) => &head.region,
             ResponseForm::Multiplexed(head, _) => &head.bytes,

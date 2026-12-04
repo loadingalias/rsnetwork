@@ -4,7 +4,8 @@ use core::fmt;
 
 use rstypes::capacity::{Budget, Permit};
 
-use super::huffman::put;
+use super::huffman::{Case, put};
+use super::index::zeros;
 use super::table::{Bytes, OVERHEAD, STATIC, Table};
 use super::{DecodeError, FieldLine, Limits, huffman, integer};
 use crate::drive::{Error, Kind};
@@ -48,14 +49,14 @@ pub(crate) struct Buffer<'l> {
     /// The room of the lines. Its first `len` bytes hold the lines of the block so far.
     pub(crate) out: &'l mut [u8],
     pub(crate) len: usize,
-    pub(crate) lines: &'l mut Vec<Span>,
+    lines: &'l mut Vec<Span>,
     /// The size of the decoded list so far (RFC 7541, section 4.1), while it is at most
     /// `list_bytes`.
-    pub(crate) list: usize,
-    pub(crate) list_bytes: usize,
+    list: usize,
+    list_bytes: usize,
     /// The work of the block so far, and its limit.
-    pub(crate) work: usize,
-    pub(crate) limit: usize,
+    work: usize,
+    limit: usize,
 }
 
 /// Where one decoded line is: its name and its value, in 20 bytes.
@@ -220,12 +221,8 @@ impl Decoder {
         let charge = budget
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the decoder"))?;
-        let table = Table::new(limits.table_bytes).ok_or(Error::new(
-            Kind::Overload,
-            "the memory for the decoder is not available",
-        ))?;
         Ok(Self {
-            table,
+            table: Table::new(limits.table_bytes),
             limits,
             limit: limits.table_bytes,
             update: false,
@@ -263,15 +260,7 @@ impl Decoder {
         {
             return Err(DecodeError::Misuse);
         }
-        let mut buffer = Buffer {
-            out: &mut lines.out,
-            len: 0,
-            lines: &mut lines.spans,
-            list: 0,
-            list_bytes: self.limits.list_bytes,
-            work: 0,
-            limit: self.limits.work,
-        };
+        let mut buffer = lines.buffer(self.limits.list_bytes, self.limits.work);
         let result = if self.update && block.first().is_none_or(|&byte| byte & 0xe0 != 0x20) {
             Err(DecodeError::Malformed)
         } else {
@@ -293,7 +282,6 @@ impl Decoder {
 
 /// Decodes `block` with `table` into `buffer`, with size updates to at most `limit`.
 fn run(table: &mut Table, buffer: &mut Buffer, limit: usize, block: &[u8]) -> Result<(), DecodeError> {
-    buffer.lines.clear();
     buffer.charge(block.len())?;
     let mut too_large = false;
     let mut rest = block;
@@ -355,7 +343,7 @@ fn run(table: &mut Table, buffer: &mut Buffer, limit: usize, block: &[u8]) -> Re
                 if !table.reserve(name.len() + value.len()) {
                     return Err(DecodeError::Memory);
                 }
-                table.insert(name.of(buffer.out), value.of(buffer.out));
+                table.insert(name.of(buffer.out), value.of(buffer.out), Case::Same);
             } else {
                 // The line is larger than the buffer, so it is larger than the table, and its
                 // insertion empties the table (RFC 7541, section 4.4).
@@ -369,22 +357,12 @@ fn run(table: &mut Table, buffer: &mut Buffer, limit: usize, block: &[u8]) -> Re
     if too_large { Err(DecodeError::TooLarge) } else { Ok(()) }
 }
 
-/// Reads the representation of one line from the start of `rest`.
+/// Reads the representation of one literal line from the start of `rest`. An indexed line takes
+/// the path of [`run`].
 #[inline(always)]
 fn representation<'r, 'b: 'r>(table: &'r Table, rest: &mut &'b [u8]) -> Result<Representation<'r>, DecodeError> {
     let byte = rest.first().copied().ok_or(DecodeError::Malformed)?;
     let (prefix, insert, never_indexed) = match byte {
-        0x80.. => {
-            let (index, used) = integer::decode(rest, 7).ok_or(DecodeError::Malformed)?;
-            *rest = &rest[used..];
-            let (name, value) = entry(table, index)?;
-            return Ok(Representation {
-                name,
-                value,
-                insert: false,
-                never_indexed: false,
-            });
-        }
         0x40.. => (6, true, false),
         0x10.. => (4, false, true),
         _ => (4, false, false),
@@ -464,9 +442,7 @@ impl Lines {
             .reserve(memory as u64)
             .map_err(|_| Error::new(Kind::Overload, "the budget refused the lines"))?;
         let unavailable = Error::new(Kind::Overload, "the memory for the lines is not available");
-        let mut out = Vec::new();
-        out.try_reserve_exact(room).map_err(|_| unavailable)?;
-        out.resize(room, 0);
+        let out = zeros(room).ok_or(unavailable)?;
         let mut spans = Vec::new();
         spans.try_reserve_exact(count).map_err(|_| unavailable)?;
         Ok(Self {
@@ -476,9 +452,22 @@ impl Lines {
             _charge: charge,
         })
     }
-}
 
-impl Lines {
+    /// The empty lines of the next block, whose list is at most `list_bytes`, with a work limit
+    /// of `limit`.
+    pub(crate) fn buffer(&mut self, list_bytes: usize, limit: usize) -> Buffer<'_> {
+        self.spans.clear();
+        Buffer {
+            out: &mut self.out,
+            len: 0,
+            lines: &mut self.spans,
+            list: 0,
+            list_bytes,
+            work: 0,
+            limit,
+        }
+    }
+
     /// The lines that the last decode wrote.
     pub(crate) fn block(&self) -> Block<'_> {
         Block {

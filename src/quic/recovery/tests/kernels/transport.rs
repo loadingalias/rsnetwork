@@ -72,7 +72,7 @@ pub(super) fn packets(c: &mut Criterion) {
         let mut next = live;
         let mut slots = vec![0; batch];
         cycle(&mut history, &mut paths, &mut next, &mut slots, removal);
-        assert_eq!(history.bytes, live * 1200);
+        assert_eq!(paths.active.flight, live * 1200);
         assert_eq!(number(&paths, history.first), batch as u64);
         assert_eq!(number(&paths, history.last), next - 1);
         group.throughput(Throughput::Elements(batch as u64));

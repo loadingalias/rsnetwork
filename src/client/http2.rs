@@ -6,16 +6,16 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Limits, Request};
-use crate::body::{Collect, Outcome, Part, Read, Trailers};
+use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{
-    AckError, ActionId, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, Turn, misuse, queued,
-    storage,
+    AckError, ActionId, Endpoint, Error, Inbound, Kind, NOT_OPEN, Outbound, Output, Outstanding, Received, Turn,
+    misuse, queued, storage,
 };
 use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, Answer, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Inflow, Session, Step};
+use crate::h2::session::{Breach, Inflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::hpack::FieldLine;
 use crate::link::{Link, TWO, earliest, heads, queues};
@@ -24,6 +24,11 @@ use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Negotiated, Tls};
 use crate::value::{Field, Method, Scheme};
+
+const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
+
+/// The text of the HTTP/1.1 client for the same limit.
+const TOO_LARGE: Error = Error::new(Kind::Overload, "the body is longer than its limit");
 
 impl Engine for Session {
     type Event = Step;
@@ -651,7 +656,7 @@ impl Http2 {
         let index = self
             .find(stream)
             .filter(|&index| !self.exchanges[index].left)
-            .ok_or_else(|| misuse("the stream is not open"))?;
+            .ok_or(NOT_OPEN)?;
         let exchange = &mut self.exchanges[index];
         exchange.lapse(now)?;
         if let Some(error) = exchange.error
@@ -709,10 +714,10 @@ impl Http2 {
         // Each drive can remove an exchange that the application left, so the place of this
         // exchange can change.
         while self.exchanges[index].inflow.waits() && self.pump(now)? {
-            index = self.find(stream).ok_or_else(|| misuse("the stream is not open"))?;
+            index = self.find(stream).ok_or(NOT_OPEN)?;
             self.exchanges[index].inflow.feed();
         }
-        self.find(stream).ok_or_else(|| misuse("the stream is not open"))
+        self.find(stream).ok_or(NOT_OPEN)
     }
 
     /// The work of the streams before each drive: the credit of the bytes that the application
@@ -819,7 +824,8 @@ impl Http2 {
             }
             return Ok(self.link.wait() == Wait::Now);
         };
-        let budget = self.budget();
+        let budget = self.link.engine_ref().budget();
+        let body_bytes = self.limits.body.body_bytes;
         let at = |exchanges: &mut [Exchange], stream: u32| {
             let index = exchanges.iter().position(|exchange| exchange.id == stream)?;
             exchanges[index].changed = true;
@@ -835,9 +841,13 @@ impl Http2 {
                     return Ok(true);
                 };
                 let exchange = &mut self.exchanges[index];
-                let malformed = Error::new(Kind::Malformed, "the server sent a malformed response");
                 match answer {
                     Ok(Answer::Interim) => {}
+                    Ok(Answer::Final(response))
+                        if !exchange.bodiless && response.length().is_some_and(|length| length > body_bytes) =>
+                    {
+                        exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed);
+                    }
                     Ok(Answer::Final(response)) => {
                         let response = if exchange.bodiless {
                             response.bodiless()
@@ -850,14 +860,14 @@ impl Http2 {
                         exchange.deadline.progress(now);
                         if end_stream {
                             if declared.is_some_and(|declared| declared != 0) {
-                                exchange.refuse(ErrorCode::PROTOCOL_ERROR, malformed, Outcome::Malformed);
+                                exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
                             } else {
                                 exchange.inflow.end(Outcome::Complete(None));
                             }
                         }
                     }
                     Err(Refusal::Malformed) => {
-                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, malformed, Outcome::Malformed);
+                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
                     }
                     Err(Refusal::Capacity) => exchange.refuse(
                         ErrorCode::CANCEL,
@@ -878,18 +888,10 @@ impl Http2 {
             Step::Trailers { stream, trailers } => {
                 if let Some(index) = at(&mut self.exchanges, stream) {
                     let exchange = &mut self.exchanges[index];
-                    let malformed = Error::new(Kind::Malformed, "the server sent a malformed response");
-                    match trailers {
-                        Ok(_)
-                            if exchange
-                                .declared
-                                .is_some_and(|declared| declared != exchange.inflow.received()) =>
-                        {
-                            exchange.refuse(ErrorCode::PROTOCOL_ERROR, malformed, Outcome::Malformed);
-                        }
-                        Ok(lines) => exchange.inflow.end(Outcome::Complete(Some(Trailers { lines }))),
+                    match exchange.inflow.trailers(trailers, exchange.declared) {
+                        Ok(()) => {}
                         Err(Refusal::Malformed) => {
-                            exchange.refuse(ErrorCode::PROTOCOL_ERROR, malformed, Outcome::Malformed);
+                            exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
                         }
                         Err(Refusal::Capacity) => exchange.refuse(
                             ErrorCode::CANCEL,
@@ -908,7 +910,6 @@ impl Http2 {
                     return Ok(true);
                 };
                 let exchange = &mut self.exchanges[index];
-                let malformed = Error::new(Kind::Malformed, "the server sent a malformed response");
                 if exchange.reset.is_some() || exchange.inflow.ended() || exchange.left {
                     exchange.inflow.discard(data);
                     return Ok(true);
@@ -916,22 +917,18 @@ impl Http2 {
                 if data.initialized() != 0 {
                     exchange.deadline.progress(now);
                 }
-                let total = exchange.inflow.received().saturating_add(data.initialized() as u64);
-                if exchange.declared.is_some_and(|declared| total > declared) {
-                    exchange.inflow.discard(data);
-                    exchange.refuse(ErrorCode::PROTOCOL_ERROR, malformed, Outcome::Malformed);
-                } else if exchange.inflow.data(data, &budget).is_err() {
-                    exchange.refuse(
+                match exchange
+                    .inflow
+                    .receive(data, end_stream, exchange.declared, body_bytes, budget)
+                {
+                    Ok(()) => {}
+                    Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed),
+                    Err(Breach::TooLarge) => exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed),
+                    Err(Breach::Capacity) => exchange.refuse(
                         ErrorCode::CANCEL,
                         Error::new(Kind::Overload, "the budget refused a part of the body"),
                         Outcome::Cancelled,
-                    );
-                } else if end_stream {
-                    if exchange.declared.is_some_and(|declared| declared != total) {
-                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, malformed, Outcome::Malformed);
-                    } else {
-                        exchange.inflow.end(Outcome::Complete(None));
-                    }
+                    ),
                 }
             }
             Step::Reset { stream, code } => {
@@ -990,10 +987,6 @@ impl Http2 {
             exchange.reset = None;
             exchange.end(error, outcome);
         }
-    }
-
-    fn budget(&mut self) -> Budget {
-        self.link.engine().0.budget().clone()
     }
 }
 

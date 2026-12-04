@@ -16,7 +16,6 @@ use rsnetwork::host::shared::BodyStep;
 use rsnetwork::host::{Io as _, Pools};
 use rsnetwork::message::{ResponseHead, Stream};
 use rsnetwork::priority::Priority;
-use rsnetwork::time::Deadline;
 use rsnetwork::tls::{ExportError, Negotiated};
 use rsnetwork::value::Field;
 
@@ -54,7 +53,8 @@ impl<S: Tcp> Http1<S> {
     /// [`Http1::send`](rsnetwork::client::Http1::send) does. It waits while the body before
     /// drains and while the transport holds the last request head. Send a body with
     /// [`write`](Self::write), and end it with [`finish`](Self::finish).
-    pub async fn send(&mut self, request: &Request<'_>, deadline: Deadline) -> Result<(), Error> {
+    pub async fn send(&mut self, request: &Request<'_>, deadline: impl Into<ResponseDeadline>) -> Result<(), Error> {
+        let deadline = deadline.into();
         let sent = self
             .socket
             .until(|client, now| Ok(client.send(request, deadline, now)?.then_some(())));
@@ -117,12 +117,9 @@ impl<S: Tcp> Http1<S> {
     /// the body ends or no longer fits, so it never gives [`Collect::More`]. Only
     /// [`Collect::Complete`] holds a complete body.
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
-        let collected = self.socket.until(|client, now| {
-            Ok(match client.collect(now, region)? {
-                Collect::More => None,
-                collect => Some(collect),
-            })
-        });
+        let collected = self
+            .socket
+            .until(|client, now| Ok(client.collect(now, region)?.ended()));
         collected.await?.ok_or(ENDED)
     }
 
@@ -394,10 +391,7 @@ impl<S: Tcp> Exchange<S> {
     pub async fn collect<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Result<Collect, Error> {
         let stream = self.stream;
         let collected = self.shared.until(Waits::Stream(stream), |client, now| {
-            Ok(match client.collect(stream, now, region)? {
-                Collect::More => None,
-                collect => Some(collect),
-            })
+            Ok(client.collect(stream, now, region)?.ended())
         });
         collected.await?.ok_or(ENDED)
     }

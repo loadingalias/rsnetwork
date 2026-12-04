@@ -3,7 +3,6 @@
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use std::io;
-use std::net::ToSocketAddrs as _;
 
 use rsasync::blocking::{Failed, Reason, Submitter};
 use rsnetwork::drive::{Error, Kind};
@@ -66,11 +65,12 @@ impl Blocking {
         port: u16,
         addresses_max: NonZeroUsize,
     ) -> Result<io::Result<Vec<SocketAddr>>, Error> {
-        let host = host.to_owned();
-        self.run(move || {
-            let addresses = (host.as_str(), port).to_socket_addrs()?;
-            Ok(addresses.take(addresses_max.get()).collect())
-        })
-        .await
+        let mut name = String::new();
+        if name.try_reserve_exact(host.len()).is_err() {
+            return Ok(Err(io::ErrorKind::OutOfMemory.into()));
+        }
+        name.push_str(host);
+        self.run(move || rsnetwork::host::addresses((name.as_str(), port), addresses_max))
+            .await
     }
 }

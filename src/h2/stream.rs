@@ -41,7 +41,7 @@ use super::connection::Fault;
 use super::frame::{ErrorCode, MAX_STREAM, MIN_FRAME_SIZE};
 use super::schedule::Schedule;
 use super::{Role, Settings};
-use crate::drive::{Error, Kind};
+use crate::drive::{Error, Kind, NOT_OPEN};
 use crate::hpack::FieldLine;
 use crate::priority::Priority;
 
@@ -361,12 +361,18 @@ impl Streams {
     fn close_done(&mut self, index: usize) {
         let stream = &self.table[index];
         if stream.sending == Part::Done && stream.receiving == Part::Done {
-            if self.hold_done {
-                self.hold(index, Closed::Ended);
-            } else {
-                let stream = self.remove(index);
-                self.record(stream.id, Closed::Ended);
-            }
+            self.end_at(index, Closed::Ended);
+        }
+    }
+
+    /// Ends the stream at `index` as `closed`. With `hold_done`, its slot stays held until the
+    /// application closes it.
+    fn end_at(&mut self, index: usize, closed: Closed) {
+        if self.hold_done {
+            self.hold(index, closed);
+        } else {
+            let stream = self.remove(index);
+            self.record(stream.id, closed);
         }
     }
 
@@ -1031,12 +1037,7 @@ impl Streams {
     /// stays held until the application closes it.
     pub(super) fn close(&mut self, id: u32) {
         if let Some(index) = self.find(id) {
-            if self.hold_done {
-                self.hold(index, Closed::Ours);
-            } else {
-                let stream = self.remove(index);
-                self.record(stream.id, Closed::Ours);
-            }
+            self.end_at(index, Closed::Ours);
         }
     }
 
@@ -1096,7 +1097,7 @@ impl Streams {
     }
 
     fn open_index(&self, id: u32) -> Result<usize, Error> {
-        self.find(id).ok_or(Error::new(Kind::Misuse, "the stream is not open"))
+        self.find(id).ok_or(NOT_OPEN)
     }
 }
 

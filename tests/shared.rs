@@ -23,8 +23,12 @@ use rsnetwork::host::shared::{Interest, Registration, Shared, Step, Transport, T
 use rsnetwork::host::{Io, Wait};
 use rsnetwork::message::Stream;
 use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
-use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{Authority, Method, Status, Target};
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{at, budget, clock};
 
 const TURN: TurnLimits = TurnLimits {
     bytes: 1 << 20,
@@ -72,19 +76,6 @@ const BODY: BodyLimits = BodyLimits {
     trailer_bytes: 256,
     trailer_fields: 4,
 };
-
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
-}
-
-/// The time `ms` milliseconds after the start of a test.
-fn at(ms: u64) -> Instant {
-    Instant::new(clock(), ms * 1_000_000)
-}
-
-fn budget() -> Budget {
-    Budget::new(NonZeroU64::new(1 << 24).unwrap())
-}
 
 /// A pool whose one slot holds no TLS record.
 fn own_regions() -> Pool {

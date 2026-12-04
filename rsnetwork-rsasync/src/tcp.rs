@@ -66,16 +66,6 @@ pub(crate) mod sealed {
         fn rc<X>(value: X) -> Self::Rc<X>;
         fn downgrade<X>(rc: &Self::Rc<X>) -> Self::Weak<X>;
         fn upgrade<X>(weak: &Self::Weak<X>) -> Option<Self::Rc<X>>;
-
-        /// The read of one part of a request body that waits in a Tower reader, in a box: the one
-        /// type of the binding that is `Send` only on the movable pool.
-        type Waiting: Future<Output = Result<Option<rsnetwork::body::Part>, rsnetwork::drive::Error>> + Unpin;
-        fn waiting(
-            shared: Self::Rc<crate::shared::Shared<Self, rsnetwork::server::Http>>,
-            stream: rsnetwork::message::Stream,
-        ) -> Self::Waiting
-        where
-            Self: super::Tcp;
     }
 }
 
@@ -139,8 +129,6 @@ impl sealed::Stream for local::TcpStream {
     type Cell<X> = RefCell<X>;
     type Rc<X> = Rc<X>;
     type Weak<X> = rc::Weak<X>;
-    type Waiting =
-        core::pin::Pin<Box<dyn Future<Output = Result<Option<rsnetwork::body::Part>, rsnetwork::drive::Error>>>>;
 
     calls!(local);
 
@@ -163,21 +151,12 @@ impl sealed::Stream for local::TcpStream {
     fn upgrade<X>(weak: &Self::Weak<X>) -> Option<Self::Rc<X>> {
         weak.upgrade()
     }
-
-    fn waiting(
-        shared: Self::Rc<crate::shared::Shared<Self, rsnetwork::server::Http>>,
-        stream: rsnetwork::message::Stream,
-    ) -> Self::Waiting {
-        Box::pin(async move { crate::server::next_part::<Self>(&shared, stream).await })
-    }
 }
 
 impl sealed::Stream for movable::TcpStream {
     type Cell<X> = Mutex<X>;
     type Rc<X> = Arc<X>;
     type Weak<X> = sync::Weak<X>;
-    type Waiting =
-        core::pin::Pin<Box<dyn Future<Output = Result<Option<rsnetwork::body::Part>, rsnetwork::drive::Error>> + Send>>;
 
     calls!(movable);
 
@@ -200,12 +179,5 @@ impl sealed::Stream for movable::TcpStream {
 
     fn upgrade<X>(weak: &Self::Weak<X>) -> Option<Self::Rc<X>> {
         weak.upgrade()
-    }
-
-    fn waiting(
-        shared: Self::Rc<crate::shared::Shared<Self, rsnetwork::server::Http>>,
-        stream: rsnetwork::message::Stream,
-    ) -> Self::Waiting {
-        Box::pin(async move { crate::server::next_part::<Self>(&shared, stream).await })
     }
 }

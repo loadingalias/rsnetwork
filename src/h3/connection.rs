@@ -184,6 +184,19 @@ pub(super) fn misuse(reason: &'static str) -> Error {
     HostError::new(Kind::Misuse, reason).into()
 }
 
+/// A copy of `data` in a slot of `pool`, or in a region of its own, charged to `budget`, when the
+/// pool has no free slot. `data` fits in a slot.
+pub(super) fn copy(data: &[u8], pool: &mut Pool, budget: &Budget) -> Option<Lease> {
+    if let Ok(slot) = pool.acquire() {
+        let mut out = WriteLoan::new(slot);
+        assert_eq!(out.fill_from(data), data.len(), "the data fits in a slot");
+        return Some(Lease::from(out.into_inner()));
+    }
+    let (mut bytes, charge) = region(data.len(), budget)?;
+    bytes.extend_from_slice(data);
+    Some(charged(bytes, charge))
+}
+
 pub(super) struct Scratch {
     pub(super) loan: WriteLoan<Vec<u8>>,
     charge: Permit,
@@ -197,16 +210,7 @@ impl Scratch {
         })
     }
     pub(super) fn drain(&mut self, pool: &mut Pool, budget: &Budget) -> Option<Lease> {
-        let data = self.loan.filled();
-        let lease = if let Ok(slot) = pool.acquire() {
-            let mut out = WriteLoan::new(slot);
-            assert_eq!(out.fill_from(data), data.len());
-            Lease::from(out.into_inner())
-        } else {
-            let (mut bytes, charge) = region(data.len(), budget)?;
-            bytes.extend_from_slice(data);
-            charged(bytes, charge)
-        };
+        let lease = copy(self.loan.filled(), pool, budget)?;
         let mut buffer = mem::replace(&mut self.loan, WriteLoan::new(Vec::new())).into_inner();
         buffer.clear();
         self.loan = WriteLoan::new(buffer);
@@ -498,13 +502,8 @@ impl Connection {
             self.rest = None;
             return;
         }
-        match self.rest.map(|rest| rest.is_reached(now)) {
-            None => self.rest = now.checked_add(crate::hpack::REST_DELAY).ok().map(Deadline::at),
-            Some(Ok(false)) => {}
-            Some(_) => {
-                self.encoder.rest();
-                self.rest = None;
-            }
+        if crate::hpack::rest_due(&mut self.rest, now) {
+            self.encoder.rest();
         }
     }
 

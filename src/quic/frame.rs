@@ -520,15 +520,10 @@ impl<'a> Frame<'a> {
                 code,
                 final_size,
             } => {
-                writer.u8(0x04)?;
-                [stream, code, final_size]
-                    .into_iter()
-                    .try_for_each(|value| writer.varint(value))
+                two(writer, 0x04, stream, code)?;
+                writer.varint(final_size)
             }
-            Self::StopSending { stream, code } => {
-                writer.u8(0x05)?;
-                [stream, code].into_iter().try_for_each(|value| writer.varint(value))
-            }
+            Self::StopSending { stream, code } => two(writer, 0x05, stream, code),
             Self::Crypto { offset, data } => {
                 writer.u8(0x06)?;
                 writer.varint(offset)?;
@@ -569,12 +564,12 @@ impl<'a> Frame<'a> {
                 writer.bytes(&reset_token)
             }
             Self::RetireConnectionId { sequence } => one(writer, 0x19, sequence),
-            Self::PathChallenge { data } => {
-                writer.u8(0x1a)?;
-                writer.bytes(&data)
-            }
-            Self::PathResponse { data } => {
-                writer.u8(0x1b)?;
+            Self::PathChallenge { data } | Self::PathResponse { data } => {
+                writer.u8(if matches!(self, Self::PathChallenge { .. }) {
+                    0x1a
+                } else {
+                    0x1b
+                })?;
                 writer.bytes(&data)
             }
             Self::ConnectionClose {

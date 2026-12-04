@@ -6,22 +6,20 @@
 //! chain of many one-byte certificates, a chain larger than a record, mTLS, and resumption.
 #![cfg(feature = "os-entropy")]
 
-use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use core::time::Duration;
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimits, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Entropy, Handshake, Identity, Limits, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, TimeProvider, Tls, UnixTime,
+    ServerConfig, ServerOptions, Tls,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -30,6 +28,11 @@ mod counting;
 
 use charges::{CLIENT_END, EXCESS, SERVER_END, budget, check, owned};
 use counting::allocations;
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{At, certificate};
+use fixtures::{clock, own_regions};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -80,20 +83,6 @@ const ENDPOINT: Endpoint = Endpoint {
     segment: None,
 };
 
-/// A wall clock that stays at one time.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
-
-fn certificate(der: &[u8]) -> CertificateDer<'static> {
-    CertificateDer::from(der.to_vec())
-}
-
 /// `count` certificate entries of one byte each. A peer checks only the path from the end-entity
 /// certificate to a root, so it keeps these entries and their copies.
 fn tiny(count: usize) -> Vec<CertificateDer<'static>> {
@@ -107,10 +96,6 @@ fn identity((leaf, key): (&[u8], &[u8]), extra: Vec<CertificateDer<'static>>) ->
         chain,
         key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
     }
-}
-
-fn clock() -> ClockDomain {
-    ClockDomain::new(1, Suspend::Pauses)
 }
 
 fn now() -> Option<Instant> {
@@ -403,17 +388,6 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>) {
         pair.close();
     }
     (EXCESS.get(), handshakes)
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
 }
 
 #[test]

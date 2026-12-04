@@ -570,6 +570,9 @@ pub fn queued<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     }
 }
 
+/// The refusal of a call for a stream that is not open.
+pub(crate) const NOT_OPEN: Error = misuse("the stream is not open");
+
 /// A refusal of a call that the state of the connection does not permit.
 pub(crate) const fn misuse(reason: &'static str) -> Error {
     Error::new(Kind::Misuse, reason)

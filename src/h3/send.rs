@@ -4,7 +4,7 @@ use core::alloc::Layout;
 use core::num::NonZeroU32;
 use std::collections::VecDeque;
 
-use super::connection::{Code, Connection, Error, Limits, MethodKind, Phase, ROOM, Scratch, empty, misuse};
+use super::connection::{Code, Connection, Error, Limits, MethodKind, Phase, ROOM, Scratch, copy, empty, misuse};
 use super::frame::{Header, Kind};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
@@ -18,7 +18,9 @@ use crate::varint;
 pub(super) const CONTROL: usize = 0;
 pub(super) const ENCODER: usize = 1;
 pub(super) const DECODER: usize = 2;
-const PREFIX_ROOM: usize = 16 + 22;
+const PREFIX_ROOM: usize = HEADER + 22;
+/// The room of the header of a frame: its type and its length, two variable-length integers.
+const HEADER: usize = 16;
 pub(super) const REQUEST_PRIORITY: quic::Priority = quic::Priority {
     urgency: 3,
     incremental: false,
@@ -71,12 +73,17 @@ pub(super) struct Output {
     /// Encoder-stream bytes promised to field sections and not yet admitted to QUIC.
     encoder_pending: u64,
     encoder_room: usize,
+    /// A slot for the header of a DATA frame for each place of `writes`. A header with no free
+    /// slot copies into a region of its own.
+    headers: Pool,
 }
 impl Output {
     pub(super) fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let count = limits.requests.checked_add(3).ok_or(ROOM)?;
         let (writes, places) = storage::<Write>(count, budget).ok_or(ROOM)?;
         let writes = VecDeque::from(writes);
+        let slots = u32::try_from(count).ok().and_then(NonZeroU32::new).ok_or(ROOM)?;
+        let headers = Pool::new(budget, slots, Layout::new::<[u8; HEADER]>()).map_err(|_| ROOM)?;
         Ok(Self {
             critical: [
                 Critical::new(limits.control_bytes, budget)?,
@@ -92,6 +99,7 @@ impl Output {
             flow_reserve: 0,
             encoder_pending: 0,
             encoder_room: 0,
+            headers,
         })
     }
     pub(super) fn started(&self) -> bool {
@@ -170,7 +178,7 @@ impl Connection {
     }
     fn control_frame(&mut self, kind: Kind, payload: &[u8]) -> Result<(), Error> {
         let out = self.out.loan(CONTROL);
-        let mut header = [0; 16];
+        let mut header = [0; HEADER];
         let n = Header {
             kind,
             len: payload.len() as u64,
@@ -288,7 +296,7 @@ impl Connection {
                 if status < 200 {
                     Phase::Head
                 } else {
-                    Phase::Body(method.length(h.status.code(), h.length))
+                    Phase::Body(method.length(status, h.length))
                 }
             }
             Phase::Body(None | Some(0)) => {
@@ -318,7 +326,7 @@ impl Connection {
         self.out.encoder_pending += added as u64;
         let mut bytes = section.into_inner();
         let field_bytes = bytes.len() - PREFIX_ROOM + prefix.bytes().len();
-        let mut header = [0; 16];
+        let mut header = [0; HEADER];
         let n = Header {
             kind: Kind::HEADERS,
             len: field_bytes as u64,
@@ -362,7 +370,7 @@ impl Connection {
             next.finish()
                 .map_err(|_| misuse("the body does not match its content-length"))?;
         }
-        let mut header = [0; 16];
+        let mut header = [0; HEADER];
         let n = Header {
             kind: Kind::DATA,
             len: len as u64,
@@ -370,11 +378,10 @@ impl Connection {
         .write(&mut header)
         .map_err(|_| ROOM)?;
         self.out.check(len.checked_add(n).ok_or(ROOM)?)?;
-        let (mut bytes, charge) = region(n, &self.budget).ok_or(ROOM)?;
-        bytes.extend_from_slice(&header[..n]);
+        let first = copy(&header[..n], &mut self.out.headers, &self.budget).ok_or(ROOM)?;
         self.out.push(Write {
             id,
-            first: charged(bytes, charge),
+            first,
             second: (len != 0).then(|| data.clone()),
             fin: end,
         });
