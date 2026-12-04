@@ -40,7 +40,7 @@
 //!   [`Closure::Unnotified`]. Only a protocol with its own framing can then tell that no byte is
 //!   lost.
 
-mod export;
+pub(crate) mod export;
 pub(crate) mod memory;
 mod peer;
 mod profile;

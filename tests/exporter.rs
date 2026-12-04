@@ -4,13 +4,19 @@
 //! server derives the proof that it expects on its own end. The test is the binding of both ends.
 #![cfg(feature = "os-entropy")]
 
+#[expect(dead_code, reason = "the exporter case uses only a QUIC pair after its handshake")]
+mod quic_path;
+
+/// The datagrams of the QUIC pair move in memory.
+type Net = quic_path::Memory;
+
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
-use rsnetwork::body::Part;
+use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Http1};
@@ -20,8 +26,8 @@ use rsnetwork::h2;
 use rsnetwork::host::Io as _;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX, Entropy,
-    ExportError, Handshake, Identity, Limits, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
+    CertificateDer, ClientConfig, ClientOptions, Closure, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX,
+    Entropy, ExportError, Handshake, Identity, Limits, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
     ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
 };
 
@@ -202,6 +208,22 @@ fn a_proof_binds_one_connection_and_one_authentication_instance() {
     assert_eq!(prove(&second.0, &initial), prove(&second.1, &initial));
 }
 
+/// A proof binds its transport too (N514). A QUIC connection and a TLS connection over TCP
+/// between the same client and server expect other bytes, so a proof of one does not verify on
+/// the other one.
+#[test]
+fn a_proof_of_a_tls_connection_does_not_verify_on_a_quic_connection() {
+    let tls = connect(&configs(Resumption::Off));
+    let quic = quic_path::Pair::with(quic_path::Setup::default());
+    let initial = context(b"initial", 1);
+    let mut expected = [0; 32];
+    quic.server.export(LABEL, &initial, &mut expected).unwrap();
+    let mut proof = [0; 32];
+    quic.client.export(LABEL, &initial, &mut proof).unwrap();
+    assert_eq!(proof, expected, "both ends of the QUIC connection");
+    assert_ne!(prove(&tls.0, &initial), expected);
+}
+
 #[test]
 fn a_resumed_connection_derives_from_its_own_regular_exporter() {
     let configs = configs(Resumption::Process(NonZeroUsize::new(4).unwrap()));
@@ -240,6 +262,46 @@ fn each_argument_outside_its_limit_refuses_with_its_name_and_leaves_zeros() {
     client.export(&label, &context, &mut near).unwrap();
     server.export(&label, &context, &mut far).unwrap();
     assert_eq!(near, far);
+}
+
+/// A client sends its proof and closes: the server reads the proof and then the `close_notify`.
+/// The server did not close, and it can still answer on the connection, so it derives the proof
+/// that it expects after that clean end. After an end with no `close_notify`, no byte can go on
+/// the connection, and the derivation refuses. After its own close, the server refuses too.
+#[test]
+fn a_derivation_goes_on_after_the_clean_end_of_the_peer_and_refuses_after_a_cut() {
+    let configs = configs(Resumption::Off);
+    let initial = context(b"initial", 1);
+    let mut output = [0; 32];
+
+    let mut pair = connect(&configs);
+    let proof = prove(&pair.0, &initial);
+    pair.0.write(&Lease::from(proof.to_vec()), now()).unwrap();
+    pair.0.close(now()).unwrap();
+    run(&mut pair);
+    let mut received = Vec::new();
+    let end = loop {
+        match pair.1.next(now()).unwrap() {
+            Some(Part::Data(data)) => received.extend_from_slice(data.bytes()),
+            other => break other,
+        }
+    };
+    assert_matches!(end, Some(Part::End(Outcome::Complete(None))));
+    assert_eq!(pair.1.closure(), Some(Closure::Notified));
+    assert_eq!(
+        received,
+        prove(&pair.1, &initial),
+        "the server verifies after the clean end"
+    );
+    pair.1.close(now()).unwrap();
+    assert_eq!(pair.1.export(LABEL, b"", &mut output), Err(ExportError::Closed));
+
+    // The transport ends with no `close_notify`.
+    let mut cut = connect(&configs);
+    cut.1.end_input();
+    cut.1.drive(now()).unwrap();
+    assert_eq!(cut.1.closure(), Some(Closure::Unnotified));
+    assert_eq!(cut.1.export(LABEL, b"", &mut output), Err(ExportError::Closed));
 }
 
 #[test]

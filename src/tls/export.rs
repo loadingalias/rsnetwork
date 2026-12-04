@@ -2,7 +2,9 @@
 
 use core::fmt;
 
-use super::{Phase, Tls};
+use rustls::KeyingMaterialExporter;
+
+use super::{Closure, Phase, Tls};
 use crate::host::{Connection, Engine};
 
 /// The prefix of the exporter labels that the family reserves for its own channels, for example
@@ -29,8 +31,8 @@ pub enum ExportError {
     Handshake,
     /// The connection has no TLS, so it has no exporter.
     Unavailable,
-    /// The connection ended: this end closed or failed, or the input of the peer ended. Only a
-    /// new connection gives new material.
+    /// The connection ended: this end closed or failed, or the input of the peer ended with no
+    /// `close_notify`. Only a new connection gives new material.
     Closed,
     /// The label is empty, longer than [`EXPORT_LABEL_MAX`], or starts with
     /// [`RESERVED_LABEL_PREFIX`].
@@ -66,6 +68,10 @@ impl<E> Tls<E> {
     /// The exporter secret stays in rustls. A derivation is not authorization, and not freshness:
     /// bind a fresh context, for example an authentication instance, into each proof.
     ///
+    /// A derivation goes on after the `close_notify` of the peer, until this end closes: this end
+    /// can still send on the connection, for example its answer to a proof that it read to its
+    /// end. After an end with no `close_notify`, no byte can go, and the derivation refuses.
+    ///
     /// Refuses with the [`ExportError`] of each case, and then writes zeros to `output`.
     pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), ExportError> {
         let derived = self.derive(label, context, output);
@@ -77,30 +83,43 @@ impl<E> Tls<E> {
 
     /// The checks and the derivation of [`export`](Self::export).
     fn derive(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), ExportError> {
-        if label.is_empty() || label.len() > EXPORT_LABEL_MAX || label.starts_with(RESERVED_LABEL_PREFIX) {
-            return Err(ExportError::Label);
-        }
-        if context.len() > EXPORT_CONTEXT_MAX {
-            return Err(ExportError::Context);
-        }
-        if output.is_empty() || output.len() > EXPORT_OUTPUT_MAX {
-            return Err(ExportError::Length);
-        }
+        checked(label, context, output)?;
         let records = match &self.phase {
             Phase::Handshake(_) => return Err(ExportError::Handshake),
             Phase::Failed => return Err(ExportError::Closed),
             Phase::Records(records) => records,
         };
-        if self.end.is_some() || self.closure.is_some() {
+        // After the `close_notify` of the peer, this end can still send, so it still derives.
+        if self.end.is_some() || matches!(self.closure, Some(Closure::Unnotified | Closure::Reset)) {
             return Err(ExportError::Closed);
         }
-        let derived = records.exporter.derive(label, Some(context), &mut *output);
-        assert!(
-            derived.is_ok(),
-            "rustls derives each request within the limits of the profile"
-        );
+        derive(&records.exporter, label, context, output);
         Ok(())
     }
+}
+
+/// Refuses a label, a context, or an output outside its limit.
+pub(crate) fn checked(label: &[u8], context: &[u8], output: &[u8]) -> Result<(), ExportError> {
+    if label.is_empty() || label.len() > EXPORT_LABEL_MAX || label.starts_with(RESERVED_LABEL_PREFIX) {
+        return Err(ExportError::Label);
+    }
+    if context.len() > EXPORT_CONTEXT_MAX {
+        return Err(ExportError::Context);
+    }
+    if output.is_empty() || output.len() > EXPORT_OUTPUT_MAX {
+        return Err(ExportError::Length);
+    }
+    Ok(())
+}
+
+/// Derives `output` from `exporter`, the regular exporter of an established connection, after
+/// [`checked`] passed its arguments.
+pub(crate) fn derive(exporter: &KeyingMaterialExporter, label: &[u8], context: &[u8], output: &mut [u8]) {
+    let derived = exporter.derive(label, Some(context), output);
+    assert!(
+        derived.is_ok(),
+        "rustls derives each request within the limits of the profile"
+    );
 }
 
 impl<E: Engine> Connection<Tls<E>> {

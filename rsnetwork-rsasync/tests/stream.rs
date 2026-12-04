@@ -266,7 +266,7 @@ each_mode! {
             }
 
             // A TLS stream for another protocol. The client closes after a byte that the server
-            // writes after its derivation: a server that read `close_notify` refuses with `Closed`.
+            // writes after its derivation.
             let (mut listener, address) = mode::listener().await;
             let serving = mode::spawn(async move {
                 let mut stream = accept(&mut listener).await;

@@ -216,9 +216,17 @@ impl Connection {
     /// When rustls completed the handshake: the facts, the parameters of the peer, and on a
     /// server the confirmation and its HANDSHAKE_DONE.
     fn completed(&mut self) -> Result<(), Failure> {
+        // rustls gives the regular exporter one time, when the handshake completed.
+        let done = |exporter: Result<rustls::KeyingMaterialExporter, rustls::Error>| exporter.ok();
         self.tls = match core::mem::replace(&mut self.tls, Tls::Failed) {
-            Tls::Client(ClientHandshake::Complete(connection)) => Tls::ClientDone(connection),
-            Tls::Server(ServerHandshake::Complete(connection)) => Tls::ServerDone(connection),
+            Tls::Client(ClientHandshake::Complete(mut connection)) => {
+                self.exporter = done(connection.exporter());
+                Tls::ClientDone(connection)
+            }
+            Tls::Server(ServerHandshake::Complete(mut connection)) => {
+                self.exporter = done(connection.exporter());
+                Tls::ServerDone(connection)
+            }
             other => other,
         };
         if self.facts.is_some() {

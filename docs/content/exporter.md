@@ -1,7 +1,7 @@
-# Bind a proof to a TLS connection
+# Bind a proof to a TLS or QUIC connection
 
-Each TLS connection can derive keying material from its regular exporter (RFC 8446, section
-7.5). Both ends of one connection derive the same bytes, and another connection, label, or context
+Each TLS connection, and each QUIC connection, can derive keying material from its regular
+exporter (RFC 8446, section 7.5). Both ends of one connection derive the same bytes, and another connection, label, or context
 gives other bytes. Use it to bind a proof of possession to one connection, as a native session
 profile of an authentication library does.
 
@@ -12,12 +12,14 @@ instance that the verifier names, and check the authorization of the peer on its
 rsnetwork is in development and has no release. The exporter has run evidence over TLS 1.3 on
 macOS (aarch64): on the caller-driven host in memory, and on the Tokio binding over loopback, for
 HTTP/1.1, HTTP/2, and TLS streams. On the rsasync binding over loopback, it has run evidence there
-for the same three, on the local workers and on the movable pool.
+for the same three, on the local workers and on the movable pool. On a QUIC connection, it has
+run evidence on the caller-driven host in memory.
 
 ## Prerequisites
 
 - A TLS connection of rsnetwork, after its handshake: see [run a connection over TLS
-  1.3](tls.md). Over TCP with no TLS, a connection has no exporter.
+  1.3](tls.md). Or a `quic::Connection`, after its handshake. Over TCP with no TLS, a connection
+  has no exporter.
 - A label for your protocol, and a context for each proof.
 
 ## Derive and verify a proof
@@ -54,15 +56,17 @@ other secrets.
 A proof does not verify on another connection, also between the same client and server. It does
 not verify for another context, so a renewal with a new instance needs a new proof.
 
-Derive before a read that can give the end of the peer. After that end, also a clean one with
-`close_notify`, `export` refuses with `Closed`. So a client keeps its connection open until the
-server verified its proof.
+A derivation goes on after the `close_notify` of the peer, until your end closes. So a client can
+send its proof and close, and the server derives the proof that it expects after it read that
+clean end. After an end with no `close_notify`, or a reset, no byte can go on the connection, and
+`export` refuses with `Closed`.
 
 ## The call
 
 | Type | Call |
 | --- | --- |
 | `tls::Tls`, `tls::Stream` | `export(label, context, &mut output)` |
+| `quic::Connection` | `export(label, context, &mut output)`, with the same limits and refusals |
 | `client::Http1`, `client::Http2`, `server::Http` | `export(label, context, &mut output)` |
 | `rsnetwork_tokio::client::Http1`, `client::Http2`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
 | `rsnetwork_rsasync::client::Http1`, `client::Http2`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
@@ -70,6 +74,13 @@ server verified its proof.
 `export` fills `output` with `output.len()` bytes, or refuses with an `ExportError`. The call
 derives from the regular exporter only, never from the early exporter: 0-RTT is off, and a
 resumed connection derives from its own regular exporter.
+
+On QUIC, the handshake is the TLS 1.3 handshake of the connection (RFC 9001), and the call derives
+from its regular exporter. A proof of a QUIC connection does not verify on a TLS connection over
+TCP between the same client and server, and a proof of that TLS connection does not verify on
+the QUIC connection. A QUIC connection has no half-close: after its close, of either end, `export`
+refuses with `Closed`. An HTTP/3 engine takes the QUIC connection in each call, so derive on that
+connection.
 
 A proof binds to the connection, and `negotiated()` tells what that connection is: its
 key-exchange group, and the certificate and key algorithm of its peer. On a TLS stream of a
@@ -87,9 +98,9 @@ A refusal writes zeros to `output`, so the buffer holds no material.
 
 | `ExportError` | Cause | Recovery |
 | --- | --- | --- |
-| `Handshake` | The handshake did not complete | Derive after it, for example after the first response or after `negotiated()` gives a value |
+| `Handshake` | The handshake did not complete, also on a resumed connection | Derive after it, for example after the first response or after `negotiated()` gives a value |
 | `Unavailable` | The connection runs over TCP with no TLS | Use a TLS connection |
-| `Closed` | The connection ended: this end closed or failed, the transport failed, or the input of the peer ended | Make a new connection, and a new proof on it |
+| `Closed` | The connection ended: this end closed or failed, the transport failed, or the input of the peer ended with no `close_notify` | Make a new connection, and a new proof on it |
 | `Label` | The label is empty, longer than 249 bytes, or starts with the reserved prefix | Use a label that the table above allows |
 | `Context` | The context is longer than 1,024 bytes | Hash a longer context, and pass its digest |
 | `Length` | The output has 0 bytes or more than 8,160 bytes | Derive a shorter output, and expand it with your own KDF |

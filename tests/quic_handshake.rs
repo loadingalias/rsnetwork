@@ -20,8 +20,9 @@ use rsnetwork::quic::params::{Migration, ParameterError, Parameters, PreferredAd
 use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCode, Limits, Path, PeerClose};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    Authentication, CertificateDer, ClassicalSelection, ClientConfig, ClientOptions, Entropy, Group, Handshake,
-    Identity, KeyExchangeProfile, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, TimeProvider, UnixTime,
+    Authentication, CertificateDer, ClassicalSelection, ClientConfig, ClientOptions, Entropy, ExportError, Group,
+    Handshake, Identity, KeyExchangeProfile, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
+    ServerOptions, TimeProvider, UnixTime,
 };
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -732,6 +733,63 @@ fn a_key_update_keeps_the_connection_and_the_crypto_stream_of_its_data_space() {
     let mut next = Pair::new(&config, pair.config.clone(), (Limits::DEFAULT, Limits::DEFAULT));
     next.run(at(0), Order::Sent);
     assert_eq!(next.client.negotiated().unwrap().handshake, Handshake::Resumed);
+}
+
+/// The exporter of a QUIC connection (N514), as a native session profile uses it: each end derives
+/// a proof of possession for one authentication instance. Both ends of one connection derive the
+/// same proof. No end derives before its handshake completes, also on a resumed connection, whose
+/// client holds the secret of its ticket from its first flight: the proof comes only from the
+/// regular exporter of this connection, so the proof of the first connection does not verify on
+/// the second one. A closed connection derives nothing.
+#[test]
+fn a_quic_proof_binds_one_connection_from_its_complete_handshake_to_its_close() {
+    const LABEL: &[u8] = b"EXPERIMENTAL-example-possession";
+    let prove = |connection: &Connection, context: &[u8]| {
+        let mut proof = [0; 32];
+        connection.export(LABEL, context, &mut proof).map(|()| proof)
+    };
+    let config = client_config(CA, SESSIONS);
+    let server = server_config(SERVER, &[], SESSIONS);
+    let mut first = Pair::new(&config, server.clone(), (Limits::DEFAULT, Limits::DEFAULT));
+    assert_eq!(prove(&first.client, b"instance 1"), Err(ExportError::Handshake));
+    first.run(at(0), Order::Sent);
+    let proof = prove(&first.client, b"instance 1").unwrap();
+    assert_eq!(prove(first.server(), b"instance 1"), Ok(proof));
+    assert_ne!(
+        prove(first.server(), b"instance 2"),
+        Ok(proof),
+        "a renewal needs a new proof"
+    );
+
+    let mut resumed = Pair::new(&config, server, (Limits::DEFAULT, Limits::DEFAULT));
+    for datagram in Pair::send(&mut resumed.client, at(0)) {
+        resumed.deliver(datagram, at(0));
+    }
+    assert_eq!(prove(&resumed.client, b"instance 1"), Err(ExportError::Handshake));
+    assert_eq!(prove(resumed.server(), b"instance 1"), Err(ExportError::Handshake));
+    resumed.run(at(0), Order::Sent);
+    assert_eq!(resumed.client.negotiated().unwrap().handshake, Handshake::Resumed);
+    let again = prove(&resumed.client, b"instance 1").unwrap();
+    assert_eq!(prove(resumed.server(), b"instance 1"), Ok(again));
+    assert_ne!(
+        again, proof,
+        "a second connection with the same peer expects other bytes"
+    );
+    // The labels of the family stay reserved on QUIC too, and a refusal leaves zeros.
+    let mut output = [1; 32];
+    let reserved = [RESERVED_LABEL_PREFIX, b"proof"].concat();
+    assert_eq!(
+        resumed.client.export(&reserved, b"", &mut output),
+        Err(ExportError::Label)
+    );
+    assert_eq!(output, [0; 32]);
+
+    resumed.client.close(0, at(0)).unwrap();
+    assert_eq!(prove(&resumed.client, b"instance 1"), Err(ExportError::Closed));
+    for datagram in Pair::send(&mut resumed.client, at(0)) {
+        resumed.deliver(datagram, at(0));
+    }
+    assert_eq!(prove(resumed.server(), b"instance 1"), Err(ExportError::Closed));
 }
 
 #[test]

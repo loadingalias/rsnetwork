@@ -743,6 +743,9 @@ pub struct Connection {
     /// The peer source ID in Initial and Handshake packets. Rotation only affects the data path.
     initial_peer: Option<ConnectionId>,
     facts: Option<Facts>,
+    /// The regular exporter of the completed handshake (RFC 8446, section 7.5). rustls gives it
+    /// one time.
+    exporter: Option<rustls::KeyingMaterialExporter>,
     if_classical: Option<tls::ClassicalSelection>,
     peer: Option<Parameters>,
     limits: Limits,
@@ -1175,6 +1178,7 @@ impl Connection {
             initial_local: local_cid,
             initial_peer: None,
             facts: None,
+            exporter: None,
             if_classical,
             peer: None,
             limits,
@@ -1702,6 +1706,31 @@ impl Connection {
     /// What the handshake negotiated, or `None` before it completed.
     pub fn negotiated(&self) -> Option<Negotiated<'_>> {
         self.facts.as_ref().map(Facts::negotiated)
+    }
+
+    /// Derives `output.len()` bytes of keying material with `label` and `context` from the
+    /// regular exporter of the completed handshake (RFC 8446, section 7.5), never from the early
+    /// exporter, with the limits and the rules of [`Tls::export`](tls::Tls::export). Both ends of
+    /// one connection derive the same bytes, and another connection, also a TLS connection over
+    /// TCP between the same ends, gives other bytes.
+    ///
+    /// Refuses with [`ExportError::Handshake`](tls::ExportError::Handshake) before the handshake
+    /// completes, also on a resumed connection, and with
+    /// [`ExportError::Closed`](tls::ExportError::Closed) after the connection closed or failed: a
+    /// QUIC connection has no half-close. Each refusal writes zeros to `output`.
+    pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), tls::ExportError> {
+        let derived = tls::export::checked(label, context, output).and_then(|()| {
+            if self.live().is_err() {
+                return Err(tls::ExportError::Closed);
+            }
+            let exporter = self.exporter.as_ref().ok_or(tls::ExportError::Handshake)?;
+            tls::export::derive(exporter, label, context, output);
+            Ok(())
+        });
+        if derived.is_err() {
+            output.fill(0);
+        }
+        derived
     }
 
     /// The code the peer sent to close the connection, if its CONNECTION_CLOSE frame arrived.
