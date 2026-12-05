@@ -8,6 +8,8 @@ flaky-result = "fail"
 success-output = "never"
 failure-output = "immediate-final"
 fail-fast = true
+# A test that hangs fails after two minutes.
+slow-timeout = { period = "30s", terminate-after = 4 }
 
 # Bound the whole exchange, including driver waits and thread joins.
 [[profile.default.overrides]]
