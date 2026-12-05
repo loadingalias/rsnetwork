@@ -1229,12 +1229,13 @@ fn each_stream_state_transition_gives_the_rfc_result() {
             Ok(vec![]),
         ),
         (
-            "5.1 open to closed at RST_STREAM: later DATA is a STREAM_CLOSED stream error, and WINDOW_UPDATE, RST_STREAM, and PRIORITY change nothing",
+            "5.1 open to closed at RST_STREAM: later DATA is a STREAM_CLOSED stream error, and DATA after that reset, WINDOW_UPDATE, RST_STREAM, and PRIORITY change nothing",
             Role::Server,
             [
                 request(1, false),
                 rst(1, ErrorCode::CANCEL),
                 data(1, false, b"x"),
+                data(1, false, b"y"),
                 window_update(1, 1),
                 rst(1, ErrorCode::CANCEL),
                 priority(1),
@@ -1433,6 +1434,31 @@ fn frames_after_a_reset_keep_hpack_and_the_connection_window_in_step() {
     assert!(returned > 0 && returned <= 65_535, "{returned} bytes returned");
     server.receive(&frame(0x1, 0x5, 3, &[STATIC, NEWEST].concat()));
     assert_eq!(server.run(), (vec![Seen::Headers(3, true, get(&[("x-a", "v")]))], WAIT));
+}
+
+/// A frame on a stream that the peer reset gets one RST_STREAM with STREAM_CLOSED (RFC 9113,
+/// section 5.1). That reset is the last frame of the endpoint on the stream (section 5.4.2), so
+/// the endpoint ignores each later frame on it. Ignored DATA still counts toward the connection
+/// window (section 6.9), so its credit comes back.
+#[test]
+fn frames_after_the_answer_to_a_reset_of_the_peer_get_no_second_reset() {
+    let mut server = Peer::server();
+    let chunk = vec![b'x'; 16_383];
+    let mut input = [request(1, false), rst(1, ErrorCode::CANCEL), request(1, false)].concat();
+    input.extend((0..4).flat_map(|_| data(1, false, &chunk)));
+    input.extend(data(1, false, b"xxx"));
+    server.receive(&input);
+    let headers = Seen::Headers(1, false, lines(&C31_LINES));
+    assert_eq!(server.run(), (vec![headers, Seen::Reset(1, ErrorCode::CANCEL)], WAIT));
+    let sent = server.sent();
+    let on_stream: Vec<_> = frames(&sent)
+        .into_iter()
+        .filter(|&(_, stream, _)| stream == 1)
+        .collect();
+    let closed = ErrorCode::STREAM_CLOSED.0.to_be_bytes().to_vec();
+    assert_eq!(on_stream, [(0x3, 1, closed)]);
+    let returned: u32 = grants(&sent, 0).iter().sum();
+    assert!(returned > 0 && returned <= 65_535, "{returned} bytes returned");
 }
 
 /// The limits of a server whose streams each admit `window` bytes.

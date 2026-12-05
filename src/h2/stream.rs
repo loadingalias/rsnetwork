@@ -9,11 +9,13 @@
 //! `SETTINGS_MAX_CONCURRENT_STREAMS` closed streams keep how they closed, which decides what a
 //! later DATA or HEADERS frame of the peer on them means (section 5.1): after a reset of the
 //! endpoint the frame is ignored, after a reset of the peer it is a stream error `STREAM_CLOSED`,
-//! and after the end of both sides it is a connection error `STREAM_CLOSED`. A header block on a
-//! closed stream that the record does not hold is a connection error `PROTOCOL_ERROR` (section
-//! 5.1.1), and DATA on it a connection error `STREAM_CLOSED`. An ignored header block decodes and
-//! is discarded, and ignored DATA counts toward the connection window. WINDOW_UPDATE and
-//! RST_STREAM on a closed stream change nothing (sections 5.1 and 6.9).
+//! and after the end of both sides it is a connection error `STREAM_CLOSED`. The reset of that
+//! stream error is the last frame of the endpoint on the stream (section 5.4.2), so the endpoint
+//! ignores each later frame on it. A header block on a closed stream that the record does not
+//! hold is a connection error `PROTOCOL_ERROR` (section 5.1.1), and DATA on it a connection error
+//! `STREAM_CLOSED`. An ignored header block decodes and is discarded, and ignored DATA counts
+//! toward the connection window. WINDOW_UPDATE and RST_STREAM on a closed stream change nothing
+//! (sections 5.1 and 6.9).
 //!
 //! A stream that a reset closed keeps only its identifier, which holds its slot: the open and the
 //! held streams together stay within the endpoint's `SETTINGS_MAX_CONCURRENT_STREAMS`. The slot is
@@ -405,18 +407,25 @@ impl Streams {
         self.closed.push_back((id, closed));
     }
 
-    /// How stream `id`, with no entry and not idle, closed, from its slot or from the record.
-    /// After a GOAWAY of the endpoint, a stream above its last stream is ignored as a reset of
-    /// the endpoint is (section 6.8).
-    fn closed(&self, id: u32) -> Option<Closed> {
+    /// How stream `id`, with no entry and not idle, closed, from its slot or from the record, for a
+    /// frame of the peer on it. The endpoint answers a frame on a stream that the peer reset with
+    /// its own reset, its last frame on the stream (section 5.4.2), so the record changes to that
+    /// reset. After a GOAWAY of the endpoint, a stream above its last stream is ignored as a reset
+    /// of the endpoint is (section 6.8).
+    fn closed(&mut self, id: u32) -> Option<Closed> {
         if matches!(self.drain, Drain::Sent(last) if id > last) {
             return Some(Closed::Ours);
         }
-        self.held
-            .iter()
-            .chain(&self.closed)
-            .find(|&&(closed, _)| closed == id)
-            .map(|&(_, closed)| closed)
+        let (_, closed) = self
+            .held
+            .iter_mut()
+            .chain(&mut self.closed)
+            .find(|entry| entry.0 == id)?;
+        let was = *closed;
+        if was == Closed::Peer {
+            *closed = Closed::Ours;
+        }
+        Some(was)
     }
 
     /// Frees the slot of stream `id`, which a reset ended, when its handler ended.

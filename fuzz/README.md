@@ -84,6 +84,8 @@ conformance vector in `tests/conformance/mod.rs`, taken at `b43defd`.
 
 A file named `e1-20261204` is an input of the campaign of N815 that failed a stale check of the
 harness. It stays a seed, so that the check of each of its targets reads it on each push.
+`h2/e1-20261205` is the input of that campaign that found a product defect: a second RST_STREAM on
+a stream that the peer reset, after a HEADERS frame and then DATA on it. `h2` reads it on each push.
 
 CI runs each seed once on each push, in a plain build (the last step of
 `.github/workflows/ci.yml`). After you change a target or what a codec allocates or charges, run

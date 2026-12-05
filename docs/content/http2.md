@@ -257,7 +257,7 @@ section 5.1). A header block always decodes first, so the HPACK state stays in s
 | The stream closed by | DATA or HEADERS of the peer after it |
 | --- | --- |
 | A reset of the connection, a refused stream, or a stream above the last stream of your GOAWAY | Ignored: the peer sent it before it read the reset or the GOAWAY. DATA counts toward the connection window |
-| A reset of the peer | Stream error `STREAM_CLOSED`: a RST_STREAM, and no event, because the stream has no exchange |
+| A reset of the peer | The first frame: stream error `STREAM_CLOSED`, a RST_STREAM, and no event, because the stream has no exchange. That RST_STREAM is the last frame of the connection on the stream (section 5.4.2), so it ignores each later frame there, as after a reset of the connection |
 | The end of both sides | Connection error `STREAM_CLOSED` |
 | None that the connection knows: a skipped stream below the last stream of the client, or a stream past the record | HEADERS: connection error `PROTOCOL_ERROR`, an unexpected stream identifier (section 5.1.1). DATA: connection error `STREAM_CLOSED` |
 
