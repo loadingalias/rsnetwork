@@ -571,6 +571,9 @@ struct Chain<'a> {
 
 // Each step is inline in each instance of the decode loop: an instance for another output can be
 // in another codegen unit, where a step as a call cost up to 19% of the cycles of a decode (N227).
+// `bits` is at most 63, and a shift removes at most `bits` bits, so each count is less than 64.
+// The mask `& 63` changes no count: it only removes the check of overflow from each lookup, which
+// a shift of AArch64 and x86_64 makes itself.
 impl<'a> Chain<'a> {
     /// The position at the start of the piece `code`, after the bits `acc` and `bits` of the
     /// earlier pieces.
@@ -599,7 +602,7 @@ impl<'a> Chain<'a> {
             None => self.last << (64 - 8 * self.rest.len()),
         };
         // The bits after the last whole byte enter `acc` again at the next refill.
-        self.acc |= next >> self.bits;
+        self.acc |= next >> (self.bits & 63);
         let whole = ((63 - self.bits) / 8).min(self.rest.len());
         self.rest = &self.rest[whole..];
         self.bits += 8 * whole;
@@ -620,9 +623,9 @@ impl<'a> Chain<'a> {
                 fast = false;
                 break;
             }
-            bytes |= u64::from(pair) << (8 * count);
+            bytes |= u64::from(pair) << ((8 * count) & 63);
             count += 1 + usize::from(pair > 0xff);
-            self.acc <<= used;
+            self.acc <<= used & 63;
             self.bits -= usize::from(used);
         }
         held[*len..*len + 8].copy_from_slice(&bytes.to_le_bytes());
@@ -643,7 +646,7 @@ impl<'a> Chain<'a> {
         if usize::from(used) <= self.bits {
             held[*len..*len + 2].copy_from_slice(&pair.to_le_bytes());
             *len += 1 + usize::from(pair > 0xff);
-            self.acc <<= used;
+            self.acc <<= used & 63;
             self.bits -= usize::from(used);
             return Ok(true);
         }
@@ -661,7 +664,7 @@ impl<'a> Chain<'a> {
         // Each symbol is a byte, except EOS.
         held[*len] = u8::try_from(symbol).map_err(|_| Invalid)?;
         *len += 1;
-        self.acc <<= used;
+        self.acc <<= used & 63;
         self.bits -= used;
         Ok(true)
     }
