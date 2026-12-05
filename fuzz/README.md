@@ -15,11 +15,11 @@ writes. The module documentation of each target gives its input format and its c
 | `response` | `h1::Client` | A cut input gives the result of the whole input. Each complete body has the length of its framing. The bounds of the transport hold. |
 | `chunked` | `h1::ChunkDecoder` | Pieces give the result of the whole input. No step allocates. The data and the trailers stay in their limits. |
 | `values` | The constructors of `value`, `write_request`, `write_head`, `RequestParser`, and `ResponseParser` | No constructor allocates. A host name obeys its rules. Each accepted value passes through a writer and a parser with no change. |
-| `hpack` | `hpack::Decoder` and `hpack::Encoder` | No decode allocates or changes the charge. The lines of a block stay in the list limit. A decoder that fails gives the same error for each later block. The encoder sends each decoded block to a second decoder, which reads the same lines and marks. |
-| `qpack` | `qpack::Decoder`, with `qpack::Encoder` for the check | A read of the encoder stream allocates at most the charge of the decoder, for the growth of its table, and no other call allocates. No call changes the charge. Each read of the encoder stream reads at least one byte, and after a refused instruction each later call refuses. A model of the blocked streams holds: a stream blocks only while fewer than `blocked_streams` other streams wait, and `unblocked` gives only streams that wait. A section that refuses for room on the decoder stream decodes in a new region of 64 bytes. The lines of a section stay in the list limit. The encoder sends each decoded section to a second decoder, which reads the same lines and marks, and the encoder accepts the decoder stream of the second decoder. |
-| `qpack_encoder` | `qpack::Encoder`, under a fuzzed decoder stream | An encode allocates at most the charge of the encoder, for the state of its table, and a read of the decoder stream allocates nothing. A section that refuses for room writes no instruction. A decoder with the settings of the peer reads each section after its instructions with no wait, and gives the same lines and marks. A refused decoder instruction makes each later call refuse. |
-| `h2` | `h2::Connection`, with its stream layer, `hpack::Decoder`, and the frame codec | A cut input gives the events, the output, and the end of the whole input. No drive allocates past the work limit. Each charge returns when the connection drops. No frame follows a GOAWAY, and a connection error ends with one. A body goes up only on a stream after its header section and before its end, and no event follows a reset. No frame follows a reset of the endpoint, and no reset goes on an idle stream. The WINDOW_UPDATE frames of each stream and of the connection give back at most the DATA bytes of the input. The last stream of a GOAWAY never increases. A server has at most 4 handlers in flight: a stream that a reset ended keeps its slot until the target closes it, at the wait for a free slot. |
-| `h2_send` | The send scheduler of `h2::Connection`, under the frames of a hostile peer, with the PRIORITY_UPDATE frames and `priority` fields of RFC 9218 in its seeds | Each DATA frame has 1 to 16,384 bytes, fits in its stream window and the connection window of a model that reads the frames of the peer, and comes before the end, the reset, or the GOAWAY of its stream. Its payload is the next bytes of the body that the application gave. `Sent` comes only after each byte of its chunk went out. When the connection waits for input, no stream has body bytes that both windows admit. No drive allocates past the work limit, and each charge returns when the connection drops. |
+| `hpack` | `hpack::Decoder` and `hpack::Encoder` | The decoder holds at most its charge, and no decode changes the charge. The lines of a block stay in the list limit. A decoder that fails gives the same error for each later block. The encoder sends each decoded block to a second decoder, which reads the same lines, each name in lowercase, and marks. |
+| `qpack` | `qpack::Decoder`, with `qpack::Encoder` for the check | The decoder holds at most its charge. A decode and a cancellation allocate nothing, and no call changes the charge. Each read of the encoder stream reads at least one byte, and after a refused instruction each later call refuses. A model of the blocked streams holds: a stream blocks only while fewer than `blocked_streams` other streams wait, and `unblocked` gives only streams that wait. A section that refuses for room on the decoder stream decodes in a new region of 64 bytes. The lines of a section stay in the list limit. The encoder sends each decoded section to a second decoder, which reads the same lines and marks, and the encoder accepts the decoder stream of the second decoder. |
+| `qpack_encoder` | `qpack::Encoder`, under a fuzzed decoder stream | The encoder holds at most its charge, and a read of the decoder stream allocates nothing. A section that refuses for room writes no instruction. A decoder with the settings of the peer reads each section after its instructions with no wait, and gives the same lines and marks. A refused decoder instruction makes each later call refuse. |
+| `h2` | `h2::Connection`, with its stream layer, `hpack::Decoder`, and the frame codec | A cut input gives the events, the output, and the end of the whole input. The connection, with its queues and the heads that it gives, holds at most its charge, and no byte after it drops. Each charge returns when the connection drops. No frame follows a GOAWAY, and a connection error ends with one. A body goes up only on a stream after its header section and before its end, and no event follows a reset. No frame follows a reset of the endpoint, and no reset goes on an idle stream. The WINDOW_UPDATE frames of each stream and of the connection give back at most the DATA bytes of the input. The last stream of a GOAWAY never increases. A server has at most 4 handlers in flight: a stream that a reset ended keeps its slot until the target closes it, at the wait for a free slot. |
+| `h2_send` | The send scheduler of `h2::Connection`, under the frames of a hostile peer, with the PRIORITY_UPDATE frames and `priority` fields of RFC 9218 in its seeds | Each DATA frame has 1 to 16,384 bytes, fits in its stream window and the connection window of a model that reads the frames of the peer, and comes before the end, the reset, or the GOAWAY of its stream. Its payload is the next bytes of the body that the application gave. `Sent` comes only after each byte of its chunk went out. When the connection waits for input, no stream has body bytes that both windows admit. The connection, with its queues, holds at most its charge, and no byte after it drops. Each charge returns when the connection drops. |
 | `priority` | `priority::Priority` and the parser of Structured Fields | No read allocates. The lines of a field give the priority of their join with a comma. The field of each priority that a value gives reads back as the same priority. |
 | `quic_packet` | `quic::packet::Datagrams`, `Header::parse`, the opening in place, and `Builder` | The walk of a region gives each packet inside the bytes that remain, and each step takes a byte. An opened payload is in the region. Fuzzed frames seal in a packet of each kind, and open in place to the same frames. |
 | `quic_params` | `quic::params::Parameters` | Each accepted set of a client or a server writes in the bytes of its `encoded_len`, and parses back to the same set. |
@@ -33,6 +33,12 @@ allocates more than one section, each charge returns when the engine drops, and 
 progress. The allocation bound and the charge bound also permit 256 bytes (`RECORD` in
 `src/lib.rs`) for the record that `Lease::from_owner` allocates with a join. This is a stated tolerance, not a value measured
 from the code.
+
+`tracked` in `src/lib.rs` runs a call of the code under test. Each allocation of the call counts
+in `tracked_bytes` until it is freed, also when the harness frees it later, for example with the
+head of an event. So a target compares the memory that the code holds with its charge, which is
+the rule of the limits page. A sum of allocations is not that memory: a table that grows in
+quarter steps allocates each new size, and frees the old one.
 
 `differential` and `tests/h1_differential.rs` share the module `tests/differential/mod.rs`, which
 gives the two readings and their class. The test also compares the server engine with llhttp, the
@@ -75,6 +81,9 @@ cause. The fix adds a regression test to `tests/`.
 `seeds/<target>/` holds the seed inputs. Each file starts with the control bytes of its target. The
 name of a file gives its source: an RFC and its section, or `n010-` for the input of an N010
 conformance vector in `tests/conformance/mod.rs`, taken at `b43defd`.
+
+A file named `e1-20261204` is an input of the campaign of N815 that failed a stale check of the
+harness. It stays a seed, so that the check of each of its targets reads it on each push.
 
 CI runs each seed once on each push, in a plain build (the last step of
 `.github/workflows/ci.yml`). After you change a target or what a codec allocates or charges, run
@@ -466,3 +475,19 @@ result when it ends.
   1062. It had 0 crashes, failed assertions, leaks, timeouts, and out-of-memory errors, and it wrote
   no artifact. `dev-machine status rsnetwork` then showed no instance and no volume. Limit: the
   working corpus stayed on the discarded host.
+
+### N815: HPACK, QPACK, and HTTP/2 after N219
+
+- Risk: after N219, N222, and N226, the HPACK and QPACK tables grow as they fill, and each received
+  header section has a head of its own. A codec or a connection that holds more memory than it
+  charged, holds memory after it drops, or panics on an input of the peer.
+- Code: the commit of N815, on the toolchain of `rust-toolchain.toml`, with the `libfuzzer-sys`
+  closure of N009, and cargo-fuzz 0.13.2, which the command installs on the host.
+- Host, budget, stop condition, and command: one ephemeral `aws-linux-x64-ubuntu2604` host
+  (c8i.4xlarge), so that AddressSanitizer also covers the AVX-512 Huffman encoder. The targets
+  `hpack`, `qpack`, `qpack_encoder`, `h2`, and `h2_send` run at the same time, each with its seeds,
+  `-max_total_time=600`, debug assertions, and AddressSanitizer: 10 minutes. Stop at the time
+  budget, or at the first crash, failed assertion, leak, timeout, or out-of-memory error.
+- Earlier runs (2026-12-04, at `1dc85ab`): each of `hpack`, `qpack`, `qpack_encoder`, and `h2` failed
+  in 2 to 56 seconds, on checks that N219, N222, and N226 had made stale. The four inputs are the
+  `e1-20261204` seeds.

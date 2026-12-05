@@ -8,7 +8,7 @@
 //! messages.
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -23,26 +23,76 @@ use rsnetwork::host::Engine;
 use rsnetwork::hpack::{FieldLine, Flow, Sink, Text};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 
-/// Counts the bytes that each thread allocates.
+/// Counts the bytes that each thread allocates, and tracks the live allocations of the code under
+/// test.
 struct Counting;
+
+/// The most live allocations of [`tracked`] calls that a thread holds at one time.
+const TRACKED: usize = 1024;
 
 thread_local! {
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    /// True while a [`tracked`] call runs.
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static LIVE: RefCell<Live> = const {
+        RefCell::new(Live {
+            places: [(0, 0); TRACKED],
+            len: 0,
+            full: false,
+        })
+    };
+}
+
+/// The address and the size of each live allocation of a [`tracked`] call.
+struct Live {
+    places: [(usize, usize); TRACKED],
+    len: usize,
+    /// An allocation found no free place.
+    full: bool,
+}
+
+impl Live {
+    fn add(&mut self, address: usize, size: usize) {
+        match self.places.get_mut(self.len) {
+            Some(place) => {
+                *place = (address, size);
+                self.len += 1;
+            }
+            None => self.full = true,
+        }
+    }
+
+    fn remove(&mut self, address: usize) {
+        if let Some(at) = self.places[..self.len].iter().position(|&(live, _)| live == address) {
+            self.len -= 1;
+            self.places[at] = self.places[self.len];
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        assert!(!self.full, "more than {TRACKED} live allocations of tracked calls");
+        self.places[..self.len].iter().map(|&(_, size)| size).sum()
+    }
 }
 
 #[expect(
     unsafe_code,
-    reason = "the allocator counts each allocation and forwards it to the system allocator"
+    reason = "the allocator counts and tracks each allocation, and forwards it to the system allocator"
 )]
 // SAFETY: each method forwards its arguments to the system allocator, which meets the contract.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATED.set(ALLOCATED.get().wrapping_add(layout.size()));
         // SAFETY: the caller meets the contract of `alloc`.
-        unsafe { System.alloc(layout) }
+        let ptr = unsafe { System.alloc(layout) };
+        if TRACKING.get() && !ptr.is_null() {
+            LIVE.with_borrow_mut(|live| live.add(ptr.addr(), layout.size()));
+        }
+        ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.with_borrow_mut(|live| live.remove(ptr.addr()));
         // SAFETY: the caller meets the contract of `dealloc`.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -62,6 +112,27 @@ pub fn allocated<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = ALLOCATED.get();
     let result = work();
     (result, ALLOCATED.get().wrapping_sub(before))
+}
+
+/// Runs `work` as a call of the code under test, and gives its result. Each allocation of the
+/// call counts in [`tracked_bytes`] until it is freed, also when the caller frees it later.
+///
+/// It first tracks one known allocation. Thus a sum of zero cannot come from a counter that
+/// tracks nothing.
+pub fn tracked<T>(work: impl FnOnce() -> T) -> T {
+    let outer = TRACKING.replace(true);
+    let control = tracked_bytes();
+    let probe = core::hint::black_box(Vec::<u8>::with_capacity(1));
+    assert_eq!(tracked_bytes(), control + 1, "the counter tracks no allocation");
+    drop(probe);
+    let result = work();
+    TRACKING.set(outer);
+    result
+}
+
+/// The bytes of the live allocations of the [`tracked`] calls of this thread.
+pub fn tracked_bytes() -> usize {
+    LIVE.with_borrow(Live::bytes)
 }
 
 /// The head limits of the conformance suite, so that an input of a few kilobytes reaches each

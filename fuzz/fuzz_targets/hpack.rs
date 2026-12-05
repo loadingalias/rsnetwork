@@ -2,10 +2,11 @@
 //! selects the limits of the decoder, and the second byte the table of an encoder and the limit of
 //! its peer. The rest is a sequence of blocks, each after its length in two bytes, big-endian.
 //!
-//! No decode allocates or changes the charge of the decoder. The lines of a block stay in the
-//! list limit. After `Malformed` or `Overload`, each later block gives the same error. The encoder
-//! sends the lines of each decoded block to a second decoder, which must read the same lines,
-//! with each never-indexed mark, so the tables of the encoder and the second decoder stay in step.
+//! The decoder holds at most its charge, and no decode changes the charge. The lines of a block
+//! stay in the list limit. After `Malformed` or `Overload`, each later block gives the same error.
+//! The encoder sends the lines of each decoded block to a second decoder, which must read the same
+//! lines, each name in lowercase, with each never-indexed mark, so the tables of the encoder and
+//! the second decoder stay in step.
 
 #![no_main]
 
@@ -14,7 +15,7 @@ use core::num::NonZeroU64;
 use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::hpack::{DecodeError, Decoder, Encoder, FieldLine, Limits};
-use rsnetwork_fuzz::{Collect, allocated};
+use rsnetwork_fuzz::{Collect, tracked, tracked_bytes};
 
 /// Table sizes, list sizes, work limits, and peer limits that the control bytes select.
 const TABLES: [usize; 4] = [0, 64, 256, 4096];
@@ -35,7 +36,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     };
     let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
     let available = budget.available();
-    let mut decoder = Decoder::new(limits, &budget).expect("the budget pays for the decoder");
+    let mut decoder = tracked(|| Decoder::new(limits, &budget)).expect("the budget pays for the decoder");
     // The charge of the decoder pays for each growth of its table.
     let charge = usize::try_from(available - budget.available()).expect("a charge fits");
     let mut lines = Collect::new(limits.list_bytes);
@@ -54,8 +55,8 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         let (block, next) = after.split_at(len);
         rest = next;
         let available = budget.available();
-        let (result, bytes) = allocated(|| decoder.decode(block, lines.clear()));
-        assert!(bytes <= charge, "a decode allocated past the charge of the decoder");
+        let result = tracked(|| decoder.decode(block, lines.clear()));
+        assert!(tracked_bytes() <= charge, "the decoder holds more than its charge");
         assert_eq!(budget.available(), available, "a decode changed the charge");
         match (result, failed) {
             (Ok(()), None) => {}
@@ -90,7 +91,9 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             "the second decoder read another number of lines"
         );
         for (line, again) in received.iter().zip(&again) {
-            assert_eq!((line.name, line.value), (again.name, again.value), "a line changed");
+            // The encoder writes each name in lowercase (`docs/content/hpack.md`).
+            assert_eq!(again.name, line.name.to_ascii_lowercase(), "a name changed");
+            assert_eq!(again.value, line.value, "a value changed");
             assert!(
                 !line.never_indexed || again.never_indexed,
                 "a never-indexed line lost its mark"

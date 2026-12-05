@@ -5,8 +5,8 @@
 //! record: 0 is the next bytes of the encoder stream, 1 a field section of stream `kind >> 2`,
 //! and 2 a cancellation of that stream.
 //!
-//! A read of the encoder stream allocates at most the charge of the decoder, for the growth of its
-//! table (N222), and no other call allocates. No call changes the charge. Each read of the
+//! The decoder holds at most its charge. A decode and a cancellation allocate nothing, and no call
+//! changes the charge. Each read of the
 //! encoder stream reads at least one byte. After a refused instruction, each later call refuses,
 //! and a connection error ends the run. A model of the blocked streams holds: a stream blocks
 //! only while fewer than `blocked_streams` other streams wait, and `unblocked` gives only streams
@@ -22,7 +22,7 @@ use core::num::NonZeroU64;
 use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::qpack::{DecodeError, Decoder, Encoder, EncoderLimits, FieldLine, Limits, Settings, StreamError};
-use rsnetwork_fuzz::{Collect, allocated};
+use rsnetwork_fuzz::{Collect, allocated, tracked, tracked_bytes};
 
 /// Table capacities, blocked streams, list sizes, work limits, and rooms that the control bytes
 /// select.
@@ -120,7 +120,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     let room = ROOMS[pick(*room, 0)];
     let budget = Budget::new(NonZeroU64::new(1 << 26).expect("not zero"));
     let before = budget.available();
-    let mut decoder = Decoder::new(limits, &budget).expect("the budget pays for the decoder");
+    let mut decoder = tracked(|| Decoder::new(limits, &budget)).expect("the budget pays for the decoder");
     let charge = usize::try_from(before - budget.available()).expect("a charge fits");
     let mut lines = Collect::new(limits.list_bytes);
     let mut echo = Echo::new(&budget);
@@ -139,8 +139,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             0 => {
                 let mut left = bytes;
                 loop {
-                    let (result, bytes) = allocated(|| decoder.receive(left, &mut out));
-                    assert!(bytes <= charge, "a read allocated past the charge of the decoder");
+                    let result = tracked(|| decoder.receive(left, &mut out));
                     match result {
                         Ok(read) => {
                             assert!(read > 0 || left.is_empty(), "a read made no progress");
@@ -163,7 +162,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
                         break;
                     }
                 }
-                while let Some(stream) = decoder.unblocked() {
+                while let Some(stream) = tracked(|| decoder.unblocked()) {
                     let at = waiting
                         .iter()
                         .position(|&(waits, _)| waits == stream)
@@ -197,9 +196,8 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             let mut result = result.map(|()| owned(&lines));
             if let Err(DecodeError::Full(_)) = result {
                 // A new region: earlier reads of the record can fill `out` with increments.
-                result = decoder
-                    .decode(stream, &section, lines.clear(), &mut region(64))
-                    .map(|()| owned(&lines));
+                let mut room = region(64);
+                result = tracked(|| decoder.decode(stream, &section, lines.clear(), &mut room)).map(|()| owned(&lines));
                 assert!(
                     !matches!(
                         result,
@@ -250,5 +248,6 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             }
         }
         assert_eq!(budget.available(), available, "a call changed the charge");
+        assert!(tracked_bytes() <= charge, "the decoder holds more than its charge");
     }
 });

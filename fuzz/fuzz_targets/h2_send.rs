@@ -24,8 +24,8 @@
 //!
 //! `Sent` comes only after each byte of its chunk went out. When the connection waits for input,
 //! no stream has body bytes that both windows admit. When it waits for output, the output queue
-//! is not empty. No drive allocates past the work limit, and each charge returns when the
-//! connection drops.
+//! is not empty. The connection, with its queues, holds at most its charge, and it holds no byte
+//! after it drops. Each charge returns when the connection drops.
 
 #![no_main]
 
@@ -38,7 +38,7 @@ use rsnetwork::drive::{Blocked, Inbound, Outbound, Progress, Received};
 use rsnetwork::h2::frame::{HEAD, Head, Kind as Type, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Role, Settings};
 use rsnetwork::hpack::FieldLine;
-use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, allocated};
+use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, tracked, tracked_bytes};
 
 /// The body sizes that the control byte selects: the last one is past the initial window.
 const BODIES: [usize; 4] = [1, 1000, 20_000, 70_000];
@@ -235,8 +235,8 @@ fn give(connection: &mut Connection, outbound: &mut Outbound, model: &mut Model,
     let (start, end) = (stream.given, model.plan.chunk_end(stream.given));
     let chunk: Vec<u8> = (start..end).map(|offset| byte(id, offset)).collect();
     let end_stream = end == model.plan.body && !model.plan.trailers;
-    connection
-        .data(outbound, id, Lease::from(chunk), end_stream)
+    let chunk = Lease::from(chunk);
+    tracked(|| connection.data(outbound, id, chunk, end_stream))
         .expect("an open stream takes a chunk after its Sent event");
     stream.given = end;
 }
@@ -257,10 +257,10 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
             connection_window: 65_535,
         };
         let queue = NonZeroUsize::new(8).expect("not zero");
-        let mut inbound = Inbound::new(queue, &budget).expect("the budget pays for the queue");
-        let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
-        let mut connection =
-            Connection::new(role, limits, H2_TURN, &mut outbound, &budget).expect("the budget pays for the connection");
+        let mut inbound = tracked(|| Inbound::new(queue, &budget)).expect("the budget pays for the queue");
+        let mut outbound = tracked(|| Outbound::new(queue, &budget)).expect("the budget pays for the queue");
+        let mut connection = tracked(|| Connection::new(role, limits, H2_TURN, &mut outbound, &budget))
+            .expect("the budget pays for the connection");
         let mut model = Model {
             plan,
             role,
@@ -288,8 +288,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                 for expected in [1, 3] {
                     let region = Backing::from(Vec::with_capacity(64));
                     let post = line(b":method", b"POST");
-                    let stream = connection
-                        .open(&mut outbound, [post].into_iter(), false, region)
+                    let stream = tracked(|| connection.open(&mut outbound, [post].into_iter(), false, region))
                         .expect("the client opens a stream");
                     assert_eq!(stream, expected);
                     give(&mut connection, &mut outbound, &mut model, stream);
@@ -300,11 +299,9 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
         let (mut chunks, mut pushed) = (input.chunks(cut), 0);
         loop {
             let (to, from, into) = (&mut connection, &mut inbound, &mut outbound);
-            let ((event, turn), bytes) = allocated(move || to.drive(from, into, NOW));
-            assert!(
-                bytes <= WORK,
-                "a drive allocated {bytes} bytes, past the work limit {WORK}"
-            );
+            let (event, turn) = tracked(move || to.drive(from, into, NOW));
+            let charge = usize::try_from(available - budget.available()).expect("a charge fits");
+            assert!(tracked_bytes() <= charge, "the connection holds more than its charge");
             let act = match event {
                 Some(Event::Settings(settings)) => {
                     model.initial = i64::from(settings.initial_window_size);
@@ -339,15 +336,16 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
             match act {
                 Some(Act::Respond(stream)) => {
                     let region = Backing::from(Vec::with_capacity(64));
-                    connection
-                        .headers(
+                    tracked(|| {
+                        connection.headers(
                             &mut outbound,
                             stream,
                             [line(b":status", b"200")].into_iter(),
                             false,
                             region,
                         )
-                        .expect("a drained queue has room for a response");
+                    })
+                    .expect("a drained queue has room for a response");
                     give(&mut connection, &mut outbound, &mut model, stream);
                 }
                 Some(Act::Next(id)) => {
@@ -358,15 +356,16 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                     } else {
                         assert!(plan.trailers, "Sent on {id} after the chunk that ends it");
                         let region = Backing::from(Vec::with_capacity(64));
-                        connection
-                            .headers(&mut outbound, id, [line(b"x-t", b"1")].into_iter(), true, region)
-                            .expect("a drained queue has room for a trailer section");
+                        tracked(|| {
+                            connection.headers(&mut outbound, id, [line(b"x-t", b"1")].into_iter(), true, region)
+                        })
+                        .expect("a drained queue has room for a trailer section");
                         stream.ended = true;
                     }
                 }
                 Some(Act::Close(stream)) => {
                     model.streams.entry(stream).or_default().ended = true;
-                    connection.close(stream).expect("a reset holds the slot");
+                    tracked(|| connection.close(stream)).expect("a reset holds the slot");
                 }
                 None => {}
             }
@@ -395,4 +394,5 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
         }
     }
     assert_eq!(budget.available(), available, "a charge did not return");
+    assert_eq!(tracked_bytes(), 0, "the connection holds bytes after it dropped");
 }

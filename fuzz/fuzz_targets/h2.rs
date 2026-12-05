@@ -9,9 +9,9 @@
 //!
 //! A cut input gives the events, the output, and the end of the whole input, so a frame that
 //! crosses regions reads the same. Consecutive DATA events of one stream join, because a cut
-//! gives more of them. No drive allocates more than the work limit, which bounds the one join of
-//! a header block. Each charge returns when the connection drops. No frame follows a GOAWAY, and a
-//! connection error ends with one. The stream checks:
+//! gives more of them. The connection, with its queues and the heads that it gives, holds at most
+//! its charge, and it holds no byte after it drops. Each charge returns when the connection drops.
+//! No frame follows a GOAWAY, and a connection error ends with one. The stream checks:
 //!
 //! - Data and a trailer section go up only on a stream whose header section went up, and before
 //!   the end of its body. No event follows the reset of a stream.
@@ -35,7 +35,7 @@ use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received};
 use rsnetwork::h2::frame::{ErrorCode, HEAD, Head, Kind as Type, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Message, Refusal, Role, Settings};
 use rsnetwork::hpack::FieldLine;
-use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, allocated};
+use rsnetwork_fuzz::{CUTS, ENDPOINT, H2_TURN, NOW, tracked, tracked_bytes};
 
 /// Work limits, table sizes, and region sizes that the control byte selects.
 const WORK: [usize; 4] = [64, 1024, 16 * 1024, 64 * 1024];
@@ -170,10 +170,10 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
     };
     {
         let queue = NonZeroUsize::new(8).expect("not zero");
-        let mut inbound = Inbound::new(queue, &budget).expect("the budget pays for the queue");
-        let mut outbound = Outbound::new(queue, &budget).expect("the budget pays for the queue");
-        let mut connection =
-            Connection::new(role, limits, H2_TURN, &mut outbound, &budget).expect("the budget pays for the connection");
+        let mut inbound = tracked(|| Inbound::new(queue, &budget)).expect("the budget pays for the queue");
+        let mut outbound = tracked(|| Outbound::new(queue, &budget)).expect("the budget pays for the queue");
+        let mut connection = tracked(|| Connection::new(role, limits, H2_TURN, &mut outbound, &budget))
+            .expect("the budget pays for the connection");
         let mut consumer = Consumer::default();
         if role == Role::Client {
             let get = FieldLine {
@@ -183,8 +183,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
             };
             for expected in CLIENT_STREAMS {
                 let region = Backing::from(Vec::with_capacity(64));
-                let stream = connection
-                    .open(&mut outbound, [get].into_iter(), true, region)
+                let stream = tracked(|| connection.open(&mut outbound, [get].into_iter(), true, region))
                     .expect("the client opens a stream");
                 assert_eq!(stream, expected, "the streams of a client are odd and increase");
                 consumer.opened.insert(stream);
@@ -194,13 +193,14 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
         // The rounds in a row in which the connection waits for output that the transport took.
         let mut stalled = 0;
         loop {
+            let charged = || usize::try_from(available - budget.available()).expect("a charge fits");
             let (progress, ended) = drive(
                 &mut connection,
                 &mut inbound,
                 &mut outbound,
-                limits.work,
                 &mut result,
                 &mut consumer,
+                charged,
             );
             while let Some(output) = outbound.submit() {
                 result.sent.extend_from_slice(output.region.bytes());
@@ -213,8 +213,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
                 && let Some(bytes) = consumer.held.remove(&stream)
                 && !matches!(progress, Progress::Terminal(_))
             {
-                connection
-                    .release(&mut outbound, stream, bytes)
+                tracked(|| connection.release(&mut outbound, stream, bytes))
                     .expect("the consumer releases the bytes that it holds");
             }
             stalled = if progress == Progress::Blocked(Blocked::Output) {
@@ -240,7 +239,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
                 Progress::Blocked(Blocked::Capacity(units)) => panic!("the budget refused {units} units"),
                 Progress::Blocked(Blocked::Streams) => {
                     let stream = consumer.reset.pop_first().expect("a reset holds the slot");
-                    connection.close(stream).expect("the slot of the stream is held");
+                    tracked(|| connection.close(stream)).expect("the slot of the stream is held");
                     consumer.running -= 1;
                 }
                 Progress::Terminal(end) => {
@@ -251,24 +250,26 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
         }
     }
     assert_eq!(budget.available(), available, "a charge did not return");
+    assert_eq!(tracked_bytes(), 0, "the connection holds bytes after it dropped");
     check_output(role, input, &result);
     result
 }
 
-/// One drive. It checks the allocation bound and the stream order of the event, and records the
-/// event. Gives the progress, and the stream whose body ended.
+/// One drive. With the event alive, it checks that the connection holds at most the bytes that
+/// the budget `charged`. It checks the stream order of the event, and records the event. Gives the
+/// progress, and the stream whose body ended.
 fn drive(
     connection: &mut Connection,
     inbound: &mut Inbound,
     outbound: &mut Outbound,
-    work: usize,
     result: &mut Run,
     consumer: &mut Consumer,
+    charged: impl Fn() -> usize,
 ) -> (Progress, Option<u32>) {
-    let ((event, turn), bytes) = allocated(move || connection.drive(inbound, outbound, NOW));
+    let (event, turn) = tracked(move || connection.drive(inbound, outbound, NOW));
     assert!(
-        bytes <= work,
-        "a drive allocated {bytes} bytes, past the work limit {work}"
+        tracked_bytes() <= charged(),
+        "the connection holds more than its charge"
     );
     let Some(event) = event else {
         return (turn.progress, None);
