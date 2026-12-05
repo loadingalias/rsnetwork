@@ -557,6 +557,26 @@ fn a_size_update_past_the_limit_refuses_before_the_table_grows() {
     assert_eq!(lines(block), expected(&[(":method", "GET")]));
 }
 
+/// RFC 7541, section 4.4: an entry larger than the maximum size empties the table, and it is not
+/// added. An entry with an empty name and an empty value has the size 32, so it does not fit a
+/// table of fewer than 32 bytes: a limit of 0 or 31, or a size update to 29 (`0x3d`). The decoder
+/// gives its line, and a reference to the first dynamic entry (`0xbe`) then refuses.
+#[test]
+fn an_empty_entry_does_not_enter_a_table_of_fewer_than_32_bytes() {
+    let budget = budget();
+    for (table_bytes, block) in [
+        (0, &[0x40, 0x00, 0x00][..]),
+        (31, &[0x40, 0x00, 0x00]),
+        (4096, &[0x3d, 0x40, 0x00, 0x00]),
+    ] {
+        let mut decoder = decoder(table_bytes, &budget);
+        let decoded = decoder.decode(block).expect("an entry larger than the table");
+        assert_eq!(lines(decoded), expected(&[("", "")]), "table of {table_bytes} bytes");
+        let reference = decoder.decode(&[0xbe]).err();
+        assert_eq!(reference, Some(DecodeError::Malformed), "table of {table_bytes} bytes");
+    }
+}
+
 /// A literal with incremental indexing and a literal name of `name_len` bytes and a value of
 /// `value_len` bytes, each of one repeated byte.
 fn indexed_literal(name: u8, name_len: u8, value: u8, value_len: u8) -> Vec<u8> {

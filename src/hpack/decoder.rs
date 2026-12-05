@@ -326,7 +326,9 @@ fn insert<S: Sink>(table: &mut Table, out: &mut Out<'_, S>, line: Literal<'_>) -
         Name::String(part) => stage(table, part, 0, room)?,
     };
     let value = stage(table, line.value, name, room)?;
-    if name.saturating_add(value) > room {
+    // The size of the entry, not its bytes against `room`: below a maximum of 32, `room` is 0, and
+    // an entry with no bytes still has the size 32.
+    if name.saturating_add(value).saturating_add(OVERHEAD) > table.max() {
         // The entry is larger than the table: the line goes to the sink as a line that does not
         // go into the table, and then its insertion empties the table.
         out.literal(line.name.part(table)?, line.value, line.never_indexed)?;
