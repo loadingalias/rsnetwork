@@ -156,6 +156,14 @@ impl Output for Staged<'_> {
         // The end of a string past its room appends no byte, and needs no room.
         bytes.is_empty() || self.table.stage(at, bytes)
     }
+
+    fn space(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.table.space(self.len, len)
+    }
+
+    fn advance(&mut self, len: usize) {
+        self.len += len;
+    }
 }
 
 impl Decoder {
@@ -505,15 +513,15 @@ impl<'s, S: Sink> Out<'s, S> {
                 Ok(Some(Text::Bytes(bytes.0, bytes.1)))
             }
             Part::Huffman(code) => {
-                // The decoded bytes stop at the list and at the work limit, so no write passes
-                // either, and a code of 5 bits is the shortest.
+                // The room holds the decoded bytes up to the list and the work limit: a code of 5
+                // bits is the shortest. The decode can use the room after them.
                 let work = self.limit - self.work;
                 let room = left.min(work).min(code.len().saturating_mul(8) / 5);
                 let Some(out) = self.sink.room(room) else {
                     self.give = false;
                     return check(part).map(|()| None);
                 };
-                let len = huffman::decode(code, &mut out[..room]).map_err(|_| DecodeError::Malformed)?;
+                let len = huffman::decode(code, out).map_err(|_| DecodeError::Malformed)?;
                 if len > left {
                     (self.too_large, self.give) = (true, false);
                     return Ok(None);

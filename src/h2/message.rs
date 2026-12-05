@@ -584,7 +584,7 @@ impl Sink for Head {
         if !self.reserve(len) {
             return None;
         }
-        Some(&mut self.bytes[self.len..self.len + len])
+        Some(&mut self.bytes[self.len..])
     }
 
     fn name(&mut self, name: Text<'_>) -> Flow {

@@ -400,6 +400,13 @@ pub(crate) trait Output {
 
     /// Appends `bytes`. Gives `false` when the memory for them is not available.
     fn add(&mut self, bytes: &[u8]) -> bool;
+
+    /// The free room after the bytes, when it holds `len` bytes with no allocation: a decode can
+    /// write there, and then [`advance`](Self::advance).
+    fn space(&mut self, len: usize) -> Option<&mut [u8]>;
+
+    /// Takes the first `len` bytes of the last [`space`](Self::space) as bytes of the output.
+    fn advance(&mut self, len: usize);
 }
 
 /// Copies `from` into `to`, of the same length, with no call to `memcpy`. A string of at most 32
@@ -449,6 +456,14 @@ impl Output for Fill<'_> {
         self.len += bytes.len();
         true
     }
+
+    fn space(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.out.get_mut(self.len..).filter(|space| space.len() >= len)
+    }
+
+    fn advance(&mut self, len: usize) {
+        self.len += len;
+    }
 }
 
 impl From<Invalid> for Refused {
@@ -483,10 +498,11 @@ impl Partial {
     /// the number of decoded bytes. It keeps the bits after the last complete code for the next
     /// piece.
     ///
-    /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes. It
-    /// holds up to 128 decoded bytes before it appends them. It checks each code, and the end of
-    /// the string when the piece `ends` it, before it appends the bytes before them. So a short
-    /// string that breaks RFC 7541 changes and allocates nothing.
+    /// It appends the decoded bytes to `out` only while `out` holds fewer than `limit` bytes. When
+    /// the free room of `out` holds each byte that the piece can give, and 8 more, the codes go
+    /// there. Else it holds up to 128 decoded bytes before it appends them, and it checks each
+    /// code, and the end of the string when the piece `ends` it, before it appends the bytes
+    /// before them. So a string that breaks RFC 7541 writes only free room, and allocates nothing.
     pub(crate) fn decode(
         &mut self,
         code: &[u8],
@@ -494,18 +510,21 @@ impl Partial {
         limit: usize,
         ends: bool,
     ) -> Result<usize, Refused> {
-        // The last eight bytes of the piece, with zero bytes before a shorter piece.
-        let last = code.last_chunk().copied().unwrap_or_else(|| {
-            let mut last = [0; 8];
-            last[8 - code.len()..].copy_from_slice(code);
-            last
-        });
-        let mut chain = Chain {
-            acc: self.acc,
-            bits: self.bits,
-            rest: code,
-            last: u64::from_be_bytes(last),
-        };
+        let mut chain = Chain::new(code, self.acc, self.bits);
+        // Each code has at least 5 bits, and a round stores 8 bytes.
+        let most = (self.bits + 8 * code.len()) / 5;
+        if out.filled() + most <= limit
+            && let Some(space) = out.space(most + 8)
+        {
+            let mut len = 0;
+            while chain.round(space, &mut len) || chain.step(space, &mut len)? {}
+            (self.acc, self.bits) = (chain.acc, chain.bits);
+            if ends {
+                self.finish()?;
+            }
+            out.advance(len);
+            return Ok(len);
+        }
         let (mut held, mut len, mut decoded, mut end) = ([0; HELD], 0, 0, Ok(true));
         while let Ok(true) = end {
             while len <= HELD - 8 && chain.round(&mut held, &mut len) {}
@@ -552,7 +571,25 @@ struct Chain<'a> {
 
 // Each step is inline in each instance of the decode loop: an instance for another output can be
 // in another codegen unit, where a step as a call cost up to 19% of the cycles of a decode (N227).
-impl Chain<'_> {
+impl<'a> Chain<'a> {
+    /// The position at the start of the piece `code`, after the bits `acc` and `bits` of the
+    /// earlier pieces.
+    #[inline(always)]
+    fn new(code: &'a [u8], acc: u64, bits: usize) -> Self {
+        // The last eight bytes of the piece, with zero bytes before a shorter piece.
+        let last = code.last_chunk().copied().unwrap_or_else(|| {
+            let mut last = [0; 8];
+            last[8 - code.len()..].copy_from_slice(code);
+            last
+        });
+        Self {
+            acc,
+            bits,
+            rest: code,
+            last: u64::from_be_bytes(last),
+        }
+    }
+
     /// Gives at least 56 bits, or all bits of the piece, with no branch on the number of bytes.
     #[inline(always)]
     fn refill(&mut self) {
@@ -572,7 +609,7 @@ impl Chain<'_> {
     /// Gives false, maybe after some of the lookups, for a code longer than [`FAST_BITS`] or a
     /// code past the end of the bits.
     #[inline(always)]
-    fn round(&mut self, held: &mut [u8; HELD], len: &mut usize) -> bool {
+    fn round(&mut self, held: &mut [u8], len: &mut usize) -> bool {
         self.refill();
         // The bytes of the round go to `held` in one store, so no branch depends on their number.
         let (mut bytes, mut count, mut fast) = (0_u64, 0, true);
@@ -596,7 +633,7 @@ impl Chain<'_> {
     /// Decodes one or two codes: a code longer than [`FAST_BITS`], or the codes at the end of the
     /// piece. Gives false at the end of the piece. `held` has room for two bytes after `len`.
     #[inline(always)]
-    fn step(&mut self, held: &mut [u8; HELD], len: &mut usize) -> Result<bool, Invalid> {
+    fn step(&mut self, held: &mut [u8], len: &mut usize) -> Result<bool, Invalid> {
         if self.bits < LONGEST {
             self.refill();
         }

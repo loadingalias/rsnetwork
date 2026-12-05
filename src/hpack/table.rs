@@ -366,6 +366,15 @@ impl Table {
         true
     }
 
+    /// The free room of the ring `at` bytes after the entries, up to its end or to the oldest
+    /// entry, when it holds `len` bytes with no growth and no wrap.
+    pub(crate) fn space(&mut self, at: usize, len: usize) -> Option<&mut [u8]> {
+        let free = self.ring.len().checked_sub(self.used + at)?;
+        let start = self.wrap(self.head + self.used + at);
+        let end = self.ring.len().min(start + free);
+        self.ring.get_mut(start..end).filter(|space| space.len() >= len)
+    }
+
     /// Whether the ring holds `len` more bytes `at` bytes after the entries, with no eviction,
     /// after a growth when it needs one.
     fn stage_room(&mut self, at: usize, len: usize) -> bool {

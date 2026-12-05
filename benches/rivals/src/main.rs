@@ -812,7 +812,7 @@ impl Views {
 
 impl Sink for Views {
     fn room(&mut self, len: usize) -> Option<&mut [u8]> {
-        self.room.get_mut(..len)
+        (len <= self.room.len()).then_some(&mut self.room[..])
     }
 
     fn name(&mut self, name: Text<'_>) -> Flow {
@@ -877,9 +877,10 @@ fn huffman_cases(c: &mut Criterion<Measured>, ours_first: bool) {
 }
 
 fn huffman_decode(c: &mut Criterion<Measured>, name: &str, input: &[u8], code: &[u8], ours_first: bool) {
-    let mut out = vec![0; input.len()];
+    // The room of each rival.
+    let mut out = vec![0; code.len() * 8 / 5 + 8];
     assert_eq!(huffman::decode(code, &mut out), Ok(input.len()));
-    assert_eq!(out, input);
+    assert_eq!(&out[..input.len()], input);
     let ours: Timed<'_> = Box::new(move |b| {
         b.iter(|| {
             huffman::decode(black_box(code), &mut out).unwrap();

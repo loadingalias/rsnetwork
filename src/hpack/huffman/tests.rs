@@ -1,4 +1,6 @@
-use super::{CODES, Case, Refused, decode, encode, encoded_len};
+use std::collections::HashMap;
+
+use super::{CODES, Case, Fill, Partial, Refused, decode, encode, encoded_len};
 
 /// The Huffman string of `string`, also when it is longer: a code has at most 30 bits, so the
 /// string has at most 4 bytes for each byte, and 1 for the padding.
@@ -147,6 +149,101 @@ fn each_encoder_gives_the_bit_by_bit_string_or_refuses_a_longer_one() {
             if let Some(len) = got {
                 assert_eq!(out[..len], expected, "AVX-512: {string:?} {case:?}");
             }
+        }
+    }
+}
+
+/// The bytes of the Huffman string `code`, one bit at a time from [`CODES`], with no part of the
+/// decoder, or `None` when RFC 7541, section 5.2, refuses it: EOS, or padding that is longer than 7
+/// bits or has a zero bit.
+fn reference_decode(code: &[u8]) -> Option<Vec<u8>> {
+    let symbols: HashMap<(u32, u8), usize> = CODES.iter().enumerate().map(|(symbol, &code)| (code, symbol)).collect();
+    let (mut out, mut value, mut len) = (Vec::new(), 0_u32, 0_u8);
+    for bit in code
+        .iter()
+        .flat_map(|&byte| (0..8).rev().map(move |at| u32::from(byte >> at & 1)))
+    {
+        (value, len) = (value << 1 | bit, len + 1);
+        if let Some(&symbol) = symbols.get(&(value, len)) {
+            out.push(u8::try_from(symbol).ok()?);
+            (value, len) = (0, 0);
+        }
+    }
+    (len <= 7 && value == (1 << len) - 1).then_some(out)
+}
+
+/// Each decode gives the bytes or the refusal of the bit-by-bit decode: of a whole string into a
+/// room that is shorter, equal, or longer, and of a string in pieces, as the QPACK encoder stream
+/// gives them. The strings are codes of header text and of each byte value, the same codes with
+/// one bit changed or cut, and random bytes, which hold EOS and bad padding. A decoder that writes
+/// a code past the end of its bits, loses the bits of a piece, or accepts a refused string fails.
+#[test]
+fn each_decode_gives_the_bytes_or_the_refusal_of_the_bit_by_bit_decode() {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    let text = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/.-_;:=, ";
+    for _ in 0..50_000 {
+        let len = if next(4) == 0 { next(300) } else { next(40) };
+        let string: Vec<u8> = (0..len)
+            .map(|_| match next(3) {
+                0 => u8::try_from(next(256)).unwrap(),
+                _ => text[next(text.len())],
+            })
+            .collect();
+        let mut code = match next(4) {
+            0 => (0..next(48)).map(|_| u8::try_from(next(256)).unwrap()).collect(),
+            _ => encoded(&string),
+        };
+        if !code.is_empty() && next(3) == 0 {
+            let at = next(code.len());
+            if next(2) == 0 {
+                code[at] ^= 1 << next(8);
+            } else {
+                code.truncate(at);
+            }
+        }
+        let want = reference_decode(&code);
+        let full = want.as_ref().map_or(code.len() * 8 / 5, Vec::len);
+        let room = match next(3) {
+            0 => full,
+            1 => next(full + 1),
+            _ => full + next(64),
+        };
+        let mut out = vec![0; room];
+        match (decode(&code, &mut out), &want) {
+            (Ok(len), Some(bytes)) => {
+                assert_eq!(len, bytes.len(), "{code:02x?}");
+                assert_eq!(out[..len.min(room)], bytes[..len.min(room)], "{code:02x?}");
+            }
+            (Err(Refused::Invalid), None) => {}
+            (got, _) => panic!("{code:02x?} in a room of {room}: {got:?}, and the bit-by-bit decode {want:?}"),
+        }
+        let mut space = vec![0; code.len() * 8 / 5];
+        let limit = space.len();
+        let mut fill = Fill {
+            out: &mut space,
+            len: 0,
+        };
+        let (mut partial, mut rest, mut got) = (Partial::default(), &code[..], Ok(0));
+        while got.is_ok() {
+            let (piece, after) = rest.split_at(if rest.is_empty() { 0 } else { 1 + next(rest.len()) });
+            rest = after;
+            got = partial
+                .decode(piece, &mut fill, limit, rest.is_empty())
+                .map(|n| got.unwrap() + n);
+            if rest.is_empty() {
+                break;
+            }
+        }
+        match (got, &want) {
+            (Ok(len), Some(bytes)) => assert_eq!(fill.out[..len], bytes[..], "pieces of {code:02x?}"),
+            (Err(Refused::Invalid), None) => {}
+            (got, _) => panic!("pieces of {code:02x?}: {got:?}, and the bit-by-bit decode {want:?}"),
         }
     }
 }
