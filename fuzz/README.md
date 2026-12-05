@@ -491,3 +491,16 @@ result when it ends.
 - Earlier runs (2026-12-04, at `1dc85ab`): each of `hpack`, `qpack`, `qpack_encoder`, and `h2` failed
   in 2 to 56 seconds, on checks that N219, N222, and N226 had made stale. The four inputs are the
   `e1-20261204` seeds.
+- Result (2026-12-05): run `20261205T061157Z-83310` at `ddc800f`, on c8i.4xlarge, Linux
+  `7.0.0-1018-aws` x86_64, `rustc 1.101.0-nightly (3e92e1a2d 2026-11-01)`, and cargo-fuzz 0.13.2.
+  `qpack` ran its budget: 869,401 runs, `cov` 2645. `qpack_encoder` ran its budget: 896,037 runs,
+  `cov` 3186. `hpack`, `h2`, and `h2_send` failed on one defect: an entry with no bytes in a table
+  below 32 bytes made `Table::adopt` panic. `eeb7521` (N219) corrects it, with a test in
+  `tests/hpack.rs`.
+- Result (2026-12-05): run `20261205T062953Z-63726` at `eeb7521`, on the same host type, with
+  `hpack`, `h2`, and `h2_send`. `hpack` ran its budget: 1,410,980 runs, `cov` 2731. `h2_send` ran its
+  budget: 1,578,156 runs, `cov` 3593. `h2` failed after 17,006 runs: the server sent a second
+  RST_STREAM on a stream that it had reset, where RFC 9113, section 5.1, requires that it ignore
+  the frame. The defect is also at `40aa421`. N232 owns it, and the budget of `h2`. No run had a
+  leak, a timeout, or an out-of-memory error. `dev-machine status rsnetwork` then showed no
+  instance and no volume.
