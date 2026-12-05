@@ -1,5 +1,5 @@
 # The CI gate on each push to main: `cargo xtask check`, then the tests on
-# glibc and on x86_64 musl.
+# glibc and on x86_64 musl, then a replay of the fuzz seeds.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
@@ -54,7 +54,7 @@ jobs:
           toolchain=$(sum rust-toolchain.toml)
           {
             echo "tooling=tooling-$RUNNER_ARCH-$(sum rust-toolchain.toml .config/nextest.toml)"
-            echo "build=build-$RUNNER_ARCH-$toolchain-$(sum Cargo.lock)"
+            echo "build=build-$RUNNER_ARCH-$toolchain-$(sum Cargo.lock fuzz/Cargo.lock)"
             echo "build-prefix=build-$RUNNER_ARCH-$toolchain-"
           } >> "$GITHUB_OUTPUT"
 
@@ -107,6 +107,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
+            fuzz/target
           key: ${{ steps.keys.outputs.build }}
           restore-keys: ${{ steps.keys.outputs.build-prefix }}
 
@@ -121,3 +122,15 @@ jobs:
       - name: cargo xtask test on x86_64 musl
         shell: bash
         run: cargo xtask test --target x86_64-unknown-linux-musl
+
+      # Each fuzz target runs its seeds once, in a plain build with no sanitizer
+      # and no cargo-fuzz, so a harness check that no longer holds fails here.
+      # `differential` has no seeds: tests/h1_differential.rs runs its module.
+      - name: Replay the fuzz seeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path fuzz/Cargo.toml --bins
+          for seeds in fuzz/seeds/*/; do
+            fuzz/target/debug/"$(basename "$seeds")" -runs=0 "$seeds"
+          done

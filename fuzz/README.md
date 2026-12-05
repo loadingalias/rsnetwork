@@ -76,6 +76,10 @@ cause. The fix adds a regression test to `tests/`.
 name of a file gives its source: an RFC and its section, or `n010-` for the input of an N010
 conformance vector in `tests/conformance/mod.rs`, taken at `b43defd`.
 
+CI runs each seed once on each push, in a plain build (the last step of
+`.github/workflows/ci.yml`). After you change a target or what a codec allocates or charges, run
+that step from the repository root before the push.
+
 The seeds of `hpack` are the blocks of RFC 7541, Appendix C (`rfc7541-c2` to `rfc7541-c6`), and
 the first 12 blocks of `story_02.json` of four encoders of `tests/hpack-test-case`, each after the
 two control bytes of the target.
