@@ -113,9 +113,12 @@ gives 4 of 8 connections to each worker.
 
 `movable::Server::serve(listener, connections_max, pools, make, handler)` serves the connections
 of one `rsasync::movable::TcpListener`, which `TcpListener::bind(address, options)` binds. Its
-accept task, and the task of each connection, are
-movable tasks. Each idle worker of the pool can take a task, so the connections spread over the
-workers. `server.topology()` gives `Topology::Pool`, and the report of the close names it too.
+accept task, and the task of each connection, are movable tasks. The task of each connection
+starts on a parked worker, and the spawn wakes that worker (`rsasync::task::spawn_movable_spread`).
+So the first operations of a connection run at the driver of that worker, while the accept task
+takes the next connection. When no worker is parked, the task starts on the worker of the accept
+task.
+`server.topology()` gives `Topology::Pool`, and the report of the close names it too.
 
 - `serve` is not `async`: it spawns the accept task in the movable pool of the runtime of this
   thread, and returns. When the task does not spawn, the listener closes, and `serve` refuses with

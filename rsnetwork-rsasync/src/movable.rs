@@ -15,7 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 use rsasync::movable::{TcpListener, TcpStream};
-use rsasync::task::{JoinHandle, Outcome as TaskOutcome, Reason, SpawnRefused, spawn_movable};
+use rsasync::task::{JoinHandle, Outcome as TaskOutcome, Reason, SpawnRefused, spawn_movable, spawn_movable_spread};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
@@ -276,7 +276,9 @@ where
                         .map(|task| task.cancel_handle())
                         .map_err(SpawnRefused::into_future)
                 };
-                if let Ok(task) = spawn_movable(server::run(connection, handler.clone(), spawn, ending)) {
+                // A connection starts on a parked worker when one is parked, and the spawn wakes it,
+                // so the connections spread while this task accepts the next one.
+                if let Ok(task) = spawn_movable_spread(server::run(connection, handler.clone(), spawn, ending)) {
                     tally.started(place, task.cancel_handle());
                 }
             }
