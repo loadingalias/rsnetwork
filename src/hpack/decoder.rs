@@ -117,6 +117,7 @@ enum Name<'b> {
 
 impl<'b> Name<'b> {
     /// The source of the name, with the entries of `table`.
+    #[inline(always)]
     fn part<'t>(self, table: &'t Table) -> Result<Part<'t>, DecodeError>
     where
         'b: 't,
@@ -364,6 +365,9 @@ fn stage(table: &mut Table, part: Part<'_>, at: usize, room: usize) -> Result<us
 /// a length with a prefix of `prefix` bits, and the bytes. QPACK also starts strings in the
 /// middle of a byte (RFC 9204, section 4.1.2). Gives `None` for a length past the end of `rest`,
 /// before any work.
+// A decode is generic over its sink, so it compiles in the crate of the sink: its helpers inline
+// there, also in another crate.
+#[inline(always)]
 pub(crate) fn string<'a>(rest: &mut &'a [u8], prefix: u32) -> Option<Part<'a>> {
     let huffman = rest.first().is_some_and(|&byte| byte & (1 << prefix) != 0);
     let (len, used) = integer::decode(rest, prefix)?;

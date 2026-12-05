@@ -137,6 +137,7 @@ impl Dynamic {
     }
 
     /// The name and the value of the entry with absolute index `index`, if the table holds it.
+    #[inline(always)]
     pub(crate) fn get(&self, index: u64) -> Option<(Bytes<'_>, Bytes<'_>)> {
         let position = self.inserted.checked_sub(index)?.checked_sub(1)?;
         self.ring.get(usize::try_from(position).ok()?)
