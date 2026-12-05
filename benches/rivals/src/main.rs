@@ -848,6 +848,17 @@ fn nghttp2_decodes(blocks: &[Vec<u8>], set: &Set) -> Result<(), String> {
 
 fn huffman_cases(c: &mut Criterion<Measured>, ours_first: bool) {
     let octets: Vec<u8> = (0..=255).collect();
+    // A binary value: 4,096 bytes of a fixed xorshift, whose codes of each length come in an order
+    // that a branch predictor cannot learn as the bench repeats them (N215).
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let random: Vec<u8> = (0..4096)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect();
     for (name, input) in [
         ("short", b"www.example.com".as_slice()),
         ("header", b"text/html,application/xhtml+xml,application/xml;q=0.9;q=0.8"),
@@ -856,6 +867,7 @@ fn huffman_cases(c: &mut Criterion<Measured>, ours_first: bool) {
             b"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.8; rv:16.0) Gecko/20100101 Firefox/16.0",
         ),
         ("octets", octets.as_slice()),
+        ("random", random.as_slice()),
     ] {
         let decodes = |code: &[u8]| {
             let mut out = vec![0; code.len() * 8 / 5 + 8];

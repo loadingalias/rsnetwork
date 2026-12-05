@@ -272,6 +272,9 @@ pub(crate) const CODES: [(u32, u8); 257] = [
 /// The longest code, in bits.
 const LONGEST: usize = 30;
 
+/// The symbol of EOS, which no string holds.
+const EOS: u16 = 256;
+
 /// The bits of each lookup in [`Tables::used`]. Most strings use codes of 5 to 8 bits, so one
 /// lookup gives two bytes for most windows. 14 bits, not 12, also take the codes of 13 and 14
 /// bits with no search: Huffman `long` took about 0.8 of the time on Graviton4, Granite Rapids, and
@@ -281,9 +284,28 @@ const FAST_BITS: usize = 14;
 // A round of four lookups follows a refill of at least 56 bits.
 const _: () = assert!(4 * FAST_BITS <= 56);
 
+/// Each code longer than [`FAST_BITS`] starts with 13 one bits, and no shorter code does. The
+/// count of its leading one bits and the [`AFTER`] bits after its first zero name it, so one
+/// lookup in [`LONG_LEN`] decodes it. EOS alone has [`LONGEST`] one bits.
+const LONG_ONES: usize = 13;
+
+/// The bits of a long code after its first zero that [`LONG_LEN`] reads.
+const AFTER: usize = 5;
+
+/// The bits that start each code longer than [`FAST_BITS`], and no other code.
+const LONG: u64 = !(u64::MAX >> LONG_ONES);
+
+/// The entries of [`LONG_LEN`]: 32 for each count of leading one bits below [`LONGEST`].
+/// The counts below [`LONG_ONES`] have no code, but their entries keep the index a sum with no
+/// subtraction, which the chain of each long code would wait for.
+const LONG_ENTRIES: usize = LONGEST << AFTER;
+
+/// The most long codes that one [`Chain::long`] decodes: its room holds 8 bytes.
+const LONG_RUN: usize = 8;
+
 /// The decode tables, which the compiler makes from [`CODES`]. On a 64-bit target, `used` is
-/// 16,384 bytes, `bytes` 32,768, and the tables of the canonical search 1,167. `used` is first:
-/// each lookup waits for its load, and at the address of the tables the load needs no addition.
+/// 16,384 bytes and `bytes` 32,768. `used` is first: each lookup waits for its load, and at the
+/// address of the tables the load needs no addition.
 #[repr(C)]
 struct Tables {
     /// For each window of [`FAST_BITS`] bits: the bits of its first one or two codes, or `u8::MAX`
@@ -292,6 +314,20 @@ struct Tables {
     /// The bytes of these codes, the first in the low byte. The high byte is zero for no second
     /// code: the code of zero is longer than the window.
     bytes: [u16; 1 << FAST_BITS],
+}
+
+static TABLES: Tables = tables();
+
+/// For each count of leading one bits of a long code other than EOS, from [`LONG_ONES`], and each
+/// value of the [`AFTER`] bits after its first zero: the length of the code, and its byte. Each
+/// is a static of its own, so the next code waits for one byte load with no addition or mask.
+const LONG_TABLES: [[u8; LONG_ENTRIES]; 2] = long_tables();
+static LONG_LEN: [u8; LONG_ENTRIES] = LONG_TABLES[0];
+static LONG_BYTE: [u8; LONG_ENTRIES] = LONG_TABLES[1];
+
+/// The canonical code of [`CODES`] (RFC 7541, section 5.2), from which [`tables`] makes the
+/// decode tables.
+struct Canonical {
     /// The symbols in the order of their codes.
     symbols: [u16; 257],
     /// The first code of each length.
@@ -301,16 +337,46 @@ struct Tables {
     /// The end of the codes of each length, aligned to bit 31: a window of 32 bits that is less
     /// than it starts with a code of this length or a shorter one.
     end: [u64; LONGEST + 1],
-    /// For each number of leading one bits of a window: the shortest length of its code.
-    from: [u8; 33],
 }
 
-static TABLES: Tables = tables();
+impl Canonical {
+    #[expect(clippy::cast_possible_truncation, reason = "a symbol is at most 256")]
+    const fn new() -> Self {
+        let mut count = [0_u32; LONGEST + 1];
+        let mut symbol = 0;
+        while symbol < CODES.len() {
+            count[CODES[symbol].1 as usize] += 1;
+            symbol += 1;
+        }
+        let mut canonical = Self {
+            symbols: [0; 257],
+            first: [0; LONGEST + 1],
+            start: [0; LONGEST + 1],
+            end: [0; LONGEST + 1],
+        };
+        let (mut code, mut position, mut len) = (0_u32, 0, 1);
+        while len <= LONGEST {
+            canonical.first[len] = code;
+            canonical.start[len] = position;
+            canonical.end[len] = ((code + count[len]) as u64) << (32 - len);
+            position += count[len] as usize;
+            code = (code + count[len]) << 1;
+            len += 1;
+        }
+        let mut next = canonical.start;
+        symbol = 0;
+        while symbol < CODES.len() {
+            let len = CODES[symbol].1 as usize;
+            canonical.symbols[next[len]] = symbol as u16;
+            next[len] += 1;
+            symbol += 1;
+        }
+        canonical
+    }
 
-impl Tables {
-    /// The symbol and the length of the code at the start of `window`, by a search of the lengths
-    /// from `len`.
-    const fn code(&self, window: u32, mut len: usize) -> (u16, usize) {
+    /// The symbol and the length of the code at the start of `window`.
+    const fn code(&self, window: u32) -> (u16, usize) {
+        let mut len = 1;
         while window as u64 >= self.end[len] {
             len += 1;
         }
@@ -321,52 +387,19 @@ impl Tables {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "a symbol is at most 256, a length at most 30, and a table entry holds bytes and lengths of at most 12"
+    reason = "a symbol is at most 256, and a length at most 14"
 )]
 const fn tables() -> Tables {
-    let mut count = [0_u32; LONGEST + 1];
-    let mut symbol = 0;
-    while symbol < CODES.len() {
-        count[CODES[symbol].1 as usize] += 1;
-        symbol += 1;
-    }
+    let canonical = Canonical::new();
     let mut tables = Tables {
         used: [0; 1 << FAST_BITS],
         bytes: [0; 1 << FAST_BITS],
-        symbols: [0; 257],
-        first: [0; LONGEST + 1],
-        start: [0; LONGEST + 1],
-        end: [0; LONGEST + 1],
-        from: [0; 33],
     };
-    let (mut code, mut position, mut len) = (0_u32, 0, 1);
-    while len <= LONGEST {
-        tables.first[len] = code;
-        tables.start[len] = position;
-        tables.end[len] = ((code + count[len]) as u64) << (32 - len);
-        position += count[len] as usize;
-        code = (code + count[len]) << 1;
-        len += 1;
-    }
-    let mut next = tables.start;
-    symbol = 0;
-    while symbol < CODES.len() {
-        let len = CODES[symbol].1 as usize;
-        tables.symbols[next[len]] = symbol as u16;
-        next[len] += 1;
-        symbol += 1;
-    }
-    // A window with more leading one bits holds a larger code, and a larger code is not shorter.
-    let mut ones = 0;
-    while ones < tables.from.len() {
-        tables.from[ones] = tables.code(!u32::MAX.unbounded_shr(ones as u32), 1).1 as u8;
-        ones += 1;
-    }
     let mut index = 0;
     while index < tables.used.len() {
         let window = (index as u32) << (32 - FAST_BITS);
-        let (symbol, len) = tables.code(window, 1);
-        let (second, more) = tables.code(window << len, 1);
+        let (symbol, len) = canonical.code(window);
+        let (second, more) = canonical.code(window << len);
         (tables.used[index], tables.bytes[index]) = if len > FAST_BITS {
             (u8::MAX, 0)
         } else if len + more > FAST_BITS {
@@ -377,6 +410,46 @@ const fn tables() -> Tables {
         index += 1;
     }
     tables
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a length is at most 30, and a long symbol a byte"
+)]
+const fn long_tables() -> [[u8; LONG_ENTRIES]; 2] {
+    let canonical = Canonical::new();
+    let mut tables = [[0; LONG_ENTRIES]; 2];
+    let mut index = LONG_ONES << AFTER;
+    while index < LONG_ENTRIES {
+        // The leading one bits, a zero, and the AFTER bits of the index. They are past bit 31 for
+        // 29 one bits, which only codes of 30 bits have.
+        let ones = index >> AFTER;
+        let after = (index & ((1 << AFTER) - 1)) as u64;
+        let bits = !(u64::MAX >> ones) | after << (58 - ones);
+        let (symbol, len) = canonical.code((bits >> 32) as u32);
+        // A long byte, and the bits of the index hold all of its code, so the entry names it.
+        assert!(len > FAST_BITS && len <= ones + 1 + AFTER && symbol < 256);
+        (tables[0][index], tables[1][index]) = (len as u8, symbol as u8);
+        index += 1;
+    }
+    tables
+}
+
+/// The index in [`LONG_LEN`] and [`LONG_BYTE`] of the long code at the start of
+/// `acc`, which starts with [`LONG_ONES`] one bits, or `None` for EOS. Each long code waits for
+/// the one before it: it starts after the length of that code.
+#[inline(always)]
+fn long_code(acc: u64) -> Option<usize> {
+    // The count of leading one bits, at most LONGEST: the padding after EOS can add more. The one
+    // bit under them ends the count with no compare.
+    let ones = (!acc | 1 << (63 - LONGEST)).leading_zeros() as usize;
+    if ones == LONGEST {
+        return None;
+    }
+    // The zero after them and the AFTER bits after it.
+    let after = (acc << (ones & 63)) >> (63 - AFTER);
+    // The caller gives at least LONG_ONES one bits, so the entry holds a code.
+    Some((ones << AFTER) + after as usize)
 }
 
 /// A Huffman string that RFC 7541, section 5.2, forbids: it holds EOS, or its padding is longer
@@ -517,7 +590,7 @@ impl Partial {
             && let Some(space) = out.space(most + 8)
         {
             let mut len = 0;
-            while chain.round(space, &mut len) || chain.step(space, &mut len)? {}
+            while chain.round(space, &mut len) || chain.long(space, &mut len) || chain.step(space, &mut len)? {}
             (self.acc, self.bits) = (chain.acc, chain.bits);
             if ends {
                 self.finish()?;
@@ -533,7 +606,9 @@ impl Partial {
                 len = 0;
                 continue;
             }
-            end = chain.step(&mut held, &mut len);
+            if !chain.long(&mut held, &mut len) {
+                end = chain.step(&mut held, &mut len);
+            }
         }
         end?;
         (self.acc, self.bits) = (chain.acc, chain.bits);
@@ -598,7 +673,7 @@ impl<'a> Chain<'a> {
     fn refill(&mut self) {
         let next = match self.rest.first_chunk() {
             Some(next) => u64::from_be_bytes(*next),
-            None if self.rest.is_empty() => 0,
+            None if self.rest.is_empty() => return,
             None => self.last << (64 - 8 * self.rest.len()),
         };
         // The bits after the last whole byte enter `acc` again at the next refill.
@@ -614,8 +689,10 @@ impl<'a> Chain<'a> {
     #[inline(always)]
     fn round(&mut self, held: &mut [u8], len: &mut usize) -> bool {
         self.refill();
-        // The bytes of the round go to `held` in one store, so no branch depends on their number.
-        let (mut bytes, mut count, mut fast) = (0_u64, 0, true);
+        // Each lookup stores both bytes of its entry, and the next one starts after its bytes. Four
+        // lookups give at most 8 bytes, so one check of the room covers each store.
+        let room = &mut held[*len..*len + 8];
+        let (mut count, mut fast) = (0, true);
         for _ in 0..4 {
             let index = (self.acc >> (64 - FAST_BITS)) as usize;
             let (used, pair) = (TABLES.used[index], TABLES.bytes[index]);
@@ -623,24 +700,59 @@ impl<'a> Chain<'a> {
                 fast = false;
                 break;
             }
-            bytes |= u64::from(pair) << ((8 * count) & 63);
+            room[count..count + 2].copy_from_slice(&pair.to_le_bytes());
             count += 1 + usize::from(pair > 0xff);
             self.acc <<= used & 63;
             self.bits -= usize::from(used);
         }
-        held[*len..*len + 8].copy_from_slice(&bytes.to_le_bytes());
         *len += count;
         fast
     }
 
-    /// Decodes one or two codes: a code longer than [`FAST_BITS`], or the codes at the end of the
-    /// piece. Gives false at the end of the piece. `held` has room for two bytes after `len`.
+    /// Decodes up to [`LONG_RUN`] codes longer than [`FAST_BITS`] in a row, as a string of octets
+    /// has them, each with one lookup in [`LONG_LEN`]. Gives false when it decodes no code:
+    /// the next code is not long, it is EOS, or its bits can pass the end of the piece. Then
+    /// [`step`](Self::step) decodes it.
+    #[inline(always)]
+    fn long(&mut self, held: &mut [u8], len: &mut usize) -> bool {
+        // The bits under `bits` are zero or the next bits, so a long code at the top is a real one.
+        // The end of each string comes here, and it costs one compare.
+        if self.acc < LONG {
+            return false;
+        }
+        let room = &mut held[*len..*len + LONG_RUN];
+        let mut count = 0;
+        while count < LONG_RUN && self.acc >= LONG {
+            if self.bits < LONGEST {
+                self.refill();
+                if self.bits < LONGEST {
+                    break;
+                }
+            }
+            let Some(code) = long_code(self.acc) else { break };
+            let used = LONG_LEN[code];
+            room[count] = LONG_BYTE[code];
+            count += 1;
+            // A length is at most 30, and the shift takes it with no mask.
+            self.acc = self.acc.wrapping_shl(u32::from(used));
+            self.bits -= usize::from(used);
+        }
+        *len += count;
+        count > 0
+    }
+
+    /// Decodes one or two codes: a long code that [`long`](Self::long) leaves, or the codes at the
+    /// end of the piece. Gives false at the end of the piece. `held` has room for two bytes after
+    /// `len`.
     #[inline(always)]
     fn step(&mut self, held: &mut [u8], len: &mut usize) -> Result<bool, Invalid> {
-        if self.bits < LONGEST {
-            self.refill();
-        }
-        // The bits now hold a code of LONGEST bits, or they are the last bits of the piece.
+        // A refill leaves at least 56 bits, or no byte of the piece. Four lookups take at most 56
+        // bits, so a round stops before the end of the piece only at a long code, and `long`
+        // stops with fewer than LONGEST bits only after its refill took the last byte.
+        assert!(
+            self.bits >= LONGEST || self.rest.is_empty(),
+            "a step follows a refill that leaves a code of LONGEST bits or the last bits of the piece"
+        );
         let index = (self.acc >> (64 - FAST_BITS)) as usize;
         let (used, pair) = (TABLES.used[index], TABLES.bytes[index]);
         if usize::from(used) <= self.bits {
@@ -654,8 +766,9 @@ impl<'a> Chain<'a> {
             let first = pair & 0xff;
             (first, usize::from(CODES[usize::from(first)].1))
         } else {
-            let window = (self.acc >> 32) as u32;
-            TABLES.code(window, usize::from(TABLES.from[window.leading_ones() as usize]))
+            long_code(self.acc).map_or((EOS, LONGEST), |code| {
+                (u16::from(LONG_BYTE[code]), usize::from(LONG_LEN[code]))
+            })
         };
         // The bits continue in the next piece, or they are the padding.
         if used > self.bits {
