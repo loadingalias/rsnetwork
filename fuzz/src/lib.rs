@@ -108,7 +108,8 @@ const SECTION: usize = if LIMITS.head_bytes > BODY.trailer_bytes {
     BODY.trailer_bytes
 };
 
-/// The most bytes of the record that holds a joined section in its lease.
+/// The most bytes of the record that holds a joined section in its lease. The engine charges the
+/// record with the section, as the limits page states (N116).
 const RECORD: usize = 256;
 
 /// The time of each drive. It stays at the start of the clock, so no timer expires and the time
@@ -247,8 +248,8 @@ pub fn run<E: Engine>(
                 .checked_sub(budget.available())
                 .expect("a charge, not a refund");
             assert!(
-                charge <= SECTION as u64,
-                "the engine holds a charge of {charge} bytes, past one section of {SECTION} bytes"
+                charge <= (SECTION + RECORD) as u64,
+                "the engine holds a charge of {charge} bytes, past one section of {SECTION} bytes and its record"
             );
             let gave = event.is_some();
             let act = answer(&mut engine, &mut outbound, Moment::Event(event));

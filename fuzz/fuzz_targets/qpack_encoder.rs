@@ -7,8 +7,9 @@
 //! other bits, a byte with the length of the value, the name, and the value. An odd kind is the
 //! next bytes of the decoder stream.
 //!
-//! No call allocates. A section that refuses for lack of room writes no instruction, and then
-//! encodes in a larger region. A decoder with the settings of the peer reads each section after
+//! An encode allocates at most the charge of the encoder, for the state of its table (N222, N228),
+//! and a read of the decoder stream allocates nothing. A section that refuses for lack of room
+//! writes no instruction, and then encodes in a larger region. A decoder with the settings of the peer reads each section after
 //! its instructions, with no wait, and gives the same lines, with each never-indexed mark. Its
 //! decoder stream goes back to the encoder with the fuzzed one. A refused decoder instruction
 //! ends the run, after a check that a later call refuses too.
@@ -69,7 +70,9 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         table_bytes: TABLES[pick(0)],
         sections: SECTIONS[pick(6)],
     };
+    let before = budget.available();
     let mut encoder = Encoder::new(limits, &budget).expect("the budget pays for the encoder");
+    let charge = usize::try_from(before - budget.available()).expect("a charge fits");
     encoder.set_peer(peer).expect("the first settings");
     let decoder_limits = Limits {
         table_bytes: TABLES[pick(2)],
@@ -96,9 +99,9 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
         let stream = u64::from(kind >> 1);
         let lines = lines(bytes);
         let (mut section, mut instructions) = (region(room), region(1 << 16));
-        let (mut result, allocations) =
+        let (mut result, bytes) =
             allocated(|| encoder.encode(stream, lines.iter().copied(), &mut section, &mut instructions));
-        assert_eq!(allocations, 0, "an encode allocated");
+        assert!(bytes <= charge, "an encode allocated past the charge of the encoder");
         if let Err(EncodeError::Full(_)) = result {
             assert!(
                 instructions.filled().is_empty(),

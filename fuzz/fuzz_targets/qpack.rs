@@ -5,14 +5,15 @@
 //! record: 0 is the next bytes of the encoder stream, 1 a field section of stream `kind >> 2`,
 //! and 2 a cancellation of that stream.
 //!
-//! No call allocates or changes the charge. Each read of the encoder stream reads at least one
-//! byte. After a refused instruction, each later call refuses, and a connection error ends the
-//! run. A model of the blocked streams holds: a stream blocks only while fewer than
-//! `blocked_streams` other streams wait, and `unblocked` gives only streams that wait. A section
-//! that refuses for lack of room on the decoder stream decodes in a new region of 64 bytes. The
-//! lines of a section stay in the list limit. An encoder sends the lines of each decoded section
-//! to a second decoder, which must read the same lines and marks, and the encoder must accept the
-//! decoder stream of the second decoder.
+//! A read of the encoder stream allocates at most the charge of the decoder, for the growth of its
+//! table (N222), and no other call allocates. No call changes the charge. Each read of the
+//! encoder stream reads at least one byte. After a refused instruction, each later call refuses,
+//! and a connection error ends the run. A model of the blocked streams holds: a stream blocks
+//! only while fewer than `blocked_streams` other streams wait, and `unblocked` gives only streams
+//! that wait. A section that refuses for lack of room on the decoder stream decodes in a new region
+//! of 64 bytes. The lines of a section stay in the list limit. An encoder sends the lines of each
+//! decoded section to a second decoder, which must read the same lines and marks, and the encoder
+//! must accept the decoder stream of the second decoder.
 
 #![no_main]
 
@@ -118,7 +119,9 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     };
     let room = ROOMS[pick(*room, 0)];
     let budget = Budget::new(NonZeroU64::new(1 << 26).expect("not zero"));
+    let before = budget.available();
     let mut decoder = Decoder::new(limits, &budget).expect("the budget pays for the decoder");
+    let charge = usize::try_from(before - budget.available()).expect("a charge fits");
     let mut lines = Collect::new(limits.list_bytes);
     let mut echo = Echo::new(&budget);
     // The streams that wait, with their sections.
@@ -136,8 +139,8 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             0 => {
                 let mut left = bytes;
                 loop {
-                    let (result, allocations) = allocated(|| decoder.receive(left, &mut out));
-                    assert_eq!(allocations, 0, "a read allocated");
+                    let (result, bytes) = allocated(|| decoder.receive(left, &mut out));
+                    assert!(bytes <= charge, "a read allocated past the charge of the decoder");
                     match result {
                         Ok(read) => {
                             assert!(read > 0 || left.is_empty(), "a read made no progress");
