@@ -1365,12 +1365,13 @@ fn main() {
         Some("rivals") => false,
         _ => panic!("usage: rivals <rsnetwork|rivals>"),
     };
-    // The full settings are those of N810. The quick settings give a direction in about a tenth
-    // of the time.
+    // The quick settings give a direction. The full settings take 100 samples in 1 s: the six
+    // pairs, not the samples of one process, bound the interval of a ratio. A median needs no
+    // bootstrap, so the resamples are few.
     let (warm_up, measurement, samples) = if env::var_os("RIVALS_QUICK").is_some() {
         (Duration::from_millis(200), Duration::from_millis(500), 10)
     } else {
-        (Duration::from_secs(1), Duration::from_secs(3), 100)
+        (Duration::from_millis(500), Duration::from_secs(1), 100)
     };
     let c = Criterion::default();
     #[cfg(feature = "cycles")]
@@ -1383,6 +1384,7 @@ fn main() {
         .warm_up_time(warm_up)
         .measurement_time(measurement)
         .sample_size(samples)
+        .nresamples(1_000)
         .with_filter(env::var("RIVALS_FILTER").unwrap_or_default());
     let budget = &budget();
     huffman_cases(&mut c, ours_first);
