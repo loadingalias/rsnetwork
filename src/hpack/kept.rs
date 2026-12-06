@@ -12,7 +12,7 @@
 //! store has room. A line that the caller marks, or that the sensitive-field rule selects, is never
 //! kept, so the encoder holds no copy of its value.
 
-use super::index::{PREDICTED, zeros};
+use super::index::{PREDICTED, boxed, zeros};
 use super::table::same;
 
 /// The bytes of the kept lines.
@@ -29,51 +29,50 @@ struct Place {
     wire: u16,
 }
 
-/// The kept lines of an encoder.
-pub(crate) struct Kept {
-    /// The place of each of the first lines of a block, or none before the first kept line and
-    /// after a rest.
-    places: Vec<Place>,
-    /// The store of the kept bytes, which the encoder holds with the places.
-    store: Vec<u8>,
-    /// The bytes at the start of the store that places use.
+/// The kept lines of an encoder, or none before the first kept line and after a rest.
+pub(crate) struct Kept(Option<Box<[Store; 1]>>);
+
+/// The places and the store of the kept lines.
+struct Store {
+    /// The place of each of the first lines of a block.
+    places: [Place; PREDICTED],
+    /// The bytes at the start of `bytes` that places use.
     used: usize,
+    /// The kept bytes.
+    bytes: Vec<u8>,
 }
 
 impl Kept {
     /// The memory of the kept lines of a table whose ring holds `limit` bytes. A table with no
     /// room holds no ring, so the charge of a ring of [`KEPT`] bytes or more pays for the store.
     pub(crate) fn memory(limit: usize) -> usize {
-        PREDICTED * size_of::<Place>() + if limit < KEPT { KEPT } else { 0 }
+        size_of::<Store>() + if limit < KEPT { KEPT } else { 0 }
     }
 
     /// Makes the kept lines of an encoder, with no memory. Charge [`memory`](Self::memory) first.
     pub(crate) const fn new() -> Self {
-        Self {
-            places: Vec::new(),
-            store: Vec::new(),
-            used: 0,
-        }
+        Self(None)
     }
 
     /// Whether the kept lines hold memory, which a [`rest`](Self::rest) frees.
     pub(crate) fn holds(&self) -> bool {
-        !self.places.is_empty()
+        self.0.is_some()
     }
 
     /// Frees the places and the store. The next line that the encoder keeps takes them again.
     pub(crate) fn rest(&mut self) {
-        *self = Self::new();
+        self.0 = None;
     }
 
     /// Takes the places and the store, and gives whether the memory was available.
     #[cold]
-    fn take(&mut self) -> bool {
-        let (Some(places), Some(store)) = (zeros(PREDICTED), zeros(KEPT)) else {
-            return false;
-        };
-        (self.places, self.store) = (places, store);
-        true
+    fn take(&mut self) -> Option<&mut Store> {
+        let store = boxed(Store {
+            places: [Place::default(); PREDICTED],
+            used: 0,
+            bytes: zeros(KEPT)?,
+        })?;
+        Some(&mut self.0.insert(store)[0])
     }
 
     /// The bytes of line `line` of a block before, when it had `name` and `value`. Each caller
@@ -81,12 +80,13 @@ impl Kept {
     /// encoder whose table has room stays short.
     #[inline(never)]
     pub(crate) fn recall(&self, line: usize, name: &[u8], value: &[u8]) -> Option<&[u8]> {
-        let place = self.places.get(line)?;
+        let [store] = self.0.as_deref()?;
+        let place = store.places.get(line)?;
         if usize::from(place.name) != name.len() || usize::from(place.value) != value.len() {
             return None;
         }
-        let kept = self
-            .store
+        let kept = store
+            .bytes
             .get(usize::from(place.start)..)?
             .get(..usize::from(place.room))?;
         let (kept_name, rest) = kept.split_at_checked(name.len())?;
@@ -104,21 +104,28 @@ impl Kept {
         reason = "each place and each length is at most KEPT, 2048"
     )]
     pub(crate) fn keep(&mut self, line: usize, name: &[u8], value: &[u8], wire: &[u8]) {
-        if line >= PREDICTED || (self.places.is_empty() && !self.take()) {
+        if line >= PREDICTED {
             return;
         }
-        let (place, store) = (&mut self.places[line], &mut self.store);
+        let store = match self.0.as_deref_mut() {
+            Some([store]) => store,
+            None => match self.take() {
+                Some(store) => store,
+                None => return,
+            },
+        };
+        let place = &mut store.places[line];
         let need = name.len().saturating_add(value.len()).saturating_add(wire.len());
         if need > usize::from(place.room) {
-            if need > KEPT - self.used {
+            if need > KEPT - store.used {
                 *place = Place::default();
                 return;
             }
-            place.start = self.used as u16;
+            place.start = store.used as u16;
             place.room = need as u16;
-            self.used += need;
+            store.used += need;
         }
-        let kept = &mut store[usize::from(place.start)..][..need];
+        let kept = &mut store.bytes[usize::from(place.start)..][..need];
         let (kept_name, rest) = kept.split_at_mut(name.len());
         let (kept_value, kept_wire) = rest.split_at_mut(value.len());
         kept_name.copy_from_slice(name);

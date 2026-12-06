@@ -1,18 +1,21 @@
-//! The indexes of an encoder (N221): a static table by the length and the last byte of each name,
-//! and the dynamic table by the hash of the name, and of the name and the value, of each entry.
+//! The indexes of an encoder (N221, N229): a static table by the length and the last byte of each
+//! name, and the dynamic table by a key of the name and the value, and of the name, of each entry.
 //!
-//! An entry of the dynamic table goes in the slot after the slot of the entry before it, in a ring
-//! of as many slots as the entries that the table can hold. The live entries are the newest ones,
-//! so the slot of an entry gives its position, and an eviction changes no index. Each map keeps
-//! the slot of the newest entry of each hash, and the maps are made again from the live entries
-//! after half as many insertions as slots. So each map holds at most one and a half times as many
-//! slots as the table can hold, in twice as much room, and each probe ends.
+//! The index keeps 4 bytes for each entry of the dynamic table, newest first, in a ring that grows
+//! with the entry positions of the table: 16 bits of the key of the name and the value, and 16 bits
+//! of the key of the name. A lookup compares its key with the keys of the live entries, newest
+//! first, in groups of 8, and then compares the bytes of each entry with its key. So the index has
+//! no map to keep in step with the insertions and the evictions, and a lookup reads 4 bytes for
+//! each live entry: at most 512 bytes for a table of 4,096 bytes. A prediction names an entry of
+//! the dynamic table by the number of its insertion, which a growth of the ring does not change.
 //!
 //! The index also keeps the rule that selects the lines that go into the table. A line goes in,
 //! unless each of the last few lines of its name missed the table. Such a name has a new value in
 //! each line, for example `:path` or a request ID, and its entries would only evict entries that
 //! come again. Its line still goes in when its name and value came in one of the recent lines that
 //! missed the table, and then the lines of the name go in again.
+
+use std::collections::VecDeque;
 
 use rscrypto::RapidHash64;
 
@@ -63,32 +66,62 @@ fn has_upper(bytes: &[u8]) -> bool {
     bytes.iter().any(u8::is_ascii_uppercase)
 }
 
-/// The hashes of a field line for the index of a dynamic table.
-#[derive(Clone, Copy, Default)]
+/// The keys of a field line for the index of a dynamic table.
+#[derive(Clone, Copy)]
 pub(crate) struct Keys {
-    /// The hash of the name and the value, odd.
+    /// The hash of the name and the value, odd. The rule keeps it, and the index its low 16 bits.
     field: u32,
-    /// The hash of the name, odd, or 0 for a name of the static table: a lookup of such a name
-    /// gives its static entry, so the name map never holds it.
-    name: u32,
-    /// The class of the name for the rule: its first static entry, or 128 and 7 bits of its hash.
-    class: u8,
+    /// The key of the name: [`HASHED`] and bits 32 to 46 of the hash of a name that is not in the
+    /// static table, or the first static entry with the name. A lookup of a static name gives its
+    /// static entry, so a lookup of the dynamic table never takes such a key.
+    name: u16,
 }
+
+/// The bit of [`Keys::name`] for the hash of a name that is not in the static table.
+const HASHED: u16 = 0x8000;
 
 impl Keys {
     /// The keys of `name` and `value`. `first` is the first entry of the static table with
     /// `name`: it takes the place of the hash of the name.
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "a static table has at most 128 entries, and a class keeps 7 bits of a hash"
+        reason = "a static table has at most 127 entries, and a name key keeps 16 bits of a hash"
     )]
     pub(crate) fn new(first: Option<usize>, name: &[u8], value: &[u8]) -> Self {
         let name_hash = first.map_or_else(|| RapidHash64::hash(name), |first| first as u64);
         Self {
             field: odd(RapidHash64::hash_with_seed(name_hash, value)),
-            name: if first.is_some() { 0 } else { odd(name_hash) },
-            class: first.map_or((name_hash >> 32) as u8 | 0x80, |first| first as u8),
+            name: first.map_or(HASHED | (name_hash >> 32) as u16, |first| first as u16),
         }
+    }
+
+    /// The key of the entry of the line in the index: the low 16 bits of the field key, and the
+    /// name key in the high 16 bits.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the index keeps 16 bits of the field key"
+    )]
+    fn entry(self) -> u32 {
+        u32::from(self.field as u16) | u32::from(self.name) << 16
+    }
+
+    /// The class of the name for the rule.
+    fn class(self) -> u8 {
+        class(self.name)
+    }
+}
+
+/// The class for the rule of the name whose name key is `name`: its first static entry, or 128 and
+/// 7 bits of its hash.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a class keeps the low 8 bits of the name key"
+)]
+const fn class(name: u16) -> u8 {
+    if name & HASHED == 0 {
+        name as u8
+    } else {
+        name as u8 | 0x80
     }
 }
 
@@ -132,8 +165,8 @@ impl<const N: usize> Static<N> {
     #[expect(clippy::cast_possible_truncation, reason = "the assertion keeps each index in a u8")]
     pub(crate) const fn new(table: &'static [(&'static [u8], &'static [u8]); N]) -> Self {
         // `Keys::class` keeps the first entry of a name below 128, and `Predicted::fixed` keeps
-        // each index + 1 in 7 bits.
-        assert!(N < 128);
+        // each index + 1 below `DYNAMIC`.
+        assert!(N < DYNAMIC as usize);
         let mut next = [N as u8; N];
         let mut first = [0; N];
         let mut names = [0; N];
@@ -217,14 +250,17 @@ impl<const N: usize> Static<N> {
 /// The entry that a line of the last block indexed or inserted, or the entry of its name.
 #[derive(Clone, Copy, Default)]
 struct Predicted {
-    /// The slot + 1 of an entry of the dynamic table, or 0 for none.
-    slot: u16,
+    /// The number of the insertion of an entry of the dynamic table, modulo 2^16.
+    insertion: u16,
     /// The class of the name of the entry of the dynamic table.
     class: u8,
-    /// In the low 7 bits, the index + 1 of an entry of the static table, or 0 for none. Bit 7 is
-    /// [`NAME`].
+    /// In the low 7 bits, the index + 1 of an entry of the static table, [`DYNAMIC`] for an entry
+    /// of the dynamic table, or 0 for none. Bit 7 is [`NAME`].
     fixed: u8,
 }
+
+/// The low 7 bits of [`Predicted::fixed`] for an entry of the dynamic table.
+const DYNAMIC: u8 = 0x7f;
 
 /// The bit of [`Predicted::fixed`] for an entry that is only an entry with the name of the line,
 /// which was a literal: the first static entry, or the newest entry of the dynamic table.
@@ -256,9 +292,22 @@ struct Rule {
     /// The field key of a recent line that missed the table, at the place of its bits after the
     /// lowest.
     recent: [u32; RECENT],
-    /// The lines in a row of each class that missed the table, at most the allowed lines: one
-    /// place for each `u8`, so that a class needs no bounds check.
-    misses: [u8; 256],
+    /// The lines in a row of each class that missed the table, at most the allowed lines, in 2
+    /// bits for each class: 4 classes in each byte.
+    misses: [u8; 64],
+}
+
+impl Rule {
+    fn misses(&self, class: u8) -> u8 {
+        self.misses[usize::from(class / 4)] >> (class % 4 * 2) & 3
+    }
+
+    #[inline(always)]
+    fn set_misses(&mut self, class: u8, misses: u8) {
+        let shift = class % 4 * 2;
+        let byte = &mut self.misses[usize::from(class / 4)];
+        *byte = *byte & !(3 << shift) | misses << shift;
+    }
 }
 
 /// Whether the static entry `(name, value)` has the name and the value of a line.
@@ -269,128 +318,69 @@ pub(crate) fn is((name, value): (&[u8], &[u8]), line_name: &[u8], line_value: &[
 
 /// The index of the dynamic table of an encoder.
 pub(crate) struct Entries {
-    /// The field key of the entry in each slot, or 0 for an entry with no keys.
-    fields: Vec<u32>,
-    /// The name key of the entry in each slot, or 0.
-    names: Vec<u32>,
-    /// The class of the name of the entry in each slot.
-    classes: Vec<u8>,
-    /// Open addressing over a power of two of at least twice the slots: the slot + 1 of the newest
-    /// entry of a key, 0 for an empty place.
-    field_map: Vec<u16>,
-    name_map: Vec<u16>,
-    /// The entry of each of the first lines of the last block.
-    predicted: [Predicted; PREDICTED],
-    /// The slot of the next entry.
-    next: usize,
-    /// The insertions since the maps were made.
-    puts: usize,
+    /// The key of each entry of the table, newest first ([`Keys::entry`]), or 0 for an entry with
+    /// no keys. The keys of the entries that the table evicted with no insertion stay after the
+    /// live keys until the next insertion.
+    keys: VecDeque<u32>,
+    /// The entry of each of the first lines of the last blocks, for as many lines as a block had.
+    predicted: Vec<Predicted>,
+    /// The number of the next insertion, modulo 2^16.
+    inserted: u16,
     /// The rule, only for a table that can hold an entry.
-    rule: Vec<Rule>,
+    rule: Option<Box<[Rule; 1]>>,
     /// The lines in a row of a class that can miss the table and still go in.
     allowed: u8,
 }
 
 impl Entries {
-    /// The slots and the room of each map for a table whose maximum size can reach `limit`, or
-    /// `None` if a `u16` cannot name each slot.
-    fn sizes(limit: usize) -> Option<(usize, usize)> {
-        let slots = limit / OVERHEAD;
-        (slots < usize::from(u16::MAX)).then_some((slots, slots.checked_mul(2)?.max(1).checked_next_power_of_two()?))
-    }
-
-    /// The memory of the index of a table whose maximum size can reach `limit`.
+    /// The memory of the index of a table whose maximum size can reach `limit`, or `None` if the
+    /// table can hold 65,535 entries or more: an insertion number of 16 bits then does not give
+    /// the position of each entry.
     pub(crate) fn memory(limit: usize) -> Option<usize> {
-        let (slots, room) = Self::sizes(limit)?;
+        let slots = limit / OVERHEAD;
+        if slots >= usize::from(u16::MAX) {
+            return None;
+        }
         slots
-            .checked_mul(2 * size_of::<u32>() + size_of::<u8>())?
-            .checked_add(room.checked_mul(2 * size_of::<u16>())?)?
+            .checked_mul(size_of::<u32>())?
+            .checked_add(PREDICTED * size_of::<Predicted>())?
             .checked_add(if slots == 0 { 0 } else { size_of::<Rule>() })
     }
 
-    /// Makes the index of an empty table, with no slot, or `None` if the memory is not available.
+    /// Makes the index of an empty table, with no key, or `None` if the memory is not available.
     /// Charge [`memory`](Self::memory) first: [`fit`](Self::fit) grows the index with its table.
     /// The rule lets in `allowed` lines of a name in a row that miss the table, and then only the
     /// lines that came again.
     pub(crate) fn new(limit: usize, allowed: u8) -> Option<Self> {
-        let (slots, _) = Self::sizes(limit)?;
-        let mut rule = Vec::new();
-        if slots > 0 {
-            rule.try_reserve_exact(1).ok()?;
-            rule.push(Rule {
+        assert!(allowed <= 3, "the rule counts the misses of a class in 2 bits");
+        let rule = if limit >= OVERHEAD {
+            Some(boxed(Rule {
                 recent: [0; RECENT],
-                misses: [0; 256],
-            });
-        }
+                misses: [0; 64],
+            })?)
+        } else {
+            None
+        };
         Some(Self {
-            fields: Vec::new(),
-            names: Vec::new(),
-            classes: Vec::new(),
-            field_map: zeros(1)?,
-            name_map: zeros(1)?,
-            predicted: [Predicted::default(); PREDICTED],
-            next: 0,
-            puts: 0,
+            keys: VecDeque::new(),
+            predicted: Vec::new(),
+            inserted: 0,
             rule,
             allowed,
         })
     }
 
-    /// Grows the index to the least power of two of slots that has a slot for each entry position
-    /// of `table`, after the table grew them. The table grows its positions in quarter steps, so
-    /// the index grows one time for up to four growths of the table. The live entries keep their
-    /// keys, oldest first, and the maps are made again. A prediction of a dynamic entry ends,
-    /// because its slot moves. Gives `false` when the memory is not available: then the index did
-    /// not change.
+    /// Grows the ring of the keys to the entry positions of `table`, after the table grew them.
+    /// Gives `false` when the memory is not available: then the index did not change.
     pub(crate) fn fit(&mut self, table: &Table) -> bool {
-        if table.positions() <= self.fields.len() {
-            return true;
-        }
-        let Some(slots) = table.positions().checked_next_power_of_two() else {
-            return false;
-        };
-        let Some((fields, names, classes, field_map, name_map)) = (|| {
-            let room = slots.checked_mul(2)?.checked_next_power_of_two()?;
-            Some((zeros(slots)?, zeros(slots)?, zeros(slots)?, zeros(room)?, zeros(room)?))
-        })() else {
-            return false;
-        };
-        let (mut fields, mut names, mut classes): (Vec<u32>, Vec<u32>, Vec<u8>) = (fields, names, classes);
-        let live = table.len();
-        for position in 0..live {
-            let (old, new) = (self.turn(position), live - 1 - position);
-            (fields[new], names[new], classes[new]) = (self.fields[old], self.names[old], self.classes[old]);
-        }
-        (self.fields, self.names, self.classes) = (fields, names, classes);
-        (self.field_map, self.name_map) = (field_map, name_map);
-        self.next = live;
-        for predicted in &mut self.predicted {
-            if predicted.slot != 0 {
-                *predicted = Predicted::default();
-            }
-        }
-        self.rebuild(table);
-        true
+        let positions = table.positions();
+        positions <= self.keys.capacity() || self.keys.try_reserve_exact(positions - self.keys.len()).is_ok()
     }
 
-    /// The slot of the entry at position `at`, 0 for the newest, and also the position of the
-    /// entry in slot `at`: the map is its own inverse.
-    fn turn(&self, at: usize) -> usize {
-        if at < self.next {
-            self.next - 1 - at
-        } else {
-            self.next + self.fields.len() - 1 - at
-        }
-    }
-
-    /// The position in `table` of the entry in `slot`, 0 for the newest, if the entry is live.
+    /// The position of the entry of insertion `insertion`, 0 for the newest, if the entry is live.
     #[inline(always)]
-    fn live(&self, table: &Table, slot: usize) -> Option<usize> {
-        assert!(
-            table.len() <= self.fields.len(),
-            "the index has a slot for each entry of the table"
-        );
-        let position = self.turn(slot);
+    fn position(&self, table: &Table, insertion: u16) -> Option<usize> {
+        let position = usize::from(self.inserted.wrapping_sub(insertion).wrapping_sub(1));
         (position < table.len()).then_some(position)
     }
 
@@ -398,9 +388,10 @@ impl Entries {
     #[inline(always)]
     pub(crate) fn predicted(&self, table: &Table, line: usize) -> Option<Prediction> {
         let predicted = self.predicted.get(line)?;
-        let entry = match usize::from(predicted.fixed & !NAME).checked_sub(1) {
-            Some(entry) => Entry::Static(entry),
-            None => Entry::Dynamic(self.live(table, usize::from(predicted.slot).checked_sub(1)?)?),
+        let entry = match predicted.fixed & !NAME {
+            0 => return None,
+            DYNAMIC => Entry::Dynamic(self.position(table, predicted.insertion)?),
+            fixed => Entry::Static(usize::from(fixed - 1)),
         };
         Some(if predicted.fixed & NAME != 0 {
             Prediction::Name(entry)
@@ -414,44 +405,75 @@ impl Entries {
     #[inline(always)]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "`Entries::sizes` keeps each slot below u16::MAX, and a static table has at most 128 entries"
+        reason = "`memory` keeps each position below u16::MAX, a static table has at most 127 entries, \
+                  and a key of the index has the name key in its high 16 bits"
     )]
     pub(crate) fn predict(&mut self, line: usize, found: Option<Prediction>) {
-        if line >= self.predicted.len() {
-            return;
-        }
         let (entry, name) = match found {
             None => {
-                self.predicted[line] = Predicted::default();
+                if let Some(predicted) = self.predicted.get_mut(line) {
+                    *predicted = Predicted::default();
+                }
                 return;
             }
             Some(Prediction::Line(entry)) => (entry, 0),
             Some(Prediction::Name(entry)) => (entry, NAME),
         };
-        self.predicted[line] = match entry {
+        let predicted = match entry {
             Entry::Static(entry) => Predicted {
                 fixed: (entry as u8 + 1) | name,
                 ..Predicted::default()
             },
-            Entry::Dynamic(position) => {
-                let slot = self.turn(position);
-                Predicted {
-                    slot: slot as u16 + 1,
-                    class: self.classes[slot],
-                    fixed: name,
-                }
-            }
+            Entry::Dynamic(position) => Predicted {
+                insertion: self.inserted.wrapping_sub(1).wrapping_sub(position as u16),
+                class: class((self.keys[position] >> 16) as u16),
+                fixed: DYNAMIC | name,
+            },
         };
-    }
-
-    /// Ends the count of the misses of `class`: the values of its name come again.
-    fn hit_class(&mut self, class: u8) {
-        if let Some(rule) = self.rule.first_mut() {
-            rule.misses[usize::from(class)] = 0;
+        if line < self.predicted.len() || self.room(line) {
+            self.predicted[line] = predicted;
         }
     }
 
-    /// Line `line` found the entry of [`predicted`](Self::predicted).
+    /// Makes the place of the prediction of line `line`, which is not in the list, and gives
+    /// whether the memory was available. The list grows to the least power of two that holds the
+    /// line, at least 4 and at most [`PREDICTED`], so a block grows it a few times at most.
+    #[cold]
+    #[inline(never)]
+    fn room(&mut self, line: usize) -> bool {
+        if line >= PREDICTED {
+            return false;
+        }
+        let len = (line + 1).next_power_of_two().clamp(4, PREDICTED);
+        if self.predicted.try_reserve_exact(len - self.predicted.len()).is_err() {
+            return false;
+        }
+        self.predicted.resize(len, Predicted::default());
+        true
+    }
+
+    /// Whether the index holds the entries that the lines of the last block found.
+    pub(crate) fn predicts(&self) -> bool {
+        self.predicted.capacity() > 0
+    }
+
+    /// Frees the entries that the lines of the last block found. The next block finds them again,
+    /// with the same bytes.
+    pub(crate) fn rest(&mut self) {
+        self.predicted = Vec::new();
+    }
+
+    /// Ends the count of the misses of `class`: the values of its name come again.
+    #[inline(always)]
+    fn hit_class(&mut self, class: u8) {
+        if let Some([rule]) = self.rule.as_deref_mut() {
+            rule.set_misses(class, 0);
+        }
+    }
+
+    /// Line `line` found the entry of [`predicted`](Self::predicted). It runs for each line that
+    /// the prediction finds in the dynamic table, and is inlined there.
+    #[inline(always)]
     pub(crate) fn hit_predicted(&mut self, line: usize) {
         if let Some(predicted) = self.predicted.get(line) {
             self.hit_class(predicted.class);
@@ -460,54 +482,42 @@ impl Entries {
 
     /// The line of `keys` found its entry.
     pub(crate) fn hit(&mut self, keys: Keys) {
-        self.hit_class(keys.class);
+        self.hit_class(keys.class());
     }
 
     /// Lets in a line of the name of the static entry `first` only when it came again, until a
     /// line of the name finds its entry.
+    #[expect(clippy::cast_possible_truncation, reason = "a static table has at most 127 entries")]
     pub(crate) fn expect_new_values(&mut self, first: usize) {
-        if let Some(rule) = self.rule.first_mut() {
-            rule.misses[first] = self.allowed;
+        if let Some([rule]) = self.rule.as_deref_mut() {
+            rule.set_misses(first as u8, self.allowed);
         }
     }
 
     /// Whether the line of `keys`, which found no entry and fits in the table, goes into it.
     pub(crate) fn admit(&mut self, keys: Keys) -> bool {
         // A table with no rule holds no entry, so no line fits in it.
-        let Some(rule) = self.rule.first_mut() else {
+        let Some([rule]) = self.rule.as_deref_mut() else {
             return false;
         };
         let place = &mut rule.recent[(keys.field >> 1) as usize % RECENT];
         let again = *place == keys.field;
         *place = keys.field;
-        let misses = &mut rule.misses[usize::from(keys.class)];
-        let admit = again || *misses < self.allowed;
-        *misses = if again { 0 } else { (*misses + 1).min(self.allowed) };
+        let class = keys.class();
+        let misses = rule.misses(class);
+        let admit = again || misses < self.allowed;
+        rule.set_misses(class, if again { 0 } else { (misses + 1).min(self.allowed) });
         admit
     }
 
-    /// The position of the newest entry whose key in `keys` is `key`, and that `matches`.
-    fn find(
-        &self,
-        table: &Table,
-        map: &[u16],
-        keys: &[u32],
-        key: u32,
-        matches: impl Fn(usize) -> bool,
-    ) -> Option<usize> {
-        let mask = map.len() - 1;
-        let mut at = start(key, mask);
-        for _ in 0..map.len() {
-            let slot = usize::from(map[at]).checked_sub(1)?;
-            if keys[slot] == key
-                && let Some(position) = self.live(table, slot)
-                && matches(position)
-            {
-                return Some(position);
-            }
-            at = (at + 1) & mask;
-        }
-        None
+    /// The position of the newest live entry of `table` whose key, `SHIFT` bits down, has `key` in
+    /// its low 16 bits, and that `matches`.
+    #[inline(always)]
+    fn find<const SHIFT: u32>(&self, table: &Table, key: u16, matches: impl Fn(usize) -> bool) -> Option<usize> {
+        let (front, back) = self.keys.as_slices();
+        let front = &front[..front.len().min(table.len())];
+        let back = &back[..back.len().min(table.len() - front.len())];
+        scan::<SHIFT>(front, key, 0, &matches).or_else(|| scan::<SHIFT>(back, key, front.len(), &matches))
     }
 
     /// The position of the newest entry of `table` with the name and the value of `keys` that
@@ -519,73 +529,64 @@ impl Entries {
         matches: impl Fn(Bytes<'_>, Bytes<'_>) -> bool,
     ) -> Option<usize> {
         let get = |position| table.get(position).is_some_and(|(name, value)| matches(name, value));
-        self.find(table, &self.field_map, &self.fields, keys.field, get)
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the index keeps 16 bits of the field key"
+        )]
+        self.find::<0>(table, keys.field as u16, get)
     }
 
     /// The position of the newest entry of `table` with the name of `keys` that `matches`. A name
     /// of the static table finds none.
     pub(crate) fn name(&self, table: &Table, keys: Keys, matches: impl Fn(Bytes<'_>) -> bool) -> Option<usize> {
-        if keys.name == 0 {
+        if keys.name & HASHED == 0 {
             return None;
         }
         let get = |position| table.get(position).is_some_and(|(name, _)| matches(name));
-        self.find(table, &self.name_map, &self.names, keys.name, get)
+        self.find::<16>(table, keys.name, get)
     }
 
-    /// Indexes the entry that `table` took last, with `keys`. An entry with no keys is in no map.
+    /// Indexes the entry that `table` took last, with `keys`. An entry with no keys is found by no
+    /// lookup. Call [`fit`](Self::fit) before the table takes the entry.
     pub(crate) fn insert(&mut self, table: &Table, keys: Option<Keys>) {
-        let slots = self.fields.len();
-        if slots == 0 {
-            return;
-        }
-        let slot = self.next;
-        self.next = if slot + 1 == slots { 0 } else { slot + 1 };
+        // The table evicted the oldest entries for the new entry: the keys of the entries before it
+        // stay, newest first.
+        self.keys.truncate(table.len().saturating_sub(1));
+        assert!(
+            self.keys.len() < self.keys.capacity(),
+            "`fit` grew the ring of the keys with the entry positions"
+        );
+        self.keys.push_front(keys.map_or(0, Keys::entry));
+        self.inserted = self.inserted.wrapping_add(1);
         // The new entry is the newest with its name: a prediction of a name of its class ends, and
         // an entry with no keys ends each.
         for predicted in &mut self.predicted {
-            if predicted.fixed & NAME != 0
-                && predicted.slot != 0
-                && keys.is_none_or(|keys| keys.class == predicted.class)
-            {
+            if predicted.fixed == DYNAMIC | NAME && keys.is_none_or(|keys| keys.class() == predicted.class) {
                 *predicted = Predicted::default();
             }
         }
-        let keys = keys.unwrap_or_default();
-        (self.fields[slot], self.names[slot], self.classes[slot]) = (keys.field, keys.name, keys.class);
-        self.puts += 1;
-        if self.puts >= (slots / 2).max(1) {
-            self.rebuild(table);
-        } else {
-            self.put(slot);
-        }
-    }
-
-    /// Puts `slot` in the map of each of its keys.
-    fn put(&mut self, slot: usize) {
-        if self.fields[slot] != 0 {
-            put(&mut self.field_map, &self.fields, slot);
-        }
-        if self.names[slot] != 0 {
-            put(&mut self.name_map, &self.names, slot);
-        }
-    }
-
-    /// Makes the maps again from the live entries, oldest first, so that the newest of a key
-    /// stays.
-    fn rebuild(&mut self, table: &Table) {
-        self.field_map.fill(0);
-        self.name_map.fill(0);
-        for back in (0..table.len()).rev() {
-            self.put(self.turn(back));
-        }
-        self.puts = 0;
     }
 }
 
-/// The first place in a map of `mask + 1` places for `key`. Each key is odd, so the place takes the
-/// bits after the lowest.
-fn start(key: u32, mask: usize) -> usize {
-    (key >> 1) as usize & mask
+/// The first position of `keys`, which start at position `base`, whose key, `SHIFT` bits down, has
+/// `key` in its low 16 bits, and that `matches`. It compares 8 keys at a time, with no branch for
+/// each key, and looks at each key of a group only when one of them is `key`.
+#[inline(always)]
+fn scan<const SHIFT: u32>(keys: &[u32], key: u16, base: usize, matches: &impl Fn(usize) -> bool) -> Option<usize> {
+    #[expect(clippy::cast_possible_truncation, reason = "a key of the index has 16 bits")]
+    let is = |entry: u32| (entry >> SHIFT) as u16 == key;
+    let (groups, rest) = keys.as_chunks::<8>();
+    for (group, at) in groups.iter().zip((base..).step_by(8)) {
+        if group.iter().fold(false, |any, &entry| any | is(entry))
+            && let Some(i) = (0..8).find(|&i| is(group[i]) && matches(at + i))
+        {
+            return Some(at + i);
+        }
+    }
+    let at = base + keys.len() - rest.len();
+    (0..rest.len())
+        .find(|&i| is(rest[i]) && matches(at + i))
+        .map(|i| at + i)
 }
 
 /// `len` zeros, or `None` if the memory is not available.
@@ -596,25 +597,10 @@ pub(crate) fn zeros<T: Clone + Default>(len: usize) -> Option<Vec<T>> {
     Some(values)
 }
 
-/// Puts `slot` in `map` at the place of its key: an empty place, or one of an entry with the same
-/// key or in the same slot, which the newer entry replaces.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "`Entries::sizes` keeps each slot below u16::MAX"
-)]
-fn put(map: &mut [u16], keys: &[u32], slot: usize) {
-    let mask = map.len() - 1;
-    let key = keys[slot];
-    let mut at = start(key, mask);
-    let mut probes = 0;
-    loop {
-        let held = usize::from(map[at]);
-        if held == 0 || held - 1 == slot || keys[held - 1] == key {
-            map[at] = slot as u16 + 1;
-            return;
-        }
-        probes += 1;
-        assert!(probes < map.len(), "a map has room for one and a half times its slots");
-        at = (at + 1) & mask;
-    }
+/// `value` in a box of its own, or `None` if the memory is not available.
+pub(crate) fn boxed<T>(value: T) -> Option<Box<[T; 1]>> {
+    let mut one = Vec::new();
+    one.try_reserve_exact(1).ok()?;
+    one.push(value);
+    one.into_boxed_slice().try_into().ok()
 }

@@ -964,6 +964,55 @@ fn a_value_that_differs_from_its_entry_in_one_byte_is_not_its_index() {
     }
 }
 
+/// The index of the encoder finds each live entry after its table turned over many times: more
+/// than ten times, and past 65,536 insertions, where the insertion numbers of the index wrap
+/// (N229). Each line has a new value, so each entry has a new key. Each line comes in two blocks
+/// in a row, so it enters the table in one of them. In the last insertions, the oldest live entry
+/// is an index after each insertion, also when its key is at the other end of the ring of the
+/// index. Then a block of the live entries, oldest first, is one index for each line, 62 + the
+/// position of its entry (RFC 7541, sections 2.3.3 and 5.1). The same block again finds its
+/// first lines by their predictions.
+#[test]
+fn each_live_entry_is_an_index_after_the_table_turned_over_many_times() {
+    // An entry of `x-entry` and 8 bytes holds 47 bytes, so a table of 4,096 bytes holds 87.
+    const LIVE: usize = 4096 / 47;
+    const INSERTIONS: usize = (1 << 16) + 10 * LIVE;
+    let budget = budget();
+    let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
+    let values: Vec<String> = (0..INSERTIONS).map(|i| format!("{i:08x}")).collect();
+    for (i, value) in values.iter().enumerate() {
+        for _ in 0..2 {
+            encode(&mut encoder, [line(b"x-entry", value.as_bytes())].into_iter());
+        }
+        if i >= INSERTIONS - 2 * LIVE {
+            let oldest = values[i + 1 - LIVE].as_bytes();
+            // Index 62 + 86 = 148: 127 in the prefix, and 21.
+            assert_eq!(
+                encode(&mut encoder, [line(b"x-entry", oldest)].into_iter()),
+                [0xff, 21],
+                "after insertion {i}"
+            );
+        }
+    }
+    let live = &values[INSERTIONS - LIVE..];
+    let mut expected = Vec::new();
+    for position in (0..LIVE).rev() {
+        let index = u8::try_from(62 + position).expect("a short table");
+        expected.extend_from_slice(&if index < 127 {
+            vec![0x80 | index]
+        } else {
+            vec![0xff, index - 127]
+        });
+    }
+    for pass in ["search", "prediction"] {
+        let block = encode(
+            &mut encoder,
+            live.iter().map(|value| line(b"x-entry", value.as_bytes())),
+        );
+        assert_eq!(block, expected, "{pass}");
+    }
+}
+
 /// An encode that does not fit in the region refuses with the size that it needs, and writes and
 /// changes nothing: the next encode gives the block of a new encoder.
 #[test]

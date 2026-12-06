@@ -176,9 +176,9 @@ Each codec charges its largest memory to your budget when you make it. So no cha
 later, also after a peer changed the table. The state of each codec allocates only as it fills,
 from that charge, at most to its limit. The dynamic table and its entry positions grow in quarter
 steps: each growth takes the least size of 1, 1.25, 1.5, or 1.75 times a power of two that holds
-the need. The index of the encoder and the list of the sections that wait grow by doubling. A
-field section allocates nothing. A budget that cannot pay refuses `Decoder::new` or
-`Encoder::new` with `Kind::Overload`, and nothing is allocated.
+the need. The index of the encoder grows with the entry positions, and the list of the sections
+that wait grows by doubling. A field section allocates nothing. A budget that cannot pay refuses
+`Decoder::new` or `Encoder::new` with `Kind::Overload`, and nothing is allocated.
 
 An encoder whose table has no room holds no state of a dynamic table: `Encoder::new` allocates
 nothing. This is the state before the settings of the peer, and with a peer capacity of 0. When
@@ -186,7 +186,7 @@ the capacity instruction goes out, the encoder makes the table, its index, and t
 sections in one allocation, which `Encoder::new` charged. When that memory is not available, the instruction waits for the next
 section, and the encoder uses the static table and literals.
 
-The kept literals take their memory, 2,368 bytes, at the first line that the encoder keeps while
+The kept literals take their memory, 2,400 bytes, at the first line that the encoder keeps while
 its table has no room. They hold it only while the connection is in use:
 
 - `encoder.rest()` frees it. The compression state stays, so each later section has the same
@@ -210,7 +210,7 @@ hold the entries and one entry in progress, at most twice `table_bytes`.
 | `Limits::blocked_streams` | The streams that wait for insertions at one time. Send it as your `SETTINGS_QPACK_BLOCKED_STREAMS`. One stream more is a connection error | `Decoder::new` charges 16 bytes for each blocked stream |
 | `Limits::list_bytes` | The decoded lines of one section, in the size of RFC 9114, section 4.2.2: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_FIELD_SECTION_SIZE` | None in the decoder. A Huffman string decodes into at most the rest of the list in the room of the sink. The head of an HTTP/3 message charges `list_bytes` while it decodes, and keeps the charge of its bytes |
 | `Limits::work` | The work of one call to `receive`: the bytes that it reads, and each byte that it copies to the dynamic table | None |
-| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes for the literals that it keeps while the table has no room, and 2,048 bytes more for a `table_bytes` below 2,048. The kept literals take their memory when you make the encoder, because its capacity starts at zero |
+| `EncoderLimits::table_bytes` | The capacity of the encoder's table. The encoder uses the smaller of it and the peer's capacity. A value of 2,097,120 or more refuses with `Kind::Overload` | `Encoder::new` charges `table_bytes`, the positions of at most `table_bytes / 32` entries, and the index that finds them: 4 bytes for each of those entries, 128 bytes for the entries that the first 32 lines of the last section found, and 192 bytes more for a table of 32 bytes or more. It also charges 352 bytes for the literals that it keeps while the table has no room, and 2,048 bytes more for a `table_bytes` below 2,048. To find a line in the dynamic table, the encoder compares 4 bytes of each live entry, so the time of a line that its last section did not predict grows with the table. The kept literals take their memory when you make the encoder, because its capacity starts at zero |
 | `EncoderLimits::sections` | The sections with references to the dynamic table that wait for their acknowledgement. When this many wait, the next sections use only the static table and literals | `Encoder::new` charges 24 bytes for each section. The list grows only when each of its places holds a section that waits |
 
 A call to `receive` stops at the first step after its work reaches `work`, and then it read fewer

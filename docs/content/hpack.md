@@ -168,20 +168,24 @@ large table entry again and again, for example one literal after another that ea
 entry. A block decodes in one call, so `work` also bounds that call.
 
 `Encoder::new(table_bytes, &budget)` charges `table_bytes`, the positions of at most
-`table_bytes / 32` entries, and the index that finds them: 17 to 25 bytes for each of those
-entries, 128 bytes, and 384 bytes more for a table of 32 bytes or more. It also charges 320 bytes
-for the literals that it keeps while the table has no room, and 2,048 bytes more when
-`table_bytes` is below 2,048. The table and its index grow as the encoder inserts entries: the
-table in the same quarter steps, and the index to the least power of two of slots that holds the
-entry positions. A table with no room holds no bytes. A `table_bytes` of 2,097,120 or more refuses
-with `Kind::Overload`. A budget that cannot pay refuses `Encoder::new` or `Decoder::new` with
-`Kind::Overload`, and nothing is allocated.
+`table_bytes / 32` entries, and the index that finds them: 4 bytes for each of those entries,
+128 bytes for the entries that the first 32 lines of the last block found, and 192 bytes more for
+a table of 32 bytes or more. It also charges 352 bytes for the literals that it keeps while the
+table has no room, and 2,048 bytes more when `table_bytes` is below 2,048. The table and its index
+grow in quarter steps as the encoder inserts entries. A table with no room holds no bytes. A
+`table_bytes` of 2,097,120 or more refuses with `Kind::Overload`. A budget that cannot pay refuses
+`Encoder::new` or `Decoder::new` with `Kind::Overload`, and nothing is allocated.
 
-The kept literals take their memory, 2,368 bytes, at the first line that the encoder keeps while
+To find a line in the dynamic table, the encoder compares 4 bytes of each live entry. So the time
+of a line that its last block did not predict grows with the table. A table of 4,096 bytes holds at
+most 128 entries.
+
+The kept literals take their memory, 2,400 bytes, at the first line that the encoder keeps while
 its table has no room. They hold it only while the connection is in use:
 
-- `encoder.rest()` frees it. The compression state stays, so each later block has the same bytes.
-  The next block keeps lines again.
+- `encoder.rest()` frees it, and the up to 128 bytes of the entries that the last block found. The
+  compression state stays, so each later block has the same bytes. The next block keeps lines
+  again.
 - `encoder.rests()` tells whether a rest frees memory now.
 - The HTTP/2 engine calls `rest` when no stream was open for `hpack::REST_DELAY`, 1 second: see
   [HTTP/2](http2.md#rest). An encoder of your own engine needs the call from you.
