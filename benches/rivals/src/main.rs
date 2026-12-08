@@ -8,7 +8,7 @@
 //! Before the times, each decoder gives the fields of the corpus, and nghttp2 or nghttp3 decodes the
 //! output of each encoder to them. The program prints `SKIP <case> <rival>: <cause>` for a rival
 //! with no time, `HELD <case> <name> <bytes>` for the bytes that a codec holds after its pass (only
-//! in a build with the `count` feature), and `OUTPUT <case> <name> <bytes>` for the bytes that an
+//! in a build with the `count` feature, in the unit of `count.c`), and `OUTPUT <case> <name> <bytes>` for the bytes that an
 //! encoder writes in its pass. An encoder of ours is at rest for `HELD`, as its engine rests it
 //! when no stream was open for the rest delay, and `INUSE <case> rsnetwork <bytes>` gives its bytes
 //! before the rest.
@@ -217,7 +217,7 @@ mod c {
         #[cfg(feature = "cycles")]
         fn rv_cycles() -> u64;
         #[cfg(feature = "count")]
-        fn rv_note(p: *mut u8, sign: c_int);
+        fn rv_note(p: *mut u8, n: usize, sign: c_int);
         fn rv_huffman_decode(rival: c_int, src: *const u8, n: usize, dst: *mut u8, cap: usize) -> c_long;
         fn rv_huffman_encode(rival: c_int, src: *const u8, n: usize, dst: *mut u8, cap: usize) -> c_long;
         fn rv_hpack_decode(
@@ -360,18 +360,19 @@ mod c {
         unsafe { rv_cycles() }
     }
 
-    /// Counts the block `p` of the system allocator as allocated (`sign` 1) or freed (-1).
+    /// Counts the block `p` of `n` bytes of the system allocator as allocated (`sign` 1) or freed
+    /// (-1).
     ///
     /// # Safety
     ///
     /// `p` is null, or a live block of the system allocator.
     #[cfg(feature = "count")]
-    pub unsafe fn note(p: *mut u8, sign: c_int) {
+    pub unsafe fn note(p: *mut u8, n: usize, sign: c_int) {
         // SAFETY: `rv_counting` changes only in `count_start` and `count_stop`, on this thread,
         // and the caller passes a live block.
         unsafe {
             if ptr::read_volatile(&raw const rv_counting) != 0 {
-                rv_note(p, sign);
+                rv_note(p, n, sign);
             }
         }
     }
@@ -595,7 +596,7 @@ unsafe impl core::alloc::GlobalAlloc for Counted {
         // SAFETY: the caller keeps the contract of `alloc`, and `p` is null or live.
         unsafe {
             let p = std::alloc::System.alloc(layout);
-            c::note(p, 1);
+            c::note(p, layout.size(), 1);
             p
         }
     }
@@ -604,7 +605,7 @@ unsafe impl core::alloc::GlobalAlloc for Counted {
         // SAFETY: as `alloc`.
         unsafe {
             let p = std::alloc::System.alloc_zeroed(layout);
-            c::note(p, 1);
+            c::note(p, layout.size(), 1);
             p
         }
     }
@@ -612,7 +613,7 @@ unsafe impl core::alloc::GlobalAlloc for Counted {
     unsafe fn dealloc(&self, p: *mut u8, layout: core::alloc::Layout) {
         // SAFETY: the caller passes a live block of this allocator.
         unsafe {
-            c::note(p, -1);
+            c::note(p, layout.size(), -1);
             std::alloc::System.dealloc(p, layout);
         }
     }
@@ -620,9 +621,13 @@ unsafe impl core::alloc::GlobalAlloc for Counted {
     unsafe fn realloc(&self, p: *mut u8, layout: core::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: as `dealloc`; when `realloc` fails, `p` stays live.
         unsafe {
-            c::note(p, -1);
+            c::note(p, layout.size(), -1);
             let q = std::alloc::System.realloc(p, layout, size);
-            c::note(if q.is_null() { p } else { q }, 1);
+            if q.is_null() {
+                c::note(p, layout.size(), 1);
+            } else {
+                c::note(q, size, 1);
+            }
             q
         }
     }
