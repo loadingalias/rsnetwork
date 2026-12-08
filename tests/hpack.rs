@@ -498,6 +498,39 @@ fn the_corpus_lines_survive_the_encoder() {
     }
 }
 
+/// An encoder that rests after each block frees the room of its table that its entries do not
+/// use, and moves the entries of a wrapped ring. It gives the bytes of an encoder that never
+/// rests, in each block of the corpus, with a table of 4,096 bytes and with a table of 256 bytes,
+/// which evicts often, so its ring wraps.
+#[test]
+fn an_encoder_that_rests_after_each_block_gives_the_bytes_of_one_that_never_rests() {
+    let budget = budget();
+    let stories: Vec<_> = stories()
+        .into_iter()
+        .filter(|(path, _)| path.parent().and_then(Path::file_name) == Some("nghttp2".as_ref()))
+        .collect();
+    assert_eq!(stories.len(), 20);
+    for table in [4096, 256] {
+        for (path, story) in &stories {
+            let mut rested = Encoder::new(table, &budget).expect("the budget pays for the encoder");
+            let mut busy = Encoder::new(table, &budget).expect("the budget pays for the encoder");
+            let mut decoder = decoder(4096, &budget);
+            for (seqno, (_, expected)) in cases(story).into_iter().enumerate() {
+                let block = encode(&mut rested, expected.iter().map(|(name, value)| line(name, value)));
+                rested.rest();
+                let where_ = format!("{} case {seqno}, table {table}", path.display());
+                assert_eq!(
+                    block,
+                    encode(&mut busy, expected.iter().map(|(name, value)| line(name, value))),
+                    "{where_}"
+                );
+                let decoded = decoder.decode(&block).expect("the block decodes");
+                assert_eq!(lines(decoded), expected, "{where_}");
+            }
+        }
+    }
+}
+
 /// Blocks that break RFC 7541. Each refuses with no allocation and no change of the charge, and
 /// the decoder then refuses each later block, because the state of its table is not known.
 #[test]

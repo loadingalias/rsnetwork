@@ -181,11 +181,12 @@ of a line that its last block did not predict grows with the table. A table of 4
 most 128 entries.
 
 The kept literals take their memory, 2,400 bytes, at the first line that the encoder keeps while
-its table has no room. They hold it only while the connection is in use:
+its table has no room. A table with room can hold room that its entries do not use, because it
+grows in quarter steps. The encoder holds both only while the connection is in use:
 
-- `encoder.rest()` frees it, and the up to 128 bytes of the entries that the last block found. The
-  compression state stays, so each later block has the same bytes. The next block keeps lines
-  again.
+- `encoder.rest()` frees both, and the up to 128 bytes of the entries that the last block found.
+  The compression state stays, so each later block has the same bytes. The next block keeps lines again, and an insertion grows
+  the table again.
 - `encoder.rests()` tells whether a rest frees memory now.
 - The HTTP/2 engine calls `rest` when no stream was open for `hpack::REST_DELAY`, 1 second: see
   [HTTP/2](http2.md#rest). An encoder of your own engine needs the call from you.

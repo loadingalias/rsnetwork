@@ -433,6 +433,34 @@ impl Table {
             self.ring.resize(len, 0);
             return true;
         }
+        self.relocate(len, keep)
+    }
+
+    /// Whether the ring or the entry positions hold room that the entries do not use.
+    pub(crate) fn slack(&self) -> bool {
+        self.used < self.ring.len() || self.entries.len() < self.entries.capacity()
+    }
+
+    /// Frees the room of the ring and of the entry positions that the entries do not use, for an
+    /// encoder at rest. The next insertion grows them again. A part whose smaller copy finds no
+    /// memory keeps its room.
+    pub(crate) fn trim(&mut self) {
+        if self.used < self.ring.len() {
+            self.relocate(self.used, self.used);
+        }
+        if self.entries.len() < self.entries.capacity() {
+            let mut entries = VecDeque::new();
+            if entries.try_reserve_exact(self.entries.len()).is_ok() {
+                entries.append(&mut self.entries);
+                self.entries = entries;
+            }
+        }
+    }
+
+    /// Moves the first `keep` bytes from the head into a new ring of `len` bytes, oldest first, so
+    /// that the oldest entry starts at 0. Gives `false` when the memory is not available: then the
+    /// table did not change.
+    fn relocate(&mut self, len: usize, keep: usize) -> bool {
         let mut ring = Vec::new();
         if ring.try_reserve_exact(len).is_err() {
             return false;

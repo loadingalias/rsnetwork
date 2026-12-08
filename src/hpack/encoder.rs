@@ -84,19 +84,21 @@ impl Encoder {
 
     /// Whether the encoder holds memory that [`rest`](Self::rest) frees.
     pub fn rests(&self) -> bool {
-        self.kept.holds() || self.table.max() == 0 && self.entries.predicts()
+        self.kept.holds() || self.table.max() == 0 && self.entries.predicts() || self.table.slack()
     }
 
-    /// Frees the memory that the encoder holds only to encode faster while its table has no room:
-    /// the lines that it keeps, and the entries that the lines of the last block found. The
-    /// compression state stays, so each later block has the same bytes. The next block keeps
-    /// lines again. Call it when the connection had no open stream for some time, as the HTTP/2
+    /// Frees the memory that the encoder holds only to encode faster: while its table has no room,
+    /// the lines that it keeps and the entries that the lines of the last block found, and the
+    /// room of its table that its entries do not use. The compression state stays, so each later
+    /// block has the same bytes. The next block keeps lines again, and grows the table again. Call it when the connection had no open stream for some time, as the HTTP/2
     /// engine does after [`REST_DELAY`](super::REST_DELAY).
     pub fn rest(&mut self) {
         self.kept.rest();
         if self.table.max() == 0 {
             self.entries.rest();
         }
+        self.table.trim();
+        self.entries.trim(&self.table);
     }
 
     /// The longest block that [`encode`](Self::encode) can give for `lines` now: the free bytes

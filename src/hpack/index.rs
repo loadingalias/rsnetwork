@@ -452,6 +452,20 @@ impl Entries {
         true
     }
 
+    /// Frees the keys of the entries that `table` evicted, and the key places past its entry
+    /// positions, after the table trimmed them. A smaller copy that finds no memory keeps its
+    /// places.
+    pub(crate) fn trim(&mut self, table: &Table) {
+        self.keys.truncate(table.len());
+        if self.keys.capacity() > table.positions() {
+            let mut keys = VecDeque::new();
+            if keys.try_reserve_exact(table.positions()).is_ok() {
+                keys.append(&mut self.keys);
+                self.keys = keys;
+            }
+        }
+    }
+
     /// Whether the index holds the entries that the lines of the last block found.
     pub(crate) fn predicts(&self) -> bool {
         self.predicted.capacity() > 0
