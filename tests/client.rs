@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::client::{Http1, Limits, Request};
+use rsnetwork::client::{Http1, INFORMATIONAL_MAX, Informational, Limits, Request};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits, Framing, Server, ServerEvent};
 use rsnetwork::h2;
@@ -954,5 +954,44 @@ fn a_request_written_before_the_tls_handshake_goes_when_its_calls_go_on() {
             let head = head(&mut pair, at(1));
             assert_eq!(head.status().code(), 200, "{transport:?} {length:?}");
         }
+    }
+}
+
+/// The wrong implementation that this test catches: a client that keeps only the last
+/// informational head.
+#[test]
+fn each_early_hint_comes_in_order_before_the_final_head_and_the_bound_counts_the_rest() {
+    let mut client = Http1::plain(LIMITS, clock(), &budget()).unwrap();
+    for count in [2, INFORMATIONAL_MAX + 2] {
+        assert!(client.send(&get(), Deadline::at(at(1_000)), at(0)).unwrap());
+        while let Some(output) = client.output(&mut own_regions()) {
+            client.ack(output.id, output.region.initialized()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        for hint in 0..count {
+            bytes.extend_from_slice(format!("HTTP/1.1 103 Early Hints\r\nlink: </{hint}.css>\r\n\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        give_client(&mut client, bytes).unwrap();
+        // A client that reads each hint as it comes keeps no queue. One that takes the final head
+        // first finds the hints that waited, at most the bound of them.
+        if count > INFORMATIONAL_MAX {
+            assert_eq!(client.response(at(0)).unwrap().unwrap().status().code(), 200);
+        }
+        for hint in 0..count.min(INFORMATIONAL_MAX) {
+            let link = format!("</{hint}.css>");
+            assert_matches!(
+                client.informational(at(0)).unwrap(),
+                Some(Informational::Head(head))
+                    if head.status().code() == 103 && head.fields().next().is_some_and(|field| field.value() == link.as_bytes())
+            );
+        }
+        if count > INFORMATIONAL_MAX {
+            assert_matches!(client.informational(at(0)).unwrap(), Some(Informational::Dropped(2)));
+        }
+        assert_matches!(client.informational(at(0)).unwrap(), None);
+        assert_eq!(client.response(at(0)).unwrap().unwrap().status().code(), 200);
+        let mut region = WriteLoan::new(Vec::with_capacity(64));
+        assert_matches!(client.collect(at(0), &mut region).unwrap(), Collect::Complete(None));
     }
 }

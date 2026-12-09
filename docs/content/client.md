@@ -133,6 +133,7 @@ decoded lines of their exact size on HTTP/2.
 | `write(&data, now)`, `finish(now)` | The request body, with no copy, and its end, for the length `Some(n)`, or in chunks for `None`. When the output queue is full, the call refuses with `Kind::Overload`: send the output, and call again. Over TLS, `output(&mut pool)` seals the plaintext that waits |
 | `finish_with_trailers(&fields, now)` | Ends a body in chunks (the length `None`) with a trailer section. `true`: the end is in the output queue. `false`: the output queue is full, or the transport still holds the region of the request head: send the output, and call again. A request with a length refuses with `Kind::Misuse`, because only chunks carry trailers |
 | `response(now)` | The response head, or `None` before it. An informational (1xx) response does not count |
+| `informational(now)` | The next informational (1xx) head, for example a `103 Early Hints` (see [early hints](#read-103-early-hints)) |
 | `read_into(now, &mut region)` | Copies the next body bytes into the free capacity of the region, or gives `Read::Done(outcome)` after the last byte |
 | `next(now)` | `body::Part::Data(view)`: the next body bytes as a view of the received region, with no copy. `Part::End(outcome)` at the end |
 | `collect(now, &mut region)` | Collects the whole body into one region, whose free capacity bounds it: `Collect::Complete(trailers)`, `Collect::TooLarge`, or `Collect::More` while bytes are still to come |
@@ -141,6 +142,40 @@ decoded lines of their exact size on HTTP/2.
 | `close(now)` | Ends the connection. Over TLS it sends `close_notify`. Send the rest of the output, and then `release()` |
 | `wait()` | When to call again: now, when the transport gives what the connection waits for, at the deadline of the exchange, or never after the end |
 | `received`, `receive`, `region`, `output`, `ack`, `end_input`, `reset`, `advance`, `release` | The transport calls, as on a [host connection](caller-driven.md). Call `reset` when the transport fails: a body that did not end then ends `Outcome::Reset(None)` |
+
+## Read 103 Early Hints
+
+A server can send informational (1xx) heads before the final head, for example `103 Early Hints`
+with `link` fields of resources that the page needs (RFC 8297). `informational(now)` gives them in
+the order of their arrival: `Informational::Head(head)` with its status and fields. A hint starts
+no transfer: your code decides whether its cache, its authority policy, and its byte budget permit
+a fetch. `response` still gives only the final head.
+
+`informational` gives `None` when no head waits. After the final head, `None` means that no more
+come. The client keeps at most `INFORMATIONAL_MAX` (4) heads that your code did not read. It
+counts each later head, drops it, and gives the count as `Informational::Dropped(n)` after the
+heads that it kept. A client that reads each head as it arrives keeps none, and a client that
+receives none allocates nothing. On HTTP/2 and HTTP/3, call `informational(stream, now)`. The
+awaited calls of the bindings, for example `informational().await` on Tokio, wait for the next head,
+and give `None` at the final head:
+
+```rust
+use rsnetwork::client::Informational;
+use rsnetwork::drive::Error;
+use rsnetwork_tokio::client::Http1;
+
+/// Gives the link fields of each early hint of the request in flight, before its final head.
+async fn hints(client: &mut Http1) -> Result<Vec<Vec<u8>>, Error> {
+    let mut links = Vec::new();
+    while let Some(next) = client.informational().await? {
+        if let Informational::Head(head) = next {
+            let link = head.fields().filter(|field| field.name().eq_ignore_ascii_case(b"link"));
+            links.extend(link.map(|field| field.value().to_vec()));
+        }
+    }
+    Ok(links)
+}
+```
 
 ## The deadline
 

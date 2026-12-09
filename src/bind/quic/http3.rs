@@ -22,7 +22,7 @@ use crate::bind::server::Exchange as StreamExchange;
 #[cfg(feature = "http")]
 use crate::bind::server::Incoming as StreamIncoming;
 use crate::body::{Collect, Outcome, Part, Read};
-use crate::client::{self, Request, ResponseDeadline};
+use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
 use crate::h3;
 use crate::host::Pools;
@@ -773,6 +773,21 @@ impl<S: Socket> Sent<S> {
                 .then_some(()))
         };
         self.connection.http(Some(stream), finish).await
+    }
+
+    /// Gives the next informational (1xx) head when it arrives, as
+    /// [`client::Http3::informational`] does. Gives `None` after the final head and each
+    /// informational head before it.
+    pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
+        let stream = self.stream;
+        let next = |core: &mut Core, transport: &mut quic::Connection, now| {
+            let client = core.client()?;
+            Ok(match client.informational(transport, stream, now)? {
+                Some(next) => Some(Some(next)),
+                None => client.response(transport, stream, now)?.map(|_| None),
+            })
+        };
+        self.connection.http(Some(stream), next).await
     }
 
     /// Waits for the response head, as [`client::Http3::response`] says.

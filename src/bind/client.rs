@@ -11,7 +11,7 @@ use std::io;
 use super::{Handle, Share, Transport, release};
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
-use crate::client::{self, Request, ResponseDeadline};
+use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
 use crate::host::shared::{BodyStep, Waits};
 use crate::host::{Io as _, Pools};
@@ -77,6 +77,19 @@ impl<B: Transport<Connection = client::Http1>> Http1<B> {
             Ok(client.finish_with_trailers(trailers, now)?.then_some(()))
         });
         finished.await?.ok_or(ENDED)
+    }
+
+    /// Gives the next informational (1xx) head of the request in flight when it arrives, for
+    /// example a `103 Early Hints`, as [`client::Http1::informational`] does. Gives `None` after
+    /// the final head and each informational head before it.
+    pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
+        let next = super::until(&mut self.transport, |client, now| {
+            Ok(match client.informational(now)? {
+                Some(next) => Some(Some(next)),
+                None => client.response(now)?.map(|_| None),
+            })
+        });
+        next.await?.ok_or(ENDED)
     }
 
     /// Gives the response head of the request in flight, when it arrives. Refuses as
@@ -337,6 +350,20 @@ impl<B: Share<Connection = client::Http2>> Exchange<B> {
             Ok(client.finish_with_trailers(stream, trailers, now)?.then_some(()))
         });
         finished.await?.ok_or(ENDED)
+    }
+
+    /// Gives the next informational (1xx) head when it arrives, as
+    /// [`client::Http2::informational`] does. Gives `None` after the final head and each
+    /// informational head before it.
+    pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
+        let stream = self.stream;
+        let next = self.handle.until(Waits::Stream(stream), |client, now| {
+            Ok(match client.informational(stream, now)? {
+                Some(next) => Some(Some(next)),
+                None => client.response(stream, now)?.map(|_| None),
+            })
+        });
+        next.await?.ok_or(ENDED)
     }
 
     /// Gives the response head when it arrives. Refuses as [`client::Http2::response`] does, for

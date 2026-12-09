@@ -164,7 +164,7 @@ The differences from HTTP/1.1 and HTTP/2:
 | Shutdown | `shutdown` sends GOAWAY. A request that the application did not see resets with `H3_REQUEST_REJECTED`, and the client can send it again. After the drain, the server closes QUIC with `H3_NO_ERROR` |
 | End | `release()` gives the end after the server closed QUIC, or after QUIC ended. Keep driving QUIC through its closing period |
 | Priority | `prioritize` of an exchange of any version changes nothing on HTTP/3 |
-| 103 Early Hints | The client calls give only the final head |
+| 103 Early Hints | `informational` gives each head before the final head, as on the [client page](client.md#read-103-early-hints) |
 
 `server::Http3` has no mount call for your own loop. On Tokio, mount an `http` handler or a Tower
 service on a handler of `serve_http3`: see [mount on HTTP/3](tower.md#mount-on-http3).

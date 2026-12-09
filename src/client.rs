@@ -40,14 +40,17 @@ mod http3;
 
 pub use establish::{Operation, ResponseDeadline};
 
+use core::mem;
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
-use rstypes::capacity::Budget;
+use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Instant};
 
 use crate::body::{Collect, Consumer, Outcome, Part, Read};
-use crate::drive::{AckError, ActionId, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits, misuse};
+use crate::drive::{
+    AckError, ActionId, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits, misuse, storage,
+};
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
 use crate::host::{Connection, Io, Wait};
@@ -96,6 +99,55 @@ pub struct Request<'a> {
     pub length: Option<u64>,
 }
 
+/// The most informational (1xx) heads that one exchange keeps until `informational` takes them.
+/// The client counts each later one, and drops it.
+pub const INFORMATIONAL_MAX: usize = 4;
+
+/// What `informational` gives: the next informational (1xx) head of an exchange, in the order of
+/// their arrival, or the count of the later heads that the bound dropped.
+#[derive(Clone, Debug)]
+pub enum Informational {
+    /// The next informational head with its fields, for example a `103 Early Hints`.
+    Head(ResponseHead),
+    /// The client dropped this many later informational heads: they came while
+    /// [`INFORMATIONAL_MAX`] heads waited, or the budget refused their place.
+    Dropped(u64),
+}
+
+/// The informational heads of one exchange that wait for a read. The first one charges the
+/// places of [`INFORMATIONAL_MAX`] heads to the budget, so an exchange with none allocates nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Hints {
+    heads: Vec<ResponseHead>,
+    _charge: Option<Permit>,
+    dropped: u64,
+}
+
+impl Hints {
+    /// Keeps `head`, or counts it when the bound or `budget` refuses its place.
+    pub(crate) fn push(&mut self, head: ResponseHead, budget: &Budget) {
+        if self._charge.is_none()
+            && let Some((heads, charge)) = storage(INFORMATIONAL_MAX, budget)
+        {
+            self.heads = heads;
+            self._charge = Some(charge);
+        }
+        if self.heads.len() < INFORMATIONAL_MAX && self._charge.is_some() {
+            self.heads.push(head);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    /// The next head that waits, and then the count of the dropped heads.
+    pub(crate) fn next(&mut self) -> Option<Informational> {
+        if !self.heads.is_empty() {
+            return Some(Informational::Head(self.heads.remove(0)));
+        }
+        (self.dropped > 0).then(|| Informational::Dropped(mem::take(&mut self.dropped)))
+    }
+}
+
 /// The place of the client in the current exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -126,6 +178,9 @@ pub struct Http1 {
     /// The deadline of the exchange in flight.
     deadline: Option<ResponseDeadline>,
     head: Option<ResponseHead>,
+    /// The informational heads of the exchange in flight.
+    hints: Hints,
+    budget: Budget,
     /// The framing of the response body.
     framing: Framing,
     body: Consumer,
@@ -142,7 +197,7 @@ impl Http1 {
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, &outbound, budget)?;
         let connection = Connection::new(engine, inbound, outbound, Some(clock))?;
-        Ok(Self::new(Link::Plain(connection), heads, clock))
+        Ok(Self::new(Link::Plain(connection), heads, clock, budget))
     }
 
     /// Makes a client connection over TLS to the server `name`, a DNS name or an IP address. The
@@ -164,10 +219,10 @@ impl Http1 {
         let tls = Tls::client(config, name, engine, (inbound, outbound), tls, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let connection = Connection::new(tls, inbound, outbound, Some(clock))?;
-        Ok(Self::new(Link::Tls(connection), heads, clock))
+        Ok(Self::new(Link::Tls(connection), heads, clock, budget))
     }
 
-    fn new(link: Link<h1::Client>, heads: Pool, clock: ClockDomain) -> Self {
+    fn new(link: Link<h1::Client>, heads: Pool, clock: ClockDomain, budget: &Budget) -> Self {
         Self {
             link,
             heads,
@@ -175,6 +230,8 @@ impl Http1 {
             state: State::Idle,
             deadline: None,
             head: None,
+            hints: Hints::default(),
+            budget: budget.clone(),
             framing: Framing::Length(0),
             body: Consumer::new(),
             end: None,
@@ -240,6 +297,7 @@ impl Http1 {
         }
         self.state = State::Head;
         self.head = None;
+        self.hints = Hints::default();
         self.body = Consumer::new();
         self.pump(now)?;
         Ok(true)
@@ -311,6 +369,31 @@ impl Http1 {
             }
         }
         Ok(self.head.clone())
+    }
+
+    /// Gives the next informational (1xx) head of the request in flight, for example a
+    /// `103 Early Hints`, in the order of their arrival, or `None` when none waits. After the
+    /// final head, `None` means that no more come: [`response`](Self::response) gives that head.
+    /// Else wait as [`wait`](Self::wait) says, and call again. The client keeps at most
+    /// [`INFORMATIONAL_MAX`] heads that wait, and gives the count of later ones as
+    /// [`Informational::Dropped`]. Refuses as [`response`](Self::response) does.
+    pub fn informational(&mut self, now: Instant) -> Result<Option<Informational>, Error> {
+        self.live(now)?;
+        if self.state == State::Idle || self.state == State::Draining {
+            return Err(misuse("no request is in flight"));
+        }
+        loop {
+            if let Some(next) = self.hints.next() {
+                return Ok(Some(next));
+            }
+            if self.head.is_some() {
+                return Ok(None);
+            }
+            self.expire(now)?;
+            if !self.pump(now)? {
+                return self.waiting().map(|()| None);
+            }
+        }
     }
 
     /// Copies the next bytes of the response body into the free capacity of `region`, as many as
@@ -482,7 +565,8 @@ impl Http1 {
         let event = self.link_drive(now)?;
         let progressed = event.is_some();
         match event {
-            None | Some(ClientEvent::Informational(_)) => {}
+            None => {}
+            Some(ClientEvent::Informational(head)) => self.hints.push(ResponseHead::h1_form(head), &self.budget),
             Some(ClientEvent::Response(head)) => {
                 self.framing = head.head().framing();
                 self.head = Some(ResponseHead::h1_form(head));

@@ -1367,3 +1367,38 @@ fn a_client_over_a_transport_that_the_caller_secured_sends_the_https_scheme() {
         assert_eq!(head.scheme(), Some(Scheme::HTTPS));
     }
 }
+
+#[test]
+fn each_early_hint_of_a_stream_comes_in_order_before_its_final_head() {
+    let mut raw = Raw::new(Role::Server);
+    let mut client = client::Http2::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
+    let stream = client.send(&get(b"/"), later(), at(0)).unwrap().unwrap();
+    raw.input(take(&mut client));
+    let id = u32::try_from(stream.id()).unwrap();
+    for (status, link, end) in [
+        (&b"103"[..], &b"</a.css>"[..], false),
+        (b"103", b"</b.js>", false),
+        (b"200", b"</c>", true),
+    ] {
+        let lines = [(&b":status"[..], status), (b"link", link)].map(|(name, value)| FieldLine {
+            name,
+            value,
+            never_indexed: false,
+        });
+        let region = Backing::from(Vec::with_capacity(1024));
+        raw.connection
+            .headers(&mut raw.outbound, id, lines.into_iter(), end, region)
+            .unwrap();
+        raw.input(Vec::new());
+    }
+    give(&mut client, raw.output());
+    for link in [&b"</a.css>"[..], b"</b.js>"] {
+        assert_matches!(
+            client.informational(stream, at(0)).unwrap(),
+            Some(client::Informational::Head(head))
+                if head.status().code() == 103 && head.fields().next().is_some_and(|field| field.value() == link)
+        );
+    }
+    assert_matches!(client.informational(stream, at(0)).unwrap(), None);
+    assert_eq!(client.response(stream, at(0)).unwrap().unwrap().status().code(), 200);
+}

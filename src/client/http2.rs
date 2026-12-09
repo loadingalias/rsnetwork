@@ -5,7 +5,7 @@ use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Limits, Request};
+use super::{Hints, Informational, Limits, Request};
 use crate::body::Inflow;
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{
@@ -55,6 +55,8 @@ struct Exchange {
     /// The request body, which the application sends.
     out: Outflow,
     head: Option<ResponseHead>,
+    /// The informational heads that wait for a read.
+    hints: Hints,
     /// The request is HEAD: its response has no body.
     bodiless: bool,
     /// The `content-length` of the response.
@@ -324,6 +326,7 @@ impl Http2 {
             deadline,
             out: Outflow::new(length, end_stream),
             head: None,
+            hints: Hints::default(),
             bodiless: method == Method::HEAD,
             declared: None,
             inflow: Inflow::default(),
@@ -427,6 +430,29 @@ impl Http2 {
             let exchange = &self.exchanges[index];
             if let Some(head) = &exchange.head {
                 return Ok(Some(head.clone()));
+            }
+            if let Some(error) = exchange.error {
+                return Err(error);
+            }
+            if !self.pump(now)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Gives the next informational (1xx) head of `stream`, as
+    /// [`Http1::informational`](super::Http1::informational) does. Refuses as
+    /// [`response`](Self::response) does.
+    pub fn informational(&mut self, stream: Stream, now: Instant) -> Result<Option<Informational>, Error> {
+        self.live(now)?;
+        loop {
+            let index = self.expire(stream, now)?;
+            let exchange = &mut self.exchanges[index];
+            if let Some(next) = exchange.hints.next() {
+                return Ok(Some(next));
+            }
+            if exchange.head.is_some() {
+                return Ok(None);
             }
             if let Some(error) = exchange.error {
                 return Err(error);
@@ -788,7 +814,7 @@ impl Http2 {
                 let exchange = &mut self.exchanges[index];
                 match head {
                     // The client discards an interim response.
-                    Ok(response) if response.status().code() < 200 => {}
+                    Ok(response) if response.status().code() < 200 => exchange.hints.push(response, budget),
                     Ok(response)
                         if !exchange.bodiless && response.length().is_some_and(|length| length > body_bytes) =>
                     {

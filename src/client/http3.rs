@@ -6,7 +6,7 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Request, ResponseDeadline};
+use super::{Hints, Informational, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, misuse, storage};
 use crate::h1;
@@ -41,6 +41,8 @@ struct Exchange {
     deadline: ResponseDeadline,
     out: Out,
     head: Option<ResponseHead>,
+    /// The informational heads that wait for a read.
+    hints: Hints,
     /// The request is HEAD: its response has no body.
     bodiless: bool,
     inflow: Inflow,
@@ -364,6 +366,26 @@ impl Http3 {
         }
     }
 
+    /// Gives the next informational (1xx) head of `stream`, as
+    /// [`Http1::informational`](super::Http1::informational) does. Refuses as
+    /// [`response`](Self::response) does.
+    pub fn informational(
+        &mut self,
+        q: &mut quic::Connection,
+        stream: Stream,
+        now: Instant,
+    ) -> Result<Option<Informational>, Error> {
+        self.live(now)?;
+        self.pump(q, now)?;
+        let index = self.expire(stream, now)?;
+        let exchange = &mut self.exchanges[index];
+        match (exchange.hints.next(), exchange.error) {
+            (Some(next), _) => Ok(Some(next)),
+            (None, Some(error)) if exchange.head.is_none() => Err(error),
+            (None, _) => Ok(None),
+        }
+    }
+
     /// Copies the next bytes of the response body of `stream` into the free capacity of `region`,
     /// as [`Http2::read_into`](super::Http2::read_into) does.
     pub fn read_into<B: BufferMut>(
@@ -623,6 +645,14 @@ impl Http3 {
     /// Takes one event of the engine at `now`.
     fn on(&mut self, event: Event, now: Instant) {
         let (id, response, part) = match event {
+            Event::Informational(id, head) => {
+                if let Some(index) = self.find(Stream(id.get())) {
+                    let exchange = &mut self.exchanges[index];
+                    exchange.hints.push(head, &self.budget);
+                    exchange.changed = true;
+                }
+                return;
+            }
             Event::Response(id, head) => (id, Some(head), None),
             Event::Body(id, part) => (id, None, Some(part)),
             Event::Stopped(id, _) => (id, None, None),
@@ -642,8 +672,7 @@ impl Http3 {
                 return;
             }
             Event::Closed(result) => return self.ended(result),
-            // N411 gives the informational heads.
-            Event::Settings(_) | Event::Informational(..) | Event::Request(..) => return,
+            Event::Settings(_) | Event::Request(..) => return,
         };
         let Some(index) = self.find(Stream(id.get())) else {
             return;
@@ -726,6 +755,7 @@ fn exchange(id: StreamId, deadline: ResponseDeadline, length: Option<u64>, metho
             ended: false,
         },
         head: None,
+        hints: Hints::default(),
         bodiless: method == Method::HEAD,
         inflow: Inflow::default(),
         error: None,

@@ -52,32 +52,19 @@ impl Duo {
 
     /// Each end drives at `now`, as its host does, and the datagrams move until both are quiet.
     fn transport(&mut self, now: Instant) {
-        for _ in 0..256 {
-            for event in driven_at(&mut self.cq, now) {
-                self.client.event(&mut self.cq, event, now).unwrap();
-            }
-            self.client.drive(&mut self.cq, now).unwrap();
-            for event in driven_at(&mut self.sq, now) {
-                self.server.event(&mut self.sq, event, now).unwrap();
-            }
-            self.server.drive(&mut self.sq, now).unwrap();
-            let up = sent_at(&mut self.cq, now);
-            let down = sent_at(&mut self.sq, now);
-            if up.is_empty() && down.is_empty() {
-                return;
-            }
-            for datagram in up {
-                for event in give_at(&mut self.sq, &datagram, now) {
-                    self.server.event(&mut self.sq, event, now).unwrap();
-                }
-            }
-            for datagram in down {
-                for event in give_at(&mut self.cq, &datagram, now) {
-                    self.client.event(&mut self.cq, event, now).unwrap();
-                }
-            }
-        }
-        panic!("the exchange did not reach a wait");
+        let (client, server) = (&mut self.client, &mut self.server);
+        carry(
+            (&mut self.cq, &mut self.sq),
+            now,
+            |q, event| match event {
+                Some(event) => client.event(q, event, now).unwrap(),
+                None => client.drive(q, now).unwrap(),
+            },
+            |q, event| match event {
+                Some(event) => server.event(q, event, now).unwrap(),
+                None => server.drive(q, now).unwrap(),
+            },
+        );
     }
 
     /// Sends `request` at `now`, with the transport between the tries.
@@ -152,6 +139,41 @@ impl Duo {
             self.server.finish(&mut self.sq, stream, now).unwrap();
         }
     }
+}
+
+/// Moves the datagrams of the client `cq` and the server `sq` at `now` until both are quiet. Each
+/// end gives each QUIC event to `at_client` or `at_server`, and then calls it with no event, as its
+/// host does after each turn of QUIC.
+fn carry(
+    (cq, sq): (&mut quic::Connection, &mut quic::Connection),
+    now: Instant,
+    mut at_client: impl FnMut(&mut quic::Connection, Option<quic::Event>),
+    mut at_server: impl FnMut(&mut quic::Connection, Option<quic::Event>),
+) {
+    for _ in 0..256 {
+        for event in driven_at(cq, now).into_iter().map(Some).chain([None]) {
+            at_client(cq, event);
+        }
+        for event in driven_at(sq, now).into_iter().map(Some).chain([None]) {
+            at_server(sq, event);
+        }
+        let up = sent_at(cq, now);
+        let down = sent_at(sq, now);
+        if up.is_empty() && down.is_empty() {
+            return;
+        }
+        for datagram in up {
+            for event in give_at(sq, &datagram, now) {
+                at_server(sq, Some(event));
+            }
+        }
+        for datagram in down {
+            for event in give_at(cq, &datagram, now) {
+                at_client(cq, Some(event));
+            }
+        }
+    }
+    panic!("the exchange did not reach a wait");
 }
 
 fn later() -> Deadline {
@@ -432,4 +454,81 @@ fn an_upload_and_a_streamed_response_end_with_their_trailers() {
         (body, Collect::Complete(Some(trailers))) if body == b"pong" && trailers.fields().next().is_some_and(|f| f.name() == b"checksum")
     );
     assert_matches!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 4 }));
+}
+
+/// The wrong implementation that this test catches: a client that keeps only the last
+/// informational head.
+#[test]
+fn each_early_hint_comes_in_order_before_the_final_head() {
+    let pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+    let limits = h3::Limits::default();
+    let mut client = client::Http3::new(&pair.client, limits, BODY_BYTES, ms(0).domain(), &budget()).unwrap();
+    let mut server = h3::Connection::new(&pair.server, limits, &budget()).unwrap();
+    let (mut cq, mut sq) = (pair.client, pair.server);
+    let mut requests = Vec::new();
+    let transport = |(cq, sq): (&mut quic::Connection, &mut quic::Connection),
+                     client: &mut client::Http3,
+                     server: &mut h3::Connection,
+                     requests: &mut Vec<quic::StreamId>| {
+        carry(
+            (cq, sq),
+            ms(0),
+            |q, event| match event {
+                Some(event) => client.event(q, event, ms(0)).unwrap(),
+                None => client.drive(q, ms(0)).unwrap(),
+            },
+            |q, mut event| {
+                for _ in 0..1024 {
+                    match server.drive(q, &mut event, ms(0)).unwrap() {
+                        h3::Step::Wait => return,
+                        h3::Step::Again => {}
+                        h3::Step::Event(h3::Event::Request(id, _)) => requests.push(id),
+                        h3::Step::Event(_) => {}
+                    }
+                }
+                panic!("the engine did not reach a wait");
+            },
+        );
+    };
+    transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
+    let stream = loop {
+        if let Some(stream) = client.send(&mut cq, &get(b"/"), later(), ms(0)).unwrap() {
+            break stream;
+        }
+        transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
+    };
+    transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
+    let id = requests[0];
+    let line = |name, value| rsnetwork::qpack::FieldLine {
+        name,
+        value,
+        never_indexed: false,
+    };
+    for (status, link, end) in [
+        (&b"103"[..], &b"</a.css>"[..], false),
+        (b"103", b"</b.js>", false),
+        (b"200", b"</c>", true),
+    ] {
+        server
+            .headers(id, &[line(b":status", status), line(b"link", link)], end)
+            .unwrap();
+        transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
+    }
+    for link in [&b"</a.css>"[..], b"</b.js>"] {
+        assert_matches!(
+            client.informational(&mut cq, stream, ms(0)).unwrap(),
+            Some(client::Informational::Head(head))
+                if head.status().code() == 103 && head.fields().next().is_some_and(|field| field.value() == link)
+        );
+    }
+    assert_matches!(client.informational(&mut cq, stream, ms(0)).unwrap(), None);
+    assert_eq!(
+        client
+            .response(&mut cq, stream, ms(0))
+            .unwrap()
+            .unwrap()
+            .status()
+            .code(),
+        200
+    );
 }

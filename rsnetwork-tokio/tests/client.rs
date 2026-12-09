@@ -467,3 +467,44 @@ fn lookup_and_connect_share_the_work_budget_with_the_ensuing_http_exchange() {
         peer.await.unwrap();
     });
 }
+
+#[test]
+fn the_awaited_call_gives_each_early_hint_and_then_none_at_the_final_head() {
+    on_each_runtime(|| async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            for hint in [&b"</a.css>"[..], b"</b.js>"] {
+                socket.write_all(b"HTTP/1.1 103 Early Hints\r\nlink: ").unwrap();
+                socket.write_all(hint).unwrap();
+                socket.write_all(b"\r\n\r\n").unwrap();
+                // Each hint comes in a receive of its own.
+                thread::sleep(Duration::from_millis(20));
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let mut client = support::client(Transport::Plain, address).await;
+        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        for hint in [&b"</a.css>"[..], b"</b.js>"] {
+            let next = client.informational().await.unwrap();
+            assert!(
+                matches!(&next, Some(rsnetwork::client::Informational::Head(head))
+                    if head.fields().next().is_some_and(|field| field.value() == hint)),
+                "{next:?}"
+            );
+        }
+        assert!(client.informational().await.unwrap().is_none());
+        assert_eq!(client.response().await.unwrap().status().code(), 200);
+        server.join().unwrap();
+        client.close().await.unwrap();
+    });
+}
