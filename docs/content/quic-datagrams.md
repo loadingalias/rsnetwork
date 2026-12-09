@@ -76,11 +76,13 @@ batch drops never goes. On Tokio, dropping the future of `send` keeps the batch.
 
 ## Receive
 
-`udp.recv(&mut buffer)` reads one receive into `buffer`: one datagram, or on Linux the datagrams
-of one coalesced receive. 64 KiB holds the largest receive.
+`udp.recv(&mut region)` reads one receive into the capacity of `region`, a `WriteLoan`: one
+datagram, or on Linux the datagrams of one coalesced receive. The capacity needs no initialized
+byte, so nothing writes zeros first. The loan records the bytes of a complete receive only. 64 KiB
+holds the largest receive.
 
 ```rust
-use rsnetwork::buffer::Backing;
+use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::drive::Progress;
 use rsnetwork::host::udp::Arrival;
 use rsnetwork::quic::{Connection, Event};
@@ -89,13 +91,13 @@ use rsnetwork_tokio::udp::Udp;
 
 /// Gives one receive of `udp` to `connection`, and gives the events of the connection.
 async fn receive(udp: &mut Udp, connection: &mut Connection, now: Instant) -> std::io::Result<Vec<Event>> {
-    let mut buffer = vec![0; 1 << 16];
-    let Arrival::Received(received) = udp.recv(&mut buffer).await? else {
-        // Truncated: the kernel discarded a part of the receive. Drop its bytes.
+    let mut region = WriteLoan::new(Vec::with_capacity(1 << 16));
+    let Arrival::Received(received) = udp.recv(&mut region).await? else {
+        // Truncated: the kernel discarded a part of the receive, and the loan recorded no byte.
         return Ok(Vec::new());
     };
     let cid_bytes = connection.local_cid().as_bytes().len();
-    let (path, mut datagrams) = received.packets(Backing::from(buffer), cid_bytes)?;
+    let (path, mut datagrams) = received.packets(Backing::from(region.into_inner()), cid_bytes)?;
     let mut events = Vec::new();
     loop {
         match connection.receive(&mut datagrams, path, now) {
@@ -107,8 +109,8 @@ async fn receive(udp: &mut Udp, connection: &mut Connection, now: Instant) -> st
 }
 ```
 
-`received.packets` opens the bytes in place: the connection reads them from the region of `buffer`,
-with no copy. The path of a receive is its local address, with the zone of a link-local
+`received.packets` opens the bytes in place: the connection reads them from the region, with no
+copy. The path of a receive is its local address, with the zone of a link-local
 address, and its peer. A server gives this path to `Endpoint::route` to find the connection.
 
 ## The report

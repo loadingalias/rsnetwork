@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::{io, net::UdpSocket};
 
 use crate::quic_path::{Flight, Net};
-use rsnetwork::buffer::Backing;
+use rsnetwork::buffer::{Backing, WriteLoan};
 use rsnetwork::drive::{Ecn, Endpoint};
 use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Report, Udp};
 use rsnetwork::quic::Path;
@@ -20,7 +20,7 @@ pub(crate) trait Socket: Sized {
     fn open(socket: UdpSocket) -> Self;
     fn path(&self) -> &Udp;
     fn send(&mut self, batch: &mut Batch<'_>) -> io::Result<usize>;
-    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Arrival>;
+    fn recv(&mut self, region: &mut WriteLoan<Vec<u8>>) -> io::Result<Arrival>;
 }
 
 pub(crate) fn wildcard<S: Socket>() {
@@ -33,11 +33,11 @@ pub(crate) fn wildcard<S: Socket>() {
     for octet in octets {
         let destination = SocketAddr::from(([127, 0, 0, *octet], server.path().local_addr().port()));
         client.send_to(b"request", destination).unwrap();
-        let mut bytes = [0; 64];
-        let Arrival::Received(received) = server.recv(&mut bytes).unwrap() else {
+        let mut region = WriteLoan::new(Vec::with_capacity(64));
+        let Arrival::Received(received) = server.recv(&mut region).unwrap() else {
             panic!("the complete request fits")
         };
-        assert_eq!(&bytes[..received.len], b"request");
+        assert_eq!(region.filled(), b"request");
         assert_eq!((received.endpoint.local, received.endpoint.peer), (destination, peer));
         // The reply goes back on the endpoint of the request: from its destination to its source.
         let endpoint = Endpoint {
@@ -48,6 +48,7 @@ pub(crate) fn wildcard<S: Socket>() {
         let mut reply = Batch::new(b"response", endpoint).unwrap();
         assert_eq!(server.send(&mut reply).unwrap(), 1);
         assert!(reply.remaining().is_empty());
+        let mut bytes = [0; 64];
         let (len, from) = client.recv_from(&mut bytes).unwrap();
         assert_eq!((&bytes[..len], from), (b"response".as_slice(), destination));
     }
@@ -59,13 +60,14 @@ pub(crate) fn truncation<S: Socket>() {
     let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let destination = receiver.path().local_addr();
     sender.send_to(&[0x5a; 32], destination).unwrap();
-    let mut bytes = [0; 8];
-    assert!(matches!(receiver.recv(&mut bytes).unwrap(), Arrival::Truncated));
+    // A truncated receive records no byte, so the same region takes the next receive.
+    let mut region = WriteLoan::new(Vec::with_capacity(8));
+    assert!(matches!(receiver.recv(&mut region).unwrap(), Arrival::Truncated));
     sender.send_to(b"complete", destination).unwrap();
-    let Arrival::Received(received) = receiver.recv(&mut bytes).unwrap() else {
+    let Arrival::Received(_) = receiver.recv(&mut region).unwrap() else {
         panic!("an exact fit is complete")
     };
-    assert_eq!(&bytes[..received.len], b"complete");
+    assert_eq!(region.filled(), b"complete");
     assert_eq!(receiver.path().report().truncated_receives, 1);
 }
 
@@ -83,11 +85,11 @@ pub(crate) fn scoped_destination<S: Socket>() {
         .expect("macOS loopback has a link-local address");
     let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
     client.send_to(b"scope", destination).unwrap();
-    let mut bytes = [0; 16];
-    let Arrival::Received(received) = server.recv(&mut bytes).unwrap() else {
+    let mut region = WriteLoan::new(Vec::with_capacity(16));
+    let Arrival::Received(received) = server.recv(&mut region).unwrap() else {
         panic!("the request fits")
     };
-    assert_eq!(&bytes[..received.len], b"scope");
+    assert_eq!(region.filled(), b"scope");
     assert_eq!(received.endpoint.peer, client.local_addr().unwrap());
     assert_eq!(
         received.endpoint.local, destination,
@@ -111,10 +113,10 @@ pub(crate) fn segments<S: Socket>() {
     let mut batch = Batch::new(&payload, endpoint).unwrap();
     assert_eq!(sender.send(&mut batch).unwrap(), 16);
     assert!(batch.remaining().is_empty());
-    let mut bytes = vec![0; payload.len()];
     let mut count = 0;
     for _ in 0..16 {
-        let Arrival::Received(packet) = receiver.recv(&mut bytes).unwrap() else {
+        let mut region = WriteLoan::new(Vec::with_capacity(payload.len()));
+        let Arrival::Received(packet) = receiver.recv(&mut region).unwrap() else {
             panic!("the full batch fits")
         };
         assert_eq!(packet.endpoint.ecn, Ecn::Ect1);
@@ -123,7 +125,7 @@ pub(crate) fn segments<S: Socket>() {
             (endpoint.peer, endpoint.local)
         );
         let size = packet.endpoint.segment.map_or(packet.len, |size| size.get());
-        for datagram in bytes[..packet.len].chunks(size) {
+        for datagram in region.filled().chunks(size) {
             let expected = payload
                 .chunks(segment_bytes)
                 .nth(count)
@@ -285,8 +287,8 @@ impl<S: Socket> Net for Sockets<S> {
             );
             let receiver = self.sockets.get_mut(&first.path.local).unwrap();
             while count > 0 {
-                let mut buffer = vec![0; 1 << 16];
-                let Arrival::Received(arrival) = receiver.recv(&mut buffer).unwrap() else {
+                let mut region = WriteLoan::new(Vec::with_capacity(1 << 16));
+                let Arrival::Received(arrival) = receiver.recv(&mut region).unwrap() else {
                     panic!("each datagram of the path fits in 64 KiB");
                 };
                 assert_eq!(
@@ -301,7 +303,7 @@ impl<S: Socket> Net for Sockets<S> {
                 count = count
                     .checked_sub(datagrams)
                     .expect("a receive holds only datagrams of its send");
-                let (_, datagrams) = arrival.packets(Backing::from(buffer), cid_bytes).unwrap();
+                let (_, datagrams) = arrival.packets(Backing::from(region.into_inner()), cid_bytes).unwrap();
                 received.push((first.path, datagrams));
             }
         }

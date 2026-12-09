@@ -21,7 +21,7 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::time::Instant as Wall;
 
-use rsnetwork::buffer::Pool;
+use rsnetwork::buffer::{Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::dns::wire::{Message, Type};
 use rsnetwork::dns::{Action, ChaCha20Rng, Config, Event, Exchange, Limits, Opened, Records, Resolver};
@@ -173,10 +173,10 @@ fn a_lookup_runs_over_the_udp_sockets_of_the_host_and_a_cut_answer_completes_ove
             Action::Done { result, .. } => break result,
             Action::Wait { .. } => {
                 for (socket, udp) in &mut sockets {
-                    let mut bytes = vec![0; 2048];
-                    match udp.recv(&mut bytes) {
+                    let mut region = WriteLoan::new(Vec::with_capacity(2048));
+                    match udp.recv(&mut region) {
                         Ok(Arrival::Received(received)) => {
-                            resolver.receive(*socket, received.endpoint.peer, &bytes[..received.len], now);
+                            resolver.receive(*socket, received.endpoint.peer, region.filled(), now);
                         }
                         Ok(Arrival::Truncated) => panic!("an answer fits in 2,048 bytes"),
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),

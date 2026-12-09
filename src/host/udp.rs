@@ -11,10 +11,11 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
 use rssocket::udp::{BATCH, Refused, ScopedIp, Transmit};
 
+use crate::buffer::{BufferMut, WriteLoan};
 use crate::drive::{Ecn, Endpoint};
 #[cfg(feature = "tls")]
 use crate::{
-    buffer::{Backing, Buffer as _, BufferMut as _},
+    buffer::{Backing, Buffer as _},
     quic::packet::Datagrams,
     quic::{Connection, Path},
     time::Instant,
@@ -276,13 +277,24 @@ impl Udp {
         0
     }
 
-    /// Receives once into initialized storage. On `WouldBlock`, wait for read readiness.
-    pub fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Arrival> {
-        let received = rssocket::udp::recv(self.socket.as_fd(), buffer)?;
-        if received.truncated {
+    /// Receives once into the capacity of `region`, which needs no initialized byte. The loan
+    /// records the bytes of a complete receive only. On `WouldBlock`, wait for read readiness.
+    pub fn recv<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> io::Result<Arrival> {
+        let mut complete = Ok(None);
+        let _filled = region.fill_with(|spare| match rssocket::udp::recv(self.socket.as_fd(), spare) {
+            Ok((bytes, received)) if !received.truncated => {
+                complete = Ok(Some(received));
+                bytes
+            }
+            other => {
+                complete = other.map(|_| None);
+                &mut []
+            }
+        });
+        let Some(received) = complete? else {
             self.report.truncated_receives = self.report.truncated_receives.saturating_add(1);
             return Ok(Arrival::Truncated);
-        }
+        };
         // The zone of a link-local destination is the interface that took the datagram.
         let local = match received.metadata.destination {
             Some(destination) => destination.with_port(self.local.port()),

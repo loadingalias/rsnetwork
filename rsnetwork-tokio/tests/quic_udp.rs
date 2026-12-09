@@ -23,6 +23,7 @@ mod streams;
 type Net = datagram_suite::Sockets<Tokio>;
 
 use datagram_suite::{PATIENCE, Socket};
+use rsnetwork::buffer::WriteLoan;
 use rsnetwork::host::udp::{self, Arrival, Batch};
 use rsnetwork_tokio::udp::Udp;
 use std::{io, net::UdpSocket};
@@ -46,9 +47,9 @@ impl Socket for Tokio {
         self.runtime
             .block_on(async { tokio::time::timeout(PATIENCE, self.socket.send(batch)).await? })
     }
-    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Arrival> {
+    fn recv(&mut self, region: &mut WriteLoan<Vec<u8>>) -> io::Result<Arrival> {
         self.runtime
-            .block_on(async { tokio::time::timeout(PATIENCE, self.socket.recv(buffer)).await? })
+            .block_on(async { tokio::time::timeout(PATIENCE, self.socket.recv(region)).await? })
     }
 }
 

@@ -24,6 +24,7 @@ mod streams;
 type Net = datagram_suite::Sockets<Udp>;
 
 use datagram_suite::{PATIENCE, Socket};
+use rsnetwork::buffer::WriteLoan;
 use rsnetwork::host::udp::{Arrival, Batch, Udp};
 use std::{io, net::UdpSocket, time::Instant};
 
@@ -47,8 +48,8 @@ impl Socket for Udp {
     fn send(&mut self, batch: &mut Batch<'_>) -> io::Result<usize> {
         ready(|| self.send(batch))
     }
-    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Arrival> {
-        ready(|| self.recv(buffer))
+    fn recv(&mut self, region: &mut WriteLoan<Vec<u8>>) -> io::Result<Arrival> {
+        ready(|| self.recv(region))
     }
 }
 

@@ -122,7 +122,7 @@ dependencies = [
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#13a6cd88f03249472ef53789c908ca2111644dcf"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#862914eaeb013452dfe14414d3a3c9f803bef837"
 
 [[package]]
 name = "rustls"

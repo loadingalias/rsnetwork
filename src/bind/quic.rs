@@ -113,9 +113,9 @@ pub trait Socket: Sized {
     /// The datagram socket of the core: its address, its segment limit, and its report.
     fn udp(&self) -> &Udp;
 
-    /// Receives one region into `buffer`, as [`Udp::recv`] does, or makes `cx` wake when the
-    /// socket can read.
-    fn poll_recv(&mut self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<Arrival>>;
+    /// Receives once into `region`, as [`Udp::recv`] does, or makes `cx` wake when the socket can
+    /// read.
+    fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut WriteLoan<Backing>) -> Poll<io::Result<Arrival>>;
 
     /// Sends the first datagrams of `batch`, as [`Udp::send`] does, or makes `cx` wake when the
     /// socket can write.
@@ -933,8 +933,8 @@ pub struct Driver<S: Socket> {
     socket: S,
     pools: Pools,
     slot: SlotWait,
-    /// A receive region, with its bytes zeroed, that waits for the next receive.
-    region: Option<Backing>,
+    /// A receive region that waits for the next receive.
+    region: Option<WriteLoan<Backing>>,
     out: Vec<u8>,
     reply: [u8; REPLY_BYTES],
     pending: Option<Pending>,
@@ -1075,11 +1075,7 @@ impl<S: Socket> Driver<S> {
             loop {
                 match self.pools.pump(&mut self.slot, |pool| pool.acquire())? {
                     Ok(region) => {
-                        // A receive of `rssocket` needs initialized bytes: the gap file of
-                        // rsasync records the receive into uninitialized ones.
-                        let mut loan = WriteLoan::new(region);
-                        let _zeroed = loan.fill_with(|spare| spare.write_filled(0));
-                        self.region = Some(loan.into_inner());
+                        self.region = Some(WriteLoan::new(region));
                         break;
                     }
                     Err(_) => {
@@ -1092,10 +1088,10 @@ impl<S: Socket> Driver<S> {
             }
         }
         let region = self.region.as_mut().expect("the driver has a region");
-        match ready!(self.socket.poll_recv(cx, region.bytes_mut())) {
+        match ready!(self.socket.poll_recv(cx, region)) {
             Ok(Arrival::Received(received)) => {
                 let region = self.region.take().expect("the driver has a region");
-                Poll::Ready(Ok(Some((region, received))))
+                Poll::Ready(Ok(Some((region.into_inner(), received))))
             }
             Ok(Arrival::Truncated) => Poll::Ready(Ok(None)),
             // An ICMP message of a peer refuses one receive on some systems.

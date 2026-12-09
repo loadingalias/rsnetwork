@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::{io, net::UdpSocket};
 
 use rsnetwork::bind::quic::Socket;
+use rsnetwork::buffer::{Backing, BufferMut, WriteLoan};
 use rsnetwork::host::udp;
 pub use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received, Report};
 use rsnetwork::time::{Deadline, Instant};
@@ -46,10 +47,11 @@ impl Udp {
             .await
     }
 
-    /// Waits for one receive and reports its datagram boundaries, addresses, ECN, or truncation.
-    pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Arrival> {
+    /// Waits for one receive into the capacity of `region`, as [`udp::Udp::recv`] does, and reports
+    /// its datagram boundaries, addresses, ECN, or truncation.
+    pub async fn recv<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> io::Result<Arrival> {
         self.socket
-            .async_io_mut(Interest::READABLE, |socket| socket.recv(buffer))
+            .async_io_mut(Interest::READABLE, |socket| socket.recv(region))
             .await
     }
 }
@@ -71,10 +73,10 @@ impl Socket for Udp {
         self.socket.get_ref()
     }
 
-    fn poll_recv(&mut self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<Arrival>> {
+    fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut WriteLoan<Backing>) -> Poll<io::Result<Arrival>> {
         loop {
             let mut ready = ready!(self.socket.poll_read_ready_mut(cx))?;
-            if let Ok(received) = ready.try_io(|socket| socket.get_mut().recv(buffer)) {
+            if let Ok(received) = ready.try_io(|socket| socket.get_mut().recv(region)) {
                 return Poll::Ready(received);
             }
         }

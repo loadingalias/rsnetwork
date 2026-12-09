@@ -304,10 +304,10 @@ fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_o
 async fn relay(socket: UdpSocket, server: SocketAddr, drop: usize, mark: usize) {
     let local = socket.local_addr().unwrap();
     let mut udp = Udp::new(socket).unwrap();
-    let mut buffer = vec![0; 64 * 1024];
     let (mut client, mut down) = (None, 0);
     loop {
-        let Ok(Arrival::Received(received)) = udp.recv(&mut buffer).await else {
+        let mut region = WriteLoan::new(Vec::with_capacity(64 * 1024));
+        let Ok(Arrival::Received(received)) = udp.recv(&mut region).await else {
             continue;
         };
         let from = received.endpoint.peer;
@@ -330,7 +330,7 @@ async fn relay(socket: UdpSocket, server: SocketAddr, drop: usize, mark: usize) 
             ecn,
             segment: received.endpoint.segment,
         };
-        let mut batch = Batch::new(&buffer[..received.len], addresses).unwrap();
+        let mut batch = Batch::new(region.filled(), addresses).unwrap();
         while !batch.remaining().is_empty() {
             udp.send(&mut batch).await.unwrap();
         }
