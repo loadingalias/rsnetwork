@@ -156,10 +156,12 @@ fn a_connection_whose_task_moves_to_another_worker_keeps_its_io_and_completes_it
             let blocked = leave().await;
             assert_ne!(thread::current().id(), home, "the other worker took the task");
             assert!(poll_once(&mut response).await.is_pending());
-            // The home drives its receive again, with no task, and the response arrives.
-            drop(blocked);
+            // The home stays blocked: the other worker harvests its driver (rsasync R537), and
+            // the response arrives.
             answer.send(()).unwrap();
-            within(elsewhere(home, response)).await
+            let taken = within(elsewhere(home, response)).await;
+            drop(blocked);
+            taken
         };
         assert_eq!(head.unwrap().status().code(), 200);
         let Part::Data(body) = client.next().await.unwrap() else {
@@ -224,10 +226,12 @@ fn an_http2_connection_whose_task_moves_to_another_worker_completes_each_of_its_
             let blocked = leave().await;
             assert_ne!(thread::current().id(), home, "the other worker took the task");
             assert!(poll_once(&mut response).await.is_pending());
-            // The home drives its receive again, with no task, and the responses arrive.
-            drop(blocked);
+            // The home stays blocked: the other worker harvests its driver (rsasync R537), and
+            // the responses arrive.
             release.raise();
-            within(elsewhere(home, response)).await
+            let taken = within(elsewhere(home, response)).await;
+            drop(blocked);
+            taken
         };
         assert_eq!(head.unwrap().status().code(), 200);
         assert_eq!(within(second.response()).await.unwrap().status().code(), 200);

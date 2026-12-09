@@ -278,8 +278,11 @@ worker that polls it. A call that ends while its receive runs leaves the receive
 and the next call takes its bytes, also on another worker. The tests of
 `rsnetwork-rsasync/tests/movable.rs` check both rules. One moves a client task to the other worker
 while its receive runs, and the request completes. One sends 1,000 pipelined requests on each of 4
-connections to a server on 4 workers, and each request gets its response. A completion waits while
-its home worker runs a long poll, as rsasync states for each movable operation: keep each poll short.
+connections to a server on 4 workers, and each request gets its response. A completion does not
+wait for the whole long poll of its home worker: another movable worker of the pool harvests the
+driver of a worker that held it for a millisecond. The two tests that move a task keep its home
+blocked until the response arrives. On Linux, the harvest needs the `membarrier` call. With no such
+call, a completion waits while its home worker runs a long poll: keep each poll short.
 
 ## Sends
 
