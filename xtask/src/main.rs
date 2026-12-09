@@ -121,6 +121,10 @@ const TOWER_CLOSURE: &[&str] = &["tower-service", "http-body"];
 /// is owned and has no dependency of its own.
 const UDP_CLOSURE: &[&str] = &["rssocket"];
 
+/// The codecs of HTTP content coding that the `coding` feature adds (N611). rscodec is owned, and
+/// its only dependency is rscrypto.
+const CODING_CLOSURE: &[&str] = &["rscodec"];
+
 /// The read and write traits that the `futures-io` feature of the Tokio binding adds to its QUIC
 /// streams (N313). It has no dependency of its own.
 const FUTURES_IO_CLOSURE: &[&str] = &["futures-io"];
@@ -439,6 +443,12 @@ impl Repo {
                 &[UDP_CLOSURE][..],
             ),
             (
+                "rsnetwork",
+                "content coding",
+                &["--no-default-features", "--features", "coding"][..],
+                &[CODING_CLOSURE][..],
+            ),
+            (
                 "rsnetwork-tokio",
                 "the default build",
                 &[][..],
@@ -454,6 +464,7 @@ impl Repo {
                     HTTP_CLOSURE,
                     TOWER_CLOSURE,
                     UDP_CLOSURE,
+                    CODING_CLOSURE,
                 ][..],
             ),
             (
@@ -468,6 +479,7 @@ impl Repo {
                     TOKIO_CLOSURE,
                     UDP_CLOSURE,
                     FUTURES_IO_CLOSURE,
+                    CODING_CLOSURE,
                 ][..],
             ),
             (

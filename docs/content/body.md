@@ -5,7 +5,8 @@ outcome of a body, its trailers, a consumer that reads a body into regions of th
 collection, and the bodies that a sender gives.
 
 rsnetwork is in development and has no release. Today the [HTTP/1.1 engines](http1.md) give and
-take bodies with this model.
+take bodies with this model. To decode a gzip or `deflate` body, see
+[decode gzip and deflate bodies](content-coding.md).
 
 ## Outcomes
 

@@ -27,6 +27,9 @@ rscrypto-rustls = { version = "0.1.0", default-features = false, features = ["sh
 # the seeded generator of a replayable run (`tls::Entropy::Seeded`), and the ciphers of the record
 # layer of the core: the three suites of the provider.
 rscrypto = { version = "0.13.0", default-features = false, features = ["rapidhash"] }
+# HTTP content coding (the `coding` feature, N611): gzip and the zlib format of HTTP `deflate`, with
+# the CRC-32 and Adler-32 of rscrypto. `std` lets rscrypto select the checksum kernel of the CPU.
+rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["gzip", "zlib", "std"], optional = true }
 # The rustls that the provider builds against. Move it to 0.24.0 when the provider does.
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"], optional = true }
 
@@ -61,6 +64,8 @@ os-resolver = []
 # The DNS stub resolver with HTTPS records (`dns`, N503): an engine with no socket and no clock.
 # Its query IDs and source ports come from the generator of rscrypto.
 dns = ["rscrypto/chacha20-rng"]
+# HTTP content coding, gzip and `deflate`, from rscodec (`coding`). Off by default.
+coding = ["dep:rscodec"]
 # Datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`). With
 # `tls`, its QUIC calls too.
 udp = ["dep:rssocket"]

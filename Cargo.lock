@@ -454,6 +454,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rscodec"
+version = "0.1.0"
+source = "git+https://github.com/loadingalias/rscodec?branch=main#c2e1100e963aa23b4fc82eab85c55b1534350a0c"
+dependencies = [
+ "rscrypto",
+]
+
+[[package]]
 name = "rscrypto"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -487,6 +495,7 @@ dependencies = [
  "http-body",
  "httparse",
  "rsasync",
+ "rscodec",
  "rscrypto",
  "rscrypto-rustls",
  "rssocket",

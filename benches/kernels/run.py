@@ -16,7 +16,7 @@ TEST = "quic::recovery::tests::kernels::protocol_kernels"
 
 def executable(env):
     command = [
-        "cargo", "test", "--locked", "-p", "rsnetwork", "--profile", "bench",
+        "cargo", "test", "--locked", "-p", "rsnetwork", "--profile", "bench", "--features", "coding",
         "--lib", "--no-run", "--message-format=json-render-diagnostics",
     ]
     build = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)

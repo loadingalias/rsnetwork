@@ -149,6 +149,7 @@ binding adds these charges:
 | `server::Limits`, `server::Linger` | The limits of an HTTP/1.1 server connection, its head timeout, and its linger after the last output | [Serve requests](server.md) |
 | `tls::Limits` | The capacity of each TLS input region, which also bounds the largest handshake message, the records under one key, and the work of one drive | [TLS](tls.md#limits) |
 | `quic::Limits` | The timeouts, the datagram size, the connection IDs, the receive windows, the streams of the peer, the data out of order, the send bytes, the unreliable datagrams, and the work of one call of a QUIC connection | [QUIC](quic.md), and the rustdoc of each field |
+| `coding::Limits` | The decoded bytes of one coded body, its ratio to the coded bytes, and the gzip members | [Content coding](content-coding.md#limits) |
 | `quic::EndpointLimits` | The connections of a listener, its concurrent handshakes, the handshakes before it asks for an address proof, and the budget of each connection | [QUIC](quic.md#accept-connections), and the rustdoc of each field |
 | `drive::TurnLimits` | The work of one drive | This page |
 | `Inbound::new`, `Outbound::new` | The regions that each queue holds | [Drive a protocol engine](drive.md) |

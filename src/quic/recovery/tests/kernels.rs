@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use criterion::Criterion;
 use rstypes::capacity::Budget;
 
+#[cfg(feature = "coding")]
+mod coding;
 mod compression;
 mod http1;
 mod transport;
@@ -53,4 +55,6 @@ fn protocol_kernels() {
     transport::packets(&mut criterion);
     transport::streams(&mut criterion);
     transport::frames(&mut criterion);
+    #[cfg(feature = "coding")]
+    coding::bodies(&mut criterion);
 }

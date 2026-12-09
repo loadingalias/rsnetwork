@@ -60,6 +60,8 @@ pub use rstypes::{buffer, capacity, time};
 pub mod bind;
 pub mod body;
 pub mod client;
+#[cfg(feature = "coding")]
+pub mod coding;
 #[cfg(feature = "dns")]
 pub mod dns;
 pub mod drive;

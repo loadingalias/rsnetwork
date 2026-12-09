@@ -22,6 +22,7 @@ socket2 = "0.6.5"
 futures-io = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 
 [features]
+coding = ["rsnetwork/coding"]
 futures-io = ["dep:futures-io"]
 http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]
