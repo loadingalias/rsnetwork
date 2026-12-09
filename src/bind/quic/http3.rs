@@ -261,6 +261,16 @@ impl<S: Socket> Connection<S> {
         })
     }
 
+    /// Gives `read` what the TLS handshake negotiated, and gives what `read` gives: `None` after
+    /// the end of the connection.
+    fn negotiated_or_none<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
+        let mut read = Some(read);
+        if let Ok(Some(value)) = self.negotiated(|negotiated| read.take().map(|read| read(negotiated))) {
+            return value;
+        }
+        read.take().expect("a connection that ended did not run the read")(None)
+    }
+
     /// Reads the core of the HTTP/3 layer, also after the end of the QUIC connection.
     fn look<T>(&self, look: impl FnOnce(&mut Core) -> T) -> Option<T> {
         self.locked(|state, _| Some(look(&mut state.conn(self.key)?.http.as_deref_mut()?.core)))
@@ -711,6 +721,13 @@ impl<S: Socket> Client<S> {
         })
     }
 
+    /// Gives `read` what the TLS handshake of the connection negotiated, and gives what `read`
+    /// gives. `read` runs under the lock of the endpoint, so it must not call the connection or
+    /// one of its requests. After the end of the connection, it gets `None`.
+    pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
+        self.connection.negotiated_or_none(read)
+    }
+
     /// Closes the client, as [`client::Http3::close`] does, and waits for its end.
     pub async fn close(self) -> Result<(), Error> {
         self.connection
@@ -860,14 +877,7 @@ impl<S: Socket> Exchange<S> {
     /// gives. `read` runs under the lock of the endpoint, so it must not call the connection or
     /// one of its exchanges. After the end of the connection, it gets `None`.
     pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
-        let mut read = Some(read);
-        if let Ok(Some(value)) = self
-            .connection
-            .negotiated(|negotiated| read.take().map(|read| read(negotiated)))
-        {
-            return value;
-        }
-        read.take().expect("a connection that ended did not run the read")(None)
+        self.connection.negotiated_or_none(read)
     }
 
     /// Derives `output.len()` bytes of keying material with `label` and `context` from the

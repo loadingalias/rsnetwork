@@ -74,8 +74,8 @@ shutdown: the close waited for /drain, the client released, and the report count
 ## Limits
 
 - The example serves HTTP/1.1 only. Its server sends ALPN `http/1.1`, and its client asks for
-  `http/1.1` only. [The multiplexed connection](multiplexed-example.md) shows HTTP/2 on the same
-  binding.
+  `http/1.1` only. [The multiplexed connection](multiplexed-example.md) shows HTTP/2 and HTTP/3
+  on the same binding.
 - The certificates of `tests/tls` are for tests. Give your own identity and roots, as on the
   [TLS page](tls.md).
 - The backpressure case needs a host whose kernel buffers hold less than 8 MiB. Linux and macOS
