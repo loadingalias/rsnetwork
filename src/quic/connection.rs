@@ -41,7 +41,7 @@ use rustls::quic::{
 };
 use rustls::{ClientSide, ServerSide};
 
-use super::cid::{Id, Ids};
+use super::cid::{CONNECTION_IDS_MAX, Id, Ids};
 use super::crypto;
 use super::endpoint::{self, Issuer};
 use super::frame::{Ack, Direction, Frame, STREAMS_MAX};
@@ -87,6 +87,12 @@ pub struct Limits {
     pub datagram_bytes_max: usize,
     /// The bytes of the connection ID that this end chooses for itself: 0 to 20.
     pub cid_bytes: usize,
+    /// The connection IDs that each end keeps of the other: 2 to [`CONNECTION_IDS_MAX`]. This end
+    /// advertises it as its `active_connection_id_limit`, and issues at most this many IDs, and
+    /// at most the limit of the peer. A client moves to a new path only with a spare ID of the
+    /// server, so a larger limit lets it move again before the server replaces the IDs that it
+    /// retired. Each kept ID is part of the memory of the connection.
+    pub connection_ids_max: u8,
     /// The most packets that one 1-RTT key seals, at least 2. The last of them is kept for a
     /// CONNECTION_CLOSE frame. Thus this end updates its keys one packet before the limit (RFC
     /// 9001, sections 6 and 6.6). The connection uses the smaller of this limit and the
@@ -144,7 +150,7 @@ pub enum ServerAddress {
 
 impl Limits {
     /// An idle timeout of 30 s, a handshake timeout of 10 s, datagrams of 1,200 bytes with no search,
-    /// connection IDs of 8 bytes, the key limit of the suite, and 1 MiB and 4,096 frames for each
+    /// connection IDs of 8 bytes, 4 of them in each direction, the key limit of the suite, and 1 MiB and 4,096 frames for each
     /// call. A window of 4 MiB for the connection and of 1 MiB for each stream, 100 streams of the
     /// peer in each direction, 6 MiB for data out of order, which the windows never reach, and no
     /// unreliable datagrams. The path uses CUBIC. Side-flow admission is off. Send regions share 4 MiB. Duplicate detection covers 100,000 packets/s for 100 ms.
@@ -156,6 +162,7 @@ impl Limits {
         handshake_timeout: Duration::from_secs(10),
         datagram_bytes_max: DATAGRAM_MIN,
         cid_bytes: 8,
+        connection_ids_max: 4,
         key_packets_max: u64::MAX,
         data_bytes_max: 4 << 20,
         stream_bytes_max: 1 << 20,
@@ -639,6 +646,21 @@ pub struct Transmission {
     pub path: Path,
 }
 
+/// The datagrams that a connection sent and received since its start, on each path. The bytes
+/// are UDP payloads: QUIC headers and packet protection count, the UDP and IP headers do not.
+/// [`Connection::recovery`] gives the delivery state of the current path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// The datagrams that [`Connection::transmit`] built.
+    pub sent_datagrams: u64,
+    /// The bytes of those datagrams.
+    pub sent_bytes: u64,
+    /// The datagrams that [`Connection::receive`] took, also those that it discarded.
+    pub received_datagrams: u64,
+    /// The bytes of those datagrams.
+    pub received_bytes: u64,
+}
+
 impl Transmission {
     /// A batch of one datagram.
     const fn one(len: usize, ecn: Ecn, path: Path) -> Self {
@@ -756,6 +778,9 @@ pub struct Connection {
     handshake_done: bool,
     /// A PING frame waits for the next 1-RTT packet.
     ping: bool,
+    /// The interval of the keep-alive, and the time of its last PING.
+    keep_alive: Option<(Duration, Instant)>,
+    traffic: Traffic,
     ending: Option<Ending>,
     peer_close: Option<PeerClose>,
     outcome: Option<Result<(), Error>>,
@@ -872,6 +897,7 @@ pub(super) fn check(limits: &Limits, protocols: &[rustls::enums::ApplicationProt
     }
     if !(DATAGRAM_MIN..=DATAGRAM_MAX).contains(&limits.datagram_bytes_max)
         || limits.cid_bytes > ConnectionId::MAX
+        || !(2..=CONNECTION_IDS_MAX).contains(&limits.connection_ids_max)
         || limits.key_packets_max < 2
         || limits.handshake_timeout.is_zero()
         || limits.turn.bytes == 0
@@ -1159,7 +1185,7 @@ impl Connection {
             retry_cid: None,
             initial_token: None,
             future_token: None,
-            ids: Ids::new(local_cid),
+            ids: Ids::new(local_cid, limits.connection_ids_max),
             issuer: None,
             random,
             reset_mask,
@@ -1180,6 +1206,8 @@ impl Connection {
             confirmed: false,
             handshake_done: false,
             ping: false,
+            keep_alive: None,
+            traffic: Traffic::default(),
             ending: None,
             peer_close: None,
             outcome: None,
@@ -1220,6 +1248,7 @@ impl Connection {
             stream_bytes_uni_initial: self.limits.stream_bytes_max,
             streams_bidi_initial: self.limits.streams_bidi_max,
             streams_uni_initial: self.limits.streams_uni_max,
+            connection_ids_active_max: u64::from(self.limits.connection_ids_max),
             datagram_bytes_max: self
                 .limits
                 .unreliable_bytes_max
@@ -1235,7 +1264,7 @@ impl Connection {
     }
 
     /// Gives the live local destination IDs. An endpoint routes each of these to this connection.
-    pub fn local_ids(&self) -> [Option<ConnectionId>; 2] {
+    pub fn local_ids(&self) -> [Option<ConnectionId>; CONNECTION_IDS_MAX as usize] {
         self.ids.issued()
     }
 
@@ -1339,8 +1368,37 @@ impl Connection {
     /// another address of the server. Refuses with [`Kind::Unsupported`] when the server
     /// disabled migration, and with [`Kind::Overload`] after 2^32 - 2 changes of path.
     pub fn migrate(&mut self, path: Path, now: Instant) -> Result<bool, Error> {
-        self.live()?;
         self.check_clock(now)?;
+        if !self.movable(path)? {
+            return Ok(false);
+        }
+        if path == self.paths.active.addresses {
+            return Ok(true);
+        }
+        if !self.moved(path, now)? {
+            return Ok(false);
+        }
+        // A packet that is not a probe shows the server the new path (RFC 9000, section 9.2).
+        self.ping = true;
+        Ok(true)
+    }
+
+    /// Whether the connection has a connection ID of the peer that no path uses.
+    #[cfg(all(
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn has_spare(&self) -> bool {
+        self.spare().is_some()
+    }
+
+    /// Whether [`migrate`](Self::migrate) moves the client to `path` now, with no change. Refuses
+    /// as `migrate` does.
+    pub(crate) fn movable(&self, path: Path) -> Result<bool, Error> {
+        self.live()?;
         let active = &self.paths.active;
         if matches!(self.end, End::Server { .. }) || !self.confirmed || path.peer != active.addresses.peer {
             return Err(Error::new(
@@ -1354,12 +1412,7 @@ impl Connection {
         if self.peer.is_some_and(|peer| peer.migration == Migration::Disabled) {
             return Err(Error::new(Kind::Unsupported, "the QUIC server disabled migration"));
         }
-        if !self.moved(path, now)? {
-            return Ok(false);
-        }
-        // A packet that is not a probe shows the server the new path (RFC 9000, section 9.2).
-        self.ping = true;
-        Ok(true)
+        Ok(self.cid_for(path).is_some())
     }
 
     /// Makes `path` the active path: the path of the newest packet of a peer that moved, or the
@@ -1735,6 +1788,11 @@ impl Connection {
         self.paths.active.stats()
     }
 
+    /// The datagrams that the connection sent and received since its start.
+    pub const fn traffic(&self) -> Traffic {
+        self.traffic
+    }
+
     /// Opens a recovery space for a negotiated side flow. The extension owns the wire protocol.
     /// The parent must have confirmed its handshake. Set [`Limits::side_flows_max`] before creating the connection.
     /// A full table or a refused memory charge returns [`Kind::Overload`].
@@ -1805,6 +1863,39 @@ impl Connection {
         self.ping = true;
     }
 
+    /// Sends a PING frame each time the connection had no activity for `interval`, so the idle
+    /// timeout does not end a connection that waits. Activity is a packet of the peer, and the
+    /// first ack-eliciting packet of this end after it. Give an interval below the idle timeout of
+    /// each end, and with room for a round trip: the timer of the peer restarts only when the
+    /// PING arrives. `None` stops the PINGs. The first interval starts at the last activity.
+    ///
+    /// Refuses with [`Kind::Misuse`] for an interval of zero.
+    pub fn keep_alive(&mut self, interval: Option<Duration>) -> Result<(), Error> {
+        if interval.is_some_and(|interval| interval.is_zero()) {
+            return Err(Error::new(
+                Kind::Misuse,
+                "the keep-alive interval of a QUIC connection is zero",
+            ));
+        }
+        self.keep_alive = interval.map(|interval| (interval, self.last_activity));
+        Ok(())
+    }
+
+    /// The time of the next PING of the keep-alive: one interval after the last activity or the
+    /// last PING.
+    fn keep_alive_at(&self) -> Result<Option<Instant>, Error> {
+        self.keep_alive
+            .map(|(interval, pinged)| {
+                let since = if pinged.as_nanos() > self.last_activity.as_nanos() {
+                    pinged
+                } else {
+                    self.last_activity
+                };
+                after(since, interval)
+            })
+            .transpose()
+    }
+
     fn check_clock(&self, now: Instant) -> Result<(), Error> {
         if now.domain() == self.last_activity.domain() {
             Ok(())
@@ -1834,6 +1925,18 @@ impl Connection {
 
     pub(crate) const fn local_limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// The budget that the connection charges.
+    #[cfg(all(
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) const fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     pub(crate) const fn side(&self) -> Side {

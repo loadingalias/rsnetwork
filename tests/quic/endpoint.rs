@@ -13,7 +13,7 @@ use rsnetwork::quic::frame::Frame;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Outgoing, Side};
 use rsnetwork::quic::params::{Parameters, PreferredAddress};
 use rsnetwork::quic::{
-    Connection, ConnectionId, Endpoint, EndpointKeys, EndpointLimits, Handle, Limits, Path, PeerClose,
+    Connection, ConnectionId, Endpoint, EndpointKeys, EndpointLimits, Event, Handle, Limits, Path, PeerClose,
     REDEEMED_BYTES_DEFAULT, Route, ServerAddress,
 };
 use rsnetwork::time::Instant;
@@ -352,7 +352,9 @@ fn retired_connection_ids_leave_the_route_and_a_stateless_reset_drains_the_peer(
     }
     let new_ids = endpoint.with_connection(h, |c| c.local_ids()).unwrap();
     assert!(!new_ids.contains(&Some(old)));
-    assert_eq!(new_ids.into_iter().flatten().count(), 2);
+    // The server replaced the retired ID: it keeps as many IDs as the limits allow.
+    let ids_max = usize::from(Limits::DEFAULT.connection_ids_max);
+    assert_eq!(new_ids.into_iter().flatten().count(), ids_max);
     assert!(new_ids.into_iter().flatten().all(|id| keys.worker(&id) == Some(37)));
     assert!(matches!(
         endpoint.route(addr, &delayed, &mut reply, at(0)).unwrap(),
@@ -650,7 +652,12 @@ fn a_client_validates_the_preferred_address_moves_there_and_the_server_follows_a
 
 #[test]
 fn a_client_that_gets_no_answer_from_the_preferred_address_stays_on_the_handshake_address() {
-    let (mut endpoint, handle, mut client) = preferred(Limits::DEFAULT);
+    // The client keeps two IDs of the server, the smallest limit.
+    let two_ids = Limits {
+        connection_ids_max: 2,
+        ..Limits::DEFAULT
+    };
+    let (mut endpoint, handle, mut client) = preferred(two_ids);
     let (home, there) = (path(CLIENT_PORT, SERVER_PORT), path(CLIENT_PORT, PREFERRED_PORT));
     let mut probes = 0;
     for ms in (0..=4000).step_by(100) {
@@ -712,7 +719,14 @@ fn a_client_that_keeps_the_handshake_address_sends_nothing_to_the_preferred_addr
 fn a_client_moves_to_a_new_local_address_with_new_connection_ids_and_the_listener_follows() {
     let (config, server, keys) = configs();
     let mut endpoint = listener(&server, &keys, 2);
-    let mut client = client(&config);
+    // The client keeps two IDs of the server, the smallest limit, so after its move it has no
+    // spare ID for the path that it left.
+    let two_ids = Limits {
+        connection_ids_max: 2,
+        ..Limits::DEFAULT
+    };
+    let route = path(CLIENT_PORT, SERVER_PORT);
+    let mut client = Connection::client(&config, "server.test", route, two_ids, &budget(), at(0)).unwrap();
     let handle = handshake(&mut endpoint, &mut client, address(CLIENT_PORT)).handle;
     let home = path(CLIENT_PORT, SERVER_PORT);
     // The connection ID of each direction on the first path.
@@ -758,4 +772,116 @@ fn a_client_moves_to_a_new_local_address_with_new_connection_ids_and_the_listene
                 .iter()
                 .all(|(route, id)| *route == mirror(moved) && *id != old_down)
     );
+}
+
+#[test]
+fn each_end_issues_as_many_connection_ids_as_the_smaller_limit_allows() {
+    let (config, server, keys) = configs();
+    let mut endpoint = listener(&server, &keys, 2);
+    // The client keeps 3 IDs of the server, and the server would issue 4. An ID over the limit
+    // of the client closes the connection with CONNECTION_ID_LIMIT_ERROR (RFC 9000, section 5.1.1).
+    let three_ids = Limits {
+        connection_ids_max: 3,
+        ..Limits::DEFAULT
+    };
+    let route = path(CLIENT_PORT, SERVER_PORT);
+    let mut client = Connection::client(&config, "server.test", route, three_ids, &budget(), at(0)).unwrap();
+    let handle = handshake(&mut endpoint, &mut client, address(CLIENT_PORT)).handle;
+    client.ping();
+    shuttle(&mut endpoint, handle, &mut client);
+    let issued = endpoint.with_connection(handle, |c| c.local_ids()).unwrap();
+    assert_eq!(issued.into_iter().flatten().count(), 3);
+    assert_eq!(client.local_ids().into_iter().flatten().count(), 3);
+    assert_eq!(client.peer_close(), None);
+    assert_eq!(
+        client.drive(at(0)).1.progress,
+        Progress::Blocked(rsnetwork::drive::Blocked::Input)
+    );
+}
+
+#[test]
+fn a_client_with_no_spare_connection_id_gets_an_event_when_one_arrives_and_then_moves() {
+    let (config, server, keys) = configs();
+    let mut endpoint = listener(&server, &keys, 2);
+    // With the smallest limit, the client has one spare ID of the server after the handshake.
+    let two_ids = Limits {
+        connection_ids_max: 2,
+        ..Limits::DEFAULT
+    };
+    let route = path(CLIENT_PORT, SERVER_PORT);
+    let mut client = Connection::client(&config, "server.test", route, two_ids, &budget(), at(0)).unwrap();
+    let handle = handshake(&mut endpoint, &mut client, address(CLIENT_PORT)).handle;
+    client.ping();
+    shuttle(&mut endpoint, handle, &mut client);
+    // The first move takes the spare ID. The ID of the path that the client left waits for its
+    // validation, so a second move has no ID (RFC 9000, section 9.5).
+    let (first, second) = (path(4400, SERVER_PORT), path(4401, SERVER_PORT));
+    assert_eq!(client.migrate(first, at(0)), Ok(true));
+    assert_eq!(client.migrate(second, at(0)), Ok(false));
+    // After the validation, the client retires the ID of the old path, and the server replaces it.
+    let mut reply = [0; 1200];
+    let mut spare = 0;
+    for _ in 0..16 {
+        for (route, datagram) in routed(&mut client, at(0)) {
+            assert_eq!(
+                endpoint.route(mirror(route), &datagram, &mut reply, at(0)).unwrap(),
+                Route::Existing(handle)
+            );
+            endpoint
+                .with_connection(handle, |c| arrive(c, mirror(route), datagram, at(0)))
+                .unwrap();
+        }
+        for (route, datagram) in endpoint.with_connection(handle, |c| routed(c, at(0))).unwrap() {
+            let len = client.local_cid().as_bytes().len();
+            let mut datagrams = Datagrams::new(Backing::from(datagram), None, len);
+            for _ in 0..64 {
+                match client.receive(&mut datagrams, mirror(route), at(0)) {
+                    (Some(event), _) => spare += usize::from(matches!(event, Event::SpareId)),
+                    (None, turn) if turn.progress == Progress::Pending => {}
+                    (None, _) => break,
+                }
+            }
+        }
+    }
+    assert_eq!(spare, 1);
+    assert_eq!(client.migrate(second, at(0)), Ok(true));
+}
+
+#[test]
+fn a_split_walk_gives_each_datagram_of_one_region_to_the_connection_that_it_routes_to() {
+    let (config, server, keys) = configs();
+    let mut endpoint = listener(&server, &keys, 2);
+    // Two connections from one client address, as a coalesced receive (GRO) joins them.
+    let mut first = client(&config);
+    let a = handshake(&mut endpoint, &mut first, address(4301)).handle;
+    let mut second = client(&config);
+    let b = handshake(&mut endpoint, &mut second, address(4301)).handle;
+    first.ping();
+    second.ping();
+    let mut datagrams = [Pair::send(&mut first, at(0)), Pair::send(&mut second, at(0))].map(|mut sent| sent.remove(0));
+    // Each datagram of a coalesced region has the size of the first, but for the last.
+    datagrams.sort_by_key(|datagram| core::cmp::Reverse(datagram.len()));
+    let segment = NonZeroUsize::new(datagrams[0].len());
+    let received =
+        |endpoint: &mut Endpoint, h| endpoint.with_connection(h, |c| c.traffic().received_datagrams).unwrap();
+    let before = [received(&mut endpoint, a), received(&mut endpoint, b)];
+    let mut walk = Datagrams::new(Backing::from(datagrams.concat()), segment, 17).split();
+    let mut reply = [0; 1200];
+    while let Some(bytes) = walk.datagram() {
+        let Route::Existing(h) = endpoint.route(address(4301), bytes, &mut reply, at(0)).unwrap() else {
+            panic!("each datagram routes to its connection");
+        };
+        endpoint
+            .with_connection(h, |c| {
+                for _ in 0..64 {
+                    let (event, turn) = c.receive(&mut walk, address(4301), at(0));
+                    if event.is_none() && turn.progress != Progress::Pending {
+                        return;
+                    }
+                }
+            })
+            .unwrap();
+    }
+    let after = [received(&mut endpoint, a), received(&mut endpoint, b)];
+    assert_eq!(after, [before[0] + 1, before[1] + 1]);
 }

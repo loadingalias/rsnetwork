@@ -257,6 +257,19 @@ impl Pools {
         found.map_err(|_| Error::new(Kind::Misuse, "the thread exits: it has no pool"))?
     }
 
+    /// The budget that the pools charge, which the QUIC endpoint of a binding charges too.
+    #[cfg(feature = "tls")]
+    #[cfg(all(
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn budget(&self) -> &Budget {
+        &self.0.budget
+    }
+
     /// Calls `f` with the pool of the current thread, for a call that waits for no slot, such as
     /// the output of a TLS connection. Refuses when the thread cannot make its pool.
     pub fn with<T>(&self, f: impl FnOnce(&mut Pool) -> T) -> Result<T, Error> {

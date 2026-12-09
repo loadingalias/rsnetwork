@@ -121,6 +121,10 @@ const TOWER_CLOSURE: &[&str] = &["tower-service", "http-body"];
 /// is owned and has no dependency of its own.
 const UDP_CLOSURE: &[&str] = &["rssocket"];
 
+/// The read and write traits that the `futures-io` feature of the Tokio binding adds to its QUIC
+/// streams (N313). It has no dependency of its own.
+const FUTURES_IO_CLOSURE: &[&str] = &["futures-io"];
+
 /// The crates that the Tokio binding adds to the core with all its features: Tokio with `rt`,
 /// `net`, `sync`, and `time`, socket2, and their dependencies (N107). None builds C. A new crate
 /// here needs the approval of the user.
@@ -463,6 +467,7 @@ impl Repo {
                     TOWER_CLOSURE,
                     TOKIO_CLOSURE,
                     UDP_CLOSURE,
+                    FUTURES_IO_CLOSURE,
                 ][..],
             ),
             (

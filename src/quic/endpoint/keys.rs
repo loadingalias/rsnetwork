@@ -16,7 +16,7 @@ use crate::drive::{Error, Kind};
 use crate::quic::{ConnectionId, Reader};
 use crate::tls;
 
-pub(super) const CID_BYTES: usize = 17;
+pub(crate) const CID_BYTES: usize = 17;
 const TOKEN_MAX: usize = 1 + 8 + 2 * (1 + ConnectionId::MAX) + AddressTokenKey::OVERHEAD;
 const RETRY: u8 = 1;
 const REPEAT: u8 = 2;

@@ -5,7 +5,8 @@ moves them through a UDP socket that you own. On Linux it sends with segmentatio
 receives with coalescing (GSO and GRO). It carries the ECN mark and the local address of each
 datagram, reports a truncated receive, and sets the don't-fragment option for path MTU discovery.
 
-rsnetwork is in development and has no release.
+rsnetwork is in development and has no release. To run streams and datagrams of a protocol over
+QUIC on Tokio, with no loop of your own, see [run a protocol over QUIC](quic.md).
 
 | Host | Type | Feature |
 | --- | --- | --- |

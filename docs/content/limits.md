@@ -116,6 +116,25 @@ In `server::Http` over TLS, it also bounds the TLS handshake. After the last out
 bytes of a peer that goes on sending, up to `linger.bytes` and `linger.time`. Bound the time of a slow body with your own
 deadline for it, and end the connection when it passes.
 
+## QUIC
+
+A QUIC connection charges its engine state to its own budget: on a server, the budget that the
+listener makes for each connection, `EndpointLimits::connection_bytes_max`. The endpoint of a
+binding adds these charges:
+
+| Part | Charge | When |
+| --- | --- | --- |
+| Slots of a server endpoint | 40 bytes for each of `EndpointLimits::connections_max`, to the budget of the listener | `Endpoint::server` |
+| Output region of the driver | 64 KiB, to the budget of the `Pools` of the endpoint | `Endpoint::server` and `Endpoint::client` |
+| Client connection | Its engine and its slot, to its budget | `Endpoint::connect` |
+| State of a connection on an endpoint | Its streams and the calls that wait, to the budget of the connection | When the endpoint takes the connection |
+| Stream of an endpoint | Its state, to the budget of its connection | When either end opens it, until each half drops |
+| Stream bytes that wait for a read | Up to 4 views of received regions for each stream. Later bytes are copied into one buffer of the stream, at most its receive window | When the bytes arrive, until the application reads them |
+| Unreliable datagrams that wait for a read | At most 64, and at most `Limits::unreliable_bytes_max` bytes. The first 4 are views, and the later ones are copied | When a datagram arrives, until a read |
+| Write through a read or write trait | The copied bytes, at most 64 KiB | Each write, until the peer acknowledges its bytes |
+| Connection IDs | `Limits::connection_ids_max` IDs in each direction, in the state of the connection | `quic::Connection::client`, and each connection of a listener |
+| Receive regions of an endpoint | Nothing: you charge its `Pools` to the budget that you give `Pools::new` | The pool of the thread of the driver |
+
 ## Each limit
 
 | Limits | Bounds | Reference |
@@ -129,5 +148,7 @@ deadline for it, and end the connection when it passes.
 | `h2::Limits` | The settings that an HTTP/2 endpoint sends, the largest header block, the encoder table, and the connection receive window | [HTTP/2](http2.md#limits) |
 | `server::Limits`, `server::Linger` | The limits of an HTTP/1.1 server connection, its head timeout, and its linger after the last output | [Serve requests](server.md) |
 | `tls::Limits` | The capacity of each TLS input region, which also bounds the largest handshake message, the records under one key, and the work of one drive | [TLS](tls.md#limits) |
+| `quic::Limits` | The timeouts, the datagram size, the connection IDs, the receive windows, the streams of the peer, the data out of order, the send bytes, the unreliable datagrams, and the work of one call of a QUIC connection | [QUIC](quic.md), and the rustdoc of each field |
+| `quic::EndpointLimits` | The connections of a listener, its concurrent handshakes, the handshakes before it asks for an address proof, and the budget of each connection | [QUIC](quic.md#accept-connections), and the rustdoc of each field |
 | `drive::TurnLimits` | The work of one drive | This page |
 | `Inbound::new`, `Outbound::new` | The regions that each queue holds | [Drive a protocol engine](drive.md) |

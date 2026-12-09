@@ -3,7 +3,7 @@
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::io;
-use std::sync::{self, Arc, Mutex, PoisonError};
+use std::sync::{self, Arc, Mutex};
 
 use rsnetwork::bind::{self, Hold, Share, Transport};
 use rsnetwork::drive::{Error, Kind, Outstanding};
@@ -247,18 +247,12 @@ impl<C: Io> Transport for Socket<C> {
         deadline.map_or(Ok(false), |deadline| Self::expired(cx, deadline, timer))
     }
 
-    fn expired(cx: &mut Context<'_>, deadline: Deadline, mut timer: Pin<&mut Option<Sleep>>) -> Result<bool, Error> {
-        let at = Clock.tokio(deadline);
-        match timer.as_mut().as_pin_mut() {
-            Some(sleep) if sleep.deadline() == at => {}
-            Some(sleep) => sleep.reset(at),
-            None => timer.set(Some(tokio::time::sleep_until(at))),
-        }
-        Ok(timer.as_pin_mut().is_some_and(|sleep| sleep.poll(cx).is_ready()))
+    fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Option<Sleep>>) -> Result<bool, Error> {
+        Ok(Clock.expired(cx, deadline, timer))
     }
 
     fn proceed(cx: &mut Context<'_>) -> Poll<()> {
-        coop::poll_proceed(cx).map(|progress| progress.made_progress())
+        crate::proceed(cx)
     }
 
     fn now() -> Instant {
@@ -279,9 +273,7 @@ impl<C: Io> Share for Socket<C> {
     }
 
     fn with<X, R>(shared: &Arc<Mutex<X>>, f: impl FnOnce(&mut X) -> R) -> R {
-        // A panic is a defect. The other handles go on from the state that it left, as the next
-        // call of one handle would.
-        f(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
+        crate::with(shared, f)
     }
 
     fn downgrade<X>(shared: &Arc<Mutex<X>>) -> sync::Weak<Mutex<X>> {

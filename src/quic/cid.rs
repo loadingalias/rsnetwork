@@ -1,9 +1,17 @@
-//! The two active connection IDs in each direction and the control frames that keep them in sync.
+//! The active connection IDs in each direction and the control frames that keep them in sync.
 
 use super::endpoint::Token;
 use super::frame::Frame;
 use super::recovery::{Output, Record};
 use super::{ConnectionId, ErrorCode};
+
+/// The most connection IDs that one end keeps of the other: the largest
+/// [`Limits::connection_ids_max`](super::Limits::connection_ids_max).
+pub const CONNECTION_IDS_MAX: u8 = 8;
+/// The places of the IDs of each direction.
+const PLACES: usize = CONNECTION_IDS_MAX as usize;
+/// The smallest limit of active IDs, which each end allows (RFC 9000, section 18.2).
+const LIMIT_MIN: usize = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct Id {
@@ -25,36 +33,59 @@ struct Retire {
 }
 
 pub(super) struct Ids {
-    local: [Option<Local>; 2],
-    remote: [Option<Id>; 2],
+    /// The IDs of this end. The first `issue` places hold them.
+    local: [Option<Local>; PLACES],
+    /// The IDs of the peer. The first `keep` places hold them.
+    remote: [Option<Id>; PLACES],
+    /// The IDs of the peer that this end keeps: its own limit.
+    keep: usize,
+    /// The IDs that this end issues: the smaller of its own limit and the limit of the peer, or
+    /// the smallest limit before the parameters of the peer.
+    issue: usize,
     /// The largest retire_prior_to received, including on reordered frames.
     prior: u64,
     next: u64,
-    /// RFC 9000 section 5.1.1 permits bounding outstanding retirements.
-    retire: [Option<Retire>; 8],
+    /// The retirements that wait for their acknowledgement: twice the IDs that this end keeps, as
+    /// RFC 9000, section 5.1.2, asks.
+    retire: [Option<Retire>; 2 * PLACES],
     pub(super) token: Option<Token>,
     pub(super) send_token: bool,
 }
 
 impl Ids {
-    pub(super) fn new(local: ConnectionId) -> Self {
+    /// The IDs of a connection whose first ID is `local`, which keeps `keep` IDs of the peer:
+    /// 2 to [`CONNECTION_IDS_MAX`].
+    pub(super) fn new(local: ConnectionId, keep: u8) -> Self {
         let first = Id {
             sequence: 0,
             id: local,
             reset: None,
         };
-        Self {
-            local: [Some(Local { id: first, send: false }), None],
-            remote: [None; 2],
+        let mut ids = Self {
+            local: [None; PLACES],
+            remote: [None; PLACES],
+            keep: usize::from(keep),
+            issue: LIMIT_MIN,
             prior: 0,
             next: 1,
-            retire: [None; 8],
+            retire: [None; 2 * PLACES],
             token: None,
             send_token: false,
-        }
+        };
+        ids.local[0] = Some(Local { id: first, send: false });
+        ids
     }
 
-    pub(super) fn issued(&self) -> [Option<ConnectionId>; 2] {
+    /// Takes the limit of active IDs of the peer: this end issues at most that many, and at most
+    /// its own limit.
+    pub(super) fn peer_limit(&mut self, limit: u64) {
+        self.issue = self
+            .keep
+            .min(usize::try_from(limit).unwrap_or(usize::MAX))
+            .max(LIMIT_MIN);
+    }
+
+    pub(super) fn issued(&self) -> [Option<ConnectionId>; PLACES] {
         self.local.map(|slot| slot.map(|l| l.id.id))
     }
 
@@ -93,8 +124,7 @@ impl Ids {
     }
 
     pub(super) fn issue(&mut self, id: ConnectionId, reset: [u8; 16]) -> Result<(), ErrorCode> {
-        let slot = self
-            .local
+        let slot = self.local[..self.issue]
             .iter_mut()
             .find(|s| s.is_none())
             .ok_or(ErrorCode::CONNECTION_ID_LIMIT_ERROR)?;
@@ -127,7 +157,7 @@ impl Ids {
 
     /// Whether this end can issue one more connection ID.
     pub(super) fn has_room(&self) -> bool {
-        self.local.iter().any(Option::is_none)
+        self.local[..self.issue].iter().any(Option::is_none)
     }
 
     pub(super) fn retire_local(&mut self, sequence: u64, destination: ConnectionId) -> Result<bool, ErrorCode> {
@@ -195,8 +225,7 @@ impl Ids {
         if new.sequence < self.prior || self.retire.iter().flatten().any(|r| r.sequence == new.sequence) {
             self.owe_retirement(new.sequence)?;
         } else if !duplicate {
-            let slot = self
-                .remote
+            let slot = self.remote[..self.keep]
                 .iter_mut()
                 .find(|p| p.is_none())
                 .ok_or(ErrorCode::CONNECTION_ID_LIMIT_ERROR)?;

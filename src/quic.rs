@@ -69,9 +69,18 @@ mod recovery;
 mod side;
 mod stream;
 
+pub use cid::CONNECTION_IDS_MAX;
 pub use congestion::CongestionControl;
-pub use connection::{AddressToken, Connection, Limits, PeerClose, ServerAddress, Transmission};
+pub use connection::{AddressToken, Connection, Limits, PeerClose, ServerAddress, Traffic, Transmission};
 pub use crypto::CRYPTO_BUFFER_BYTES_MAX;
+#[cfg(all(
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub(crate) use endpoint::CID_BYTES as LISTENER_CID_BYTES;
 pub use endpoint::{
     ENDPOINT_WORKERS_MAX, Endpoint, EndpointKeys, EndpointLimits, Handle, REDEEMED_BYTES_DEFAULT, Route,
 };

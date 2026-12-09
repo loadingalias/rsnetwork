@@ -14,8 +14,10 @@ ALPN `h2`, and TLS streams.
 
 [Stream over HTTP/1.1 on Tokio](tokio-example.md) is a complete program on a runtime of two
 threads, over TLS: a trust failure, partial I/O, backpressure, a cancel, a deadline, and the close
-of the server. To move the datagrams of a QUIC connection through a UDP socket on Tokio
-(`rsnetwork_tokio::udp::Udp`), see [move QUIC datagrams through a UDP socket](quic-datagrams.md).
+of the server. To run a protocol of your own over QUIC on Tokio (`rsnetwork_tokio::quic`), see
+[run a protocol over QUIC](quic.md). To move the datagrams of one QUIC connection through a UDP
+socket from your own loop (`rsnetwork_tokio::udp::Udp`), see
+[move QUIC datagrams through a UDP socket](quic-datagrams.md).
 
 ## Prerequisites
 

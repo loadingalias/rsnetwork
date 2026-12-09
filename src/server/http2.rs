@@ -13,12 +13,13 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
 use super::{Delivery, EmptyBody, Http, Limits, Protocol, Response};
+use crate::body::Inflow;
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Inflow, Outflow, Session, Step};
+use crate::h2::session::{Breach, Outflow, Session, Step};
 use crate::hpack::FieldLine;
 use crate::link::Link;
 use crate::message::{RequestHead, Stream};

@@ -29,7 +29,13 @@ impl Connection {
                 break;
             }
             let ecn = datagrams.ecn;
-            let suffix = datagrams.next_datagram().and_then(endpoint::reset_suffix).copied();
+            let datagram = datagrams.next_datagram();
+            if let Some(bytes) = datagram {
+                let traffic = &mut self.traffic;
+                traffic.received_datagrams = traffic.received_datagrams.saturating_add(1);
+                traffic.received_bytes = traffic.received_bytes.saturating_add(bytes.len() as u64);
+            }
+            let suffix = datagram.and_then(endpoint::reset_suffix).copied();
             let Some(next) = datagrams.next_packet() else {
                 break;
             };
@@ -179,6 +185,7 @@ impl Connection {
         let probe = self.paths.probe.as_ref();
         Ok([
             self.idle_deadline()?,
+            self.keep_alive_at()?,
             handshake,
             validation,
             probe.map(|probe| probe.next),
@@ -283,6 +290,12 @@ impl Connection {
         }
         if reached(self.idle_deadline()?, now)? {
             return Err(IDLE);
+        }
+        if reached(self.keep_alive_at()?, now)?
+            && let Some((_, pinged)) = &mut self.keep_alive
+        {
+            *pinged = now;
+            self.ping = true;
         }
         if !self.confirmed && reached(self.handshake_deadline, now)? {
             return Err(HANDSHAKE_LATE);
@@ -833,6 +846,7 @@ impl Connection {
                         reset: Some(reset_token),
                     };
                     let active = self.paths.active.remote_cid;
+                    let had_spare = self.spare().is_some();
                     let kept = self
                         .ids
                         .receive(id, retire_prior_to, active)
@@ -849,7 +863,8 @@ impl Connection {
                     {
                         validation.fallback.remote_cid = cid;
                     }
-                    Ok(None)
+                    let movable = !server && self.confirmed && !had_spare && self.spare().is_some();
+                    Ok(movable.then_some(Event::SpareId))
                 }
                 Frame::RetireConnectionId { sequence } => {
                     if self.local_cid.as_bytes().is_empty() {

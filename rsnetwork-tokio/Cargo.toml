@@ -17,8 +17,12 @@ rsnetwork = { path = "..", version = "0.1.0-alpha.1", features = ["tcp", "os-res
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
 # The receive into the uninitialized room of a region, on the socket that Tokio registered.
 socket2 = "0.6.5"
+# The read and write traits of `futures-io` on the QUIC streams (the `futures-io` feature), so that
+# async code that does not use Tokio can use them. It has no dependency of its own.
+futures-io = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 
 [features]
+futures-io = ["dep:futures-io"]
 http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]
 

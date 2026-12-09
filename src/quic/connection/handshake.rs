@@ -265,12 +265,15 @@ impl Connection {
             (local, remote) => local.or(remote),
         };
         self.read = Level::Data;
-        // The connection ID of a preferred address is the second ID of its server.
+        // The connection ID of a preferred address is the second ID of its server. This end
+        // issues as many IDs as both limits allow.
+        self.ids.peer_limit(parameters.connection_ids_active_max);
         if !self.local_cid.as_bytes().is_empty()
             && (self.issuer.is_some() || parameters.stateless_reset_token.is_some())
-            && self.ids.has_room()
         {
-            self.issue_id()?;
+            while self.ids.has_room() {
+                self.issue_id()?;
+            }
         }
         if sender == Sender::Client {
             self.handshake_done = true;

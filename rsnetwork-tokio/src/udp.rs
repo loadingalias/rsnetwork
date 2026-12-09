@@ -1,10 +1,18 @@
 //! QUIC datagrams on the application's Tokio runtime.
 
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
+use std::sync::{Arc, Mutex};
 use std::{io, net::UdpSocket};
 
+use rsnetwork::bind::quic::Socket;
 use rsnetwork::host::udp;
 pub use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received, Report};
+use rsnetwork::time::{Deadline, Instant};
 use tokio::io::{Interest, unix::AsyncFd};
+use tokio::time::Sleep;
+
+use crate::Clock;
 
 /// A UDP socket registered with Tokio. Each operation uses the caller-driven datagram path.
 #[derive(Debug)]
@@ -43,5 +51,53 @@ impl Udp {
         self.socket
             .async_io_mut(Interest::READABLE, |socket| socket.recv(buffer))
             .await
+    }
+}
+
+/// The socket of a QUIC endpoint of the binding: [`crate::quic::Endpoint`] drives it.
+impl Socket for Udp {
+    type Shared<X> = Arc<Mutex<X>>;
+    type Timer = Option<Sleep>;
+
+    fn share<X>(value: X) -> Arc<Mutex<X>> {
+        Arc::new(Mutex::new(value))
+    }
+
+    fn with<X, R>(shared: &Arc<Mutex<X>>, f: impl FnOnce(&mut X) -> R) -> R {
+        crate::with(shared, f)
+    }
+
+    fn udp(&self) -> &udp::Udp {
+        self.socket.get_ref()
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<Arrival>> {
+        loop {
+            let mut ready = ready!(self.socket.poll_read_ready_mut(cx))?;
+            if let Ok(received) = ready.try_io(|socket| socket.get_mut().recv(buffer)) {
+                return Poll::Ready(received);
+            }
+        }
+    }
+
+    fn poll_send(&mut self, cx: &mut Context<'_>, batch: &mut Batch<'_>) -> Poll<io::Result<usize>> {
+        loop {
+            let mut ready = ready!(self.socket.poll_write_ready_mut(cx))?;
+            if let Ok(sent) = ready.try_io(|socket| socket.get_mut().send(batch)) {
+                return Poll::Ready(sent);
+            }
+        }
+    }
+
+    fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Option<Sleep>>) -> bool {
+        Clock.expired(cx, deadline, timer)
+    }
+
+    fn proceed(cx: &mut Context<'_>) -> Poll<()> {
+        crate::proceed(cx)
+    }
+
+    fn now() -> Instant {
+        Clock.now()
     }
 }

@@ -619,7 +619,8 @@ impl Connection {
             | quic::Event::Sent { .. }
             | quic::Event::Openable(_)
             | quic::Event::SideProbe(_)
-            | quic::Event::Unreliable(_) => None,
+            | quic::Event::Unreliable(_)
+            | quic::Event::SpareId => None,
         };
         Ok(event.map_or(Step::Again, Step::Event))
     }

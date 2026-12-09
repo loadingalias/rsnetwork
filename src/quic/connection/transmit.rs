@@ -67,11 +67,23 @@ impl Connection {
         if self.ending.is_none() {
             self.fit();
             match self.build(out, segments, send) {
-                Ok(sent) => return Ok(sent),
+                Ok(sent) => return Ok(self.counted(sent)),
                 Err(failure) => self.fail(failure, now),
             }
         }
-        Ok(self.closing(out, send))
+        let sent = self.closing(out, send);
+        Ok(self.counted(sent))
+    }
+
+    /// Counts the datagrams of `sent` in the traffic of the connection.
+    fn counted(&mut self, sent: Option<Transmission>) -> Option<Transmission> {
+        if let Some(sent) = sent {
+            let traffic = &mut self.traffic;
+            let datagrams = sent.len.div_ceil(sent.segment_bytes) as u64;
+            traffic.sent_datagrams = traffic.sent_datagrams.saturating_add(datagrams);
+            traffic.sent_bytes = traffic.sent_bytes.saturating_add(sent.len as u64);
+        }
+        sent
     }
 
     /// Builds the next batch of a live connection, of at most `segments` datagrams. A datagram for

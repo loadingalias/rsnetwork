@@ -28,6 +28,9 @@
 use core::fmt;
 
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
+use rstypes::capacity::{Budget, Permit};
+
+use crate::drive::{Error, Kind};
 
 use crate::message::Fields;
 
@@ -164,8 +167,15 @@ impl Consumer {
 
     /// Copies the waiting bytes into the free capacity of `region`, as many as fit.
     pub fn read_into<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Read<'_> {
+        self.read_with(|bytes| region.fill_from(bytes))
+    }
+
+    /// Copies the waiting bytes with `fill`, which gives how many it took, as
+    /// [`read_into`](Self::read_into) does: also for a reader that has a slice, such as the read
+    /// traits of a runtime.
+    pub(crate) fn read_with(&mut self, fill: impl FnOnce(&[u8]) -> usize) -> Read<'_> {
         if let Some(waiting) = &self.waiting {
-            let copied = region.fill_from(waiting.bytes());
+            let copied = fill(waiting.bytes());
             if copied == 0 {
                 return Read::Full;
             }
@@ -285,4 +295,163 @@ impl fmt::Debug for Body {
             .field("replayable", &self.replayable())
             .finish()
     }
+}
+
+/// The most received parts that one stream keeps as views of their received regions. A part
+/// after them is copied into one charged buffer of the stream. Thus a peer that sends many small
+/// parts makes the stream hold no more than its receive window, and a slow reader keeps at most
+/// this many received regions of its connection.
+const VIEWS: usize = 4;
+
+/// The received body of one stream of a multiplexed connection, HTTP/2 or QUIC: views of the
+/// received regions in their order, then the bytes that the views had no place for, and the
+/// consumer that gives them to the application.
+///
+/// The credit of a byte goes back to the peer when the application read it, through the
+/// consumer, so the peer sends at most the receive window ahead of the application.
+#[derive(Debug, Default)]
+pub(crate) struct Inflow {
+    consumer: Consumer,
+    views: [Option<Lease>; VIEWS],
+    /// The first view, in the ring of `views`, and the number of views.
+    first: usize,
+    count: usize,
+    /// The bytes after the views, and the charge of their capacity.
+    spill: Option<(Vec<u8>, Permit)>,
+    /// The outcome that comes after the bytes that wait.
+    outcome: Option<Outcome>,
+    /// The bytes that the peer sent.
+    received: u64,
+    /// The bytes that the stream discarded, with no read: their credit goes back at once.
+    discarded: u64,
+    /// The bytes whose credit went back to the peer.
+    credited: u64,
+}
+
+impl Inflow {
+    /// Takes `data`, the next bytes of the body. Refuses with [`Kind::Overload`] when the budget
+    /// cannot pay for the copy of a part that has no view: reset the stream.
+    pub(crate) fn data(&mut self, data: Lease, budget: &Budget) -> Result<(), Error> {
+        let len = data.initialized();
+        if len == 0 {
+            return Ok(());
+        }
+        if self.spill.is_none() && self.count < VIEWS {
+            self.views[(self.first + self.count) % VIEWS] = Some(data);
+            self.count += 1;
+        } else {
+            let (mut bytes, charge) = match self.spill.take() {
+                Some((bytes, charge)) => (bytes, Some(charge)),
+                None => (Vec::new(), None),
+            };
+            let need = bytes.len().saturating_add(len);
+            let charge = match charge {
+                Some(charge) if need <= bytes.capacity() => charge,
+                _ => {
+                    let capacity = need.max(bytes.capacity().saturating_mul(2));
+                    let more = crate::message::lease_charge(capacity, budget).ok_or_else(overload)?;
+                    bytes
+                        .try_reserve_exact(capacity - bytes.len())
+                        .map_err(|_| overload())?;
+                    more
+                }
+            };
+            bytes.extend_from_slice(data.bytes());
+            self.spill = Some((bytes, charge));
+        }
+        self.received = self.received.saturating_add(len as u64);
+        self.feed();
+        Ok(())
+    }
+
+    /// Discards `data`, which the stream does not keep because it ends: only its credit counts.
+    pub(crate) fn discard(&mut self, data: Lease) {
+        let len = data.initialized() as u64;
+        self.received = self.received.saturating_add(len);
+        self.discarded = self.discarded.saturating_add(len);
+    }
+
+    /// Whether no part and no end wait for a read.
+    pub(crate) fn waits(&self) -> bool {
+        self.consumer.wants_data() && self.count == 0 && self.spill.is_none() && self.outcome.is_none()
+    }
+
+    /// Takes the end of the body. The first end stays.
+    pub(crate) fn end(&mut self, outcome: Outcome) {
+        self.outcome.get_or_insert(outcome);
+        self.feed();
+    }
+
+    /// Whether the end of the body came, also if bytes still wait for a read.
+    pub(crate) fn ended(&self) -> bool {
+        self.outcome.is_some() || self.consumer.outcome().is_some()
+    }
+
+    /// The consumer, for the reads of the application. Call [`feed`](Self::feed) after each read.
+    pub(crate) fn consumer(&mut self) -> &mut Consumer {
+        &mut self.consumer
+    }
+
+    /// Gives the consumer the next part when it takes one, and the outcome after the last part.
+    pub(crate) fn feed(&mut self) {
+        if !self.consumer.wants_data() {
+            return;
+        }
+        let part = if self.count > 0 {
+            let view = self.views[self.first].take();
+            self.first = (self.first + 1) % VIEWS;
+            self.count -= 1;
+            view
+        } else {
+            self.spill
+                .take()
+                .map(|(bytes, charge)| crate::message::charged(bytes, charge))
+        };
+        match part {
+            Some(part) => {
+                let taken = self.consumer.data(part);
+                assert!(taken.is_ok(), "the consumer wants data");
+            }
+            None => {
+                if let Some(outcome) = self.outcome.take() {
+                    self.consumer.end(outcome);
+                }
+            }
+        }
+    }
+
+    /// The bytes that the peer sent.
+    pub(crate) const fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// The bytes that the application read or the stream discarded since the last call, at most
+    /// `max`: their credit goes back to the peer.
+    pub(crate) fn take_credit(&mut self, max: u64) -> u64 {
+        let consumed = self.consumer.delivered().saturating_add(self.discarded);
+        let due = consumed.saturating_sub(self.credited).min(max);
+        self.credited += due;
+        due
+    }
+
+    /// Gives back the credit `bytes` that the peer did not get, for the next call.
+    pub(crate) fn untake_credit(&mut self, bytes: u64) {
+        self.credited = self.credited.saturating_sub(bytes);
+    }
+
+    /// Drops the bytes that wait, because the stream ends, and gives the credit of each byte that
+    /// the peer did not get back.
+    pub(crate) fn drop_rest(&mut self) -> u64 {
+        self.views = Default::default();
+        self.count = 0;
+        self.spill = None;
+        self.consumer = Consumer::new();
+        let due = self.received.saturating_sub(self.credited);
+        self.credited = self.received;
+        due
+    }
+}
+
+fn overload() -> Error {
+    Error::new(Kind::Overload, "the budget refused the copy of a part of a body")
 }

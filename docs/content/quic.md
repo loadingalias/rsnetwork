@@ -1,0 +1,278 @@
+# Run a protocol over QUIC
+
+The raw QUIC API carries a protocol other than HTTP over one QUIC connection: streams in each
+direction, unreliable datagrams, a close with a code of your protocol, and the evidence of the
+handshake. On Tokio, an `Endpoint` owns one UDP socket and one task that drives each of its
+connections. Each other type is a handle that your tasks share.
+
+rsnetwork is in development and has no release. The API has run evidence on macOS aarch64, with
+the tests of `rsnetwork-tokio/tests/quic.rs`, on the current-thread and the multi-thread runtime of
+Tokio. It has no run evidence on Linux yet.
+
+## Prerequisites
+
+- `rsnetwork-tokio`, and a Tokio runtime with I/O and time on, for example a runtime that
+  `Builder::enable_all` made. Call each constructor in a task of that runtime.
+- A `tls::ServerConfig` and a `tls::ClientConfig`, as on the [TLS page](tls.md#configure-each-end).
+  Put the ALPN name of your protocol in their `protocols`: QUIC needs one (RFC 9001, section 8.1).
+- For a server: `quic::EndpointKeys`, which the workers of one service share, and a listener,
+  `quic::Endpoint`, with its `EndpointLimits` and the `quic::Limits` of each connection.
+- `Pools` for the receive regions. Give slots of 64 KiB: on Linux, one coalesced receive (GRO)
+  fills up to 64 KiB, and the endpoint drops a receive that its slot truncates.
+- A budget for each connection: see [limits](limits.md#quic).
+
+0-RTT is off: a client sends its first stream bytes after the handshake, and a server refuses
+early data.
+
+## Accept connections
+
+`Endpoint::server` takes a bound socket, the listener, and the pools, and starts the driver task.
+`accept` gives each connection after its handshake, and `accept_bi` gives each stream that the
+client opens. This server answers each request with the same bytes:
+
+```rust
+use std::net::UdpSocket;
+use std::sync::Arc;
+
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::{Lease, WriteLoan};
+use rsnetwork::capacity::Budget;
+use rsnetwork::drive::Error;
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::tls::ServerConfig;
+use rsnetwork_tokio::Pools;
+use rsnetwork_tokio::quic::Endpoint;
+
+/// Serves each connection of `socket` in a task of its own.
+async fn serve(socket: UdpSocket, config: &ServerConfig, pools: Pools, budget: &Budget) -> Result<(), Error> {
+    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT)?);
+    let listener = quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), Limits::DEFAULT, budget)?;
+    let endpoint = Endpoint::server(socket, listener, pools)?;
+    loop {
+        let connection = endpoint.accept().await?;
+        tokio::spawn(async move {
+            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                let mut request = WriteLoan::new(Vec::with_capacity(4096));
+                if let Ok(Collect::Complete(_)) = recv.collect(&mut request).await {
+                    let reply = Lease::from(request.into_inner());
+                    let _ = send.write(&reply).await;
+                    let _ = send.finish().await;
+                }
+            }
+        });
+    }
+}
+```
+
+`accept` refuses with `Kind::Cancelled` after the close of the endpoint, so the loop ends then.
+A server endpoint on a wildcard address, for example `0.0.0.0:4433`, replies from the address at
+which each datagram arrived.
+
+## Connect a client
+
+`Endpoint::client` takes a bound socket. `path` gives the path to a server: on a socket of a
+wildcard address, its local address is the one that the host selects for that server. Make the
+client connection of the core on that path, with the clock of the binding, and give it to
+`connect`, which waits until the handshake completes:
+
+```rust
+use core::net::SocketAddr;
+
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::{Lease, WriteLoan};
+use rsnetwork::capacity::Budget;
+use rsnetwork::quic::{self, Limits};
+use rsnetwork::tls::ClientConfig;
+use rsnetwork_tokio::Clock;
+use rsnetwork_tokio::quic::Endpoint;
+
+/// Sends `request` to the server `name` at `server`, and gives its complete reply.
+async fn ask(
+    endpoint: &Endpoint,
+    config: &ClientConfig,
+    (name, server): (&str, SocketAddr),
+    request: Lease,
+    budget: &Budget,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let path = endpoint.path(server)?;
+    let core = quic::Connection::client(config, name, path, Limits::DEFAULT, budget, Clock.now())?;
+    let connection = endpoint.connect(core).await?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    send.write(&request).await?;
+    send.finish().await?;
+    let mut reply = WriteLoan::new(Vec::with_capacity(4096));
+    match recv.collect(&mut reply).await? {
+        Collect::Complete(_) => Ok(reply.into_inner()),
+        other => Err(format!("the reply did not complete: {other:?}").into()),
+    }
+}
+```
+
+One client endpoint can hold many connections. Each of them has connection IDs of one length,
+`Limits::cid_bytes`, because a short header does not carry the length. `connect` refuses with
+`Kind::Misuse` for a path whose local address is not of the socket, and for another length.
+
+## Send and receive on streams
+
+| Call | What it does |
+| --- | --- |
+| `Connection::open_bi`, `open_uni` | Opens a stream. Waits while the stream limit of the peer allows no new one |
+| `Connection::accept_bi`, `accept_uni` | Waits for the next stream that the peer opened, in the order of their IDs |
+| `SendStream::write(&lease)` | Sends a region with no copy. The connection keeps a view of it until the peer acknowledges it |
+| `SendStream::finish` | Ends the stream after its bytes. A second finish changes nothing |
+| `SendStream::reset(code)` | Ends the stream early with a code of your protocol |
+| `SendStream::set_priority` | Gives the stream its send priority (RFC 9218 urgency and incremental) |
+| `SendStream::stopped` | The code of a STOP_SENDING of the peer, or `None` |
+| `RecvStream::next` | Gives the next bytes as a view of their received region, with no copy, or the end |
+| `RecvStream::read_into`, `collect` | Copy the bytes into your region, as the [body calls](body.md) do |
+| `RecvStream::stop(code)` | Ends the receive direction early, with a code of your protocol |
+
+A write waits while 4 regions of its stream did not go out, and while the bytes that the
+connection keeps for a resend fill `Limits::send_bytes_max`. A region larger than that limit
+refuses with `Kind::Misuse`.
+
+The flow control of QUIC is the only credit layer. The peer gets credit back only for the bytes
+that your code reads, so a slow reader holds back its own stream, and at most the window of its
+connection. A stream keeps at most 4 received regions as views for a reader that waits. Later
+bytes are copied into one buffer of the stream, charged to the budget of the connection. So
+give the pools more slots than 4 for each stream that can wait for a reader at one time.
+
+A read gives the end of a stream with its outcome. Only a complete stream is a complete value:
+
+| Outcome | Cause |
+| --- | --- |
+| `Outcome::Complete(None)` | The peer finished the stream |
+| `Outcome::Reset(Some(code))` | The peer reset the stream with `code` |
+| `Outcome::Reset(None)` | The connection ended before the end of the stream |
+| `Outcome::Cancelled` | This end stopped the stream, or its budget refused a copy |
+
+After a STOP_SENDING of the peer, each write refuses with `Kind::Cancelled`, and `stopped` gives
+the code.
+
+A handle that drops ends its part with the code 0. A send half that drops before `finish` or
+`reset` resets its stream, so the peer reads a cut as a reset, never as an end. A receive half
+that drops before the end stops its stream. When the last handle of a connection drops, also each
+half of its streams, the connection closes with the code 0.
+
+## Use the read and write traits
+
+`SendStream` implements `tokio::io::AsyncWrite`, and `RecvStream` implements
+`tokio::io::AsyncRead`. With the `futures-io` feature of `rsnetwork-tokio`, they also implement
+the `AsyncWrite` and `AsyncRead` of `futures-io`, for async code that does not use Tokio.
+
+The traits lend the bytes only for the call, so each one costs a copy:
+
+| Trait call | Cost and rule |
+| --- | --- |
+| `poll_write` | Copies at most 64 KiB of the bytes into a region charged to the budget of the connection. Refuses with `OutOfMemory` when the budget cannot pay |
+| `poll_read` | Copies the received bytes into your buffer |
+| `poll_flush` | Gives `Ok` at once: the connection keeps each written byte until the peer acknowledges it |
+| `poll_shutdown`, `poll_close` | Finishes the stream |
+
+A read gives 0 bytes only after a complete stream. After a reset of the peer, or the end of the
+connection, it refuses with `io::ErrorKind::ConnectionReset`. After this end stopped the stream,
+it refuses with `ConnectionAborted`.
+
+## Send unreliable datagrams
+
+Unreliable datagrams (RFC 9221) go when both ends take them: set `Limits::unreliable_bytes_max`
+at each end. `Connection::send_datagram(&lease)` sends one datagram, with no copy, and no loss
+sends it again. It refuses with `Kind::Unsupported` when the peer takes none, and with
+`Kind::Overload` when the datagram is larger than `datagram_room()` or the send queue is full.
+
+`Connection::read_datagram` waits for the next datagram of the peer. The connection keeps at most
+64 datagrams and `unreliable_bytes_max` bytes for your reads, and the oldest one drops first. At
+most 4 of them are views of their received regions at one time, and the others are copies.
+
+## Close a connection
+
+`Connection::close(code)` ends the connection with a code of your protocol. Each stream ends,
+each later call refuses, and the close frame goes out. `Connection::closed` waits for the end, and
+gives its outcome. `peer_close` tells how the peer closed it:
+
+| End | `closed()` | `peer_close()` |
+| --- | --- | --- |
+| This end called `close` | `Ok(())` | `None` |
+| The peer closed with a code of the application | `Ok(())` | `Some(PeerClose::Application(code))` |
+| The peer closed with a transport error | `Err`, or `Ok(())` for the code `NO_ERROR` | `Some(PeerClose::Transport { code, frame_type })` |
+| The idle timeout came | `Err` of kind `Deadline` | `None` |
+| A stateless reset of the peer | `Err` of kind `Uncertain` | `Some(PeerClose::StatelessReset)` |
+
+After a close, the end that closed sends copies of its close frame for three probe timeouts. Each
+copy is the same datagram. A stateless reset of the peer ends the copies. The last packet that a
+1-RTT key seals is kept for the close, so `Limits::key_packets_max` seals one packet less of data.
+
+## Read the negotiated security evidence
+
+`Connection::negotiated(|negotiated| ...)` gives what the handshake negotiated: the key exchange
+group, for example `Group::X25519_MLKEM768`, the ALPN name, the handshake, and the authentication
+of the peer, for example `Authentication::EcdsaP256` of the certificate of the server. The client
+gives no certificate, so a server reads `peer: None`. The closure runs under the lock of the
+endpoint, so it must not call the endpoint or one of its connections.
+
+`Connection::export` derives keying material from the exporter of the connection: see
+[bind a proof to a TLS or QUIC connection](exporter.md).
+
+Each cryptographic operation of the connection comes from rscrypto through `rscrypto-rustls`:
+packet and header protection through the QUIC interface of rustls, the Retry integrity tag,
+stateless reset tokens, address tokens, and the protection of connection IDs. The transport adds
+no cryptography of its own, and installs no provider for the process.
+
+## Read the statistics
+
+| Call | Counts |
+| --- | --- |
+| `Connection::traffic()` | The datagrams and bytes that the connection sent and received since its start, on each path. The bytes are UDP payloads |
+| `Connection::recovery()` | The delivery state of the current path: the round-trip time, the congestion window, the bytes in flight, the packets lost, the probes, and the ECN state and the counts that the peer reported |
+
+The counters of `recovery()` start again on each new path. After the end of a connection, both
+calls give the values at its end, until the close of the endpoint.
+
+## Keep an idle connection open
+
+`Connection::keep_alive(Some(interval))` sends a PING each time the connection had no activity
+for `interval`, so the idle timeout does not end a connection that waits. Give an interval below
+the idle timeout of each end, with room for a round trip: the timer of the peer restarts only
+when the PING arrives. `keep_alive(None)` stops the PINGs. An interval of zero refuses with
+`Kind::Misuse`.
+
+## Move to a new socket or address
+
+`Endpoint::rebind(socket)` moves a client endpoint to a new socket, for example after a change of
+network. Each connection moves to the local address of the socket, and validates the new path
+before it sends more than three times the bytes that it received there. The old socket closes.
+
+A connection moves only with a spare connection ID of its server, because one ID goes out from
+one local address only (RFC 9000, section 9.5). When a connection has no spare ID, `rebind`
+refuses with `Kind::Overload` and changes nothing. `Connection::spare_id().await` waits until the
+connection has a spare ID again. A connection whose handshake is not confirmed cannot move yet:
+then `rebind` refuses with `Kind::Misuse`, and changes nothing. Each end keeps
+`Limits::connection_ids_max` IDs of the other, 4 by default and 2 to 8, so a client can move again
+before the server replaces the IDs that it retired.
+
+`Connection::migrate(local)` moves one connection to another local address of the socket of its
+endpoint: on a socket of a wildcard address, another address of the host. It gives `false` when
+the server gave no spare ID.
+
+A validation lasts at least 3,072 ms with the default acknowledgement delay of the peer. A
+connection whose new path gives no answer in that time returns to its last validated path, and a
+connection that cannot return ends with `Kind::Deadline`. Above 1,200 bytes,
+`Limits::datagram_bytes_max` starts a search for the datagram size of each path. Each step doubles
+the size, so a large limit takes more probes.
+
+## Close the endpoint
+
+`Endpoint::close(code).await` closes each connection with `code`, stops the accepts and the
+connects, waits for the closing period of each connection, and joins the driver task. It gives
+the outcome of the driver: `Ok`, or the error of the socket. Clones of an endpoint share it. When
+the last clone drops before `close`, the driver task stops at once, and each peer finds out at its
+idle timeout.
+
+## Drive QUIC from your own loop
+
+The endpoint of the binding is the driver of `rsnetwork::bind::quic` on the Tokio socket. A
+runtime binding implements `bind::quic::Socket` for its UDP socket, runs `Driver::run` in one task,
+and gets each call of this page. Without a runtime, drive a `quic::Connection` from your own loop:
+see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
+of one coalesced receive to several connections splits the walk with `Datagrams::split`, and gives
+each datagram to its connection.

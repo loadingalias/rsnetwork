@@ -6,6 +6,7 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Limits, Request};
+use crate::body::Inflow;
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{
     AckError, ActionId, Endpoint, Error, Inbound, Kind, NOT_OPEN, Outbound, Output, Outstanding, Received, Turn,
@@ -15,7 +16,7 @@ use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Inflow, Outflow, Session, Step};
+use crate::h2::session::{Breach, Outflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::hpack::FieldLine;
 use crate::link::{Link, TWO, earliest, heads, queues};

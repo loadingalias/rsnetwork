@@ -185,11 +185,17 @@ impl Pair {
         panic!("a connection sends at most 512 datagrams at once");
     }
 
-    /// Gives `datagram` to `connection`, on the path of the connection.
+    /// Gives `datagram` to `connection`, on the path of the connection. It calls `receive` again
+    /// while it gives an event, as the contract of `receive` says, and drops the events.
     fn give(connection: &mut Connection, datagram: Vec<u8>, now: Instant) -> Progress {
         let len = connection.local_cid().as_bytes().len();
         let mut datagrams = Datagrams::new(Backing::from(datagram), None, len);
-        connection.receive(&mut datagrams, connection.path(), now).1.progress
+        for _ in 0..64 {
+            if let (None, turn) = connection.receive(&mut datagrams, connection.path(), now) {
+                return turn.progress;
+            }
+        }
+        panic!("one datagram gives at most 64 events");
     }
 
     fn deliver(&mut self, datagram: Vec<u8>, now: Instant) -> Progress {

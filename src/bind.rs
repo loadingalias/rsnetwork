@@ -12,7 +12,9 @@
 //!   handles that wait, and the wake rules, are those of [`host::shared`](crate::host::shared).
 //!
 //! Then [`client::Http1`], [`client::Http2`], [`server::Http`], and `tls::Stream` on that socket
-//! have each awaited call. Each call awaits the progress that it needs, so a body read moves its
+//! have each awaited call. QUIC has its own module, `quic`, with the `tls` and `udp` features: a
+//! driver for each UDP socket, which a binding runs in one task, and the handles of its
+//! connections and streams, on the effects of the trait `quic::Socket`. Each call awaits the progress that it needs, so a body read moves its
 //! own bytes. This module holds futures only: no executor, socket, or thread. A call adds no
 //! allocation, boxed future, or clone of its own to those of the binding.
 //!
@@ -32,6 +34,15 @@ use crate::host::{Io, Pools};
 use crate::time::{Deadline, Instant};
 
 pub mod client;
+#[cfg(all(
+    feature = "tls",
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub mod quic;
 pub mod server;
 #[cfg(feature = "tls")]
 pub mod tls;

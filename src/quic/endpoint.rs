@@ -9,6 +9,14 @@ use core::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
+#[cfg(all(
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub(crate) use keys::CID_BYTES;
 use keys::Claim;
 pub use keys::{ENDPOINT_WORKERS_MAX, EndpointKeys, REDEEMED_BYTES_DEFAULT};
 pub(super) use keys::{Proof, Token};
@@ -58,6 +66,20 @@ pub struct Handle {
     generation: u64,
 }
 
+#[cfg(all(
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+impl Handle {
+    /// The slot of the connection: below the largest number of live connections of its listener.
+    pub(crate) fn slot(self) -> usize {
+        usize::from(self.slot)
+    }
+}
+
 /// What the listener did with one UDP datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -104,7 +126,7 @@ struct Registered {
     connection: Box<Connection>,
     /// The route of the first Initial packets, until the handshake is confirmed.
     initial: Option<Key>,
-    ids: [Option<ConnectionId>; 2],
+    ids: [Option<ConnectionId>; super::CONNECTION_IDS_MAX as usize],
     /// The routes of a stateless reset that this connection has in the table. Each one is an
     /// address of the peer that the connection sent to, with the token of the connection ID that
     /// it used there.
@@ -178,9 +200,10 @@ impl Endpoint {
         let stream = config.entropy.stream(b"quic-end");
         let rng = config.config.provider().secure_random;
         let capacity = usize::from(limits.connections_max);
-        // Two issued IDs, one Initial alias, and the reset routes of each connection.
+        // The issued IDs, one Initial alias, and the reset routes of each connection.
+        let ids = usize::from(connection_limits.connection_ids_max);
         let routes = Table::new(
-            (3 + RESET_ROUTES) * capacity,
+            (ids + 1 + RESET_ROUTES) * capacity,
             |b| tls::scoped(stream.as_ref(), || rng.fill(b)),
             budget,
         )?;
@@ -413,6 +436,18 @@ impl Endpoint {
             self.handshakes -= 1;
         }
         Some(result)
+    }
+
+    /// The largest number of live connections, and the budget of the listener.
+    #[cfg(all(
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn capacity(&self) -> (usize, &Budget) {
+        (usize::from(self.limits.connections_max), &self.budget)
     }
 
     /// Drops the connection, its routes, and its admission slot. A stale handle returns false.

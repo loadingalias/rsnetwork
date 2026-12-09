@@ -296,12 +296,16 @@ pub struct Datagrams {
     /// The size of each datagram of the region, or `None` for one datagram.
     segment: Option<NonZeroUsize>,
     short_dcid_len: usize,
+    /// The walk stops at the end of each datagram, for a host that routes each datagram.
+    split: bool,
+    /// A split walk is at the end of a datagram: the host starts the next one.
+    held: bool,
 }
 
 impl Datagrams {
     /// The next whole UDP payload before any packet in it has been opened.
     pub(super) fn next_datagram(&self) -> Option<&[u8]> {
-        if self.datagram != 0 {
+        if self.datagram != 0 || self.held {
             return None;
         }
         let rest = self.rest.as_ref()?.bytes();
@@ -320,7 +324,37 @@ impl Datagrams {
             datagram_bytes: 0,
             segment,
             short_dcid_len,
+            split: false,
+            held: false,
         }
+    }
+
+    /// Splits the walk at each datagram, for a host whose region holds the datagrams of several
+    /// connections, for example a coalesced receive (GRO) on a socket that a listener shares.
+    /// Then [`next_packet`](Self::next_packet) gives `None` at the end of each datagram, until
+    /// [`datagram`](Self::datagram) starts the next one. Route each datagram with its bytes, and
+    /// give the walk to its connection.
+    pub fn split(mut self) -> Self {
+        self.split = true;
+        self.held = true;
+        self
+    }
+
+    /// Starts the next datagram of a split walk, and gives its bytes, still protected, or `None`
+    /// at the end of the region. Each packet of the datagram before it that no connection took
+    /// drops.
+    pub fn datagram(&mut self) -> Option<&[u8]> {
+        if !self.held {
+            // The datagram before this one went to no connection, or a part of it is left.
+            if self.datagram == 0 {
+                self.datagram = self.next_datagram().map_or(0, <[u8]>::len);
+            }
+            if self.datagram != 0 {
+                drop(self.take(self.datagram));
+            }
+        }
+        self.held = false;
+        self.next_datagram()
     }
 
     /// Uses the ECN codepoint reported by the host for this receive region.
@@ -332,6 +366,9 @@ impl Datagrams {
     /// Gives the next packet, still protected, or `None` at the end of the region. A header that
     /// is not valid discards the rest of its datagram, and gives [`Malformed`].
     pub fn next_packet(&mut self) -> Option<Result<Protected<'_>, Malformed>> {
+        if self.held {
+            return None;
+        }
         let rest = self.rest.as_ref()?;
         if rest.initialized() == 0 {
             self.rest = None;
@@ -361,6 +398,7 @@ impl Datagrams {
             .expect("a packet is in the initialized bytes of the region");
         self.rest = Some(rest);
         self.datagram -= len;
+        self.held = self.split && self.datagram == 0;
         taken
     }
 

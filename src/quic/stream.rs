@@ -172,6 +172,10 @@ pub enum Event {
     Openable(Direction),
     /// An unreliable datagram of the peer (RFC 9221): a view of the region that it arrived in.
     Unreliable(Lease),
+    /// A client had no spare connection ID of the server after its handshake was confirmed, and
+    /// one arrived. Thus [`Connection::migrate`](super::Connection::migrate), which gave false,
+    /// can move the client now.
+    SpareId,
 }
 
 impl fmt::Debug for Event {
@@ -205,6 +209,7 @@ impl fmt::Debug for Event {
                 .finish(),
             Self::Openable(direction) => f.debug_tuple("Openable").field(direction).finish(),
             Self::Unreliable(data) => f.debug_tuple("Unreliable").field(&data.initialized()).finish(),
+            Self::SpareId => f.write_str("SpareId"),
         }
     }
 }

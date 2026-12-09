@@ -10,6 +10,10 @@
 //! - [`server::Server`] accepts connections, drives each one in a task of its own, and runs the
 //!   handler once for each request: on HTTP/2 in a task for each stream. Its close stops the
 //!   accepts, drains each connection, and joins each task.
+//! - `quic::Endpoint` owns one UDP socket and one task, which drives each QUIC connection of the
+//!   socket and joins at its close. Its connections and streams are handles that tasks share, and
+//!   the streams implement the read and write traits of Tokio, also of `futures-io` with that
+//!   feature. The module is on Linux (x86_64 and aarch64) and macOS (aarch64).
 //! - [`Pools`] give the receive regions of each connection, and the regions that TLS seals its
 //!   records into: one pool for each thread, which the connections that the thread drives share.
 //! - [`Blocking`] admits blocking jobs, for example host lookups, under a bound, before they go to
@@ -114,6 +118,11 @@
 
 mod blocking;
 pub mod client;
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub mod quic;
 pub mod server;
 mod socket;
 mod stream;
@@ -124,10 +133,13 @@ pub mod tls;
 ))]
 pub mod udp;
 
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use core::time::Duration;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use tokio::time::Sleep;
 
 pub use blocking::Blocking;
 pub use rsnetwork::host::Pools;
@@ -168,6 +180,18 @@ impl Clock {
         Deadline::at(Instant::new(self.domain(), now.as_nanos().saturating_add(nanos)))
     }
 
+    /// Whether `deadline` came: else `cx` wakes at it, through `timer`, which keeps its sleep
+    /// while the deadline stays.
+    fn expired(self, cx: &mut Context<'_>, deadline: Deadline, mut timer: Pin<&mut Option<Sleep>>) -> bool {
+        let at = self.tokio(deadline);
+        match timer.as_mut().as_pin_mut() {
+            Some(sleep) if sleep.deadline() == at => {}
+            Some(sleep) => sleep.reset(at),
+            None => timer.set(Some(tokio::time::sleep_until(at))),
+        }
+        timer.as_pin_mut().is_some_and(|sleep| sleep.poll(cx).is_ready())
+    }
+
     /// The Tokio time of `deadline`. A deadline after the end of the Tokio time gives a time that
     /// no deadline of the process reaches: about thirty years after the start, as Tokio itself
     /// uses for a timer with no end.
@@ -180,6 +204,18 @@ impl Clock {
             .or_else(|| start.checked_add(THIRTY_YEARS))
             .unwrap_or(start)
     }
+}
+
+/// Takes one unit of the cooperative budget of the task of `cx`, for a turn that does not wait.
+fn proceed(cx: &mut Context<'_>) -> Poll<()> {
+    tokio::task::coop::poll_proceed(cx).map(|progress| progress.made_progress())
+}
+
+/// Calls `f` with the value of `shared` under its lock.
+fn with<X, R>(shared: &Mutex<X>, f: impl FnOnce(&mut X) -> R) -> R {
+    // A panic is a defect. The other handles go on from the state that it left, as the next call
+    // of one handle would.
+    f(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// The start of each [`Clock`] of the process.
