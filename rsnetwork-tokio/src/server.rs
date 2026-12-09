@@ -147,7 +147,12 @@ pub struct Report {
 pub struct Server {
     task: Option<JoinHandle<Report>>,
     close: watch::Sender<Option<Deadline>>,
-    /// The HTTP/3 endpoint that each response over TCP advertises.
+    /// The HTTP/3 endpoint that each response over TCP advertises. Where QUIC has no binding, the
+    /// sender drops at once, so no response advertises.
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     advert: Arc<watch::Sender<Option<AltSvc>>>,
     /// The accept task of HTTP/3, and its endpoint, which the close of the server closes.
     #[cfg(any(
@@ -187,6 +192,10 @@ impl Server {
         Self {
             task: Some(task),
             close,
+            #[cfg(any(
+                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
             advert,
             #[cfg(any(
                 all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -207,30 +216,42 @@ impl Server {
         // The handle stays in the server until the join, so a drop of this future aborts the task.
         let joined = task.await;
         self.task = None;
-        let mut report = match joined {
+        let report = match joined {
             Ok(report) => report,
             Err(error) => panic::resume_unwind(error.into_panic()),
         };
-        #[cfg(any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        if let Some((task, endpoint)) = &mut self.http3 {
-            let quic = match task.await {
-                Ok(report) => report,
-                Err(error) => panic::resume_unwind(error.into_panic()),
-            };
-            // Each connection drained: the close ends the driver of the endpoint.
-            let _closed = endpoint.close(rsnetwork::h3::Code::NoError as u64).await;
-            self.http3 = None;
-            report = Report {
-                accepted: report.accepted.saturating_add(quic.accepted),
-                refused: report.refused.saturating_add(quic.refused),
-                failed: report.failed.saturating_add(quic.failed),
-                aborted: report.aborted.saturating_add(quic.aborted),
-            };
+        cfg_select! {
+            any(
+                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "macos", target_arch = "aarch64")
+            ) => self.close_http3(report).await,
+            _ => report,
         }
-        report
+    }
+
+    /// Joins the HTTP/3 accept task of the close, closes its endpoint after each connection
+    /// drained, and adds its counts to `report`.
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    async fn close_http3(&mut self, report: Report) -> Report {
+        let Some((task, endpoint)) = &mut self.http3 else {
+            return report;
+        };
+        let quic = match task.await {
+            Ok(report) => report,
+            Err(error) => panic::resume_unwind(error.into_panic()),
+        };
+        // Each connection drained: the close ends the driver of the endpoint.
+        let _closed = endpoint.close(rsnetwork::h3::Code::NoError as u64).await;
+        self.http3 = None;
+        Report {
+            accepted: report.accepted.saturating_add(quic.accepted),
+            refused: report.refused.saturating_add(quic.refused),
+            failed: report.failed.saturating_add(quic.failed),
+            aborted: report.aborted.saturating_add(quic.aborted),
+        }
     }
 
     /// Serves HTTP/3 on `endpoint`, an endpoint that [`Endpoint::http3_server`] made, with
