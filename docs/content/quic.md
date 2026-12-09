@@ -5,9 +5,9 @@ direction, unreliable datagrams, a close with a code of your protocol, and the e
 handshake. On Tokio, an `Endpoint` owns one UDP socket and one task that drives each of its
 connections. Each other type is a handle that your tasks share.
 
-rsnetwork is in development and has no release. The API has run evidence on macOS aarch64, with
-the tests of `rsnetwork-tokio/tests/quic.rs`, on the current-thread and the multi-thread runtime of
-Tokio. It has no run evidence on Linux yet.
+rsnetwork is in development and has no release. The API has run evidence on macOS aarch64 and on
+Linux x86_64 (glibc and musl), with the tests of `rsnetwork-tokio/tests/quic.rs`, on the
+current-thread and the multi-thread runtime of Tokio. Linux aarch64 has no run evidence yet.
 
 ## Prerequisites
 
