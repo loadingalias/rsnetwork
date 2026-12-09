@@ -4,13 +4,16 @@ use core::alloc::Layout;
 use core::num::NonZeroU32;
 use std::collections::VecDeque;
 
-use super::connection::{Code, Connection, Error, Limits, MethodKind, Phase, ROOM, Scratch, copy, empty, misuse};
+use super::connection::{
+    Code, Connection, Error, Limits, MethodKind, Phase, ROOM, Scratch, copy, empty, misuse, send_priority,
+};
 use super::frame::{Header, Kind};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::drive::{Error as HostError, Kind as HostKind, storage};
 use crate::h2::message;
 use crate::message::{charged, region};
+use crate::priority::Priority;
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
 use crate::varint;
@@ -21,10 +24,7 @@ pub(super) const DECODER: usize = 2;
 const PREFIX_ROOM: usize = HEADER + 22;
 /// The room of the header of a frame: its type and its length, two variable-length integers.
 const HEADER: usize = 16;
-pub(super) const REQUEST_PRIORITY: quic::Priority = quic::Priority {
-    urgency: 3,
-    incremental: false,
-};
+pub(super) const REQUEST_PRIORITY: quic::Priority = send_priority(Priority::DEFAULT);
 
 struct Critical {
     id: Option<StreamId>,
@@ -127,6 +127,12 @@ impl Output {
                 .any(|c| !c.busy && !c.waiting && !c.bytes.loan.filled().is_empty())
     }
     fn check(&self, n: usize) -> Result<(), Error> {
+        // A frame that the whole send limit cannot hold would wait for ever.
+        if n > self.app_max && self.app_max > 0 {
+            return Err(misuse(
+                "the HTTP/3 frame is larger than the send limit of the QUIC connection: write smaller regions",
+            ));
+        }
         if n > self.app_max - self.app_bytes {
             return Err(HostError::new(HostKind::Overload, "the HTTP/3 send byte limit is full").into());
         }
@@ -191,6 +197,42 @@ impl Connection {
         out.fill_from(&header[..n]);
         out.fill_from(payload);
         Ok(())
+    }
+
+    /// Sends the response of request `id` with `priority` (RFC 9218): QUIC orders its stream by it
+    /// from the next packet. A later PRIORITY_UPDATE of the client changes it again: the latest
+    /// signal wins. Only a server sets it.
+    pub fn prioritize(&mut self, q: &mut quic::Connection, id: StreamId, priority: Priority) -> Result<(), Error> {
+        self.live()?;
+        if self.side != Side::Server {
+            return Err(misuse("a client asks for a priority with priority_update"));
+        }
+        let i = self.index(id)?;
+        self.requests[i].prioritized = true;
+        q.set_priority(id, send_priority(priority))?;
+        Ok(())
+    }
+
+    /// Queues a PRIORITY_UPDATE on the control stream that asks the server to send the response
+    /// of request `id` with `priority` (RFC 9218, section 7.2). Refuses with
+    /// [`Kind::Overload`](HostKind::Overload) before the critical streams start and while the
+    /// control stream has no room: drive, and call again.
+    pub fn priority_update(&mut self, id: StreamId, priority: Priority) -> Result<(), Error> {
+        self.live()?;
+        if self.side != Side::Client {
+            return Err(misuse("a server sends no PRIORITY_UPDATE"));
+        }
+        self.index(id)?;
+        if !self.out.started() {
+            return Err(ROOM.into());
+        }
+        let field = priority.field();
+        let value = field.value();
+        let mut payload = [0; 8 + 8];
+        let n = integer(&mut payload, id.get());
+        let end = n + value.len();
+        payload.get_mut(n..end).ok_or(ROOM)?.copy_from_slice(value);
+        self.control_frame(Kind::PRIORITY_UPDATE, &payload[..end])
     }
 
     /// Opens a client request after the critical streams start. A limit or GOAWAY gives `None`.

@@ -163,7 +163,7 @@ The differences from HTTP/1.1 and HTTP/2:
 | Request body limit | A request whose length passes `body_bytes` resets with `H3_EXCESSIVE_LOAD`, and the application does not see it. A body that passes it later ends `Outcome::Malformed`, and its stream resets |
 | Shutdown | `shutdown` sends GOAWAY. A request that the application did not see resets with `H3_REQUEST_REJECTED`, and the client can send it again. After the drain, the server closes QUIC with `H3_NO_ERROR` |
 | End | `release()` gives the end after the server closed QUIC, or after QUIC ended. Keep driving QUIC through its closing period |
-| Priority | `prioritize` of an exchange of any version changes nothing on HTTP/3 |
+| Priority | RFC 9218, as on HTTP/2: the `priority` field, `prioritize`, and PRIORITY_UPDATE. See [multiplexing](multiplexing.md#on-http3) |
 | 103 Early Hints | `informational` gives each head before the final head, as on the [client page](client.md#read-103-early-hints) |
 
 `server::Http3` has no mount call for your own loop. On Tokio, mount an `http` handler or a Tower

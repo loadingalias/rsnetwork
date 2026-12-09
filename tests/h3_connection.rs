@@ -1209,3 +1209,52 @@ fn the_encoder_rests_at_the_rest_delay_after_the_last_request_and_not_before() {
     exchange(&mut n);
     assert_eq!(deadline(&n), None, "a table with room keeps no line");
 }
+
+/// A PRIORITY_UPDATE frame of RFC 9218, section 7.2: of a request stream, or of a push.
+fn priority_update(push: bool, id: u16, value: &[u8]) -> Vec<u8> {
+    // The identifier as a QUIC integer of 1 or 2 bytes.
+    let mut payload = match u8::try_from(id) {
+        Ok(id) if id < 64 => vec![id],
+        _ => (0x4000 | id).to_be_bytes().to_vec(),
+    };
+    payload.extend_from_slice(value);
+    let mut frame = vec![0x80, 0x0f, 0x07, u8::from(push), u8::try_from(payload.len()).unwrap()];
+    frame.extend(payload);
+    frame
+}
+
+/// The wrong implementation that this test catches: an engine that keeps each PRIORITY_UPDATE of
+/// an idle stream in a list of its own, which grows with the frames.
+#[test]
+fn priority_updates_of_idle_streams_take_no_memory_past_the_stream_limit() {
+    // An update for each stream that the limit of 100 permits, a second one for 10 of them, each
+    // part in a turn of its own with no allocation, and then an update for the stream past the
+    // limit. The frames fit one datagram.
+    let mut n = limited_network();
+    let control = n.client.stream(Direction::Unidirectional, b"\x00\x04\x00", false);
+    n.pump().unwrap();
+    let mut frames = Vec::new();
+    for index in (0..100).chain(0..10) {
+        frames.extend(priority_update(false, index * 4, b"u=1"));
+    }
+    frames.extend(priority_update(false, 100 * 4, b"u=1"));
+    batch(&mut n, control, frames);
+    // Each frame takes three turns: its header, its identifier, and its value.
+    limited_turns(&mut n, 331..=331, Code::Id);
+}
+
+#[test]
+fn a_priority_update_of_a_push_or_of_no_request_stream_and_one_at_a_client_end_the_connection() {
+    for frame in [priority_update(true, 0, b"u=1"), priority_update(false, 2, b"u=1")] {
+        let mut n = Network::new(false, true);
+        let mut bytes = b"\x00\x04\x00".to_vec();
+        bytes.extend(frame);
+        n.client.stream(Direction::Unidirectional, bytes.leak(), false);
+        n.closed(false, Code::Id);
+    }
+    let mut n = Network::new(true, false);
+    let mut bytes = b"\x00\x04\x00".to_vec();
+    bytes.extend(priority_update(false, 0, b"u=1"));
+    n.server.stream(Direction::Unidirectional, bytes.leak(), false);
+    n.closed(true, Code::FrameUnexpected);
+}

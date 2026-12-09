@@ -1141,6 +1141,11 @@ impl Streams {
         Ok(())
     }
 
+    /// Whether the stream limit that the peer knows permits stream `id` of the peer.
+    pub(super) fn permitted(&self, id: StreamId) -> bool {
+        id.index() < self.remote[id.direction() as usize].limit
+    }
+
     /// A MAX_STREAMS frame.
     pub(super) fn max_streams_in(&mut self, direction: Direction, max: u64) {
         let local = &mut self.local[direction as usize];

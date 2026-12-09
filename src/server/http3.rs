@@ -15,6 +15,7 @@ use crate::h2::message::{self, CHUNK_WAITS, line};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX};
 use crate::link::earliest;
 use crate::message::{RequestHead, Stream};
+use crate::priority::Priority;
 use crate::quic::{self, StreamId};
 use crate::value::{Field, Method};
 
@@ -369,7 +370,8 @@ impl Http3 {
 
     /// Queues `data` as the next bytes of the response body of `stream`, with no copy. Refuses
     /// with [`Kind::Overload`] while the frame before waits for QUIC, so drive first, and with
-    /// [`Kind::Misuse`] when `data` passes the length of the response.
+    /// [`Kind::Misuse`] when `data` passes the length of the response or the send limit of the QUIC
+    /// connection (`quic::Limits::send_bytes_max`).
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.writable(now)?;
         let len = data.initialized() as u64;
@@ -450,6 +452,17 @@ impl Http3 {
         }
         exchange.cancel = Some(Code::RequestCancelled);
         exchange.end(Outcome::Cancelled, CANCELLED);
+    }
+
+    /// Gives the response of `stream` the priority `priority` (RFC 9218), as
+    /// [`Http::prioritize`](super::Http::prioritize) does: QUIC sends its stream in the order of
+    /// the priority from the next packet, and a later PRIORITY_UPDATE of the client changes it
+    /// again. A stream that ended changes nothing.
+    pub fn prioritize(&mut self, q: &mut quic::Connection, stream: Stream, priority: Priority) {
+        if let Ok(index) = self.given(stream) {
+            // A stream whose response the engine ended has nothing left to send.
+            let _ended = self.h3.prioritize(q, self.exchanges[index].id, priority);
+        }
     }
 
     /// Ends the handler of `stream`. A response that is not finished is cancelled, as

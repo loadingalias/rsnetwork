@@ -26,6 +26,8 @@ use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
 const BODY_BYTES: u64 = 1 << 20;
+/// A response that one congestion window does not hold.
+const LARGE: usize = 256 << 10;
 
 /// An HTTP/3 client and server of the core, and their QUIC connections.
 struct Duo {
@@ -65,6 +67,45 @@ impl Duo {
                 None => server.drive(q, now).unwrap(),
             },
         );
+    }
+
+    /// One flight at `now`: the datagrams that the congestion window of the server lets go reach
+    /// the client.
+    fn flight(&mut self, now: Instant) {
+        for event in driven_at(&mut self.sq, now) {
+            self.server.event(&mut self.sq, event, now).unwrap();
+        }
+        self.server.drive(&mut self.sq, now).unwrap();
+        for datagram in sent_at(&mut self.sq, now) {
+            for event in give_at(&mut self.cq, &datagram, now) {
+                self.client.event(&mut self.cq, event, now).unwrap();
+            }
+        }
+        self.client.drive(&mut self.cq, now).unwrap();
+    }
+
+    /// Queues a response of 256 KiB to each request, in the order of `streams`, with no packet
+    /// sent.
+    fn queue(&mut self, streams: &[Stream], now: Instant) {
+        for &stream in streams {
+            assert!(
+                self.server
+                    .respond(&mut self.sq, stream, &ok(Some(LARGE as u64)), now)
+                    .unwrap()
+            );
+            self.server
+                .write(&mut self.sq, stream, &Lease::from(vec![b'x'; LARGE]), now)
+                .unwrap();
+            self.server.finish(&mut self.sq, stream, now).unwrap();
+        }
+    }
+
+    /// Whether the response head of each stream arrived at the client.
+    fn heads(&mut self, streams: &[Stream], now: Instant) -> Vec<bool> {
+        streams
+            .iter()
+            .map(|&stream| self.client.response(&mut self.cq, stream, now).unwrap().is_some())
+            .collect()
     }
 
     /// Sends `request` at `now`, with the transport between the tries.
@@ -531,4 +572,80 @@ fn each_early_hint_comes_in_order_before_the_final_head() {
             .code(),
         200
     );
+}
+
+/// A request for `target` with the `priority` field `value`.
+fn prioritized(target: &'static [u8], fields: &'static [Field<'static>]) -> Request<'static> {
+    Request { fields, ..get(target) }
+}
+
+/// The wrong implementation that this test catches: an engine that gives each request one QUIC
+/// stream priority, so the responses go in the order of their streams.
+#[test]
+fn responses_go_by_urgency_and_share_the_connection_only_when_incremental() {
+    let low: &'static [Field<'static>] = vec![Field::new(b"priority", b"u=7").unwrap()].leak();
+    let high: &'static [Field<'static>] = vec![Field::new(b"priority", b"u=0").unwrap()].leak();
+    let shared: &'static [Field<'static>] = vec![Field::new(b"priority", b"u=3, i").unwrap()].leak();
+    for (fields, expected) in [
+        // A higher urgency goes first, also when its request came second.
+        ([low, high], [false, true]),
+        // Of one urgency, the responses that are not incremental go in the order of their streams.
+        ([&[][..], &[][..]], [true, false]),
+        // Incremental responses of one urgency share the connection.
+        ([shared, shared], [true, true]),
+    ] {
+        let mut duo = Duo::new();
+        let streams = [
+            duo.send(&prioritized(b"/first", fields[0]), later(), ms(0)),
+            duo.send(&prioritized(b"/second", fields[1]), later(), ms(0)),
+        ];
+        let requests = [duo.request(ms(0)).0, duo.request(ms(0)).0];
+        duo.queue(&requests, ms(0));
+        duo.flight(ms(0));
+        assert_eq!(duo.heads(&streams, ms(0)), expected, "{fields:?}");
+    }
+}
+
+#[test]
+fn a_priority_update_changes_the_order_of_a_waiting_response_also_before_its_stream() {
+    let urgent = rsnetwork::priority::Priority {
+        urgency: rsnetwork::priority::Urgency::HIGHEST,
+        incremental: false,
+    };
+    let low: &'static [Field<'static>] = vec![Field::new(b"priority", b"u=7").unwrap()].leak();
+    // The update reaches the server with its request, after the request before it: the update
+    // comes first in the packet, on the control stream, and wins over the field.
+    let mut duo = Duo::new();
+    let first = duo.send(&get(b"/first"), later(), ms(0));
+    let second = duo.send(&prioritized(b"/second", low), later(), ms(0));
+    assert!(duo.client.prioritize(&mut duo.cq, second, urgent, ms(0)).unwrap());
+    let requests = [duo.request(ms(0)).0, duo.request(ms(0)).0];
+    duo.queue(&requests, ms(0));
+    duo.flight(ms(0));
+    assert_eq!(duo.heads(&[first, second], ms(0)), [false, true]);
+    // The update of a request that the server has.
+    let mut duo = Duo::new();
+    let first = duo.send(&get(b"/first"), later(), ms(0));
+    let second = duo.send(&get(b"/second"), later(), ms(0));
+    let requests = [duo.request(ms(0)).0, duo.request(ms(0)).0];
+    assert!(duo.client.prioritize(&mut duo.cq, second, urgent, ms(0)).unwrap());
+    duo.transport(ms(0));
+    duo.queue(&requests, ms(0));
+    duo.flight(ms(0));
+    assert_eq!(duo.heads(&[first, second], ms(0)), [false, true]);
+}
+
+#[test]
+fn a_reset_of_one_stream_leaves_the_order_of_the_others() {
+    let fields: [&'static [Field<'static>]; 3] =
+        ["u=0", "u=3", "u=7"].map(|value| &*vec![Field::new(b"priority", value.as_bytes()).unwrap()].leak());
+    let mut duo = Duo::new();
+    let streams = fields.map(|fields| duo.send(&prioritized(b"/", fields), later(), ms(0)));
+    let requests = [duo.request(ms(0)).0, duo.request(ms(0)).0, duo.request(ms(0)).0];
+    duo.queue(&requests, ms(0));
+    // The server cancels the most urgent response before it goes.
+    duo.server.cancel(requests[0]);
+    duo.server.close(requests[0]);
+    duo.flight(ms(0));
+    assert_eq!(duo.heads(&streams[1..], ms(0)), [true, false]);
 }

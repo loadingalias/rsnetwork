@@ -78,6 +78,10 @@ impl Kind {
     pub const GOAWAY: Self = Self(7);
     /// The largest push ID the client permits.
     pub const MAX_PUSH_ID: Self = Self(13);
+    /// A new priority of a request stream that the client gives the server (RFC 9218, section 7.2).
+    pub const PRIORITY_UPDATE: Self = Self(0xf0700);
+    /// A new priority of a pushed response (RFC 9218, section 7.2).
+    pub const PRIORITY_UPDATE_PUSH: Self = Self(0xf0701);
 
     /// The frame type for a wire value. RFC 9114 reserves four HTTP/2 frame types.
     pub const fn new(id: u64) -> Option<Self> {
@@ -98,7 +102,9 @@ impl Kind {
             Self::DATA | Self::HEADERS => !stream.control(),
             Self::CANCEL_PUSH | Self::SETTINGS | Self::GOAWAY => stream.control(),
             Self::PUSH_PROMISE => matches!(stream, Stream::Response),
-            Self::MAX_PUSH_ID => matches!(stream, Stream::ClientControl),
+            Self::MAX_PUSH_ID | Self::PRIORITY_UPDATE | Self::PRIORITY_UPDATE_PUSH => {
+                matches!(stream, Stream::ClientControl)
+            }
             _ => true,
         }
     }
@@ -182,16 +188,17 @@ impl core::error::Error for Error {}
 pub enum Part<'a> {
     /// A complete header. Apply the connection's admission limits here.
     Header(Header),
-    /// Body bytes or QPACK field-section bytes. `end` marks the last part of this frame.
+    /// Body bytes, QPACK field-section bytes, or the priority value of a PRIORITY_UPDATE. `end`
+    /// marks the last part of this frame.
     Bytes {
-        /// DATA, HEADERS, or PUSH_PROMISE.
+        /// DATA, HEADERS, PUSH_PROMISE, or PRIORITY_UPDATE.
         kind: Kind,
         /// Bytes borrowed directly from the input region.
         bytes: &'a [u8],
         /// This part ends the frame.
         end: bool,
     },
-    /// One identifier from CANCEL_PUSH, PUSH_PROMISE, GOAWAY, or MAX_PUSH_ID.
+    /// One identifier from CANCEL_PUSH, PUSH_PROMISE, GOAWAY, MAX_PUSH_ID, or PRIORITY_UPDATE.
     Id {
         /// The frame that carries the identifier.
         kind: Kind,
@@ -345,7 +352,7 @@ impl Decoder {
                             }
                             Some(Field::Id)
                         }
-                        Kind::PUSH_PROMISE => {
+                        Kind::PUSH_PROMISE | Kind::PRIORITY_UPDATE | Kind::PRIORITY_UPDATE_PUSH => {
                             if len == 0 {
                                 return Err(Error::Frame);
                             }
@@ -372,7 +379,11 @@ impl Decoder {
                         let left = left - n as u64;
                         self.payload(kind, left, None);
                         return Ok(Some(match kind {
-                            Kind::HEADERS | Kind::PUSH_PROMISE | Kind::DATA => Part::Bytes {
+                            Kind::HEADERS
+                            | Kind::PUSH_PROMISE
+                            | Kind::DATA
+                            | Kind::PRIORITY_UPDATE
+                            | Kind::PRIORITY_UPDATE_PUSH => Part::Bytes {
                                 kind,
                                 bytes,
                                 end: left == 0,
@@ -394,7 +405,11 @@ impl Decoder {
                     };
                     match field {
                         Field::Id => {
-                            if kind != Kind::PUSH_PROMISE && left != 0 {
+                            let value_follows = matches!(
+                                kind,
+                                Kind::PUSH_PROMISE | Kind::PRIORITY_UPDATE | Kind::PRIORITY_UPDATE_PUSH
+                            );
+                            if !value_follows && left != 0 {
                                 return Err(Error::Frame);
                             }
                             if kind == Kind::GOAWAY && self.stream == Stream::ServerControl && value % 4 != 0 {
@@ -419,6 +434,15 @@ impl Decoder {
                     }
                 }
             }
+        }
+    }
+
+    /// The payload bytes of the current frame that did not come yet: 0 after its last part.
+    #[cfg(feature = "tls")]
+    pub(crate) const fn left(&self) -> u64 {
+        match self.state {
+            State::Payload { left, .. } => left,
+            _ => 0,
         }
     }
 

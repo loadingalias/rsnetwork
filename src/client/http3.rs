@@ -8,12 +8,13 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Hints, Informational, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{Error, Kind, NOT_OPEN, misuse, storage};
+use crate::drive::{Error, Kind, NOT_OPEN, misuse, queued, storage};
 use crate::h1;
 use crate::h2::message::{self, CHUNK_WAITS, line};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX};
 use crate::link::earliest;
 use crate::message::{ResponseHead, Stream};
+use crate::priority::Priority;
 use crate::quic::{self, StreamId};
 use crate::value::{Field, Method, Scheme};
 
@@ -288,7 +289,8 @@ impl Http3 {
 
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. Refuses with
     /// [`Kind::Overload`] while the frame before waits for QUIC, so drive first, and with
-    /// [`Kind::Misuse`] when `data` passes the length of the request.
+    /// [`Kind::Misuse`] when `data` passes the length of the request or the send limit of the QUIC
+    /// connection (`quic::Limits::send_bytes_max`).
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         let len = data.initialized() as u64;
         let out = self.body(stream, now)?.1;
@@ -432,6 +434,30 @@ impl Http3 {
     pub fn delivered(&mut self, stream: Stream) -> u64 {
         self.find(stream)
             .map_or(0, |index| self.exchanges[index].inflow.consumer().delivered())
+    }
+
+    /// Asks the server to send the response of `stream` with `priority`, in a PRIORITY_UPDATE
+    /// (RFC 9218, section 7.2), as [`Http2::prioritize`](super::Http2::prioritize) does. Gives
+    /// `false` while the control stream has no room: drive, and call again. A stream whose response
+    /// ended changes nothing.
+    pub fn prioritize(
+        &mut self,
+        q: &mut quic::Connection,
+        stream: Stream,
+        priority: Priority,
+        now: Instant,
+    ) -> Result<bool, Error> {
+        self.live(now)?;
+        let index = self.expire(stream, now)?;
+        let exchange = &self.exchanges[index];
+        if exchange.inflow.ended() || exchange.cancel {
+            return Ok(true);
+        }
+        if queued(self.h3.priority_update(exchange.id, priority).map_err(Error::from))?.is_none() {
+            return Ok(false);
+        }
+        self.pump(q, now)?;
+        Ok(true)
     }
 
     /// Leaves `stream`: the client forgets it. When its exchange did not end, the stream resets at

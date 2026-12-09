@@ -1,4 +1,4 @@
-# Send many HTTP/2 streams on one connection
+# Send many HTTP/2 and HTTP/3 streams on one connection
 
 The HTTP/2 engine, `h2::Connection`, sends the body of each stream from a send slot of that stream.
 In each drive, its send scheduler shares the connection between the streams by their priority
@@ -109,6 +109,30 @@ let fields = [image.field()]; // the field line `priority: u=5, i`
 
 A priority is a hint: RFC 9218 gives no endpoint a guarantee from it. Bound the time of a response
 with its deadline, not with its urgency.
+
+### On HTTP/3
+
+The same signals order the responses of an HTTP/3 connection, through the send scheduler of QUIC.
+A response of urgency `u` sends at QUIC urgency `1 + u`. The control and QPACK streams send at
+urgency 0, so they go before each response.
+
+| Who | Call |
+| --- | --- |
+| A client, with its request | The `priority` field, as on HTTP/2 |
+| A client, later | `client::Http3::prioritize(&mut quic, stream, priority, now)`, `prioritize(priority).await` of a request of the binding, or `h3::Connection::priority_update` on the engine: a PRIORITY_UPDATE on the control stream (RFC 9218, section 7.2) |
+| A server | `server::Http3::prioritize(&mut quic, stream, priority)`, `prioritize(priority)` of an exchange of the binding, or `h3::Connection::prioritize` on the engine |
+
+- The latest signal wins, and a PRIORITY_UPDATE that comes before its request wins over the
+  `priority` field of the request, as on HTTP/2.
+- The engine keeps the update of a stream that did not open, if its identifier is above each
+  request so far, until the stream opens. The stream limit of QUIC bounds these updates, so they
+  take no memory past the place of each stream. An update for a stream past that limit, or for a
+  stream that is not a request stream, ends the connection with `H3_ID_ERROR`. So does the form of
+  a push: rsnetwork promises no push.
+- A value longer than 64 bytes is ignored, as a value that does not parse is. An empty value gives
+  the defaults: urgency 3, not incremental.
+- A client that receives a PRIORITY_UPDATE ends the connection with `H3_FRAME_UNEXPECTED`.
+- HTTP/3 has no `SETTINGS_NO_RFC7540_PRIORITIES`: a client sends its updates to each server.
 
 ## Isolate a slow consumer
 

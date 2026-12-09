@@ -9,6 +9,7 @@ use crate::capacity::{Budget, Permit};
 use crate::drive::{Error as HostError, Kind, storage};
 use crate::h2::message::{self, Discard, Refusal, Section};
 use crate::message::{RequestHead, ResponseHead, Version, charged, region};
+use crate::priority::Priority;
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
 use crate::time::{Deadline, Instant};
@@ -320,6 +321,9 @@ pub(super) struct Request {
     growth: Option<Scratch>,
     suffix_fin: bool,
     held: u64,
+    /// A PRIORITY_UPDATE or the server gave the priority of the stream, so its `priority` field
+    /// does not change it.
+    pub(super) prioritized: bool,
     /// The bytes of the stream that the engine queued for QUIC.
     pub(super) written: u64,
     trailers: Option<Trailers>,
@@ -345,6 +349,7 @@ impl Request {
             growth: None,
             suffix_fin: false,
             held: 0,
+            prioritized: false,
             written: 0,
             trailers: None,
         }
@@ -363,6 +368,30 @@ enum Unblock {
     Scan,
     Decode(StreamId),
 }
+/// The longest priority value of a PRIORITY_UPDATE that the engine reads. A priority of RFC 9218
+/// needs at most 6 bytes, `u=7, i`, so a longer value is ignored, as a value that does not parse
+/// is, and the engine keeps no more of it.
+const PRIORITY_VALUE_MAX: usize = 64;
+
+/// The PRIORITY_UPDATE that the control stream of the client carries now.
+struct Update {
+    /// The request of the frame, after its identifier.
+    id: Option<StreamId>,
+    value: [u8; PRIORITY_VALUE_MAX],
+    len: usize,
+    /// The value is longer than [`PRIORITY_VALUE_MAX`].
+    long: bool,
+}
+
+/// The send priority of a request stream of `priority`: QUIC urgency 1 to 8, so the control and
+/// QPACK streams, at urgency 0, go first.
+pub(super) const fn send_priority(priority: Priority) -> quic::Priority {
+    quic::Priority {
+        urgency: 1 + priority.urgency.get(),
+        incremental: priority.incremental,
+    }
+}
+
 struct Input {
     id: StreamId,
     bytes: Lease,
@@ -395,6 +424,11 @@ pub struct Connection {
     pub(super) local_goaway: Option<u64>,
     pub(super) highest: Option<StreamId>,
     push_credit: Option<u64>,
+    /// The priorities that PRIORITY_UPDATE frames gave requests above the highest one, until they
+    /// open: at most the stream limit of the client.
+    retained: Vec<(StreamId, Priority)>,
+    _retained: Permit,
+    update: Option<Update>,
     unblock: Unblock,
     blocked_used: usize,
     input: Option<Input>,
@@ -448,6 +482,11 @@ impl Connection {
         let (requests, r) = storage(limits.requests, budget).ok_or(ROOM)?;
         let uni_max = usize::try_from(transport.local_limits().streams_uni_max).map_err(|_| ROOM)?;
         let (uni, u) = storage(uni_max, budget).ok_or(ROOM)?;
+        let retained_max = match side {
+            Side::Server => usize::try_from(transport.local_limits().streams_bidi_max).map_err(|_| ROOM)?,
+            Side::Client => 0,
+        };
+        let (retained, retained_charge) = storage(retained_max, budget).ok_or(ROOM)?;
         Ok(Self {
             side,
             limits,
@@ -474,6 +513,9 @@ impl Connection {
             local_goaway: None,
             highest: None,
             push_credit: None,
+            retained,
+            _retained: retained_charge,
+            update: None,
             unblock: Unblock::Idle,
             blocked_used: 0,
             input: None,
@@ -673,8 +715,17 @@ impl Connection {
                     && self.local_goaway.is_none()
                     && self.requests.len() < self.limits.requests =>
             {
-                q.set_priority(id, super::send::REQUEST_PRIORITY)?;
+                // A PRIORITY_UPDATE that came before the stream wins over its `priority` field.
+                let mut update = None;
+                self.retained.retain(|&(retained, priority)| {
+                    if retained == id {
+                        update = Some(priority);
+                    }
+                    retained > id
+                });
+                q.set_priority(id, send_priority(update.unwrap_or(Priority::DEFAULT)))?;
                 self.insert(id, i);
+                self.requests[i].prioritized = update.is_some();
                 self.highest = Some(self.highest.map_or(id, |a| a.max(id)));
                 Ok(Some(i))
             }
@@ -845,6 +896,9 @@ impl Connection {
                 return Err(Code::Decompression.into());
             }
         }
+        if let (Section::Request, false, Ok(head)) = (kind, r.prioritized, &head) {
+            q.set_priority(id, send_priority(head.priority()))?;
+        }
         let result: Result<Option<Event>, Refusal> = (|| {
             let head = head?;
             if kind == Section::Trailers {
@@ -1004,6 +1058,7 @@ impl Connection {
         let end = r.bytes.initialized().min(r.at.saturating_add(self.byte_turn));
         let mut bytes = &r.bytes.bytes()[r.at..end];
         let (mut event, start) = (None, r.at);
+        let mut reprioritized = None;
         match &mut self.uni[i].1 {
             Uni::Type(prefix) => {
                 if let Some(ty) = prefix.read(&mut bytes) {
@@ -1101,6 +1156,59 @@ impl Connection {
                         self.peer_goaway = Some(id);
                         event = Some(Event::GoAway(id));
                     }
+                    Some(Part::Header(h)) if matches!(h.kind, Frame::PRIORITY_UPDATE | Frame::PRIORITY_UPDATE_PUSH) => {
+                        self.update = Some(Update {
+                            id: None,
+                            value: [0; PRIORITY_VALUE_MAX],
+                            len: 0,
+                            long: false,
+                        });
+                    }
+                    // This endpoint promises no push, so no pushed response has a priority.
+                    Some(Part::Id {
+                        kind: Frame::PRIORITY_UPDATE_PUSH,
+                        ..
+                    }) => return Err(Code::Id.into()),
+                    Some(Part::Id {
+                        kind: Frame::PRIORITY_UPDATE,
+                        id,
+                    }) => {
+                        let request = StreamId::new(id).filter(|id| {
+                            id.initiator() == Side::Client
+                                && id.direction() == Direction::Bidirectional
+                                && q.permits(*id)
+                        });
+                        let update = self.update.as_mut().expect("a PRIORITY_UPDATE header came first");
+                        update.id = Some(request.ok_or(Code::Id)?);
+                        // An empty value gives the defaults (RFC 9218, section 4).
+                        if self.control.left() == 0
+                            && let Some(Update { id: Some(id), .. }) = self.update.take()
+                        {
+                            reprioritized = Some((id, Priority::DEFAULT));
+                        }
+                    }
+                    Some(Part::Bytes {
+                        kind: Frame::PRIORITY_UPDATE,
+                        bytes,
+                        end,
+                    }) => {
+                        let update = self.update.as_mut().expect("a PRIORITY_UPDATE header came first");
+                        match update.value.get_mut(update.len..update.len + bytes.len()) {
+                            Some(room) => {
+                                room.copy_from_slice(bytes);
+                                update.len += bytes.len();
+                            }
+                            None => update.long = true,
+                        }
+                        // A value that is long or does not parse is ignored (RFC 9218, section 7).
+                        if end
+                            && let Some(update) = self.update.take()
+                            && let (Some(id), false) = (update.id, update.long)
+                            && let Some(priority) = Priority::parse(&update.value[..update.len])
+                        {
+                            reprioritized = Some((id, priority));
+                        }
+                    }
                     _ => {}
                 }
                 if self.peer.is_none()
@@ -1123,7 +1231,33 @@ impl Connection {
         }
         r.at = end - bytes.len();
         q.release(r.id, (r.at - start) as u64)?;
+        if let Some((id, priority)) = reprioritized {
+            self.reprioritize(q, id, priority)?;
+        }
         Ok(event)
+    }
+
+    /// Gives request `id` the priority of a PRIORITY_UPDATE: at once when it is open, and at its
+    /// open for a request above the highest one. A stream below the highest one that is not open
+    /// ended, so its update changes nothing. The latest signal wins.
+    fn reprioritize(&mut self, q: &mut quic::Connection, id: StreamId, priority: Priority) -> Result<(), Error> {
+        if let Ok(i) = self.at(id) {
+            self.requests[i].prioritized = true;
+            q.set_priority(id, send_priority(priority))?;
+        } else if self.highest.is_none_or(|highest| id > highest) {
+            match self.retained.iter_mut().find(|(retained, _)| *retained == id) {
+                Some(retained) => retained.1 = priority,
+                // The stream limit bounds the requests above the highest one, so each has a place.
+                None => {
+                    assert!(
+                        self.retained.len() < self.retained.capacity(),
+                        "the stream limit bounds the retained priorities"
+                    );
+                    self.retained.push((id, priority));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Releases DATA bytes after their consumer takes them. This restores QUIC flow credit.

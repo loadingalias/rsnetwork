@@ -522,6 +522,16 @@ impl<S: Socket> Exchange<S> {
         });
     }
 
+    /// Gives the response the priority `priority`, as [`server::Http3::prioritize`] does.
+    pub fn prioritize(&mut self, priority: Priority) {
+        let stream = self.stream;
+        // A connection that ended sends nothing more.
+        let _ended = self.connection.http_now(|core, transport, _| {
+            core.server()?.prioritize(transport, stream, priority);
+            Ok(())
+        });
+    }
+
     /// How much of the response the peer acknowledged, or `None` before the response.
     pub fn delivery(&self) -> Option<Delivery> {
         let stream = self.stream;
@@ -807,6 +817,20 @@ impl<S: Socket> Sent<S> {
         self.connection.http(Some(stream), next).await
     }
 
+    /// Asks the server to send the response with `priority`, as [`client::Http3::prioritize`]
+    /// does. It waits while the control stream has no room.
+    pub async fn prioritize(&mut self, priority: Priority) -> Result<(), Error> {
+        let stream = self.stream;
+        let prioritize = |core: &mut Core, transport: &mut quic::Connection, now| {
+            Ok(core
+                .client()?
+                .prioritize(transport, stream, priority, now)?
+                .then_some(()))
+        };
+        // Room on the control stream frees with no change of this stream.
+        self.connection.http(None, prioritize).await
+    }
+
     /// Waits for the response head, as [`client::Http3::response`] says.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
         let stream = self.stream;
@@ -974,12 +998,11 @@ impl<B: Share<Connection = server::Http>, S: Socket> Any<B, S> {
         each!(self, exchange => exchange.cancel());
     }
 
-    /// Gives the response the priority `priority` on HTTP/2. HTTP/1.1 carries one stream at a time,
-    /// and HTTP/3 orders its streams by priority with N409.
+    /// Gives the response the priority `priority` (RFC 9218): on HTTP/2 and HTTP/3, the
+    /// connection sends it in the order of its priority from the next frame. HTTP/1.1 carries one
+    /// stream at a time, so there it changes nothing.
     pub fn prioritize(&mut self, priority: Priority) {
-        if let Self::Stream(exchange) = self {
-            exchange.prioritize(priority);
-        }
+        each!(self, exchange => exchange.prioritize(priority));
     }
 
     /// How much of the response the transport accepted, or on HTTP/3 the peer acknowledged, or

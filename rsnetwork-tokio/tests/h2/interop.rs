@@ -1,8 +1,9 @@
 //! The rsnetwork endpoint of the HTTP/2 interop runs with independent peers (N206). Each peer and
 //! each check are in `run.sh`, next to this file.
 //!
-//! `server <address> <tls-dir>` serves HTTP/2 over TLS 1.3, ALPN `h2` only, with the certificate of
-//! `server.test` in `<tls-dir>` (`server.der` and `server.key.der`). It prints `LISTEN <address>`,
+//! `server <address> <tls-dir>` serves HTTP/2 over TLS 1.3, ALPN `h2`, with the certificate of
+//! `server.test` in `<tls-dir>` (`server.der` and `server.key.der`). Where QUIC has a binding, it
+//! also serves HTTP/3 on the UDP port of the same number, with the same handler (N409). It prints `LISTEN <address>`,
 //! one `TLS` line for the first exchange of each connection, and one line for each exchange:
 //!
 //! - `/`: 16 bytes, for h2spec, which needs at least 5 bytes of DATA. It discards a request body.
@@ -14,8 +15,8 @@
 //!   `PEER-RESET /slow <parts> <kind>` when the peer reset the stream.
 //! - `/shutdown`: `closing`, and then the close of the server: a GOAWAY on each connection, the
 //!   exchanges in flight end, and `REPORT accepted=<n> failed=<n> aborted=<n>`.
-//! - `/urgency/<name>`: 16 MiB in one chunk, after two of these requests arrived, so both bodies
-//!   wait together and only their priorities (RFC 9218) order them (N212).
+//! - `/urgency/<name>`: 16 MiB in parts of 1 MiB, after two of these requests arrived, so both
+//!   bodies wait together and only their priorities (RFC 9218) order them (N212, N409).
 //! - `/1k`: 1024 bytes, a view of one static region, for the small-response probe of N211. It
 //!   discards a request body.
 //! - `/browser` and `/goaway`: the pages of the browser cells. `POST /report` prints `BROWSER <body>`.
@@ -98,8 +99,9 @@ const TLS: tls::Limits = tls::Limits {
     key_records_max: u64::MAX,
     turn: TURN,
 };
-/// The body of each `/urgency` response.
+/// The body of each `/urgency` response, in parts that the send limit of a QUIC connection holds.
 const URGENCY_BYTES: usize = 16 << 20;
+const URGENCY_PART: usize = 1 << 20;
 /// The body of each `/1k` response.
 static KIB: [u8; 1024] = [b'k'; 1024];
 /// The time of each exchange of the client cases.
@@ -174,7 +176,7 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
             key: PrivateKeyDer::try_from(read(directory, "server.key.der")?)?,
         },
         client_roots: None,
-        protocols: &[b"h2"],
+        protocols: &[b"h2", b"h3"],
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
@@ -194,8 +196,10 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         cleartext: Cleartext::Http2,
     };
     let listener = tokio::net::TcpListener::bind(address).await?;
-    line(&format!("LISTEN {}", listener.local_addr()?));
+    let address = listener.local_addr()?;
+    line(&format!("LISTEN {address}"));
     let shutdown = Arc::new(Notify::new());
+    let quic = config.clone();
     let make = move || server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget());
     let both = Arc::new(Barrier::new(2));
     let handler = {
@@ -203,7 +207,24 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         move |exchange: Exchange| handle(exchange, Arc::clone(&shutdown), Arc::clone(&both))
     };
     let connections = NonZeroUsize::new(256).expect("not zero");
-    let server = Server::serve(listener, connections, pools(&budget())?, make, handler);
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(unused_mut, reason = "only a target with QUIC adds HTTP/3")
+    )]
+    let mut server = Server::serve(listener, connections, pools(&budget())?, make, handler.clone());
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    server.serve_http3(http3(&quic, address)?, Duration::from_secs(60), handler);
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    drop((quic, handler));
     shutdown.notified().await;
     let report = server.close(Clock.deadline(Duration::from_secs(10))).await;
     line(&format!(
@@ -211,6 +232,39 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         report.accepted, report.failed, report.aborted
     ));
     Ok(())
+}
+
+/// An HTTP/3 endpoint on the UDP port of `address`, with the TLS configuration `config`.
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn http3(config: &ServerConfig, address: SocketAddr) -> Result<rsnetwork_tokio::quic::Endpoint> {
+    use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
+    use rsnetwork_tokio::quic::{Endpoint, Settings};
+
+    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT)?);
+    let listener = quic::Endpoint::new(
+        config,
+        keys,
+        0,
+        EndpointLimits::default(),
+        quic::Limits::DEFAULT,
+        &budget(),
+    )?;
+    let settings = Settings {
+        limits: rsnetwork::h3::Limits::default(),
+        body_bytes: BODY.body_bytes,
+    };
+    // A coalesced receive on Linux fills up to 64 KiB.
+    let slot = Layout::array::<u8>(64 * 1024).map_err(|_| drive::Error::new(Kind::Misuse, "the slot layout"))?;
+    let pools = Pools::new(&budget(), NonZeroU32::new(16).expect("not zero"), slot);
+    Ok(Endpoint::http3_server(
+        std::net::UdpSocket::bind(address)?,
+        listener,
+        settings,
+        pools,
+    )?)
 }
 
 /// The pattern of the bodies: a byte out of its place shows.
@@ -299,7 +353,10 @@ async fn route(
         b"/urgency/high" | b"/urgency/low" => {
             both.wait().await;
             exchange.respond(&ok(u64::try_from(URGENCY_BYTES).ok())).await?;
-            exchange.write(&Lease::from(vec![b'u'; URGENCY_BYTES])).await?;
+            let part = Lease::from(vec![b'u'; URGENCY_PART]);
+            for _ in 0..URGENCY_BYTES / URGENCY_PART {
+                exchange.write(&part).await?;
+            }
             exchange.finish().await
         }
         b"/browser" => page(&mut exchange, BROWSER).await,

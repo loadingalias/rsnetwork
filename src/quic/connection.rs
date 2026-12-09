@@ -1969,6 +1969,11 @@ impl Connection {
         self.streams.abort(stream, code)
     }
 
+    /// Whether the stream limit that the peer knows permits `stream`, a stream of the peer.
+    pub(crate) fn permits(&self, stream: StreamId) -> bool {
+        self.streams.permitted(stream)
+    }
+
     /// Stops the receive direction of `stream` with `code` while it is open.
     pub(crate) fn stop_open(&mut self, stream: StreamId, code: u64) -> Result<(), Error> {
         self.live()?;
