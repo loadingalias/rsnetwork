@@ -46,6 +46,21 @@ A pending service stays within the server's connection and stream limits.
 The exchange owns the returned body until its final frame. A handler panic on HTTP/2 resets its stream. Other streams can finish.
 Before the response head, the mount accepts a request body that the service still holds, for example in its response body. Thus a client that waits for `100 Continue` sends the body. A body that the service dropped unread stays refused. [100 Continue](server.md#100-continue)
 
+## Run the axum examples
+
+Two examples serve one axum application, unchanged, from `tests/axum_app/mod.rs`: a greeting, an
+echo of the request body, and a parameter of the path, with plain async handlers. A client of the
+binding sends each request, and the example checks each status and each complete body.
+
+| Example | Command | What it shows |
+| --- | --- | --- |
+| Tokio | `cargo run -p rsnetwork-tokio --features tower --example axum` | The router behind a middleware of the application that uses the Tokio timer, on `Server::serve_tower` |
+| rsasync | `cargo run -p rsnetwork-rsasync --features tower --example axum` | The router on the movable server, `movable::Server::serve_tower`, with no Tokio |
+
+`cargo xtask test` runs both examples. The local server of rsasync cannot mount an axum router:
+axum serves only a request body that is `Send`, and a body of the local server stays on its
+worker. A Tower service that takes a body that is not `Send` runs there.
+
 ## Use your own event loop
 
 Enable `tower` on `rsnetwork`. With `default-features = false`, the adapter needs only the shared family types and five ecosystem crates.
@@ -84,6 +99,7 @@ Head conversions have their own allocation costs. [HTTP types and framing](http-
 
 The macOS tests exercise an axum router over caller-driven HTTP/1.1, HTTP/2, and HTTP/3 over QUIC.
 The Tokio socket tests exercise HTTP/1.1 and HTTP/2 with both current-thread and multi-thread runtimes.
+The rsasync movable server runs an axum router unchanged; the local server cannot, because axum needs a `Send` request body.
 The readiness, memory, and terminal-outcome tests also passed on `wasm32-wasip1` under Wasmtime.
 Middleware that calls Tokio timers needs a Tokio runtime with time enabled.
 

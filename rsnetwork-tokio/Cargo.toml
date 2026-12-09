@@ -37,6 +37,12 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 name = "multiplexed"
 test = true
 
+# An unmodified axum application behind the Tower adapter, which `cargo xtask test` runs as a test.
+[[example]]
+name = "axum"
+test = true
+required-features = ["tower"]
+
 # The HTTP/1.1 streaming example, which `cargo xtask test` runs as a test.
 [[example]]
 name = "streaming"

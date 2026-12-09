@@ -23,11 +23,22 @@ http = ["rsnetwork/http"]
 # Mount a Tower service on the local server.
 tower = ["http", "rsnetwork/tower"]
 
+[dev-dependencies]
+# The router of the axum example. Its server and runtime features are off.
+axum.workspace = true
+
 # The endpoint of the HTTP/1.1 interop runs with independent peers (`tests/h1/run.sh` of the
 # repository), in each mode.
 [[example]]
 name = "h1_interop_rsasync"
 path = "tests/h1/interop.rs"
+
+# An unmodified axum application behind the Tower adapter of both modes, which `cargo xtask test`
+# runs as a test.
+[[example]]
+name = "axum"
+test = true
+required-features = ["tower"]
 
 # The streaming example of both modes, which `cargo xtask test` runs as a test.
 [[example]]
