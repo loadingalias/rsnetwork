@@ -66,6 +66,14 @@ const DROP_CODE: u64 = 0;
 const CLOSED: Error = Error::new(Kind::Cancelled, "the QUIC endpoint closed");
 const STOPPED: Error = Error::new(Kind::Cancelled, "the peer stopped the QUIC stream");
 const SENT_END: Error = Error::new(Kind::Misuse, "this end finished or reset the QUIC stream");
+const TOO_LARGE: Error = Error::new(
+    Kind::Misuse,
+    "the region is larger than the send limit of the QUIC connection",
+);
+const COPY: Error = Error::new(
+    Kind::Overload,
+    "the budget refused the copy of a write to a QUIC stream",
+);
 const NOT_CLIENT: Error = Error::new(Kind::Misuse, "only a QUIC client endpoint connects and rebinds");
 const NOT_SERVER: Error = Error::new(Kind::Misuse, "only a QUIC server endpoint accepts");
 const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused the state of a QUIC stream");
@@ -386,21 +394,20 @@ impl Conn {
         Ok(())
     }
 
-    /// The stream `id` of an event, made when the peer opened it. Gives `None` for a stream of
+    /// The place of stream `id` of an event, made when the peer opened it. Gives `None` for a stream of
     /// this end that the application closed, and when the budget refuses the state of the stream.
-    fn arrived(&mut self, id: StreamId, wakes: &mut Vec<Waker>) -> Option<&mut Stream> {
-        let at = match self.at(id) {
-            Ok(at) => at,
-            Err(_) if id.initiator() == self.side => return None,
+    fn arrived(&mut self, id: StreamId, wakes: &mut Vec<Waker>) -> Option<usize> {
+        match self.at(id) {
+            Ok(at) => Some(at),
+            Err(_) if id.initiator() == self.side => None,
             Err(at) => {
                 let stream = Stream::new(id, self.side, &self.budget).ok()?;
                 self.streams.try_reserve(1).ok()?;
                 self.streams.insert(at, stream);
                 self.accepting[id.direction() as usize].wake(wakes);
-                at
+                Some(at)
             }
-        };
-        Some(&mut self.streams[at])
+        }
     }
 
     /// Wakes each call that waits on the connection, because it ended. Each stream whose data did
@@ -429,25 +436,27 @@ impl Conn {
                 self.wake_all(wakes);
             }
             Event::Stream { stream: id, data, end } => {
-                let budget = self.budget.clone();
                 let Some(stream) = self.arrived(id, wakes) else {
                     // The state of the stream has no room: the peer sends no more of it.
                     let _refused = connection.stop(id, DROP_CODE);
                     return;
                 };
-                if let Some(inflow) = &mut stream.inflow {
-                    if inflow.data(data, &budget).is_err() {
-                        let _stopped = connection.stop(id, DROP_CODE);
-                        inflow.drop_rest();
-                        inflow.end(Outcome::Cancelled);
-                    } else if end {
-                        inflow.end(Outcome::Complete(None));
-                    }
-                }
+                let Self { streams, budget, .. } = self;
+                let stream = &mut streams[stream];
                 stream.reader.wake(wakes);
+                let Some(inflow) = &mut stream.inflow else {
+                    return;
+                };
+                // A copy that the budget refuses ends the stream.
+                match inflow.data(data, budget) {
+                    Err(_) => drop(self.stop(id, DROP_CODE, connection)),
+                    Ok(()) if end => inflow.end(Outcome::Complete(None)),
+                    Ok(()) => {}
+                }
             }
             Event::Reset { stream: id, code } => {
-                if let Some(stream) = self.arrived(id, wakes) {
+                if let Some(at) = self.arrived(id, wakes) {
+                    let stream = &mut self.streams[at];
                     if let Some(inflow) = &mut stream.inflow {
                         inflow.end(Outcome::Reset(Some(code)));
                     }
@@ -455,7 +464,8 @@ impl Conn {
                 }
             }
             Event::Stopped { stream: id, code } => {
-                if let Some(stream) = self.arrived(id, wakes) {
+                if let Some(at) = self.arrived(id, wakes) {
+                    let stream = &mut self.streams[at];
                     if let Some(sending @ Sending::Open) = &mut stream.sending {
                         *sending = Sending::Stopped(code);
                     }
@@ -512,6 +522,27 @@ impl Conn {
             self.datagram_bytes += len;
             self.datagrams.push_back(kept);
         }
+    }
+
+    /// Resets the send direction of stream `id` with `code`.
+    fn reset(&mut self, id: StreamId, code: u64, connection: &mut quic::Connection) -> Result<(), Error> {
+        connection.reset(id, code)?;
+        if let Some(stream) = self.stream(id) {
+            stream.sending = Some(Sending::Reset);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Stops the receive direction of stream `id` with `code`: the bytes that wait drop.
+    fn stop(&mut self, id: StreamId, code: u64, connection: &mut quic::Connection) -> Result<(), Error> {
+        connection.stop(id, code)?;
+        if let Some(inflow) = self.stream(id).and_then(|stream| stream.inflow.as_mut()) {
+            inflow.drop_rest();
+            inflow.end(Outcome::Cancelled);
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// Gives the credit of the bytes that the application read on stream `at` back to the peer.
@@ -1431,15 +1462,8 @@ impl<S: Socket> State<S> {
         wakes: &mut Vec<Waker>,
         f: impl FnOnce(&mut Conn, &mut quic::Connection, &mut Vec<Waker>) -> Poll<Result<R, Error>>,
     ) -> Poll<Result<R, Error>> {
-        let mut polled = Poll::Pending;
-        let called = self.call(key, wakes, |conn, connection, wakes| {
-            polled = f(conn, connection, wakes);
-            Ok(())
-        });
-        match called {
-            Ok(()) => polled,
-            Err(error) => Poll::Ready(Err(error)),
-        }
+        self.call(key, wakes, |conn, connection, wakes| Ok(f(conn, connection, wakes)))
+            .unwrap_or_else(|error| Poll::Ready(Err(error)))
     }
 }
 
@@ -1768,8 +1792,16 @@ impl<S: Socket> SendStream<S> {
         self.id
     }
 
-    /// One poll of a send of `data`, or of the end when `data` is `None`.
-    fn poll_send(&self, cx: &Context<'_>, data: Option<&Lease>, end: bool) -> Poll<Result<(), Error>> {
+    /// One poll of a send, with the end of the stream when `end`. When the stream can take a
+    /// region, `region` gives it, charged to `budget` and at most `max` bytes, the send limit of
+    /// the connection. It waits while the stream holds 4 regions that did not go out, and while
+    /// the send limit has no room.
+    fn poll_send(
+        &self,
+        cx: &Context<'_>,
+        end: bool,
+        region: impl FnOnce(&Budget, usize) -> Result<Lease, Error>,
+    ) -> Poll<Result<(), Error>> {
         let id = self.id;
         locked::<S, _>(&self.shared, |state, wakes| {
             state.poll(self.key, wakes, |conn, connection, _| {
@@ -1779,36 +1811,30 @@ impl<S: Socket> SendStream<S> {
                 if let Some(end) = conn.end {
                     return Poll::Ready(Err(ended(end)));
                 }
-                let stream = &mut conn.streams[at];
+                let Conn {
+                    streams, budget, dirty, ..
+                } = conn;
+                let stream = &mut streams[at];
                 match stream.sending {
                     Some(Sending::Open) => {}
                     // A second finish changes nothing.
-                    Some(Sending::Finished) if data.is_none() => return Poll::Ready(Ok(())),
+                    Some(Sending::Finished) if end => return Poll::Ready(Ok(())),
                     Some(Sending::Stopped(_)) => return Poll::Ready(Err(STOPPED)),
                     Some(Sending::Finished | Sending::Reset) | None => return Poll::Ready(Err(SENT_END)),
-                }
-                let len = data.map_or(0, |data| data.initialized());
-                if len == 0 && !end {
-                    return Poll::Ready(Ok(()));
-                }
-                if len as u64 > connection.local_limits().send_bytes_max {
-                    return Poll::Ready(Err(Error::new(
-                        Kind::Misuse,
-                        "the region is larger than the send limit of the QUIC connection",
-                    )));
                 }
                 if stream.queued >= STREAM_REGIONS_MAX {
                     stream.writer.add(cx.waker());
                     return Poll::Pending;
                 }
-                let region = data.cloned().unwrap_or_else(|| Lease::from(&b""[..]));
-                match connection.send(id, region, end) {
+                let max = usize::try_from(connection.local_limits().send_bytes_max).unwrap_or(usize::MAX);
+                let sent = region(budget, max).and_then(|region| connection.send(id, region, end));
+                match sent {
                     Ok(()) => {
                         stream.queued += 1;
                         if end {
                             stream.sending = Some(Sending::Finished);
                         }
-                        conn.dirty = true;
+                        *dirty = true;
                         Poll::Ready(Ok(()))
                     }
                     // An acknowledgement frees room of the send limit.
@@ -1831,13 +1857,17 @@ impl<S: Socket> SendStream<S> {
     /// [`finish`](Self::finish) or [`reset`](Self::reset), and for a region larger than
     /// [`quic::Limits::send_bytes_max`], and with the error of a connection that ended.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        poll_fn(|cx| self.poll_send(cx, Some(data), false)).await
+        let len = data.initialized();
+        if len == 0 {
+            return Ok(());
+        }
+        poll_fn(|cx| self.poll_send(cx, false, |_, max| (len <= max).then(|| data.clone()).ok_or(TOO_LARGE))).await
     }
 
     /// Ends the stream after the bytes before it: the peer reads a complete stream. A second
     /// finish changes nothing. Refuses as [`write`](Self::write) does.
     pub async fn finish(&mut self) -> Result<(), Error> {
-        poll_fn(|cx| self.poll_send(cx, None, true)).await
+        poll_fn(|cx| self.poll_finish(cx)).await
     }
 
     /// Copies the first bytes of `data` into a region charged to the budget of the connection,
@@ -1848,59 +1878,22 @@ impl<S: Socket> SendStream<S> {
     /// Refuses as `write` does, and with [`Kind::Overload`] when the budget cannot pay for the
     /// copy.
     pub fn poll_write(&mut self, cx: &Context<'_>, data: &[u8]) -> Poll<Result<usize, Error>> {
-        if data.is_empty() {
+        let mut len = data.len().min(WRITE_BYTES_MAX);
+        if len == 0 {
             return Poll::Ready(Ok(0));
         }
-        let id = self.id;
-        locked::<S, _>(&self.shared, |state, wakes| {
-            state.poll(self.key, wakes, |conn, connection, _| {
-                let Ok(at) = conn.at(id) else {
-                    return Poll::Ready(Err(SENT_END));
-                };
-                if let Some(end) = conn.end {
-                    return Poll::Ready(Err(ended(end)));
-                }
-                let len = data
-                    .len()
-                    .min(WRITE_BYTES_MAX)
-                    .min(usize::try_from(connection.local_limits().send_bytes_max).unwrap_or(usize::MAX));
-                let budget = conn.budget.clone();
-                let stream = &mut conn.streams[at];
-                match stream.sending {
-                    Some(Sending::Open) => {}
-                    Some(Sending::Stopped(_)) => return Poll::Ready(Err(STOPPED)),
-                    Some(Sending::Finished | Sending::Reset) | None => return Poll::Ready(Err(SENT_END)),
-                }
-                if stream.queued >= STREAM_REGIONS_MAX {
-                    stream.writer.add(cx.waker());
-                    return Poll::Pending;
-                }
-                let Some((mut bytes, charge)) = crate::message::region(len, &budget) else {
-                    return Poll::Ready(Err(Error::new(
-                        Kind::Overload,
-                        "the budget refused the copy of a write to a QUIC stream",
-                    )));
-                };
-                bytes.extend_from_slice(&data[..len]);
-                match connection.send(id, crate::message::charged(bytes, charge), false) {
-                    Ok(()) => {
-                        stream.queued += 1;
-                        conn.dirty = true;
-                        Poll::Ready(Ok(len))
-                    }
-                    Err(error) if error.kind() == Kind::Overload => {
-                        stream.writer.add(cx.waker());
-                        Poll::Pending
-                    }
-                    Err(error) => Poll::Ready(Err(error)),
-                }
-            })
-        })
+        let sent = self.poll_send(cx, false, |budget, max| {
+            len = len.min(max);
+            let (mut bytes, charge) = crate::message::region(len, budget).ok_or(COPY)?;
+            bytes.extend_from_slice(&data[..len]);
+            Ok(crate::message::charged(bytes, charge))
+        });
+        sent.map_ok(|()| len)
     }
 
     /// One poll of [`finish`](Self::finish), for the write traits of a runtime.
     pub fn poll_finish(&mut self, cx: &Context<'_>) -> Poll<Result<(), Error>> {
-        self.poll_send(cx, None, true)
+        self.poll_send(cx, true, |_, _| Ok(Lease::from(&b""[..])))
     }
 
     /// Ends the stream early with the code `code` of the application protocol: the regions that
@@ -1911,14 +1904,7 @@ impl<S: Socket> SendStream<S> {
     pub fn reset(&mut self, code: u64) -> Result<(), Error> {
         let id = self.id;
         locked::<S, _>(&self.shared, |state, wakes| {
-            state.call(self.key, wakes, |conn, connection, _| {
-                connection.reset(id, code)?;
-                if let Some(stream) = conn.stream(id) {
-                    stream.sending = Some(Sending::Reset);
-                }
-                conn.dirty = true;
-                Ok(())
-            })
+            state.call(self.key, wakes, |conn, connection, _| conn.reset(id, code, connection))
         })
     }
 
@@ -2055,15 +2041,7 @@ impl<S: Socket> RecvStream<S> {
     pub fn stop(&mut self, code: u64) -> Result<(), Error> {
         let id = self.id;
         locked::<S, _>(&self.shared, |state, wakes| {
-            state.call(self.key, wakes, |conn, connection, _| {
-                connection.stop(id, code)?;
-                if let Some(inflow) = conn.stream(id).and_then(|stream| stream.inflow.as_mut()) {
-                    inflow.drop_rest();
-                    inflow.end(Outcome::Cancelled);
-                }
-                conn.dirty = true;
-                Ok(())
-            })
+            state.call(self.key, wakes, |conn, connection, _| conn.stop(id, code, connection))
         })
     }
 }
@@ -2126,24 +2104,15 @@ impl<S: Socket> State<S> {
             let Ok(at) = conn.at(id) else {
                 return;
             };
+            let stream = &conn.streams[at];
+            let _ended = match half {
+                Half::Send if stream.sending == Some(Sending::Open) => conn.reset(id, DROP_CODE, connection),
+                Half::Recv if stream.inflow.as_ref().is_some_and(|inflow| !inflow.ended()) => {
+                    conn.stop(id, DROP_CODE, connection)
+                }
+                Half::Send | Half::Recv => Ok(()),
+            };
             let stream = &mut conn.streams[at];
-            match half {
-                Half::Send => {
-                    if stream.sending == Some(Sending::Open) {
-                        let _reset = connection.reset(id, DROP_CODE);
-                        stream.sending = Some(Sending::Reset);
-                    }
-                }
-                Half::Recv => {
-                    if let Some(inflow) = &mut stream.inflow
-                        && !inflow.ended()
-                    {
-                        let _stopped = connection.stop(id, DROP_CODE);
-                        inflow.drop_rest();
-                        inflow.end(Outcome::Cancelled);
-                    }
-                }
-            }
             stream.halves = stream.halves.saturating_sub(1);
             if stream.done() {
                 let _closed = connection.close_stream(id);
