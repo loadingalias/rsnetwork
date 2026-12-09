@@ -72,12 +72,13 @@ jobs:
         shell: bash
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      # The image is the pin for system packages.
+      # The image is the pin for system packages. With zstd, actions/cache
+      # compresses on all cores; without it, it uses one gzip thread.
       - name: System packages
         shell: bash
         run: |
           set -euo pipefail
-          packages=(build-essential ca-certificates curl musl-dev)
+          packages=(build-essential ca-certificates curl musl-dev zstd)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 && exit 0
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
@@ -134,3 +135,9 @@ jobs:
           for seeds in fuzz/seeds/*/; do
             fuzz/target/debug/"$(basename "$seeds")" -runs=0 "$seeds"
           done
+
+      # xtask removes CARGO_INCREMENTAL, so each build writes incremental data, and
+      # no later run reads it. Its removal makes the saved cache smaller.
+      - name: Remove incremental data before the cache save
+        shell: bash
+        run: find target fuzz/target -type d -name incremental -prune -exec rm -rf {} +
