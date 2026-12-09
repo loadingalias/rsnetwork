@@ -1969,6 +1969,12 @@ impl Connection {
         self.streams.abort(stream, code)
     }
 
+    /// Stops the receive direction of `stream` with `code` while it is open.
+    pub(crate) fn stop_open(&mut self, stream: StreamId, code: u64) -> Result<(), Error> {
+        self.live()?;
+        self.streams.stop_open(stream, code)
+    }
+
     /// Queues `data` without a copy. With `end`, the region ends the stream and can be empty.
     /// Each stream accepts up to [`STREAM_REGIONS_MAX`](super::STREAM_REGIONS_MAX) unsent regions.
     /// [`Event::Sent`] permits the next batch. The engine retains each region until the peer

@@ -25,14 +25,15 @@ pub fn write_head<B: BufferMut>(
     fields: &[Field<'_>],
     framing: Framing,
 ) -> Result<(), WriteError> {
-    write_response(out, status, fields, framing, None)
+    write_response(out, status, None, fields, framing, None)
 }
 
-/// Writes a response head as [`write_head`] does, with the field `connection: <option>` after
-/// `fields` when `connection` is `Some`.
+/// Writes a response head as [`write_head`] does, with `first` before `fields`, and the field
+/// `connection: <option>` after them when `connection` is `Some`.
 pub(super) fn write_response<B: BufferMut>(
     out: &mut WriteLoan<B>,
     status: Status,
+    first: Option<Field<'_>>,
     fields: &[Field<'_>],
     framing: Framing,
     connection: Option<&[u8]>,
@@ -45,7 +46,7 @@ pub(super) fn write_response<B: BufferMut>(
     let mut status_digits = [0; 20];
     let status = digits(u64::from(code), 10, &mut status_digits);
     let start = [b"HTTP/1.1 ", status, b" \r\n"];
-    write_message(out, start, None, fields, connection, (!no_body).then_some(framing))
+    write_message(out, start, first, fields, connection, (!no_body).then_some(framing))
 }
 
 /// Writes a request head into the free capacity of `out`, after the bytes that it holds.

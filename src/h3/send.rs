@@ -221,7 +221,7 @@ impl Connection {
     /// Queues request or response fields, an informational response, or trailers in message order.
     /// A refusal leaves the message and QPACK encoder unchanged. A queued frame must advance before the next write.
     pub fn headers(&mut self, id: StreamId, fields: &[FieldLine<'_>], end: bool) -> Result<(), Error> {
-        self.header_lines(id, || fields.iter().copied(), end)
+        self.lines(id, || fields.iter().copied(), end)
     }
 
     /// Queues a mounted handler's response head. Field bytes and sensitivity reach QPACK directly.
@@ -246,10 +246,11 @@ impl Connection {
                 never_indexed: value.is_sensitive(),
             })
         };
-        self.header_lines(id, || core::iter::once(status).chain(fields()), end)
+        self.lines(id, || core::iter::once(status).chain(fields()), end)
     }
 
-    fn header_lines<'a, I: Iterator<Item = FieldLine<'a>>>(
+    /// Queues the field section of `lines` on request `id`, as [`headers`](Self::headers) does.
+    pub(crate) fn lines<'a, I: Iterator<Item = FieldLine<'a>>>(
         &mut self,
         id: StreamId,
         lines: impl Fn() -> I,
@@ -340,6 +341,7 @@ impl Connection {
         let first = charged(bytes, charge)
             .view(start..)
             .expect("the encoded header and fields share a region");
+        let len = first.initialized() as u64;
         self.out.push(Write {
             id,
             first,
@@ -347,6 +349,7 @@ impl Connection {
             fin: end,
         });
         let r = &mut self.requests[i];
+        r.written += len;
         r.queued = true;
         r.method = method;
         r.send = if end { Phase::End } else { next };
@@ -385,6 +388,7 @@ impl Connection {
             second: (len != 0).then(|| data.clone()),
             fin: end,
         });
+        self.requests[i].written += (len + n) as u64;
         self.requests[i].queued = true;
         self.requests[i].send = if end { Phase::End } else { next };
         Ok(())

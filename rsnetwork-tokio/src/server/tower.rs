@@ -23,6 +23,14 @@ pub struct TowerReader {
     timer: Option<Pin<Box<Option<Sleep>>>>,
 }
 
+impl TowerReader {
+    /// The reader of `body`, for [`Exchange::mount_tower`](super::Exchange::mount_tower) on a
+    /// handler of [`Server::serve_http3`].
+    pub fn new(body: Incoming) -> Self {
+        Self { body, timer: None }
+    }
+}
+
 impl ReadBody for TowerReader {
     fn poll_part(&mut self, cx: &mut Context<'_>) -> Poll<Result<Part, Error>> {
         let timer = self.timer.get_or_insert_with(|| Box::pin(None));
@@ -48,7 +56,7 @@ impl Server {
         B: Body + Send + 'static,
     {
         Self::serve(listener, connections_max, pools, make, move |exchange| {
-            exchange.mount_tower(&adapter, &service, |body| TowerReader { body, timer: None })
+            exchange.mount_tower(&adapter, &service, TowerReader::new)
         })
     }
 }

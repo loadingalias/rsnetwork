@@ -374,7 +374,7 @@ The connection keeps at most one answer that the output queue has no room for: a
 acknowledgement, a PING answer, a RST_STREAM, a WINDOW_UPDATE, or a GOAWAY. While it keeps one, it
 reads no frame, and the turn is `Blocked(Blocked::Output)`. Each send first queues that answer, so
 the frames stay in their order. DATA frames use at most half of the output queue, so the other
-frames find room: see [multiplexing](multiplexing.md#how-the-connection-shares-its-streams).
+frames find room: see [multiplexing](multiplexing.md#how-the-connection-orders-its-streams).
 
 ## Shutdown and drain
 

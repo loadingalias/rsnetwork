@@ -6,7 +6,7 @@ use core::fmt;
 #[cfg(feature = "http")]
 use core::future::poll_fn;
 #[cfg(feature = "tower")]
-use core::pin::{Pin, pin};
+use core::pin::Pin;
 #[cfg(feature = "http")]
 use core::task::Poll;
 #[cfg(feature = "tower")]
@@ -24,12 +24,12 @@ use crate::drive::{Error, Kind, queued};
 use crate::host::shared::{BodyStep, Waits};
 use crate::host::{self, Io as _, Pools};
 #[cfg(feature = "tower")]
-use crate::http::tower::{self, ReadBody, RequestBody, Service, dispatch};
+use crate::http::tower::{self, ReadBody, RequestBody, Service};
 #[cfg(feature = "http")]
 use crate::http::{self, Adapter, Respond};
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
-use crate::server::{self, Closed, Delivery, Response};
+use crate::server::{self, AltSvc, Closed, Delivery, Response};
 use crate::time::{Deadline, Instant};
 #[cfg(feature = "tls")]
 use crate::tls::{ExportError, Negotiated};
@@ -94,6 +94,12 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             #[cfg(feature = "http")]
             regions: 0,
         }))
+    }
+
+    /// Advertises the HTTP/3 endpoint `alt_svc` on each later response, as
+    /// [`server::Http::advertise`] does.
+    pub fn advertise(&self, alt_svc: Option<AltSvc>) {
+        self.handle.change(|server| server.advertise(alt_svc));
     }
 
     /// Closes the connection with `deadline`, as [`server::Http::shutdown`] does: it drains the
@@ -380,7 +386,7 @@ impl<B: Share<Connection = server::Http>> Drop for Incoming<B> {
 impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// The request body for a mounted handler, and the token that shows whether the handler
     /// still holds it.
-    fn body(&self) -> (Incoming<B>, Arc<()>) {
+    pub(crate) fn body(&self) -> (Incoming<B>, Arc<()>) {
         let held = Arc::new(());
         let body = Incoming {
             handle: B::downgrade(&self.handle.0),
@@ -392,23 +398,12 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
         (body, held)
     }
 
-    /// Accepts the request body before the head of a mounted handler that still holds it, as the
-    /// count of `held` shows. Thus a body that waits for `100 Continue` comes, for example to an
-    /// echo. A body that the handler dropped stays refused.
-    async fn accept_held(&mut self, held: &Arc<()>) -> Result<(), Error> {
-        if Arc::strong_count(held) > 1 {
-            self.accept().await
-        } else {
-            Ok(())
-        }
-    }
-
     /// Serves the exchange with the mounted `handler`: the request, with its streaming
     /// [`Incoming`] body, runs `handler`, and the response loop of [`Adapter::respond`] sends its
     /// response. A handler can return its request body, an empty body, a region, or its own
     /// streaming [`Body`](http::Body). The future holds no borrow of `adapter` or `handler`.
     pub fn mount<H, F, T>(
-        mut self,
+        self,
         adapter: &Adapter,
         handler: &H,
     ) -> impl Future<Output = Result<(), Error>> + use<B, H, F, T>
@@ -418,13 +413,7 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
         T: http::Body,
     {
         let (body, held) = self.body();
-        let result = adapter.handle(self.head(), body, handler);
-        let adapter = adapter.clone();
-        async move {
-            let response = result?.await?;
-            self.accept_held(&held).await?;
-            adapter.respond(&mut self, response).await
-        }
+        adapter.mount(self, body, held, handler)
     }
 
     /// Serves the exchange with a clone of the Tower `service`. The exchange polls the readiness
@@ -433,7 +422,7 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// its [`Incoming`] body. The future holds no borrow of `adapter` or `service`.
     #[cfg(feature = "tower")]
     pub fn mount_tower<S, M, R, T>(
-        mut self,
+        self,
         adapter: &Adapter,
         service: &S,
         reader: M,
@@ -444,16 +433,8 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
         R: ReadBody,
         T: tower::Body,
     {
-        let (adapter, mut service) = (adapter.clone(), service.clone());
-        async move {
-            let (body, held) = self.body();
-            let request = adapter.tower_request(self.head(), reader(body))?;
-            let (parts, body) = dispatch(&mut service, request).await?.into_parts();
-            self.accept_held(&held).await?;
-            let body = pin!(body);
-            let response = http::Response::from_parts(parts, adapter.tower_body(body));
-            adapter.respond(&mut self, response).await
-        }
+        let (body, held) = self.body();
+        adapter.mount_tower(self, reader(body), held, service)
     }
 }
 
@@ -461,6 +442,10 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
 impl<B: Share<Connection = server::Http>> Respond for Exchange<B> {
     fn head(&self) -> &RequestHead {
         Self::head(self)
+    }
+
+    async fn accept(&mut self) -> Result<(), Error> {
+        Self::accept(self).await
     }
 
     async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {

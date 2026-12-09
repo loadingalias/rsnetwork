@@ -1,7 +1,179 @@
-# Drive an HTTP/3 connection
+# Serve and send HTTP/3 requests
 
-Use `rsnetwork::h3::Connection` with the default `tls` feature to serve or request resources over QUIC.
-The host supplies datagrams and time. The engine owns HTTP message order, the control streams, and both QPACK tables.
+HTTP/3 carries the requests and responses of the [server](server.md) and the [client](client.md)
+over QUIC. The calls, the body rules, the deadline, and the delivery report are those of HTTP/1.1
+and HTTP/2. On Tokio, one `Server` serves the three versions with one handler, and advertises
+HTTP/3 on its HTTP/1.1 and HTTP/2 responses.
+
+rsnetwork is in development and has no release. HTTP/3 has run evidence on macOS aarch64 with the
+tests of `tests/http3.rs` (your own event loop) and `rsnetwork-tokio/tests/http3.rs` (Tokio), on
+the current-thread and the multi-thread runtime of Tokio.
+
+## Prerequisites
+
+- The prerequisites of [QUIC](quic.md#prerequisites): `rsnetwork-tokio`, a Tokio runtime, TLS
+  configurations, a listener, and `Pools` with slots of 64 KiB.
+- The ALPN name `h3` in the `protocols` of the client and the server TLS configurations.
+- `quic::Limits` with at least three unidirectional streams, for example `Limits::DEFAULT`.
+- `rsnetwork_tokio::quic::Settings` for each HTTP/3 connection: `limits`, the
+  [`h3::Limits`](#limits-and-shutdown) of the engine, and `body_bytes`, the most bytes of one
+  received body.
+
+## Serve HTTP/3 on Tokio
+
+Make the endpoint with `Endpoint::http3_server`, and give it to `server.serve_http3` of a server
+that serves HTTP/1.1 and HTTP/2. The handler gets a `server::Exchange` for each version, so one
+handler serves each of them:
+
+```rust
+use core::time::Duration;
+use std::net::UdpSocket;
+use std::sync::Arc;
+
+use rsnetwork::buffer::Lease;
+use rsnetwork::capacity::Budget;
+use rsnetwork::drive::Error;
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::server::Response;
+use rsnetwork::tls::ServerConfig;
+use rsnetwork::value::Status;
+use rsnetwork_tokio::Pools;
+use rsnetwork_tokio::quic::{Endpoint, Settings};
+use rsnetwork_tokio::server::{Exchange, Server};
+
+/// Answers each request with `hello`, on HTTP/1.1, HTTP/2, and HTTP/3.
+async fn hello(mut exchange: Exchange, status: Status) -> Result<(), Error> {
+    exchange.respond(&Response { status, fields: &[], length: Some(5) }).await?;
+    exchange.write(&Lease::from(&b"hello"[..])).await?;
+    exchange.finish().await
+}
+
+/// Adds HTTP/3 on UDP port 443 to `server`. `config` offers the ALPN name `h3`.
+fn add_http3(
+    server: &mut Server,
+    config: &ServerConfig,
+    settings: Settings,
+    pools: Pools,
+    budget: &Budget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT)?);
+    let listener = quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), Limits::DEFAULT, budget)?;
+    let endpoint = Endpoint::http3_server(UdpSocket::bind("0.0.0.0:443")?, listener, settings, pools)?;
+    let ok = Status::new(200)?;
+    server.serve_http3(endpoint, Duration::from_secs(86_400), move |exchange| hello(exchange, ok));
+    Ok(())
+}
+```
+
+Give the same handler to `Server::serve`. On HTTP/3, each request gets a handler task of its own,
+as on HTTP/2. `server.close(deadline)` drains the connections of both transports, joins each task,
+and closes the endpoint. Its `Report` counts the connections of both.
+
+From the call of `serve_http3`, each HTTP/1.1 and HTTP/2 response carries
+`alt-svc: h3=":443"; ma=86400`: the UDP port of the endpoint and the `max_age` of the call, in
+seconds. A client then learns that it can use HTTP/3 (RFC 7838). A response before the call
+advertises nothing, and so does each response after the endpoint stopped its accepts. A handler
+that sets its own `alt-svc` field keeps it, and the server adds no second one. Without a `Server`,
+call `advertise(Some(AltSvc { port, max_age }))` on a server connection: see
+[advertise HTTP/3](server.md#advertise-http3).
+
+Without a `Server`, take each connection with `endpoint.accept_http3()`, and each request with
+`request()` on it: the calls of `quic::Http3` are those of a server connection on the
+[Tokio page](tokio.md#a-server-and-its-tasks). An HTTP/3 endpoint refuses `accept` with
+`Kind::Misuse`, and a raw QUIC endpoint refuses `accept_http3`.
+
+## Send HTTP/3 requests on Tokio
+
+`endpoint.connect_http3(connection, settings)` gives a `quic::Http3Client` after the handshake. Its
+`send` gives a `quic::Http3Request` for each request, which a task of its own can hold. Its calls are
+those of the HTTP/2 exchange on Tokio: `write`, `finish`, `finish_with_trailers`, `response`,
+`next`, `read_into`, `collect`, and `delivered`.
+
+```rust
+use core::net::SocketAddr;
+use core::time::Duration;
+
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::WriteLoan;
+use rsnetwork::capacity::Budget;
+use rsnetwork::client::Request;
+use rsnetwork::quic::{self, Limits};
+use rsnetwork::tls::ClientConfig;
+use rsnetwork::value::{Authority, Method, Target};
+use rsnetwork_tokio::Clock;
+use rsnetwork_tokio::quic::{Endpoint, Settings};
+
+/// Sends one GET request to `server` over HTTP/3, and gives its body. `config` offers `h3`.
+async fn get(
+    endpoint: &Endpoint,
+    config: &ClientConfig,
+    server: SocketAddr,
+    settings: Settings,
+    budget: &Budget,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let path = endpoint.path(server)?;
+    let core = quic::Connection::client(config, "example.com", path, Limits::DEFAULT, budget, Clock.now())?;
+    let client = endpoint.connect_http3(core, settings).await?;
+    let request = Request {
+        method: Method::GET,
+        target: Target::new(b"/")?,
+        authority: Authority::new(b"example.com")?,
+        fields: &[],
+        length: Some(0),
+    };
+    let mut sent = client.send(&request, Clock.deadline(Duration::from_secs(10))).await?;
+    sent.response().await?;
+    let mut region = WriteLoan::new(Vec::with_capacity(64 * 1024));
+    let Collect::Complete(_) = sent.collect(&mut region).await? else {
+        return Err("the body is not complete".into());
+    };
+    drop(sent);
+    client.close().await?;
+    Ok(region.filled().to_vec())
+}
+```
+
+`send` waits while the connection has no stream for the request. The deadline covers the response
+head and each byte of the body: at the deadline, a call fails with `Kind::Deadline`, and only the
+stream of the request resets, with `H3_REQUEST_CANCELLED`. A request that drops before its end
+resets its stream in the same way, and the connection goes on. `close` sends GOAWAY, waits for the
+streams to drain, and closes QUIC with `H3_NO_ERROR`.
+
+## Serve and send from your own event loop
+
+`server::Http3` and `client::Http3` are the server and the client with no I/O, for a
+[caller-driven host](caller-driven.md). They have the calls of `server::Http` and
+`client::Http2`, and each call also takes the `quic::Connection`, because the QUIC listener of a
+server owns its connections. Make each one with `new(&quic, limits, body_bytes, clock, &budget)`,
+where `limits` is an `h3::Limits`. Then, in each turn of your loop:
+
+1. Give each event of `quic.receive` and `quic.drive` to `event(&mut quic, event, now)`.
+2. Call `drive(&mut quic, now)` after each turn of QUIC, which can grant credit with no event, and
+   at `deadline()`.
+3. Make the calls of the exchange, for example `request`, `respond`, `write`, and `next` at the
+   server, and `send`, `response`, and `collect` at the client.
+4. Send the datagrams of QUIC, and wait for the earliest of its deadline and `deadline()`.
+
+The differences from HTTP/1.1 and HTTP/2:
+
+| Topic | HTTP/3 |
+| --- | --- |
+| Delivery | `Delivery::Complete` means that the peer acknowledged each body byte and the end of the stream. `accepted` counts the body bytes in the acknowledged prefix of the stream. While frames are in flight, it can be low by their frame headers, at most 9 bytes each. A client that stops the response makes the delivery `Partial` with `Kind::Partial` |
+| Cancel | `cancel` resets the stream with `H3_REQUEST_CANCELLED`, and the connection goes on |
+| Request body limit | A request whose length passes `body_bytes` resets with `H3_EXCESSIVE_LOAD`, and the application does not see it. A body that passes it later ends `Outcome::Malformed`, and its stream resets |
+| Shutdown | `shutdown` sends GOAWAY. A request that the application did not see resets with `H3_REQUEST_REJECTED`, and the client can send it again. After the drain, the server closes QUIC with `H3_NO_ERROR` |
+| End | `release()` gives the end after the server closed QUIC, or after QUIC ended. Keep driving QUIC through its closing period |
+| Priority | `prioritize` of an exchange of any version changes nothing on HTTP/3 |
+| 103 Early Hints | The client calls give only the final head |
+
+`server::Http3` has no mount call for your own loop. On Tokio, mount an `http` handler or a Tower
+service on a handler of `serve_http3`: see [mount on HTTP/3](tower.md#mount-on-http3).
+
+## Drive the engine yourself
+
+Use `rsnetwork::h3::Connection` with the default `tls` feature to serve or request resources over
+QUIC with no client or server calls. The host supplies datagrams and time. The engine owns HTTP
+message order, the control streams, and both QPACK tables.
 
 ## Start and drive the connection
 

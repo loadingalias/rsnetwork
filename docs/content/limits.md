@@ -144,6 +144,7 @@ binding adds these charges:
 | `hpack::Limits` | The dynamic table, the decoded lines, and the work of one HTTP/2 header block | [HPACK](hpack.md#limits) |
 | `qpack::Limits`, `qpack::EncoderLimits` | The dynamic tables, the blocked streams, the decoded lines of one HTTP/3 field section, the sections that wait for an acknowledgement, and the work of one read of the encoder stream | [QPACK](qpack.md#limits) |
 | `h3::Limits` | Concurrent requests, encoded field sections, bytes retained on blocked streams, critical-stream storage, and QPACK state | [HTTP/3](http3.md#limits-and-shutdown) |
+| `quic::Settings` of a binding, and the `body_bytes` of `server::Http3::new` and `client::Http3::new` | The `h3::Limits` of each HTTP/3 connection of an endpoint, and the most bytes of one received body | [HTTP/3](http3.md#prerequisites) |
 | `hpack::REST_DELAY` | The time with no open stream after which the HTTP/2 and HTTP/3 engines free the lines that an encoder keeps while its table has no room, and the room of an HPACK table that its entries do not use: 1 second | [HPACK](hpack.md#limits), [QPACK](qpack.md#limits) |
 | `h2::Limits` | The settings that an HTTP/2 endpoint sends, the largest header block, the encoder table, and the connection receive window | [HTTP/2](http2.md#limits) |
 | `server::Limits`, `server::Linger` | The limits of an HTTP/1.1 server connection, its head timeout, and its linger after the last output | [Serve requests](server.md) |

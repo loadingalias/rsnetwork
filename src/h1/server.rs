@@ -552,7 +552,7 @@ impl Server {
         if self.request.version == Some(Version::Http10) {
             return Ok(());
         }
-        push_head(outbound, head, status, fields, Framing::Length(0), None)
+        push_head(outbound, head, status, (None, fields), Framing::Length(0), None)
     }
 
     /// Writes the final response head of the current request into `head`, and queues it. Then
@@ -579,6 +579,19 @@ impl Server {
         framing: Framing,
         head: Backing,
     ) -> Result<(), Error> {
+        self.respond_with(outbound, status, (None, fields), framing, head)
+    }
+
+    /// Writes the final response head as [`respond`](Self::respond) does, with the field line of
+    /// `first` before `fields`.
+    pub(crate) fn respond_with(
+        &mut self,
+        outbound: &mut Outbound,
+        status: Status,
+        (first, fields): (Option<Field<'_>>, &[Field<'_>]),
+        framing: Framing,
+        head: Backing,
+    ) -> Result<(), Error> {
         self.writable()?;
         let code = status.code();
         // A 101 needs a request that asked to change the protocol, and a body that does not wait
@@ -596,7 +609,7 @@ impl Server {
                 outbound,
                 head,
                 status,
-                fields,
+                (first, fields),
                 if upgrade { Framing::Length(0) } else { Framing::Close },
                 None,
             )?;
@@ -628,7 +641,7 @@ impl Server {
             _ if code == 204 || code == 304 => Framing::Length(0),
             framing => framing,
         };
-        push_head(outbound, head, status, fields, written, connection)?;
+        push_head(outbound, head, status, (first, fields), written, connection)?;
         // A final response before the 100 refuses the body, so the client does not send it (RFC
         // 9110, section 10.1.1). The body ends `Cancelled`, so its reader sees its end.
         self.cancelled |= self.request.expect && matches!(self.read, ReadState::Body(_));
@@ -774,7 +787,7 @@ fn push_head(
     outbound: &mut Outbound,
     region: Backing,
     status: Status,
-    fields: &[Field<'_>],
+    (first, fields): (Option<Field<'_>>, &[Field<'_>]),
     framing: Framing,
     connection: Option<&[u8]>,
 ) -> Result<(), Error> {
@@ -782,7 +795,7 @@ fn push_head(
         return Err(full());
     }
     let mut out = WriteLoan::new(region);
-    write_response(&mut out, status, fields, framing, connection).map_err(write_error)?;
+    write_response(&mut out, status, first, fields, framing, connection).map_err(write_error)?;
     outbound.push(Lease::from(out.into_inner())).map_err(|_| full())
 }
 

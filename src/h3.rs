@@ -32,6 +32,8 @@ mod connection;
 mod send;
 #[cfg(feature = "tls")]
 pub use connection::{Code, Connection, Error, Event, Limits, Settings, Step};
+#[cfg(feature = "tls")]
+pub(crate) use connection::{TURNS_MAX, waits_for};
 
 #[cfg(feature = "tls")]
 pub(crate) fn check_transport(limits: &crate::quic::Limits) -> Result<(), crate::drive::Error> {

@@ -3,8 +3,9 @@
 
 use core::future::Future;
 use core::ops::ControlFlow::{self, Break, Continue};
+use std::sync::Arc;
 
-use super::{Adapter, Body, Response, header};
+use super::{Adapter, Body, Request, Response, header};
 use crate::body::{Outcome, Part, Trailers};
 use crate::buffer::Lease;
 use crate::drive::{Error, Kind};
@@ -36,6 +37,12 @@ pub trait Respond {
     /// Ends the body with `trailers`.
     fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> impl Future<Output = Result<(), Error>>;
 
+    /// Accepts the request body before the response head: a request that waits for
+    /// `100 Continue` gets it. An exchange with no such wait accepts nothing.
+    fn accept(&mut self) -> impl Future<Output = Result<(), Error>> {
+        async { Ok(()) }
+    }
+
     /// Lets the other work of the host run before the next region of the body, for example from
     /// the cooperative budget of a runtime. The default lets nothing run.
     fn yield_now(&mut self) -> impl Future<Output = ()> {
@@ -44,6 +51,34 @@ pub trait Respond {
 }
 
 impl Adapter {
+    /// Serves `exchange` with the mounted `handler`: the request, with `body`, runs `handler`, and
+    /// [`respond`](Self::respond) sends its response. While the handler still holds the body, as
+    /// the count of `held` shows, the exchange accepts the body before the head, so a body that
+    /// waits for `100 Continue` comes. The future holds no borrow of the adapter or the handler.
+    pub(crate) fn mount<E, B, H, F, T>(
+        &self,
+        mut exchange: E,
+        body: B,
+        held: Arc<()>,
+        handler: &H,
+    ) -> impl Future<Output = Result<(), Error>> + use<E, B, H, F, T>
+    where
+        E: Respond,
+        H: Fn(Request<B>) -> F,
+        F: Future<Output = Result<Response<T>, Error>>,
+        T: Body,
+    {
+        let result = self.handle(exchange.head(), body, handler);
+        let adapter = self.clone();
+        async move {
+            let response = result?.await?;
+            if Arc::strong_count(&held) > 1 {
+                exchange.accept().await?;
+            }
+            adapter.respond(&mut exchange, response).await
+        }
+    }
+
     /// Sends `response` on `exchange`: the converted head, and then each region of the body until
     /// its terminal outcome. Only a complete body sends the end of the response. A body that fails
     /// gives its error, and the caller cancels the exchange. A HEAD request, a status of 204 or 304,

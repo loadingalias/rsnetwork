@@ -12,15 +12,14 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
-use super::{Delivery, EmptyBody, Http, Limits, Protocol, Response};
+use super::{AltSvc, Delivery, EmptyBody, Expect, Http, Limits, Protocol, Response};
 use crate::body::Inflow;
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
-use crate::h2::message::{self, CHUNK_WAITS, Refusal};
+use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
 use crate::h2::session::{Breach, Outflow, Session, Step};
-use crate::hpack::FieldLine;
 use crate::link::Link;
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
@@ -91,18 +90,6 @@ struct Exchange {
     closed: bool,
     /// The stream changed since the last [`Http::changed`].
     changed: bool,
-}
-
-/// The `100 Continue` of a request that waits for it before it sends its body (RFC 9110, section
-/// 10.1.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Expect {
-    /// The request waits for no `100`, or it has its `100` or its final head.
-    None,
-    /// The request waits, and the application has not accepted its body.
-    Waits,
-    /// The application accepted the body: the `100` goes at the next drive with room.
-    Owed,
 }
 
 impl Exchange {
@@ -363,11 +350,7 @@ impl Http {
             return Ok(false);
         };
         let id = self.h2().exchanges[index].id;
-        let line = FieldLine {
-            name: b":status",
-            value: b"100",
-            never_indexed: false,
-        };
+        let line = line(b":status", b"100");
         let (session, _, outbound) = self.h2_parts();
         if queued(
             session
@@ -501,11 +484,7 @@ impl Http {
         let id = self.h2().exchanges[index].id;
         let mut digits = [0; 20];
         let code = h1::digits(u64::from(status.code()), 10, &mut digits);
-        let line = FieldLine {
-            name: b":status",
-            value: code,
-            never_indexed: false,
-        };
+        let line = line(b":status", code);
         let (session, _, outbound) = self.h2_parts();
         if queued(
             session
@@ -750,19 +729,14 @@ impl Http {
         let bodiless = head || matches!(status.code(), 204 | 304);
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
-        let status_line = FieldLine {
-            name: b":status",
-            value: h1::digits(u64::from(status.code()), 10, &mut status_digits),
-            never_indexed: false,
-        };
+        let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
         let length_line = length
             .filter(|_| !matches!(status.code(), 204 | 304))
-            .map(|length| FieldLine {
-                name: b"content-length",
-                value: h1::digits(length, 10, &mut length_digits),
-                never_indexed: false,
-            });
+            .map(|length| line(b"content-length", h1::digits(length, 10, &mut length_digits)));
+        let mut value = [0; 40];
+        let alt_svc = AltSvc::field(self.advertised, fields, &mut value).map(|field| line(field.name, field.value));
         let lines = core::iter::once(status_line)
+            .chain(alt_svc)
             .chain(message::lines(fields))
             .chain(length_line);
         let end_stream = bodiless || (length == Some(0) && empty == EmptyBody::Finish);

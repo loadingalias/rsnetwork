@@ -2,15 +2,16 @@
 
 use core::fmt;
 use core::future::poll_fn;
-use core::pin::Pin;
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll, ready};
+use std::sync::Arc;
 
 use bytes::Buf;
 pub use bytes::Bytes;
 pub use http_body::{Body, Frame, SizeHint};
 pub use tower_service::Service;
 
-use super::{Adapter, HeaderMap, Request};
+use super::{Adapter, HeaderMap, Request, Respond, Response};
 use crate::body::{Outcome, Part, Trailers};
 use crate::buffer::Lease;
 use crate::drive::{Error, Kind};
@@ -177,6 +178,37 @@ impl<B: Body> super::Body for ResponseBody<'_, B> {
 }
 
 impl Adapter {
+    /// Serves `exchange` with a clone of the Tower `service`: the exchange polls the readiness of
+    /// its clone, and calls it one time with the request, whose body `reader` reads. The response
+    /// loop of [`respond`](Self::respond) sends the response, and the exchange accepts the body
+    /// first, as [`mount`](Self::mount) does with `held`. The future holds no borrow of the
+    /// adapter or the service.
+    pub(crate) fn mount_tower<E, S, R, T>(
+        &self,
+        mut exchange: E,
+        reader: R,
+        held: Arc<()>,
+        service: &S,
+    ) -> impl Future<Output = Result<(), Error>> + use<E, S, R, T>
+    where
+        E: Respond,
+        S: Service<Request<RequestBody<R>>, Response = Response<T>> + Clone,
+        R: ReadBody,
+        T: Body,
+    {
+        let (adapter, mut service) = (self.clone(), service.clone());
+        async move {
+            let request = adapter.tower_request(exchange.head(), reader)?;
+            let (parts, body) = dispatch(&mut service, request).await?.into_parts();
+            if Arc::strong_count(&held) > 1 {
+                exchange.accept().await?;
+            }
+            let body = pin!(body);
+            let response = Response::from_parts(parts, adapter.tower_body(body));
+            adapter.respond(&mut exchange, response).await
+        }
+    }
+
     /// Converts a received request and attaches its host-driven body reader.
     pub fn tower_request<R: ReadBody>(&self, head: &RequestHead, reader: R) -> Result<Request<RequestBody<R>>, Error> {
         self.request(

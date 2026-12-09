@@ -290,6 +290,11 @@ of that runtime.
   task of its connection, one request at a time. On HTTP/2, each request gets a handler task of its
   own, at most `SETTINGS_MAX_CONCURRENT_STREAMS` for each connection, because a stream keeps its
   place until its exchange drops.
+- `server.serve_http3(endpoint, max_age, handler)` serves HTTP/3 on a QUIC endpoint with the same
+  kind of handler, and then advertises the endpoint on each HTTP/1.1 and HTTP/2 response. The
+  `server::Exchange` of a handler is an exchange of any of the three versions. Where QUIC is not
+  available, it is the exchange of HTTP/1.1 and HTTP/2, `server::StreamExchange`. See
+  [HTTP/3](http3.md#serve-http3-on-tokio).
 - When the exchange drops, the task of the connection drives the rest: the delivery of the
   response, the next requests, the close, and the linger. A response that the handler did not
   finish is cancelled, so the client sees it incomplete.

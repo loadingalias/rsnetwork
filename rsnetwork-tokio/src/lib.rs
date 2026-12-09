@@ -13,7 +13,9 @@
 //! - `quic::Endpoint` owns one UDP socket and one task, which drives each QUIC connection of the
 //!   socket and joins at its close. Its connections and streams are handles that tasks share, and
 //!   the streams implement the read and write traits of Tokio, also of `futures-io` with that
-//!   feature. The module is on Linux (x86_64 and aarch64) and macOS (aarch64).
+//!   feature. An endpoint that `quic::Endpoint::http3_server` makes carries HTTP/3, and
+//!   [`server::Server`] serves it with the handler of its TCP connections. The module is on Linux
+//!   (x86_64 and aarch64) and macOS (aarch64).
 //! - [`Pools`] give the receive regions of each connection, and the regions that TLS seals its
 //!   records into: one pool for each thread, which the connections that the thread drives share.
 //! - [`Blocking`] admits blocking jobs, for example host lookups, under a bound, before they go to

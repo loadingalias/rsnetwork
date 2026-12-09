@@ -46,6 +46,30 @@ A pending service stays within the server's connection and stream limits.
 The exchange owns the returned body until its final frame. A handler panic on HTTP/2 resets its stream. Other streams can finish.
 Before the response head, the mount accepts a request body that the service still holds, for example in its response body. Thus a client that waits for `100 Continue` sends the body. A body that the service dropped unread stays refused. [100 Continue](server.md#100-continue)
 
+### Mount on HTTP/3
+
+On a server that also serves HTTP/3, give the mount to `server.serve_http3` as its handler. The
+exchange and the body are those of each version, so the same router serves the three versions.
+`TowerReader::new` makes the reader of the request body:
+
+```rust
+use core::time::Duration;
+use axum::Router;
+use rsnetwork::http::Adapter;
+use rsnetwork_tokio::quic::Endpoint;
+use rsnetwork_tokio::server::{Server, TowerReader};
+
+/// Serves `router` on HTTP/3 too, and advertises the endpoint for 24 hours.
+fn add_http3(server: &mut Server, endpoint: Endpoint, adapter: Adapter, router: Router) {
+    server.serve_http3(endpoint, Duration::from_secs(86_400), move |exchange| {
+        exchange.mount_tower(&adapter, &router, TowerReader::new)
+    });
+}
+```
+
+[Serve HTTP/3 on Tokio](http3.md#serve-http3-on-tokio) has the endpoint. An `http`-typed handler
+mounts the same way, with `exchange.mount(&adapter, &handler)`.
+
 ## Run the axum examples
 
 Two examples serve one axum application, unchanged, from `tests/axum_app/mod.rs`: a greeting, an
@@ -77,7 +101,7 @@ Before the response head, call `server::Http::accept` when the service still hol
 For HTTP/1.1 and HTTP/2, read request parts with `server::Http::next`.
 When `Http::respond` sends a zero-length response, that call finishes it.
 Hold the last region of a fixed-length HTTP/1.1 response until the producer confirms completion.
-On HTTP/3, read `Event::Body` and release QUIC credit as the consumer takes the data.
+On an `h3::Connection` that you drive, read `Event::Body` and release QUIC credit as the consumer takes the data.
 Drive each queued HTTP/3 frame before submitting another on that stream. [HTTP/3 message delivery](http3.md#send-and-receive-a-message)
 
 ## Streaming costs and failures

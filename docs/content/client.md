@@ -5,7 +5,8 @@
 the response head, and read the body. The deadline covers the TLS handshake, the head, and each
 byte of the body. Each read drives the connection, so the body is the only object that you call
 while it arrives. Each client gives explicit control of one version, with the same message, body,
-deadline, and trust rules. [HTTP/2](#http2) says where `Http2` differs.
+deadline, and trust rules. [HTTP/2](#http2) says where `Http2` differs. `client::Http3` sends the
+same requests over QUIC: see [HTTP/3](http3.md#send-http3-requests-on-tokio).
 
 rsnetwork is in development and has no release. The clients do no I/O. A binding, or your own event
 loop, moves the bytes of the socket: see [drive a connection from your own event loop](caller-driven.md).

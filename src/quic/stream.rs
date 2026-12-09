@@ -1400,6 +1400,12 @@ impl Streams {
         {
             self.reset(id, code)?;
         }
+        self.stop_open(id, code)
+    }
+
+    /// Stops the receive direction of stream `id` with `code` while it is open.
+    pub(super) fn stop_open(&mut self, id: StreamId, code: u64) -> Result<(), Error> {
+        let slot = self.open_slot(id)?;
         if self.slots[slot]
             .recv
             .as_ref()

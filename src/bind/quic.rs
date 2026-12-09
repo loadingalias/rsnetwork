@@ -46,6 +46,8 @@ use crate::quic::{
 };
 use crate::tls::{ExportError, Negotiated};
 
+pub mod http3;
+
 /// The events that the driver takes from one connection in one step. Then the connection goes on
 /// in the next turn of the driver.
 const EVENTS_PER_STEP: usize = 256;
@@ -76,6 +78,10 @@ const COPY: Error = Error::new(
 );
 const NOT_CLIENT: Error = Error::new(Kind::Misuse, "only a QUIC client endpoint connects and rebinds");
 const NOT_SERVER: Error = Error::new(Kind::Misuse, "only a QUIC server endpoint accepts");
+const LAYER: Error = Error::new(
+    Kind::Misuse,
+    "an HTTP/3 endpoint accepts with `accept_http3`, and a raw endpoint with `accept`",
+);
 const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused the state of a QUIC stream");
 const CID_BYTES: Error = Error::new(
     Kind::Misuse,
@@ -247,6 +253,8 @@ struct Conn {
     holders: usize,
     /// A listener gave the connection, and it waits for an accept.
     queued: bool,
+    /// The HTTP/3 layer, which takes each event of the connection in place of its raw streams.
+    http: Option<Box<http3::Layer>>,
     _charge: Permit,
 }
 
@@ -281,6 +289,8 @@ pub struct State<S: Socket> {
     rebind: Option<S>,
     /// The endpoint closes each connection with this code of the application.
     closing: Option<u64>,
+    /// A server endpoint gives each connection the HTTP/3 layer of these settings.
+    http: Option<http3::Settings>,
     /// The driver ended, with this outcome, and the calls that wait for it.
     stopped: Option<Result<(), Error>>,
     stopping: Wakers,
@@ -370,6 +380,7 @@ impl Conn {
             dirty: true,
             holders: 0,
             queued: false,
+            http: None,
         })
     }
 
@@ -423,13 +434,24 @@ impl Conn {
         for waits in self.accepting.iter_mut().chain(&mut self.opening) {
             waits.wake(wakes);
         }
+        if let Some(layer) = &mut self.http {
+            layer.wake_all(wakes);
+        }
         self.reading.wake(wakes);
         self.sparing.wake(wakes);
         self.watchers.wake(wakes);
     }
 
-    /// Takes `event` of `connection`.
-    fn event(&mut self, event: Event, connection: &mut quic::Connection, wakes: &mut Vec<Waker>) {
+    /// Takes `event` of `connection` at `now`.
+    fn event(&mut self, event: Event, connection: &mut quic::Connection, now: Instant, wakes: &mut Vec<Waker>) {
+        if let Some(layer) = &mut self.http {
+            if let Event::Closed(outcome) = event {
+                self.end.get_or_insert(outcome);
+                self.watchers.wake(wakes);
+            }
+            layer.event(connection, event, now, wakes);
+            return;
+        }
         match event {
             Event::Closed(outcome) => {
                 self.end.get_or_insert(outcome);
@@ -570,6 +592,7 @@ impl<S: Socket> State<S> {
             driver: None,
             rebind: None,
             closing: None,
+            http: None,
             stopped: None,
             stopping: Wakers::default(),
             cid_bytes: None,
@@ -667,13 +690,14 @@ impl<S: Socket> State<S> {
         &mut self,
         key: Key,
         call: impl FnOnce(&mut quic::Connection) -> (Option<Event>, Turn),
+        now: Instant,
         wakes: &mut Vec<Waker>,
     ) -> Option<(bool, Turn)> {
         let (evented, turn, established) = self.with(key, |conn, connection| {
             let (event, turn) = call(connection);
             let evented = event.is_some();
             if let Some(event) = event {
-                conn.event(event, connection, wakes);
+                conn.event(event, connection, now, wakes);
             }
             let established = !conn.established && connection.negotiated().is_some();
             if established {
@@ -704,19 +728,29 @@ impl<S: Socket> State<S> {
         Some((evented, turn))
     }
 
-    /// Drives the connection of `key` until it has no event and no work now.
+    /// Drives the connection of `key` until it has no event and no work now. Then its HTTP/3
+    /// layer drives, because a turn of QUIC can grant credit with no event.
     fn settle(&mut self, key: Key, now: Instant, wakes: &mut Vec<Waker>) {
+        let mut settled = false;
         for _ in 0..EVENTS_PER_STEP {
-            let Some((evented, turn)) = self.step(key, |connection| connection.drive(now), wakes) else {
+            let Some((evented, turn)) = self.step(key, |connection| connection.drive(now), now, wakes) else {
                 return;
             };
             if !evented && turn.progress != Progress::Pending {
-                return;
+                settled = true;
+                break;
             }
         }
-        if let Some(conn) = self.conn(key) {
-            conn.dirty = true;
-        }
+        self.with(key, |conn, connection| {
+            if let Some(layer) = conn.http.as_deref_mut().filter(|_| !conn.terminal) {
+                layer.drive(connection, now, wakes);
+                conn.deadline = [conn.deadline, layer.deadline()]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|at| at.as_nanos());
+            }
+            conn.dirty |= !settled;
+        });
     }
 
     /// The connection of `key` reached its terminal outcome: it leaves the listener, and its slot
@@ -780,7 +814,7 @@ impl<S: Socket> State<S> {
                 continue;
             };
             for _ in 0..EVENTS_PER_STEP {
-                let step = self.step(key, |connection| connection.receive(&mut walk, path, now), wakes);
+                let step = self.step(key, |connection| connection.receive(&mut walk, path, now), now, wakes);
                 if step.is_none_or(|(evented, turn)| !evented && turn.progress != Progress::Pending) {
                     break;
                 }
@@ -798,8 +832,15 @@ impl<S: Socket> State<S> {
         let End::Server(listener) = &mut self.end else {
             return None;
         };
+        let http = self.http;
         let conn = listener
-            .with_connection(handle, |connection| Conn::new(connection))
+            .with_connection(handle, |connection| {
+                let mut conn = Conn::new(connection)?;
+                if let Some(settings) = http {
+                    conn.http = Some(http3::Layer::server(connection, settings, S::now().domain())?);
+                }
+                Ok::<_, Error>(conn)
+            })
             .and_then(Result::ok)
             .filter(|_| self.closing.is_none());
         let Some(conn) = conn else {
@@ -1146,7 +1187,7 @@ impl<S: Socket> Endpoint<S> {
     /// Refuses with [`Kind::Overload`] when the budget of `pools` or the allocator refuses the
     /// output region of the driver: 64 KiB.
     pub fn client(socket: S, pools: Pools) -> Result<(Self, Driver<S>), Error> {
-        Self::start(socket, End::Client, pools)
+        Self::start(socket, End::Client, pools, None)
     }
 
     /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`,
@@ -1156,11 +1197,12 @@ impl<S: Socket> Endpoint<S> {
     /// Refuses with [`Kind::Overload`] when the budget of the listener or the allocator refuses.
     pub fn server(socket: S, listener: quic::Endpoint, pools: Pools) -> Result<(Self, Driver<S>), Error> {
         let listener = Box::try_new(listener).map_err(|_| NO_ROOM)?;
-        Self::start(socket, End::Server(listener), pools)
+        Self::start(socket, End::Server(listener), pools, None)
     }
 
-    fn start(socket: S, end: End, pools: Pools) -> Result<(Self, Driver<S>), Error> {
-        let state = State::new(end, socket.udp().local_addr())?;
+    fn start(socket: S, end: End, pools: Pools, http: Option<http3::Settings>) -> Result<(Self, Driver<S>), Error> {
+        let mut state = State::new(end, socket.udp().local_addr())?;
+        state.http = http;
         let output = pools
             .budget()
             .reserve(BATCH_BYTES_MAX as u64 + Budget::ALLOCATION_BYTES)
@@ -1193,6 +1235,15 @@ impl<S: Socket> Endpoint<S> {
     /// [`Kind::Cancelled`] after the close of the endpoint. Drop the future to give up the
     /// connection: it closes.
     pub async fn connect(&self, connection: quic::Connection) -> Result<Connection<S>, Error> {
+        self.connect_with(connection, None).await
+    }
+
+    /// Starts `connection`, as [`connect`](Self::connect) does, with the HTTP/3 layer of `http`.
+    async fn connect_with(
+        &self,
+        connection: quic::Connection,
+        http: Option<http3::Settings>,
+    ) -> Result<Connection<S>, Error> {
         let key = locked::<S, _>(&self.shared, |state, wakes| {
             if !matches!(state.end, End::Client) {
                 return Err(NOT_CLIENT);
@@ -1208,6 +1259,9 @@ impl<S: Socket> Endpoint<S> {
                 return Err(CID_BYTES);
             }
             let mut conn = Conn::new(&connection)?;
+            if let Some(settings) = http {
+                conn.http = Some(http3::Layer::client(&connection, settings, S::now().domain())?);
+            }
             conn.holders = 1;
             // The box of the connection, and its slot.
             let bytes = size_of::<quic::Connection>() + size_of::<Slot>();
@@ -1234,13 +1288,22 @@ impl<S: Socket> Endpoint<S> {
 
     /// Waits for the next connection whose handshake completed, in their order.
     ///
-    /// Refuses with [`Kind::Misuse`] on a client endpoint, and with [`Kind::Cancelled`] after the
-    /// close of the endpoint.
+    /// Refuses with [`Kind::Misuse`] on a client endpoint and on an HTTP/3 endpoint, and with
+    /// [`Kind::Cancelled`] after the close of the endpoint.
     pub async fn accept(&self) -> Result<Connection<S>, Error> {
+        self.accepted(false).await
+    }
+
+    /// Waits for the next connection whose handshake completed, on a server endpoint whose
+    /// connections carry HTTP/3 when `http` is true, and raw streams else.
+    async fn accepted(&self, http: bool) -> Result<Connection<S>, Error> {
         poll_fn(|cx| {
             locked::<S, _>(&self.shared, |state, _| {
                 if !matches!(state.end, End::Server(_)) {
                     return Poll::Ready(Err(NOT_SERVER));
+                }
+                if state.http.is_some() != http {
+                    return Poll::Ready(Err(LAYER));
                 }
                 while let Some(key) = state.accepts.pop_front() {
                     if let Some(conn) = state.conn(key) {

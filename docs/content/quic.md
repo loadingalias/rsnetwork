@@ -2,7 +2,7 @@
 
 The raw QUIC API carries a protocol other than HTTP over one QUIC connection: streams in each
 direction, unreliable datagrams, a close with a code of your protocol, and the evidence of the
-handshake. On Tokio, an `Endpoint` owns one UDP socket and one task that drives each of its
+handshake. For HTTP, see [HTTP/3](http3.md). On Tokio, an `Endpoint` owns one UDP socket and one task that drives each of its
 connections. Each other type is a handle that your tasks share.
 
 rsnetwork is in development and has no release. The API has run evidence on macOS aarch64 and on

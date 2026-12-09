@@ -10,7 +10,18 @@ use tokio::net::TcpListener;
 use super::Server;
 use crate::{Pools, Socket};
 
+/// The streaming request body given to a mounted handler, of each version that the server serves.
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub type Incoming = rsnetwork::bind::quic::http3::AnyIncoming<Socket<Core>, crate::udp::Udp>;
+
 /// The streaming request body given to a mounted handler. Its exchange owns the connection.
+#[cfg(not(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
 pub type Incoming = rsnetwork::bind::server::Incoming<Socket<Core>>;
 
 impl Server {

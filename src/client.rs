@@ -1,7 +1,7 @@
 //! The client: send a request with a deadline, read its response head and its body, and close.
 //!
-//! [`Http1`] is one HTTP/1.1 connection over TCP or TLS, with no I/O, and [`Http2`] is one HTTP/2
-//! connection. They have the same calls, with the same message, body, deadline, and trust rules.
+//! [`Http1`] is one HTTP/1.1 connection over TCP or TLS, with no I/O, [`Http2`] is one HTTP/2
+//! connection, and `Http3`, with the `tls` feature, is one HTTP/3 connection on QUIC. They have the same calls, with the same message, body, deadline, and trust rules.
 //! An [`Http2`] carries many streams at a time, so each of its calls names the [`Stream`].
 //!
 //! [`Stream`]: crate::message::Stream
@@ -35,6 +35,8 @@
 
 pub mod establish;
 mod http2;
+#[cfg(feature = "tls")]
+mod http3;
 
 pub use establish::{Operation, ResponseDeadline};
 
@@ -56,6 +58,8 @@ use crate::tls::{self, ClientConfig, Closure, Negotiated, Tls};
 use crate::value::{Authority, Field, Method, Target};
 
 pub use http2::Http2;
+#[cfg(feature = "tls")]
+pub use http3::Http3;
 
 /// The limits of a client connection, which the caller sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

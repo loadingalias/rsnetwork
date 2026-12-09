@@ -138,6 +138,40 @@ impl fmt::Display for Error {
 }
 impl core::error::Error for Error {}
 
+/// The error of the server and client calls: a limit of HTTP/3 or QPACK is an overload, and each
+/// other code is a peer that broke the protocol.
+impl From<Error> for HostError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Host(error) => error,
+            Error::Connection(Code::ExcessiveLoad | Code::Internal) => Self::new(
+                Kind::Overload,
+                "the HTTP/3 connection passed a limit of its work or storage",
+            ),
+            Error::Connection(_) => Self::new(Kind::Malformed, "the HTTP/3 peer broke the protocol"),
+        }
+    }
+}
+
+/// Whether `input`, a QUIC event that waits for the engine, is about stream `id`: a stream that
+/// the server or the client must not retire before the engine took the event.
+pub(crate) fn waits_for(input: Option<&quic::Event>, id: StreamId) -> bool {
+    matches!(
+        input,
+        Some(
+            quic::Event::Stream { stream, .. }
+                | quic::Event::Reset { stream, .. }
+                | quic::Event::Stopped { stream, .. }
+                | quic::Event::Sent { stream }
+                | quic::Event::Acknowledged { stream, .. }
+        ) if *stream == id
+    )
+}
+
+/// The most turns of the engine in one call of the server or the client. The bytes of one QUIC
+/// event bound the turns that take it, so a call that reaches this limit is a defect of the engine.
+pub(crate) const TURNS_MAX: usize = 1 << 16;
+
 /// Peer settings. An omitted maximum field-section size has no advertised limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -286,6 +320,8 @@ pub(super) struct Request {
     growth: Option<Scratch>,
     suffix_fin: bool,
     held: u64,
+    /// The bytes of the stream that the engine queued for QUIC.
+    pub(super) written: u64,
     trailers: Option<Trailers>,
 }
 impl Request {
@@ -309,6 +345,7 @@ impl Request {
             growth: None,
             suffix_fin: false,
             held: 0,
+            written: 0,
             trailers: None,
         }
     }
@@ -1102,11 +1139,38 @@ impl Connection {
     }
     /// Cancels both directions of one request and releases its QPACK references.
     pub fn cancel(&mut self, q: &mut quic::Connection, id: StreamId) -> Result<(), Error> {
+        self.abort(q, id, Code::RequestCancelled)
+    }
+    /// Ends both directions of request `id` with `code`, as [`cancel`](Self::cancel) does.
+    pub(crate) fn abort(&mut self, q: &mut quic::Connection, id: StreamId, code: Code) -> Result<(), Error> {
         self.live()?;
         let i = self.index(id)?;
-        self.refuse(q, i, Code::RequestCancelled)?;
+        self.refuse(q, i, code).map(drop)
+    }
+
+    /// Stops the read of request `id` with `H3_NO_ERROR`, after its complete response (RFC 9114,
+    /// section 4.1.2). Release each DATA byte that the consumer holds first.
+    pub(crate) fn stop_reading(&mut self, q: &mut quic::Connection, id: StreamId) -> Result<(), Error> {
+        self.live()?;
+        let i = self.index(id)?;
+        if self.requests[i].recv == Phase::End {
+            return Ok(());
+        }
+        let held = self.cancel_decode(i)?;
+        if held != 0 {
+            q.release(id, held)?;
+        }
+        q.stop_open(id, Code::NoError as u64)?;
+        self.requests[i].recv = Phase::End;
         Ok(())
     }
+
+    /// The bytes that the engine queued on request `id`, and whether a frame of it waits for QUIC.
+    pub(crate) fn sent(&self, id: StreamId) -> Option<(u64, bool)> {
+        let r = &self.requests[self.at(id).ok()?];
+        Some((r.written, r.queued))
+    }
+
     /// Returns a finished request slot. Wait for the peer to acknowledge the sending direction.
     /// An unread body is released with its slot.
     pub fn retire(&mut self, q: &mut quic::Connection, id: StreamId) -> Result<bool, Error> {

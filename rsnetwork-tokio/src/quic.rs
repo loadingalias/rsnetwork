@@ -7,6 +7,13 @@
 //! handle that shares the state of the endpoint under one lock: the calls are those of
 //! [`rsnetwork::bind::quic`].
 //!
+//! An endpoint that [`Endpoint::http3_server`] makes carries HTTP/3 on each connection:
+//! [`Endpoint::accept_http3`] gives each one as an [`Http3`] server, and
+//! [`Endpoint::connect_http3`] starts an [`Http3Client`]. [`Server::serve_http3`] serves the
+//! requests of each connection with the handler of a server.
+//!
+//! [`Server::serve_http3`]: crate::server::Server::serve_http3
+//!
 //! [`SendStream`] implements the `AsyncWrite` of Tokio, and [`RecvStream`] its `AsyncRead`. With
 //! the `futures-io` feature, they also implement the `AsyncWrite` and `AsyncRead` of `futures-io`.
 //! The traits lend the bytes only for the call, so each write copies its bytes one time into a
@@ -23,6 +30,7 @@ use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
 use rsnetwork::bind::quic as bind;
+pub use rsnetwork::bind::quic::http3::Settings;
 use rsnetwork::body::Outcome;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::quic::{self, Path};
@@ -76,6 +84,21 @@ impl Endpoint {
         Self::start(bind::Endpoint::server(udp, listener, pools))
     }
 
+    /// A server endpoint on `socket` with `listener`, as [`server`](Self::server) gives, whose
+    /// connections carry HTTP/3 with `settings`. Offer the ALPN name `h3` in the TLS
+    /// configuration of `listener`.
+    ///
+    /// Refuses as [`server`](Self::server) does.
+    pub fn http3_server(
+        socket: UdpSocket,
+        listener: quic::Endpoint,
+        settings: Settings,
+        pools: Pools,
+    ) -> Result<Self, Error> {
+        let udp = Udp::new(socket).map_err(socket_error)?;
+        Self::start(bind::Endpoint::http3_server(udp, listener, settings, pools))
+    }
+
     fn start(started: Result<(bind::Endpoint<Udp>, bind::Driver<Udp>), Error>) -> Result<Self, Error> {
         let (inner, driver) = started?;
         let task = tokio::spawn(driver.run());
@@ -120,6 +143,18 @@ impl Endpoint {
         self.inner.accept().await.map(Connection)
     }
 
+    /// Waits for the next HTTP/3 connection whose handshake completed, as
+    /// [`bind::Endpoint::accept_http3`] does.
+    pub async fn accept_http3(&self) -> Result<Http3, Error> {
+        self.inner.accept_http3().await
+    }
+
+    /// Starts `connection`, a client connection of the core with the ALPN name `h3`, with the
+    /// HTTP/3 limits of `settings`, as [`bind::Endpoint::connect_http3`] does.
+    pub async fn connect_http3(&self, connection: quic::Connection, settings: Settings) -> Result<Http3Client, Error> {
+        self.inner.connect_http3(connection, settings).await
+    }
+
     /// Moves a client endpoint to `socket`, a bound UDP socket, as [`bind::Endpoint::rebind`]
     /// does: each connection validates its new path, and the old socket closes.
     ///
@@ -152,6 +187,16 @@ impl Endpoint {
         }
     }
 }
+
+/// One HTTP/3 server connection of an endpoint, with the calls of [`bind::http3::Server`].
+pub type Http3 = bind::http3::Server<Udp>;
+
+/// One HTTP/3 client connection of an endpoint, with the calls of [`bind::http3::Client`]. Clones
+/// share the connection.
+pub type Http3Client = bind::http3::Client<Udp>;
+
+/// One request of an [`Http3Client`] in flight, with the calls of [`bind::http3::Sent`].
+pub type Http3Request = bind::http3::Sent<Udp>;
 
 /// The error of a socket that the binding cannot set up.
 fn socket_error(_: io::Error) -> Error {

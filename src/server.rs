@@ -1,7 +1,8 @@
 //! The server: take requests on streams, read their bodies, send their responses, and know when
 //! the transport accepted each response.
 //!
-//! [`Http`] is one server connection over TCP or TLS, with no I/O, for HTTP/1.1 and HTTP/2. Over
+//! [`Http`] is one server connection over TCP or TLS, with no I/O, for HTTP/1.1 and HTTP/2, and
+//! `Http3` has the same calls on one QUIC connection, with the `tls` feature. Over
 //! TLS, ALPN selects the version: `h2`, or `http/1.1` and no protocol. Over TCP,
 //! [`Limits::cleartext`] selects it. A binding, or the application in a
 //! [caller-driven host](crate::host), moves the bytes of the transport with the same calls as a
@@ -47,6 +48,8 @@
 
 mod http1;
 mod http2;
+#[cfg(feature = "tls")]
+mod http3;
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
@@ -73,6 +76,20 @@ use crate::value::{Field, Status};
 
 use http1::H1;
 use http2::H2;
+#[cfg(feature = "tls")]
+pub use http3::Http3;
+
+/// The `100 Continue` of a request that waits for it before it sends its body (RFC 9110, section
+/// 10.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// The request waits for no `100`, or it has its `100` or its final head.
+    None,
+    /// The request waits, and the application has not accepted its body.
+    Waits,
+    /// The application accepted the body: the `100` goes at the next drive with room.
+    Owed,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EmptyBody {
@@ -132,7 +149,7 @@ pub struct Linger {
 /// A response head: its status, its fields, and the length of its body.
 #[derive(Clone, Copy, Debug)]
 pub struct Response<'a> {
-    /// The status, for example `Status::OK`. A status of 1xx refuses.
+    /// The status, for example `Status::new(200)?`. A status of 1xx refuses.
     pub status: Status,
     /// The fields, in their order. `content-length` and `transfer-encoding` refuse: the length
     /// gives them. On HTTP/1.1, the server adds `connection: close` when the connection closes
@@ -172,6 +189,48 @@ pub enum Delivery {
         /// stream.
         error: Error,
     },
+}
+
+/// An HTTP/3 endpoint of the server, which the server advertises in the `alt-svc` field of each
+/// HTTP/1.1 and HTTP/2 response (RFC 7838; RFC 9114, section 3.1.1): `h3=":<port>"; ma=<max_age>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltSvc {
+    /// The UDP port of the HTTP/3 endpoint, on the host of the request.
+    pub port: u16,
+    /// How long a client keeps the advertisement, in whole seconds. RFC 7838 gives 24 hours when
+    /// the field has no `ma`.
+    pub max_age: Duration,
+}
+
+impl AltSvc {
+    /// The value of the field, in `out`.
+    fn value(self, out: &mut [u8; 40]) -> &[u8] {
+        let mut port = [0; 20];
+        let mut age = [0; 20];
+        let parts: [&[u8]; 4] = [
+            b"h3=\":",
+            h1::digits(u64::from(self.port), 10, &mut port),
+            b"\"; ma=",
+            h1::digits(self.max_age.as_secs(), 10, &mut age),
+        ];
+        let mut len = 0;
+        for part in parts {
+            out[len..len + part.len()].copy_from_slice(part);
+            len += part.len();
+        }
+        &out[..len]
+    }
+
+    /// The field of the advertisement for a response with `fields`, or `None` when the handler
+    /// gave its own `alt-svc` field.
+    fn field<'a>(advertised: Option<Self>, fields: &[Field<'_>], out: &'a mut [u8; 40]) -> Option<Field<'a>> {
+        let own = fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"alt-svc"));
+        let value = advertised.filter(|_| !own)?.value(out);
+        Some(Field {
+            name: b"alt-svc",
+            value,
+        })
+    }
 }
 
 /// The end of a connection, which [`Http::release`] gives.
@@ -269,6 +328,8 @@ pub struct Http {
     input_ended: bool,
     /// The transport failed.
     reset: bool,
+    /// The HTTP/3 endpoint that each response advertises.
+    advertised: Option<AltSvc>,
     failure: Option<Error>,
     cleanup: Option<Error>,
     /// The connection can drop.
@@ -333,6 +394,7 @@ impl Http {
             lingering: None,
             input_ended: false,
             reset: false,
+            advertised: None,
             failure: None,
             cleanup: None,
             closed: false,
@@ -601,6 +663,13 @@ impl Http {
             // The selection after the handshake starts the shutdown of the version.
             Protocol::Pending => self.request(now).map(drop),
         }
+    }
+
+    /// Advertises the HTTP/3 endpoint `alt_svc` in the `alt-svc` field of each later response head,
+    /// or no endpoint with `None`. A response whose fields have their own `alt-svc` field keeps it,
+    /// and gets no second one. Give an endpoint only while it accepts connections.
+    pub fn advertise(&mut self, alt_svc: Option<AltSvc>) {
+        self.advertised = alt_svc;
     }
 
     /// Gives each stream whose exchange changed since the last call: a part or the end of its

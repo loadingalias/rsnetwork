@@ -15,10 +15,9 @@ use crate::drive::{
 use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
-use crate::h2::message::{self, CHUNK_WAITS, Refusal};
+use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
 use crate::h2::session::{Breach, Outflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
-use crate::hpack::FieldLine;
 use crate::link::{Link, TWO, earliest, heads, queues};
 use crate::message::{ResponseHead, Stream};
 use crate::priority::Priority;
@@ -293,16 +292,9 @@ impl Http2 {
             return Ok(None);
         }
         let mut digits = [0; 20];
-        let length_line = length.filter(|&length| length > 0).map(|length| FieldLine {
-            name: b"content-length",
-            value: h1::digits(length, 10, &mut digits),
-            never_indexed: false,
-        });
-        let line = |name, value| FieldLine {
-            name,
-            value,
-            never_indexed: false,
-        };
+        let length_line = length
+            .filter(|&length| length > 0)
+            .map(|length| line(b"content-length", h1::digits(length, 10, &mut digits)));
         let lines = [
             line(b":method", method.as_bytes()),
             line(b":scheme", self.scheme.as_bytes()),

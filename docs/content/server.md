@@ -8,6 +8,7 @@ the connection without discarding a response that the client has not read yet.
 
 The handler code is the same for each version. Over TLS, ALPN selects the version. Over TCP,
 `Limits::cleartext` selects it. HTTP/2 carries many streams at a time, and HTTP/1.1 carries one.
+`server::Http3` has the same calls over QUIC: see [HTTP/3](http3.md).
 
 The optional `http` feature accepts handlers that use Rust's ecosystem request and response types. [Mount an HTTP-typed handler](http-conversions.md)
 
@@ -245,6 +246,18 @@ which is rare, the bytes of that write count when its last record went.
 On HTTP/1.1, `delivery` gives the delivery of the last exchange until the next request. On
 HTTP/2, it gives the delivery of the stream until you close it, and then `None`. A client that
 resets the stream makes the delivery `Partial` with `Kind::Partial`.
+
+On HTTP/3, the transport is QUIC, and it knows more: `Complete` means that the peer acknowledged
+each body byte and the end of the stream. See [HTTP/3](http3.md#serve-and-send-from-your-own-event-loop).
+
+## Advertise HTTP/3
+
+`advertise(Some(AltSvc { port, max_age }))` makes each later response head of the connection carry
+`alt-svc: h3=":<port>"; ma=<seconds>` (RFC 7838; RFC 9114, section 3.1.1). A client then learns
+that the same host serves HTTP/3 on that UDP port. `advertise(None)` stops it. A response whose
+fields have their own `alt-svc` field keeps it, and gets no second one. Give an endpoint only
+while it accepts connections. On Tokio, `Server::serve_http3` does this for each connection:
+see [HTTP/3](http3.md#serve-http3-on-tokio).
 
 ## Cancel
 

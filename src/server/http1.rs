@@ -3,7 +3,7 @@
 use rstypes::buffer::Lease;
 use rstypes::time::Instant;
 
-use super::{Delivery, Http, Protocol, Response};
+use super::{AltSvc, Delivery, Http, Protocol, Response};
 use crate::body::{Consumer, Outcome};
 use crate::drive::misuse;
 use crate::drive::{Accepted, Error, Kind, Outbound};
@@ -213,8 +213,10 @@ impl Http {
         };
         let base = self.link.accepted().payload;
         let framing = length.map_or(Framing::Chunked, Framing::Length);
+        let mut value = [0; 40];
+        let alt_svc = AltSvc::field(self.advertised, fields, &mut value);
         let (engine, outbound) = self.h1_parts();
-        engine.respond(outbound, status, fields, framing, head)?;
+        engine.respond_with(outbound, status, (alt_svc, fields), framing, head)?;
         let empty = length == Some(0);
         if empty {
             engine.finish(outbound)?;

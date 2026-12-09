@@ -1,6 +1,7 @@
 //! The server on Tokio: the calls of [`rsnetwork::server::Http`], each of which awaits the
 //! progress that it needs, and a [`Server`] that accepts connections and owns their tasks. The
-//! calls are those of [`rsnetwork::bind::server`] on the Tokio [`Socket`].
+//! calls are those of [`rsnetwork::bind::server`] on the Tokio [`Socket`]. A server can also serve
+//! HTTP/3 on a QUIC endpoint with the same handler, and then advertises it.
 
 use core::future::poll_fn;
 use core::num::NonZeroUsize;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 
 use rsnetwork::drive::Error;
 use rsnetwork::message::Version;
-use rsnetwork::server::Http as Core;
+use rsnetwork::server::{AltSvc, Http as Core};
 use rsnetwork::time::Deadline;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -48,12 +49,72 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 /// A connection needs `close`: when its last handle drops before its release, it resets.
 pub type Http = rsnetwork::bind::server::Http<Socket<Core>>;
 
-/// One exchange of a server connection: a request and its response, on one stream.
+/// One exchange of a server connection over TCP: a request and its response, on one stream.
 ///
 /// It has the calls of [`rsnetwork::server::Http`] for its stream, with its rules: a delivery
 /// goes on after the handler finished its response. An exchange that drops ends its handler: a
 /// response that is not finished is cancelled, so the client sees it incomplete.
-pub type Exchange = rsnetwork::bind::server::Exchange<Socket<Core>>;
+pub type StreamExchange = rsnetwork::bind::server::Exchange<Socket<Core>>;
+
+/// One exchange of a [`Server`], which its handler serves: HTTP/1.1 or HTTP/2 over TCP, or
+/// HTTP/3 over QUIC. Each call has the rules of the exchange of its version.
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub type Exchange = rsnetwork::bind::quic::http3::Any<Socket<Core>, crate::udp::Udp>;
+
+/// One exchange of a [`Server`], which its handler serves: HTTP/1.1 or HTTP/2 over TCP.
+#[cfg(not(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
+pub type Exchange = StreamExchange;
+
+/// The exchange of `exchange` for the handler of a server.
+fn any(exchange: StreamExchange) -> Exchange {
+    cfg_select! {
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        ) => Exchange::Stream(exchange),
+        _ => exchange,
+    }
+}
+
+/// A server connection that the tasks of a [`Server`] serve: over TCP, or over QUIC.
+trait Serves: Send + 'static {
+    /// The next request, or `None` when the connection takes no more requests.
+    fn next(&mut self) -> impl Future<Output = Result<Option<Exchange>, Error>> + Send;
+
+    /// Starts the shutdown with `deadline`. A connection that ended refuses it.
+    fn shutdown(&self, deadline: Deadline);
+
+    /// Advertises the HTTP/3 endpoint `alt_svc` on each later response.
+    fn advertise(&self, alt_svc: Option<AltSvc>);
+
+    /// Ends the connection, and gives whether it ended with no error.
+    fn end(self) -> impl Future<Output = bool> + Send;
+}
+
+impl Serves for Http {
+    async fn next(&mut self) -> Result<Option<Exchange>, Error> {
+        Ok(self.request().await?.map(any))
+    }
+
+    fn shutdown(&self, deadline: Deadline) {
+        // A connection that ended refuses the shutdown, and its next request gives the end.
+        let _refused = Self::shutdown(self, deadline);
+    }
+
+    fn advertise(&self, alt_svc: Option<AltSvc>) {
+        Self::advertise(self, alt_svc);
+    }
+
+    async fn end(self) -> bool {
+        self.close().await.is_ok_and(|closed| closed.result.is_ok())
+    }
+}
 
 /// What the close of a [`Server`] reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +147,14 @@ pub struct Report {
 pub struct Server {
     task: Option<JoinHandle<Report>>,
     close: watch::Sender<Option<Deadline>>,
+    /// The HTTP/3 endpoint that each response over TCP advertises.
+    advert: Arc<watch::Sender<Option<AltSvc>>>,
+    /// The accept task of HTTP/3, and its endpoint, which the close of the server closes.
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    http3: Option<(JoinHandle<Report>, crate::quic::Endpoint)>,
 }
 
 impl Server {
@@ -110,12 +179,20 @@ impl Server {
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
         let (close, signal) = watch::channel(None);
+        let advert = Arc::new(watch::Sender::new(None));
         // The connection of an accepted socket, or `None` when `make` or the socket refused.
         let start = move |stream| Http::new(make().ok()?, stream, pools.clone()).ok();
-        let task = tokio::spawn(accept(listener, connections_max, start, Arc::new(handler), signal));
+        let signals = (signal, advert.subscribe());
+        let task = tokio::spawn(accept(listener, connections_max, start, Arc::new(handler), signals));
         Self {
             task: Some(task),
             close,
+            advert,
+            #[cfg(any(
+                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            http3: None,
         }
     }
 
@@ -130,10 +207,61 @@ impl Server {
         // The handle stays in the server until the join, so a drop of this future aborts the task.
         let joined = task.await;
         self.task = None;
-        match joined {
+        let mut report = match joined {
             Ok(report) => report,
             Err(error) => panic::resume_unwind(error.into_panic()),
+        };
+        #[cfg(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        if let Some((task, endpoint)) = &mut self.http3 {
+            let quic = match task.await {
+                Ok(report) => report,
+                Err(error) => panic::resume_unwind(error.into_panic()),
+            };
+            // Each connection drained: the close ends the driver of the endpoint.
+            let _closed = endpoint.close(rsnetwork::h3::Code::NoError as u64).await;
+            self.http3 = None;
+            report = Report {
+                accepted: report.accepted.saturating_add(quic.accepted),
+                refused: report.refused.saturating_add(quic.refused),
+                failed: report.failed.saturating_add(quic.failed),
+                aborted: report.aborted.saturating_add(quic.aborted),
+            };
         }
+        report
+    }
+
+    /// Serves HTTP/3 on `endpoint`, an endpoint that [`Endpoint::http3_server`] made, with
+    /// `handler`, under the rules of [`serve`](Self::serve): each request in a task of its own.
+    /// Then each later HTTP/1.1 and HTTP/2 response of the server advertises the endpoint in its
+    /// `alt-svc` field, with `max_age`, until the endpoint ends. The close of the server drains the
+    /// connections of the endpoint too, and closes it.
+    ///
+    /// [`Endpoint::http3_server`]: crate::quic::Endpoint::http3_server
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn serve_http3<H, F>(&mut self, endpoint: crate::quic::Endpoint, max_age: Duration, handler: H)
+    where
+        H: Fn(Exchange) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let advert = Arc::clone(&self.advert);
+        let task = tokio::spawn(accept_http3(
+            endpoint.clone(),
+            Arc::new(handler),
+            self.close.subscribe(),
+            advert,
+        ));
+        // The endpoint accepts now: the responses over TCP advertise it from here.
+        self.advert.send_replace(Some(AltSvc {
+            port: endpoint.local_addr().port(),
+            max_age,
+        }));
+        self.http3 = Some((task, endpoint));
     }
 }
 
@@ -160,7 +288,7 @@ async fn accept<M, H, F>(
     connections_max: NonZeroUsize,
     mut start: M,
     handler: Arc<H>,
-    mut signal: watch::Receiver<Option<Deadline>>,
+    (mut signal, advert): (watch::Receiver<Option<Deadline>>, watch::Receiver<Option<AltSvc>>),
 ) -> Report
 where
     M: FnMut(TcpStream) -> Option<Http> + Send + 'static,
@@ -210,7 +338,7 @@ where
             Event::Accepted(Ok((stream, _))) => match start(stream) {
                 Some(connection) => {
                     report.accepted = report.accepted.saturating_add(1);
-                    tasks.spawn(run(connection, Arc::clone(&handler), signal.clone()));
+                    tasks.spawn(run(connection, Arc::clone(&handler), signal.clone(), advert.clone()));
                 }
                 None => report.refused = report.refused.saturating_add(1),
             },
@@ -230,11 +358,17 @@ where
 }
 
 /// What the task of a connection waits for.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each request moves one time from its poll to its handler, and a box would add an allocation to each request"
+)]
 enum Next {
     Request(Result<Option<Exchange>, Error>),
     Handled(Result<Result<(), Error>, JoinError>),
     /// The signal changed: the deadline of the close, or `None` when its server dropped.
     Close(Option<Deadline>),
+    /// The HTTP/3 endpoint to advertise changed.
+    Advert,
 }
 
 /// How the task of a connection ended.
@@ -250,14 +384,20 @@ enum Ended {
 /// Serves `connection` until the deadline of the close of the server. At that deadline, the
 /// connection drops with its HTTP/1.1 handler, and each HTTP/2 handler aborts. The task ends
 /// after each handler ended, so no handler outlives the close.
-async fn run<H, F>(connection: Http, handler: Arc<H>, signal: watch::Receiver<Option<Deadline>>) -> Ended
+async fn run<C, H, F>(
+    connection: C,
+    handler: Arc<H>,
+    signal: watch::Receiver<Option<Deadline>>,
+    advert: watch::Receiver<Option<AltSvc>>,
+) -> Ended
 where
+    C: Serves,
     H: Fn(Exchange) -> F,
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
     let mut handlers = JoinSet::new();
     let served = {
-        let mut served = pin!(serve(connection, handler, signal.clone(), &mut handlers));
+        let mut served = pin!(serve(connection, handler, (signal.clone(), advert), &mut handlers));
         let mut expired = pin!(expiry(signal));
         poll_fn(|cx| {
             if let Poll::Ready(clean) = served.as_mut().poll(cx) {
@@ -296,24 +436,34 @@ async fn expiry(mut signal: watch::Receiver<Option<Deadline>>) {
 /// connection. Each HTTP/2 handler is a task of `handlers`. The close of the server,
 /// which `signal` gives, starts its shutdown. Gives whether the connection and each handler ended
 /// with no error.
-async fn serve<H, F>(
-    mut connection: Http,
+async fn serve<C, H, F>(
+    mut connection: C,
     handler: Arc<H>,
-    mut signal: watch::Receiver<Option<Deadline>>,
+    (mut signal, mut advert): (watch::Receiver<Option<Deadline>>, watch::Receiver<Option<AltSvc>>),
     handlers: &mut JoinSet<Result<(), Error>>,
 ) -> bool
 where
+    C: Serves,
     H: Fn(Exchange) -> F,
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
     let (mut failed, mut closing) = (false, false);
+    // The server keeps the sender of `advert` until its tasks end. A server that dropped stops
+    // the advertisement.
+    let mut advertising = true;
+    connection.advertise(*advert.borrow_and_update());
     loop {
         let next = {
-            let mut request = pin!(connection.request());
+            let mut request = pin!(connection.next());
             let mut changed = pin!(closed(&mut signal));
+            let mut advertised = pin!(advert.changed());
             poll_fn(|cx| {
                 if !closing && let Poll::Ready(deadline) = changed.as_mut().poll(cx) {
                     return Poll::Ready(Next::Close(deadline));
+                }
+                if advertising && let Poll::Ready(changed) = advertised.as_mut().poll(cx) {
+                    advertising = changed.is_ok();
+                    return Poll::Ready(Next::Advert);
                 }
                 if let Poll::Ready(Some(handled)) = handlers.poll_join_next(cx) {
                     return Poll::Ready(Next::Handled(handled));
@@ -327,8 +477,11 @@ where
                 closing = true;
                 shutdown(&connection, deadline);
             }
+            Next::Advert => connection.advertise(advertising.then(|| *advert.borrow_and_update()).flatten()),
             Next::Handled(handled) => failed |= !matches!(handled, Ok(Ok(()))),
-            Next::Request(Ok(Some(exchange))) if exchange.head().version() == Version::Http2 => {
+            Next::Request(Ok(Some(exchange)))
+                if !matches!(exchange.head().version(), Version::Http10 | Version::Http11) =>
+            {
                 handlers.spawn(handler(exchange));
             }
             Next::Request(Ok(Some(exchange))) => {
@@ -356,8 +509,7 @@ where
     while let Some(handled) = handlers.join_next().await {
         failed |= !matches!(handled, Ok(Ok(())));
     }
-    let closed = connection.close().await;
-    !failed && closed.is_ok_and(|closed| closed.result.is_ok())
+    !failed & connection.end().await
 }
 
 /// The deadline of the close of the server, when `signal` changes: `None` when the server dropped
@@ -368,11 +520,105 @@ async fn closed(signal: &mut watch::Receiver<Option<Deadline>>) -> Option<Deadli
 
 /// Starts the shutdown of `connection` at the close of the server, with its `deadline`: `None`
 /// when the server dropped its signal, which then aborts the task.
-fn shutdown(connection: &Http, deadline: Option<Deadline>) {
+fn shutdown(connection: &impl Serves, deadline: Option<Deadline>) {
     if let Some(deadline) = deadline {
-        // A connection that ended refuses the shutdown, and its next request gives the end.
-        let _refused = connection.shutdown(deadline);
+        connection.shutdown(deadline);
     }
+}
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+impl Serves for crate::quic::Http3 {
+    async fn next(&mut self) -> Result<Option<Exchange>, Error> {
+        Ok(self.request().await?.map(Exchange::Quic))
+    }
+
+    fn shutdown(&self, deadline: Deadline) {
+        // A connection that ended refuses the shutdown, and its next request gives the end.
+        let _refused = Self::shutdown(self, deadline);
+    }
+
+    /// HTTP/3 advertises nothing: the client is on the endpoint.
+    fn advertise(&self, _: Option<AltSvc>) {}
+
+    async fn end(self) -> bool {
+        self.close().await.is_ok_and(|closed| closed.result.is_ok())
+    }
+}
+
+/// An event of the HTTP/3 accept task.
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+enum Arrival {
+    Accepted(Result<crate::quic::Http3, Error>),
+    Ended(Result<Ended, JoinError>),
+    /// The signal changed, or its server dropped (`false`).
+    Close(bool),
+}
+
+/// Accepts the HTTP/3 connections of `endpoint` until the close of the server, and then drains
+/// and joins them. When the accepts end, the server advertises the endpoint no more.
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+async fn accept_http3<H, F>(
+    endpoint: crate::quic::Endpoint,
+    handler: Arc<H>,
+    mut signal: watch::Receiver<Option<Deadline>>,
+    advert: Arc<watch::Sender<Option<AltSvc>>>,
+) -> Report
+where
+    H: Fn(Exchange) -> F + Send + Sync + 'static,
+    F: Future<Output = Result<(), Error>> + Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    let mut report = Report::default();
+    loop {
+        let event = {
+            let mut changed = pin!(signal.changed());
+            let mut accepted = pin!(endpoint.accept_http3());
+            poll_fn(|cx| {
+                if let Poll::Ready(changed) = changed.as_mut().poll(cx) {
+                    return Poll::Ready(Arrival::Close(changed.is_ok()));
+                }
+                if let Poll::Ready(Some(ended)) = tasks.poll_join_next(cx) {
+                    return Poll::Ready(Arrival::Ended(ended));
+                }
+                accepted.as_mut().poll(cx).map(Arrival::Accepted)
+            })
+            .await
+        };
+        match event {
+            Arrival::Close(true) => {
+                if signal.borrow().is_some() {
+                    break;
+                }
+            }
+            // A dropped server aborts this task: its tasks abort with the set.
+            Arrival::Close(false) => return report,
+            Arrival::Ended(ended) => record(&mut report, ended),
+            Arrival::Accepted(Ok(connection)) => {
+                report.accepted = report.accepted.saturating_add(1);
+                let run = run(connection, Arc::clone(&handler), signal.clone(), advert.subscribe());
+                tasks.spawn(run);
+            }
+            // The endpoint ended, and takes no more connections.
+            Arrival::Accepted(Err(_)) => {
+                report.refused = report.refused.saturating_add(1);
+                break;
+            }
+        }
+    }
+    advert.send_replace(None);
+    while let Some(ended) = tasks.join_next().await {
+        record(&mut report, ended);
+    }
+    report
 }
 
 /// Adds the end of a connection task to `report`. A task that panicked failed.
