@@ -6,6 +6,7 @@ use core::mem;
 use crate::body::{Outcome, Part as BodyPart, Trailers};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
+use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
 use crate::drive::{Error as HostError, Kind, storage};
 use crate::h2::message::{self, Discard, Refusal, Section};
 use crate::message::{RequestHead, ResponseHead, Version, charged, region};
@@ -16,7 +17,7 @@ use crate::time::{Deadline, Instant};
 use crate::value::Method;
 
 use super::frame::{self, Integer, Kind as Frame, Part, Stream, StreamType};
-use super::send::{CONTROL, DECODER, ENCODER, Output};
+use super::send::{CONTROL, DECODER, ENCODER, Output, integer};
 
 /// Local limits for an HTTP/3 connection. QUIC owns stream and connection flow control.
 #[derive(Clone, Copy, Debug)]
@@ -439,6 +440,10 @@ pub struct Connection {
     /// first drive that found no open request, while the encoder holds lines.
     rest: Option<Deadline>,
     pub(super) failed: Option<Error>,
+    /// The qlog of the QUIC connection, or `None`.
+    trace: Option<Trace>,
+    /// The time of the last drive: the time of each qlog event of this engine.
+    clock: Option<Instant>,
 }
 impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -526,7 +531,50 @@ impl Connection {
                 .unwrap_or(usize::MAX)
                 .max(1),
             failed: None,
+            trace: transport.trace().cloned(),
+            clock: None,
         })
+    }
+
+    /// Gives an event to the qlog of the connection, at the time of the last drive.
+    pub(super) fn log(&self, event: impl FnOnce(&Trace, Instant)) {
+        if let (Some(trace), Some(now)) = (&self.trace, self.clock) {
+            event(trace, now);
+        }
+    }
+
+    /// Logs the SETTINGS frame of the peer on `stream`, with each setting that this end reads, and
+    /// the parameters that they set.
+    fn log_settings(&self, stream: StreamId) {
+        let mut payload = [0; 48];
+        let mut len = 0;
+        let settings = &self.settings;
+        for (bit, id, value) in [
+            (1, 1, Some(settings.qpack.table_bytes)),
+            (2, 6, settings.field_section_bytes),
+            (4, 7, Some(settings.qpack.blocked_streams)),
+        ] {
+            if let Some(value) = value.filter(|_| self.settings_seen & bit != 0) {
+                len += integer(&mut payload[len..], id);
+                len += integer(&mut payload[len..], value);
+            }
+        }
+        let settings = &payload[..len];
+        self.log_frame(
+            false,
+            stream,
+            &H3Frame {
+                type_id: Frame::SETTINGS.id(),
+                len: None,
+                fields: H3Fields::Settings(settings),
+            },
+        );
+        self.log(|trace, now| trace.h3_parameters(now, Initiator::Remote, settings));
+    }
+
+    /// Logs a frame of `stream` in the qlog: one that this end created, or one that it parsed.
+    pub(super) fn log_frame(&self, created: bool, stream: StreamId, frame: &H3Frame<'_>) {
+        self.log(|trace, now| trace.h3_frame(now, created, stream.get(), frame));
     }
 
     pub(super) fn at(&self, id: StreamId) -> Result<usize, usize> {
@@ -553,6 +601,7 @@ impl Connection {
         now: Instant,
     ) -> Result<Step, Error> {
         self.live()?;
+        self.clock = Some(now);
         self.rest(now);
         match self.turn(q, input) {
             Ok(step) => Ok(step),
@@ -791,6 +840,17 @@ impl Connection {
         let max = r.bytes.initialized().min(start.saturating_add(self.byte_turn));
         let mut input = &r.bytes.bytes()[start..max];
         let part = self.requests[i].decoder.next(&mut input).map_err(Code::from)?;
+        if let Some(Part::Header(h)) = part {
+            self.log_frame(
+                false,
+                r.id,
+                &H3Frame {
+                    type_id: h.kind.id(),
+                    len: Some(h.len),
+                    fields: H3Fields::None,
+                },
+            );
+        }
         r.at = max - input.len();
         let n = r.at - start;
         if !matches!(part, Some(Part::Bytes { kind: Frame::DATA, .. })) {
@@ -1062,6 +1122,8 @@ impl Connection {
         match &mut self.uni[i].1 {
             Uni::Type(prefix) => {
                 if let Some(ty) = prefix.read(&mut bytes) {
+                    let id = r.id.get();
+                    self.log(|trace, now| trace.h3_stream(now, Initiator::Remote, id, ty));
                     let (kind, critical) = match StreamType::new(ty) {
                         StreamType::Control => (Uni::Control, Some(CONTROL)),
                         StreamType::QpackEncoder => (Uni::Encoder, Some(ENCODER)),
@@ -1104,6 +1166,46 @@ impl Connection {
                 let part = self.control.next(&mut bytes).map_err(Code::from)?;
                 if self.settings_left != 0 {
                     self.settings_left -= (before - bytes.len()) as u64;
+                }
+                // A SETTINGS frame goes to the qlog when its last setting arrives, and a frame with
+                // an identifier with its identifier.
+                match part {
+                    Some(Part::Header(h))
+                        if !matches!(
+                            h.kind,
+                            Frame::SETTINGS
+                                | Frame::GOAWAY
+                                | Frame::MAX_PUSH_ID
+                                | Frame::CANCEL_PUSH
+                                | Frame::PRIORITY_UPDATE
+                                | Frame::PRIORITY_UPDATE_PUSH
+                        ) =>
+                    {
+                        self.log_frame(
+                            false,
+                            r.id,
+                            &H3Frame {
+                                type_id: h.kind.id(),
+                                len: Some(h.len),
+                                fields: H3Fields::None,
+                            },
+                        );
+                    }
+                    // A PRIORITY_UPDATE goes to the qlog when its value parses.
+                    Some(Part::Id { kind, id })
+                        if !matches!(kind, Frame::PRIORITY_UPDATE | Frame::PRIORITY_UPDATE_PUSH) =>
+                    {
+                        self.log_frame(
+                            false,
+                            r.id,
+                            &H3Frame {
+                                type_id: kind.id(),
+                                len: crate::varint::len(id).map(|n| n as u64 + self.control.left()),
+                                fields: H3Fields::Id(id),
+                            },
+                        );
+                    }
+                    _ => {}
                 }
                 match part {
                     Some(Part::Header(h)) if h.kind == Frame::SETTINGS => {
@@ -1226,12 +1328,22 @@ impl Connection {
                     self.encoder.set_peer(self.settings.qpack).map_err(|_| Code::Settings)?;
                     self.peer = Some(self.settings);
                     event = Some(Event::Settings(self.settings));
+                    self.log_settings(r.id);
                 }
             }
         }
         r.at = end - bytes.len();
         q.release(r.id, (r.at - start) as u64)?;
         if let Some((id, priority)) = reprioritized {
+            self.log_frame(
+                false,
+                r.id,
+                &H3Frame {
+                    type_id: Frame::PRIORITY_UPDATE.id(),
+                    len: None,
+                    fields: H3Fields::Priority(id.get(), priority.field().value),
+                },
+            );
             self.reprioritize(q, id, priority)?;
         }
         Ok(event)

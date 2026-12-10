@@ -105,6 +105,7 @@ fn main() -> Result<()> {
                 budget: &budget,
                 clock: Arc::new(DefaultTimeProvider),
                 entropy: Entropy::System,
+                diagnostics: Default::default(),
             })?;
             (
                 UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
@@ -126,6 +127,7 @@ fn main() -> Result<()> {
                 budget: &budget,
                 clock: Arc::new(DefaultTimeProvider),
                 entropy: Entropy::System,
+                diagnostics: Default::default(),
             })?;
             let socket = UdpSocket::bind(address)?;
             writeln!(io::stdout(), "LISTEN {}", socket.local_addr()?)?;

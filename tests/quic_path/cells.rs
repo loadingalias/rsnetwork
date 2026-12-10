@@ -41,6 +41,7 @@ fn seeded_run(seed: u64) -> Transcript {
         },
         down: faulty(),
         marking: Marking::Ecn,
+        ..Setup::default()
     });
     let mut at = ms(0);
     for (len, path_bytes) in [(200_000, usize::MAX), (100_000, 1200)] {
@@ -87,6 +88,7 @@ fn a_transfer_through_seeded_loss_and_reordering_delivers_each_byte_once_in_orde
         up: link.clone(),
         down: link,
         marking: Marking::Off,
+        ..Setup::default()
     });
     let stream = pair.open(Direction::Unidirectional);
     feed(&mut pair.client, stream, 0, LEN, LEN / 4);
@@ -149,6 +151,7 @@ fn connections_that_share_a_bottleneck_each_get_their_fair_share_within_25_perce
                     ..Link::default()
                 },
                 marking: Marking::Off,
+                ..Setup::default()
             })
         })
         .collect();

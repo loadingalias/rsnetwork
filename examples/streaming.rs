@@ -237,6 +237,7 @@ impl Host {
             budget: &budget,
             clock: Arc::new(DefaultTimeProvider),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })?;
         let limits = client::Limits {
             head: HEAD,
@@ -793,6 +794,7 @@ fn server_config() -> Result<ServerConfig> {
         budget: &budget()?,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?)
 }
 

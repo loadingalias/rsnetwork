@@ -159,7 +159,13 @@ fn a_packet_of_the_path_that_the_connection_left_is_lost_at_the_time_threshold_o
         )
         .unwrap();
     history
-        .detect(&mut paths, at(20), (&mut Work::default(), &UNBOUNDED), |_| Ok(()))
+        .detect(
+            &mut paths,
+            at(20),
+            (&mut Work::default(), &UNBOUNDED),
+            |_, _| {},
+            |_| Ok(()),
+        )
         .unwrap();
     let fallback = |paths: &Paths| paths.validation.as_ref().unwrap().fallback.stats().bytes_in_flight;
     assert_eq!(paths.active.stats().packets_lost, 1, "packet 1, behind packet 0");
@@ -168,7 +174,13 @@ fn a_packet_of_the_path_that_the_connection_left_is_lost_at_the_time_threshold_o
     let due = at(0).checked_add(Duration::from_micros(112_500)).unwrap();
     assert_eq!(history.loss_time, Some(due));
     history
-        .detect(&mut paths, due, (&mut Work::default(), &UNBOUNDED), |_| Ok(()))
+        .detect(
+            &mut paths,
+            due,
+            (&mut Work::default(), &UNBOUNDED),
+            |_, _| {},
+            |_| Ok(()),
+        )
         .unwrap();
     assert_eq!(fallback(&paths), 0);
     assert_eq!(
@@ -198,7 +210,13 @@ fn a_loss_run_of_the_path_that_the_connection_left_does_not_join_a_loss_on_the_n
         )
         .unwrap();
     history
-        .detect(&mut paths, at(3), (&mut Work::default(), &UNBOUNDED), |_| Ok(()))
+        .detect(
+            &mut paths,
+            at(3),
+            (&mut Work::default(), &UNBOUNDED),
+            |_, _| {},
+            |_| Ok(()),
+        )
         .unwrap();
     assert_eq!(paths.active.stats().packets_lost, 2);
     // One second later, the new path loses its first packet. That is one loss, and no persistent
@@ -216,7 +234,13 @@ fn a_loss_run_of_the_path_that_the_connection_left_does_not_join_a_loss_on_the_n
         )
         .unwrap();
     history
-        .detect(&mut paths, at(1001), (&mut Work::default(), &UNBOUNDED), |_| Ok(()))
+        .detect(
+            &mut paths,
+            at(1001),
+            (&mut Work::default(), &UNBOUNDED),
+            |_, _| {},
+            |_| Ok(()),
+        )
         .unwrap();
     let path = paths.active.stats();
     assert_eq!((path.packets_lost, path.congestion_window), (1, 8400));
@@ -354,7 +378,13 @@ fn a_probe_of_the_datagram_size_settles_on_its_path_after_the_connection_left_th
             )
             .unwrap();
         history
-            .detect(&mut paths, at(1000), (&mut Work::default(), &UNBOUNDED), |_| Ok(()))
+            .detect(
+                &mut paths,
+                at(1000),
+                (&mut Work::default(), &UNBOUNDED),
+                |_, _| {},
+                |_| Ok(()),
+            )
             .unwrap();
         // The search of that path goes on when the connection returns: no probe waits with no end.
         let mtu = paths.validation.as_ref().unwrap().fallback.mtu;

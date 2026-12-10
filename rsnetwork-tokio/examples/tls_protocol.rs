@@ -412,6 +412,7 @@ async fn connect(address: SocketAddr, root: &[u8]) -> Result<Stream> {
         budget: &budget,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
     let core = tls::Stream::connect(&config, NAME, LIMITS, Clock.domain(), &budget)?;
     let socket = TcpSocket::new_v4()?;
@@ -433,6 +434,7 @@ fn server_config() -> Result<ServerConfig> {
         budget: &budget()?,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?)
 }
 

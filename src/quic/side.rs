@@ -196,7 +196,7 @@ impl Flows {
             .ack(ack, paths, now, delay, (work, &CALL), |_| {})?
             .expect("a call has no visit limit");
         let delivered = acked.eliciting;
-        let congestion = space.history.detect(paths, now, (work, &CALL), |_| Ok(()))?;
+        let congestion = space.history.detect(paths, now, (work, &CALL), |_, _| {}, |_| Ok(()))?;
         paths.active.acknowledged(acked, now, limited && !congestion);
         if let Some(at) = space.history.loss_time
             && self.deadline.is_none_or(|old| old.as_nanos() > at.as_nanos())
@@ -268,7 +268,9 @@ impl Flows {
             // A scan that a limit stopped is due at once, so the sweep stops at its flow.
             let stopped = !work.visit(limits) || {
                 if due(&space.history) {
-                    space.history.detect(paths, now, (work, limits), |_| Ok(()))?;
+                    space
+                        .history
+                        .detect(paths, now, (work, limits), |_, _| {}, |_| Ok(()))?;
                 }
                 due(&space.history)
             };

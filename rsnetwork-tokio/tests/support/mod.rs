@@ -52,6 +52,7 @@ pub(crate) fn server_profile(profile: tls::KeyExchangeProfile) -> ServerConfig {
             budget: &budget(),
             clock: Arc::new(At),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         },
         profile,
     )
@@ -73,6 +74,7 @@ pub(crate) fn client_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile)
             budget: &budget(),
             clock: Arc::new(At),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         },
         profile,
     )

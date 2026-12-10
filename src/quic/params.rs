@@ -39,6 +39,9 @@ impl fmt::Debug for PreferredAddress {
     }
 }
 
+/// The `ack_delay_exponent` of an end that sends none (RFC 9000, section 18.2).
+pub(crate) const ACK_DELAY_EXPONENT_DEFAULT: u8 = 3;
+
 /// The transport parameters of one end. [`Parameters::default`] has the default value of each
 /// parameter, which the encoding then omits.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,7 +127,7 @@ impl Default for Parameters {
             stream_bytes_uni_initial: 0,
             streams_bidi_initial: 0,
             streams_uni_initial: 0,
-            ack_delay_exponent: 3,
+            ack_delay_exponent: ACK_DELAY_EXPONENT_DEFAULT,
             ack_delay_max: Duration::from_millis(25),
             migration: Migration::Allowed,
             preferred_address: None,

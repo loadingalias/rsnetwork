@@ -369,6 +369,7 @@ fn server_config(budget: &Budget) -> ServerConfig {
         budget,
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }

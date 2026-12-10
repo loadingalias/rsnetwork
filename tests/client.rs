@@ -209,6 +209,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }
@@ -223,6 +224,7 @@ fn client_config(protocols: &[&[u8]]) -> ClientConfig {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }

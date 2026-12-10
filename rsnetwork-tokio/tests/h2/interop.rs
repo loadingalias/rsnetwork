@@ -181,6 +181,7 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
     let limits = server::Limits {
         head: HEAD,
@@ -508,6 +509,7 @@ fn client_config(directory: &Path) -> Result<ClientConfig> {
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?)
 }
 

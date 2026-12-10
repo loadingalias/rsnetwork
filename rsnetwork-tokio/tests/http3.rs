@@ -76,6 +76,7 @@ fn endpoint() -> Endpoint {
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT).unwrap());

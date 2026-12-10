@@ -51,6 +51,7 @@ and rustls 0.24 has no default provider of the process.
 | `budget` | The budget that the stored sessions are charged to |
 | `clock` | The wall clock that checks the validity of each certificate |
 | `entropy` | `Entropy::System` (the `os-entropy` feature), or `Entropy::Seeded(generator)` (see [Replay a run](#replay-a-run)) |
+| `diagnostics` | The key log, the capture, and the qlog of each connection. `Sinks::default()` has none (see [record the key log, a capture, and a qlog](diagnostics.md)) |
 
 | `ServerOptions` field | Meaning |
 | --- | --- |
@@ -61,6 +62,7 @@ and rustls 0.24 has no default provider of the process.
 | `budget` | The budget that the stored sessions are charged to |
 | `clock` | The wall clock that checks each client certificate and session |
 | `entropy` | `Entropy::System` (the `os-entropy` feature), or `Entropy::Seeded(generator)` |
+| `diagnostics` | The key log, the capture, and the qlog of each connection. `Sinks::default()` has none |
 
 `ClientConfig::new` and `ServerConfig::new` refuse with `Kind::Misuse` when a configuration
 cannot work: no root, a certificate that does not parse, a key that does not match its
@@ -120,6 +122,7 @@ fn serve(
         budget: &budget,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
 
     // One connection: the HTTP/1.1 engine with its plaintext queues, inside `Tls`, inside the

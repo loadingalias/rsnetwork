@@ -34,6 +34,17 @@ impl Connection {
                 let traffic = &mut self.traffic;
                 traffic.received_datagrams = traffic.received_datagrams.saturating_add(1);
                 traffic.received_bytes = traffic.received_bytes.saturating_add(bytes.len() as u64);
+                if let Some(capture) = &self.capture {
+                    capture.datagram(
+                        now,
+                        &Datagram {
+                            from: path.peer,
+                            to: path.local,
+                            ecn,
+                            bytes,
+                        },
+                    );
+                }
             }
             let suffix = datagram.and_then(endpoint::reset_suffix).copied();
             let Some(next) = datagrams.next_packet() else {
@@ -143,7 +154,7 @@ impl Connection {
         }
         if self.outcome.is_none()
             && self.ending.is_none()
-            && let Err(failure) = self.advance(work)
+            && let Err(failure) = self.advance(work, now)
         {
             self.fail(failure, now);
         }
@@ -289,6 +300,7 @@ impl Connection {
             self.paths.active.pacing_wait = None;
         }
         if reached(self.idle_deadline()?, now)? {
+            self.log_close(now, Initiator::Local, &qlog::Close::IdleTimeout);
             return Err(IDLE);
         }
         if reached(self.keep_alive_at()?, now)?
@@ -408,14 +420,23 @@ impl Connection {
         }
         let congestion = self.detect_loss(level, now, work)?;
         self.paths.active.acknowledged(acked, now, limited && !congestion);
+        if let Some(trace) = &mut self.qlog {
+            trace.metrics(now, self.paths.active.metrics());
+        }
         Ok(true)
     }
 
     fn detect_loss(&mut self, level: Level, now: Instant, work: &mut Work) -> Result<bool, Error> {
         let space = &mut self.spaces[level as usize];
+        let qlog = &self.qlog;
+        let gone = |number, reordered| {
+            if let Some(trace) = qlog {
+                trace.lost(now, level.packet_type(), number, reordered);
+            }
+        };
         space
             .history
-            .detect(&mut self.paths, now, (work, &self.limits.turn), |record| {
+            .detect(&mut self.paths, now, (work, &self.limits.turn), gone, |record| {
                 match record {
                     record @ (Record::IssueId(_) | Record::RetireId(_) | Record::NewToken) => self.ids.lost(record),
                     // The recovery layer takes these records.
@@ -589,6 +610,31 @@ impl Connection {
         let number = packet.number();
         if self.spaces[level as usize].ranges.seen(number) {
             return Ok(());
+        }
+        if let Some(trace) = &self.qlog {
+            let (dcid, scid) = match *packet.header() {
+                Header::Protected { dcid, scid, .. } => (dcid, (level != Level::Data).then_some(scid)),
+                _ => (self.local_cid, None),
+            };
+            let exponent = self
+                .peer
+                .as_ref()
+                .map_or(ACK_DELAY_EXPONENT_DEFAULT, |p| p.ack_delay_exponent);
+            trace.packet(
+                now,
+                false,
+                &qlog::Packet {
+                    header: qlog::Header {
+                        kind: level.packet_type(),
+                        number,
+                        dcid,
+                        scid,
+                    },
+                    length: packet.wire_bytes(),
+                    payload: packet.plaintext(),
+                    ack_delay_exponent: exponent,
+                },
+            );
         }
         // After its move to its preferred address, a server drops each newer packet that arrives
         // at the address that it left, and reads a delayed one (RFC 9000, section 9.6.2).

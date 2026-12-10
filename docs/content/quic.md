@@ -228,6 +228,9 @@ no cryptography of its own, and installs no provider for the process.
 The counters of `recovery()` start again on each new path. After the end of a connection, both
 calls give the values at its end, until the close of the endpoint.
 
+For each packet and its frames, record a qlog and a capture of the connection: see [record the key
+log, a capture, and a qlog](diagnostics.md).
+
 ## Keep an idle connection open
 
 `Connection::keep_alive(Some(interval))` sends a PING each time the connection had no activity

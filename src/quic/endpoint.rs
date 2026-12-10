@@ -28,7 +28,8 @@ use table::Table;
 use super::connection::RESET_ROUTES;
 use super::packet::{self, Header, Kind as PacketKind};
 use super::{Connection, ConnectionId, Limits, Path};
-use crate::drive::{Error, Kind};
+use crate::diagnostic::capture::Datagram;
+use crate::drive::{Ecn, Error, Kind};
 use crate::tls;
 
 pub(super) const NO_ROOM: Error = Error::new(Kind::Overload, "the QUIC endpoint reached its capacity");
@@ -260,6 +261,26 @@ impl Endpoint {
     /// accepted or existing connection. The caller supplies space for the stateless reply, which
     /// goes back on `path`. A 1,200-byte buffer fits every reply.
     pub fn route(&mut self, path: Path, bytes: &[u8], reply: &mut [u8], now: Instant) -> Result<Route, Error> {
+        let route = self.routed(path, bytes, reply, now)?;
+        // A connection captures each datagram that it takes, and the endpoint each other one.
+        if let Some(capture) = &self.config.diagnostics.capture
+            && !matches!(route, Route::Accepted(_) | Route::Existing(_))
+        {
+            let datagram = |from, to, bytes| Datagram {
+                from,
+                to,
+                ecn: Ecn::NotEct,
+                bytes,
+            };
+            capture.datagram(now, &datagram(path.peer, path.local, bytes));
+            if let Route::Reply(len) = route {
+                capture.datagram(now, &datagram(path.local, path.peer, &reply[..len]));
+            }
+        }
+        Ok(route)
+    }
+
+    fn routed(&mut self, path: Path, bytes: &[u8], reply: &mut [u8], now: Instant) -> Result<Route, Error> {
         let peer = path.peer;
         if self.resets != 0
             && let Some(tail) = reset_suffix(bytes)

@@ -182,6 +182,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
             budget: &budget(CLIENT_END, 1 << 24),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })
         .unwrap()
     };
@@ -199,6 +200,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
             budget: &budget(SERVER_END, 1 << 24),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })
         .unwrap()
     };
@@ -389,6 +391,7 @@ fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
         budget: &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let small = Budget::new(NonZeroU64::new(1024).unwrap());
@@ -419,6 +422,7 @@ fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
         budget: &budget,
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let (refused, count) =
@@ -505,6 +509,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
         budget: &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
         clock: client_clock.clone(),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let server_config = ServerConfig::new(ServerOptions {
@@ -518,6 +523,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
         budget: &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
         clock: server_clock.clone(),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     for squeezed in [&client_clock, &server_clock] {

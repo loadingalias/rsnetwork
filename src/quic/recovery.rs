@@ -19,6 +19,7 @@ use super::path::{Mtu, Path, Probe, Validation};
 use super::reassembly::grow;
 use super::stream::StreamId;
 use super::{ConnectionId, VARINT_MAX, Writer, varint_len};
+use crate::diagnostic::qlog::Metrics;
 use crate::drive::{Ecn, Error, Kind, TurnLimits, Work};
 
 pub(super) const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused QUIC recovery state");
@@ -191,6 +192,19 @@ impl PathState {
 
     pub(super) fn room(&self) -> u64 {
         self.controller.window.saturating_sub(self.flight)
+    }
+
+    /// The recovery metrics of the qlog.
+    pub(super) fn metrics(&self) -> Metrics {
+        Metrics {
+            min_rtt: self.minimum,
+            smoothed_rtt: self.smoothed,
+            latest_rtt: self.latest,
+            rtt_variance: self.variation,
+            pto_count: self.backoff,
+            congestion_window: self.controller.window,
+            bytes_in_flight: self.flight,
+        }
     }
 
     fn interval_ns(&self, bytes: u64) -> u64 {
@@ -1288,6 +1302,7 @@ impl History {
         paths: &mut Paths,
         now: Instant,
         (work, limits): (&mut Work, &TurnLimits),
+        gone: impl Fn(u64, bool),
         mut lost: impl FnMut(Record) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         let previous_collapse = paths.active.collapsed;
@@ -1336,6 +1351,7 @@ impl History {
                 paths.active.lost = paths.active.lost.saturating_add(1);
                 large = Some(large.unwrap_or(true) && packet.bytes > DATAGRAM_MIN as u64);
             }
+            gone(packet.number, reordered);
             let packet = self.remove(paths, at, Settlement::Lost);
             at = next;
             for record in packet.records.iter() {

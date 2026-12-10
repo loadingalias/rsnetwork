@@ -67,21 +67,35 @@ impl Connection {
         if self.ending.is_none() {
             self.fit();
             match self.build(out, segments, send) {
-                Ok(sent) => return Ok(self.counted(sent)),
+                Ok(sent) => return Ok(self.counted(sent, out, now)),
                 Err(failure) => self.fail(failure, now),
             }
         }
         let sent = self.closing(out, send);
-        Ok(self.counted(sent))
+        Ok(self.counted(sent, out, now))
     }
 
-    /// Counts the datagrams of `sent` in the traffic of the connection.
-    fn counted(&mut self, sent: Option<Transmission>) -> Option<Transmission> {
+    /// Counts the datagrams of `sent`, at the start of `out`, in the traffic of the connection,
+    /// and captures each one.
+    fn counted(&mut self, sent: Option<Transmission>, out: &[u8], now: Instant) -> Option<Transmission> {
         if let Some(sent) = sent {
             let traffic = &mut self.traffic;
             let datagrams = sent.len.div_ceil(sent.segment_bytes) as u64;
             traffic.sent_datagrams = traffic.sent_datagrams.saturating_add(datagrams);
             traffic.sent_bytes = traffic.sent_bytes.saturating_add(sent.len as u64);
+            if let Some(capture) = &self.capture {
+                for bytes in out[..sent.len].chunks(sent.segment_bytes) {
+                    capture.datagram(
+                        now,
+                        &Datagram {
+                            from: sent.path.local,
+                            to: sent.path.peer,
+                            ecn: sent.ecn,
+                            bytes,
+                        },
+                    );
+                }
+            }
         }
         sent
     }
@@ -354,7 +368,13 @@ impl Connection {
     /// Seals the packet of `builder`, which has the number `number` of `level`. Gives its bytes.
     /// Refuses a packet past the limit of its key: this end then sends no packet more with it
     /// (RFC 9001, section 6.6).
-    fn seal(&mut self, level: Level, builder: Builder<'_>, number: u64) -> Result<usize, Failure> {
+    fn seal(
+        &mut self,
+        level: Level,
+        builder: Builder<'_>,
+        (number, dcid): (u64, ConnectionId),
+        now: Instant,
+    ) -> Result<usize, Failure> {
         if self.key_use(level).is_some_and(|(sealed, limit)| sealed >= limit) {
             return Err(Failure::transport(
                 ErrorCode::AEAD_LIMIT_REACHED,
@@ -365,6 +385,23 @@ impl Connection {
         let (keys, _) = self
             .keys(level)
             .ok_or(Error::new(Kind::Unsupported, "a QUIC level has no keys for its packet"))?;
+        if let Some(trace) = &self.qlog {
+            trace.packet(
+                now,
+                true,
+                &qlog::Packet {
+                    header: qlog::Header {
+                        kind: level.packet_type(),
+                        number,
+                        dcid,
+                        scid: (level != Level::Data).then_some(self.initial_local),
+                    },
+                    length: builder.sealed_bytes(),
+                    payload: builder.payload(),
+                    ack_delay_exponent: ACK_DELAY_EXPONENT_DEFAULT,
+                },
+            );
+        }
         let len = builder.seal(keys).map_err(|_| {
             Failure::local(Error::new(
                 Kind::Unsupported,
@@ -419,7 +456,7 @@ impl Connection {
             return Err(Failure::local(recovery::NO_ROOM));
         }
         let Output { builder, records, .. } = output;
-        let len = self.seal(Level::Data, builder, number)?;
+        let len = self.seal(Level::Data, builder, (number, dcid), now)?;
         self.sent_to(peer, dcid);
         if record.is_none() {
             return Ok(Some(len));
@@ -672,7 +709,7 @@ impl Connection {
             builder.pad_to(minimum).map_err(overflow)?;
         }
         let in_flight = eliciting || builder.room() < before_pad;
-        let len = self.seal(level, builder, number)?;
+        let len = self.seal(level, builder, (number, dcid), now)?;
         self.sent_to(self.paths.active.addresses.peer, dcid);
         self.spaces[level as usize].history.ect_sent += u64::from(mark == Ecn::Ect0);
         // A bare ACK has a record of no bytes too: a later ACK of its space that covers it shows

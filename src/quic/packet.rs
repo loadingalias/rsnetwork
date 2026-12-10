@@ -581,6 +581,16 @@ impl Packet {
         self.key_phase
     }
 
+    /// The plaintext frames of the packet.
+    pub(crate) fn plaintext(&self) -> &[u8] {
+        &self.bytes.bytes()[self.payload.clone()]
+    }
+
+    /// The bytes of the packet on the wire: its header, its payload, and its tag.
+    pub(crate) fn wire_bytes(&self) -> usize {
+        self.bytes.bytes().len()
+    }
+
     /// The frames of the packet, as a view of the region that it arrived in. Parse them with
     /// [`Frame::parse`].
     pub fn payload(&self) -> Lease {
@@ -766,6 +776,17 @@ impl<'a> Builder<'a> {
             number,
             end,
         })
+    }
+
+    /// The plaintext frames so far.
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.out[self.at + self.number_len..self.end]
+    }
+
+    /// The bytes of the packet after its seal, which pads a short payload for the sample of the
+    /// header protection.
+    pub(crate) fn sealed_bytes(&self) -> usize {
+        self.end.max(self.at + NUMBER_MAX) + TAG
     }
 
     /// The room for frames, after the frames so far and before the tag.

@@ -202,6 +202,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::Seeded(root.child(LABEL, 0)),
+        diagnostics: Default::default(),
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
@@ -212,6 +213,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::Seeded(root.child(LABEL, 1)),
+        diagnostics: Default::default(),
     })
     .unwrap();
     (client, server)

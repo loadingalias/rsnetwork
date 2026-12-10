@@ -79,6 +79,7 @@ fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
@@ -89,6 +90,7 @@ fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     (

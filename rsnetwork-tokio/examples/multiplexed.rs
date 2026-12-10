@@ -580,6 +580,7 @@ fn serve(listener: TcpListener, signals: &Arc<Signals>) -> Result<(Server, Serve
         budget: &budget,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
     let limits = server::Limits {
         head: HEAD,
@@ -696,6 +697,7 @@ async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http2> {
         budget: &budget,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
     let limits = client::Limits {
         head: HEAD,
@@ -874,6 +876,7 @@ mod http3 {
             budget: &budget,
             clock: Arc::new(DefaultTimeProvider),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })?;
         let path = endpoint.path(address)?;
         let core = quic::Connection::client(&config, NAME, path, QUIC, &budget, Clock.now())?;

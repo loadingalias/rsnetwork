@@ -6,7 +6,7 @@ use super::*;
 impl Connection {
     /// Runs rustls on the CRYPTO data in order, one level at a time, until it needs more, a limit
     /// of the turn stops it, or the budget cannot pay for the next call.
-    pub(super) fn advance(&mut self, work: &mut Work) -> Result<(), Failure> {
+    pub(super) fn advance(&mut self, work: &mut Work, now: Instant) -> Result<(), Failure> {
         self.wait = None;
         loop {
             if matches!(self.tls, Tls::Failed) || self.ending.is_some() || self.outcome.is_some() {
@@ -65,7 +65,7 @@ impl Connection {
             self.held.after(bytes, &own);
             self.tls = next.map_err(|error| Failure::tls(&error))?;
             taken?;
-            self.completed()?;
+            self.completed(now)?;
             // rustls reports what a call consumed by the next call at the latest, so a stall is two
             // calls in a row on the same data that consume nothing, give no event, and keep the
             // level: then the engine waits for the rest of a message. A limit of the turn can come
@@ -213,7 +213,7 @@ impl Connection {
 
     /// When rustls completed the handshake: the facts, the parameters of the peer, and on a
     /// server the confirmation and its HANDSHAKE_DONE.
-    fn completed(&mut self) -> Result<(), Failure> {
+    fn completed(&mut self, now: Instant) -> Result<(), Failure> {
         // rustls gives the regular exporter one time, when the handshake completed.
         self.tls = match core::mem::replace(&mut self.tls, Tls::Failed) {
             Tls::Client(ClientHandshake::Complete(mut connection)) => {
@@ -255,6 +255,9 @@ impl Connection {
             if let End::Client { preferred: slot, .. } = &mut self.end {
                 *slot = chosen;
             }
+        }
+        if let Some(trace) = &self.qlog {
+            trace.parameters(now, Initiator::Remote, &parameters);
         }
         self.peer = Some(parameters);
         self.streams.peer(&parameters);

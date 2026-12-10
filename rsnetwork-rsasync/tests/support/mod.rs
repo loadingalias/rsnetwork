@@ -64,6 +64,7 @@ pub(crate) fn server_config() -> ServerConfig {
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }
@@ -82,6 +83,7 @@ fn client_with(protocols: &[&[u8]]) -> ClientConfig {
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }

@@ -29,6 +29,8 @@
 //! [`tls`] is TLS 1.3 (the default `tls` feature): the configuration of each end, and the engine
 //! that runs an HTTP engine over TLS records, with the cryptography of rscrypto. [`quic`] is the
 //! QUIC transport of the family, on the QUIC API of rustls, with the `tls` feature.
+//! [`diagnostic`] is the TLS key log, the packet capture, and the qlog of the connections of a
+//! TLS configuration, each to a bounded sink that the caller reads.
 //!
 //! The `http` feature adds `http`, which converts checked messages to the types of the `http`
 //! crate. The `tower` feature adds `tower`, which dispatches Tower services on a host that drives
@@ -62,6 +64,8 @@ pub mod body;
 pub mod client;
 #[cfg(feature = "coding")]
 pub mod coding;
+#[cfg(feature = "tls")]
+pub mod diagnostic;
 #[cfg(feature = "dns")]
 pub mod dns;
 pub mod drive;

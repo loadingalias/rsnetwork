@@ -46,12 +46,15 @@ use super::crypto;
 use super::endpoint::{self, Issuer};
 use super::frame::{Ack, Direction, Frame, STREAMS_MAX};
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
-use super::params::{Migration, Parameters, PreferredAddress, Sender};
+use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, PreferredAddress, Sender};
 use super::path::{Path, Probe, Validation};
 use super::reassembly::Refused;
 use super::recovery::{self, DataRange, History, Output, PathState, Paths, Received, Record, RecoveryStats, Sent};
 use super::stream::{self, Event, Priority, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
+use crate::diagnostic::capture::Datagram;
+use crate::diagnostic::qlog::{self, Initiator, PacketType, Trace};
+use crate::diagnostic::{Capture, Sink, Sinks};
 use crate::drive::{Blocked, Ecn, Error, Kind, Progress, Turn, TurnLimits, Work};
 use crate::tls::memory::{self, ClientStore, Cost, Held, Own, Owns};
 use crate::tls::{self, Facts, Negotiated};
@@ -244,6 +247,14 @@ impl Level {
             PacketKind::OneRtt => Some(Self::Data),
             // 0-RTT is off: no level reads it.
             PacketKind::ZeroRtt => None,
+        }
+    }
+
+    const fn packet_type(self) -> PacketType {
+        match self {
+            Self::Initial => PacketType::Initial,
+            Self::Handshake => PacketType::Handshake,
+            Self::Data => PacketType::OneRtt,
         }
     }
 }
@@ -802,6 +813,10 @@ pub struct Connection {
     reading: Option<Reading>,
     /// The packets that the engine did not take: it had no room for their stream data.
     refused: u64,
+    /// The capture of each datagram of this end, or `None`.
+    capture: Option<Sink<Capture>>,
+    /// The qlog of this connection, or `None`.
+    qlog: Option<Trace>,
 }
 
 /// The frames of an opened packet: its payload, and the offset of the next frame.
@@ -1021,6 +1036,7 @@ impl Connection {
                 .map(|needs| Tls::Client(ClientHandshake::NeedsInput(needs)))
         });
         connection.tls = started.map_err(|failure| failure.error)?;
+        connection.diagnose(&config.diagnostics, now);
         Ok(connection)
     }
 
@@ -1116,6 +1132,7 @@ impl Connection {
         if let End::Server { parameters: slot, .. } = &mut connection.end {
             *slot = Some(parameters);
         }
+        connection.diagnose(&config.diagnostics, now);
         Ok(connection)
     }
 
@@ -1230,7 +1247,29 @@ impl Connection {
             ),
             reading: None,
             refused: 0,
+            capture: None,
+            qlog: None,
         })
+    }
+
+    /// Starts the diagnostics of `sinks`: the capture of each datagram, and the qlog trace, which
+    /// starts with the addresses and the transport parameters of this end.
+    fn diagnose(&mut self, sinks: &Sinks, now: Instant) {
+        self.capture.clone_from(&sinks.capture);
+        if let Some(sink) = &sinks.qlog {
+            let trace = Trace::new(sink.clone(), self.original_cid);
+            let active = &self.paths.active;
+            trace.started(now, active.addresses, self.local_cid, active.remote_cid);
+            trace.parameters(now, Initiator::Local, &self.parameters());
+            self.qlog = Some(trace);
+        }
+    }
+
+    /// Logs the end of the connection in its qlog: a close of `initiator`.
+    fn log_close(&self, now: Instant, initiator: Initiator, close: &qlog::Close) {
+        if let Some(trace) = &self.qlog {
+            trace.closed(now, initiator, close);
+        }
     }
 
     /// The transport parameters of this end.
@@ -1255,6 +1294,11 @@ impl Connection {
                 .map(|_| stream::UNRELIABLE_FRAME_BYTES_MAX),
             ..Parameters::default()
         }
+    }
+
+    /// The qlog of this connection, which HTTP/3 shares.
+    pub(crate) const fn trace(&self) -> Option<&Trace> {
+        self.qlog.as_ref()
     }
 
     /// The connection ID of this end, which the packets of the peer carry: route them to this
@@ -1620,6 +1664,26 @@ impl Connection {
         } else {
             None
         };
+        match (close, self.peer_close) {
+            (Some(Close { code, frame_type }), _) => self.log_close(
+                now,
+                Initiator::Local,
+                &match frame_type {
+                    Some(_) => qlog::Close::Transport(code),
+                    None => qlog::Close::Application(code),
+                },
+            ),
+            (None, Some(peer)) => self.log_close(
+                now,
+                Initiator::Remote,
+                &match peer {
+                    PeerClose::StatelessReset => qlog::Close::StatelessReset,
+                    PeerClose::Application(code) => qlog::Close::Application(code),
+                    PeerClose::Transport { code, .. } => qlog::Close::Transport(code.0),
+                },
+            ),
+            (None, None) => {}
+        }
         if until.is_none() && close.is_none() {
             self.outcome = Some(outcome);
             return;

@@ -91,6 +91,7 @@ pub use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 pub use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
 pub use stream::{Stream, StreamLimits};
 
+use crate::diagnostic::{Keys, Side, Sinks};
 use crate::drive::{
     Accepted, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, Turn, TurnLimits, Work,
 };
@@ -148,6 +149,8 @@ pub struct ClientOptions<'a> {
     pub clock: Arc<dyn TimeProvider>,
     /// Where the randomness of each handshake and key comes from.
     pub entropy: Entropy,
+    /// The diagnostic sinks of each connection. [`Sinks::default`] has none.
+    pub diagnostics: Sinks,
 }
 
 /// The choices of a TLS server.
@@ -170,6 +173,8 @@ pub struct ServerOptions<'a> {
     pub clock: Arc<dyn TimeProvider>,
     /// Where the randomness of each handshake and key comes from.
     pub entropy: Entropy,
+    /// The diagnostic sinks of each connection. [`Sinks::default`] has none.
+    pub diagnostics: Sinks,
 }
 
 /// Where the randomness of a configuration comes from.
@@ -294,6 +299,18 @@ pub(crate) fn scoped<R>(stream: Option<&replay::Stream>, f: impl FnOnce() -> R) 
     }
 }
 
+/// Gives the key log of `sinks` to rustls, and the qlog sink to the connections of `side`. Keeps
+/// the capture and the qlog for the QUIC connections of the configuration.
+fn diagnostics(mut sinks: Sinks, side: Side, key_log: &mut Arc<dyn rustls::KeyLog>) -> Result<Sinks, Error> {
+    if let Some(qlog) = &sinks.qlog {
+        qlog.serve(side)?;
+    }
+    if let Some(keys) = sinks.key_log.take() {
+        *key_log = Arc::new(Keys(keys));
+    }
+    Ok(sinks)
+}
+
 /// The label of the stream of each connection.
 const CONNECTION: &[u8; 8] = b"tls-con\0";
 /// The label of the stream that loads a key.
@@ -312,6 +329,8 @@ pub struct ClientConfig {
     pub(crate) own: Arc<Owns>,
     /// The store of the sessions, or `None` when they do not resume.
     pub(crate) store: Option<Arc<ClientStore>>,
+    /// The capture and the qlog of each QUIC connection. rustls holds the key log.
+    pub(crate) diagnostics: Sinks,
 }
 
 impl ClientConfig {
@@ -352,6 +371,7 @@ impl ClientConfig {
         config.alpn_protocols = protocols(options.protocols)?;
         // rustls gives the traffic keys to the record layer of the core when the handshake completes.
         config.enable_secret_extraction = true;
+        let diagnostics = diagnostics(options.diagnostics, Side::Client, &mut config.key_log)?;
         config.resumption = match &store {
             None => rustls::client::Resumption::disabled(),
             Some(store) => rustls::client::Resumption::store(Arc::clone(store) as Arc<dyn ClientSessionStore>),
@@ -364,6 +384,7 @@ impl ClientConfig {
             cost: Cost::client(options.protocols, identity),
             own: Arc::new(Owns::new(own)),
             store,
+            diagnostics,
         })
     }
 
@@ -395,6 +416,8 @@ pub struct ServerConfig {
     pub(crate) own: Arc<Owns>,
     /// The part of the trust roots that the CertificateRequest names.
     hints: Own,
+    /// The capture and the qlog of each QUIC connection. rustls holds the key log.
+    pub(crate) diagnostics: Sinks,
 }
 
 impl ServerConfig {
@@ -439,6 +462,7 @@ impl ServerConfig {
         config.kx_selector = &PreferServerOrder;
         config.alpn_protocols = protocols(options.protocols)?;
         config.enable_secret_extraction = true;
+        let diagnostics = diagnostics(options.diagnostics, Side::Server, &mut config.key_log)?;
         config.session_storage = session_storage;
         if options.resumption == Resumption::Off {
             config.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
@@ -452,6 +476,7 @@ impl ServerConfig {
             cost: Cost::server(options.client_roots),
             own: Arc::new(Owns::new(own)),
             hints,
+            diagnostics,
         })
     }
 

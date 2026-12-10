@@ -10,6 +10,7 @@ use super::connection::{
 use super::frame::{Header, Kind};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
+use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
 use crate::drive::{Error as HostError, Kind as HostKind, storage};
 use crate::h2::message;
 use crate::message::{charged, region};
@@ -170,6 +171,7 @@ impl Connection {
             )?;
             self.out.critical[k].id = Some(stream);
             assert_eq!(self.out.loan(k).fill_from(&[prefix]), 1);
+            self.log(|trace, now| trace.h3_stream(now, Initiator::Local, stream.get(), u64::from(prefix)));
         }
         self.out.encoder_pending = 1; // The encoder stream starts with its type.
         let d = self.limits.decoder;
@@ -179,10 +181,13 @@ impl Connection {
             len += integer(&mut payload[len..], id);
             len += integer(&mut payload[len..], v as u64);
         }
-        self.control_frame(Kind::SETTINGS, &payload[..len])?;
+        let settings = &payload[..len];
+        self.log(|trace, now| trace.h3_parameters(now, Initiator::Local, settings));
+        self.control_frame(Kind::SETTINGS, settings, H3Fields::Settings(settings))?;
         self.refresh_credit(q)
     }
-    fn control_frame(&mut self, kind: Kind, payload: &[u8]) -> Result<(), Error> {
+    /// Queues a frame of `kind` with `payload` on the control stream. The qlog shows `fields`.
+    fn control_frame(&mut self, kind: Kind, payload: &[u8], fields: H3Fields<'_>) -> Result<(), Error> {
         let out = self.out.loan(CONTROL);
         let mut header = [0; HEADER];
         let n = Header {
@@ -196,6 +201,17 @@ impl Connection {
         }
         out.fill_from(&header[..n]);
         out.fill_from(payload);
+        if let Some(stream) = self.out.critical[CONTROL].id {
+            self.log_frame(
+                true,
+                stream,
+                &H3Frame {
+                    type_id: kind.id(),
+                    len: Some(payload.len() as u64),
+                    fields,
+                },
+            );
+        }
         Ok(())
     }
 
@@ -232,7 +248,11 @@ impl Connection {
         let n = integer(&mut payload, id.get());
         let end = n + value.len();
         payload.get_mut(n..end).ok_or(ROOM)?.copy_from_slice(value);
-        self.control_frame(Kind::PRIORITY_UPDATE, &payload[..end])
+        self.control_frame(
+            Kind::PRIORITY_UPDATE,
+            &payload[..end],
+            H3Fields::Priority(id.get(), value),
+        )
     }
 
     /// Opens a client request after the critical streams start. A limit or GOAWAY gives `None`.
@@ -369,6 +389,15 @@ impl Connection {
         self.out.encoder_pending += added as u64;
         let mut bytes = section.into_inner();
         let field_bytes = bytes.len() - PREFIX_ROOM + prefix.bytes().len();
+        self.log_frame(
+            true,
+            id,
+            &H3Frame {
+                type_id: Kind::HEADERS.id(),
+                len: Some(field_bytes as u64),
+                fields: H3Fields::None,
+            },
+        );
         let mut header = [0; HEADER];
         let n = Header {
             kind: Kind::HEADERS,
@@ -424,6 +453,15 @@ impl Connection {
         .map_err(|_| ROOM)?;
         self.out.check(len.checked_add(n).ok_or(ROOM)?)?;
         let first = copy(&header[..n], &mut self.out.headers, &self.budget).ok_or(ROOM)?;
+        self.log_frame(
+            true,
+            id,
+            &H3Frame {
+                type_id: Kind::DATA.id(),
+                len: Some(len as u64),
+                fields: H3Fields::None,
+            },
+        );
         self.out.push(Write {
             id,
             first,
@@ -480,7 +518,7 @@ impl Connection {
         };
         let mut bytes = [0; 8];
         let n = integer(&mut bytes, id);
-        self.control_frame(Kind::GOAWAY, &bytes[..n])?;
+        self.control_frame(Kind::GOAWAY, &bytes[..n], H3Fields::Id(id))?;
         self.local_goaway = Some(id);
         Ok(id)
     }
@@ -602,7 +640,7 @@ impl Connection {
         Ok(())
     }
 }
-fn integer(out: &mut [u8], value: u64) -> usize {
+pub(super) fn integer(out: &mut [u8], value: u64) -> usize {
     let n = varint::len(value).expect("a checked HTTP/3 setting or stream ID fits");
     varint::write(out, value, n).expect("the integer has room");
     n

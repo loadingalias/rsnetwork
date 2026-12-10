@@ -380,6 +380,7 @@ fn serve(listener: TcpListener, signals: &Arc<Signals>) -> Result<Server> {
         budget: &budget,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
     let limits = server::Limits {
         head: HEAD,
@@ -490,6 +491,7 @@ async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http1> {
         budget: &budget,
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?;
     let limits = client::Limits {
         head: HEAD,

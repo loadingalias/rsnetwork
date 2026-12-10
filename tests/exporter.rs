@@ -72,6 +72,7 @@ fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let (chain, key) = SERVER;
@@ -86,6 +87,7 @@ fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     (client, server)

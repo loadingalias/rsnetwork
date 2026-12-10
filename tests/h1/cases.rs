@@ -150,6 +150,7 @@ pub(crate) fn server_config(directory: &Path) -> Result<ServerConfig> {
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?)
 }
 
@@ -162,6 +163,7 @@ fn client_config(root: &Path) -> Result<ClientConfig> {
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })?)
 }
 

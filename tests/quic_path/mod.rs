@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
+use rsnetwork::diagnostic::Sinks;
 use rsnetwork::drive::{Ecn, Progress};
 use rsnetwork::quic::frame::Direction;
 use rsnetwork::quic::packet::{Datagrams, Header};
@@ -253,6 +254,15 @@ pub(crate) fn configs(seed: Option<u64>) -> (ClientConfig, ServerConfig) {
 }
 
 pub(crate) fn configs_for(seed: Option<u64>, protocol: &[u8]) -> (ClientConfig, ServerConfig) {
+    configs_with(seed, protocol, Default::default())
+}
+
+/// The configurations of [`configs_for`], with the diagnostic sinks of the client and the server.
+pub(crate) fn configs_with(
+    seed: Option<u64>,
+    protocol: &[u8],
+    [client, server]: [Sinks; 2],
+) -> (ClientConfig, ServerConfig) {
     let entropy = |label: &[u8; 8]| seed.map_or(Entropy::System, |seed| Entropy::Seeded(root(seed).child(label, 0)));
     let client = ClientConfig::new(ClientOptions {
         roots: &[CertificateDer::from(CA.to_vec())],
@@ -262,6 +272,7 @@ pub(crate) fn configs_for(seed: Option<u64>, protocol: &[u8]) -> (ClientConfig, 
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: entropy(b"client\0\0"),
+        diagnostics: client,
     })
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
@@ -275,6 +286,7 @@ pub(crate) fn configs_for(seed: Option<u64>, protocol: &[u8]) -> (ClientConfig, 
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: entropy(b"server\0\0"),
+        diagnostics: server,
     })
     .unwrap();
     (client, server)
@@ -472,6 +484,8 @@ pub(crate) struct Setup {
     /// The link from the server to the client.
     pub(crate) down: Link,
     pub(crate) marking: Marking,
+    /// The diagnostic sinks of the client and of the server.
+    pub(crate) sinks: [Sinks; 2],
 }
 
 /// A client and a server after their handshake.
@@ -526,7 +540,7 @@ impl Pair {
     }
 
     pub(crate) fn build(setup: Setup, path_bytes: usize, protocol: &[u8]) -> Self {
-        let (client_config, server_config) = configs_for(setup.seed, protocol);
+        let (client_config, server_config) = configs_with(setup.seed, protocol, setup.sinks.clone());
         let route = Path {
             local: client_address(4301),
             peer: SERVER_ADDRESS,

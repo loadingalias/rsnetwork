@@ -53,6 +53,11 @@ test = true
 name = "tls_protocol"
 test = true
 
+# The diagnostic sinks: the key log, the capture, and the qlog of one HTTP/3 request and one TLS
+# stream, in three files (`tests/diagnostics/run.sh` reads them with tshark).
+[[example]]
+name = "diagnostics"
+
 # The endpoint of the HTTP/2 interop runs with independent peers (`tests/h2/run.sh`).
 [[example]]
 name = "h2_interop"

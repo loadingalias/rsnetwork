@@ -603,6 +603,7 @@ mod example {
             budget: &budget,
             clock: Arc::new(DefaultTimeProvider),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })?;
         let limits = client::Limits {
             head: HEAD,
@@ -628,6 +629,7 @@ mod example {
             budget,
             clock: Arc::new(DefaultTimeProvider),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })?)
     }
 

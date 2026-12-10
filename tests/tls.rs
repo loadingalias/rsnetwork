@@ -113,6 +113,7 @@ fn server_config(client_roots: Option<&[u8]>, resumption: Resumption) -> ServerC
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }
@@ -126,6 +127,7 @@ fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: 
         budget: &budget(),
         clock: Arc::new(At(now)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap()
 }
@@ -589,6 +591,7 @@ fn each_ml_dsa_certificate_of_the_server_names_its_own_parameter_set() {
             budget: &budget(),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         })
         .unwrap();
         let mut pair = Pair::new(&client, "server.test", &server);
@@ -761,6 +764,7 @@ fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let client = client_config(CA, None, VALID, Resumption::Off);
@@ -795,6 +799,7 @@ fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_orde
                 budget: &budget(),
                 clock: Arc::new(At(VALID)),
                 entropy: Entropy::System,
+                diagnostics: Default::default(),
             },
             profile,
         )
@@ -830,6 +835,7 @@ fn a_seeded_run_replays_each_byte_of_its_handshake_and_request() {
                 budget: &budget(),
                 clock: Arc::new(At(VALID)),
                 entropy: Entropy::Seeded(root.child(b"client\0\0", 0)),
+                diagnostics: Default::default(),
             },
             profile,
         )
@@ -843,6 +849,7 @@ fn a_seeded_run_replays_each_byte_of_its_handshake_and_request() {
                 budget: &budget(),
                 clock: Arc::new(At(VALID)),
                 entropy: Entropy::Seeded(root.child(b"server\0\0", 0)),
+                diagnostics: Default::default(),
             },
             profile,
         )

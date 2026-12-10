@@ -57,6 +57,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
@@ -70,6 +71,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     (client, server)

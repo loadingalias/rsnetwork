@@ -78,6 +78,7 @@ fn client_profile(root: &[u8], resumption: Resumption, profile: KeyExchangeProfi
             budget: &budget(),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         },
         profile,
     )
@@ -109,6 +110,7 @@ fn server_profile(
             budget: &budget(),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::System,
+            diagnostics: Default::default(),
         },
         profile,
     )

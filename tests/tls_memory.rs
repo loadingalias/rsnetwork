@@ -161,6 +161,7 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
         budget: &client_budget,
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     let client_roots = profile.client_chain.as_ref().map(|_| [certificate(CA)]);
@@ -172,6 +173,7 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
         budget: &server_budget,
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
+        diagnostics: Default::default(),
     })
     .unwrap();
     (client, server, client_budget, server_budget)
