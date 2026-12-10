@@ -8,6 +8,9 @@ use core::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::Path;
+use axum::http::StatusCode;
+use axum::middleware::{Next, from_fn};
+use axum::response::IntoResponse as _;
 use axum::routing::{get, post};
 use rsnetwork::bind::Transport;
 use rsnetwork::bind::client::Http1;
@@ -23,7 +26,8 @@ use rsnetwork::value::{Authority, Method, Target};
 
 pub(crate) type Result<T> = core::result::Result<T, Box<dyn core::error::Error + Send + Sync>>;
 
-/// The application: a greeting, an echo of the request body, and a parameter of the path.
+/// The application: a greeting, an echo of the request body, and a parameter of the path, behind
+/// a `from_fn` middleware that refuses each path under `/private` before its route.
 pub(crate) fn app() -> Router {
     Router::new()
         .route("/", get(|| async { "hello" }))
@@ -32,6 +36,12 @@ pub(crate) fn app() -> Router {
             "/users/{id}",
             get(|Path(id): Path<u32>| async move { format!("user {id}") }),
         )
+        .layer(from_fn(|request: axum::extract::Request, next: Next| async move {
+            if request.uri().path().starts_with("/private") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            next.run(request).await
+        }))
 }
 
 /// The head limits of each end, which the Tower adapter also takes.
@@ -89,11 +99,12 @@ pub(crate) const CLIENT: client::Limits = client::Limits {
 
 /// Each request of the application: its method, target, and body, and the status and the body of
 /// its response.
-pub(crate) const ROUTES: [(Method<'static>, &str, &str, u16, &str); 4] = [
+pub(crate) const ROUTES: [(Method<'static>, &str, &str, u16, &str); 5] = [
     (Method::GET, "/", "", 200, "hello"),
     (Method::POST, "/echo", "ping", 200, "ping"),
     (Method::GET, "/users/7", "", 200, "user 7"),
     (Method::GET, "/missing", "", 404, ""),
+    (Method::GET, "/private/keys", "", 403, ""),
 ];
 
 /// The request of a route.

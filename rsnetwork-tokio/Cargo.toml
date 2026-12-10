@@ -17,8 +17,11 @@ rsnetwork = { path = "..", version = "0.1.0-alpha.1", features = ["tcp", "os-res
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
 # The receive into the uninitialized room of a region, on the socket that Tokio registered.
 socket2 = "0.6.5"
+
 # The read and write traits of `futures-io` on the QUIC streams (the `futures-io` feature), so that
-# async code that does not use Tokio can use them. It has no dependency of its own.
+# async code that does not use Tokio can use them. It has no dependency of its own. The targets are
+# those of the `quic` module.
+[target.'cfg(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 futures-io = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 
 [features]
@@ -28,7 +31,8 @@ http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]
 
 [dev-dependencies]
-axum.workspace = true
+# `ws` gives the extractors whose refusal behind this server the tests check.
+axum = { workspace = true, features = ["ws"] }
 # The tests run each case on a current-thread and on a multi-thread runtime.
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 

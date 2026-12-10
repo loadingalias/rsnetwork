@@ -297,3 +297,66 @@ fn tower_delivers_a_peer_reset_to_the_axum_handler_after_its_first_frame() {
         server.close(Clock.deadline(PATIENCE)).await;
     });
 }
+
+/// The two hyper-dependent extractors of the adapter guide refuse with their documented status and
+/// text: this server has no upgrade of hyper and no `ConnectInfo` of `axum::serve`.
+#[test]
+fn tower_refuses_the_hyper_dependent_websocket_upgrade_and_connect_info_extractors() {
+    use axum::extract::ConnectInfo;
+    use axum::extract::ws::WebSocketUpgrade;
+    use std::io::{Read as _, Write as _};
+
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let app = Router::new()
+            .route(
+                "/ws",
+                get(|upgrade: WebSocketUpgrade| async move { upgrade.on_upgrade(|_| async {}) }),
+            )
+            .route(
+                "/peer",
+                get(|ConnectInfo(peer): ConnectInfo<core::net::SocketAddr>| async move { peer.to_string() }),
+            );
+        let server = Server::serve_tower(
+            listener,
+            NonZeroUsize::MIN,
+            support::pools(&support::budget()),
+            || Ok(connection(support::core_server)),
+            Adapter::new(HEAD, &support::budget()),
+            app,
+        );
+        let send = |head: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                let mut socket = std::net::TcpStream::connect(address).unwrap();
+                socket.set_read_timeout(Some(PATIENCE)).unwrap();
+                socket.write_all(head.as_bytes()).unwrap();
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).unwrap();
+                response
+            })
+        };
+        let upgrade = send(
+            "GET /ws HTTP/1.1\r\nhost: server.test\r\nconnection: upgrade, close\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        let response = upgrade.await.unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 426 "),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(
+            expect::body(&response),
+            b"WebSocket request couldn't be upgraded since no upgrade state was present"
+        );
+        let peer = send("GET /peer HTTP/1.1\r\nhost: server.test\r\nconnection: close\r\n\r\n");
+        let response = peer.await.unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 500 "),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(expect::body(&response).starts_with(b"Missing request extension"));
+        server.close(Clock.deadline(PATIENCE)).await;
+    });
+}

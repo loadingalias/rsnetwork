@@ -3,7 +3,7 @@
 //! of the binding sends each request of the application, and checks each response.
 //!
 //! Run it with `cargo run -p rsnetwork-tokio --features tower --example axum`. The page
-//! `docs/content/axum-example.md` tells what it shows.
+//! `docs/content/tower.md` tells what it shows.
 
 #[path = "../../tests/axum_app/mod.rs"]
 mod axum_app;

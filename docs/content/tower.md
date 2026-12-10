@@ -73,8 +73,9 @@ mounts the same way, with `exchange.mount(&adapter, &handler)`.
 ## Run the axum examples
 
 Three examples serve one axum application, unchanged, from `tests/axum_app/mod.rs`: a greeting, an
-echo of the request body, and a parameter of the path, with plain async handlers. A client of the
-binding sends each request, and the example checks each status and each complete body.
+echo of the request body, and a parameter of the path, with plain async handlers. A `from_fn`
+middleware refuses each path under `/private` with 403 before its route. A client of the binding
+sends each request, and the example checks each status and each complete body.
 
 | Example | Command | What it shows |
 | --- | --- | --- |
@@ -147,12 +148,49 @@ Head conversions have their own allocation costs. [HTTP types and framing](http-
 
 ## Compatibility
 
-The macOS tests exercise an axum router over caller-driven HTTP/1.1, HTTP/2, and HTTP/3 over QUIC.
-The Tokio socket tests exercise HTTP/1.1 and HTTP/2 with both current-thread and multi-thread runtimes.
-The rsasync movable server runs an axum router unchanged; the local server cannot, because axum needs a `Send` request body.
-The readiness, memory, and terminal-outcome tests also passed on `wasm32-wasip1` under Wasmtime.
-Middleware that calls Tokio timers needs a Tokio runtime with time enabled.
+An application runs unchanged on a binding only when a test runs it there. The tests run on macOS
+with axum 0.8.9.
 
-Axum's `WebSocketUpgrade` extractor requires a hyper connection extension.
-On a valid HTTP/1.1 WebSocket handshake, the extractor returns `ConnectionNotUpgradable` and HTTP 426.
-An application can handle that rejection through axum's usual error response.
+| Binding | Protocols with a tested axum router |
+| --- | --- |
+| Tokio | HTTP/1.1 and HTTP/2, on a current-thread and on a multi-thread runtime |
+| rsasync movable server | HTTP/1.1 |
+| rsasync local server | None: axum serves only a `Send` request body, and a body of the local server stays on its worker. A Tower service that takes a body that is not `Send` runs there |
+| Caller-driven | HTTP/1.1 over `host::Tcp`, HTTP/2, and HTTP/3 |
+
+The readiness, memory, and terminal-outcome tests also passed on `wasm32-wasip1` under Wasmtime.
+
+### Qualified middleware
+
+| Middleware | Bindings | Test |
+| --- | --- | --- |
+| `axum::middleware::from_fn` that answers before its route or passes the request on | Tokio, rsasync movable server, caller-driven | The three axum examples: `/private/keys` gives 403, and each other route passes |
+| `from_fn` with `tokio::time::timeout` around `next.run` | Tokio only | `tower_serves_response_bytes_and_trailers_after_the_router_returns`: a route that never answers gives 504 |
+
+### Tokio-dependent features
+
+The rsasync and caller-driven bindings supply no Tokio timer, spawner, I/O driver, or runtime
+context. A service that uses one of these fails there:
+
+| Feature | Failure off Tokio |
+| --- | --- |
+| `tokio::time::sleep`, `tokio::time::timeout`, and middleware that calls them | Panics: there is no Tokio timer |
+| `tower::buffer::Buffer` | Panics: it spawns its worker on the Tokio runtime |
+| `tokio::spawn` in a handler | Panics: there is no Tokio runtime |
+
+On the Tokio binding, each of them runs, because the application supplies its own Tokio runtime
+with time enabled.
+
+### Hyper-dependent features
+
+These axum features need the connection objects of hyper, and refuse behind this server on each
+binding:
+
+| Feature | Refusal |
+| --- | --- |
+| `axum::extract::ws::WebSocketUpgrade` | HTTP 426 with `WebSocket request couldn't be upgraded since no upgrade state was present` (`ConnectionNotUpgradable`) |
+| `axum::extract::ConnectInfo` | HTTP 500 with a body that starts `Missing request extension`. Only `axum::serve` inserts it |
+
+`tower_refuses_the_hyper_dependent_websocket_upgrade_and_connect_info_extractors` checks both
+refusals on the Tokio binding. An application can handle either rejection through the usual error
+response of axum.

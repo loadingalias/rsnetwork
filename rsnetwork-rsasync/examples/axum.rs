@@ -7,7 +7,7 @@
 //! and a body of the local server stays on its worker.
 //!
 //! Run it with `cargo run -p rsnetwork-rsasync --features tower --example axum`. The page
-//! `docs/content/axum-example.md` tells what it shows.
+//! `docs/content/tower.md` tells what it shows.
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),

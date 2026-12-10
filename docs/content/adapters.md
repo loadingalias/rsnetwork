@@ -12,7 +12,7 @@ A binding for an async runtime also gives each connection its awaited calls, suc
 for its socket, which name only the effects of the runtime. Each awaited call comes from
 rsnetwork: see [write an async binding](#write-an-async-binding).
 
-This page is a first draft of the adapter guide. rsnetwork is in development and has no release.
+rsnetwork is in development and has no release.
 It has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
 [bind a TCP socket](caller-driven.md#bind-a-tcp-socket)), the package `rsnetwork-tokio` runs the
 connections on Tokio (see [run the engines on Tokio](tokio.md)), and the package
@@ -203,7 +203,12 @@ reaches each binding at once.
    each connection of the core.
 4. Mount a handler on an exchange of the server. Use `Exchange::mount(&adapter, &handler)` for an
    `http`-typed handler, and `Exchange::mount_tower(&adapter, &service, reader)` for a Tower
-   service.
+   service. A caller-driven host uses `server::Http::mount` and `mount_tower` instead: see
+   [use your own event loop](tower.md#use-your-own-event-loop).
+
+Before you claim that a Tower or axum application runs on a new binding, run it there. The
+[compatibility lists](tower.md#compatibility) give the qualified middleware, and the Tokio-dependent
+and hyper-dependent features with their refusals.
 
 The Tokio binding names its clients so:
 
@@ -262,6 +267,19 @@ a mutex, the selected receive and the send queue of its stream, and the timers o
 
 A connection stays on the thread of its host, and it does not need `Send`. A binding that moves
 connections between threads can do so: `Connection<Server>` and `Connection<Client>` are `Send`.
+
+## Cancellation
+
+Each awaited call of `rsnetwork::bind` keeps its state in the connection, not in its future. A
+future that you drop changes nothing, and the next call goes on from the state of the connection.
+To cancel work, drop or cancel its owner:
+
+| Owner | Effect |
+| --- | --- |
+| A client exchange of HTTP/2 that drops before its end | Its stream resets with `CANCEL`, and the connection goes on |
+| `bind::client::Http1::cancel` | Leaves the rest of the response body unread, as `client::Http1::cancel` does |
+| A server exchange that drops, or `Exchange::cancel` | A response that is not finished is cancelled, so the client sees it incomplete |
+| A client, or the last handle of a connection, that drops before its close | The connection resets |
 
 ## Tasks and cleanup
 
