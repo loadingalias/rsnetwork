@@ -485,17 +485,24 @@ pub(super) enum Record {
     Challenge,
 }
 
-/// A packet normally carries one stream range. Only a packet with more records needs a second allocation.
+/// A packet normally carries one stream range. Only a packet with more records allocates the rest,
+/// with its charge, out of line: each slot of the store stays small.
 #[derive(Default)]
 pub(super) struct Records {
     first: Option<Record>,
-    rest: Vec<Record>,
-    charge: Option<Credit>,
+    rest: Option<Box<Rest>>,
+}
+
+/// The records of a packet after its first one, and the charge of their memory.
+struct Rest {
+    records: Vec<Record>,
+    charge: Credit,
 }
 
 impl Records {
     pub(super) fn iter(&self) -> impl Iterator<Item = Record> + '_ {
-        self.first.into_iter().chain(self.rest.iter().copied())
+        let rest = self.rest.as_deref().map_or(&[][..], |rest| &rest.records);
+        self.first.into_iter().chain(rest.iter().copied())
     }
 
     /// Whether the packet is a probe of the datagram size. Its loss is no sign of congestion
@@ -507,15 +514,23 @@ impl Records {
     fn push(&mut self, record: Record, budget: &Budget) -> Result<(), Error> {
         if self.first.is_none() {
             self.first = Some(record);
-        } else {
-            let rest = &mut self.rest;
-            let charge = self.charge.get_or_insert_with(|| budget.credit(0));
-            grow((rest.len(), rest.capacity(), size_of::<Record>()), charge, |n| {
-                rest.try_reserve_exact(n).is_ok()
-            })
-            .map_err(|_| NO_ROOM)?;
-            rest.push(record);
+            return Ok(());
         }
+        let rest = match &mut self.rest {
+            Some(rest) => rest,
+            empty @ None => {
+                let mut charge = budget.credit(0);
+                charge.charge(size_of::<Rest>() as u64).map_err(|_| NO_ROOM)?;
+                let records = Vec::new();
+                empty.insert(Box::try_new(Rest { records, charge }).map_err(|_| NO_ROOM)?)
+            }
+        };
+        let Rest { records, charge } = &mut **rest;
+        grow((records.len(), records.capacity(), size_of::<Record>()), charge, |n| {
+            records.try_reserve_exact(n).is_ok()
+        })
+        .map_err(|_| NO_ROOM)?;
+        records.push(record);
         Ok(())
     }
 }
@@ -554,30 +569,57 @@ impl<'a, 'b> Output<'a, 'b> {
 pub(super) struct Sent {
     pub(super) number: u64,
     pub(super) time: Instant,
-    pub(super) bytes: u64,
+    /// The bytes of the datagram in flight: [`datagram`] gives them.
+    pub(super) bytes: u32,
     pub(super) eliciting: bool,
     pub(super) records: Records,
     pub(super) mark: Ecn,
 }
 
+/// The bytes of a datagram as a sent packet keeps them. Refuses a length that no datagram has.
+pub(super) fn datagram(len: impl TryInto<u32>) -> Result<u32, Error> {
+    len.try_into()
+        .map_err(|_| Error::new(Kind::Misuse, "a QUIC datagram is longer than 4 GiB"))
+}
+
 /// Slots in send order. Removal unlinks two neighbors. The next insertion reuses the free slot.
+/// A slot is two cache lines, and starts at a line, so a walk and a removal touch few lines.
+#[repr(align(64))]
 struct Slot {
     packet: Option<Sent>,
     /// The number of the last packet of the slot. Bare ACKs that leave back to back share one
     /// slot, from the number of the packet through this one.
     through: u64,
-    previous: usize,
-    next: usize,
-    path_previous: usize,
-    path_next: usize,
-    gap: Gap,
-    sampled: bool,
     round: u64,
+    previous: u32,
+    next: u32,
+    path_previous: u32,
+    path_next: u32,
+    /// The ends of the [`Gap`] before the slot. Its flag is `broken`, beside the other flag.
+    ends: (Time, Time),
     /// The tag of the path that sent the packet.
     path: u32,
+    sampled: bool,
+    broken: bool,
 }
 
-const NONE: usize = usize::MAX;
+const _: () = assert!(size_of::<Slot>() == 128, "a slot is two cache lines");
+
+impl Slot {
+    fn gap(&self) -> Gap {
+        Gap {
+            prefix_end: self.ends.0,
+            suffix_start: self.ends.1,
+            broken: self.broken,
+        }
+    }
+
+    fn set_gap(&mut self, gap: Gap) {
+        (self.ends, self.broken) = ((gap.prefix_end, gap.suffix_start), gap.broken);
+    }
+}
+
+const NONE: u32 = u32::MAX;
 /// The live slots of bare ACKs that a loss run goes past on each side when a packet settles. Past
 /// them, the run waits for those slots to settle, which a PING brings (RFC 9000, section 13.2.4).
 const BARE_PAST_MAX: usize = 16;
@@ -593,30 +635,30 @@ struct Slots {
 impl Slots {
     const FIRST: usize = 4;
 
-    fn address(at: usize) -> (usize, usize) {
-        let key = at + Self::FIRST;
+    fn address(at: u32) -> (usize, usize) {
+        let key = at as usize + Self::FIRST;
         let shift = key.ilog2();
         ((shift - Self::FIRST.ilog2()) as usize, key - (1 << shift))
     }
 
-    fn get(&self, at: usize) -> Option<&Slot> {
-        if at >= self.len {
+    fn get(&self, at: u32) -> Option<&Slot> {
+        if at as usize >= self.len {
             return None;
         }
         let (block, index) = Self::address(at);
         Some(&self.blocks[block][index])
     }
 
-    fn get_mut(&mut self, at: usize) -> Option<&mut Slot> {
-        if at >= self.len {
+    fn get_mut(&mut self, at: u32) -> Option<&mut Slot> {
+        if at as usize >= self.len {
             return None;
         }
         let (block, index) = Self::address(at);
         Some(&mut self.blocks[block][index])
     }
 
-    fn push(&mut self, slot: Slot, credit: &mut Credit) -> Result<usize, Error> {
-        let at = self.len;
+    fn push(&mut self, slot: Slot, credit: &mut Credit) -> Result<u32, Error> {
+        let at = u32::try_from(self.len).ok().filter(|&at| at != NONE).ok_or(NO_ROOM)?;
         let (block, index) = Self::address(at);
         if index == 0 {
             let blocks = &mut self.blocks;
@@ -640,25 +682,48 @@ impl Slots {
     }
 }
 
+/// A send time in nanoseconds, or none. It keeps a gap, and so a slot, 16 bytes smaller than
+/// `Option<u64>` does. A send at the last nanosecond of the clock reads as none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Time(u64);
+
+impl Time {
+    const NONE: Self = Self(u64::MAX);
+
+    fn get(self) -> Option<u64> {
+        (self != Self::NONE).then_some(self.0)
+    }
+
+    fn or(self, other: Self) -> Self {
+        if self == Self::NONE { other } else { self }
+    }
+}
+
+impl Default for Time {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 /// Settled packets between two live packets in path send order. An ACK splits a loss run.
 /// Only the two ends can still join a run as its neighboring packets settle.
 #[derive(Clone, Copy, Default)]
 struct Gap {
-    prefix_end: Option<u64>,
-    suffix_start: Option<u64>,
+    prefix_end: Time,
+    suffix_start: Time,
     broken: bool,
 }
 
 impl Gap {
     const BARRIER: Self = Self {
-        prefix_end: None,
-        suffix_start: None,
+        prefix_end: Time::NONE,
+        suffix_start: Time::NONE,
         broken: true,
     };
 
     /// No settled packet in the gap is a loss of a run or a delivery.
-    const fn is_empty(self) -> bool {
-        self.prefix_end.is_none() && self.suffix_start.is_none() && !self.broken
+    fn is_empty(self) -> bool {
+        self.prefix_end == Time::NONE && self.suffix_start == Time::NONE && !self.broken
     }
 
     fn join(self, right: Self) -> Self {
@@ -682,8 +747,8 @@ impl Gap {
 /// send order.
 struct Store {
     slots: Slots,
-    free: usize,
-    last: usize,
+    free: u32,
+    last: u32,
     tail: Gap,
     credit: Credit,
 }
@@ -701,7 +766,7 @@ impl Store {
 
     /// Slot `at`, when it holds live bare ACKs of the path `path`. A loss run goes past them
     /// until an ACK covers one of them.
-    fn bare(&self, at: usize, path: u32) -> Option<&Slot> {
+    fn bare(&self, at: u32, path: u32) -> Option<&Slot> {
         self.slots
             .get(at)
             .filter(|slot| slot.path == path && slot.packet.as_ref().is_some_and(|packet| packet.bytes == 0))
@@ -709,32 +774,32 @@ impl Store {
 
     /// The start of the loss run that ends at the right of `gap`, past the live bare ACKs of
     /// `path` from the slot `left` back.
-    fn run_start(&self, mut gap: Gap, mut left: usize, path: u32) -> Option<u64> {
+    fn run_start(&self, mut gap: Gap, mut left: u32, path: u32) -> Option<u64> {
         let mut start = gap.suffix_start;
         for _ in 0..BARE_PAST_MAX {
             let Some(slot) = self.bare(left, path).filter(|_| !gap.broken) else {
                 break;
             };
-            gap = slot.gap;
+            gap = slot.gap();
             start = gap.suffix_start.or(start);
             left = slot.path_previous;
         }
-        start
+        start.get()
     }
 
     /// The end of the loss run that starts at the left of `gap`, past the live bare ACKs of `path`
     /// from the slot `right` on.
-    fn run_end(&self, mut gap: Gap, mut right: usize, path: u32) -> Option<u64> {
+    fn run_end(&self, mut gap: Gap, mut right: u32, path: u32) -> Option<u64> {
         let mut end = gap.prefix_end;
         for _ in 0..BARE_PAST_MAX {
             let Some(slot) = self.bare(right, path).filter(|_| !gap.broken) else {
                 break;
             };
             right = slot.path_next;
-            gap = self.slots.get(right).map_or(self.tail, |next| next.gap);
+            gap = self.slots.get(right).map_or(self.tail, Slot::gap);
             end = gap.prefix_end.or(end);
         }
-        end
+        end.get()
     }
 }
 
@@ -875,8 +940,8 @@ pub(super) struct Acked {
 }
 
 pub(super) struct History {
-    first: usize,
-    last: usize,
+    first: u32,
+    last: u32,
     elicitors: usize,
     last_sent: Option<Instant>,
     pub(super) largest: Option<u64>,
@@ -885,7 +950,7 @@ pub(super) struct History {
     feedback: EcnCounts,
     /// A live packet near the largest acknowledged number, where the walk of the next ACK
     /// starts, or `NONE`.
-    near: usize,
+    near: u32,
     /// The ACK frame and the loss scan that a limit of a turn stopped.
     walk: Option<Walk>,
     scan: Option<Scan>,
@@ -896,7 +961,7 @@ pub(super) struct History {
 struct Walk {
     /// The range of the frame, counted from the largest, and the packet where the walk goes on.
     range: usize,
-    at: usize,
+    at: u32,
     /// The walk reached the newest packet at or below the largest number of the frame.
     located: bool,
     /// The frame raised the largest acknowledged number.
@@ -914,7 +979,7 @@ struct Walk {
 /// lost in it is above the base size.
 #[derive(Clone, Copy)]
 struct Scan {
-    at: usize,
+    at: u32,
     waiting: Option<Instant>,
     large: Option<bool>,
 }
@@ -943,24 +1008,28 @@ impl History {
     pub(super) fn insert(&mut self, paths: &mut Paths, packet: Sent) -> Result<(), Error> {
         let (number, bytes, eliciting, time) = (packet.number, packet.bytes, packet.eliciting, packet.time);
         let (store, path) = (&mut paths.store, &mut paths.active);
-        let slot = Slot {
+        let (previous, path_previous, tail) = (self.last, store.last, store.tail);
+        let (sampled, round, id) = (path.minimum.is_some(), path.controller.round(), path.id);
+        // The slot is made where it goes, with no copy of it on the stack.
+        let slot = move |packet| Slot {
             packet: Some(packet),
             through: number,
-            previous: self.last,
+            previous,
             next: NONE,
-            path_previous: store.last,
+            path_previous,
             path_next: NONE,
-            gap: store.tail,
-            sampled: path.minimum.is_some(),
-            round: path.controller.round(),
-            path: path.id,
+            ends: (tail.prefix_end, tail.suffix_start),
+            broken: tail.broken,
+            sampled,
+            round,
+            path: id,
         };
         let at = if let Some(free) = store.slots.get_mut(store.free) {
             let at = core::mem::replace(&mut store.free, free.next);
-            *free = slot;
+            *free = slot(packet);
             at
         } else {
-            store.slots.push(slot, &mut store.credit)?
+            store.slots.push(slot(packet), &mut store.credit)?
         };
         store.tail = Gap::default();
         if let Some(last) = store.slots.get_mut(store.last) {
@@ -977,7 +1046,7 @@ impl History {
             self.first = at;
         }
         self.last = at;
-        path.sent(bytes, time);
+        path.sent(u64::from(bytes), time);
         Ok(())
     }
 
@@ -1020,7 +1089,7 @@ impl History {
     }
 
     /// Takes a packet out of the store. Only the path that sent it counts its bytes and its loss.
-    fn remove(&mut self, paths: &mut Paths, at: usize, reason: Settlement) -> Sent {
+    fn remove(&mut self, paths: &mut Paths, at: u32, reason: Settlement) -> Sent {
         let Paths {
             store,
             active: path,
@@ -1030,7 +1099,7 @@ impl History {
         let slot = store.slots.get_mut(at).expect("the packet has a slot");
         let packet = slot.packet.take().expect("only a live packet leaves the list");
         let (previous, next) = (slot.previous, core::mem::replace(&mut slot.next, store.free));
-        let (left, right, gap, sampled) = (slot.path_previous, slot.path_next, slot.gap, slot.sampled);
+        let (left, right, gap, sampled) = (slot.path_previous, slot.path_next, slot.gap(), slot.sampled);
         let sender = slot.path;
         store.free = at;
         // A walk goes to older packets, and a scan to newer ones.
@@ -1060,32 +1129,32 @@ impl History {
         let mut span = None;
         if sender == path.id && matches!(reason, Settlement::Lost) {
             let time = (sampled && packet.eliciting && !packet.records.probe()).then(|| packet.time.as_nanos());
+            let end = time.map_or(Time::NONE, Time);
             middle = Gap {
-                prefix_end: time,
-                suffix_start: time,
+                prefix_end: end,
+                suffix_start: end,
                 broken: false,
             };
-            let after = store.slots.get(right).map_or(store.tail, |after| after.gap);
+            let after = store.slots.get(right).map_or(store.tail, Slot::gap);
             let first = store.run_start(gap, left, path.id).or(time);
             if let (Some(first), Some(last)) = (first, store.run_end(after, right, path.id).or(time)) {
                 span = Some((first, last));
             }
         }
-        let after = if let Some(after) = store.slots.get_mut(right) {
+        if let Some(after) = store.slots.get_mut(right) {
             after.path_previous = left;
-            &mut after.gap
+            after.set_gap(gap.join(middle).join(after.gap()));
         } else {
             store.last = left;
-            &mut store.tail
-        };
-        *after = gap.join(middle).join(*after);
+            store.tail = gap.join(middle).join(store.tail);
+        }
         self.elicitors -= usize::from(packet.eliciting);
         if sender == path.id {
-            path.flight -= packet.bytes;
+            path.flight -= u64::from(packet.bytes);
         } else if let Some(validation) = validation
             && validation.fallback.id == sender
         {
-            validation.fallback.flight -= packet.bytes;
+            validation.fallback.flight -= u64::from(packet.bytes);
         }
         if let Some((first, last)) = span
             && path.collapsed.is_none_or(|previous| first > previous)
@@ -1231,13 +1300,13 @@ impl History {
                         walk.eliciting |= packet.eliciting;
                         walk.marked += marks;
                         if path.controller.can_grow(packet.time) {
-                            walk.grow_by += packet.bytes;
+                            walk.grow_by += u64::from(packet.bytes);
                         }
                         if (packet.number..=through).contains(&ack.largest) {
                             walk.sample = Some(packet.time);
                             walk.round = Some(sent_round);
                         }
-                        if packet.bytes > DATAGRAM_MIN as u64 {
+                        if packet.bytes as usize > DATAGRAM_MIN {
                             path.mtu.large_acknowledged();
                         }
                     } else {
@@ -1349,7 +1418,7 @@ impl History {
             if current && packet.bytes > 0 && !packet.records.probe() {
                 congestion |= paths.active.controller.congestion(packet.time, now);
                 paths.active.lost = paths.active.lost.saturating_add(1);
-                large = Some(large.unwrap_or(true) && packet.bytes > DATAGRAM_MIN as u64);
+                large = Some(large.unwrap_or(true) && packet.bytes as usize > DATAGRAM_MIN);
             }
             gone(packet.number, reordered);
             let packet = self.remove(paths, at, Settlement::Lost);

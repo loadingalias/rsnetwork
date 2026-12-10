@@ -8,7 +8,7 @@ use rstypes::time::Instant;
 use super::VARINT_MAX;
 use super::frame::Ack;
 use super::reassembly::grow;
-use super::recovery::{History, NO_ROOM, Paths, Records, Sent};
+use super::recovery::{History, NO_ROOM, Paths, Records, Sent, datagram};
 use crate::drive::{Ecn, Error, Kind, TurnLimits, Work};
 
 /// The limits of the work of a call of the side flow API, which is no drive turn: the walk of
@@ -150,7 +150,7 @@ impl Flows {
             Sent {
                 number,
                 time: now,
-                bytes,
+                bytes: datagram(bytes)?,
                 eliciting: true,
                 records: Records::default(),
                 mark: ecn,

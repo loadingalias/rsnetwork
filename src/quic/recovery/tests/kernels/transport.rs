@@ -23,7 +23,7 @@ fn window(live: u64) -> (History, Paths) {
     (history, paths)
 }
 
-fn number(paths: &Paths, index: usize) -> u64 {
+fn number(paths: &Paths, index: u32) -> u64 {
     paths.store.slots.get(index).unwrap().packet.as_ref().unwrap().number
 }
 
@@ -35,7 +35,7 @@ enum Removal {
 
 /// Locate the largest packet and collect the oldest ACK range. Retire it and replenish the window.
 #[inline(never)]
-fn cycle(history: &mut History, paths: &mut Paths, next: &mut u64, slots: &mut [usize], removal: Removal) {
+fn cycle(history: &mut History, paths: &mut Paths, next: &mut u64, slots: &mut [u32], removal: Removal) {
     let mut cursor = history.first;
     for slot in &mut *slots {
         *slot = cursor;

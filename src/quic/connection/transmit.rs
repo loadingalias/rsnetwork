@@ -469,7 +469,7 @@ impl Connection {
                 mark,
                 number,
                 time: now,
-                bytes: len as u64,
+                bytes: recovery::datagram(len).map_err(Failure::local)?,
                 eliciting: true,
                 records,
             },
@@ -719,7 +719,11 @@ impl Connection {
         // waits too long gets a PING into the next packet of its space.
         let space = &mut self.spaces[level as usize];
         if close.is_none() && (in_flight || !space.history.extend(&mut self.paths, number, now, mark)) {
-            let bytes = if in_flight { len as u64 } else { 0 };
+            let bytes = if in_flight {
+                recovery::datagram(len).map_err(Failure::local)?
+            } else {
+                0
+            };
             space.history.insert(
                 &mut self.paths,
                 Sent {
