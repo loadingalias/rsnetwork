@@ -7,16 +7,17 @@
 //! map of its filled bytes. Thus a gap costs no state, an insert takes the same time for each
 //! arrival order, and no count of gaps or pieces limits a path that loses packets.
 //!
-//! The pages come from pools that the budget pays for before they allocate. A page that fills
-//! goes up as views of its slot, with no second copy, and the slot returns to its pool after the
-//! last view drops. The store holds no memory while no stream has data out of order.
+//! The pages come from pools that the budget pays for before they allocate. Data goes into the
+//! uninitialized room of a page with no zero fill, and only bytes that the map shows filled go up,
+//! as views of the slot, with no second copy. The slot returns to its pool after the last view
+//! drops. The store holds no memory while no stream has data out of order.
 
 use core::alloc::Layout;
 use core::num::NonZeroU32;
 use core::ops::Range;
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Backing, BufferMut as _, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Backing, Lease, Pool};
 use rstypes::capacity::{Budget, Credit};
 
 /// The bytes of one page. A page holds the data of about three full packets, so a stream with one
@@ -30,7 +31,7 @@ const WORDS: usize = PAGE / 64;
 const POOL_PAGES_MIN: u32 = 4;
 /// No page, and the end of the list of free entries.
 const NONE: u32 = u32::MAX;
-/// The zeros that make each byte of a new page readable.
+/// The zeros that fill the bytes of a page that went up in order before they came here.
 static ZEROS: [u8; PAGE] = [0; PAGE];
 
 /// Why a store did not take data. A refused STREAM frame is not received: its packet gets no
@@ -74,7 +75,8 @@ const fn within(offset: u64) -> usize {
 /// One page: the writable rest of its slot, and the map of its filled bytes.
 #[derive(Debug)]
 struct Page {
-    /// The bytes of the page from `at`, or `None` in a free entry.
+    /// The bytes of the page from `at`, or `None` in a free entry. None of them is initialized
+    /// until [`freeze`](Self::freeze) takes them.
     backing: Option<Backing>,
     /// The offset in the page of the first byte of `backing`. The bytes before it went up, or
     /// arrived in order and never came here.
@@ -91,11 +93,15 @@ impl Page {
         if range.is_empty() {
             return;
         }
-        let (first, last) = (range.start / 64, (range.end - 1) / 64);
-        for (word, bits) in self.fill.iter_mut().enumerate().take(last + 1).skip(first) {
-            let low = if word == first { range.start % 64 } else { 0 };
-            let high = if word == last { (range.end - 1) % 64 } else { 63 };
-            *bits |= (u64::MAX >> (63 - high)) & (u64::MAX << low);
+        let (low, high) = (u64::MAX << (range.start % 64), u64::MAX >> (63 - (range.end - 1) % 64));
+        match &mut self.fill[range.start / 64..=(range.end - 1) / 64] {
+            [only] => *only |= low & high,
+            [first, middle @ .., last] => {
+                *first |= low;
+                middle.fill(u64::MAX);
+                *last |= high;
+            }
+            [] => {}
         }
     }
 
@@ -115,6 +121,52 @@ impl Page {
                 return PAGE;
             }
             gaps = !self.fill[word];
+        }
+    }
+}
+
+/// The writes into the uninitialized room of a page, which its map of filled bytes makes sound.
+mod room {
+    #![expect(
+        unsafe_code,
+        reason = "a page writes into its uninitialized room, and its map shows which bytes it wrote"
+    )]
+
+    use rstypes::buffer::{BufferMut as _, Lease, WriteLoan};
+
+    use super::Page;
+
+    impl Page {
+        /// Copies `data` to the byte `start` of the page, and marks it filled. `start` is at least
+        /// `at`, and `data` ends in the page.
+        pub(super) fn write(&mut self, start: usize, data: &[u8]) {
+            if let Some(backing) = &mut self.backing {
+                let from = start - self.at;
+                assert!(from + data.len() <= backing.capacity(), "a write ends in its page");
+                // SAFETY: the backing owns the room from `from` to its capacity, and no view
+                // reaches it: each view is of a prefix that `freeze` split off.
+                unsafe {
+                    backing
+                        .as_mut_ptr()
+                        .add(from)
+                        .copy_from_nonoverlapping(data.as_ptr(), data.len())
+                };
+            }
+            self.mark(start..start + data.len());
+        }
+
+        /// Takes the first `len` bytes of the page from `at` as a view. Each of them must be filled.
+        pub(super) fn freeze(&mut self, len: usize) -> Option<Lease> {
+            assert!(self.run_end(self.at) >= self.at + len, "only filled bytes go up");
+            let mut loan = WriteLoan::new(self.backing.take()?);
+            // SAFETY: `write` initialized each filled byte, and the map shows the first `len`
+            // bytes filled. The backing holds no initialized byte before them: each freeze takes
+            // all of them.
+            unsafe { loan.set_filled(len) };
+            let (lease, rest) = loan.into_inner().freeze_prefix(len).ok()?;
+            self.backing = Some(rest);
+            self.at += len;
+            Some(lease)
         }
     }
 }
@@ -174,11 +226,7 @@ impl Reassembly {
             let page = &mut self.pages[entry];
             // The bytes before `at` went up before, so a frame that repeats them changes nothing.
             let skip = page.at.saturating_sub(start).min(len);
-            if let Some(backing) = &mut page.backing {
-                let from = start + skip - page.at;
-                backing.bytes_mut()[from..from + len - skip].copy_from_slice(&data[skip..len]);
-            }
-            page.mark(start + skip..start + len);
+            page.write(start + skip, &data[skip..len]);
             offset += len as u64;
             data = &data[len..];
         }
@@ -188,6 +236,14 @@ impl Reassembly {
     /// The index of the page `number` of `reorder`, which it makes when the stream has none.
     fn entry(&mut self, reorder: &mut Reorder, number: u64) -> Result<usize, Refused> {
         let pages = &mut reorder.pages;
+        // Data after a loss goes to the last page, and data in reverse order to the first one.
+        if let Some(&(_, index)) = [pages.back(), pages.front()]
+            .into_iter()
+            .flatten()
+            .find(|&&(page, _)| page == number)
+        {
+            return Ok(index as usize);
+        }
         let at = match pages.binary_search_by_key(&number, |&(page, _)| page) {
             Ok(at) => return Ok(pages[at].1 as usize),
             Err(at) => at,
@@ -202,17 +258,13 @@ impl Reassembly {
         Ok(index as usize)
     }
 
-    /// Makes a page of zeros, and gives the index of its entry.
+    /// Makes an empty page, and gives the index of its entry.
     fn page(&mut self) -> Result<u32, Refused> {
         if self.used >= self.bound {
             return Err(Refused::Bound);
         }
-        let backing = self.slot()?;
-        let mut loan = WriteLoan::new(backing);
-        let filled = loan.fill_from(&ZEROS);
-        assert_eq!(filled, PAGE, "a slot has the bytes of one page");
         let page = Page {
-            backing: Some(loan.into_inner()),
+            backing: Some(self.slot()?),
             at: 0,
             fill: [0; WORDS],
             next: NONE,
@@ -294,15 +346,11 @@ impl Reassembly {
         let (_, index) = reorder.pages.front().copied().filter(|&(page, _)| page == number)?;
         let page = self.pages.get_mut(index as usize)?;
         let start = within(next);
-        if start > page.at
-            && let Some(backing) = page.backing.take()
-        {
-            // The freeze of the passed bytes drops with its lease, and the rest stays writable.
-            page.backing = Some(match backing.freeze_prefix(start - page.at) {
-                Ok((_, rest)) => rest,
-                Err(backing) => backing,
-            });
-            page.at = start;
+        if start > page.at {
+            // The passed bytes went up in order, and the page holds only some of them: make each
+            // of them readable, and drop them.
+            page.write(page.at, &ZEROS[..start - page.at]);
+            drop(page.freeze(start - page.at));
         }
         Some(index)
     }
@@ -324,13 +372,10 @@ impl Reassembly {
         if end == start {
             return None;
         }
-        let (lease, rest) = page.backing.take()?.freeze_prefix(end - start).ok()?;
+        let lease = page.freeze(end - start)?;
         if end == PAGE {
             reorder.pages.pop_front();
             self.release(index);
-        } else {
-            page.backing = Some(rest);
-            page.at = end;
         }
         Some(lease)
     }
