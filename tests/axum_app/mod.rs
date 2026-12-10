@@ -87,26 +87,34 @@ pub(crate) const CLIENT: client::Limits = client::Limits {
     queue: QUEUE,
 };
 
+/// Each request of the application: its method, target, and body, and the status and the body of
+/// its response.
+pub(crate) const ROUTES: [(Method<'static>, &str, &str, u16, &str); 4] = [
+    (Method::GET, "/", "", 200, "hello"),
+    (Method::POST, "/echo", "ping", 200, "ping"),
+    (Method::GET, "/users/7", "", 200, "user 7"),
+    (Method::GET, "/missing", "", 404, ""),
+];
+
+/// The request of a route.
+pub(crate) fn request<'a>(method: Method<'a>, target: &'a str, body: &str) -> Result<Request<'a>> {
+    Ok(Request {
+        method,
+        target: Target::new(target.as_bytes())?,
+        authority: Authority::new(b"example.test")?,
+        fields: &[],
+        length: Some(body.len() as u64),
+    })
+}
+
 /// Sends each request of the application on `client`, each with the deadline that `deadline`
 /// gives, and checks the status and the complete body of each response.
 pub(crate) async fn check<B: Transport<Connection = client::Http1>>(
     client: &mut Http1<B>,
     deadline: impl Fn() -> Deadline,
 ) -> Result<()> {
-    for (method, target, body, status, expected) in [
-        (Method::GET, "/", "", 200, "hello"),
-        (Method::POST, "/echo", "ping", 200, "ping"),
-        (Method::GET, "/users/7", "", 200, "user 7"),
-        (Method::GET, "/missing", "", 404, ""),
-    ] {
-        let request = Request {
-            method,
-            target: Target::new(target.as_bytes())?,
-            authority: Authority::new(b"example.test")?,
-            fields: &[],
-            length: Some(body.len() as u64),
-        };
-        client.send(&request, deadline()).await?;
+    for (method, target, body, status, expected) in ROUTES {
+        client.send(&request(method, target, body)?, deadline()).await?;
         if !body.is_empty() {
             client.write(&Lease::from(body.as_bytes().to_vec())).await?;
             client.finish().await?;

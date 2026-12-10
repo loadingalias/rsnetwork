@@ -4,6 +4,7 @@
 //! A converted request or response owns its header map. Its values share the charged
 //! backing of the received head. Its body keeps the type and the ownership that the caller gives.
 
+mod driven;
 mod native;
 mod respond;
 #[cfg(feature = "tower")]
@@ -23,6 +24,7 @@ use crate::h1::Limits;
 use crate::message::{self, RequestHead, ResponseHead};
 use crate::value::{self, Field, Target};
 
+pub use driven::{Driven, Incoming, Lent, Mounted};
 pub use native::{Fields, RequestView, ResponseView, UriTarget};
 pub use respond::Respond;
 
@@ -195,28 +197,6 @@ impl OriginalTarget {
 impl fmt::Debug for OriginalTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OriginalTarget").finish_non_exhaustive()
-    }
-}
-
-impl crate::server::Http {
-    /// Calls an `http` handler on the next caller-driven exchange. Its request body is its native stream handle.
-    /// Drive the returned response under the same stream's backpressure. A conversion refusal closes the exchange.
-    pub fn handle_http<T>(
-        &mut self,
-        adapter: &Adapter,
-        now: crate::time::Instant,
-        handler: impl FnOnce(Request<message::Stream>) -> T,
-    ) -> Result<Option<(message::Stream, T)>, Error> {
-        let Some((stream, head)) = self.request(now)? else {
-            return Ok(None);
-        };
-        match adapter.handle(&head, stream, handler) {
-            Ok(result) => Ok(Some((stream, result))),
-            Err(error) => {
-                self.close(stream);
-                Err(error)
-            }
-        }
     }
 }
 

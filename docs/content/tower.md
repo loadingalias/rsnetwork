@@ -72,7 +72,7 @@ mounts the same way, with `exchange.mount(&adapter, &handler)`.
 
 ## Run the axum examples
 
-Two examples serve one axum application, unchanged, from `tests/axum_app/mod.rs`: a greeting, an
+Three examples serve one axum application, unchanged, from `tests/axum_app/mod.rs`: a greeting, an
 echo of the request body, and a parameter of the path, with plain async handlers. A client of the
 binding sends each request, and the example checks each status and each complete body.
 
@@ -80,29 +80,55 @@ binding sends each request, and the example checks each status and each complete
 | --- | --- | --- |
 | Tokio | `cargo run -p rsnetwork-tokio --features tower --example axum` | The router behind a middleware of the application that uses the Tokio timer, on `Server::serve_tower` |
 | rsasync | `cargo run -p rsnetwork-rsasync --features tower --example axum` | The router on the movable server, `movable::Server::serve_tower`, with no Tokio |
+| Caller-driven | `cargo run --features tower,tcp --example axum` | The router on your own loop over two loopback `host::Tcp` sockets, with no runtime |
 
-`cargo xtask test` runs both examples. The local server of rsasync cannot mount an axum router:
+`cargo xtask test` runs each example. The local server of rsasync cannot mount an axum router:
 axum serves only a request body that is `Send`, and a body of the local server stays on its
 worker. A Tower service that takes a body that is not `Send` runs there.
 
 ## Use your own event loop
 
-Enable `tower` on `rsnetwork`. With `default-features = false`, the adapter needs only the shared family types and five ecosystem crates.
+Enable `tower` and `tcp` on `rsnetwork`. With `default-features = false`, the adapter needs only the shared family types and five ecosystem crates.
 The two Tower-specific additions are `tower-service` and `http-body`. Both features named `tower` are off by default.
-Caller-driven dispatch borrows the service. It accepts single-threaded services and services that own a unique resource.
 
-1. Pass the received head and your stream's body reader to `Adapter::tower_request`.
-2. Poll `rsnetwork::tower::dispatch(&mut service, request)` in your event loop. A pending reader must arrange a wake.
-3. Pin the returned body. Pass it to `Adapter::tower_body` and feed each part to the native stream under its write limit.
-4. Confirm `Outcome::Complete` before sending the bytes or head that finish the response. Forward any trailers. Cancel the exchange if the producer fails.
+Your loop owns the server, its socket, and the clock. In each turn, it does three things:
 
-Before the response head, call `server::Http::accept` when the service still holds the request body, so a client that waits for `100 Continue` sends it.
+1. Call `server.mount_tower(&adapter, &service, now)`. It takes the next request, and gives a `Driven` exchange, or `None` when no request is ready.
+2. Pin each exchange, and call `exchange.drive(&mut server, now, cx)` until it gives `Ready`. Each drive reads the request body, runs the service, and sends the response under the backpressure of the stream.
+3. Pump the socket, for example with `Tcp::pump`, and wait as its `Next` says.
 
-For HTTP/1.1 and HTTP/2, read request parts with `server::Http::next`.
-When `Http::respond` sends a zero-length response, that call finishes it.
-Hold the last region of a fixed-length HTTP/1.1 response until the producer confirms completion.
-On an `h3::Connection` that you drive, read `Event::Body` and release QUIC credit as the consumer takes the data.
-Drive each queued HTTP/3 frame before submitting another on that stream. [HTTP/3 message delivery](http3.md#send-and-receive-a-message)
+This turn from the caller-driven example serves HTTP/1.1, one exchange at a time:
+
+```rust
+use core::pin::pin;
+use core::task::Poll;
+
+let mut exchange = pin!(None);
+loop {
+    if exchange.is_none() {
+        exchange.set(server.mount_tower(&adapter, &router, now())?);
+    }
+    if let Some(driven) = exchange.as_mut().as_pin_mut()
+        && let Poll::Ready(served) = driven.drive(&mut server, now(), cx)
+    {
+        served?;
+        exchange.set(None);
+    }
+    far.pump(&mut server, &mut pool)?;
+}
+```
+
+On HTTP/2, keep one pinned exchange for each stream in flight, for example in a `Vec` of `Box::pin` exchanges, and drive each one in each turn.
+On HTTP/3, call `server::Http3::mount_tower(&mut q, &adapter, &service, now)`, and drive with `exchange.drive(&mut server, &mut q, now, cx)`.
+An `http`-typed handler mounts the same way, with `mount`. [Mount a handler](http-conversions.md)
+
+Each exchange clones the service once, polls the readiness of its clone, and calls it once.
+A drive lends the server to the exchange only for that call. The request body reads nothing between two drives.
+A service that waits for something other than its connection, for example a timer, wakes the waker of `cx`.
+After `Ready`, the exchange has closed its stream. `Ready(Err(_))` means that the response did not complete, so the client never sees it complete.
+An exchange that you drop before `Ready` leaves its stream open: close `exchange.stream()` on the server.
+
+To build a binding of your own, implement `rsnetwork::http::Respond` for its exchange, and pass the response to `Adapter::respond`. `Adapter::tower_request`, `rsnetwork::tower::dispatch`, and `Adapter::tower_body` give each step of the Tower path.
 
 ## Streaming costs and failures
 

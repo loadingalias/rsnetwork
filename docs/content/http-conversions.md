@@ -48,10 +48,11 @@ For fixed-length HTTP/1 responses, the adapter holds the last region until the p
 Earlier regions stream as they arrive. This keeps a source reset from appearing as a complete response on the wire.
 HTTP/2 can carry trailers with any declared length, including zero. On HTTP/1.1, return an unknown length to stream a body with trailers.
 
-On a caller-driven HTTP/1.1 or HTTP/2 server, call `Http::handle_http`.
-The request body holds the stream identifier. Read its parts through `Http::next`, then send the converted response under the same stream's backpressure. To read the body after the response head, call `Http::accept` before the head.
-On caller-driven HTTP/3, pass the head and stream from `Event::Request` to `Adapter::handle`.
-Pass the handler's response to `Connection::respond_http`. Each DATA event keeps its QUIC flow-control credit until the consumer releases it. [HTTP/3 message delivery](http3.md#send-and-receive-a-message)
+On a caller-driven server, call `server::Http::mount(&adapter, &handler, now)`, or `server::Http3::mount(&mut q, &adapter, &handler, now)` on HTTP/3.
+It takes the next request and gives a `Driven` exchange, or `None` when no request is ready. The handler gets a request whose body is an `Incoming` stream.
+Pin the exchange, and call its `drive` in each turn of your loop until it gives `Ready`. The same response loop sends the response. [Use your own event loop](tower.md#use-your-own-event-loop)
+On an `h3::Connection` engine that you drive yourself, pass the head and stream from `Event::Request` to `Adapter::handle`, and pass the response to `Connection::respond_http`.
+Each DATA event keeps its QUIC flow-control credit until the consumer releases it. [HTTP/3 message delivery](http3.md#send-and-receive-a-message)
 
 ## Convert a message
 

@@ -649,3 +649,114 @@ fn a_reset_of_one_stream_leaves_the_order_of_the_others() {
     duo.flight(ms(0));
     assert_eq!(duo.heads(&streams[1..], ms(0)), [true, false]);
 }
+
+/// The next exchange that `mount` gives, with the transport between the tries.
+#[cfg(feature = "tower")]
+fn mounted<T>(duo: &mut Duo, mut mount: impl FnMut(&mut Http3, &mut quic::Connection) -> Option<T>) -> T {
+    for _ in 0..16 {
+        if let Some(exchange) = mount(&mut duo.server, &mut duo.sq) {
+            return exchange;
+        }
+        duo.transport(ms(0));
+    }
+    panic!("no request at the server after 16 calls");
+}
+
+/// Drives `exchange` as a host loop does, with the transport after each drive, until its end.
+#[cfg(feature = "tower")]
+fn drive<F: Future<Output = Result<(), rsnetwork::drive::Error>>>(
+    duo: &mut Duo,
+    mut exchange: core::pin::Pin<&mut rsnetwork::http::Driven<Http3, F>>,
+) -> Result<(), rsnetwork::drive::Error> {
+    let cx = &mut core::task::Context::from_waker(core::task::Waker::noop());
+    for _ in 0..64 {
+        let poll = exchange.as_mut().drive(&mut duo.server, &mut duo.sq, ms(0), cx);
+        duo.transport(ms(0));
+        if let core::task::Poll::Ready(result) = poll {
+            return result;
+        }
+    }
+    panic!("the exchange did not end after 64 drives");
+}
+
+/// A response body of a mounted handler: one region, a wait, and then a reset of its source. The
+/// wait lets the head and the region go out before the reset.
+#[cfg(feature = "tower")]
+struct Cut(u8);
+
+#[cfg(feature = "tower")]
+impl rsnetwork::http::Body for Cut {
+    async fn next(&mut self) -> Result<Part, rsnetwork::drive::Error> {
+        core::future::poll_fn(|_| {
+            self.0 += 1;
+            match self.0 {
+                1 => core::task::Poll::Ready(Ok(Part::Data(Lease::from(&b"ping"[..])))),
+                2 => core::task::Poll::Pending,
+                _ => core::task::Poll::Ready(Ok(Part::End(Outcome::Reset(Some(8))))),
+            }
+        })
+        .await
+    }
+}
+
+/// The wrong implementation that this test catches: a response loop that ends a body whose source
+/// was reset as complete, or that drops its trailers.
+#[cfg(feature = "tower")]
+#[test]
+fn a_mounted_handler_and_a_tower_service_echo_trailers_and_a_reset_body_never_ends_complete() {
+    use core::pin::pin;
+    use rsnetwork::http::{self, Adapter, Incoming};
+
+    let adapter = Adapter::new(
+        rsnetwork::h1::Limits {
+            head_bytes: 4096,
+            fields: 32,
+            name_bytes: 64,
+            value_bytes: 512,
+        },
+        &budget(),
+    );
+    let echo =
+        |request: http::Request<Incoming<Http3>>| core::future::ready(Ok(http::Response::new(request.into_body())));
+    let router = axum::Router::new().route("/echo", axum::routing::post(|body: axum::body::Body| async { body }));
+    let trailer = [Field::new(b"checksum", b"1").unwrap()];
+    for tower in [false, true] {
+        let mut duo = Duo::new();
+        let post = Request {
+            method: Method::POST,
+            length: None,
+            ..get(b"/echo")
+        };
+        let a = duo.send(&post, later(), ms(0));
+        duo.client
+            .write(&mut duo.cq, a, &Lease::from(&b"ping"[..]), ms(0))
+            .unwrap();
+        while !duo
+            .client
+            .finish_with_trailers(&mut duo.cq, a, &trailer, ms(0))
+            .unwrap()
+        {
+            duo.transport(ms(0));
+        }
+        if tower {
+            let exchange = mounted(&mut duo, |s, q| s.mount_tower(q, &adapter, &router, ms(0)).unwrap());
+            drive(&mut duo, pin!(exchange)).unwrap();
+        } else {
+            let exchange = mounted(&mut duo, |s, q| s.mount(q, &adapter, &echo, ms(0)).unwrap());
+            drive(&mut duo, pin!(exchange)).unwrap();
+        }
+        assert_eq!(duo.response(a, ms(0)).unwrap().status().code(), 200);
+        assert_matches!(
+            duo.collect(a, ms(0)),
+            (body, Collect::Complete(Some(trailers))) if body == b"ping" && trailers.fields().eq(trailer),
+            "tower: {tower}"
+        );
+    }
+    let mut duo = Duo::new();
+    let a = duo.send(&get(b"/cut"), later(), ms(0));
+    let cut = |_: http::Request<Incoming<Http3>>| core::future::ready(Ok(http::Response::new(Cut(0))));
+    let exchange = mounted(&mut duo, |s, q| s.mount(q, &adapter, &cut, ms(0)).unwrap());
+    assert_eq!(drive(&mut duo, pin!(exchange)).unwrap_err().kind(), Kind::Partial);
+    duo.response(a, ms(0)).unwrap();
+    assert_matches!(duo.collect(a, ms(0)), (body, Collect::Interrupted(Outcome::Reset(_))) if body == b"ping");
+}
