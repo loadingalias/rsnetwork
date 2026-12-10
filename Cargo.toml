@@ -257,3 +257,9 @@ private_intra_doc_links = "deny"
 # saturating arithmetic uses explicit operations.
 [profile.release]
 overflow-checks = true
+
+# A kernel measurement (`benches/kernels/run.py`) builds the crate as one codegen unit. Else a
+# change in one module can move an unrelated kernel by a few percent through the partition of the
+# crate into units (N327).
+[profile.bench]
+codegen-units = 1

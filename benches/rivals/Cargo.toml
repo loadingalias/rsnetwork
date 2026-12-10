@@ -45,7 +45,8 @@ unsafe_code = "deny"
 default = { level = "deny", priority = -1 }
 
 # rsnetwork ships with overflow checks, so it is measured with them. The C rivals have no such
-# checks.
+# checks. One codegen unit keeps a change in one module from moving an unrelated case (N327).
 [profile.release]
 overflow-checks = true
 debug = "line-tables-only"
+codegen-units = 1
