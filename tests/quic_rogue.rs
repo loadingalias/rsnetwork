@@ -11,7 +11,7 @@
 //! opens its packets. It sends each frame that a test gives it, on a path with no loss.
 #![cfg(feature = "os-entropy")]
 
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
@@ -916,8 +916,9 @@ fn a_datagram_from_a_new_address_pays_for_three_times_its_bytes_one_time() {
     );
 }
 
-/// A listener, its connection with the hostile client after the handshake, and the client.
-fn listened() -> (Endpoint, Handle, Rogue) {
+/// A listener with the preferred address `preferred`, its connection with the hostile client
+/// after the handshake, and the client.
+fn listened(preferred: Option<SocketAddrV4>) -> (Endpoint, Handle, Rogue) {
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
     let config = server_config(&budget);
     let keys = Arc::new(EndpointKeys::generate(&config, 0, REDEEMED_BYTES_DEFAULT).unwrap());
@@ -928,6 +929,7 @@ fn listened() -> (Endpoint, Handle, Rogue) {
         ..EndpointLimits::default()
     };
     let mut endpoint = Endpoint::new(&config, keys, 1, limits, Limits::DEFAULT, &budget).unwrap();
+    endpoint.prefer(preferred, None).unwrap();
     let mut rogue = Rogue::new(Parameters {
         data_bytes_initial: 1 << 20,
         ..Parameters::default()
@@ -959,7 +961,7 @@ fn listened() -> (Endpoint, Handle, Rogue) {
 
 #[test]
 fn a_stateless_reset_routes_from_each_address_that_the_connection_sent_to_with_its_token() {
-    let (mut endpoint, handle, mut rogue) = listened();
+    let (mut endpoint, handle, mut rogue) = listened(None);
     let (second, third, probed) = (path(4400), path(4500), path(4600));
     // The client gives a second connection ID, with its reset token.
     let token = [0xc3; 16];
@@ -1002,6 +1004,44 @@ fn a_stateless_reset_routes_from_each_address_that_the_connection_sent_to_with_i
             Route::Reset(handle)
         );
     }
+}
+
+#[test]
+fn the_first_datagram_from_a_preferred_address_asks_its_path_and_the_server_moves_after_a_packet_that_is_no_probe() {
+    let preferred = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8443);
+    let (mut endpoint, handle, mut rogue) = listened(Some(preferred));
+    let home = path(4301);
+    let there = Path {
+        local: SocketAddr::V4(preferred),
+        peer: home.peer,
+    };
+    // Gives a datagram of the client on a path. Gives the path of the server, and its datagrams
+    // to the preferred address.
+    let mut give = |datagram: &[u8], on: Path| {
+        endpoint
+            .with_connection(handle, |server| {
+                give_on(server, on, datagram);
+                (server.path(), answers_to(server, there))
+            })
+            .unwrap()
+    };
+    // The client gives a connection ID for the new path, and probes the path to the preferred
+    // address.
+    give(&rogue.data(&[issue(1, 0, 0x6b)]), home);
+    let probe = rogue.data(&[Frame::PathChallenge { data: [7; 8] }, Frame::Padding { len: 1200 }]);
+    let (on, first) = give(&probe, there);
+    // One datagram of 1,200 bytes answers the challenge and asks the path, so the first datagram
+    // from that address has a challenge (RFC 9000, sections 8.2.1 and 9.6.2).
+    assert_eq!((on, first.iter().map(Vec::len).collect::<Vec<_>>()), (home, vec![1200]));
+    rogue.receive(&first[0]);
+    assert_eq!((rogue.answers.as_slice(), rogue.challenges.len()), (&[[7; 8]][..], 1));
+    // The client answers in a probe. The path is valid, but the client did not move there, so
+    // the server stays and asks no more (RFC 9000, section 9.6.2).
+    let data = rogue.challenges[0];
+    let answer = rogue.data(&[Frame::PathResponse { data }, Frame::Padding { len: 1200 }]);
+    assert_eq!(give(&answer, there), (home, Vec::new()));
+    // The first packet of the client there that is no probe moves the server.
+    assert_eq!(give(&rogue.data(&[Frame::Ping]), there).0, there);
 }
 
 /// The destination connection ID of each datagram of `datagrams`. The IDs of the client have 8 bytes.

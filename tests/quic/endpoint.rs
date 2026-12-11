@@ -704,7 +704,7 @@ fn a_client_validates_the_preferred_address_moves_there_and_the_server_follows_a
         "the probe takes the connection ID of the preferred address"
     );
     // The server answers from the address that the challenge arrived at, in a datagram of 1,200
-    // bytes, and acknowledges on its path, where it stays.
+    // bytes that also asks that path. It acknowledges on its path, where it stays.
     give_server(&mut endpoint, handle, probe, there);
     let answer = endpoint.with_connection(handle, |c| routed(c, at(0))).unwrap();
     let from = |datagrams: &[(Path, Vec<u8>)], route| {
@@ -718,14 +718,12 @@ fn a_client_validates_the_preferred_address_moves_there_and_the_server_follows_a
         arrive(&mut client, mirror(route), datagram, at(0));
     }
     assert_eq!(client.path(), there);
-    // The first packet of the client that is not a probe arrives there. The server then
-    // validates the path from its preferred address, and sends from its first address until the
-    // answer (RFC 9000, section 9.6.2).
+    // The first packet of the client that is not a probe arrives there, with the answer of the
+    // client. The server validated the path from its preferred address, so it moves there (RFC
+    // 9000, section 9.6.2).
     let moved = routed(&mut client, at(0));
     assert!(!moved.is_empty() && moved.iter().all(|(route, _)| *route == there));
     give_server(&mut endpoint, handle, moved, there);
-    assert_eq!(server_path(&mut endpoint), mirror(home));
-    exchange(&mut endpoint, handle, &mut client, at(0), None);
     assert_eq!((client.path(), server_path(&mut endpoint)), (there, mirror(there)));
     // The connection goes on there. The client retired the connection ID of the handshake, and
     // the listener routes it no more.

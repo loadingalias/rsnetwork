@@ -47,7 +47,7 @@ use super::endpoint::{self, Issuer};
 use super::frame::{Ack, Direction, Frame, STREAMS_MAX};
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
 use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, PreferredAddress, Sender};
-use super::path::{Path, Probe, Validation};
+use super::path::{Path, Probe, Validation, Wait};
 use super::reassembly::Refused;
 use super::recovery::{self, DataRange, History, Output, PathState, Paths, Received, Record, RecoveryStats, Sent};
 use super::stream::{self, Event, Priority, Stop, StreamId, Streams};
@@ -1563,9 +1563,9 @@ impl Connection {
     }
 
     /// Starts the validation of `path`, a path to or from the preferred address of the server, at
-    /// `now`. The path takes a connection ID of the peer that no path uses: with none, the
-    /// connection stays on its path.
-    pub(super) fn probe_preferred(&mut self, path: Path, now: Instant) -> Result<(), Error> {
+    /// `now`, for a move that waits for `wait`. The path takes a connection ID of the peer that no
+    /// path uses: with none, the connection stays on its path.
+    pub(super) fn probe_preferred(&mut self, path: Path, wait: Wait, now: Instant) -> Result<(), Error> {
         if self.paths.probe.as_ref().is_some_and(|probe| probe.path == path) {
             return Ok(());
         }
@@ -1573,8 +1573,22 @@ impl Connection {
             return Ok(());
         };
         let until = self.validation_end(now)?;
-        self.paths.probe = Some(Probe::new(path, spare.id, now, until));
+        self.paths.probe = Some(Probe::new(path, spare.id, wait, now, until));
         Ok(())
+    }
+
+    /// Takes a packet of the client that is not a probe, on `path` to a preferred address of this
+    /// server, at `now`. The server moves there when the client answered its validation of the
+    /// path. Else the move waits for that answer (RFC 9000, section 9.6.2).
+    fn preferred_packet(&mut self, path: Path, now: Instant) -> Result<(), Failure> {
+        let Some(probe) = self.paths.probe.as_mut().filter(|probe| probe.path == path) else {
+            return Ok(self.probe_preferred(path, Wait::Answer, now)?);
+        };
+        if probe.wait != Wait::Packet {
+            probe.wait = Wait::Answer;
+            return Ok(());
+        }
+        self.move_to_probe(0)
     }
 
     /// Starts the validation of the preferred address of the server, after the handshake of the
@@ -1587,20 +1601,36 @@ impl Connection {
             return Ok(());
         };
         let local = self.paths.active.addresses.local;
-        self.probe_preferred(Path { local, peer }, now)
+        self.probe_preferred(Path { local, peer }, Wait::Answer, now)
     }
 
-    /// Moves to the path of a validation of the preferred address that the data of a
-    /// PATH_RESPONSE frame answers. The connection ID of the path that the connection leaves is
-    /// not used again (RFC 9000, section 9.5). A client then sends a packet that is not a probe,
-    /// so the server sees the move, and keeps the path that it leaves, where the server still
-    /// sends. A server keeps the address that it leaves, and drops newer packets that arrive
-    /// there. Gives false when no such validation waits.
+    /// Takes the data of a PATH_RESPONSE frame for the validation of the preferred address. A
+    /// client moves to its path. A server moves there when the client also sent a packet there
+    /// that is not a probe, and else waits for one (RFC 9000, section 9.6.2). Gives false when no
+    /// such validation waits.
     fn moved_to_preferred(&mut self, data: [u8; 8]) -> Result<bool, Failure> {
-        let Some(probe) = self.paths.probe.take_if(|probe| probe.answered(data)) else {
+        let Some(probe) = self.paths.probe.as_mut().filter(|probe| probe.answered(data)) else {
             return Ok(false);
         };
-        let violation = |code| Failure::transport(code, 0x1b, VIOLATION);
+        if probe.wait != Wait::Answer {
+            probe.wait = Wait::Packet;
+            return Ok(true);
+        }
+        self.move_to_probe(0x1b)?;
+        Ok(true)
+    }
+
+    /// Moves to the path of the validation of the preferred address, after a packet with a frame
+    /// of the type `frame_type`, or 0 for a packet. The connection ID of the path that the
+    /// connection leaves is not used again (RFC 9000, section 9.5). A client then sends a packet
+    /// that is not a probe, so the server sees the move, and keeps the path that it leaves, where
+    /// the server still sends. A server keeps the address that it leaves, and drops newer packets
+    /// that arrive there.
+    fn move_to_probe(&mut self, frame_type: u64) -> Result<(), Failure> {
+        let Some(probe) = self.paths.probe.take() else {
+            return Ok(());
+        };
+        let violation = |code| Failure::transport(code, frame_type, VIOLATION);
         let next = self.paths.active.next(
             probe.path,
             probe.remote_cid,
@@ -1621,7 +1651,7 @@ impl Connection {
                 *from = Some((left.addresses.local, self.non_probing.unwrap_or(0)));
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Ends a validation of the preferred address that reached its end at `now` with no answer:

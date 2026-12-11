@@ -199,7 +199,7 @@ impl Connection {
             self.keep_alive_at()?,
             handshake,
             validation,
-            probe.map(|probe| probe.next),
+            probe.and_then(Probe::challenge_at),
             probe.map(|probe| probe.until),
             previous,
             self.recovery_timer().map(|(at, _)| at),
@@ -789,10 +789,8 @@ impl Connection {
                     {
                         self.non_probing = Some(reading.number);
                         if server && reading.path != self.paths.active.addresses {
-                            // A server validates the path from its preferred address before it
-                            // sends there (RFC 9000, section 9.6.2).
                             if self.to_preferred(reading.path) {
-                                self.probe_preferred(reading.path, reading.received_at)?;
+                                self.preferred_packet(reading.path, reading.received_at)?;
                             } else {
                                 self.moved(reading.path, reading.received_at)?;
                             }
@@ -987,6 +985,11 @@ impl Connection {
                         data,
                         validated,
                     });
+                    // A server asks the path from its preferred address in its answer there
+                    // (RFC 9000, section 9.6.2).
+                    if self.to_preferred(reading.path) {
+                        self.probe_preferred(reading.path, Wait::Both, reading.received_at)?;
+                    }
                     // The answer on the active path goes in a packet that is not a probe, so a
                     // peer that did not move brings the connection back (RFC 9000, section 9.3.3).
                     self.ping |= on_active;

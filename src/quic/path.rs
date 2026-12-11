@@ -85,32 +85,58 @@ impl Validation {
 /// The validation of a path that does not carry the connection, before the connection moves to
 /// it: the preferred address of the server (RFC 9000, section 9.6). A client validates that
 /// address before it moves, and a server validates the path from that address before it sends
-/// there. Each PATH_CHALLENGE frame goes alone, in a datagram of 1,200 bytes, one for each probe
-/// timeout.
+/// there. Each PATH_CHALLENGE frame goes in a datagram of 1,200 bytes, one for each probe
+/// timeout, until the peer answers.
 pub(super) struct Probe {
     /// The path to validate.
     pub(super) path: Path,
     /// The connection ID of the peer that the datagrams of the path carry. No other path uses it.
     pub(super) remote_cid: ConnectionId,
+    /// What the move to the path still waits for.
+    pub(super) wait: Wait,
     /// The data of each PATH_CHALLENGE frame that went out, the newest first.
     challenges: [Option<[u8; 8]>; CHALLENGES_MAX],
-    /// The next PATH_CHALLENGE frame goes out at this time.
+    /// The next PATH_CHALLENGE frame goes out at this time, while the peer did not answer.
     pub(super) next: Instant,
     /// The validation fails at this time.
     pub(super) until: Instant,
 }
 
+/// What the move to the path of a [`Probe`] waits for. A client moves at the answer to its
+/// challenge. A server moves when the client also sent a packet on the path that is not a probe
+/// (RFC 9000, section 9.6.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Wait {
+    /// An answer to a challenge.
+    Answer,
+    /// A packet of the client on the path that is not a probe. The path is valid.
+    Packet,
+    /// An answer and a packet of the client that is not a probe.
+    Both,
+}
+
 impl Probe {
-    /// The validation of `path` with the connection ID `remote_cid`. Its first challenge goes
-    /// out at `now`, and it fails at `until`.
-    pub(super) fn new(path: Path, remote_cid: ConnectionId, now: Instant, until: Instant) -> Self {
+    /// The validation of `path` with the connection ID `remote_cid`, for a move that waits for
+    /// `wait`. Its first challenge goes out at `now`, and it fails at `until`.
+    pub(super) fn new(path: Path, remote_cid: ConnectionId, wait: Wait, now: Instant, until: Instant) -> Self {
         Self {
             path,
             remote_cid,
+            wait,
             challenges: [None; CHALLENGES_MAX],
             next: now,
             until,
         }
+    }
+
+    /// The time of the next PATH_CHALLENGE frame, or `None` when the peer answered.
+    pub(super) fn challenge_at(&self) -> Option<Instant> {
+        (self.wait != Wait::Packet).then_some(self.next)
+    }
+
+    /// Whether the next PATH_CHALLENGE frame goes out at `now`.
+    pub(super) fn due(&self, now: Instant) -> bool {
+        self.challenge_at().is_some_and(|at| at.as_nanos() <= now.as_nanos())
     }
 
     /// A PATH_CHALLENGE frame with `data` went out. The next one goes out at `next`. The oldest

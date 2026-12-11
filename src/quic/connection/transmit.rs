@@ -419,17 +419,17 @@ impl Connection {
         Ok(len)
     }
 
-    /// Builds a datagram with one 1-RTT packet: `frame`, to the address `peer` with the connection
+    /// Builds a datagram with one 1-RTT packet: `frames`, to the address `peer` with the connection
     /// ID `dcid`. An output of 1,200 bytes or more gives a datagram of its size, with padding. A
     /// smaller output gives a datagram with no padding. A datagram with a frame of the paths has
     /// 1,200 bytes or no expansion (RFC 9000, sections 8.2.1 and 8.2.2). With `record`, the packet
-    /// counts on the active path, and the record tells its delivery or its loss. Else the packet
-    /// goes to another path, and no delivery state of the active path follows it.
+    /// counts on the active path, and the record of each frame tells its delivery or its loss.
+    /// Else the packet goes to another path, and no delivery state of the active path follows it.
     fn single(
         &mut self,
         out: &mut [u8],
         (peer, dcid): (SocketAddr, ConnectionId),
-        frame: &Frame<'_>,
+        frames: &[Frame<'_>],
         record: Option<Record>,
         SendAt { now, mark, .. }: SendAt,
     ) -> Result<Option<usize>, Failure> {
@@ -445,10 +445,10 @@ impl Connection {
             return Ok(None);
         };
         let mut output = Output::new(builder, &self.budget);
-        let written = match record {
+        let written = frames.iter().try_for_each(|frame| match record {
             Some(record) => output.track(frame, record),
             None => output.builder.frame(frame),
-        };
+        });
         if written.is_err() || output.builder.pad_to(size).is_err() {
             return Ok(None);
         }
@@ -482,6 +482,7 @@ impl Connection {
     /// 9000, sections 8.2.2 and 9.3.3). The datagram has 1,200 bytes. When the credit of a path
     /// with no validation does not allow them, the answer has no padding. The answer takes its
     /// bytes from that credit. A path that the peer gave no connection ID for gets no datagram.
+    /// An answer on a path that this end validates also carries its next challenge there.
     fn off_path(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<(usize, Path)>, Failure> {
         let active = self.paths.active.addresses;
         if let Some(slot) = self
@@ -493,15 +494,30 @@ impl Connection {
             let Some(dcid) = self.cid_for(answer.path) else {
                 return Ok(None);
             };
-            let frame = Frame::PathResponse { data: answer.data };
             let room = if answer.validated {
                 DATAGRAM_MIN
             } else {
                 self.paths.off_path_room(answer.path)
             };
-            let sent = self.single(&mut out[..room], (answer.path.peer, dcid), &frame, None, send)?;
+            // So the first datagram of a server from its preferred address also asks the path
+            // (RFC 9000, section 9.6.2). A challenge needs 1,200 bytes (RFC 9000, section 8.2.1).
+            let probe = self.paths.probe.as_ref().filter(|probe| probe.path == answer.path);
+            let ask = room >= DATAGRAM_MIN && probe.is_some_and(|probe| probe.due(send.now));
+            let asked = ask.then(|| challenge(self.stream.as_ref(), self.random)).transpose()?;
+            let response = Frame::PathResponse { data: answer.data };
+            let frames: &[Frame<'_>] = match asked {
+                Some(data) => &[response, Frame::PathChallenge { data }],
+                None => &[response],
+            };
+            let sent = self.single(&mut out[..room], (answer.path.peer, dcid), frames, None, send)?;
             if let Some(len) = sent.filter(|_| !answer.validated) {
                 self.paths.off_path_sent(answer.path, len as u64);
+            }
+            if let Some(data) = asked.filter(|_| sent.is_some()) {
+                let next = after(send.now, self.pto().max(PTO_INITIAL))?;
+                if let Some(probe) = &mut self.paths.probe {
+                    probe.sent(data, next);
+                }
             }
             return Ok(sent.map(|len| (len, answer.path)));
         }
@@ -514,7 +530,7 @@ impl Connection {
             let frame = Frame::PathChallenge {
                 data: challenge(self.stream.as_ref(), self.random)?,
             };
-            let sent = self.single(&mut out[..DATAGRAM_MIN], (path.peer, dcid), &frame, None, send)?;
+            let sent = self.single(&mut out[..DATAGRAM_MIN], (path.peer, dcid), &[frame], None, send)?;
             return Ok(sent.map(|len| (len, path)));
         }
         self.preferred_challenge(out, send)
@@ -526,12 +542,9 @@ impl Connection {
     /// address with no validation only what the credit of that address allows: with less than
     /// 1,200 bytes, the challenge waits for its next time.
     fn preferred_challenge(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<(usize, Path)>, Failure> {
-        let Some(probe) = self.paths.probe.as_ref() else {
+        let Some(probe) = self.paths.probe.as_ref().filter(|probe| probe.due(send.now)) else {
             return Ok(None);
         };
-        if send.now.as_nanos() < probe.next.as_nanos() {
-            return Ok(None);
-        }
         let (path, dcid) = (probe.path, probe.remote_cid);
         // A probe of a path goes no more often than an Initial packet (RFC 9000, section 8.2.1).
         let next = after(send.now, self.pto().max(PTO_INITIAL))?;
@@ -546,7 +559,7 @@ impl Connection {
         }
         let data = challenge(self.stream.as_ref(), self.random)?;
         let frame = Frame::PathChallenge { data };
-        let sent = self.single(&mut out[..DATAGRAM_MIN], (path.peer, dcid), &frame, None, send)?;
+        let sent = self.single(&mut out[..DATAGRAM_MIN], (path.peer, dcid), &[frame], None, send)?;
         if let Some(len) = sent {
             if !validated {
                 self.paths.off_path_sent(path, len as u64);
@@ -575,7 +588,7 @@ impl Connection {
             return Ok(None);
         }
         let to = (path.addresses.peer, path.remote_cid);
-        let sent = self.single(&mut out[..size], to, &Frame::Ping, Some(Record::Mtu(size)), send)?;
+        let sent = self.single(&mut out[..size], to, &[Frame::Ping], Some(Record::Mtu(size)), send)?;
         if sent.is_some() {
             self.paths.active.mtu.sent(size);
         }

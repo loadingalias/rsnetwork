@@ -79,7 +79,7 @@ its path. `local_addr()` gives the address of the first socket. Use more sockets
 - **A preferred address on another port.** Call `listener.prefer(Some(address), None)` before
   `Endpoint::server`, and add a socket bound to `address`. A client validates the preferred
   address and moves there (RFC 9000, section 9.6). The server sends from that socket after it
-  validates the path from it.
+  validates the path from it and the client moves there.
 
 Each socket has an output region of 64 KiB, which the budget of the `Pools` pays for. So a socket
 that waits to send stops no other socket. `add_socket` refuses with `Kind::Misuse` on a client
