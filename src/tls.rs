@@ -87,7 +87,7 @@ pub use export::{EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX, Export
 pub use profile::{ClassicalSelection, KeyExchangeProfile};
 pub use rscrypto::ChaCha20Rng;
 pub use rustls::pki_types::pem::PemObject;
-pub use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+pub use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
 pub use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
 pub use stream::{Stream, StreamLimits};
 
@@ -344,6 +344,16 @@ impl ClientConfig {
     /// Makes a client configuration with the selected key-exchange profile for TLS and QUIC.
     /// The trust roots, certificate checks, and configuration errors follow [`Self::new`].
     pub fn with_key_exchange(options: ClientOptions<'_>, profile: KeyExchangeProfile) -> Result<Self, Error> {
+        Self::with_crls(options, profile, [])
+    }
+
+    /// Prepares the trusted roots and the caller's certificate revocation lists once for TLS and QUIC.
+    /// A malformed list refuses configuration. With lists present, the verifier checks each issuer in the chain.
+    pub fn with_crls(
+        options: ClientOptions<'_>,
+        profile: KeyExchangeProfile,
+        crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
+    ) -> Result<Self, Error> {
         let entropy = Source::new(options.entropy);
         let identity = options.identity.is_some();
         // The ClientHello carries each ALPN name with its length.
@@ -356,8 +366,13 @@ impl ClientConfig {
             Resumption::Off => None,
             Resumption::Process(sessions) => Some(Arc::new(ClientStore::new(options.budget, sessions.get())?)),
         };
+        let verifier = rscrypto_rustls::verify::PreparedServerVerifier::builder(roots(options.roots)?)
+            .with_crls(crls)
+            .build()
+            .map_err(|_| Error::new(Kind::Misuse, "the TLS verifier refused the revocation lists"))?;
         let builder = rustls::ClientConfig::builder_with_details(Arc::new(entropy.provider(profile)), options.clock)
-            .with_root_certificates(roots(options.roots)?);
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier));
         let mut config = match options.identity {
             None => builder.with_no_client_auth(),
             Some(identity) => {
@@ -2458,6 +2473,7 @@ pub(crate) fn refused(error: &rustls::Error) -> Error {
                 CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
                     "the peer certificate is not valid for its name"
                 }
+                CertificateError::Revoked => "the peer certificate was revoked",
                 CertificateError::UnknownIssuer => "the peer certificate chain reaches no trusted root",
                 _ => "the peer certificate failed verification",
             },

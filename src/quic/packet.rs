@@ -15,7 +15,7 @@ use core::ops::Range;
 use rscrypto_rustls::quic as provider;
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rustls::crypto::SecureRandom;
-pub use rustls::quic::{DirectionalKeys, HeaderProtectionKey, Keys, PacketKey, Side};
+pub use rustls::quic::{DirectionalKeys, HeaderProtectionKey, Keys, PacketKey, Side, Version as ProtectionVersion};
 
 use super::frame::Frame;
 use super::{ConnectionId, Reader, VARINT_MAX, Version, Writer};
@@ -253,7 +253,12 @@ pub fn number_len(number: u64, largest_acked: Option<u64>) -> Option<usize> {
 /// The keys of the Initial packets of a connection whose client chose `dcid` as the destination
 /// of its first Initial packet, for `side` (RFC 9001, section 5.2).
 pub fn initial_keys(dcid: &ConnectionId, side: Side) -> Keys {
-    provider::initial_keys(dcid.as_bytes(), side)
+    initial_keys_for(ProtectionVersion::V1, dcid, side)
+}
+
+/// Derives the Initial packet keys for the selected QUIC version and endpoint.
+pub fn initial_keys_for(version: ProtectionVersion, dcid: &ConnectionId, side: Side) -> Keys {
+    provider::initial_keys(version, dcid.as_bytes(), side)
 }
 
 /// Why a packet did not open.
@@ -876,12 +881,28 @@ pub fn retry(
     token: &[u8],
     random: &dyn SecureRandom,
 ) -> Result<usize, BuildError> {
+    retry_for(ProtectionVersion::V1, out, (dcid, scid, original), token, random)
+}
+
+/// Writes a Retry packet with the selected version's wire header and integrity tag.
+pub fn retry_for(
+    version: ProtectionVersion,
+    out: &mut [u8],
+    (dcid, scid, original): (&ConnectionId, &ConnectionId, &ConnectionId),
+    token: &[u8],
+    random: &dyn SecureRandom,
+) -> Result<usize, BuildError> {
+    let (wire, packet_type) = match version {
+        ProtectionVersion::V1 => (Version::V1, 3 << 4),
+        ProtectionVersion::V2 => (Version::V2, 0),
+        _ => return Err(BuildError::Value),
+    };
     let mut unused = [0];
     random.fill(&mut unused).map_err(|_| BuildError::Seal)?;
     let mut writer = Writer::new(out);
     let written = (|| {
-        writer.u8(LONG | FIXED | (3 << 4) | (unused[0] & 0x0f))?;
-        writer.u32(Version::V1.0)?;
+        writer.u8(LONG | FIXED | packet_type | (unused[0] & 0x0f))?;
+        writer.u32(wire.0)?;
         for id in [dcid, scid] {
             writer.prefixed(id.as_bytes())?;
         }
@@ -889,7 +910,7 @@ pub fn retry(
     })();
     written.ok_or(BuildError::Full)?;
     let len = writer.len();
-    let tag = provider::retry_integrity_tag(original.as_bytes(), &out[..len]).ok_or(BuildError::Value)?;
+    let tag = provider::retry_integrity_tag(version, original.as_bytes(), &out[..len]).ok_or(BuildError::Value)?;
     let end = len + tag.len();
     out.get_mut(len..end).ok_or(BuildError::Full)?.copy_from_slice(&tag);
     Ok(end)
@@ -899,7 +920,12 @@ pub fn retry(
 /// packet to `original`, its destination connection ID (RFC 9001, section 5.8). A client
 /// discards a Retry packet whose tag is not valid.
 pub fn retry_is_valid(packet: &[u8], original: &ConnectionId) -> bool {
-    provider::is_valid_retry(original.as_bytes(), packet)
+    retry_is_valid_for(ProtectionVersion::V1, packet, original)
+}
+
+/// Checks a Retry tag with the version of the client's outstanding Initial.
+pub fn retry_is_valid_for(version: ProtectionVersion, packet: &[u8], original: &ConnectionId) -> bool {
+    provider::is_valid_retry(version, original.as_bytes(), packet)
 }
 
 /// Builds a Version Negotiation packet at the start of `out`, in answer to `packet`, a packet of

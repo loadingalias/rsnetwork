@@ -36,6 +36,12 @@ fn identity(chain_pem: &[u8], key_pem: &[u8]) -> Result<(Vec<CertificateDer<'sta
 
 `CertificateDer::pem_file_iter` and `PrivateKeyDer::from_pem_file` read a file.
 
+To check certificate revocation, use `ClientConfig::with_crls(options, profile, crls)`.
+Supply the trusted roots in `options` and the signed DER lists from their issuers in `crls`.
+The client prepares the lists once. TLS and QUIC connections that share the configuration use the same verifier.
+A malformed list refuses configuration. A revoked certificate stops the handshake with a trust error.
+Use `ClientConfig::new` when the application supplies no lists.
+
 ## Configure each end
 
 Make one configuration for each end, and share it with each connection. Each configuration takes

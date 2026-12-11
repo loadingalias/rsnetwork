@@ -543,6 +543,61 @@ fn a_record_in_two_regions_reaches_an_engine_that_takes_one_region_at_a_time() {
     assert_eq!((pair.client_error(), &pair.body[..], pair.ended), (None, BODY, true));
 }
 
+/// Public test certificates and CRLs supplied with rscrypto-rustls 0.2.0. Both leaf certificates use the same test key.
+#[test]
+fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_certificate() {
+    use rsnetwork::tls::{CertificateRevocationListDer, KeyExchangeProfile};
+
+    let config = ClientConfig::with_crls(
+        ClientOptions {
+            roots: &[certificate(include_bytes!("tls/crl/crl-root.der"))],
+            identity: None,
+            protocols: &[b"http/1.1"],
+            resumption: Resumption::Off,
+            budget: &budget(),
+            clock: Arc::new(At(VALID)),
+            entropy: Entropy::System,
+            diagnostics: Default::default(),
+        },
+        KeyExchangeProfile::Default,
+        [
+            CertificateRevocationListDer::from(&include_bytes!("tls/crl/crl-root.crl.der")[..]),
+            CertificateRevocationListDer::from(&include_bytes!("tls/crl/crl-intermediate.crl.der")[..]),
+        ],
+    )
+    .unwrap();
+    for (leaf, expected) in [
+        (&include_bytes!("tls/crl/crl-leaf.der")[..], None),
+        (
+            &include_bytes!("tls/crl/crl-revoked-leaf.der")[..],
+            Some("the peer certificate was revoked"),
+        ),
+    ] {
+        let mut server_identity = identity((leaf, include_bytes!("tls/crl/crl-leaf-key.der")));
+        server_identity
+            .chain
+            .push(certificate(include_bytes!("tls/crl/crl-intermediate.der")));
+        let server = ServerConfig::new(ServerOptions {
+            identity: server_identity,
+            client_roots: None,
+            protocols: &[b"http/1.1"],
+            resumption: Resumption::Off,
+            budget: &budget(),
+            clock: Arc::new(At(VALID)),
+            entropy: Entropy::System,
+            diagnostics: Default::default(),
+        })
+        .unwrap();
+        let mut pair = Pair::new(&config, "localhost", &server);
+        pair.run();
+        assert_eq!(
+            pair.client_error().map(|e| (e.kind(), e.reason())),
+            expected.map(|reason| (Kind::Trust, reason))
+        );
+        assert_eq!(pair.client.parts().0.negotiated().is_some(), expected.is_none());
+    }
+}
+
 #[test]
 fn an_expired_wrong_name_or_unknown_root_certificate_refuses_with_a_trust_error() {
     let server = server_config(None, Resumption::Off);

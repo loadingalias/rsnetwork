@@ -100,6 +100,8 @@ impl Version {
     pub const NEGOTIATION: Self = Self(0);
     /// QUIC version 1 (RFC 9000).
     pub const V1: Self = Self(1);
+    /// The QUIC version 2 wire number (RFC 9369).
+    pub const V2: Self = Self(0x6b33_43cf);
 
     /// Whether the version is one that RFC 9000, section 15, reserves to exercise version
     /// negotiation: `0x?a?a?a?a`.

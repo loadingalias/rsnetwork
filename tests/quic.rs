@@ -28,7 +28,7 @@ fn hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The `frame`, `header`, and `packet` lines of a vector file of RFC 9001, appendix A.
+/// The `frame`, `header`, and `packet` lines of a published Initial packet vector.
 fn vector(text: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let field = |name: &str| {
         let line = text.lines().find(|line| line.starts_with(name)).unwrap();
@@ -96,6 +96,37 @@ fn seal(
     let len = builder.seal(keys).unwrap();
     out.truncate(len);
     out
+}
+
+/// RFC 9369 Appendix A.3 and A.4 fix all bytes independently of the provider.
+#[test]
+fn quic_v2_initial_keys_and_retry_match_rfc_9369() {
+    use packet::ProtectionVersion::{V1, V2};
+
+    let dcid = client_dcid();
+    let keys = packet::initial_keys_for(V2, &dcid, Side::Server);
+    let (mut payload, mut header, expected) = vector(include_str!("quic/rfc9369-server.txt"));
+    let tag = keys
+        .local
+        .packet
+        .encrypt_in_place(1, &header, &mut payload, None)
+        .unwrap();
+    payload.extend_from_slice(tag.as_ref());
+    let (first, rest) = header.split_first_mut().unwrap();
+    keys.local
+        .header
+        .encrypt_in_place(&payload[2..18], first, &mut rest[17..19])
+        .unwrap();
+    header.extend_from_slice(&payload);
+    assert_eq!(header, expected);
+
+    let scid = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
+    let expected = hex("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6");
+    let mut out = [0; 64];
+    let size = packet::retry_for(V2, &mut out, (&ConnectionId::EMPTY, &scid, &dcid), b"token", &Ones).unwrap();
+    assert_eq!(&out[..size], expected);
+    assert!(packet::retry_is_valid_for(V2, &out[..size], &dcid));
+    assert!(!packet::retry_is_valid_for(V1, &out[..size], &dcid));
 }
 
 #[test]

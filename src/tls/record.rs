@@ -92,6 +92,13 @@ pub(super) struct Opened {
 }
 
 /// The cipher of one direction, with its key.
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the connection reserves its traffic schedules inline once and replaces them without allocating at KeyUpdate"
+    )
+)]
 enum Cipher {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),

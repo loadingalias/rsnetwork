@@ -309,9 +309,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rscrypto"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
+checksum = "d64971473ba58aeb34de2cbeaf46bfeba23c3afadde50d825eca588ebd93da82"
 
 [[package]]
 name = "rsnetwork"

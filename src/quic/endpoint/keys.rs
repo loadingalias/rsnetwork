@@ -13,7 +13,7 @@ use rustls::crypto::SecureRandom;
 
 use super::{NO_ROOM, RANDOM};
 use crate::drive::{Error, Kind};
-use crate::quic::{ConnectionId, Reader};
+use crate::quic::{ConnectionId, Reader, Writer};
 use crate::tls;
 
 pub(crate) const CID_BYTES: usize = 17;
@@ -243,28 +243,32 @@ impl EndpointKeys {
         rng: &dyn SecureRandom,
         budget: &Budget,
     ) -> Result<Token, Error> {
-        let _permit = budget
-            .reserve(TOKEN_MAX as u64 + tls::memory::RECORD_KEY)
-            .map_err(|_| NO_ROOM)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(TOKEN_MAX).map_err(|_| NO_ROOM)?;
-        data.extend_from_slice(&now.to_be_bytes());
-        if let Proof::Retry { original, retry } = proof {
-            for cid in [original, retry] {
-                data.push(u8::try_from(cid.as_bytes().len()).expect("a CID length fits one octet"));
-                data.extend_from_slice(cid.as_bytes());
-            }
-        }
+        let _permit = budget.reserve(tls::memory::RECORD_KEY).map_err(|_| NO_ROOM)?;
         let tag = proof.tag();
-        self.address
-            .seal(rng, &mut data, &context(tag, peer))
-            .map_err(|_| RANDOM)?;
         let mut token = Token {
             bytes: [0; TOKEN_MAX],
-            len: data.len() + 1,
+            len: 0,
         };
-        token.bytes[0] = tag;
-        token.bytes[1..token.len].copy_from_slice(&data);
+        let mut writer = Writer::new(&mut token.bytes);
+        writer.u8(tag).expect("the token has a tag byte");
+        writer.bytes(&now.to_be_bytes()).expect("the token has an issue time");
+        if let Proof::Retry { original, retry } = proof {
+            for cid in [original, retry] {
+                writer
+                    .prefixed(cid.as_bytes())
+                    .expect("the Retry token holds both bounded connection IDs");
+            }
+        }
+        token.len = writer.len() + AddressTokenKey::OVERHEAD;
+        self.address
+            .seal(rng, &mut token.bytes[1..token.len], &context(tag, peer))
+            .map_err(|e| match e {
+                rustls::Error::FailedToGetRandomBytes => RANDOM,
+                _ => Error::new(
+                    Kind::Unsupported,
+                    "the TLS provider could not seal the QUIC address token",
+                ),
+            })?;
         Ok(token)
     }
 

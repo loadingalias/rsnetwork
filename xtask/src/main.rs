@@ -108,9 +108,6 @@ const TLS_CLOSURE: &[&str] = &[
     "zeroize",
 ];
 
-/// The generator of the operating system that `os-entropy` adds to TLS (N122).
-const OS_ENTROPY_CLOSURE: &[&str] = &["cfg-if", "getrandom", "libc", "r-efi"];
-
 /// The optional HTTP type conversions and their dependencies (N701).
 const HTTP_CLOSURE: &[&str] = &["http", "bytes", "itoa"];
 
@@ -133,6 +130,7 @@ const FUTURES_IO_CLOSURE: &[&str] = &["futures-io"];
 /// `net`, `sync`, and `time`, socket2, and their dependencies (N107). None builds C. A new crate
 /// here needs the approval of the user.
 const TOKIO_CLOSURE: &[&str] = &[
+    "libc",
     "mio",
     "pin-project-lite",
     "rsnetwork-tokio",
@@ -413,12 +411,7 @@ impl Repo {
                 &["--no-default-features"][..],
                 &[][..],
             ),
-            (
-                "rsnetwork",
-                "the default build",
-                &[][..],
-                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE][..],
-            ),
+            ("rsnetwork", "the default build", &[][..], &[TLS_CLOSURE][..]),
             (
                 "rsnetwork",
                 "TLS with the caller's entropy only",
@@ -453,20 +446,13 @@ impl Repo {
                 "rsnetwork-tokio",
                 "the default build",
                 &[][..],
-                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, TOKIO_CLOSURE, UDP_CLOSURE][..],
+                &[TLS_CLOSURE, TOKIO_CLOSURE, UDP_CLOSURE][..],
             ),
             (
                 "rsnetwork",
                 "a build with all features",
                 &["--all-features"][..],
-                &[
-                    TLS_CLOSURE,
-                    OS_ENTROPY_CLOSURE,
-                    HTTP_CLOSURE,
-                    TOWER_CLOSURE,
-                    UDP_CLOSURE,
-                    CODING_CLOSURE,
-                ][..],
+                &[TLS_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE, UDP_CLOSURE, CODING_CLOSURE][..],
             ),
             (
                 "rsnetwork-tokio",
@@ -474,7 +460,6 @@ impl Repo {
                 &["--all-features"][..],
                 &[
                     TLS_CLOSURE,
-                    OS_ENTROPY_CLOSURE,
                     HTTP_CLOSURE,
                     TOWER_CLOSURE,
                     TOKIO_CLOSURE,
@@ -487,19 +472,13 @@ impl Repo {
                 "rsnetwork-rsasync",
                 "the default build",
                 &[][..],
-                &[TLS_CLOSURE, OS_ENTROPY_CLOSURE, RSASYNC_CLOSURE][..],
+                &[TLS_CLOSURE, RSASYNC_CLOSURE][..],
             ),
             (
                 "rsnetwork-rsasync",
                 "a build with all features",
                 &["--all-features"][..],
-                &[
-                    TLS_CLOSURE,
-                    OS_ENTROPY_CLOSURE,
-                    HTTP_CLOSURE,
-                    TOWER_CLOSURE,
-                    RSASYNC_CLOSURE,
-                ][..],
+                &[TLS_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE, RSASYNC_CLOSURE][..],
             ),
         ] {
             let mut args = vec![

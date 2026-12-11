@@ -330,3 +330,10 @@ and gets each call of this page. Without a runtime, drive a `quic::Connection` f
 see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
 of one coalesced receive to several connections splits the walk with `Datagrams::split`, and gives
 each datagram to its connection.
+
+## Version-specific packet protection
+
+The raw packet API selects Initial keys and Retry integrity with `packet::ProtectionVersion::V1` or `V2`.
+Pass the same version to `initial_keys_for`, `retry_for`, and `retry_is_valid_for` in `rsnetwork::quic::packet`.
+The unqualified helpers use version 1. The connection and endpoint still select version 1.
+[RFC 9369 packet vectors](https://www.rfc-editor.org/rfc/rfc9369.html#appendix-A)

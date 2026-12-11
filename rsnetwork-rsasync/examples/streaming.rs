@@ -724,13 +724,11 @@ mod example {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod tests {
-    /// Each case of the example gives its expected outcome on each mode. The example is a program,
-    /// so its `main` runs here on a thread with the stack of a main thread, 8 MiB on Linux and
-    /// macOS. A test thread has 2 MiB: the movable cases of a debug build passed that on Linux.
+    // Exercise the debug handshake on the stack of an ordinary worker.
     #[test]
     fn each_case_gives_its_outcome() {
         let program = std::thread::Builder::new()
-            .stack_size(8 << 20)
+            .stack_size(2 << 20)
             .spawn(super::main)
             .unwrap();
         program.join().unwrap().unwrap();

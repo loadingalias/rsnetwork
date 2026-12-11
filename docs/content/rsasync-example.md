@@ -45,7 +45,8 @@ movable: timeout: the deadline of /late came during a read after 10 bytes, the c
 movable: shutdown: the close waited for /drain, the client released, and the report counts 4 accepted, 3 failed, 0 aborted
 ```
 
-`cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
+The test `each_case_gives_its_outcome` runs both modes from a thread with a 2 MiB stack.
+Use `cargo xtask test` to run it with the other examples.
 
 ## The runtime and the servers
 
