@@ -22,11 +22,12 @@ use core::time::Duration;
 use std::io;
 use std::net::UdpSocket;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rsnetwork::body::{Collect, Outcome};
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::drive::{Ecn, Endpoint as Addresses, Kind};
-use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::quic::{self, AddressToken, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
     ServerOptions,
@@ -48,9 +49,32 @@ fn pools() -> Pools {
     )
 }
 
+/// The certificates of a server: the root that its client trusts, the leaf with its key, and
+/// the certificates that the server sends after the leaf.
+type Chain = (&'static [u8], (&'static [u8], &'static [u8]), &'static [&'static [u8]]);
+
+const CLASSICAL: Chain = (CA, SERVER, &[]);
+const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("../../tests/tls/mldsa-intermediate.der");
+const MLDSA65: (&[u8], &[u8]) = (
+    include_bytes!("../../tests/tls/mldsa65.der"),
+    include_bytes!("../../tests/tls/mldsa65.key.der"),
+);
+/// An ML-DSA-65 leaf alone, for a client that trusts its intermediate: a flight of about 11 KB.
+const MLDSA65_LEAF: Chain = (MLDSA_INTERMEDIATE, MLDSA65, &[]);
+/// An ML-DSA-65 leaf and its intermediate: a flight of about 16.5 KB.
+const MLDSA65_CHAIN: Chain = (
+    include_bytes!("../../tests/tls/mldsa-ca.der"),
+    MLDSA65,
+    &[MLDSA_INTERMEDIATE],
+);
+
 fn configs() -> (ClientConfig, ServerConfig) {
+    configs_for(CLASSICAL)
+}
+
+fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerConfig) {
     let client = ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(CA.to_vec())],
+        roots: &[CertificateDer::from(root.to_vec())],
         identity: None,
         protocols: &[ALPN],
         resumption: Resumption::Off,
@@ -62,8 +86,12 @@ fn configs() -> (ClientConfig, ServerConfig) {
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
         identity: Identity {
-            chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
+            chain: [leaf.0]
+                .iter()
+                .chain(rest)
+                .map(|certificate| CertificateDer::from(certificate.to_vec()))
+                .collect(),
+            key: PrivateKeyDer::try_from(leaf.1.to_vec()).unwrap(),
         },
         client_roots: None,
         protocols: &[ALPN],
@@ -298,6 +326,127 @@ fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_o
         ends.at_server.export(b"test", b"context", &mut down).unwrap();
         assert_eq!(up, down);
         ends.close().await;
+    });
+}
+
+/// One connection of `client` to `server`, cold or with `token`: the time of its handshake at the
+/// client, the round trips that the server waited under the amplification limit, and the token
+/// that the server gave for the next connection.
+async fn repeat(
+    client: &Endpoint,
+    server: &Endpoint,
+    config: &ClientConfig,
+    token: Option<AddressToken>,
+) -> (Duration, u64, AddressToken) {
+    let path = client.path(server.local_addr()).unwrap();
+    let mut core =
+        quic::Connection::client(config, "server.test", path, Limits::DEFAULT, &budget(), Clock.now()).unwrap();
+    if let Some(token) = token {
+        core.use_address_token(token).unwrap();
+    }
+    let timed = async {
+        let start = Instant::now();
+        (client.connect(core).await, start.elapsed())
+    };
+    let ((at_client, took), at_server) = tokio::time::timeout(PATIENCE, async { join!(timed, server.accept()).await })
+        .await
+        .unwrap();
+    let (at_client, at_server) = (at_client.unwrap(), at_server.unwrap());
+    let waited = at_server.recovery().unwrap().amplification_blocked_round_trips;
+    // The server sends its token after the handshake: the reply of an exchange comes after it.
+    echo(&at_client, &at_server, b"ping", 4).await;
+    let token = at_client.take_address_token().unwrap();
+    (took, waited, token.expect("the server issued a token"))
+}
+
+#[test]
+fn a_client_keeps_the_new_token_of_a_connection_and_its_next_connection_starts_validated() {
+    on_each_runtime(|| async {
+        // An ML-DSA-65 leaf has more bytes than three times the ClientHello, so a server with no
+        // proof of the address of its client waits for one.
+        let (client_config, server_config) = configs_for(MLDSA65_LEAF);
+        let (server, client) = (server(&server_config, Limits::DEFAULT), client());
+        let (_, waited, token) = repeat(&client, &server, &client_config, None).await;
+        assert!(waited > 0, "the first handshake waits under the amplification limit");
+        let (_, waited, _) = repeat(&client, &server, &client_config, Some(token)).await;
+        assert_eq!(waited, 0, "the token is the proof of the address");
+        let (client, server) = join!(client.close(0), server.close(0)).await;
+        assert_eq!((client, server), (Ok(()), Ok(())));
+    });
+}
+
+/// The median of `samples` and its distribution-free 95% interval, in microseconds.
+fn median(samples: &mut [f64]) -> (f64, f64, f64) {
+    samples.sort_by(f64::total_cmp);
+    let half = samples.len() / 2;
+    // The ranks of the binomial interval of the median: half the count, and 0.98 of its root on
+    // each side. The whole root is not smaller.
+    let spread = samples.len().isqrt();
+    (
+        samples[half],
+        samples[half.saturating_sub(spread)],
+        samples[(half + spread).min(samples.len() - 1)],
+    )
+}
+
+/// The measurement of N314: the handshake time of a client on loopback, with a classical chain
+/// and with ML-DSA-65 chains, cold and with a NEW_TOKEN. Run it on a quiet host:
+/// `cargo test --locked -p rsnetwork-tokio --all-features --profile bench --test quic -- --ignored
+/// --exact handshake_times_on_loopback --nocapture`.
+#[test]
+#[ignore = "a measurement, with the bench profile on a quiet host"]
+fn handshake_times_on_loopback() {
+    const ROUNDS: usize = 400;
+    let chains = [
+        ("ECDSA P-256", CLASSICAL),
+        ("ML-DSA-65 leaf", MLDSA65_LEAF),
+        ("ML-DSA-65 leaf and intermediate", MLDSA65_CHAIN),
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = client();
+        let ends = chains.map(|(_, chain)| {
+            let (client_config, server_config) = configs_for(chain);
+            (client_config, server(&server_config, Limits::DEFAULT))
+        });
+        // Each round takes each chain cold and then with the token of that connection, so a
+        // change of the host between two rounds changes each row in the same way.
+        let mut times: [[Vec<f64>; 2]; 3] = Default::default();
+        let mut waits = [[0; 2]; 3];
+        for _ in 0..ROUNDS {
+            for (chain, (config, server)) in ends.iter().enumerate() {
+                let (cold, waited, token) = repeat(&client, server, config, None).await;
+                times[chain][0].push(cold.as_secs_f64() * 1e6);
+                waits[chain][0] += waited;
+                let (again, waited, _) = repeat(&client, server, config, Some(token)).await;
+                times[chain][1].push(again.as_secs_f64() * 1e6);
+                waits[chain][1] += waited;
+            }
+        }
+        println!("handshake at the client, microseconds: median [95% interval], {ROUNDS} rounds");
+        for (chain, (name, _)) in chains.iter().enumerate() {
+            for (mode, label) in ["cold", "with a NEW_TOKEN"].iter().enumerate() {
+                // The added time pairs each handshake with the classical one of its round.
+                let mut added: Vec<f64> = times[chain][mode]
+                    .iter()
+                    .zip(&times[0][mode])
+                    .map(|(this, classical)| this - classical)
+                    .collect();
+                let (middle, low, high) = median(&mut times[chain][mode].clone());
+                let (more, more_low, more_high) = median(&mut added);
+                println!(
+                    "{name}, {label}: {middle:.0} [{low:.0}, {high:.0}]; added to ECDSA P-256: {more:.0} [{more_low:.0}, {more_high:.0}]; round trips blocked for each handshake: {:.2}",
+                    waits[chain][mode] as f64 / ROUNDS as f64
+                );
+            }
+        }
+        for (_, server) in &ends {
+            server.close(0).await.unwrap();
+        }
+        client.close(0).await.unwrap();
     });
 }
 

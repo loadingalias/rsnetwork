@@ -112,6 +112,57 @@ One client endpoint can hold many connections. Each of them has connection IDs o
 `Limits::cid_bytes`, because a short header does not carry the length. `connect` refuses with
 `Kind::Misuse` for a path whose local address is not of the socket, and for another length.
 
+## Connect again with the address token
+
+A server has no proof of the address of a new client. Until it has one, it sends at most three
+times the bytes that it received (RFC 9000, section 8). The ClientHello with its X25519MLKEM768
+key share fills two datagrams of 1,200 bytes, so the first flight of the server has at most 7,200
+bytes. A classical chain fits. A post-quantum chain does not, and the server then waits for the
+first Handshake packet of the client: one round trip more.
+
+After each handshake, the server sends a NEW_TOKEN frame. Keep its token for the next connection
+to the same server name:
+
+1. Call `connection.take_address_token()` when the connection did its work. It gives `Ok(None)`
+   until the frame arrives, so take the token after the first reply, not directly after `connect`.
+2. Make the next `quic::Connection::client` for the same server name.
+3. Call `use_address_token(token)` on it before `Endpoint::connect`.
+
+One token proves the address for one handshake, from the IP address that the server saw. A token
+that the server does not accept causes no failure: the server asks for its usual proof.
+`use_address_token` refuses with `Kind::Misuse` for another server name, and after the first
+Initial left.
+
+A token removes only the wait for the proof of the address. The first flight of a server is also
+not larger than its initial congestion window of ten datagrams, 12,000 bytes (RFC 9002, section
+7.2). An ML-DSA-65 leaf with one intermediate makes a flight of about 16,500 bytes, so the rest
+waits for the first acknowledgement also with a token:
+
+| Chain of the server | First connection | With the token |
+| --- | --- | --- |
+| ECDSA P-256 leaf | 1 round trip | 1 round trip |
+| ML-DSA-65 leaf, with no intermediate | 2 round trips | 1 round trip |
+| ML-DSA-65 leaf and one ML-DSA-65 intermediate | 2 round trips | 2 round trips |
+
+The round trips are those of the client before its handshake is complete. The server reports its
+waits under the address limit in `recovery().amplification_blocked_round_trips`: 1 for each first
+connection with an ML-DSA-65 chain, and 0 with a token.
+
+On a real path, each added round trip costs one round-trip time of that path. The processing cost
+of the larger chain is small against it. The next table gives the handshake time of a client on
+loopback, on one core of an Intel Xeon 6975P-C (Linux 7.0, x86_64). Each cell is the median of 400
+handshakes with its 95% interval:
+
+| Chain of the server | First connection | Added to ECDSA P-256 | With the token | Added to ECDSA P-256 |
+| --- | ---: | ---: | ---: | ---: |
+| ECDSA P-256 leaf | 546 µs [544, 548] | | 489 µs [488, 491] | |
+| ML-DSA-65 leaf | 754 µs [745, 764] | 211 µs [203, 220] | 680 µs [672, 688] | 195 µs [183, 201] |
+| ML-DSA-65 leaf and intermediate | 890 µs [882, 902] | 342 µs [335, 354] | 892 µs [884, 904] | 406 µs [394, 414] |
+
+Both ends ran in one thread, so each time is the work of both ends. A second run on the same host
+gave each median within 5 µs. The measurement is the ignored test `handshake_times_on_loopback`
+of `rsnetwork-tokio/tests/quic.rs`. Other processors, and aarch64, have no measurement yet.
+
 ## Send and receive on streams
 
 | Call | What it does |

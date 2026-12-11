@@ -42,7 +42,8 @@ use crate::host::{Pools, SlotWait};
 use crate::quic::frame::Direction;
 use crate::quic::packet::{Header, Side};
 use crate::quic::{
-    self, ConnectionId, Event, Path, PeerClose, Priority, RecoveryStats, Route, STREAM_REGIONS_MAX, StreamId, Traffic,
+    self, AddressToken, ConnectionId, Event, Path, PeerClose, Priority, RecoveryStats, Route, STREAM_REGIONS_MAX,
+    StreamId, Traffic,
 };
 use crate::tls::{ExportError, Negotiated};
 
@@ -1754,6 +1755,16 @@ impl<S: Socket> Connection<S> {
     /// The path of the connection.
     pub fn path(&self) -> Result<Path, Error> {
         self.call(|_, connection| Ok(connection.path()))
+    }
+
+    /// Takes the latest unused NEW_TOKEN of the server, as
+    /// [`quic::Connection::take_address_token`] does. The server sends it after the handshake, so
+    /// take it when the connection did its work. Give it to the next connection to the same
+    /// server with [`quic::Connection::use_address_token`], before [`Endpoint::connect`]: the
+    /// server then starts with a validated address, and its handshake does not wait under the
+    /// amplification limit.
+    pub fn take_address_token(&self) -> Result<Option<AddressToken>, Error> {
+        self.call(|_, connection| Ok(connection.take_address_token()))
     }
 
     /// Sends a PING each time the connection had no activity for `interval`, as

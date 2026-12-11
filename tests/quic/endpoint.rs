@@ -6,7 +6,10 @@ use core::num::NonZeroUsize;
 use std::assert_matches;
 use std::sync::Arc;
 
-use super::{CA, CLIENT_PORT, Pair, SERVER, SERVER_PORT, at, budget, client_config, path, server_config};
+use super::{
+    CA, CLIENT_PORT, Chain, Leaf, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA65, Pair, SERVER, SERVER_PORT, at, budget,
+    client_config, path, server_config,
+};
 use rsnetwork::buffer::Backing;
 use rsnetwork::drive::{Kind, Progress};
 use rsnetwork::quic::frame::Frame;
@@ -25,9 +28,14 @@ fn address(port: u16) -> Path {
 }
 
 fn configs() -> (ClientConfig, ServerConfig, Arc<EndpointKeys>) {
-    let config = server_config(SERVER, &[], Resumption::Off);
+    configs_for(CA, SERVER, &[])
+}
+
+/// The configurations of a client that trusts `root` and of a server with `leaf` and `chain`.
+fn configs_for(root: &[u8], leaf: Leaf, chain: Chain) -> (ClientConfig, ServerConfig, Arc<EndpointKeys>) {
+    let config = server_config(leaf, chain, Resumption::Off);
     let keys = Arc::new(EndpointKeys::generate(&config, 2, REDEEMED_BYTES_DEFAULT).unwrap());
-    (client_config(CA, Resumption::Off), config, keys)
+    (client_config(root, Resumption::Off), config, keys)
 }
 
 fn listener(config: &ServerConfig, keys: &Arc<EndpointKeys>, retry_at: u16) -> Endpoint {
@@ -51,13 +59,16 @@ struct Admission {
     retries: usize,
     /// The datagram of the client that the listener accepted.
     accepted: Vec<u8>,
+    /// The round trips before the client completed its handshake. A Retry is one of them.
+    round_trips: usize,
 }
 
 fn handshake(endpoint: &mut Endpoint, client: &mut Connection, addr: Path) -> Admission {
     let mut admission = None;
     let mut retries = 0;
     let mut reply = [0; 1200];
-    for _ in 0..64 {
+    let (mut received, mut sent, mut round_trips) = (0, 0, None);
+    for round in 1..=64 {
         let to_server = Pair::send(client, at(0));
         let moved = !to_server.is_empty();
         for packet in to_server {
@@ -77,12 +88,21 @@ fn handshake(endpoint: &mut Endpoint, client: &mut Connection, addr: Path) -> Ad
                 }
                 other => panic!("unexpected handshake route {other:?}"),
             };
+            received += packet.len();
             endpoint
                 .with_connection(handle, |c| Pair::give(c, packet, at(0)))
                 .unwrap();
         }
         if let Some((handle, validated, accepted)) = &admission {
-            let flight = endpoint.with_connection(*handle, |c| Pair::send(c, at(0))).unwrap();
+            let (limited, flight) = endpoint
+                .with_connection(*handle, |c| (!c.address_validated(), Pair::send(c, at(0))))
+                .unwrap();
+            sent += flight.iter().map(Vec::len).sum::<usize>();
+            // RFC 9000, section 8: before validation, at most three times the bytes received.
+            assert!(
+                !limited || sent <= 3 * received,
+                "{sent} bytes sent for {received} received"
+            );
             if !moved && flight.is_empty() {
                 assert!(client.is_confirmed());
                 return Admission {
@@ -90,10 +110,14 @@ fn handshake(endpoint: &mut Endpoint, client: &mut Connection, addr: Path) -> Ad
                     validated: *validated,
                     retries,
                     accepted: accepted.clone(),
+                    round_trips: round_trips.expect("the client completed its handshake"),
                 };
             }
             for packet in flight {
                 Pair::give(client, packet, at(0));
+            }
+            if round_trips.is_none() && client.negotiated().is_some() {
+                round_trips = Some(round);
             }
         }
     }
@@ -139,6 +163,45 @@ fn retry_validates_the_first_address_and_new_token_validates_a_repeat_connection
             .unwrap_err()
             .kind(),
         rsnetwork::drive::Kind::Misuse
+    );
+}
+
+/// The round trips of a handshake and the round trips that its server waited under the
+/// amplification limit, at a listener that asks for no Retry: for a first connection, and for a
+/// second one with the NEW_TOKEN of the first.
+fn cold_and_repeat(root: &[u8], leaf: Leaf, chain: Chain) -> [(usize, u64); 2] {
+    let (config, server, keys) = configs_for(root, leaf, chain);
+    let mut endpoint = listener(&server, &keys, 2);
+    let mut measure = |client: &mut Connection, port| {
+        let admission = handshake(&mut endpoint, client, address(port));
+        assert_eq!(admission.retries, 0);
+        let waited = endpoint.with_connection(admission.handle, |c| c.recovery().amplification_blocked_round_trips);
+        (admission.round_trips, waited.unwrap())
+    };
+    let mut first = client(&config);
+    let cold = measure(&mut first, 4301);
+    let mut second = client(&config);
+    second
+        .use_address_token(first.take_address_token().expect("the server issued a repeat token"))
+        .unwrap();
+    [cold, measure(&mut second, 4302)]
+}
+
+#[test]
+fn an_ml_dsa_65_chain_waits_one_round_trip_for_validation_and_a_new_token_removes_that_wait() {
+    // A classical chain fits in three times the 2,400 bytes of the ClientHello, so the client
+    // completes after one flight of the server.
+    assert_eq!(cold_and_repeat(CA, SERVER, &[]), [(1, 0), (1, 0)]);
+    // An ML-DSA-65 leaf and its signature do not fit. The server waits for the first Handshake
+    // packet of the client, which validates the address (RFC 9000, section 8.1). A token
+    // validates it at the first Initial. This client trusts the intermediate.
+    assert_eq!(cold_and_repeat(MLDSA_INTERMEDIATE, MLDSA65, &[]), [(2, 1), (1, 0)]);
+    // With the intermediate, the flight has more bytes than the initial congestion window of ten
+    // datagrams (RFC 9002, section 7.2). The token removes the wait for validation, and the rest
+    // of the flight still waits for the first acknowledgement.
+    assert_eq!(
+        cold_and_repeat(MLDSA_CA, MLDSA65, &[MLDSA_INTERMEDIATE]),
+        [(2, 1), (2, 0)]
     );
 }
 
