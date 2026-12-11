@@ -335,14 +335,21 @@ reads no end until it writes, or until its own deadline expires.
 ## Blocking jobs
 
 `rsnetwork_rsasync::Blocking::new(submitter)` runs blocking jobs, for example host lookups, on the
-blocking service of the runtime. The service bounds its threads and its jobs, and charges each job
-to the budget of the runtime:
+blocking service of the runtime. `Handle::blocking()` gives the submitter. The service bounds its
+threads and its jobs, and charges each job to the budget of the runtime:
 
 - `blocking.run(job).await` runs `job`. It refuses with `Kind::Overload`, and runs nothing, when
   each job slot is in use or the budget cannot hold the job, and with `Kind::Cancelled` when the
   service stopped or the job panicked.
 - `blocking.lookup(host, port, addresses_max).await` looks up `host` with the resolver of the
-  system as one job.
+  system as one job. The outer result is the admission. The inner result is the answer of the
+  resolver, as an `io::Result` with at most `addresses_max` addresses, each with `port`.
+- A job keeps its slot until it returns, also when its caller drops the future. The service
+  cannot stop a job, so a lookup that its caller abandoned stays occupied until the resolver
+  answers. A lookup has no timeout of its own.
+
+The cases of `rsnetwork-rsasync/tests/blocking.rs` run these rules on the local workers and in the
+movable pool. [Resolve a name on the host](resolver.md)
 
 ## Errors
 

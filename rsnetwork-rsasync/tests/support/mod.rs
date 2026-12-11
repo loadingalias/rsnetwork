@@ -20,7 +20,7 @@ use std::sync::mpsc::Receiver;
 
 use rsasync::driver::TcpOptions;
 use rsasync::event::Event;
-use rsasync::runtime::{ReceiveBuffers, Runtime};
+use rsasync::runtime::{Builder, ReceiveBuffers, Runtime};
 use rsnetwork::client::{self};
 use rsnetwork::host::Pools;
 use rsnetwork::server::{self};
@@ -347,13 +347,16 @@ pub(crate) mod local {
         rsasync::task::spawn_local(future).unwrap_or_else(|_| panic!("the owner has a free task slot"))
     }
 
-    /// A runtime with one local worker for a server.
-    pub(crate) fn runtime() -> Runtime {
+    /// The builder of [`runtime`], for a case that sets a limit of its runtime.
+    pub(crate) fn builder() -> Builder {
         Runtime::builder()
             .local_workers(1)
             .receive_buffers(Some(receive_buffers()))
-            .build()
-            .unwrap()
+    }
+
+    /// A runtime with one local worker for a server.
+    pub(crate) fn runtime() -> Runtime {
+        builder().build().unwrap()
     }
 
     /// A plain server on `runtime` with `handler`, at most `connections` at a time.
@@ -396,13 +399,16 @@ pub(crate) mod movable {
     /// The server of the mode.
     pub(crate) type Server = rsnetwork_rsasync::movable::Server;
 
-    /// A runtime with the movable workers of the cases.
-    pub(crate) fn runtime() -> Runtime {
+    /// The builder of [`runtime`], for a case that sets a limit of its runtime.
+    pub(crate) fn builder() -> Builder {
         Runtime::builder()
             .movable_workers(MOVABLE_WORKERS)
             .receive_buffers(Some(receive_buffers()))
-            .build()
-            .unwrap()
+    }
+
+    /// A runtime with the movable workers of the cases.
+    pub(crate) fn runtime() -> Runtime {
+        builder().build().unwrap()
     }
 
     /// Runs `test` in a movable task of [`runtime`], as [`local::run`] does.

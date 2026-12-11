@@ -36,6 +36,15 @@ Create one `rsnetwork_tokio::Blocking`. Call `blocking.lookup(host, port, addres
 Lookups and other calls to `blocking.run` share its job limit. The outer result reports admission or a runtime error.
 The inner `io::Result` contains the addresses or the resolver error. [Tokio blocking jobs](tokio.md#blocking-jobs-and-host-lookups)
 
+## rsasync
+
+Use the blocking service of the runtime. By default, a runtime has one with 4 threads and 64 job slots.
+`Runtime::builder().blocking(Some(config))` sets other limits, and `Handle::blocking()` gives the submitter of the service.
+
+Create one `rsnetwork_rsasync::Blocking` from that submitter. Call `blocking.lookup(host, port, addresses_max).await` in a task of a local worker or of the movable pool.
+Lookups share the job slots with each other job of the service. The runtime also uses these slots for each file call that its backend has no operation for.
+The outer result reports admission. The inner `io::Result` contains the addresses or the resolver error. [rsasync blocking jobs](rsasync.md#blocking-jobs)
+
 ## Cancellation and overload
 
 A full service returns `Kind::Overload` before it submits another job. Retry after a worker returns a place.
