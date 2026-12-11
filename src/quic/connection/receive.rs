@@ -327,6 +327,12 @@ impl Connection {
             return Err(NO_PATH);
         }
         self.probe_ended(now)?;
+        if self.early == Early::Due {
+            self.early = Early::Spent;
+            if self.spaces[Level::Initial as usize].keys.is_some() {
+                self.resend(Level::Initial, work)?;
+            }
+        }
         if let Some((at, alarm)) = self.recovery_timer()
             && reached(Some(at), now)?
         {
@@ -350,6 +356,20 @@ impl Connection {
     /// lost flight of the handshake needs no further round trip: the probe carries the first
     /// frames, and the window admits the others. With no such packet, the probe is a PING.
     fn probe(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
+        self.resend(level, work)?;
+        let path = &mut self.paths.active;
+        path.backoff = path.backoff.saturating_add(1);
+        path.mtu.timed_out();
+        // The probe also carries the challenge of a path that waits for its validation.
+        if let Some(validation) = &mut self.paths.validation {
+            validation.send = true;
+        }
+        Ok(())
+    }
+
+    /// Makes the next packet of `level` a probe with the frames of the two oldest packets of
+    /// `level` that wait for their acknowledgement.
+    fn resend(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
         let space = &mut self.spaces[level as usize];
         space.probe = true;
         for _ in 0..PROBE_PACKETS {
@@ -365,14 +385,31 @@ impl Connection {
                 )?;
             }
         }
-        let path = &mut self.paths.active;
-        path.backoff = path.backoff.saturating_add(1);
-        path.mtu.timed_out();
-        // The probe also carries the challenge of a path that waits for its validation.
-        if let Some(validation) = &mut self.paths.validation {
-            validation.send = true;
-        }
         Ok(())
+    }
+
+    /// The peer did not get the Initial data of this end: the next turn sends it again, one time
+    /// for each connection (RFC 9002, section 6.2.3).
+    fn hurry(&mut self) {
+        if self.early == Early::Unused {
+            self.early = Early::Due;
+            self.more = true;
+        }
+    }
+
+    /// A client got a packet of `level` that it cannot open yet. With no Handshake keys after
+    /// rustls read each Initial byte that arrived, the rest of the Initial data of the server was
+    /// lost (RFC 9002, section 6.2.3).
+    fn unopened(&mut self, level: Level) {
+        let (initial, handshake) = (&self.spaces[0], &self.spaces[Level::Handshake as usize]);
+        if matches!(self.end, End::Client { .. })
+            && level != Level::Initial
+            && handshake.keys.is_none()
+            && !handshake.discarded
+            && initial.receive.consumed() == initial.received
+        {
+            self.hurry();
+        }
     }
 
     pub(super) fn limited(&self) -> bool {
@@ -562,6 +599,7 @@ impl Connection {
                 // No 1-RTT packet is read before the handshake completes (RFC 9001, section
                 // 5.7): the parameters of the peer, which the frames need, come with it.
                 let Some(keys) = self.one_rtt.as_mut().filter(|_| self.peer.is_some()) else {
+                    self.unopened(level);
                     return Ok(());
                 };
                 let unmasked = match packet.unmask(&*keys.remote.header, expected) {
@@ -585,6 +623,7 @@ impl Connection {
             }
             _ => {
                 let Some(keys) = &space.keys else {
+                    self.unopened(level);
                     return Ok(());
                 };
                 packet
@@ -982,6 +1021,14 @@ impl Connection {
     /// reads must not pass the data that arrived there (RFC 9001, section 4.1.3).
     fn crypto(&mut self, level: Level, offset: u64, data: &[u8]) -> Result<(), Failure> {
         let end = offset.saturating_add(data.len() as u64);
+        // A client that sends its ClientHello again did not get the Initial data of this server.
+        if matches!(self.end, End::Server { .. })
+            && level == Level::Initial
+            && !data.is_empty()
+            && end <= self.spaces[0].receive.consumed()
+        {
+            self.hurry();
+        }
         let space = &mut self.spaces[level as usize];
         if (level as usize) < (self.read as usize) && end > space.received {
             return Err(Failure::transport(ErrorCode::PROTOCOL_VIOLATION, 0x06, VIOLATION));

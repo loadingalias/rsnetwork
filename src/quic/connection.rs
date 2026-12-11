@@ -267,6 +267,15 @@ enum Alarm {
     SideProbe(super::SideFlow),
 }
 
+/// The one resend of the Initial data of a connection before its probe timeout (RFC 9002, section
+/// 6.2.3): a sign that the peer did not get that data makes it due, and the next turn sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Early {
+    Unused,
+    Due,
+    Spent,
+}
+
 /// One packet number space: its keys, its CRYPTO streams, and its packet numbers.
 struct Space {
     /// The keys of an Initial or Handshake space. The data space keeps its keys in [`OneRtt`].
@@ -810,6 +819,8 @@ pub struct Connection {
     handshake_done: bool,
     /// A PING frame waits for the next 1-RTT packet.
     ping: bool,
+    /// The one resend of the Initial data before its probe timeout (RFC 9002, section 6.2.3).
+    early: Early,
     /// The interval of the keep-alive, and the time of its last PING.
     keep_alive: Option<(Duration, Instant)>,
     traffic: Traffic,
@@ -1241,6 +1252,7 @@ impl Connection {
             handshake_deadline: Some(after(now, limits.handshake_timeout)?),
             received: false,
             non_probing: None,
+            early: Early::Unused,
             confirmed: false,
             handshake_done: false,
             ping: false,

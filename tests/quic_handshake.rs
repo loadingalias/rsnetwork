@@ -933,3 +933,71 @@ fn a_probe_timeout_of_a_client_sends_its_client_hello_again() {
     let flight: usize = Pair::send(pair.server(), now).iter().map(Vec::len).sum();
     assert!(flight > 1200, "the server sent {flight} bytes");
 }
+
+#[test]
+fn a_server_sends_its_initial_data_again_at_once_when_the_client_hello_comes_again() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    // The ClientHello arrives after 10 ms, and the path loses the first flight of the server.
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(10));
+    }
+    assert!(!Pair::send(pair.server(), at(10)).is_empty());
+    let timeout = pair
+        .server()
+        .drive(at(10))
+        .1
+        .deadline
+        .expect("a probe timeout")
+        .instant();
+    // The probe timeout of the client comes first, and its probe has the ClientHello again.
+    let now = pair.client.drive(at(0)).1.deadline.expect("a probe timeout").instant();
+    assert!(now.as_nanos() < timeout.as_nanos());
+    let _timers = pair.client.drive(now);
+    for datagram in Pair::send(&mut pair.client, now) {
+        pair.deliver(datagram, now);
+    }
+    // CRYPTO data that the server read before shows that the client did not get the Initial data
+    // of the server. The server sends that data again at once, and not at its own probe timeout
+    // (RFC 9002, section 6.2.3). An acknowledgement alone has less than 100 bytes.
+    let _turn = pair.server().drive(now);
+    let again = Pair::send(pair.server(), now);
+    assert!(
+        again
+            .iter()
+            .any(|datagram| is_initial(datagram) && datagram.len() >= 1200),
+        "the server sent {:?} bytes",
+        again.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_client_sends_its_client_hello_again_at_once_when_a_handshake_packet_comes_first() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(0));
+    }
+    // The path loses the Initial packets of the server, and a Handshake packet arrives, which the
+    // client cannot open with no ServerHello.
+    let handshake = Pair::send(pair.server(), at(0))
+        .iter()
+        .flat_map(|datagram| packets(datagram))
+        .find(|packet| !is_initial(packet))
+        .expect("a Handshake packet");
+    Pair::give(&mut pair.client, handshake, at(10));
+    // So the client knows that the Initial data of the server was lost, and sends its ClientHello
+    // again at once, for the server to send its Initial data again (RFC 9002, section 6.2.3).
+    let _turn = pair.client.drive(at(10));
+    assert_eq!(
+        Pair::send(&mut pair.client, at(10)).len(),
+        2,
+        "the ClientHello has two datagrams"
+    );
+}
