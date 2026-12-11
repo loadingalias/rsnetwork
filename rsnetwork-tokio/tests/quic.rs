@@ -17,6 +17,7 @@ use core::alloc::Layout;
 use core::future::{join, poll_fn};
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
+use core::ops::RangeInclusive;
 use core::pin::Pin;
 use core::time::Duration;
 use std::io;
@@ -450,12 +451,13 @@ fn handshake_times_on_loopback() {
     });
 }
 
-/// A relay between the client and the server: it drops the datagram `drop` of the server, and
-/// marks each ECN-capable datagram of the server from `mark` on with CE.
-async fn relay(socket: UdpSocket, server: SocketAddr, drop: usize, mark: usize) {
+/// A relay between the client and the server: it drops the datagrams `lost` of the client and
+/// the datagram `drop` of the server, counted from 1, and marks each ECN-capable datagram of the
+/// server from `mark` on with CE.
+async fn relay(socket: UdpSocket, server: SocketAddr, lost: RangeInclusive<usize>, drop: usize, mark: usize) {
     let local = socket.local_addr().unwrap();
     let mut udp = Udp::new(socket).unwrap();
-    let (mut client, mut down) = (None, 0);
+    let (mut client, mut up, mut down) = (None, 0, 0);
     loop {
         let mut region = WriteLoan::new(Vec::with_capacity(64 * 1024));
         let Ok(Arrival::Received(received)) = udp.recv(&mut region).await else {
@@ -472,6 +474,10 @@ async fn relay(socket: UdpSocket, server: SocketAddr, drop: usize, mark: usize) 
             (client, if marked { Ecn::Ce } else { ecn })
         } else {
             client = Some(from);
+            up += 1;
+            if lost.contains(&up) {
+                continue;
+            }
             (Some(server), received.endpoint.ecn)
         };
         let Some(to) = to else { continue };
@@ -495,7 +501,9 @@ fn statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path() {
         let server = server(&server_config, Limits::DEFAULT);
         let relay_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let relay_address = relay_socket.local_addr().unwrap();
-        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), 20, 30));
+        // No datagram of the client has the number of this range.
+        let none = usize::MAX..=usize::MAX;
+        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), none, 20, 30));
         let client = client();
         let (at_client, at_server) = connect(&client, &server, relay_address, &client_config, Limits::DEFAULT).await;
         let before = at_server.traffic().unwrap();
@@ -508,6 +516,33 @@ fn statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path() {
         assert!(recovery.ecn_counts.ce >= 1, "{recovery:?}");
         assert!(recovery.smoothed_rtt.is_some(), "{recovery:?}");
         assert!(at_client.traffic().unwrap().received_bytes >= 512 * 1024);
+        relay.abort();
+        let ends = Ends {
+            server,
+            client,
+            at_client,
+            at_server,
+        };
+        ends.close().await;
+    });
+}
+
+#[test]
+fn a_client_whose_probes_get_no_answer_sends_the_next_probe_at_each_timeout() {
+    on_each_runtime(|| async {
+        let (client_config, server_config) = configs();
+        let server = server(&server_config, Limits::DEFAULT);
+        let relay_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_address = relay_socket.local_addr().unwrap();
+        // The relay drops the second datagram of the client, which has the rest of its
+        // ClientHello, and its next five datagrams, as the amplification case of the QUIC interop
+        // runner does. So no datagram arrives between two probes: only the probe timer of the
+        // client sends the next one.
+        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), 2..=7, 0, usize::MAX));
+        let client = client();
+        let (at_client, at_server) = connect(&client, &server, relay_address, &client_config, Limits::DEFAULT).await;
+        let sent = at_client.traffic().unwrap().sent_datagrams;
+        assert!(sent >= 8, "the client sent {sent} datagrams");
         relay.abort();
         let ends = Ends {
             server,

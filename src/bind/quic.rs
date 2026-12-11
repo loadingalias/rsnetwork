@@ -907,6 +907,11 @@ impl<S: Socket> State<S> {
             let sent = self.with(key, |_, connection| connection.transmit_ecn(out, udp.segments(), now));
             if let Some(Ok(Some(sent))) = sent {
                 self.next = index + 1;
+                // The deadline of the connection is from before this batch. A probe changes it:
+                // the next turn drives the connection again, also when no datagram arrives.
+                if let Some(conn) = self.conn(key) {
+                    conn.dirty = true;
+                }
                 return Some(Pending {
                     start: 0,
                     end: sent.len,
