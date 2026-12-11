@@ -715,6 +715,27 @@ impl AddressToken {
     }
 }
 
+/// The calls of the token store of a client endpoint of a binding.
+#[cfg(all(
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+impl AddressToken {
+    /// The hash of the server name that the token is for.
+    pub(crate) const fn service(&self) -> [u8; 32] {
+        self.service
+    }
+
+    /// Moves the charge of the token to `budget`, or keeps it where it is when `budget` refuses.
+    pub(crate) fn charge(&mut self, budget: &Budget) -> Result<(), Error> {
+        self._storage = budget.reserve(self.bytes.len() as u64).map_err(|_| endpoint::NO_ROOM)?;
+        Ok(())
+    }
+}
+
 /// One QUIC connection of version 1, client or server, with no I/O.
 pub struct Connection {
     end: End,
@@ -1338,6 +1359,22 @@ impl Connection {
         }
         self.initial_token = Some(token);
         Ok(())
+    }
+
+    /// The hash of the server name of a client that has no address token and sent no Initial:
+    /// the name of the token that it can still use.
+    #[cfg(all(
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) fn token_service(&self) -> Option<[u8; 32]> {
+        match self.end {
+            End::Client { service, .. } if self.initial_token.is_none() && self.spaces[0].next == 0 => Some(service),
+            _ => None,
+        }
     }
 
     fn copy_token(&self, bytes: &[u8]) -> Result<AddressToken, Error> {

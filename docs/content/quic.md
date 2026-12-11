@@ -112,7 +112,7 @@ One client endpoint can hold many connections. Each of them has connection IDs o
 `Limits::cid_bytes`, because a short header does not carry the length. `connect` refuses with
 `Kind::Misuse` for a path whose local address is not of the socket, and for another length.
 
-## Connect again with the address token
+## Connect again to a server
 
 A server has no proof of the address of a new client. Until it has one, it sends at most three
 times the bytes that it received (RFC 9000, section 8). The ClientHello with its X25519MLKEM768
@@ -120,18 +120,35 @@ key share fills two datagrams of 1,200 bytes, so the first flight of the server 
 bytes. A classical chain fits. A post-quantum chain does not, and the server then waits for the
 first Handshake packet of the client: one round trip more.
 
-After each handshake, the server sends a NEW_TOKEN frame. Keep its token for the next connection
-to the same server name:
+After each handshake, the server sends an address token in a NEW_TOKEN frame. A client endpoint
+keeps the latest token of each server name. `connect` gives that token to the next connection to
+the same name, before its first Initial packet. The server then has the proof of the address at
+once. Your code does nothing for this.
 
-1. Call `connection.take_address_token()` when the connection did its work. It gives `Ok(None)`
-   until the frame arrives, so take the token after the first reply, not directly after `connect`.
-2. Make the next `quic::Connection::client` for the same server name.
-3. Call `use_address_token(token)` on it before `Endpoint::connect`.
+- Each token goes to one connection only. A connection that starts while the token is in use
+  gets the usual validation.
+- One token proves the address for one handshake, from the IP address that the server saw. A
+  token that the server does not accept causes no failure: the server asks for its usual proof.
+- A connection that already has a token from `quic::Connection::use_address_token` keeps it.
 
-One token proves the address for one handshake, from the IP address that the server saw. A token
-that the server does not accept causes no failure: the server asks for its usual proof.
-`use_address_token` refuses with `Kind::Misuse` for another server name, and after the first
-Initial left.
+`Endpoint::keep_tokens(names_max)` sets the number of server names that a client endpoint keeps:
+256 at the start. When a new name passes this limit, the oldest name leaves. Each token has at
+most 1,024 bytes, and the budget of the `Pools` of the endpoint pays for it. When that budget has
+no room, the endpoint keeps no token, and no connection fails. `keep_tokens` refuses with
+`Kind::Misuse` on a server endpoint.
+
+A token lets the server link the new connection to the connection that got the token (RFC 9000,
+section 8.1.3). For connections that a server must not link, call `keep_tokens(0)`. Also set
+`Resumption::Off`, because a session ticket links connections too.
+
+A host that drives `quic::Connection` itself, as in
+[move QUIC datagrams through a UDP socket](quic-datagrams.md), keeps each token itself:
+
+1. Call `take_address_token()` on a connection after the first reply. It gives `None` until the
+   NEW_TOKEN frame arrives.
+2. Call `use_address_token(token)` on the next connection to the same server name, before it
+   sends its first Initial. It refuses with `Kind::Misuse` for another name, and after the first
+   Initial left.
 
 A token removes only the wait for the proof of the address. The first flight of a server is also
 not larger than its initial congestion window of ten datagrams, 12,000 bytes (RFC 9002, section
@@ -147,6 +164,11 @@ waits for the first acknowledgement also with a token:
 The round trips are those of the client before its handshake is complete. The server reports its
 waits under the address limit in `recovery().amplification_blocked_round_trips`: 1 for each first
 connection with an ML-DSA-65 chain, and 0 with a token.
+
+A resumed handshake sends no certificate (RFC 8446, section 2.2). So with a token and a resumed
+session, a repeat connection takes one round trip with each chain of the table. Set
+`Resumption::Process(n)` in the client and the server configuration, as
+[Resumption](tls.md#resumption) says.
 
 On a real path, each added round trip costs one round-trip time of that path. The processing cost
 of the larger chain is small against it. The next table gives the handshake time of a client on

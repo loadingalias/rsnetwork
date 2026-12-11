@@ -77,7 +77,10 @@ const COPY: Error = Error::new(
     Kind::Overload,
     "the budget refused the copy of a write to a QUIC stream",
 );
-const NOT_CLIENT: Error = Error::new(Kind::Misuse, "only a QUIC client endpoint connects and rebinds");
+const NOT_CLIENT: Error = Error::new(
+    Kind::Misuse,
+    "only a QUIC client endpoint connects, rebinds, and keeps address tokens",
+);
 const NOT_SERVER: Error = Error::new(Kind::Misuse, "only a QUIC server endpoint accepts");
 const LAYER: Error = Error::new(
     Kind::Misuse,
@@ -168,8 +171,59 @@ struct Key {
 enum End {
     /// A listener, which owns its core connections.
     Server(Box<quic::Endpoint>),
-    /// The connections of a client, each in its slot.
-    Client,
+    /// The connections of a client, each in its slot, and the address tokens of their servers.
+    Client(Tokens),
+}
+
+/// The server names whose tokens a client endpoint keeps until [`Endpoint::keep_tokens`].
+const TOKEN_NAMES_DEFAULT: usize = 256;
+
+/// The latest unused address token of each server name, the oldest name first, each charged to
+/// the budget of the endpoint.
+#[derive(Debug)]
+struct Tokens {
+    tokens: Vec<AddressToken>,
+    names_max: usize,
+    budget: Budget,
+    /// The charge of the room of `tokens`.
+    _room: Option<Permit>,
+}
+
+impl Tokens {
+    /// Keeps `token` as the latest of its server name. At `names_max` names, the oldest name
+    /// leaves. A budget with no room keeps no token.
+    fn keep(&mut self, mut token: AddressToken) {
+        if self.names_max == 0 || token.charge(&self.budget).is_err() {
+            return;
+        }
+        if let Some(at) = self.at(token.service()) {
+            self.tokens.remove(at);
+        } else if self.tokens.len() >= self.names_max {
+            self.tokens.remove(0);
+        }
+        if self.tokens.len() == self.tokens.capacity() {
+            // Twice the room, at least 4, and at most `names_max`, which is above the length.
+            let room = self.tokens.capacity().saturating_mul(2).max(4).min(self.names_max);
+            let bytes = room.saturating_mul(size_of::<AddressToken>()) as u64 + Budget::ALLOCATION_BYTES;
+            let Ok(permit) = self.budget.reserve(bytes) else {
+                return;
+            };
+            if self.tokens.try_reserve_exact(room - self.tokens.len()).is_err() {
+                return;
+            }
+            self._room = Some(permit);
+        }
+        self.tokens.push(token);
+    }
+
+    /// Takes the token of the server name `service`.
+    fn take(&mut self, service: [u8; 32]) -> Option<AddressToken> {
+        self.at(service).map(|at| self.tokens.remove(at))
+    }
+
+    fn at(&self, service: [u8; 32]) -> Option<usize> {
+        self.tokens.iter().position(|token| token.service() == service)
+    }
 }
 
 /// Where the core connection of a slot is.
@@ -636,7 +690,7 @@ impl<S: Socket> State<S> {
         match (&mut self.end, place) {
             (_, Place::Client { connection, .. }) => Some(f(conn, connection)),
             (End::Server(listener), Place::Server(handle)) => listener.with_connection(*handle, |c| f(conn, c)),
-            (End::Client, Place::Server(_)) => None,
+            (End::Client(_), Place::Server(_)) => None,
         }
     }
 
@@ -694,7 +748,7 @@ impl<S: Socket> State<S> {
         now: Instant,
         wakes: &mut Vec<Waker>,
     ) -> Option<(bool, Turn)> {
-        let (evented, turn, established) = self.with(key, |conn, connection| {
+        let (evented, turn, established, token) = self.with(key, |conn, connection| {
             let (event, turn) = call(connection);
             let evented = event.is_some();
             if let Some(event) = event {
@@ -709,8 +763,11 @@ impl<S: Socket> State<S> {
             if matches!(turn.progress, Progress::Terminal(_)) {
                 conn.last = Some((connection.traffic(), connection.recovery()));
             }
-            (evented, turn, established)
+            (evented, turn, established, connection.take_address_token())
         })?;
+        if let (Some(token), End::Client(tokens)) = (token, &mut self.end) {
+            tokens.keep(token);
+        }
         if established && matches!(self.end, End::Server(_)) {
             self.accepts.push_back(key);
             if let Some(conn) = self.conn(key) {
@@ -797,7 +854,7 @@ impl<S: Socket> State<S> {
         while let Some(bytes) = walk.datagram() {
             let route = match &mut self.end {
                 End::Server(listener) => Some(listener.route(path, bytes, reply, now)),
-                End::Client => None,
+                End::Client(_) => None,
             };
             let key = match route {
                 Some(Ok(Route::Accepted(handle))) => self.accepted(handle),
@@ -1190,10 +1247,20 @@ impl<S: Socket> Endpoint<S> {
     /// A client endpoint on `socket`, which receives into the regions of `pools`, and its driver.
     /// [`connect`](Self::connect) starts each connection.
     ///
+    /// The endpoint keeps the latest address token of each server name, charged to the budget of
+    /// `pools`, and gives it to the next connection to that name, as
+    /// [`keep_tokens`](Self::keep_tokens) says.
+    ///
     /// Refuses with [`Kind::Overload`] when the budget of `pools` or the allocator refuses the
     /// output region of the driver: 64 KiB.
     pub fn client(socket: S, pools: Pools) -> Result<(Self, Driver<S>), Error> {
-        Self::start(socket, End::Client, pools, None)
+        let tokens = Tokens {
+            tokens: Vec::new(),
+            names_max: TOKEN_NAMES_DEFAULT,
+            budget: pools.budget().clone(),
+            _room: None,
+        };
+        Self::start(socket, End::Client(tokens), pools, None)
     }
 
     /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`,
@@ -1251,7 +1318,7 @@ impl<S: Socket> Endpoint<S> {
         http: Option<http3::Settings>,
     ) -> Result<Connection<S>, Error> {
         let key = locked::<S, _>(&self.shared, |state, wakes| {
-            if !matches!(state.end, End::Client) {
+            if !matches!(state.end, End::Client(_)) {
                 return Err(NOT_CLIENT);
             }
             if state.closing.is_some() || state.stopped.is_some() {
@@ -1275,7 +1342,12 @@ impl<S: Socket> Endpoint<S> {
                 .budget()
                 .reserve(bytes as u64 + Budget::ALLOCATION_BYTES)
                 .map_err(|_| NO_ROOM)?;
-            let connection = Box::try_new(connection).map_err(|_| NO_ROOM)?;
+            let mut connection = Box::try_new(connection).map_err(|_| NO_ROOM)?;
+            if let End::Client(tokens) = &mut state.end
+                && let Some(token) = connection.token_service().and_then(|service| tokens.take(service))
+            {
+                connection.use_address_token(token)?;
+            }
             let place = Place::Client {
                 connection,
                 _charge: permit,
@@ -1331,6 +1403,28 @@ impl<S: Socket> Endpoint<S> {
         .await
     }
 
+    /// Keeps the latest address token of at most `names_max` server names: 256 from the start.
+    /// When a new name passes the limit, the oldest name leaves. [`connect`](Self::connect) gives
+    /// the token of its server name to a connection one time, unless the caller gave it one. The
+    /// server then starts with a validated address, and its handshake does not wait under the
+    /// amplification limit (RFC 9000, section 8.1.3).
+    ///
+    /// A token lets the server link the new connection to the connection that got the token. Give
+    /// 0 to keep no token: then no connection of the endpoint is linked to another by a token.
+    ///
+    /// Refuses with [`Kind::Misuse`] on a server endpoint.
+    pub fn keep_tokens(&self, names_max: usize) -> Result<(), Error> {
+        locked::<S, _>(&self.shared, |state, _| {
+            let End::Client(tokens) = &mut state.end else {
+                return Err(NOT_CLIENT);
+            };
+            tokens.names_max = names_max;
+            let over = tokens.tokens.len().saturating_sub(names_max);
+            tokens.tokens.drain(..over);
+            Ok(())
+        })
+    }
+
     /// Moves a client endpoint to `socket`: each connection moves to the local address of the
     /// socket and validates the new path, and the old socket drops. A connection that has no
     /// spare connection ID of its server, or whose handshake is not confirmed, cannot move. Then
@@ -1343,7 +1437,7 @@ impl<S: Socket> Endpoint<S> {
     pub fn rebind(&self, socket: S) -> Result<(), Error> {
         let local = socket.udp().local_addr();
         locked::<S, _>(&self.shared, |state, wakes| {
-            if !matches!(state.end, End::Client) {
+            if !matches!(state.end, End::Client(_)) {
                 return Err(NOT_CLIENT);
             }
             if state.closing.is_some() || state.stopped.is_some() {
@@ -1760,16 +1854,6 @@ impl<S: Socket> Connection<S> {
     /// The path of the connection.
     pub fn path(&self) -> Result<Path, Error> {
         self.call(|_, connection| Ok(connection.path()))
-    }
-
-    /// Takes the latest unused NEW_TOKEN of the server, as
-    /// [`quic::Connection::take_address_token`] does. The server sends it after the handshake, so
-    /// take it when the connection did its work. Give it to the next connection to the same
-    /// server with [`quic::Connection::use_address_token`], before [`Endpoint::connect`]: the
-    /// server then starts with a validated address, and its handshake does not wait under the
-    /// amplification limit.
-    pub fn take_address_token(&self) -> Result<Option<AddressToken>, Error> {
-        self.call(|_, connection| Ok(connection.take_address_token()))
     }
 
     /// Sends a PING each time the connection had no activity for `interval`, as

@@ -65,7 +65,8 @@ pub struct Endpoint {
 impl Endpoint {
     /// A client endpoint on `socket`, a bound UDP socket, which receives into the regions of
     /// `pools`. Its driver runs in a task of the runtime of the caller. [`connect`](Self::connect)
-    /// starts each connection.
+    /// starts each connection. The endpoint keeps the latest address token of each server name
+    /// for the next connection to it, as [`keep_tokens`](Self::keep_tokens) says.
     ///
     /// Refuses with the error of the socket when it cannot set its options or register with the
     /// runtime, and with [`Kind::Overload`] when the allocator refuses the output of the driver.
@@ -153,6 +154,13 @@ impl Endpoint {
     /// HTTP/3 limits of `settings`, as [`bind::Endpoint::connect_http3`] does.
     pub async fn connect_http3(&self, connection: quic::Connection, settings: Settings) -> Result<Http3Client, Error> {
         self.inner.connect_http3(connection, settings).await
+    }
+
+    /// Keeps the latest address token of at most `names_max` server names, as
+    /// [`bind::Endpoint::keep_tokens`] does. A client endpoint keeps 256 from the start, and 0
+    /// keeps none.
+    pub fn keep_tokens(&self, names_max: usize) -> Result<(), Error> {
+        self.inner.keep_tokens(names_max)
     }
 
     /// Moves a client endpoint to `socket`, a bound UDP socket, as [`bind::Endpoint::rebind`]

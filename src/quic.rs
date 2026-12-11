@@ -4,6 +4,7 @@
 //! - **Listeners.** [`Endpoint`] routes server datagrams and bounds new handshakes. It follows a
 //!   connection whose client moves to a new address.
 //!   A client can take a NEW_TOKEN with [`Connection::take_address_token`] and use it when it reconnects.
+//!   The client endpoint of [`bind::quic`](crate::bind::quic) does this for each server name.
 //! - **Connections.** [`Connection`] runs the TLS 1.3 handshake on rustls's QUIC API, with the
 //!   configurations of [`tls`](crate::tls): the packet number spaces and their keys, the CRYPTO
 //!   streams under [`CRYPTO_BUFFER_BYTES_MAX`], key updates, and the idle and handshake timeouts

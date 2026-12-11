@@ -16,19 +16,19 @@ mod support;
 use core::alloc::Layout;
 use core::future::{join, poll_fn};
 use core::net::SocketAddr;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::RangeInclusive;
 use core::pin::Pin;
 use core::time::Duration;
 use std::io;
 use std::net::UdpSocket;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rsnetwork::body::{Collect, Outcome};
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::drive::{Ecn, Endpoint as Addresses, Kind};
-use rsnetwork::quic::{self, AddressToken, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
     ServerOptions,
@@ -68,6 +68,18 @@ const MLDSA65_CHAIN: Chain = (
     MLDSA65,
     &[MLDSA_INTERMEDIATE],
 );
+/// An ECDSA P-256 leaf of the server name `rotated.test`, from the root of [`CLASSICAL`].
+const ROTATED: Chain = (
+    CA,
+    (
+        include_bytes!("../../tests/tls/rotated.der"),
+        include_bytes!("../../tests/tls/rotated.key.der"),
+    ),
+    &[],
+);
+/// The server names of the certificates.
+const NAME: &str = "server.test";
+const ROTATED_NAME: &str = "rotated.test";
 
 fn configs() -> (ClientConfig, ServerConfig) {
     configs_for(CLASSICAL)
@@ -128,7 +140,7 @@ async fn connect(
     limits: Limits,
 ) -> (Connection, Connection) {
     let path = client.path(address).unwrap();
-    let core = quic::Connection::client(config, "server.test", path, limits, &budget(), Clock.now()).unwrap();
+    let core = quic::Connection::client(config, NAME, path, limits, &budget(), Clock.now()).unwrap();
     let (at_client, at_server) =
         tokio::time::timeout(PATIENCE, async { join!(client.connect(core), server.accept()).await })
             .await
@@ -330,21 +342,23 @@ fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_o
     });
 }
 
-/// One connection of `client` to `server`, cold or with `token`: the time of its handshake at the
-/// client, the round trips that the server waited under the amplification limit, and the token
-/// that the server gave for the next connection.
-async fn repeat(
-    client: &Endpoint,
-    server: &Endpoint,
-    config: &ClientConfig,
-    token: Option<AddressToken>,
-) -> (Duration, u64, AddressToken) {
-    let path = client.path(server.local_addr()).unwrap();
-    let mut core =
-        quic::Connection::client(config, "server.test", path, Limits::DEFAULT, &budget(), Clock.now()).unwrap();
-    if let Some(token) = token {
-        core.use_address_token(token).unwrap();
-    }
+/// A client connection of the core to the server at `address` for the server name `name`.
+fn core(client: &Endpoint, address: SocketAddr, config: &ClientConfig, name: &str) -> quic::Connection {
+    let path = client.path(address).unwrap();
+    quic::Connection::client(config, name, path, Limits::DEFAULT, &budget(), Clock.now()).unwrap()
+}
+
+/// The round trips that the server of `at_server` waited under the amplification limit.
+fn waited(at_server: &Connection) -> u64 {
+    at_server.recovery().unwrap().amplification_blocked_round_trips
+}
+
+/// One connection of `client` to `server` for the server name `name`, with an exchange: the time
+/// of its handshake at the client, and the round trips that the server waited under the
+/// amplification limit. The server sends its token after the handshake, and the reply of the
+/// exchange comes after it, so the client then has the token for its next connection.
+async fn repeat(client: &Endpoint, server: &Endpoint, config: &ClientConfig, name: &str) -> (Duration, u64) {
+    let core = core(client, server.local_addr(), config, name);
     let timed = async {
         let start = Instant::now();
         (client.connect(core).await, start.elapsed())
@@ -353,26 +367,138 @@ async fn repeat(
         .await
         .unwrap();
     let (at_client, at_server) = (at_client.unwrap(), at_server.unwrap());
-    let waited = at_server.recovery().unwrap().amplification_blocked_round_trips;
-    // The server sends its token after the handshake: the reply of an exchange comes after it.
     echo(&at_client, &at_server, b"ping", 4).await;
-    let token = at_client.take_address_token().unwrap();
-    (took, waited, token.expect("the server issued a token"))
+    (took, waited(&at_server))
+}
+
+/// Closes each endpoint of `endpoints`, and checks that each close succeeds.
+async fn close_each(endpoints: &[&Endpoint]) {
+    for endpoint in endpoints {
+        endpoint.close(0).await.unwrap();
+    }
 }
 
 #[test]
-fn a_client_keeps_the_new_token_of_a_connection_and_its_next_connection_starts_validated() {
+fn a_repeat_connection_to_a_server_name_starts_validated_with_no_code_of_the_caller() {
     on_each_runtime(|| async {
         // An ML-DSA-65 leaf has more bytes than three times the ClientHello, so a server with no
         // proof of the address of its client waits for one.
         let (client_config, server_config) = configs_for(MLDSA65_LEAF);
         let (server, client) = (server(&server_config, Limits::DEFAULT), client());
-        let (_, waited, token) = repeat(&client, &server, &client_config, None).await;
-        assert!(waited > 0, "the first handshake waits under the amplification limit");
-        let (_, waited, _) = repeat(&client, &server, &client_config, Some(token)).await;
-        assert_eq!(waited, 0, "the token is the proof of the address");
-        let (client, server) = join!(client.close(0), server.close(0)).await;
-        assert_eq!((client, server), (Ok(()), Ok(())));
+        let (_, cold) = repeat(&client, &server, &client_config, NAME).await;
+        assert!(cold > 0, "the first handshake waits under the amplification limit");
+        let (_, again) = repeat(&client, &server, &client_config, NAME).await;
+        assert_eq!(again, 0, "the endpoint gave the token of the first connection");
+        close_each(&[&client, &server]).await;
+    });
+}
+
+#[test]
+fn the_token_of_a_server_name_goes_to_one_connection_only() {
+    // A token in the Initial packets of two connections links them for each observer of the path
+    // (RFC 9000, section 8.1.3). The server refuses the second use, so only the packets show it.
+    // On one thread, the driver does not run between the first polls of the two connects, so no
+    // new token arrives between them.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (config, server_config) = configs();
+        let (server, client) = (server(&server_config, Limits::DEFAULT), client());
+        repeat(&client, &server, &config, NAME).await;
+        let relay_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_address = relay_socket.local_addr().unwrap();
+        let initials = Initials::default();
+        let none = usize::MAX..=usize::MAX;
+        let relay = tokio::spawn(relay(
+            relay_socket,
+            server.local_addr(),
+            none,
+            0,
+            usize::MAX,
+            Some(initials.clone()),
+        ));
+        let (first, second) = (
+            core(&client, relay_address, &config, NAME),
+            core(&client, relay_address, &config, NAME),
+        );
+        let (first, second, one, other) = tokio::time::timeout(PATIENCE, async {
+            join!(
+                client.connect(first),
+                client.connect(second),
+                server.accept(),
+                server.accept()
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        relay.abort();
+        let mut tokened: Vec<Vec<u8>> = initials
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, token)| !token.is_empty())
+            .map(|(scid, _)| scid.clone())
+            .collect();
+        tokened.sort();
+        tokened.dedup();
+        assert_eq!(tokened.len(), 1, "the connections that sent a token");
+        drop((first.unwrap(), second.unwrap(), one.unwrap(), other.unwrap()));
+        close_each(&[&client, &server]).await;
+    });
+}
+
+#[test]
+fn a_client_at_its_limit_of_server_names_drops_the_token_of_the_oldest_name() {
+    on_each_runtime(|| async {
+        let (config, server_config) = configs_for(MLDSA65_LEAF);
+        let (rotated_config, rotated_server_config) = configs_for(ROTATED);
+        let (server, rotated) = (
+            server(&server_config, Limits::DEFAULT),
+            server(&rotated_server_config, Limits::DEFAULT),
+        );
+        let client = client();
+        client.keep_tokens(1).unwrap();
+        repeat(&client, &server, &config, NAME).await;
+        repeat(&client, &rotated, &rotated_config, ROTATED_NAME).await;
+        let (_, waited) = repeat(&client, &server, &config, NAME).await;
+        assert!(waited > 0, "the token of the older name left");
+        close_each(&[&client, &server, &rotated]).await;
+    });
+}
+
+#[test]
+fn a_client_whose_budget_has_no_room_keeps_no_token_and_still_connects() {
+    // The pool of receive regions belongs to the thread that made it, so on one thread the first
+    // connection makes the only pool, and no later receive needs the budget.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (config, server_config) = configs_for(MLDSA65_LEAF);
+        let (rotated_config, rotated_server_config) = configs_for(ROTATED);
+        let (server, rotated) = (
+            server(&server_config, Limits::DEFAULT),
+            server(&rotated_server_config, Limits::DEFAULT),
+        );
+        let budget = budget();
+        let pools = Pools::new(
+            &budget,
+            NonZeroU32::new(8).unwrap(),
+            Layout::array::<u8>(64 * 1024).unwrap(),
+        );
+        let client = Endpoint::client(UdpSocket::bind("127.0.0.1:0").unwrap(), pools).unwrap();
+        repeat(&client, &rotated, &rotated_config, ROTATED_NAME).await;
+        let full = budget.reserve(budget.available()).unwrap();
+        let (_, cold) = repeat(&client, &server, &config, NAME).await;
+        assert!(cold > 0, "the first handshake waits under the amplification limit");
+        drop(full);
+        let (_, again) = repeat(&client, &server, &config, NAME).await;
+        assert!(again > 0, "a token that the budget refused is not kept");
+        close_each(&[&client, &server, &rotated]).await;
     });
 }
 
@@ -408,23 +534,28 @@ fn handshake_times_on_loopback() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let client = client();
+        // The first client keeps no token. The second one gives each connection the token of the
+        // connection before it to the same server, from its first round on.
+        let (cold_client, client) = (client(), client());
+        cold_client.keep_tokens(0).unwrap();
         let ends = chains.map(|(_, chain)| {
             let (client_config, server_config) = configs_for(chain);
             (client_config, server(&server_config, Limits::DEFAULT))
         });
-        // Each round takes each chain cold and then with the token of that connection, so a
-        // change of the host between two rounds changes each row in the same way.
+        for (config, server) in &ends {
+            repeat(&client, server, config, NAME).await;
+        }
+        // Each round takes each chain cold and then with a token, so a change of the host between
+        // two rounds changes each row in the same way.
         let mut times: [[Vec<f64>; 2]; 3] = Default::default();
         let mut waits = [[0; 2]; 3];
         for _ in 0..ROUNDS {
             for (chain, (config, server)) in ends.iter().enumerate() {
-                let (cold, waited, token) = repeat(&client, server, config, None).await;
-                times[chain][0].push(cold.as_secs_f64() * 1e6);
-                waits[chain][0] += waited;
-                let (again, waited, _) = repeat(&client, server, config, Some(token)).await;
-                times[chain][1].push(again.as_secs_f64() * 1e6);
-                waits[chain][1] += waited;
+                for (mode, client) in [&cold_client, &client].into_iter().enumerate() {
+                    let (took, waited) = repeat(client, server, config, NAME).await;
+                    times[chain][mode].push(took.as_secs_f64() * 1e6);
+                    waits[chain][mode] += waited;
+                }
             }
         }
         println!("handshake at the client, microseconds: median [95% interval], {ROUNDS} rounds");
@@ -447,14 +578,43 @@ fn handshake_times_on_loopback() {
         for (_, server) in &ends {
             server.close(0).await.unwrap();
         }
-        client.close(0).await.unwrap();
+        close_each(&[&cold_client, &client]).await;
     });
+}
+
+/// The source connection ID and the token of each client Initial packet that a relay saw.
+type Initials = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+/// The source connection ID and the token of a client Initial packet of version 1 at the start of
+/// `datagram` (RFC 9000, section 17.2.2), or `None` for another packet.
+fn initial(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (&first, rest) = datagram.split_first()?;
+    // The long header form and the type Initial.
+    if first & 0xb0 != 0x80 {
+        return None;
+    }
+    let rest = rest.strip_prefix(&[0, 0, 0, 1])?;
+    let (&dcid, rest) = rest.split_first()?;
+    let (&scid, rest) = rest.get(usize::from(dcid)..)?.split_first()?;
+    let (scid, rest) = rest.split_at_checked(usize::from(scid))?;
+    // The token length is a variable-length integer (RFC 9000, section 16).
+    let (length, rest) = rest.split_at_checked(1 << (rest.first()? >> 6))?;
+    let length = length.iter().fold(0, |value, &byte| value << 8 | u64::from(byte)) & (u64::MAX >> 2);
+    let token = rest.get(..usize::try_from(length).ok()?)?;
+    Some((scid.to_vec(), token.to_vec()))
 }
 
 /// A relay between the client and the server: it drops the datagrams `lost` of the client and
 /// the datagram `drop` of the server, counted from 1, and marks each ECN-capable datagram of the
-/// server from `mark` on with CE.
-async fn relay(socket: UdpSocket, server: SocketAddr, lost: RangeInclusive<usize>, drop: usize, mark: usize) {
+/// server from `mark` on with CE. It puts each client Initial in `initials`.
+async fn relay(
+    socket: UdpSocket,
+    server: SocketAddr,
+    lost: RangeInclusive<usize>,
+    drop: usize,
+    mark: usize,
+    initials: Option<Initials>,
+) {
     let local = socket.local_addr().unwrap();
     let mut udp = Udp::new(socket).unwrap();
     let (mut client, mut up, mut down) = (None, 0, 0);
@@ -475,6 +635,11 @@ async fn relay(socket: UdpSocket, server: SocketAddr, lost: RangeInclusive<usize
         } else {
             client = Some(from);
             up += 1;
+            if let Some(initials) = &initials {
+                let size = received.endpoint.segment.map_or(usize::MAX, NonZeroUsize::get);
+                let seen = region.filled().chunks(size).filter_map(initial);
+                initials.lock().unwrap().extend(seen);
+            }
             if lost.contains(&up) {
                 continue;
             }
@@ -503,7 +668,7 @@ fn statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path() {
         let relay_address = relay_socket.local_addr().unwrap();
         // No datagram of the client has the number of this range.
         let none = usize::MAX..=usize::MAX;
-        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), none, 20, 30));
+        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), none, 20, 30, None));
         let client = client();
         let (at_client, at_server) = connect(&client, &server, relay_address, &client_config, Limits::DEFAULT).await;
         let before = at_server.traffic().unwrap();
@@ -538,7 +703,7 @@ fn a_client_whose_probes_get_no_answer_sends_the_next_probe_at_each_timeout() {
         // ClientHello, and its next five datagrams, as the amplification case of the QUIC interop
         // runner does. So no datagram arrives between two probes: only the probe timer of the
         // client sends the next one.
-        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), 2..=7, 0, usize::MAX));
+        let relay = tokio::spawn(relay(relay_socket, server.local_addr(), 2..=7, 0, usize::MAX, None));
         let client = client();
         let (at_client, at_server) = connect(&client, &server, relay_address, &client_config, Limits::DEFAULT).await;
         let sent = at_client.traffic().unwrap().sent_datagrams;
