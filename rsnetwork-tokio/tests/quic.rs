@@ -362,12 +362,17 @@ fn waited(at_server: &Connection) -> u64 {
     at_server.recovery().unwrap().amplification_blocked_round_trips
 }
 
-/// One connection of `client` to `server` for the server name `name`, with an exchange: the time
-/// of its handshake at the client, and the round trips that the server waited under the
-/// amplification limit. The server sends its token after the handshake, and the reply of the
-/// exchange comes after it, so the client then has the token for its next connection.
-async fn repeat(client: &Endpoint, server: &Endpoint, config: &ClientConfig, name: &str) -> (Duration, u64) {
-    let core = core(client, server.local_addr(), config, name);
+/// One connection of `client` to `server` at `address` for the server name `name`, with an
+/// exchange: the time of its handshake at the client, and the round trips that the server waited
+/// under the amplification limit. The server sends its token after the handshake, and the reply
+/// of the exchange comes after it, so the client then has the token for its next connection.
+async fn repeat(
+    client: &Endpoint,
+    (server, address): (&Endpoint, SocketAddr),
+    config: &ClientConfig,
+    name: &str,
+) -> (Duration, u64) {
+    let core = core(client, address, config, name);
     let timed = async {
         let start = Instant::now();
         (client.connect(core).await, start.elapsed())
@@ -378,6 +383,61 @@ async fn repeat(client: &Endpoint, server: &Endpoint, config: &ClientConfig, nam
     let (at_client, at_server) = (at_client.unwrap(), at_server.unwrap());
     echo(&at_client, &at_server, b"ping", 4).await;
     (took, waited(&at_server))
+}
+
+/// A server behind a relay that puts each client Initial in `initials`. The server sees the
+/// address of the relay for each client.
+struct Watched {
+    server: Endpoint,
+    address: SocketAddr,
+    initials: Initials,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+impl Watched {
+    fn new(config: &ServerConfig) -> Self {
+        let server = server(config, Limits::DEFAULT);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let initials = Initials::default();
+        let none = usize::MAX..=usize::MAX;
+        let relay = tokio::spawn(relay(
+            socket,
+            server.local_addr(),
+            none,
+            0,
+            usize::MAX,
+            Some(initials.clone()),
+        ));
+        Self {
+            server,
+            address,
+            initials,
+            relay,
+        }
+    }
+
+    /// The server and the address of its relay.
+    const fn at(&self) -> (&Endpoint, SocketAddr) {
+        (&self.server, self.address)
+    }
+
+    /// The token of the last client Initial: the token of the last connection.
+    fn token(&self) -> Vec<u8> {
+        self.initials
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a client Initial")
+            .1
+            .clone()
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.relay.abort();
+    }
 }
 
 /// Closes each endpoint of `endpoints`, and checks that each close succeeds.
@@ -393,12 +453,16 @@ fn a_repeat_connection_to_a_server_name_starts_validated_with_no_code_of_the_cal
         // An ML-DSA-65 leaf has more bytes than three times the ClientHello, so a server with no
         // proof of the address of its client waits for one.
         let (client_config, server_config) = configs_for(MLDSA65_LEAF);
-        let (server, client) = (server(&server_config, Limits::DEFAULT), client());
-        let (_, cold) = repeat(&client, &server, &client_config, NAME).await;
-        assert!(cold > 0, "the first handshake waits under the amplification limit");
-        let (_, again) = repeat(&client, &server, &client_config, NAME).await;
-        assert_eq!(again, 0, "the endpoint gave the token of the first connection");
-        close_each(&[&client, &server]).await;
+        let (watched, client) = (Watched::new(&server_config), client());
+        repeat(&client, watched.at(), &client_config, NAME).await;
+        assert!(watched.token().is_empty(), "the first connection has no token");
+        let (_, again) = repeat(&client, watched.at(), &client_config, NAME).await;
+        assert!(
+            !watched.token().is_empty(),
+            "the endpoint gave the token of the first connection"
+        );
+        assert_eq!(again, 0, "the token is the proof of the address");
+        close_each(&[&client, &watched.server]).await;
     });
 }
 
@@ -414,24 +478,13 @@ fn the_token_of_a_server_name_goes_to_one_connection_only() {
         .unwrap();
     runtime.block_on(async {
         let (config, server_config) = configs();
-        let (server, client) = (server(&server_config, Limits::DEFAULT), client());
-        repeat(&client, &server, &config, NAME).await;
-        let relay_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let relay_address = relay_socket.local_addr().unwrap();
-        let initials = Initials::default();
-        let none = usize::MAX..=usize::MAX;
-        let relay = tokio::spawn(relay(
-            relay_socket,
-            server.local_addr(),
-            none,
-            0,
-            usize::MAX,
-            Some(initials.clone()),
-        ));
+        let (watched, client) = (Watched::new(&server_config), client());
+        repeat(&client, watched.at(), &config, NAME).await;
         let (first, second) = (
-            core(&client, relay_address, &config, NAME),
-            core(&client, relay_address, &config, NAME),
+            core(&client, watched.address, &config, NAME),
+            core(&client, watched.address, &config, NAME),
         );
+        let server = &watched.server;
         let (first, second, one, other) = tokio::time::timeout(PATIENCE, async {
             join!(
                 client.connect(first),
@@ -443,8 +496,8 @@ fn the_token_of_a_server_name_goes_to_one_connection_only() {
         })
         .await
         .unwrap();
-        relay.abort();
-        let mut tokened: Vec<Vec<u8>> = initials
+        let mut tokened: Vec<Vec<u8>> = watched
+            .initials
             .lock()
             .unwrap()
             .iter()
@@ -455,26 +508,27 @@ fn the_token_of_a_server_name_goes_to_one_connection_only() {
         tokened.dedup();
         assert_eq!(tokened.len(), 1, "the connections that sent a token");
         drop((first.unwrap(), second.unwrap(), one.unwrap(), other.unwrap()));
-        close_each(&[&client, &server]).await;
+        close_each(&[&client, server]).await;
     });
 }
 
 #[test]
 fn a_client_at_its_limit_of_server_names_drops_the_token_of_the_oldest_name() {
     on_each_runtime(|| async {
-        let (config, server_config) = configs_for(MLDSA65_LEAF);
+        let (config, server_config) = configs();
         let (rotated_config, rotated_server_config) = configs_for(ROTATED);
-        let (server, rotated) = (
-            server(&server_config, Limits::DEFAULT),
+        let (watched, rotated) = (
+            Watched::new(&server_config),
             server(&rotated_server_config, Limits::DEFAULT),
         );
         let client = client();
         client.keep_tokens(1).unwrap();
-        repeat(&client, &server, &config, NAME).await;
-        repeat(&client, &rotated, &rotated_config, ROTATED_NAME).await;
-        let (_, waited) = repeat(&client, &server, &config, NAME).await;
-        assert!(waited > 0, "the token of the older name left");
-        close_each(&[&client, &server, &rotated]).await;
+        repeat(&client, watched.at(), &config, NAME).await;
+        let rotated_at = (&rotated, rotated.local_addr());
+        repeat(&client, rotated_at, &rotated_config, ROTATED_NAME).await;
+        repeat(&client, watched.at(), &config, NAME).await;
+        assert!(watched.token().is_empty(), "the token of the older name left");
+        close_each(&[&client, &watched.server, &rotated]).await;
     });
 }
 
@@ -487,10 +541,10 @@ fn a_client_whose_budget_has_no_room_keeps_no_token_and_still_connects() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (config, server_config) = configs_for(MLDSA65_LEAF);
+        let (config, server_config) = configs();
         let (rotated_config, rotated_server_config) = configs_for(ROTATED);
-        let (server, rotated) = (
-            server(&server_config, Limits::DEFAULT),
+        let (watched, rotated) = (
+            Watched::new(&server_config),
             server(&rotated_server_config, Limits::DEFAULT),
         );
         let budget = budget();
@@ -500,14 +554,16 @@ fn a_client_whose_budget_has_no_room_keeps_no_token_and_still_connects() {
             Layout::array::<u8>(64 * 1024).unwrap(),
         );
         let client = Endpoint::client(UdpSocket::bind("127.0.0.1:0").unwrap(), pools).unwrap();
-        repeat(&client, &rotated, &rotated_config, ROTATED_NAME).await;
+        repeat(&client, (&rotated, rotated.local_addr()), &rotated_config, ROTATED_NAME).await;
         let full = budget.reserve(budget.available()).unwrap();
-        let (_, cold) = repeat(&client, &server, &config, NAME).await;
-        assert!(cold > 0, "the first handshake waits under the amplification limit");
+        repeat(&client, watched.at(), &config, NAME).await;
         drop(full);
-        let (_, again) = repeat(&client, &server, &config, NAME).await;
-        assert!(again > 0, "a token that the budget refused is not kept");
-        close_each(&[&client, &server, &rotated]).await;
+        repeat(&client, watched.at(), &config, NAME).await;
+        assert!(
+            watched.token().is_empty(),
+            "a token that the budget refused is not kept"
+        );
+        close_each(&[&client, &watched.server, &rotated]).await;
     });
 }
 
@@ -605,7 +661,7 @@ fn handshake_times_on_loopback() {
             (client_config, server(&server_config, Limits::DEFAULT))
         });
         for (config, server) in &ends {
-            repeat(&client, server, config, NAME).await;
+            repeat(&client, (server, server.local_addr()), config, NAME).await;
         }
         // Each round takes each chain cold and then with a token, so a change of the host between
         // two rounds changes each row in the same way.
@@ -614,7 +670,7 @@ fn handshake_times_on_loopback() {
         for _ in 0..ROUNDS {
             for (chain, (config, server)) in ends.iter().enumerate() {
                 for (mode, client) in [&cold_client, &client].into_iter().enumerate() {
-                    let (took, waited) = repeat(client, server, config, NAME).await;
+                    let (took, waited) = repeat(client, (server, server.local_addr()), config, NAME).await;
                     times[chain][mode].push(took.as_secs_f64() * 1e6);
                     waits[chain][mode] += waited;
                 }
