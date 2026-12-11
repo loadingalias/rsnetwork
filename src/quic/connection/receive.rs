@@ -346,22 +346,24 @@ impl Connection {
     }
 
     /// A probe timeout of `level` ended: its next packet is a probe (RFC 9002, section 6.2.4). The
-    /// probe sends the frames of the oldest packet that waits for its acknowledgement again, so a
-    /// lost flight of the handshake needs no further round trip. With no such packet, the probe
-    /// is a PING.
+    /// frames of the two oldest packets that wait for their acknowledgement go out again, so a
+    /// lost flight of the handshake needs no further round trip: the probe carries the first
+    /// frames, and the window admits the others. With no such packet, the probe is a PING.
     fn probe(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
         let space = &mut self.spaces[level as usize];
         space.probe = true;
-        let records = space.history.take_oldest(&mut self.paths, (work, &self.limits.turn));
-        for record in records.iter() {
-            let waiting = (&mut space.retry, &mut space.credit);
-            again(
-                record,
-                &mut self.ids,
-                &mut self.streams,
-                &mut self.handshake_done,
-                waiting,
-            )?;
+        for _ in 0..PROBE_PACKETS {
+            let records = space.history.take_oldest(&mut self.paths, (work, &self.limits.turn));
+            for record in records.iter() {
+                let waiting = (&mut space.retry, &mut space.credit);
+                again(
+                    record,
+                    &mut self.ids,
+                    &mut self.streams,
+                    &mut self.handshake_done,
+                    waiting,
+                )?;
+            }
         }
         let path = &mut self.paths.active;
         path.backoff = path.backoff.saturating_add(1);
@@ -1034,6 +1036,10 @@ impl Connection {
         self.paths.active.pto(self.ack_delay_max())
     }
 }
+
+/// The packets whose frames go out again at a probe timeout: a sender can send two datagrams
+/// there (RFC 9002, section 6.2.4), and the ClientHello with a hybrid key share has two.
+const PROBE_PACKETS: usize = 2;
 
 /// Queues the frame of `record` for a new packet: its packet is lost, or a probe sends it again.
 fn again(

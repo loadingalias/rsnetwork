@@ -684,23 +684,29 @@ fn a_probe_backs_off_without_declaring_loss_and_an_ack_releases_the_retained_reg
     let deadline = |connection: &mut Connection, time| connection.drive(time).1.deadline.map(|d| d.instant());
     assert_eq!(deadline(&mut pair.client, ms(26)), Some(ms(27)));
     pair.client.drive(ms(27));
+    // The probe sends the frames of the oldest packet again, and the window admits those of the
+    // packet after it (RFC 9002, section 6.2.4). No packet is lost at a probe timeout.
     let first_probe = sent_at(&mut pair.client, ms(27));
-    assert_eq!(first_probe.len(), 1);
+    assert_eq!(first_probe.len(), 2);
     let path = pair.client.recovery();
     assert_eq!(
         (path.packets_lost, path.probes_sent, path.congestion_window),
         (0, 1, 12_000)
     );
-    assert_eq!(path.bytes_in_flight, in_flight + first_probe[0].len() as u64);
+    let probed = first_probe.iter().map(|d| d.len() as u64).sum::<u64>();
+    assert_eq!(path.bytes_in_flight, in_flight + probed);
     assert_eq!(deadline(&mut pair.client, ms(78)), Some(ms(79)));
     pair.client.drive(ms(79));
     let probe = sent_at(&mut pair.client, ms(79));
-    assert_eq!(probe.len(), 1);
-    give_at(&mut pair.server, &probe[0], ms(80));
+    assert_eq!(probe.len(), 2);
+    for datagram in &probe {
+        give_at(&mut pair.server, datagram, ms(80));
+    }
     for ack in sent_at(&mut pair.server, ms(80)) {
         give_at(&mut pair.client, &ack, ms(81));
     }
-    assert_eq!(pair.client.recovery().packets_lost, lost.len() as u64 + 1);
+    // The acknowledgement of the second probes shows the loss of each packet before them.
+    assert_eq!(pair.client.recovery().packets_lost, lost.len() as u64 + 2);
     pair.run_at(ms(82), |_| true);
     assert_eq!(pair.at_server.bytes(stream), 4000);
     assert!(
