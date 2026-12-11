@@ -26,11 +26,24 @@ fn sources(directory: &Path, skip: &[&str]) -> Vec<PathBuf> {
     files
 }
 
+/// A build with the flags of each C rival.
+fn native() -> cc::Build {
+    let mut build = cc::Build::new();
+    build.opt_level(3).warnings(false).flag_if_supported("-w");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        build.flag_if_supported("-mcpu=native");
+    } else {
+        build.flag_if_supported("-march=native");
+    }
+    build
+}
+
 fn main() {
     let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets the manifest directory"));
     let src = here.join("target/src");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets the output directory"));
     println!("cargo::rerun-if-changed=src/shim.c");
+    println!("cargo::rerun-if-changed=src/http1.c");
     println!("cargo::rerun-if-changed=src/count.c");
     println!("cargo::rerun-if-changed=target/src");
     let generated = out.join("include");
@@ -53,17 +66,11 @@ fn main() {
 
     // In a build with the `count` feature, the allocation calls of the shim and of the rivals go to
     // `count.c`. The timed build keeps their own calls.
-    let mut build = cc::Build::new();
+    let mut build = native();
     if env::var_os("CARGO_FEATURE_COUNT").is_some() {
         for call in ["malloc", "calloc", "realloc", "free", "posix_memalign"] {
             build.define(call, format!("rv_{call}").as_str());
         }
-    }
-    build.opt_level(3).warnings(false).flag_if_supported("-w");
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
-        build.flag_if_supported("-mcpu=native");
-    } else {
-        build.flag_if_supported("-march=native");
     }
     // The macros that the configure step of nghttp2 and nghttp3 finds on a Unix host.
     for define in [
@@ -96,14 +103,40 @@ fn main() {
         .include(nghttp3.join("includes"))
         .include(&nghttp3)
         .include(nghttp3.join("sfparse"))
+        .include(src.join("lightning/include"))
         .file(here.join("src/shim.c"))
         .file(src.join("ls-hpack/lshpack.c"))
         .file(src.join("ls-qpack/lsqpack.c"))
         .file(src.join("ls-qpack/deps/xxhash/xxhash.c"))
         .file(nghttp3.join("sfparse/sfparse.c"))
+        .file(src.join("picohttpparser/picohttpparser.c"))
         .files(sources(&nghttp2, &[]))
         .files(sources(&nghttp3, &[]))
+        .files(sources(&src.join("lightning/src"), &[]))
         .compile("rivals");
+    // `fbparse.h` in each of its forms on this CPU: NEON or AVX2 with no macro, and AVX-512 in
+    // 256-bit and in 512-bit registers. `src/http1.rs` names the same forms from the same features.
+    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let wide = ["avx512bw", "avx512vl"]
+        .iter()
+        .all(|feature| features.split(',').any(|have| have == *feature));
+    let forms: &[(&str, &[&str])] = &[
+        ("rv_fbparse", &[]),
+        ("rv_fbparse_ymm", &["FP_USE_AVX512"]),
+        ("rv_fbparse_zmm", &["FP_USE_AVX512", "FP_USE_ZMM"]),
+    ];
+    for (name, macros) in &forms[..if wide { 3 } else { 1 }] {
+        let mut form = native();
+        for name in *macros {
+            form.define(name, None);
+        }
+        form.define("RV_FBPARSE", *name)
+            .include(src.join("cursed-http/include"))
+            .include(src.join("picohttpparser"))
+            .include(src.join("lightning/include"))
+            .file(here.join("src/http1.c"))
+            .compile(name);
+    }
     // After the rivals: a GNU linker takes from a static library only what the libraries before it
     // need.
     cc::Build::new()

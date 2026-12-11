@@ -1,4 +1,4 @@
-"""Fetch, check, and measure the HPACK, QPACK, and Huffman rivals against rsnetwork on this host.
+"""Fetch, check, and measure the HPACK, QPACK, Huffman, and HTTP/1.1 rivals against rsnetwork on this host.
 
 `quick` gives a direction in a few minutes: one pair of processes with short cases. `measure` gives
 the six pairs of the protocol-kernel rule, for the lead claim of a kernel. `quick --cycles` times
@@ -29,6 +29,9 @@ RIVALS = {
     "nghttp2": ("https://github.com/nghttp2/nghttp2.git", "80dcb8140af050fac91a7e6af4fc6dd013404bd1"),
     "nghttp3": ("https://github.com/ngtcp2/nghttp3.git", "dc83309ca5fd2beb91cc5c030a2d30525e9f2a00"),
     "nghttp3/lib/sfparse": ("https://github.com/ngtcp2/sfparse.git", "4b313cfd2e1b389ae632b36dcd50402307289af2"),
+    # The HTTP/1.1 parsers (N816). cursed-http above has the third one, `fbparse.h`.
+    "picohttpparser": ("https://github.com/h2o/picohttpparser.git", "dd573d8fa9264c646a400e96ce9f07dea6f156e4"),
+    "lightning": ("https://github.com/softwaredc/lightning.git", "7b3b0cb1cb59a1740b2a26e1bb3997d316c4f95a"),
     # Bun's HPACK codec in safe Rust, from its unmerged pull request #46670, with the two items of Bun
     # that it builds on. Only these paths of the large repository.
     "bun": ("https://github.com/oven-sh/bun.git", "1f2563274dedc550f632d31cda3b9e3df42e78f3",
@@ -160,7 +163,7 @@ def report(pairs, notes, unit="ns"):
     """With six pairs, the ratio, its 95% interval, and the verdict of the rule. With one pair, the
     ratio and the ratios of its two processes. Each time is in `unit` for each element."""
     gm = lambda xs: math.exp(statistics.mean(math.log(x) for x in xs))
-    print(f"{'case':30} {'rival':8} {'rsnetwork ' + unit:>17} {'rival ' + unit:>13} {'rival/ours':>10}")
+    print(f"{'case':30} {'rival':11} {'rsnetwork ' + unit:>17} {'rival ' + unit:>13} {'rival/ours':>10}")
     for case, rival in sorted({(g, n) for run in pairs[0] for (g, n) in run if n != "rsnetwork"}):
         logs = [statistics.mean(math.log(run[(case, rival)] / run[(case, "rsnetwork")]) for run in pair) for pair in pairs]
         ours = gm([run[(case, "rsnetwork")] for pair in pairs for run in pair])
@@ -173,7 +176,7 @@ def report(pairs, notes, unit="ns"):
         else:
             each = sorted(run[(case, rival)] / run[(case, "rsnetwork")] for run in pairs[0])
             tail = f"({each[0]:.3f} to {each[1]:.3f})"
-        print(f"{case:30} {rival:8} {ours:17.2f} {theirs:13.2f} {math.exp(mean):10.3f} {tail}")
+        print(f"{case:30} {rival:11} {ours:17.2f} {theirs:13.2f} {math.exp(mean):10.3f} {tail}")
     metrics = {}
     for line in notes:
         if line.startswith("SKIP"):

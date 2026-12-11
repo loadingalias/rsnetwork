@@ -1,5 +1,6 @@
 //! The same-host comparison of rsnetwork's Huffman, HPACK, and QPACK codecs with the two fastest
-//! rivals of each kernel (N217, N224). `run.py` fetches the rivals, unpacks the corpus, builds this
+//! rivals of each kernel (N217, N224), and of its HTTP/1.1 request parser with each named rival
+//! (N816, `http1.rs`). `run.py` fetches the rivals, unpacks the corpus, builds this
 //! program, and runs it. `rivals <first>` times rsnetwork and the rivals of each case. `<first>` is
 //! `rsnetwork` or `rivals`: the side that each case times first. With `RIVALS_QUICK` set, each case
 //! has a short warm-up and measurement, for a direction only (N223). A build with the `cycles`
@@ -31,6 +32,8 @@ use rsnetwork::hpack::{self, FieldLine, Flow, Sink, Text};
 use rsnetwork::qpack;
 use rstypes::buffer::WriteLoan;
 use rstypes::capacity::Budget;
+
+mod http1;
 
 /// rsnetwork's Huffman codec, compiled from its production source: the crate keeps it private.
 #[path = "../../../src/hpack/huffman.rs"]
@@ -671,13 +674,13 @@ fn group<'a>(
     unit: u64,
     ours_first: bool,
     mut ours: Timed<'a>,
-    rivals: Vec<(Rival, Routine<'a>)>,
+    rivals: Vec<(&'static str, Routine<'a>)>,
 ) {
     let mut timed = Vec::new();
     for (rival, routine) in rivals {
         match routine {
-            Ok(routine) => timed.push((rival.name(), routine)),
-            Err(cause) => println!("SKIP {case} {}: {cause}", rival.name()),
+            Ok(routine) => timed.push((rival, routine)),
+            Err(cause) => println!("SKIP {case} {rival}: {cause}"),
         }
     }
     let mut group = c.benchmark_group(case);
@@ -916,7 +919,7 @@ fn huffman_decode(c: &mut Criterion<Measured>, name: &str, input: &[u8], code: &
             ))
         };
         (
-            rival,
+            rival.name(),
             checked(check, move |b| {
                 b.iter(|| black_box(c::huffman_decode(id, black_box(code), &mut space)))
             }),
@@ -944,7 +947,7 @@ fn huffman_encode(
             .map_err(|_| String::from("it gives no Huffman string for this input"))
             .and_then(|n| decodes(&space[..n]));
         (
-            rival,
+            rival.name(),
             checked(check, move |b| {
                 b.iter(|| black_box(c::huffman_encode(id, black_box(input), &mut space)))
             }),
@@ -996,7 +999,7 @@ fn hpack_decode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget
     let blobs = &blobs;
     let theirs = HPACK_DECODE.map(|rival| {
         if rival == Rival::Bun {
-            return (rival, bun_decode(&case, blocks, set));
+            return (rival.name(), bun_decode(&case, blocks, set));
         }
         let id = rival.id();
         let mut sink = c::Sink::default();
@@ -1011,7 +1014,7 @@ fn hpack_decode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget
             });
         }
         (
-            rival,
+            rival.name(),
             checked(check, move |b| {
                 b.iter(|| black_box(c::hpack_decode(id, black_box(blobs), None, None)))
             }),
@@ -1063,7 +1066,7 @@ fn hpack_encode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget
     });
     let theirs = HPACK_ENCODE.map(|rival| {
         if rival == Rival::Bun {
-            return (rival, bun_encode(&case, requests, set));
+            return (rival.name(), bun_encode(&case, requests, set));
         }
         let id = rival.id();
         let mut sink = c::Sink::default();
@@ -1080,7 +1083,7 @@ fn hpack_encode(c: &mut Criterion<Measured>, set: &Set, ours_first: bool, budget
             });
         }
         (
-            rival,
+            rival.name(),
             checked(check, move |b| {
                 b.iter(|| black_box(c::hpack_encode(id, black_box(&set.c), None, None)))
             }),
@@ -1260,7 +1263,7 @@ fn qpack_decode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first
         let routine = move |b: &mut Bencher<'_, Measured>| {
             b.iter(|| black_box(c::qpack_decode(id, black_box(encoder), black_box(sections), None, None)))
         };
-        (rival, checked(check, routine))
+        (rival.name(), checked(check, routine))
     });
     group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
 }
@@ -1372,7 +1375,7 @@ fn qpack_encode(c: &mut Criterion<Measured>, set: &Set, table: usize, ours_first
             let feedback: Vec<_> = recorded.iter().map(|bytes| c::Blob::new(bytes)).collect();
             b.iter(|| black_box(c::qpack_encode(id, table, black_box(&set.c), &feedback, None, None)))
         };
-        (rival, checked(check, routine))
+        (rival.name(), checked(check, routine))
     });
     group(c, &case, REQUESTS as u64, ours_first, ours, theirs.into());
 }
@@ -1405,6 +1408,7 @@ fn main() {
         .nresamples(1_000)
         .with_filter(env::var("RIVALS_FILTER").unwrap_or_default());
     let budget = &budget();
+    http1::cases(&mut c, ours_first);
     huffman_cases(&mut c, ours_first);
     for name in ["browser", "gRPC", "h2load"] {
         let set = &Set::new(name);
