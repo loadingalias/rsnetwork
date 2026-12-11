@@ -1167,6 +1167,31 @@ impl History {
         packet
     }
 
+    /// Takes the records of the oldest ack-eliciting packet of the active path that has some, at
+    /// a probe timeout: the probe then carries its frames again (RFC 9002, section 6.2.4). The
+    /// packet stays in the store with no record. So it is not lost (section 6.2), and its
+    /// acknowledgement or its loss still counts for the round-trip time and the window. A probe
+    /// of the datagram size keeps its record. A limit of the turn ends the search with no record.
+    pub(super) fn take_oldest(&mut self, paths: &mut Paths, (work, limits): (&mut Work, &TurnLimits)) -> Records {
+        let Paths { store, active, .. } = paths;
+        let mut at = self.first;
+        while let Some(slot) = store.slots.get_mut(at)
+            && work.visit(limits)
+        {
+            let sent = slot.path == active.id;
+            if let Some(packet) = slot.packet.as_mut()
+                && sent
+                && packet.eliciting
+                && packet.records.first.is_some()
+                && !packet.records.probe()
+            {
+                return core::mem::take(&mut packet.records);
+            }
+            at = slot.next;
+        }
+        Records::default()
+    }
+
     pub(super) fn discard(&mut self, paths: &mut Paths) {
         while self.first != NONE {
             self.remove(paths, self.first, Settlement::Discarded);

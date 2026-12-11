@@ -909,3 +909,30 @@ fn transport_parameters_that_break_a_rule_refuse_with_their_identifier() {
         Ok(Parameters::default())
     );
 }
+
+#[test]
+fn the_probes_of_a_client_send_its_client_hello_again() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    // The first flight has the ClientHello in two datagrams, and the path loses both.
+    assert_eq!(Pair::send(&mut pair.client, at(0)).len(), 2);
+    // At each probe timeout, the client sends the frames of its oldest packet with no
+    // acknowledgement again (RFC 9002, section 6.2.4). No datagram of the server arrives.
+    let mut now = at(0);
+    for _ in 0..2 {
+        now = pair.client.drive(now).1.deadline.expect("a probe timeout").instant();
+        let _timers = pair.client.drive(now);
+        let probe = Pair::send(&mut pair.client, now);
+        assert_eq!(probe.len(), 1, "one probe at each timeout");
+        for datagram in probe {
+            pair.deliver(datagram, now);
+        }
+    }
+    // The two probes gave the server the whole ClientHello: it sends its ServerHello and its
+    // flight. An acknowledgement alone has less than 100 bytes.
+    let flight: usize = Pair::send(pair.server(), now).iter().map(Vec::len).sum();
+    assert!(flight > 1200, "the server sent {flight} bytes");
+}

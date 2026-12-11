@@ -766,6 +766,9 @@ impl Connection {
         {
             let until = after(now, 3 * self.pto())?;
             self.one_rtt.as_mut().expect("this space has 1-RTT keys").update(until);
+            // The next update needs an acknowledgement of a packet of this phase, and an end that
+            // sends only ACK frames gets none: the first packet of the phase elicits one.
+            self.ping = true;
             return Ok(());
         }
         let reason = if level == Level::Data {

@@ -193,3 +193,41 @@ fn connections_that_share_a_bottleneck_each_get_their_fair_share_within_25_perce
         );
     }
 }
+
+#[test]
+fn an_end_that_sends_only_acknowledgements_updates_its_keys_at_each_limit() {
+    const LEN: usize = 1 << 20;
+    // The server only receives, and each of its keys seals 100 packets. Each update after the
+    // first one needs an acknowledgement of a packet of the phase before it (RFC 9001, section
+    // 6.1), and no ACK frame of the server elicits one.
+    const KEY_PACKETS: u64 = 100;
+    // 10 Mbit/s: the server sends its 100 packets in about 8 round trips, so the acknowledgement
+    // of each phase can arrive before the next limit.
+    let link = Link {
+        delay: Duration::from_millis(15),
+        bottleneck: Some(Bottleneck::new(10_000_000 / 8, 25 * 1500)),
+        ..Link::default()
+    };
+    let mut pair = Pair::with(Setup {
+        client: Limits::DEFAULT,
+        server: Limits {
+            key_packets_max: KEY_PACKETS,
+            ..Limits::DEFAULT
+        },
+        seed: Some(3),
+        up: link.clone(),
+        down: link,
+        marking: Marking::Off,
+        ..Setup::default()
+    });
+    let stream = pair.open(Direction::Unidirectional);
+    feed(&mut pair.client, stream, 0, LEN, LEN / 4);
+    let closed = |pair: &Pair| {
+        let mut events = pair.at_client.other.iter().chain(&pair.at_server.other);
+        events.any(|event| matches!(event, Event::Closed { .. }))
+    };
+    pair.run_until(ms(0), |pair| pair.at_server.complete(stream, LEN) || closed(pair));
+    assert!(!closed(&pair), "the server reached a key limit with no update");
+    let sent = pair.server.traffic().sent_datagrams;
+    assert!(sent >= 3 * KEY_PACKETS, "the server sent only {sent} datagrams");
+}

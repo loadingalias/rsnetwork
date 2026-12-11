@@ -335,19 +335,34 @@ impl Connection {
                     self.detect_loss(level, now, work)?;
                 }
                 Alarm::SideLoss => self.sides.timers(&mut self.paths, now, (work, &self.limits.turn))?,
-                Alarm::Probe(level) => self.probe(level),
+                Alarm::Probe(level) => self.probe(level, work)?,
                 Alarm::SideProbe(flow) => {
                     self.sides.probe(flow, now);
-                    self.probe(Level::Data);
+                    self.probe(Level::Data, work)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// A probe timeout of `level` ended: its next packet is a probe (RFC 9002, section 6.2.4).
-    fn probe(&mut self, level: Level) {
-        self.spaces[level as usize].probe = true;
+    /// A probe timeout of `level` ended: its next packet is a probe (RFC 9002, section 6.2.4). The
+    /// probe sends the frames of the oldest packet that waits for its acknowledgement again, so a
+    /// lost flight of the handshake needs no further round trip. With no such packet, the probe
+    /// is a PING.
+    fn probe(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
+        let space = &mut self.spaces[level as usize];
+        space.probe = true;
+        let records = space.history.take_oldest(&mut self.paths, (work, &self.limits.turn));
+        for record in records.iter() {
+            let waiting = (&mut space.retry, &mut space.credit);
+            again(
+                record,
+                &mut self.ids,
+                &mut self.streams,
+                &mut self.handshake_done,
+                waiting,
+            )?;
+        }
         let path = &mut self.paths.active;
         path.backoff = path.backoff.saturating_add(1);
         path.mtu.timed_out();
@@ -355,6 +370,7 @@ impl Connection {
         if let Some(validation) = &mut self.paths.validation {
             validation.send = true;
         }
+        Ok(())
     }
 
     pub(super) fn limited(&self) -> bool {
@@ -434,27 +450,12 @@ impl Connection {
                 trace.lost(now, level.packet_type(), number, reordered);
             }
         };
+        let (ids, streams, done) = (&mut self.ids, &mut self.streams, &mut self.handshake_done);
+        let waiting = (&mut space.retry, &mut space.credit);
         space
             .history
             .detect(&mut self.paths, now, (work, &self.limits.turn), gone, |record| {
-                match record {
-                    record @ (Record::IssueId(_) | Record::RetireId(_) | Record::NewToken) => self.ids.lost(record),
-                    // The recovery layer takes these records.
-                    Record::Mtu(_) | Record::Challenge => {}
-                    Record::HandshakeDone => self.handshake_done = true,
-                    Record::Limit(_) | Record::Control(_, _) => self.streams.lost_control(record),
-                    Record::Range(range) => {
-                        let retry = &mut space.retry;
-                        super::super::reassembly::grow(
-                            (retry.len(), retry.capacity(), size_of::<DataRange>()),
-                            &mut space.credit,
-                            |n| retry.try_reserve_exact(n).is_ok(),
-                        )
-                        .map_err(|_| recovery::NO_ROOM)?;
-                        retry.push_back(range);
-                    }
-                }
-                Ok(())
+                again(record, ids, streams, done, (&mut *waiting.0, &mut *waiting.1))
             })
     }
 
@@ -659,6 +660,9 @@ impl Connection {
             let until = after(now, 3 * self.pto())?;
             if let Some(keys) = &mut self.one_rtt {
                 keys.update(until);
+                // As after an update of this end: the first packet of the phase elicits an
+                // acknowledgement, which the next update needs.
+                self.ping = true;
             }
         }
         if level == Level::Data
@@ -1029,4 +1033,29 @@ impl Connection {
     pub(super) fn pto(&self) -> Duration {
         self.paths.active.pto(self.ack_delay_max())
     }
+}
+
+/// Queues the frame of `record` for a new packet: its packet is lost, or a probe sends it again.
+fn again(
+    record: Record,
+    ids: &mut Ids,
+    streams: &mut Streams,
+    handshake_done: &mut bool,
+    (retry, credit): (&mut VecDeque<DataRange>, &mut Credit),
+) -> Result<(), Error> {
+    match record {
+        record @ (Record::IssueId(_) | Record::RetireId(_) | Record::NewToken) => ids.lost(record),
+        // The recovery layer takes these records.
+        Record::Mtu(_) | Record::Challenge => {}
+        Record::HandshakeDone => *handshake_done = true,
+        Record::Limit(_) | Record::Control(_, _) => streams.lost_control(record),
+        Record::Range(range) => {
+            super::super::reassembly::grow((retry.len(), retry.capacity(), size_of::<DataRange>()), credit, |n| {
+                retry.try_reserve_exact(n).is_ok()
+            })
+            .map_err(|_| recovery::NO_ROOM)?;
+            retry.push_back(range);
+        }
+    }
+    Ok(())
 }
