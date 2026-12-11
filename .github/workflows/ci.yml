@@ -3,7 +3,8 @@
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
-# reaches CI with the next commit, and it changes the cache keys.
+# reaches CI with the next commit. A toolchain or nextest pin change also
+# changes the key of the tool cache.
 #
 # The tests use the `ci` profile of .config/nextest.toml through
 # NEXTEST_PROFILE, not a `--profile` argument: `cargo xtask test` runs the
@@ -43,20 +44,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # The shell calculates the keys, as in top-secret: hashFiles() does not
+      # The shell calculates the key, as in top-secret: hashFiles() does not
       # work on the RunsOn minimal images.
-      - name: Cache keys
-        id: keys
+      - name: Cache key
+        id: key
         shell: bash
         run: |
           set -euo pipefail
           sum() { cat "$@" | sha256sum | cut -c1-16; }
-          toolchain=$(sum rust-toolchain.toml)
-          {
-            echo "tooling=tooling-$RUNNER_ARCH-$(sum rust-toolchain.toml .config/nextest.toml)"
-            echo "build=build-$RUNNER_ARCH-$toolchain-$(sum Cargo.lock fuzz/Cargo.lock)"
-            echo "build-prefix=build-$RUNNER_ARCH-$toolchain-"
-          } >> "$GITHUB_OUTPUT"
+          echo "tooling=tooling-$RUNNER_ARCH-$(sum rust-toolchain.toml .config/nextest.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Restore Rust and cargo-nextest
         id: tooling
@@ -65,7 +61,7 @@ jobs:
           path: |
             ~/.rustup
             ~/.cargo/bin
-          key: ${{ steps.keys.outputs.tooling }}
+          key: ${{ steps.key.outputs.tooling }}
 
       # Before the install: Cargo finds rustc through this path.
       - name: Put Cargo on the path
@@ -100,18 +96,10 @@ jobs:
           CARGO_HOME="$RUNNER_TEMP/tool-home" cargo install \
             --locked --root "$HOME/.cargo" "cargo-nextest@$version"
 
-      - name: Restore the Cargo registry and the target directory
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            fuzz/target
-          key: ${{ steps.keys.outputs.build }}
-          restore-keys: ${{ steps.keys.outputs.build-prefix }}
-
+      # CI keeps no cache of the registry or of target/. A cold build takes as
+      # long as a cache restore (runs 48350413899 and 48709726592). A cache that a
+      # key prefix restores gets a new set of artifacts at each Cargo.lock change.
+      # That growth filled the disk in run 48720494525.
       - name: cargo xtask check
         shell: bash
         run: cargo xtask check
@@ -135,9 +123,3 @@ jobs:
           for seeds in fuzz/seeds/*/; do
             fuzz/target/debug/"$(basename "$seeds")" -runs=0 "$seeds"
           done
-
-      # xtask removes CARGO_INCREMENTAL, so each build writes incremental data, and
-      # no later run reads it. Its removal makes the saved cache smaller.
-      - name: Remove incremental data before the cache save
-        shell: bash
-        run: find target fuzz/target -type d -name incremental -prune -exec rm -rf {} +
