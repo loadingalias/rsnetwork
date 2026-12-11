@@ -28,14 +28,20 @@ fn address(port: u16) -> Path {
 }
 
 fn configs() -> (ClientConfig, ServerConfig, Arc<EndpointKeys>) {
-    configs_for(CA, SERVER, &[])
+    configs_for(CA, SERVER, &[], Resumption::Off)
 }
 
-/// The configurations of a client that trusts `root` and of a server with `leaf` and `chain`.
-fn configs_for(root: &[u8], leaf: Leaf, chain: Chain) -> (ClientConfig, ServerConfig, Arc<EndpointKeys>) {
-    let config = server_config(leaf, chain, Resumption::Off);
+/// The configurations of a client that trusts `root` and of a server with `leaf` and `chain`, each
+/// with `resumption`.
+fn configs_for(
+    root: &[u8],
+    leaf: Leaf,
+    chain: Chain,
+    resumption: Resumption,
+) -> (ClientConfig, ServerConfig, Arc<EndpointKeys>) {
+    let config = server_config(leaf, chain, resumption);
     let keys = Arc::new(EndpointKeys::generate(&config, 2, REDEEMED_BYTES_DEFAULT).unwrap());
-    (client_config(root, Resumption::Off), config, keys)
+    (client_config(root, resumption), config, keys)
 }
 
 fn listener(config: &ServerConfig, keys: &Arc<EndpointKeys>, retry_at: u16) -> Endpoint {
@@ -169,8 +175,8 @@ fn retry_validates_the_first_address_and_new_token_validates_a_repeat_connection
 /// The round trips of a handshake and the round trips that its server waited under the
 /// amplification limit, at a listener that asks for no Retry: for a first connection, and for a
 /// second one with the NEW_TOKEN of the first.
-fn cold_and_repeat(root: &[u8], leaf: Leaf, chain: Chain) -> [(usize, u64); 2] {
-    let (config, server, keys) = configs_for(root, leaf, chain);
+fn cold_and_repeat(root: &[u8], leaf: Leaf, chain: Chain, resumption: Resumption) -> [(usize, u64); 2] {
+    let (config, server, keys) = configs_for(root, leaf, chain, resumption);
     let mut endpoint = listener(&server, &keys, 2);
     let mut measure = |client: &mut Connection, port| {
         let admission = handshake(&mut endpoint, client, address(port));
@@ -191,18 +197,36 @@ fn cold_and_repeat(root: &[u8], leaf: Leaf, chain: Chain) -> [(usize, u64); 2] {
 fn an_ml_dsa_65_chain_waits_one_round_trip_for_validation_and_a_new_token_removes_that_wait() {
     // A classical chain fits in three times the 2,400 bytes of the ClientHello, so the client
     // completes after one flight of the server.
-    assert_eq!(cold_and_repeat(CA, SERVER, &[]), [(1, 0), (1, 0)]);
+    assert_eq!(cold_and_repeat(CA, SERVER, &[], Resumption::Off), [(1, 0), (1, 0)]);
     // An ML-DSA-65 leaf and its signature do not fit. The server waits for the first Handshake
     // packet of the client, which validates the address (RFC 9000, section 8.1). A token
     // validates it at the first Initial. This client trusts the intermediate.
-    assert_eq!(cold_and_repeat(MLDSA_INTERMEDIATE, MLDSA65, &[]), [(2, 1), (1, 0)]);
+    assert_eq!(
+        cold_and_repeat(MLDSA_INTERMEDIATE, MLDSA65, &[], Resumption::Off),
+        [(2, 1), (1, 0)]
+    );
     // With the intermediate, the flight has more bytes than the initial congestion window of ten
     // datagrams (RFC 9002, section 7.2). The token removes the wait for validation, and the rest
     // of the flight still waits for the first acknowledgement.
     assert_eq!(
-        cold_and_repeat(MLDSA_CA, MLDSA65, &[MLDSA_INTERMEDIATE]),
+        cold_and_repeat(MLDSA_CA, MLDSA65, &[MLDSA_INTERMEDIATE], Resumption::Off),
         [(2, 1), (2, 0)]
     );
+}
+
+#[test]
+fn a_resumed_repeat_connection_with_a_new_token_takes_one_round_trip_with_each_chain() {
+    // A resumed handshake sends no certificate (RFC 8446, section 2.2), so the flight of the
+    // server fits its first datagrams also with the ML-DSA-65 chain above its congestion window.
+    let chains: [(&[u8], Leaf, Chain); 3] = [
+        (CA, SERVER, &[]),
+        (MLDSA_INTERMEDIATE, MLDSA65, &[]),
+        (MLDSA_CA, MLDSA65, &[MLDSA_INTERMEDIATE]),
+    ];
+    for (root, leaf, chain) in chains {
+        let [_, repeat] = cold_and_repeat(root, leaf, chain, super::SESSIONS);
+        assert_eq!(repeat, (1, 0), "a chain of {} intermediates", chain.len());
+    }
 }
 
 #[test]
