@@ -1,10 +1,11 @@
-//! The QUIC endpoint of a runtime binding: one driver for each UDP socket, and the handles of its
-//! connections and streams.
+//! The QUIC endpoint of a runtime binding: one driver for the UDP sockets of each endpoint, and
+//! the handles of its connections and streams.
 //!
-//! An [`Endpoint`] holds the state of one socket: the listener of a server or the connections of
+//! An [`Endpoint`] holds the state of its sockets: the listener of a server or the connections of
 //! a client, and for each connection the streams and the datagrams that wait for the application.
-//! Its [`Driver`] receives each region of the socket, routes each datagram to its connection,
-//! drives each connection that has work or a deadline, and sends its batches. A binding runs the
+//! Its [`Driver`] receives each region of each socket, routes each datagram to its connection,
+//! drives each connection that has work or a deadline, and sends each batch from the socket of its
+//! path. A binding runs the
 //! driver in one task of its own, and joins that task at the close of the endpoint. A connection
 //! needs this task: it sends its acknowledgements, probes, and keep-alive PINGs, and runs its
 //! timers, also when no call of the application waits.
@@ -65,6 +66,9 @@ const DATAGRAM_VIEWS: usize = 4;
 /// The code of a stream that the application drops before its end: a reset of its send
 /// direction, and a STOP_SENDING of its receive direction.
 const DROP_CODE: u64 = 0;
+/// The most UDP sockets of one endpoint: for example an IPv4 and an IPv6 socket, each also on the
+/// port of a preferred address.
+const SOCKETS_MAX: usize = 8;
 
 const CLOSED: Error = Error::new(Kind::Cancelled, "the QUIC endpoint closed");
 const STOPPED: Error = Error::new(Kind::Cancelled, "the peer stopped the QUIC stream");
@@ -81,7 +85,9 @@ const NOT_CLIENT: Error = Error::new(
     Kind::Misuse,
     "only a QUIC client endpoint connects, rebinds, and keeps address tokens",
 );
-const NOT_SERVER: Error = Error::new(Kind::Misuse, "only a QUIC server endpoint accepts");
+const NOT_SERVER: Error = Error::new(Kind::Misuse, "only a QUIC server endpoint accepts and adds sockets");
+const SOCKETS: Error = Error::new(Kind::Misuse, "a QUIC endpoint has at most 8 UDP sockets");
+const SAME_ADDRESS: Error = Error::new(Kind::Misuse, "another socket of the QUIC endpoint has this address");
 const LAYER: Error = Error::new(
     Kind::Misuse,
     "an HTTP/3 endpoint accepts with `accept_http3`, and a raw endpoint with `accept`",
@@ -184,16 +190,15 @@ const TOKEN_NAMES_DEFAULT: usize = 256;
 struct Tokens {
     tokens: Vec<AddressToken>,
     names_max: usize,
-    budget: Budget,
     /// The charge of the room of `tokens`.
     _room: Option<Permit>,
 }
 
 impl Tokens {
-    /// Keeps `token` as the latest of its server name. At `names_max` names, the oldest name
-    /// leaves. A budget with no room keeps no token.
-    fn keep(&mut self, mut token: AddressToken) {
-        if self.names_max == 0 || token.charge(&self.budget).is_err() {
+    /// Keeps `token` as the latest of its server name, charged to `budget`. At `names_max` names,
+    /// the oldest name leaves. A budget with no room keeps no token.
+    fn keep(&mut self, mut token: AddressToken, budget: &Budget) {
+        if self.names_max == 0 || token.charge(budget).is_err() {
             return;
         }
         if let Some(at) = self.at(token.service()) {
@@ -205,7 +210,7 @@ impl Tokens {
             // Twice the room, at least 4, and at most `names_max`, which is above the length.
             let room = self.tokens.capacity().saturating_mul(2).max(4).min(self.names_max);
             let bytes = room.saturating_mul(size_of::<AddressToken>()) as u64 + Budget::ALLOCATION_BYTES;
-            let Ok(permit) = self.budget.reserve(bytes) else {
+            let Ok(permit) = budget.reserve(bytes) else {
                 return;
             };
             if self.tokens.try_reserve_exact(room - self.tokens.len()).is_err() {
@@ -302,6 +307,9 @@ struct Conn {
     last: Option<(Traffic, RecoveryStats)>,
     /// The next deadline of the connection.
     deadline: Option<Instant>,
+    /// The local address of the path of the connection: the socket of this address sends its
+    /// batches.
+    local: SocketAddr,
     /// The connection has work for the driver: a datagram, a call, or more events.
     dirty: bool,
     /// The handles that the application holds: the connection and the halves of its streams.
@@ -320,12 +328,46 @@ struct Slot {
     entry: Option<Box<(Place, Conn)>>,
 }
 
-/// The bytes `start..end` of the output of the driver, which go as datagrams of `addresses`.
+/// The bytes `start..end` of the output region of a socket, which go as datagrams of `addresses`.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     start: usize,
     end: usize,
     addresses: Addresses,
+}
+
+/// One socket of an endpoint, with the output region of its batches.
+struct Port<S: Socket> {
+    socket: S,
+    out: Vec<u8>,
+    /// The batch in `out` that waits for the socket.
+    pending: Option<Pending>,
+    _output: Permit,
+}
+
+impl<S: Socket> Port<S> {
+    /// The port of `socket`, with its output region, charged to `budget` with `bytes` more.
+    fn new(socket: S, budget: &Budget, bytes: u64) -> Result<Self, Error> {
+        let output = budget
+            .reserve(BATCH_BYTES_MAX as u64 + Budget::ALLOCATION_BYTES + bytes)
+            .map_err(|_| NO_ROOM)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(BATCH_BYTES_MAX).map_err(|_| NO_ROOM)?;
+        out.resize(BATCH_BYTES_MAX, 0);
+        Ok(Self {
+            socket,
+            out,
+            pending: None,
+            _output: output,
+        })
+    }
+}
+
+/// Whether a socket of the address `socket` sends from `local`: its address, or with a wildcard
+/// address, an address of its family with its port.
+fn covers(socket: SocketAddr, local: SocketAddr) -> bool {
+    local == socket
+        || (socket.ip().is_unspecified() && socket.is_ipv4() == local.is_ipv4() && local.port() == socket.port())
 }
 
 /// The state that the driver of one socket and the handles of its connections share.
@@ -351,8 +393,13 @@ pub struct State<S: Socket> {
     stopping: Wakers,
     /// The bytes of the connection IDs of this end, which the short headers carry.
     cid_bytes: Option<usize>,
-    /// The local address of the socket.
-    local: SocketAddr,
+    /// The local address of each socket, the first one first.
+    locals: Vec<SocketAddr>,
+    /// The sockets that a server added, which wait for the driver.
+    joining: Vec<Port<S>>,
+    /// The budget of the pools: it pays for the output region of each socket, and for the address
+    /// tokens of a client.
+    budget: Budget,
     /// The connection that sends first in the next turn.
     next: usize,
     _slots: Option<Permit>,
@@ -432,6 +479,7 @@ impl Conn {
             peer_close: None,
             last: None,
             deadline: None,
+            local: connection.path().local,
             dirty: true,
             holders: 0,
             queued: false,
@@ -636,9 +684,14 @@ impl Conn {
 }
 
 impl<S: Socket> State<S> {
-    fn new(end: End, local: SocketAddr) -> Result<Self, Error> {
+    fn new(end: End, local: SocketAddr, budget: Budget) -> Result<Self, Error> {
+        let mut locals = Vec::new();
+        locals.try_reserve_exact(SOCKETS_MAX).map_err(|_| NO_ROOM)?;
+        locals.push(local);
         let mut state = Self {
-            local,
+            locals,
+            joining: Vec::new(),
+            budget,
             end,
             slots: Vec::new(),
             by_slot: Vec::new(),
@@ -760,13 +813,14 @@ impl<S: Socket> State<S> {
                 conn.watchers.wake(wakes);
             }
             conn.peer_close = conn.peer_close.or_else(|| connection.peer_close());
+            conn.local = connection.path().local;
             if matches!(turn.progress, Progress::Terminal(_)) {
                 conn.last = Some((connection.traffic(), connection.recovery()));
             }
             (evented, turn, established, connection.take_address_token())
         })?;
         if let (Some(token), End::Client(tokens)) = (token, &mut self.end) {
-            tokens.keep(token);
+            tokens.keep(token, &self.budget);
         }
         if established && matches!(self.end, End::Server(_)) {
             self.accepts.push_back(key);
@@ -940,9 +994,17 @@ impl<S: Socket> State<S> {
         by_peer
     }
 
-    /// Drives the connections that have work or a deadline, from the one after the last that
-    /// sent, and builds the next batch of one of them into `out`.
-    fn transmit(&mut self, udp: &Udp, out: &mut [u8], now: Instant, wakes: &mut Vec<Waker>) -> Option<Pending> {
+    /// Drives the connections of the socket `port` that have work or a deadline, from the one
+    /// after the last that sent, and builds the next batch of one of them into `out`. The batch
+    /// can be for the path of another socket: a probe of a new path.
+    fn transmit(
+        &mut self,
+        port: usize,
+        udp: &Udp,
+        out: &mut [u8],
+        now: Instant,
+        wakes: &mut Vec<Waker>,
+    ) -> Option<Pending> {
         let count = self.slots.len();
         for offset in 0..count {
             let index = (self.next + offset) % count;
@@ -951,7 +1013,7 @@ impl<S: Socket> State<S> {
                 continue;
             };
             let due = conn.deadline.is_some_and(|at| at.as_nanos() <= now.as_nanos());
-            if conn.terminal || !(conn.dirty || due) {
+            if conn.terminal || !(conn.dirty || due) || self.port(conn.local) != port {
                 continue;
             }
             let key = Key {
@@ -989,21 +1051,32 @@ impl<S: Socket> State<S> {
         None
     }
 
-    /// The earliest deadline of a connection.
-    fn deadline(&self) -> Option<Instant> {
+    /// The connections whose socket has no batch that waits: the socket of each port in `free`
+    /// can take a batch. A connection of a socket that waits goes on when the socket can write.
+    fn sending<'a>(&'a self, free: &'a [bool]) -> impl Iterator<Item = &'a Conn> {
         self.slots
             .iter()
-            .filter_map(|slot| slot.entry.as_ref()?.1.deadline)
+            .filter_map(|slot| Some(&slot.entry.as_deref()?.1))
+            .filter(|conn| free.get(self.port(conn.local)).copied().unwrap_or(false))
+    }
+
+    /// The earliest deadline of a connection whose socket is in `free`.
+    fn deadline(&self, free: &[bool]) -> Option<Instant> {
+        self.sending(free)
+            .filter_map(|conn| conn.deadline)
             .min_by_key(|at| at.as_nanos())
     }
 
-    /// Whether a connection has work now.
-    fn dirty(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.entry
-                .as_deref()
-                .is_some_and(|(_, conn)| conn.dirty && !conn.terminal)
-        })
+    /// Whether a connection whose socket is in `free` has work now.
+    fn dirty(&self, free: &[bool]) -> bool {
+        self.sending(free).any(|conn| conn.dirty && !conn.terminal)
+    }
+
+    /// The socket of the local address `local`: the socket of that address, or else one of a
+    /// wildcard address of its family and port, or else the first one.
+    fn port(&self, local: SocketAddr) -> usize {
+        let at = |rule: fn(SocketAddr, SocketAddr) -> bool| self.locals.iter().position(|&socket| rule(socket, local));
+        at(|socket, local| socket == local).or_else(|| at(covers)).unwrap_or(0)
     }
 
     /// Whether each connection reached its terminal outcome.
@@ -1030,31 +1103,38 @@ impl<S: Socket> State<S> {
     }
 }
 
-/// The driver of one socket: it moves the datagrams of each connection of its endpoint. A
-/// binding runs [`run`](Self::run) in one task of its own.
+/// A region that a socket of the driver received, with what the socket said.
+struct Arrived {
+    port: usize,
+    region: Backing,
+    received: Received,
+}
+
+/// The driver of the sockets of one endpoint: it moves the datagrams of each connection of the
+/// endpoint. A binding runs [`run`](Self::run) in one task of its own.
 pub struct Driver<S: Socket> {
     shared: S::Shared<State<S>>,
-    socket: S,
+    /// The sockets, in the order of the addresses of the state.
+    ports: Vec<Port<S>>,
     pools: Pools,
     slot: SlotWait,
     /// A receive region that waits for the next receive.
     region: Option<WriteLoan<Backing>>,
-    out: Vec<u8>,
     reply: [u8; REPLY_BYTES],
-    pending: Option<Pending>,
-    _output: Permit,
+    /// The socket that receives first in the next turn.
+    next: usize,
 }
 
 impl<S: Socket> core::fmt::Debug for Driver<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Driver")
-            .field("pending", &self.pending)
+            .field("sockets", &self.ports.len())
             .finish_non_exhaustive()
     }
 }
 
 impl<S: Socket> Driver<S> {
-    /// Moves the datagrams of the endpoint until its close drained each connection, or until the
+    /// Moves the datagrams of the endpoint until its close drained each connection, or until a
     /// socket fails. Gives the outcome: `Ok` after the close, or the error of the socket.
     ///
     /// Drop the future to stop the endpoint at once: each connection ends with no close frame.
@@ -1069,10 +1149,10 @@ impl<S: Socket> Driver<S> {
         for _ in 0..super::TURNS_PER_POLL {
             let now = S::now();
             let mut moved = false;
-            if let Some(pending) = self.pending
-                && self.flush(cx, pending).is_ready()
-            {
-                moved = true;
+            for port in 0..self.ports.len() {
+                if self.ports[port].pending.is_some() && self.flush(cx, port).is_ready() {
+                    moved = true;
+                }
             }
             let arrived = match self.receive(cx) {
                 Poll::Ready(Ok(arrived)) => {
@@ -1082,38 +1162,57 @@ impl<S: Socket> Driver<S> {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => None,
             };
-            let (shared, socket, out, reply, pending) = (
-                &self.shared,
-                &mut self.socket,
-                &mut self.out,
-                &mut self.reply,
-                &mut self.pending,
-            );
+            let (shared, ports, reply) = (&self.shared, &mut self.ports, &mut self.reply);
             let (deadline, answer, done) = waking(|wakes| {
                 S::with(shared, |state| {
                     if let Some(rebound) = state.rebind.take() {
-                        *socket = rebound;
-                        *pending = None;
+                        ports[0].socket = rebound;
+                        ports[0].pending = None;
                         moved = true;
                     }
-                    let answer =
-                        arrived.and_then(|(region, received)| state.arrive(region, received, reply, now, wakes));
+                    if !state.joining.is_empty() {
+                        // The room of the ports holds `SOCKETS_MAX`, the limit of the addresses.
+                        ports.append(&mut state.joining);
+                        moved = true;
+                    }
+                    let answer = arrived.and_then(|Arrived { port, region, received }| {
+                        Some((port, state.arrive(region, received, reply, now, wakes)?))
+                    });
                     state.driver = Some(cx.waker().clone());
-                    if pending.is_none()
-                        && let Some(next) = state.transmit(socket.udp(), out, now, wakes)
-                    {
-                        *pending = Some(next);
+                    for port in 0..ports.len() {
+                        if ports[port].pending.is_some() {
+                            continue;
+                        }
+                        let Port { socket, out, .. } = &mut ports[port];
+                        let Some(next) = state.transmit(port, socket.udp(), out, now, wakes) else {
+                            continue;
+                        };
                         moved = true;
+                        let to = state.port(next.addresses.local);
+                        if to == port {
+                            ports[port].pending = Some(next);
+                        } else if ports[to].pending.is_none() {
+                            // The batch leaves from the socket of its path, with its region.
+                            let [from, into] = ports.get_disjoint_mut([port, to]).expect("two ports");
+                            core::mem::swap(&mut from.out, &mut into.out);
+                            into.pending = Some(next);
+                        }
+                        // Else the socket of its path has a batch that waits: QUIC counts the
+                        // datagrams of this one as lost, as of a send that a socket refuses.
                     }
-                    // While a batch waits for the socket, the connections wait with their work.
-                    let sending = pending.is_none();
-                    moved |= sending && state.dirty();
+                    // While a batch waits for a socket, the connections of that socket wait with
+                    // their work.
+                    let mut free = [false; SOCKETS_MAX];
+                    for (port, free) in ports.iter().zip(&mut free) {
+                        *free = port.pending.is_none();
+                    }
+                    moved |= state.dirty(&free);
                     let done = state.closing.is_some() && state.drained();
-                    (state.deadline().filter(|_| sending), answer, done)
+                    (state.deadline(&free), answer, done)
                 })
             });
-            if let Some((len, path)) = answer {
-                self.answer(cx, len, path);
+            if let Some((port, (len, path))) = answer {
+                self.answer(cx, port, len, path);
             }
             if done {
                 return Poll::Ready(Ok(()));
@@ -1131,36 +1230,43 @@ impl<S: Socket> Driver<S> {
         Poll::Pending
     }
 
-    /// Sends the datagrams of `pending`. A send that the socket refuses drops the rest of the
-    /// batch: QUIC counts its datagrams as lost.
-    fn flush(&mut self, cx: &mut Context<'_>, pending: Pending) -> Poll<()> {
-        let bytes = &self.out[pending.start..pending.end];
-        let mut addresses = pending.addresses;
-        addresses.segment = addresses.segment.filter(|segment| segment.get() < bytes.len());
-        let Ok(mut batch) = Batch::new(bytes, addresses) else {
-            self.pending = None;
+    /// Sends the datagrams of the batch that waits for the socket `port`. A send that the socket
+    /// refuses drops the rest of the batch: QUIC counts its datagrams as lost.
+    fn flush(&mut self, cx: &mut Context<'_>, port: usize) -> Poll<()> {
+        let Port {
+            socket, out, pending, ..
+        } = &mut self.ports[port];
+        let Some(waiting) = *pending else {
             return Poll::Ready(());
         };
-        let sent = self.socket.poll_send(cx, &mut batch);
+        let bytes = &out[waiting.start..waiting.end];
+        let mut addresses = waiting.addresses;
+        addresses.segment = addresses.segment.filter(|segment| segment.get() < bytes.len());
+        let Ok(mut batch) = Batch::new(bytes, addresses) else {
+            *pending = None;
+            return Poll::Ready(());
+        };
+        let sent = socket.poll_send(cx, &mut batch);
         let left = batch.remaining().len();
         match sent {
             Poll::Ready(Ok(_)) if left > 0 => {
-                self.pending = Some(Pending {
-                    start: pending.end - left,
-                    ..pending
+                *pending = Some(Pending {
+                    start: waiting.end - left,
+                    ..waiting
                 });
                 Poll::Ready(())
             }
             Poll::Ready(_) => {
-                self.pending = None;
+                *pending = None;
                 Poll::Ready(())
             }
             Poll::Pending => Poll::Pending,
         }
     }
 
-    /// Sends a stateless reply of the listener one time, when the socket can take it now.
-    fn answer(&mut self, cx: &mut Context<'_>, len: usize, path: Path) {
+    /// Sends a stateless reply of the listener from the socket `port` one time, when the socket
+    /// can take it now.
+    fn answer(&mut self, cx: &mut Context<'_>, port: usize, len: usize, path: Path) {
         let addresses = Addresses {
             local: path.local,
             peer: path.peer,
@@ -1168,13 +1274,13 @@ impl<S: Socket> Driver<S> {
             segment: None,
         };
         if let Ok(mut batch) = Batch::new(&self.reply[..len], addresses) {
-            let _sent = self.socket.poll_send(cx, &mut batch);
+            let _sent = self.ports[port].socket.poll_send(cx, &mut batch);
         }
     }
 
-    /// Receives one region of the socket: gives it with what the socket said, or `None` after a
-    /// receive that the socket truncated or that a peer refused.
-    fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<(Backing, Received)>, Error>> {
+    /// Receives one region of a socket, from the socket after the last one that received: gives
+    /// the region, or `None` after a receive that the socket truncated or that a peer refused.
+    fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Arrived>, Error>> {
         if self.region.is_none() {
             loop {
                 match self.pools.pump(&mut self.slot, |pool| pool.acquire())? {
@@ -1192,10 +1298,25 @@ impl<S: Socket> Driver<S> {
             }
         }
         let region = self.region.as_mut().expect("the driver has a region");
-        match ready!(self.socket.poll_recv(cx, region)) {
+        let count = self.ports.len();
+        let Some((port, received)) = (0..count).find_map(|offset| {
+            let port = (self.next + offset) % count;
+            match self.ports[port].socket.poll_recv(cx, region) {
+                Poll::Ready(received) => Some((port, received)),
+                Poll::Pending => None,
+            }
+        }) else {
+            return Poll::Pending;
+        };
+        self.next = port + 1;
+        match received {
             Ok(Arrival::Received(received)) => {
                 let region = self.region.take().expect("the driver has a region");
-                Poll::Ready(Ok(Some((region.into_inner(), received))))
+                Poll::Ready(Ok(Some(Arrived {
+                    port,
+                    region: region.into_inner(),
+                    received,
+                })))
             }
             Ok(Arrival::Truncated) => Poll::Ready(Ok(None)),
             // An ICMP message of a peer refuses one receive on some systems.
@@ -1209,7 +1330,7 @@ impl<S: Socket> Driver<S> {
             }
             Err(_) => Poll::Ready(Err(Error::new(
                 Kind::Uncertain,
-                "the UDP socket of the QUIC endpoint failed",
+                "a UDP socket of the QUIC endpoint failed",
             ))),
         }
     }
@@ -1220,8 +1341,8 @@ fn locked<S: Socket, R>(shared: &S::Shared<State<S>>, f: impl FnOnce(&mut State<
     waking(|wakes| S::with(shared, |state| f(state, wakes)))
 }
 
-/// The endpoint of one UDP socket: a QUIC server, which accepts connections, or a client, which
-/// starts them. Clones share the endpoint.
+/// The endpoint of UDP sockets: a QUIC server, which accepts connections, or a client, which
+/// starts them. A client has one socket, and a server has one or more. Clones share the endpoint.
 ///
 /// [`client`](Self::client) and [`server`](Self::server) give the endpoint with its [`Driver`].
 /// Run the driver in one task of the runtime, and join that task after [`close`](Self::close).
@@ -1257,7 +1378,6 @@ impl<S: Socket> Endpoint<S> {
         let tokens = Tokens {
             tokens: Vec::new(),
             names_max: TOKEN_NAMES_DEFAULT,
-            budget: pools.budget().clone(),
             _room: None,
         };
         Self::start(socket, End::Client(tokens), pools, None)
@@ -1266,6 +1386,7 @@ impl<S: Socket> Endpoint<S> {
     /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`,
     /// and its driver. [`accept`](Self::accept) gives each connection after its handshake. The
     /// listener charges the state that the endpoint keeps for each connection.
+    /// [`add_socket`](Self::add_socket) gives the endpoint more sockets.
     ///
     /// Refuses with [`Kind::Overload`] when the budget of the listener or the allocator refuses.
     pub fn server(socket: S, listener: quic::Endpoint, pools: Pools) -> Result<(Self, Driver<S>), Error> {
@@ -1274,26 +1395,25 @@ impl<S: Socket> Endpoint<S> {
     }
 
     fn start(socket: S, end: End, pools: Pools, http: Option<http3::Settings>) -> Result<(Self, Driver<S>), Error> {
-        let mut state = State::new(end, socket.udp().local_addr())?;
+        let budget = pools.budget().clone();
+        let local = socket.udp().local_addr();
+        // The room of the ports of the driver and of the addresses of the state.
+        let room = SOCKETS_MAX * (size_of::<Port<S>>() + size_of::<SocketAddr>());
+        let first = Port::new(socket, &budget, room as u64 + 2 * Budget::ALLOCATION_BYTES)?;
+        let mut ports = Vec::new();
+        ports.try_reserve_exact(SOCKETS_MAX).map_err(|_| NO_ROOM)?;
+        ports.push(first);
+        let mut state = State::new(end, local, budget)?;
         state.http = http;
-        let output = pools
-            .budget()
-            .reserve(BATCH_BYTES_MAX as u64 + Budget::ALLOCATION_BYTES)
-            .map_err(|_| NO_ROOM)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(BATCH_BYTES_MAX).map_err(|_| NO_ROOM)?;
-        out.resize(BATCH_BYTES_MAX, 0);
         let shared = S::share(state);
         let driver = Driver {
             shared: shared.clone(),
-            socket,
+            ports,
             pools,
             slot: SlotWait::default(),
             region: None,
-            out,
             reply: [0; REPLY_BYTES],
-            pending: None,
-            _output: output,
+            next: 0,
         };
         Ok((Self { shared }, driver))
     }
@@ -1425,6 +1545,41 @@ impl<S: Socket> Endpoint<S> {
         })
     }
 
+    /// Adds `socket` to a server endpoint. The driver receives on it too, and gives each of its
+    /// datagrams to the listener with the local address of the socket. Each batch of a path with
+    /// that local address leaves from this socket. So one endpoint serves IPv4 and IPv6, and the
+    /// port of a preferred address that [`quic::Endpoint::prefer`] gives. An endpoint has at most 8
+    /// sockets, each with an output region of 64 KiB that the budget of the pools pays for.
+    ///
+    /// Refuses with [`Kind::Misuse`] on a client endpoint, at 8 sockets, and for the address of a
+    /// socket of the endpoint. Refuses with [`Kind::Overload`] when the budget or the allocator
+    /// refuses the output region, and with [`Kind::Cancelled`] after the close of the endpoint.
+    pub fn add_socket(&self, socket: S) -> Result<(), Error> {
+        let local = socket.udp().local_addr();
+        locked::<S, _>(&self.shared, |state, wakes| {
+            if !matches!(state.end, End::Server(_)) {
+                return Err(NOT_SERVER);
+            }
+            if state.closing.is_some() || state.stopped.is_some() {
+                return Err(CLOSED);
+            }
+            if state.locals.len() >= SOCKETS_MAX {
+                return Err(SOCKETS);
+            }
+            if state.locals.contains(&local) {
+                return Err(SAME_ADDRESS);
+            }
+            // The output region, and the place of the socket while it waits for the driver.
+            let bytes = size_of::<Port<S>>() as u64 + Budget::ALLOCATION_BYTES;
+            let port = Port::new(socket, &state.budget, bytes)?;
+            state.joining.try_reserve(1).map_err(|_| NO_ROOM)?;
+            state.joining.push(port);
+            state.locals.push(local);
+            state.wake_driver(wakes);
+            Ok(())
+        })
+    }
+
     /// Moves a client endpoint to `socket`: each connection moves to the local address of the
     /// socket and validates the new path, and the old socket drops. A connection that has no
     /// spare connection ID of its server, or whose handshake is not confirmed, cannot move. Then
@@ -1470,7 +1625,7 @@ impl<S: Socket> Endpoint<S> {
                     "a connection that can move moves"
                 );
             }
-            state.local = local;
+            state.locals[0] = local;
             state.rebind = Some(socket);
             state.wake_driver(wakes);
             Ok(())
@@ -1507,9 +1662,10 @@ impl<S: Socket> Endpoint<S> {
         Ok(())
     }
 
-    /// The local address of the socket of the endpoint.
+    /// The local address of the first socket of the endpoint: the one of
+    /// [`client`](Self::client) or [`server`](Self::server).
     pub fn local_addr(&self) -> SocketAddr {
-        S::with(&self.shared, |state| state.local)
+        S::with(&self.shared, |state| state.locals[0])
     }
 }
 
@@ -1526,10 +1682,9 @@ impl<S: Socket> State<S> {
         })
     }
 
-    /// Whether `local` is an address of the socket: its address, or with a socket of a wildcard
-    /// address, an address with its port.
+    /// Whether a socket of the endpoint sends from `local`.
     fn serves(&self, local: SocketAddr) -> bool {
-        local == self.local || (self.local.ip().is_unspecified() && local.port() == self.local.port())
+        self.locals.iter().any(|&socket| covers(socket, local))
     }
 }
 

@@ -15,7 +15,7 @@ mod support;
 
 use core::alloc::Layout;
 use core::future::{join, poll_fn};
-use core::net::SocketAddr;
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::RangeInclusive;
 use core::pin::Pin;
@@ -118,11 +118,20 @@ fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerConfig) {
     (client, server)
 }
 
+/// A listener whose connections have `limits`.
+fn listener(config: &ServerConfig, limits: Limits) -> quic::Endpoint {
+    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
+    quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), limits, &budget()).unwrap()
+}
+
 /// A server endpoint on loopback, whose connections have `limits`.
 fn server(config: &ServerConfig, limits: Limits) -> Endpoint {
-    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
-    let listener = quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), limits, &budget()).unwrap();
-    Endpoint::server(UdpSocket::bind("127.0.0.1:0").unwrap(), listener, pools()).unwrap()
+    Endpoint::server(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        listener(config, limits),
+        pools(),
+    )
+    .unwrap()
 }
 
 /// A client endpoint on loopback.
@@ -499,6 +508,59 @@ fn a_client_whose_budget_has_no_room_keeps_no_token_and_still_connects() {
         let (_, again) = repeat(&client, &server, &config, NAME).await;
         assert!(again > 0, "a token that the budget refused is not kept");
         close_each(&[&client, &server, &rotated]).await;
+    });
+}
+
+#[test]
+fn one_server_endpoint_on_an_ipv4_and_an_ipv6_socket_serves_a_client_of_each_family() {
+    on_each_runtime(|| async {
+        let (config, server_config) = configs();
+        let server = server(&server_config, Limits::DEFAULT);
+        let ipv6 = UdpSocket::bind("[::1]:0").unwrap();
+        let ipv6_address = ipv6.local_addr().unwrap();
+        server.add_socket(ipv6).unwrap();
+        for (local, address) in [("127.0.0.1:0", server.local_addr()), ("[::1]:0", ipv6_address)] {
+            let client = Endpoint::client(UdpSocket::bind(local).unwrap(), pools()).unwrap();
+            let (at_client, at_server) = connect(&client, &server, address, &config, Limits::DEFAULT).await;
+            echo(&at_client, &at_server, b"ping", 4).await;
+            assert_eq!(at_server.path().unwrap().local, address);
+            drop((at_client, at_server));
+            client.close(0).await.unwrap();
+        }
+        server.close(0).await.unwrap();
+    });
+}
+
+#[test]
+fn a_client_moves_to_a_preferred_address_on_a_second_socket_and_the_server_sends_from_it() {
+    on_each_runtime(|| async {
+        let (config, server_config) = configs();
+        let (first, second) = (
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+        );
+        let preferred = SocketAddrV4::new(Ipv4Addr::LOCALHOST, second.local_addr().unwrap().port());
+        let mut listener = listener(&server_config, Limits::DEFAULT);
+        listener.prefer(Some(preferred), None).unwrap();
+        let server = Endpoint::server(first, listener, pools()).unwrap();
+        server.add_socket(second).unwrap();
+        let client = client();
+        let (at_client, at_server) = connect(&client, &server, server.local_addr(), &config, Limits::DEFAULT).await;
+        // The client validates the preferred address and moves there. The server then validates
+        // the path from that address, which only a datagram from its socket can do.
+        let preferred = SocketAddr::V4(preferred);
+        tokio::time::timeout(PATIENCE, async {
+            while at_server.path().unwrap().local != preferred {
+                echo(&at_client, &at_server, b"ping", 4).await;
+            }
+        })
+        .await
+        .expect("the server moves to its preferred address");
+        assert_eq!(at_client.path().unwrap().peer, preferred);
+        echo(&at_client, &at_server, b"get", 64 * 1024).await;
+        drop((at_client, at_server));
+        let (client, server) = join!(client.close(0), server.close(0)).await;
+        assert_eq!((client, server), (Ok(()), Ok(())));
     });
 }
 

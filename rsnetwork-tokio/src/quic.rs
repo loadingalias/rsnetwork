@@ -51,8 +51,8 @@ impl Drop for Task {
     }
 }
 
-/// The endpoint of one UDP socket: a QUIC server or client, with its driver task. Clones share
-/// the endpoint.
+/// The endpoint of UDP sockets: a QUIC server or client, with its driver task. A client has one
+/// socket, and a server has one or more. Clones share the endpoint.
 ///
 /// When the last clone drops before [`close`](Self::close), the driver task stops at once: each
 /// connection ends with no close frame, and its peer finds out at its idle timeout.
@@ -154,6 +154,16 @@ impl Endpoint {
     /// HTTP/3 limits of `settings`, as [`bind::Endpoint::connect_http3`] does.
     pub async fn connect_http3(&self, connection: quic::Connection, settings: Settings) -> Result<Http3Client, Error> {
         self.inner.connect_http3(connection, settings).await
+    }
+
+    /// Adds `socket`, a bound UDP socket, to a server endpoint, as [`bind::Endpoint::add_socket`]
+    /// does: its driver task receives on it, and sends from it each batch of a path with its
+    /// address. One endpoint then serves IPv4 and IPv6, or the port of a preferred address.
+    ///
+    /// Refuses with the error of the socket when it cannot set its options or register with the
+    /// runtime, and as `add_socket` does.
+    pub fn add_socket(&self, socket: UdpSocket) -> Result<(), Error> {
+        self.inner.add_socket(Udp::new(socket).map_err(socket_error)?)
     }
 
     /// Keeps the latest address token of at most `names_max` server names, as

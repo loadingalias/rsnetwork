@@ -2,7 +2,7 @@
 
 The raw QUIC API carries a protocol other than HTTP over one QUIC connection: streams in each
 direction, unreliable datagrams, a close with a code of your protocol, and the evidence of the
-handshake. For HTTP, see [HTTP/3](http3.md). On Tokio, an `Endpoint` owns one UDP socket and one task that drives each of its
+handshake. For HTTP, see [HTTP/3](http3.md). On Tokio, an `Endpoint` owns its UDP sockets and one task that drives each of its
 connections. Each other type is a handle that your tasks share.
 
 rsnetwork is in development and has no release. The API has run evidence on macOS aarch64 and on
@@ -67,6 +67,25 @@ async fn serve(socket: UdpSocket, config: &ServerConfig, pools: Pools, budget: &
 `accept` refuses with `Kind::Cancelled` after the close of the endpoint, so the loop ends then.
 A server endpoint on a wildcard address, for example `0.0.0.0:4433`, replies from the address at
 which each datagram arrived.
+
+### Serve on more sockets
+
+`endpoint.add_socket(socket)` gives a server endpoint one more bound socket, up to 8 in total. The
+driver task receives on each socket. Each connection sends from the socket of the local address of
+its path. `local_addr()` gives the address of the first socket. Use more sockets for two cases:
+
+- **IPv4 and IPv6.** Give one endpoint a socket of each family, for example `127.0.0.1:4433` and
+  `[::1]:4433`. A client of each family connects to the address of its family.
+- **A preferred address on another port.** Call `listener.prefer(Some(address), None)` before
+  `Endpoint::server`, and add a socket bound to `address`. A client validates the preferred
+  address and moves there (RFC 9000, section 9.6). The server sends from that socket after it
+  validates the path from it.
+
+Each socket has an output region of 64 KiB, which the budget of the `Pools` pays for. So a socket
+that waits to send stops no other socket. `add_socket` refuses with `Kind::Misuse` on a client
+endpoint, at 8 sockets, and for the address of a socket of the endpoint. It refuses with
+`Kind::Overload` when the budget has no room for the output region, and with `Kind::Cancelled`
+after the close of the endpoint.
 
 ## Connect a client
 
