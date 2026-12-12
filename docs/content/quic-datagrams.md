@@ -6,22 +6,24 @@ receives with coalescing (GSO and GRO). It carries the ECN mark and the local ad
 datagram, reports a truncated receive, and sets the don't-fragment option for path MTU discovery.
 
 rsnetwork is in development and has no release. To run streams and datagrams of a protocol over
-QUIC on Tokio, with no loop of your own, see [run a protocol over QUIC](quic.md).
+QUIC on Tokio or rsasync, with no loop of your own, see [run a protocol over QUIC](quic.md).
 
 | Host | Type | Feature |
 | --- | --- | --- |
 | Caller-driven: your loop and your poller | `rsnetwork::host::udp::Udp` | `udp`, off by default |
 | Tokio | `rsnetwork_tokio::udp::Udp` | on in `rsnetwork-tokio` |
+| rsasync, local workers or movable pool | `rsnetwork_rsasync::quic::Socket<S>` | on in `rsnetwork-rsasync` |
 
 The QUIC calls of `host::udp`, `transmit` and `Received::packets`, also need the `tls` feature,
 which is on by default. Without it, the socket sends and receives plain datagrams: build each
 `Batch` from its bytes and a `drive::Endpoint`, the source, destination, mark, and segment size of
 its datagrams.
 
-Both run the same datagram code, the driver-free datagram I/O of the runtime family
-(`rssocket::udp`), and neither starts a task or a thread. They have run evidence on Linux x86_64,
-with GSO and GRO, and on macOS aarch64. They also build for Linux on aarch64, with no run evidence
-there yet.
+The caller-driven and the Tokio socket run the same datagram code, the driver-free datagram I/O of
+the runtime family (`rssocket::udp`), and neither starts a task or a thread. They have run
+evidence on Linux x86_64, with GSO and GRO, and on macOS aarch64. They also build for Linux on
+aarch64, with no run evidence there yet. The rsasync socket sends and receives through the driver
+of its worker, which reads and writes the same packet metadata: see [on rsasync](#on-rsasync).
 
 ## Open the socket
 
@@ -115,7 +117,9 @@ address, and its peer. A server gives this path to `Endpoint::route` to find the
 
 ## The report
 
-`udp.report()`, or `udp.path().report()` on Tokio, counts what the socket did:
+`udp.report()`, `udp.path().report()` on Tokio, or `socket.report()` on rsasync counts what the
+socket did. Each count comes from the result of the kernel, so a segmented send and a coalesced
+receive show that the offload ran:
 
 | Field | Count |
 | --- | --- |
@@ -129,6 +133,25 @@ address, and its peer. A server gives this path to `Endpoint::route` to find the
 
 On macOS, each datagram goes alone and arrives alone: macOS has no segmentation offload.
 
+## On rsasync
+
+`rsnetwork_rsasync::quic::Socket<S>` is the socket of a QUIC endpoint on rsasync, with
+`rsasync::local::UdpSocket` or `rsasync::movable::UdpSocket` as `S`. Its endpoint drives it: see
+[run QUIC on rsasync](quic.md#run-quic-on-rsasync). It has no send and receive calls of its own.
+
+- `Socket::bind(address, options).await` binds it, with the packet metadata, don't-fragment, and on
+  Linux GRO added to your `rsasync::driver::UdpOptions`. To send datagrams above 9,216 bytes on
+  macOS, set `send_buffer` in the options.
+- Each receive goes into a region of the pools of the endpoint, which the kernel writes and the
+  transport opens in place, with no copy. The receive keeps its region while it waits.
+- Each batch goes in one operation from the output region of the endpoint: one segmented datagram
+  on Linux, and on macOS one datagram for each segment. The send holds the region until the kernel
+  ends with it. This costs one small allocation, the count of the holders of the region, for each
+  batch of up to 64 KiB, and no copy.
+
+The rsasync socket has run evidence on macOS aarch64 with kqueue, in each mode. Linux has no run
+evidence yet.
+
 ## On your own event loop
 
 `host::udp::Udp` has the same calls with no `.await`. `send` and `recv` give `WouldBlock` when the
@@ -138,7 +161,8 @@ and call again. For a send, call again with the same batch. See
 
 ## Check the path
 
-`tests/quic_udp.rs` and `rsnetwork-tokio/tests/quic_udp.rs` check the datagram path of each host:
+`tests/quic_udp.rs`, `rsnetwork-tokio/tests/quic_udp.rs`, and `rsnetwork-rsasync/tests/quic_udp_local.rs`
+and `quic_udp_movable.rs` check the datagram path of each host:
 a wildcard server that replies from each destination, the zone of a link-local destination on
 macOS, a truncated receive, a segmented batch with its marks and boundaries, a refused large
 datagram on macOS, and a bulk transfer that uses GSO and GRO on Linux. They also run each QUIC
@@ -146,5 +170,5 @@ path test and conformance cell through the sockets: see
 [the QUIC conformance suite](quic-conformance.md#use-the-suite-in-a-binding).
 
 ```sh
-cargo xtask test -E 'binary(quic_udp)'
+cargo xtask test -E 'binary(quic_udp) | binary(quic_udp_local) | binary(quic_udp_movable)'
 ```

@@ -23,9 +23,12 @@ mod streams;
 /// The datagrams of each pair go through the UDP sockets of the caller-driven host.
 type Net = datagram_suite::Sockets<Udp>;
 
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
 use datagram_suite::{PATIENCE, Socket};
-use rsnetwork::buffer::WriteLoan;
-use rsnetwork::host::udp::{Arrival, Batch, Udp};
+use rsnetwork::bind::quic::Outgoing;
+use rsnetwork::buffer::{Backing, WriteLoan};
+use rsnetwork::host::udp::{Arrival, Report, Udp};
 use std::{io, net::UdpSocket, time::Instant};
 
 fn ready<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -39,17 +42,30 @@ fn ready<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 impl Socket for Udp {
-    fn open(socket: UdpSocket) -> Self {
-        Self::new(socket).unwrap()
+    fn open(address: SocketAddr, send_buffer: Option<u32>) -> Self {
+        let socket = socket2::Socket::from(UdpSocket::bind(address).unwrap());
+        if let Some(bytes) = send_buffer {
+            socket.set_send_buffer_size(bytes as usize).unwrap();
+        }
+        Self::new(socket.into()).unwrap()
     }
-    fn path(&self) -> &Udp {
-        self
+    fn local_addr(&self) -> SocketAddr {
+        Udp::local_addr(self)
     }
-    fn send(&mut self, batch: &mut Batch<'_>) -> io::Result<usize> {
-        ready(|| self.send(batch))
+    fn segments(&self) -> NonZeroUsize {
+        Udp::segments(self)
     }
-    fn recv(&mut self, region: &mut WriteLoan<Vec<u8>>) -> io::Result<Arrival> {
-        ready(|| self.recv(region))
+    fn report(&self) -> Report {
+        Udp::report(self)
+    }
+    fn send(&mut self, out: &mut Outgoing) -> io::Result<usize> {
+        ready(|| out.send_with(|batch| self.send(batch)))
+    }
+    fn recv(&mut self, region: &mut Option<Backing>) -> io::Result<Arrival> {
+        let mut loan = WriteLoan::new(region.take().unwrap());
+        let received = ready(|| self.recv(&mut loan));
+        *region = Some(loan.into_inner());
+        received
     }
 }
 

@@ -1,0 +1,571 @@
+//! The cases of the raw QUIC API (N313) through the public calls of a binding only: endpoints on
+//! UDP sockets of loopback, and connections between them. The root of a test binary implements
+//! [`Binding`] for its binding, and runs each case on each runtime of the binding. A case uses the
+//! calls of `rsnetwork::bind::quic`, which each binding gives.
+
+use core::future::join;
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+use core::ops::{Deref, RangeInclusive};
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+use std::io;
+use std::net::UdpSocket;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use rsnetwork::bind::quic::{Connection, Endpoint, Outgoing, RecvStream, Socket};
+use rsnetwork::body::{Collect, Outcome};
+use rsnetwork::buffer::{Lease, WriteLoan};
+use rsnetwork::drive::{Ecn, Endpoint as Addresses, Error, Kind};
+use rsnetwork::host::udp::{Arrival, Udp};
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::time::Instant;
+use rsnetwork::tls::{
+    self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
+    ServerOptions,
+};
+
+use crate::support::{At, CA, SERVER, budget};
+
+/// The application protocol of the cases.
+pub(crate) const ALPN: &[u8] = b"echo";
+
+/// The server name of the certificates of the server.
+pub(crate) const NAME: &str = "server.test";
+
+/// The certificates of a server: the root that its client trusts, the leaf with its key, and the
+/// certificates that the server sends after the leaf.
+pub(crate) type Chain = (&'static [u8], (&'static [u8], &'static [u8]), &'static [&'static [u8]]);
+
+/// The ECDSA P-256 chain of the TLS fixtures.
+pub(crate) const CLASSICAL: Chain = (CA, SERVER, &[]);
+
+/// What a case needs of a binding: its endpoints on loopback, their close, and its time.
+pub(crate) trait Binding {
+    type Socket: Socket;
+    /// An endpoint of the binding, with the calls of the endpoint of the core.
+    type Endpoint: Deref<Target = Endpoint<Self::Socket>>;
+
+    /// A server endpoint with `listener` on a UDP socket of `127.0.0.1`.
+    async fn server(listener: quic::Endpoint) -> Self::Endpoint;
+    /// A client endpoint on a UDP socket of `127.0.0.1`.
+    async fn client() -> Self::Endpoint;
+    /// Moves `client` to a new UDP socket of `127.0.0.1`. Gives its address, or the refusal of
+    /// the move.
+    async fn rebind(client: &Self::Endpoint) -> Result<SocketAddr, Error>;
+    /// Closes `endpoint` with the code 0, and joins its driver.
+    async fn close(endpoint: &Self::Endpoint) -> Result<(), Error>;
+    async fn sleep(duration: Duration);
+    /// The output of `future`, which must come before the patience of the support.
+    async fn within<F: Future>(future: F) -> F::Output;
+    /// The time now, on the clock of the connections of the binding.
+    fn now() -> Instant;
+}
+
+pub(crate) fn configs() -> (ClientConfig, ServerConfig) {
+    configs_for(CLASSICAL)
+}
+
+pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerConfig) {
+    let client = ClientConfig::new(ClientOptions {
+        roots: &[CertificateDer::from(root.to_vec())],
+        identity: None,
+        protocols: &[ALPN],
+        resumption: Resumption::Off,
+        budget: &budget(),
+        clock: Arc::new(At),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
+    .unwrap();
+    let server = ServerConfig::new(ServerOptions {
+        identity: Identity {
+            chain: [leaf.0]
+                .iter()
+                .chain(rest)
+                .map(|certificate| CertificateDer::from(certificate.to_vec()))
+                .collect(),
+            key: PrivateKeyDer::try_from(leaf.1.to_vec()).unwrap(),
+        },
+        client_roots: None,
+        protocols: &[ALPN],
+        resumption: Resumption::Off,
+        budget: &budget(),
+        clock: Arc::new(At),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
+    .unwrap();
+    (client, server)
+}
+
+/// A listener whose connections have `limits`.
+pub(crate) fn listener(config: &ServerConfig, limits: Limits) -> quic::Endpoint {
+    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
+    quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), limits, &budget()).unwrap()
+}
+
+/// Connects `client` to the server at `address`, which `server` accepts, with the client limits
+/// `limits`. Gives the connection at the client and at the server.
+pub(crate) async fn connect<B: Binding>(
+    client: &B::Endpoint,
+    server: &B::Endpoint,
+    address: SocketAddr,
+    config: &ClientConfig,
+    limits: Limits,
+) -> (Connection<B::Socket>, Connection<B::Socket>) {
+    let path = client.path(address).unwrap();
+    let core = quic::Connection::client(config, NAME, path, limits, &budget(), B::now()).unwrap();
+    let (at_client, at_server) = B::within(join!(client.connect(core), server.accept())).await;
+    (at_client.unwrap(), at_server.unwrap())
+}
+
+/// The two endpoints, and one connection between them.
+pub(crate) struct Ends<B: Binding> {
+    pub(crate) server: B::Endpoint,
+    pub(crate) client: B::Endpoint,
+    pub(crate) at_client: Connection<B::Socket>,
+    pub(crate) at_server: Connection<B::Socket>,
+}
+
+/// The ends of one connection with the limits `client_limits` and `server_limits`.
+pub(crate) async fn ends<B: Binding>(client_limits: Limits, server_limits: Limits) -> Ends<B> {
+    let (client_config, server_config) = configs();
+    let server = B::server(listener(&server_config, server_limits)).await;
+    let client = B::client().await;
+    let (at_client, at_server) =
+        connect::<B>(&client, &server, server.local_addr(), &client_config, client_limits).await;
+    Ends {
+        server,
+        client,
+        at_client,
+        at_server,
+    }
+}
+
+impl<B: Binding> Ends<B> {
+    /// Closes both endpoints, and joins their drivers.
+    pub(crate) async fn close(self) {
+        drop((self.at_client, self.at_server));
+        let closed = join!(B::close(&self.client), B::close(&self.server)).await;
+        assert_eq!(closed, (Ok(()), Ok(())));
+    }
+}
+
+/// Collects the rest of `stream` into a region of `max` bytes.
+pub(crate) async fn collect<B: Binding>(stream: &mut RecvStream<B::Socket>, max: usize) -> (Vec<u8>, Collect) {
+    let mut region = WriteLoan::new(Vec::with_capacity(max));
+    let collected = B::within(stream.collect(&mut region)).await.unwrap();
+    (region.into_inner(), collected)
+}
+
+/// Sends `bytes` on a new bidirectional stream of `from`, accepts it on `to`, echoes `reply`
+/// bytes back, and checks both complete streams.
+pub(crate) async fn echo<B: Binding>(
+    from: &Connection<B::Socket>,
+    to: &Connection<B::Socket>,
+    bytes: &[u8],
+    reply: usize,
+) {
+    let (mut send, mut recv) = from.open_bi().await.unwrap();
+    send.write(&Lease::from(bytes.to_vec())).await.unwrap();
+    send.finish().await.unwrap();
+    let (mut answer, mut request) = B::within(to.accept_bi()).await.unwrap();
+    let (received, collected) = collect::<B>(&mut request, bytes.len()).await;
+    assert!(matches!(collected, Collect::Complete(None)), "{collected:?}");
+    assert_eq!(received, bytes);
+    let replied: Vec<u8> = (0..reply).map(|at| u8::try_from(at % 251).unwrap()).collect();
+    answer.write(&Lease::from(replied.clone())).await.unwrap();
+    answer.finish().await.unwrap();
+    let (received, collected) = collect::<B>(&mut recv, reply).await;
+    assert!(matches!(collected, Collect::Complete(None)), "{collected:?}");
+    assert_eq!(received, replied);
+}
+
+/// The source connection ID and the token of each client Initial packet that a relay saw.
+pub(crate) type Initials = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+/// The source connection ID and the token of a client Initial packet of version 1 at the start of
+/// `datagram` (RFC 9000, section 17.2.2), or `None` for another packet.
+fn initial(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (&first, rest) = datagram.split_first()?;
+    // The long header form and the type Initial.
+    if first & 0xb0 != 0x80 {
+        return None;
+    }
+    let rest = rest.strip_prefix(&[0, 0, 0, 1])?;
+    let (&dcid, rest) = rest.split_first()?;
+    let (&scid, rest) = rest.get(usize::from(dcid)..)?.split_first()?;
+    let (scid, rest) = rest.split_at_checked(usize::from(scid))?;
+    // The token length is a variable-length integer (RFC 9000, section 16).
+    let (length, rest) = rest.split_at_checked(1 << (rest.first()? >> 6))?;
+    let length = length.iter().fold(0, |value, &byte| value << 8 | u64::from(byte)) & (u64::MAX >> 2);
+    let token = rest.get(..usize::try_from(length).ok()?)?;
+    Some((scid.to_vec(), token.to_vec()))
+}
+
+/// What a relay does to the datagrams that it moves.
+#[derive(Clone, Debug)]
+pub(crate) struct Faults {
+    /// The datagrams of the client that the relay drops, counted from 1.
+    pub(crate) lost: RangeInclusive<usize>,
+    /// The datagram of the server that the relay drops, counted from 1, or 0 for none.
+    pub(crate) drop: usize,
+    /// The relay marks each ECN-capable datagram of the server from this one on with CE.
+    pub(crate) mark: usize,
+    /// The relay puts each client Initial here.
+    pub(crate) initials: Option<Initials>,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            lost: usize::MAX..=usize::MAX,
+            drop: 0,
+            mark: usize::MAX,
+            initials: None,
+        }
+    }
+}
+
+/// A relay between a client and a server, on a thread of its own with a caller-driven socket, so
+/// it runs beside each runtime. It stops at its drop.
+pub(crate) struct Relay {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Relay {
+    /// A relay to the server at `server`, which applies `faults`.
+    pub(crate) fn start(server: SocketAddr, faults: Faults) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || relay(Udp::new(socket).unwrap(), server, &faults, &stopped));
+        Self {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The address of the relay, which a client connects to.
+    pub(crate) const fn address(&self) -> SocketAddr {
+        self.address
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ended = thread.join();
+        }
+    }
+}
+
+fn relay(mut udp: Udp, server: SocketAddr, faults: &Faults, stop: &AtomicBool) {
+    let local = udp.local_addr();
+    let (mut client, mut up, mut down) = (None, 0, 0);
+    while !stop.load(Ordering::Relaxed) {
+        let mut region = WriteLoan::new(Vec::with_capacity(64 * 1024));
+        let received = match udp.recv(&mut region) {
+            Ok(Arrival::Received(received)) => received,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_micros(100));
+                continue;
+            }
+            _ => continue,
+        };
+        let from = received.endpoint.peer;
+        let (to, ecn) = if from == server {
+            down += 1;
+            if down == faults.drop {
+                continue;
+            }
+            let ecn = received.endpoint.ecn;
+            let marked = down >= faults.mark && matches!(ecn, Ecn::Ect0 | Ecn::Ect1);
+            (client, if marked { Ecn::Ce } else { ecn })
+        } else {
+            client = Some(from);
+            up += 1;
+            if let Some(initials) = &faults.initials {
+                let size = received.endpoint.segment.map_or(usize::MAX, NonZeroUsize::get);
+                let seen = region.filled().chunks(size).filter_map(initial);
+                initials.lock().unwrap().extend(seen);
+            }
+            if faults.lost.contains(&up) {
+                continue;
+            }
+            (Some(server), received.endpoint.ecn)
+        };
+        let Some(to) = to else { continue };
+        let addresses = Addresses {
+            local,
+            peer: to,
+            ecn,
+            segment: received.endpoint.segment,
+        };
+        let mut out = Outgoing::new(region.into_inner(), addresses).unwrap();
+        while !out.is_empty() && !stop.load(Ordering::Relaxed) {
+            match out.send_with(|batch| udp.send(batch)) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                sent => {
+                    sent.unwrap();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn streams_open_and_accept_in_each_direction_and_each_end_of_a_stream_is_distinct<B: Binding>() {
+    let ends = ends::<B>(Limits::DEFAULT, Limits::DEFAULT).await;
+    // A complete request and reply on a bidirectional stream of each end.
+    echo::<B>(&ends.at_client, &ends.at_server, b"ping", 5).await;
+    echo::<B>(&ends.at_server, &ends.at_client, b"pong", 7).await;
+    // A complete unidirectional stream.
+    let mut send = ends.at_client.open_uni().await.unwrap();
+    send.write(&Lease::from(b"one way".to_vec())).await.unwrap();
+    send.finish().await.unwrap();
+    let mut recv = ends.at_server.accept_uni().await.unwrap();
+    let (received, collected) = collect::<B>(&mut recv, 64).await;
+    assert!(matches!(collected, Collect::Complete(None)) && received == b"one way");
+
+    // A reset with a code: the peer reads the reset and its code, never a complete stream.
+    let (mut send, _recv) = ends.at_client.open_bi().await.unwrap();
+    send.write(&Lease::from(b"part".to_vec())).await.unwrap();
+    send.reset(7).unwrap();
+    let (_answer, mut request) = ends.at_server.accept_bi().await.unwrap();
+    let (_, collected) = collect::<B>(&mut request, 64).await;
+    assert!(
+        matches!(collected, Collect::Interrupted(Outcome::Reset(Some(7)))),
+        "{collected:?}"
+    );
+
+    // A send half that drops before its end resets with the code 0, so the cut is no end.
+    let mut send = ends.at_client.open_uni().await.unwrap();
+    send.write(&Lease::from(b"cut".to_vec())).await.unwrap();
+    drop(send);
+    let mut recv = ends.at_server.accept_uni().await.unwrap();
+    let (_, collected) = collect::<B>(&mut recv, 64).await;
+    assert!(
+        matches!(collected, Collect::Interrupted(Outcome::Reset(Some(0)))),
+        "{collected:?}"
+    );
+
+    // A stop with a code: the next writes refuse, and the writer reads the code.
+    let (mut send, _recv) = ends.at_client.open_bi().await.unwrap();
+    send.write(&Lease::from(b"x".to_vec())).await.unwrap();
+    let (_answer, mut request) = ends.at_server.accept_bi().await.unwrap();
+    request.stop(9).unwrap();
+    let refused = B::within(async {
+        loop {
+            if let Err(error) = send.write(&Lease::from(b"y".to_vec())).await {
+                return error;
+            }
+            B::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!((refused.kind(), send.stopped()), (Kind::Cancelled, Some(9)));
+    ends.close().await;
+}
+
+pub(crate) async fn unreliable_datagrams_go_each_way_when_both_ends_take_them_and_else_refuse<B: Binding>() {
+    let limits = Limits {
+        unreliable_bytes_max: Some(64 * 1024),
+        ..Limits::DEFAULT
+    };
+    let ends = ends::<B>(limits, limits).await;
+    ends.at_client.send_datagram(&Lease::from(b"up".to_vec())).unwrap();
+    let up = B::within(ends.at_server.read_datagram()).await.unwrap();
+    ends.at_server.send_datagram(&Lease::from(b"down".to_vec())).unwrap();
+    let down = B::within(ends.at_client.read_datagram()).await.unwrap();
+    assert_eq!((up.as_ref(), down.as_ref()), (&b"up"[..], &b"down"[..]));
+    ends.close().await;
+
+    // With no unreliable datagrams at the server, the client cannot send one.
+    let ends = self::ends::<B>(limits, Limits::DEFAULT).await;
+    let refused = ends.at_client.send_datagram(&Lease::from(b"up".to_vec())).unwrap_err();
+    assert_eq!(refused.kind(), Kind::Unsupported);
+    ends.close().await;
+}
+
+pub(crate) async fn a_close_with_a_code_reaches_the_peer_and_each_later_call_refuses<B: Binding>() {
+    let ends = ends::<B>(Limits::DEFAULT, Limits::DEFAULT).await;
+    ends.at_client.close(42).unwrap();
+    let closed = B::within(ends.at_server.closed()).await;
+    assert_eq!(closed, Ok(()));
+    assert_eq!(ends.at_server.peer_close(), Some(PeerClose::Application(42)));
+    // The end that closed has no close of its peer, and each of its calls refuses.
+    let closed = B::within(ends.at_client.closed()).await;
+    assert_eq!((closed, ends.at_client.peer_close()), (Ok(()), None));
+    ends.at_client.open_bi().await.unwrap_err();
+    ends.at_server.accept_bi().await.unwrap_err();
+    ends.close().await;
+}
+
+pub(crate) async fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_of_the_server<
+    B: Binding,
+>() {
+    let ends = ends::<B>(Limits::DEFAULT, Limits::DEFAULT).await;
+    let evidence = |negotiated: Option<tls::Negotiated<'_>>| {
+        let negotiated = negotiated.unwrap();
+        (
+            negotiated.group,
+            negotiated.protocol.map(<[u8]>::to_vec),
+            negotiated.peer.map(|peer| peer.authentication),
+        )
+    };
+    let at_client = ends.at_client.negotiated(evidence).unwrap();
+    let at_server = ends.at_server.negotiated(evidence).unwrap();
+    assert_eq!(
+        at_client,
+        (
+            tls::Group::X25519_MLKEM768,
+            Some(ALPN.to_vec()),
+            Some(tls::Authentication::EcdsaP256)
+        )
+    );
+    // The client gave no certificate.
+    assert_eq!(at_server, (tls::Group::X25519_MLKEM768, Some(ALPN.to_vec()), None));
+    // Both ends derive the same keying material.
+    let (mut up, mut down) = ([0; 32], [0; 32]);
+    ends.at_client.export(b"test", b"context", &mut up).unwrap();
+    ends.at_server.export(b"test", b"context", &mut down).unwrap();
+    assert_eq!(up, down);
+    ends.close().await;
+}
+
+pub(crate) async fn statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path<B: Binding>() {
+    let (client_config, server_config) = configs();
+    let server = B::server(listener(&server_config, Limits::DEFAULT)).await;
+    let relay = Relay::start(
+        server.local_addr(),
+        Faults {
+            drop: 20,
+            mark: 30,
+            ..Faults::default()
+        },
+    );
+    let client = B::client().await;
+    let (at_client, at_server) = connect::<B>(&client, &server, relay.address(), &client_config, Limits::DEFAULT).await;
+    let before = at_server.traffic().unwrap();
+    // The server sends 512 KiB: the relay drops one datagram, and marks the later ones.
+    echo::<B>(&at_client, &at_server, b"get", 512 * 1024).await;
+    let (traffic, recovery) = (at_server.traffic().unwrap(), at_server.recovery().unwrap());
+    assert!(traffic.sent_bytes >= before.sent_bytes + 512 * 1024, "{traffic:?}");
+    assert!(traffic.received_datagrams > before.received_datagrams, "{traffic:?}");
+    assert!(recovery.packets_lost >= 1, "{recovery:?}");
+    assert!(recovery.ecn_counts.ce >= 1, "{recovery:?}");
+    assert!(recovery.smoothed_rtt.is_some(), "{recovery:?}");
+    assert!(at_client.traffic().unwrap().received_bytes >= 512 * 1024);
+    drop(relay);
+    let ends = Ends::<B> {
+        server,
+        client,
+        at_client,
+        at_server,
+    };
+    ends.close().await;
+}
+
+pub(crate) async fn a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout<B: Binding>() {
+    let idle = Limits {
+        idle_timeout: Some(Duration::from_millis(300)),
+        ..Limits::DEFAULT
+    };
+    let (client_config, server_config) = configs();
+    let server = B::server(listener(&server_config, idle)).await;
+    let client = B::client().await;
+    let address = server.local_addr();
+    let (kept, kept_at_server) = connect::<B>(&client, &server, address, &client_config, idle).await;
+    let (idle_one, idle_at_server) = connect::<B>(&client, &server, address, &client_config, idle).await;
+    kept.keep_alive(Some(Duration::from_millis(100))).unwrap();
+    B::sleep(Duration::from_millis(1200)).await;
+    // With no keep-alive, the idle timeout ends the connection.
+    let ended = B::within(idle_one.closed()).await;
+    assert_eq!(ended.map_err(|error| error.kind()), Err(Kind::Deadline));
+    // With it, the connection is still open, and carries a stream.
+    echo::<B>(&kept, &kept_at_server, b"still here", 3).await;
+    drop((kept, kept_at_server, idle_one, idle_at_server));
+    assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
+}
+
+pub(crate) async fn a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connection_goes_on_after_its_path_validation<
+    B: Binding,
+>() {
+    let ends = ends::<B>(Limits::DEFAULT, Limits::DEFAULT).await;
+    echo::<B>(&ends.at_client, &ends.at_server, b"before", 3).await;
+    let moved = B::rebind(&ends.client).await.unwrap();
+    assert_eq!(ends.client.local_addr(), moved);
+    // The reply is many times the bytes of the request: the server sends it only after it
+    // validated the new address (RFC 9000, section 8).
+    echo::<B>(&ends.at_client, &ends.at_server, b"after", 256 * 1024).await;
+    assert_eq!(ends.at_client.path().unwrap().local, moved);
+    assert_eq!(ends.at_server.path().unwrap().peer, moved);
+    ends.close().await;
+}
+
+pub(crate) async fn a_rebind_with_no_spare_connection_id_refuses_and_changes_nothing_until_one_arrives<B: Binding>() {
+    // With the smallest limit, the client has one spare ID of the server.
+    let two_ids = Limits {
+        connection_ids_max: 2,
+        ..Limits::DEFAULT
+    };
+    let ends = ends::<B>(two_ids, Limits::DEFAULT).await;
+    echo::<B>(&ends.at_client, &ends.at_server, b"before", 3).await;
+    let first = B::rebind(&ends.client).await.unwrap();
+    // The ID of the path that the client left waits for the validation of the new path.
+    let refused = B::rebind(&ends.client).await.unwrap_err();
+    assert_eq!(refused.kind(), Kind::Overload);
+    assert_eq!(ends.client.local_addr(), first);
+    // After the validation, the client retires that ID, and the server gives a new one.
+    B::within(ends.at_client.spare_id()).await.unwrap();
+    let second = B::rebind(&ends.client).await.unwrap();
+    echo::<B>(&ends.at_client, &ends.at_server, b"after", 3).await;
+    assert_eq!(ends.at_server.path().unwrap().peer, second);
+    ends.close().await;
+}
+
+/// The cases of this module, one test each, which run `$run` with each case of the binding `$binding`.
+macro_rules! cases {
+    ($binding:ty, $run:path) => {
+        #[test]
+        fn streams_open_and_accept_in_each_direction_and_each_end_of_a_stream_is_distinct() {
+            $run(quic_api::streams_open_and_accept_in_each_direction_and_each_end_of_a_stream_is_distinct::<$binding>);
+        }
+        #[test]
+        fn unreliable_datagrams_go_each_way_when_both_ends_take_them_and_else_refuse() {
+            $run(quic_api::unreliable_datagrams_go_each_way_when_both_ends_take_them_and_else_refuse::<$binding>);
+        }
+        #[test]
+        fn a_close_with_a_code_reaches_the_peer_and_each_later_call_refuses() {
+            $run(quic_api::a_close_with_a_code_reaches_the_peer_and_each_later_call_refuses::<$binding>);
+        }
+        #[test]
+        fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_of_the_server() {
+            $run(quic_api::the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_of_the_server::<$binding>);
+        }
+        #[test]
+        fn statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path() {
+            $run(quic_api::statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path::<$binding>);
+        }
+        #[test]
+        fn a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout() {
+            $run(quic_api::a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout::<$binding>);
+        }
+        #[test]
+        fn a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connection_goes_on_after_its_path_validation() {
+            $run(quic_api::a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connection_goes_on_after_its_path_validation::<$binding>);
+        }
+        #[test]
+        fn a_rebind_with_no_spare_connection_id_refuses_and_changes_nothing_until_one_arrives() {
+            $run(quic_api::a_rebind_with_no_spare_connection_id_refuses_and_changes_nothing_until_one_arrives::<$binding>);
+        }
+    };
+}
+pub(crate) use cases;

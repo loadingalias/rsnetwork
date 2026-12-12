@@ -418,7 +418,7 @@ fn arm(deadline: Deadline) -> Result<Timer, Error> {
 }
 
 /// The error of an operation that the driver refused for `reason`.
-fn refusal(reason: Reason) -> Error {
+pub(crate) fn refusal(reason: Reason) -> Error {
     match reason {
         Reason::Operations | Reason::Queue | Reason::Budget | Reason::Allocation => Error::new(
             Kind::Overload,

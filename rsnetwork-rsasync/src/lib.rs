@@ -41,15 +41,22 @@ pub mod client;
 mod hand;
 pub mod local;
 pub mod movable;
+// QUIC on the targets of the datagram path of the core.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+pub mod quic;
 pub mod server;
 mod socket;
 mod tcp;
 pub mod tls;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+mod udp;
 
 pub use blocking::Blocking;
 pub use clock::Clock;
 pub use socket::Socket;
 pub use tcp::Tcp;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+pub use udp::Udp;
 
 mod clock {
     use core::time::Duration;

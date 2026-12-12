@@ -181,7 +181,7 @@ impl Server {
 }
 
 /// The error of the spawn of the accept task, refused for `reason`.
-fn spawn_refusal(reason: Reason) -> Error {
+pub(crate) fn spawn_refusal(reason: Reason) -> Error {
     match reason {
         Reason::NoSlot | Reason::Budget(_) | Reason::Allocation => Error::new(
             Kind::Overload,

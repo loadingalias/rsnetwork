@@ -22,34 +22,51 @@ mod streams;
 /// The datagrams of each pair go through the UDP sockets of the Tokio binding.
 type Net = datagram_suite::Sockets<Tokio>;
 
+use core::future::poll_fn;
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
 use datagram_suite::{PATIENCE, Socket};
-use rsnetwork::buffer::WriteLoan;
-use rsnetwork::host::udp::{self, Arrival, Batch};
+use rsnetwork::bind::quic::{Outgoing, Socket as _};
+use rsnetwork::buffer::Backing;
+use rsnetwork::host::udp::{Arrival, Report};
 use rsnetwork_tokio::udp::Udp;
 use std::{io, net::UdpSocket};
 use tokio::runtime::{Builder, Runtime};
 
+/// A socket of the binding, with the calls that its QUIC driver makes.
 struct Tokio {
     socket: Udp,
     runtime: Runtime,
 }
 
 impl Socket for Tokio {
-    fn open(socket: UdpSocket) -> Self {
+    fn open(address: SocketAddr, send_buffer: Option<u32>) -> Self {
+        let socket = socket2::Socket::from(UdpSocket::bind(address).unwrap());
+        if let Some(bytes) = send_buffer {
+            socket.set_send_buffer_size(bytes as usize).unwrap();
+        }
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        let socket = runtime.block_on(async { Udp::new(socket).unwrap() });
+        let socket = runtime.block_on(async { Udp::new(socket.into()).unwrap() });
         Self { socket, runtime }
     }
-    fn path(&self) -> &udp::Udp {
-        self.socket.path()
+    fn local_addr(&self) -> SocketAddr {
+        self.socket.local_addr()
     }
-    fn send(&mut self, batch: &mut Batch<'_>) -> io::Result<usize> {
-        self.runtime
-            .block_on(async { tokio::time::timeout(PATIENCE, self.socket.send(batch)).await? })
+    fn segments(&self) -> NonZeroUsize {
+        self.socket.segments()
     }
-    fn recv(&mut self, region: &mut WriteLoan<Vec<u8>>) -> io::Result<Arrival> {
+    fn report(&self) -> Report {
+        self.socket.path().report()
+    }
+    fn send(&mut self, out: &mut Outgoing) -> io::Result<usize> {
+        let send = poll_fn(|cx| self.socket.poll_send(cx, out));
         self.runtime
-            .block_on(async { tokio::time::timeout(PATIENCE, self.socket.recv(region)).await? })
+            .block_on(async { tokio::time::timeout(PATIENCE, send).await? })
+    }
+    fn recv(&mut self, region: &mut Option<Backing>) -> io::Result<Arrival> {
+        let receive = poll_fn(|cx| self.socket.poll_recv(cx, region));
+        self.runtime
+            .block_on(async { tokio::time::timeout(PATIENCE, receive).await? })
     }
 }
 

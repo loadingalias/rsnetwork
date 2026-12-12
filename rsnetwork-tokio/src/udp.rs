@@ -1,12 +1,15 @@
 //! QUIC datagrams on the application's Tokio runtime.
 
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::sync::{Arc, Mutex};
 use std::{io, net::UdpSocket};
 
-use rsnetwork::bind::quic::Socket;
+use rsnetwork::bind::quic::{Outgoing, Socket};
 use rsnetwork::buffer::{Backing, BufferMut, WriteLoan};
+use rsnetwork::drive::Error;
 use rsnetwork::host::udp;
 pub use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received, Report};
 use rsnetwork::time::{Deadline, Instant};
@@ -69,30 +72,39 @@ impl Socket for Udp {
         crate::with(shared, f)
     }
 
-    fn udp(&self) -> &udp::Udp {
-        self.socket.get_ref()
+    fn local_addr(&self) -> SocketAddr {
+        self.socket.get_ref().local_addr()
     }
 
-    fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut WriteLoan<Backing>) -> Poll<io::Result<Arrival>> {
+    fn segments(&self) -> NonZeroUsize {
+        self.socket.get_ref().segments()
+    }
+
+    /// Receives in the call, so the region stays in `region` while the socket waits.
+    fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut Option<Backing>) -> Poll<io::Result<Arrival>> {
         loop {
             let mut ready = ready!(self.socket.poll_read_ready_mut(cx))?;
-            if let Ok(received) = ready.try_io(|socket| socket.get_mut().recv(region)) {
+            let mut loan = WriteLoan::new(region.take().ok_or(io::ErrorKind::InvalidInput)?);
+            let received = ready.try_io(|socket| socket.get_mut().recv(&mut loan));
+            *region = Some(loan.into_inner());
+            if let Ok(received) = received {
                 return Poll::Ready(received);
             }
         }
     }
 
-    fn poll_send(&mut self, cx: &mut Context<'_>, batch: &mut Batch<'_>) -> Poll<io::Result<usize>> {
+    /// Sends in the call, so the region stays in `out`.
+    fn poll_send(&mut self, cx: &mut Context<'_>, out: &mut Outgoing) -> Poll<io::Result<usize>> {
         loop {
             let mut ready = ready!(self.socket.poll_write_ready_mut(cx))?;
-            if let Ok(sent) = ready.try_io(|socket| socket.get_mut().send(batch)) {
+            if let Ok(sent) = ready.try_io(|socket| out.send_with(|batch| socket.get_mut().send(batch))) {
                 return Poll::Ready(sent);
             }
         }
     }
 
-    fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Option<Sleep>>) -> bool {
-        Clock.expired(cx, deadline, timer)
+    fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Option<Sleep>>) -> Result<bool, Error> {
+        Ok(Clock.expired(cx, deadline, timer))
     }
 
     fn proceed(cx: &mut Context<'_>) -> Poll<()> {

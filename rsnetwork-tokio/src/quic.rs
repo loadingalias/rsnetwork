@@ -52,7 +52,8 @@ impl Drop for Task {
 }
 
 /// The endpoint of UDP sockets: a QUIC server or client, with its driver task. A client has one
-/// socket, and a server has one or more. Clones share the endpoint.
+/// socket, and a server has one or more. Clones share the endpoint. It derefs to
+/// [`bind::Endpoint`], whose calls give the handles of the core with no Tokio traits.
 ///
 /// When the last clone drops before [`close`](Self::close), the driver task stops at once: each
 /// connection ends with no close frame, and its peer finds out at its idle timeout.
@@ -60,6 +61,14 @@ impl Drop for Task {
 pub struct Endpoint {
     inner: bind::Endpoint<Udp>,
     task: Arc<Task>,
+}
+
+impl Deref for Endpoint {
+    type Target = bind::Endpoint<Udp>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Endpoint {
@@ -109,25 +118,12 @@ impl Endpoint {
         })
     }
 
-    /// The path from the socket of the endpoint to `peer`: give it to
-    /// [`quic::Connection::client`]. On a socket of a wildcard address, the local address is the
-    /// one that the host selects for `peer`, with the port of the socket.
+    /// The path from the socket of the endpoint to `peer`, as [`bind::Endpoint::path`] gives it:
+    /// give it to [`quic::Connection::client`].
     ///
     /// Refuses with the error of the host when it has no route to `peer`.
     pub fn path(&self, peer: SocketAddr) -> io::Result<Path> {
-        let local = self.inner.local_addr();
-        if !local.ip().is_unspecified() {
-            return Ok(Path { local, peer });
-        }
-        // A connected socket shows the address that the host selects, and sends nothing.
-        let unspecified = SocketAddr::new(local.ip(), 0);
-        let probe = UdpSocket::bind(unspecified)?;
-        probe.connect(peer)?;
-        let mut local = SocketAddr::new(probe.local_addr()?.ip(), local.port());
-        if let (SocketAddr::V6(local), SocketAddr::V6(probe)) = (&mut local, probe.local_addr()?) {
-            local.set_scope_id(probe.scope_id());
-        }
-        Ok(Path { local, peer })
+        self.inner.path(peer)
     }
 
     /// Starts `connection`, a client connection of the core made with [`Clock`](crate::Clock) on

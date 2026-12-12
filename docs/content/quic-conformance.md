@@ -105,8 +105,13 @@ names it:
 | `quic_path::Memory` | `quic_streams`, `quic_conformance`, `h3_connection` | Arrives in a region of its own, with no socket |
 | `datagram_suite::Sockets<Udp>` | `quic_udp` of `rsnetwork` | Goes through the sockets of the caller-driven host (`host::udp`) |
 | `datagram_suite::Sockets<Tokio>` | `quic_udp` of `rsnetwork-tokio` | Goes through the sockets of the Tokio binding |
+| `datagram_suite::Sockets<Rsasync<local::UdpSocket>>` | `quic_udp_local` of `rsnetwork-rsasync` | Goes through the sockets of the local mode of the rsasync binding |
+| `datagram_suite::Sockets<Rsasync<movable::UdpSocket>>` | `quic_udp_movable` of `rsnetwork-rsasync` | Goes through the sockets of the movable mode of the rsasync binding |
 
-A binary with sockets includes the path, the tests, and the cells, and names its `Net`:
+A binary with sockets includes the path, the tests, and the cells, and names its `Net`. It
+implements `datagram_suite::Socket` for the socket of its binding: `open`, `local_addr`,
+`segments`, `report`, and `send` and `recv` in the owned forms that the QUIC driver of the binding
+calls, an `Outgoing` and an `Option<Backing>`.
 
 ```rust
 #[path = "../../tests/datagram_suite/mod.rs"]
@@ -134,5 +139,5 @@ The sockets have a send buffer of 64 KiB, so macOS carries datagrams up to its l
 [move QUIC datagrams through a UDP socket](quic-datagrams.md) for the calls of each host.
 
 ```sh
-cargo xtask test -E 'binary(quic_udp)'
+cargo xtask test -E 'binary(quic_udp) | binary(quic_udp_local) | binary(quic_udp_movable)'
 ```

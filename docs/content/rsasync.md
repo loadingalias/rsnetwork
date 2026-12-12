@@ -13,6 +13,8 @@ also mount an `http`-typed handler or a Tower service.
 
 The stream that you give a connection selects its mode: an `rsasync::local::TcpStream` or an
 `rsasync::movable::TcpStream`. The sealed trait `rsnetwork_rsasync::Tcp` names these two types.
+The raw QUIC API runs in both modes too, on the UDP sockets of rsasync: see
+[run QUIC on rsasync](quic.md#run-quic-on-rsasync).
 
 rsnetwork is in development and has no release. `rsnetwork-rsasync` is a package of the rsnetwork
 repository. It has items only on Linux and macOS, on x86_64 and aarch64. Both modes have run

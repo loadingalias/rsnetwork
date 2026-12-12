@@ -38,7 +38,7 @@ use rsnetwork::drive::Kind;
 use rsnetwork::value::Target;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::server::Exchange;
-use support::{Count, PATIENCE, Transport, get, ok, within};
+use support::{Count, PATIENCE, Transport, get, leave, ok, within};
 
 /// The movable workers of the pipelined case: the calls of each connection run on several of them.
 const WORKERS: u32 = 4;
@@ -55,37 +55,6 @@ const WINDOW: usize = 8;
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: server.test\r\n\r\n";
 
 const RESPONSE: &[u8] = b"HTTP/1.1 200 \r\ncontent-length: 2\r\n\r\nok";
-
-/// A local task that blocks the worker that it runs on until the drop of this value.
-struct Blocked {
-    _release: mpsc::Sender<()>,
-}
-
-/// Moves the task to the other worker: it blocks this worker with a local task, and wakes the
-/// task from another thread, so the idle worker takes it. The worker stays blocked until the drop
-/// of the result.
-async fn leave() -> Blocked {
-    let from = thread::current().id();
-    let (release, blocked) = mpsc::channel::<()>();
-    let mut blocked = Some(blocked);
-    poll_fn(|cx| {
-        if thread::current().id() != from {
-            return Poll::Ready(());
-        }
-        if let Some(blocked) = blocked.take() {
-            let waker = cx.waker().clone();
-            let blocker = rsasync::task::spawn_local(async move {
-                thread::spawn(move || waker.wake());
-                // The drop of the sender ends the wait, with an error.
-                assert!(blocked.recv().is_err());
-            });
-            drop(blocker.unwrap());
-        }
-        Poll::Pending
-    })
-    .await;
-    Blocked { _release: release }
-}
 
 /// Polls `future` one time.
 async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {

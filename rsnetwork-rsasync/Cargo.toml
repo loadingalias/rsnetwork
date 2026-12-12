@@ -12,8 +12,8 @@ include = ["/src", "/README.md"]
 # The binding serves where the workers of rsasync run: on Linux and macOS, on x86_64 and aarch64
 # (N130). It is empty on each other target.
 [target.'cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-# The core, with TLS.
-rsnetwork = { path = "..", version = "0.1.0-alpha.1" }
+# The core, with TLS, and the datagram path of QUIC (`udp`).
+rsnetwork = { path = "..", version = "0.1.0-alpha.1", features = ["udp"] }
 # The local workers and the movable pool of rsasync, their TCP streams, timers, and blocking service.
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["movable"] }
 

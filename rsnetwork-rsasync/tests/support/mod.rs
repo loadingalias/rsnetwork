@@ -16,7 +16,8 @@ use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use rsasync::driver::TcpOptions;
 use rsasync::event::Event;
@@ -207,6 +208,37 @@ pub(crate) async fn within<F: Future>(future: F) -> F::Output {
         Poll::Pending
     })
     .await
+}
+
+/// A local task that blocks the worker that it runs on until the drop of this value.
+pub(crate) struct Blocked {
+    _release: mpsc::Sender<()>,
+}
+
+/// Moves the task to the other worker: it blocks this worker with a local task, and wakes the
+/// task from another thread, so the idle worker takes it. The worker stays blocked until the drop
+/// of the result.
+pub(crate) async fn leave() -> Blocked {
+    let from = thread::current().id();
+    let (release, blocked) = mpsc::channel::<()>();
+    let mut blocked = Some(blocked);
+    poll_fn(|cx| {
+        if thread::current().id() != from {
+            return Poll::Ready(());
+        }
+        if let Some(blocked) = blocked.take() {
+            let waker = cx.waker().clone();
+            let blocker = rsasync::task::spawn_local(async move {
+                thread::spawn(move || waker.wake());
+                // The drop of the sender ends the wait, with an error.
+                assert!(blocked.recv().is_err());
+            });
+            drop(blocker.unwrap());
+        }
+        Poll::Pending
+    })
+    .await;
+    Blocked { _release: release }
 }
 
 /// The output of `task`, which completes.

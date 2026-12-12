@@ -25,7 +25,13 @@ use crate::{
 /// its 20-byte header and the 8-byte UDP header. A segmented send of more fails.
 pub const BATCH_BYTES_MAX: usize = 65_507;
 
-/// The counts of successful socket operations. Each segment is one UDP datagram on the wire.
+/// The most segments of one segmented send: Linux accepts at most 64 in one `UDP_SEGMENT`
+/// operation.
+pub const SEGMENTS_MAX: NonZeroUsize = NonZeroUsize::new(64).expect("64 is positive");
+
+/// The counts of successful socket operations. Each segment is one UDP datagram on the wire. Each
+/// count comes from the result of the kernel, so a segmented send and a coalesced receive in it
+/// show that the offload ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// Datagrams sent in a kernel segmentation operation.
@@ -113,6 +119,75 @@ impl Received {
     }
 }
 
+impl Endpoint {
+    /// The send of `contents` on this endpoint, in the form of the calls of `rssocket`: to the
+    /// peer, from the local address when it is not a wildcard address, with the mark, and with no
+    /// segment size.
+    pub fn transmit<'a>(&self, contents: &'a [u8]) -> Transmit<'a> {
+        Transmit {
+            destination: Some(self.peer),
+            // The zone of a link-local source selects the interface.
+            source: (!self.local.ip().is_unspecified()).then(|| ScopedIp::from(self.local)),
+            contents,
+            segment_size: None,
+            ecn: match self.ecn {
+                Ecn::NotEct => None,
+                Ecn::Ect0 => Some(rssocket::udp::Ecn::Ect0),
+                Ecn::Ect1 => Some(rssocket::udp::Ecn::Ect1),
+                Ecn::Ce => Some(rssocket::udp::Ecn::Ce),
+            },
+        }
+    }
+}
+
+impl Report {
+    /// Counts `received`, one receive of a socket bound to `bound`, and gives its arrival: the
+    /// local address that the datagrams came to, the peer, the mark, and the segment size.
+    ///
+    /// Refuses with `InvalidData` a receive of a wildcard socket with no local destination: a
+    /// reply would leave from an address that the host selects.
+    pub fn arrival(&mut self, bound: SocketAddr, received: &rssocket::udp::Received) -> io::Result<Arrival> {
+        if received.truncated {
+            self.truncated_receives = self.truncated_receives.saturating_add(1);
+            return Ok(Arrival::Truncated);
+        }
+        // The zone of a link-local destination is the interface that took the datagram.
+        let local = match received.metadata.destination {
+            Some(destination) => destination.with_port(bound.port()),
+            None if bound.ip().is_unspecified() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the wildcard socket gave no local destination",
+                ));
+            }
+            None => bound,
+        };
+        let segment = received.metadata.segment_size.and_then(NonZeroUsize::new);
+        let count = segment.map_or(1, |n| received.len.div_ceil(n.get()));
+        if count > 1 {
+            self.coalesced_receives = self.coalesced_receives.saturating_add(1);
+            self.coalesced_datagrams = self.coalesced_datagrams.saturating_add(count as u64);
+        } else {
+            self.plain_receives = self.plain_receives.saturating_add(1);
+        }
+        let ecn = match received.metadata.ecn {
+            None => Ecn::NotEct,
+            Some(rssocket::udp::Ecn::Ect0) => Ecn::Ect0,
+            Some(rssocket::udp::Ecn::Ect1) => Ecn::Ect1,
+            Some(rssocket::udp::Ecn::Ce) => Ecn::Ce,
+        };
+        Ok(Arrival::Received(Received {
+            endpoint: Endpoint {
+                local,
+                peer: received.source,
+                ecn,
+                segment,
+            },
+            len: received.len,
+        }))
+    }
+}
+
 /// The outcome of one UDP receive.
 #[derive(Clone, Copy, Debug)]
 pub enum Arrival {
@@ -168,7 +243,7 @@ impl Udp {
     /// The segment limit for the next call to the engine.
     pub const fn segments(&self) -> NonZeroUsize {
         if cfg!(target_os = "linux") && !self.emulated {
-            NonZeroUsize::new(64).expect("64 is positive")
+            SEGMENTS_MAX
         } else {
             NonZeroUsize::MIN
         }
@@ -212,18 +287,15 @@ impl Udp {
         }
         let segment = batch.segment.get();
         let segmented = batch.bytes.len() > segment;
+        let endpoint = Endpoint {
+            local: batch.local,
+            peer: batch.peer,
+            ecn: batch.ecn,
+            segment: None,
+        };
         let mut message = Transmit {
             destination: self.peer.is_none().then_some(batch.peer),
-            // The zone of a link-local source selects the interface.
-            source: (!batch.local.ip().is_unspecified()).then(|| ScopedIp::from(batch.local)),
-            contents: batch.bytes,
-            segment_size: None,
-            ecn: match batch.ecn {
-                Ecn::NotEct => None,
-                Ecn::Ect0 => Some(rssocket::udp::Ecn::Ect0),
-                Ecn::Ect1 => Some(rssocket::udp::Ecn::Ect1),
-                Ecn::Ce => Some(rssocket::udp::Ecn::Ce),
-            },
+            ..endpoint.transmit(batch.bytes)
         };
         if segmented && self.segments().get() > 1 {
             let size = u16::try_from(segment).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -280,55 +352,19 @@ impl Udp {
     /// Receives once into the capacity of `region`, which needs no initialized byte. The loan
     /// records the bytes of a complete receive only. On `WouldBlock`, wait for read readiness.
     pub fn recv<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> io::Result<Arrival> {
-        let mut complete = Ok(None);
+        // `fill_with` calls its closure one time, which sets the outcome.
+        let mut outcome = Err(io::ErrorKind::WouldBlock.into());
         let _filled = region.fill_with(|spare| match rssocket::udp::recv(self.socket.as_fd(), spare) {
-            Ok((bytes, received)) if !received.truncated => {
-                complete = Ok(Some(received));
-                bytes
+            Ok((bytes, received)) => {
+                outcome = Ok(received);
+                if received.truncated { &mut [] } else { bytes }
             }
-            other => {
-                complete = other.map(|_| None);
+            Err(error) => {
+                outcome = Err(error);
                 &mut []
             }
         });
-        let Some(received) = complete? else {
-            self.report.truncated_receives = self.report.truncated_receives.saturating_add(1);
-            return Ok(Arrival::Truncated);
-        };
-        // The zone of a link-local destination is the interface that took the datagram.
-        let local = match received.metadata.destination {
-            Some(destination) => destination.with_port(self.local.port()),
-            None if self.local.ip().is_unspecified() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the wildcard socket gave no local destination",
-                ));
-            }
-            None => self.local,
-        };
-        let segment = received.metadata.segment_size.and_then(NonZeroUsize::new);
-        let count = segment.map_or(1, |n| received.len.div_ceil(n.get()));
-        if count > 1 {
-            self.report.coalesced_receives = self.report.coalesced_receives.saturating_add(1);
-            self.report.coalesced_datagrams = self.report.coalesced_datagrams.saturating_add(count as u64);
-        } else {
-            self.report.plain_receives = self.report.plain_receives.saturating_add(1);
-        }
-        let ecn = match received.metadata.ecn {
-            None => Ecn::NotEct,
-            Some(rssocket::udp::Ecn::Ect0) => Ecn::Ect0,
-            Some(rssocket::udp::Ecn::Ect1) => Ecn::Ect1,
-            Some(rssocket::udp::Ecn::Ce) => Ecn::Ce,
-        };
-        Ok(Arrival::Received(Received {
-            endpoint: Endpoint {
-                local,
-                peer: received.source,
-                ecn,
-                segment,
-            },
-            len: received.len,
-        }))
+        self.report.arrival(self.local, &outcome?)
     }
 }
 

@@ -2,17 +2,22 @@
 
 The raw QUIC API carries a protocol other than HTTP over one QUIC connection: streams in each
 direction, unreliable datagrams, a close with a code of your protocol, and the evidence of the
-handshake. For HTTP, see [HTTP/3](http3.md). On Tokio, an `Endpoint` owns its UDP sockets and one task that drives each of its
-connections. Each other type is a handle that your tasks share.
+handshake. For HTTP, see [HTTP/3](http3.md). On Tokio and on rsasync, an `Endpoint` owns its UDP
+sockets and one task that drives each of its connections. Each other type is a handle that your
+tasks share.
 
 rsnetwork is in development and has no release. The API has run evidence on macOS aarch64 and on
 Linux x86_64 (glibc and musl), with the tests of `rsnetwork-tokio/tests/quic.rs`, on the
-current-thread and the multi-thread runtime of Tokio. Linux aarch64 has no run evidence yet.
+current-thread and the multi-thread runtime of Tokio. Linux aarch64 has no run evidence yet. On
+rsasync, the same cases run in the local and the movable mode with
+`rsnetwork-rsasync/tests/quic.rs`, on macOS aarch64 with kqueue. rsasync on Linux has no run
+evidence yet.
 
 ## Prerequisites
 
 - `rsnetwork-tokio`, and a Tokio runtime with I/O and time on, for example a runtime that
-  `Builder::enable_all` made. Call each constructor in a task of that runtime.
+  `Builder::enable_all` made. Call each constructor in a task of that runtime. For rsasync, see
+  [run QUIC on rsasync](#run-quic-on-rsasync).
 - A `tls::ServerConfig` and a `tls::ClientConfig`, as on the [TLS page](tls.md#configure-each-end).
   Put the ALPN name of your protocol in their `protocols`: QUIC needs one (RFC 9001, section 8.1).
 - For a server: `quic::EndpointKeys`, which the workers of one service share, and a listener,
@@ -363,11 +368,84 @@ the outcome of the driver: `Ok`, or the error of the socket. Clones of an endpoi
 the last clone drops before `close`, the driver task stops at once, and each peer finds out at its
 idle timeout.
 
+## Run QUIC on rsasync
+
+`rsnetwork-rsasync` gives the same endpoint on the UDP sockets of rsasync. The socket type selects
+the mode, as the stream type does for TCP:
+
+- **Local workers:** `rsasync::local::UdpSocket`. The endpoint and its driver task stay on the
+  worker that made them, and its handles are not `Send`.
+- **Movable pool:** `rsasync::movable::UdpSocket`. The handles are `Send`, and the driver task can
+  move to each movable worker. Each operation of the socket ends at the worker that started it.
+
+`quic::Socket::<S>::bind(address, options).await` binds the socket. It adds the options that QUIC
+needs to your `UdpOptions`: the packet metadata, don't-fragment, and on Linux the coalesced
+receive. Call it, and the endpoint constructors, in a task of a worker or in the root of
+`Runtime::block_on`. This server answers each request with the same bytes:
+
+```rust
+use core::net::SocketAddr;
+use std::sync::Arc;
+
+use rsasync::driver::UdpOptions;
+use rsasync::local::UdpSocket;
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::{Lease, WriteLoan};
+use rsnetwork::capacity::Budget;
+use rsnetwork::drive::Error;
+use rsnetwork::host::Pools;
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::tls::ServerConfig;
+use rsnetwork_rsasync::quic::{Connection, Endpoint, Socket};
+
+/// Serves each connection on `address`, each in a task of the local worker of the caller.
+async fn serve(address: SocketAddr, config: &ServerConfig, pools: Pools, budget: &Budget) -> Result<(), Error> {
+    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT)?);
+    let listener = quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), Limits::DEFAULT, budget)?;
+    let socket = Socket::<UdpSocket>::bind(address, UdpOptions::default()).await?;
+    let endpoint = Endpoint::server(socket, listener, pools)?;
+    loop {
+        let connection = endpoint.accept().await?;
+        // A spawn that the worker refuses drops the connection, which closes it.
+        let _task = rsasync::task::spawn_local(echo(connection));
+    }
+}
+
+/// Answers each request stream of `connection` with the same bytes.
+async fn echo(connection: Connection<UdpSocket>) {
+    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let mut request = WriteLoan::new(Vec::with_capacity(4096));
+        if let Ok(Collect::Complete(_)) = recv.collect(&mut request).await
+            && send.write(&Lease::from(request.into_inner())).await.is_ok()
+        {
+            // A finish that fails says that the peer stopped the stream: nothing is left to do.
+            let _finished = send.finish().await;
+        }
+    }
+}
+```
+
+`Endpoint` derefs to `rsnetwork::bind::quic::Endpoint`, which has each other call of this page:
+`connect`, `accept`, `add_socket`, `rebind`, `keep_tokens`, `path`, and `local_addr`. The Tokio
+endpoint derefs to it too. `Endpoint::client`, `Endpoint::server`, and `close` are the calls of the
+binding: `close(code).await` joins the driver task, and a drop of the last clone cancels it.
+`Connection<S>`, `SendStream<S>`, and `RecvStream<S>` are the handles of `bind::quic`, with no
+read and write traits: send regions with `write`, and read views or copies with `next`,
+`read_into`, or `collect`.
+
+The socket receives into the regions of `pools`, which the transport opens in place, with no
+copy. A receive that waits keeps its region, so give the pools one slot for each socket of the
+endpoint, more than the views that your streams keep. HTTP/3 does not run on rsasync yet.
+
 ## Drive QUIC from your own loop
 
-The endpoint of the binding is the driver of `rsnetwork::bind::quic` on the Tokio socket. A
-runtime binding implements `bind::quic::Socket` for its UDP socket, runs `Driver::run` in one task,
-and gets each call of this page. Without a runtime, drive a `quic::Connection` from your own loop:
+The endpoint of each binding is the driver of `rsnetwork::bind::quic` on the UDP socket of the
+binding. A runtime binding implements `bind::quic::Socket` for its UDP socket, runs `Driver::run`
+in one task, and gets each call of this page. The socket owns each region for the time of its
+operation: a receive takes a region of the pools and gives it back with its datagrams, and a send
+holds the output region, an `Outgoing`, until it ends. So a readiness socket, which receives and
+sends in its call, and a completion socket, whose kernel works on the region later, keep one
+contract with no copy. Without a runtime, drive a `quic::Connection` from your own loop:
 see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
 of one coalesced receive to several connections splits the walk with `Datagrams::split`, and gives
 each datagram to its connection.
