@@ -354,9 +354,16 @@ impl Connection {
     /// A probe timeout of `level` ended: its next packet is a probe (RFC 9002, section 6.2.4). The
     /// frames of the two oldest packets that wait for their acknowledgement go out again, so a
     /// lost flight of the handshake needs no further round trip: the probe carries the first
-    /// frames, and the window admits the others. With no such packet, the probe is a PING.
+    /// frames, and the window admits the others. With no such packet, the probe is a PING. Each
+    /// other space with data in flight sends it again in the same probe, in coalesced packets.
     fn probe(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
-        self.resend(level, work)?;
+        for other in Level::ALL {
+            let space = &self.spaces[other as usize];
+            let in_flight = space.keys.is_some() && space.history.pto_start().is_some();
+            if other == level || (in_flight && (other != Level::Data || self.confirmed)) {
+                self.resend(other, work)?;
+            }
+        }
         let path = &mut self.paths.active;
         path.backoff = path.backoff.saturating_add(1);
         path.mtu.timed_out();

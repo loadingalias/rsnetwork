@@ -1001,3 +1001,37 @@ fn a_client_sends_its_client_hello_again_at_once_when_a_handshake_packet_comes_f
         "the ClientHello has two datagrams"
     );
 }
+
+#[test]
+fn a_probe_timeout_sends_again_the_data_of_each_space_in_flight() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(0));
+    }
+    // The path loses the first flight of the server, with its Initial and Handshake data.
+    assert!(!Pair::send(pair.server(), at(0)).is_empty());
+    let timeout = pair
+        .server()
+        .drive(at(0))
+        .1
+        .deadline
+        .expect("a probe timeout")
+        .instant();
+    let _turn = pair.server().drive(timeout);
+    // One probe carries the data of both spaces, so the client can complete the flight with it
+    // (RFC 9002, section 6.2.4).
+    let probe: Vec<_> = Pair::send(pair.server(), timeout)
+        .iter()
+        .flat_map(|d| packets(d))
+        .collect();
+    let initial = probe.iter().filter(|packet| is_initial(packet)).count();
+    assert!(
+        initial > 0 && initial < probe.len(),
+        "{initial} of {} packets are Initial",
+        probe.len()
+    );
+}

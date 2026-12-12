@@ -1281,17 +1281,23 @@ fn a_server_that_closes_before_its_handshake_completes_sends_its_close_when_a_da
     };
     let (mut server, mut rogue) = pair(limits, false);
     let home = server.path();
-    // The client gets nothing more: the probes of the server spend its amplification credit.
+    // The client gets nothing more: the probes of the server spend its amplification credit, and
+    // then its only timer is the handshake deadline (RFC 9002, section 6.2.2.1).
     let mut at = now();
     for _ in 0..8 {
-        if server.recovery().amplification_blocked_round_trips > 0 {
+        let next = server.drive(at).1.deadline.expect("a timer").instant();
+        if u128::from(next.as_nanos()) == limits.handshake_timeout.as_nanos() {
             break;
         }
-        at = server.drive(at).1.deadline.expect("a probe timer").instant();
+        at = next;
         server.drive(at);
         sent_to_at(&mut server, home, at);
     }
-    assert!(server.recovery().amplification_blocked_round_trips > 0);
+    assert_eq!(
+        server.recovery().bytes_in_flight,
+        7200,
+        "three times the two datagrams of the client"
+    );
     server.close(7, at).unwrap();
     assert!(
         sent_to_at(&mut server, home, at).is_empty(),
