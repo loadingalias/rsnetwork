@@ -86,8 +86,9 @@ A file named `e1-20261204` is an input of the campaign of N815 that failed a sta
 harness. It stays a seed, so that the check of each of its targets reads it on each push.
 `h2/e1-20261205` is the input of that campaign that found a product defect: a second RST_STREAM on
 a stream that the peer reset, after a HEADERS frame and then DATA on it. `h2` reads it on each push.
-`priority/e1-20261212` is an input of the check of 2026-12-12 that found a product defect: a later
-field line that starts with a tab, which the join of the lines skips. `values/e1-20261212` failed a
+`priority/e1-20261212` and `priority/e1-20261212-string` are inputs of the checks of 2026-12-12
+that found a product defect: the field lines read each alone, not as their join. A later line can
+start with a tab, which the join skips, and a string can go on in the next line. `values/e1-20261212` failed a
 check of the harness: its request was longer than the fixed buffer that the harness gave the writer.
 
 CI runs each seed once on each push, in a plain build (the last step of

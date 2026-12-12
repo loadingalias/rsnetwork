@@ -153,16 +153,21 @@ fn the_field_of_each_priority_reads_back_as_that_priority() {
 }
 
 /// The lines of a field give the priority of their join with a comma and a space (RFC 9651,
-/// section 4.2): after the comma, the dictionary skips a tab too. The fuzz target `priority`
-/// found the tab (`fuzz/seeds/priority/e1-20261212`).
+/// section 4.2): after the comma, the dictionary skips a tab too, and a string, an inner list, or a
+/// byte sequence goes on in the next line. The fuzz target `priority` found the tab and the string
+/// (`fuzz/seeds/priority/e1-20261212*`).
 #[test]
-fn the_lines_of_a_field_skip_the_whitespace_that_their_join_skips() {
-    for lines in [
-        &[&b"u"[..], b"\ti"][..],
+fn the_lines_of_a_field_give_the_priority_of_their_join() {
+    let cases: [&[&[u8]]; 7] = [
+        &[b"u", b"\ti"],
         &[b"u=1", b" \t i"],
         &[b"i", b"\t"],
         &[b"\ti", b"u=1"],
-    ] {
+        &[b"u=2, x=\"a", b"b\", i"],
+        &[b"u=2, x=(a", b"b), i"],
+        &[b"u=2, x=:YQ", b"=:, i"],
+    ];
+    for lines in cases {
         let joined = lines.join(&b", "[..]);
         let expected = Priority::parse(&joined).unwrap_or(Priority::DEFAULT);
         assert_eq!(Priority::of_lines(lines.iter().copied()), expected, "{lines:?}");

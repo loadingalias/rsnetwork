@@ -3,7 +3,8 @@
 //! It checks each byte of a field value against the grammar of the dictionary, its items, inner
 //! lists, and parameters, and it gives each member with its value. A field value that does not
 //! parse is not a dictionary, and its receiver ignores the whole field (section 4.2). The parser
-//! allocates nothing, and its work is linear in the bytes of the value.
+//! allocates nothing, and its work is linear in the bytes of the value. It reads the field lines of
+//! a field as their join with a comma and a space (section 4.2), with no copy.
 
 /// The value of a dictionary member, as far as the fields of this crate read it. The parser checks
 /// the parameters of an item, and does not give them.
@@ -20,11 +21,21 @@ pub(crate) enum Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Malformed;
 
-/// Parses `input` as a dictionary, and gives `member` each member in its order, with its key. A
-/// key can come more than one time: its last value is the value of the member (section 4.2.2).
-/// After `Malformed`, discard each member that `member` got.
-pub(crate) fn dictionary(input: &[u8], mut member: impl FnMut(&[u8], Value)) -> Result<(), Malformed> {
-    let mut parser = Parser { input, at: 0 };
+/// Parses the join of `lines` with a comma and a space as a dictionary, and gives `member` each
+/// member in its order, with its key. A key can come more than one time: its last value is the
+/// value of the member (section 4.2.2). After `Malformed`, discard each member that `member` got.
+pub(crate) fn dictionary<'a>(
+    lines: impl IntoIterator<Item = &'a [u8]>,
+    mut member: impl FnMut(&[u8], Value),
+) -> Result<(), Malformed> {
+    let mut lines = lines.into_iter();
+    let input = lines.next().unwrap_or_default();
+    let mut parser = Parser {
+        input,
+        at: 0,
+        line: None,
+        lines,
+    };
     parser.skip_sp();
     while parser.peek().is_some() {
         let key = parser.key()?;
@@ -58,14 +69,30 @@ enum Number {
     Decimal,
 }
 
-struct Parser<'a> {
+/// The join of field lines: the bytes of the line or the separator in `input`, then the next line
+/// in `line` after a separator, then the other `lines`.
+struct Parser<'a, I> {
     input: &'a [u8],
     at: usize,
+    line: Option<&'a [u8]>,
+    lines: I,
 }
 
-impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.input.get(self.at).copied()
+impl<'a, I: Iterator<Item = &'a [u8]>> Parser<'a, I> {
+    /// The next byte of the join. A key, a number, and a byte sequence hold no comma and no space,
+    /// so each of them lies in one line, and its slice is in `input`.
+    fn peek(&mut self) -> Option<u8> {
+        while self.at == self.input.len() {
+            self.input = match self.line.take() {
+                Some(line) => line,
+                None => {
+                    self.line = Some(self.lines.next()?);
+                    b", "
+                }
+            };
+            self.at = 0;
+        }
+        Some(self.input[self.at])
     }
 
     fn next(&mut self) -> Result<u8, Malformed> {
@@ -92,11 +119,14 @@ impl<'a> Parser<'a> {
 
     /// Section 4.2.3.3.
     fn key(&mut self) -> Result<&'a [u8], Malformed> {
-        let start = self.at;
         if !matches!(self.peek(), Some(b'a'..=b'z' | b'*')) {
             return Err(Malformed);
         }
-        while matches!(self.peek(), Some(b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'*')) {
+        let start = self.at;
+        while matches!(
+            self.input.get(self.at),
+            Some(b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'*')
+        ) {
             self.at += 1;
         }
         Ok(&self.input[start..self.at])
@@ -191,12 +221,12 @@ impl<'a> Parser<'a> {
     /// point and from 1 to 3 after it.
     fn number(&mut self) -> Result<Number, Malformed> {
         let negative = self.eat(b'-');
-        let start = self.at;
         if !matches!(self.peek(), Some(b'0'..=b'9')) {
             return Err(Malformed);
         }
+        let start = self.at;
         let mut point = None;
-        while let Some(byte) = self.peek() {
+        while let Some(&byte) = self.input.get(self.at) {
             match byte {
                 b'0'..=b'9' => {}
                 b'.' if point.is_none() => {
