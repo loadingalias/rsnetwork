@@ -2195,9 +2195,9 @@ impl<S: Socket> Connection<S> {
         .await
     }
 
-    /// Gives `read` what the handshake negotiated: the protocol, the key exchange group, the
-    /// suite, and the authentication of the peer. Gives what `read` gives. `read` runs under the
-    /// lock of the endpoint, so it must not call the endpoint or one of its connections.
+    /// Passes the [TLS report](Negotiated) to `read`, or `None` before the handshake completes.
+    /// Returns the result of `read`. The callback has exclusive access to the endpoint state.
+    /// Do not call the endpoint or its connections from the callback.
     pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> Result<T, Error> {
         self.call(|_, connection| Ok(read(connection.negotiated())))
     }

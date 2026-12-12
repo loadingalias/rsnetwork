@@ -301,11 +301,15 @@ copy is the same datagram. A stateless reset of the peer ends the copies. The la
 
 ## Read the negotiated security evidence
 
-`Connection::negotiated(|negotiated| ...)` gives what the handshake negotiated: the key exchange
-group, for example `Group::X25519_MLKEM768`, the ALPN name, the handshake, and the authentication
-of the peer, for example `Authentication::EcdsaP256` of the certificate of the server. The client
-gives no certificate, so a server reads `peer: None`. The closure runs under the lock of the
-endpoint, so it must not call the endpoint or one of its connections.
+`Connection::negotiated(|negotiated| ...)` gives the closure the [negotiated TLS facts](tls.md#negotiated-facts).
+The binding keeps exclusive access to the endpoint state during the call. Do not call the endpoint or its connections from the closure.
+
+Read the [key-exchange group](pq-profiles.md#read-the-result) separately from the certificate algorithm.
+For example, a server with an ECDSA P-256 certificate can negotiate `Group::X25519_MLKEM768`.
+A server reads `peer: None` when the client sends no certificate.
+
+`Handshake::Retried` and `Handshake::ResumedWithRetry` indicate a TLS HelloRetryRequest.
+QUIC uses a separate Retry packet to request proof of the client address.
 
 `Connection::export` derives keying material from the exporter of the connection: see
 [bind a proof to a TLS or QUIC connection](exporter.md).

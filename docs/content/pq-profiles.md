@@ -1,6 +1,6 @@
 # Choose a TLS key-exchange profile
 
-Use the default profile for hybrid post-quantum key exchange with support for X25519 and P-256 peers.
+The default profile prefers hybrid post-quantum key exchange. The server can select X25519 or P-256.
 Choose the strict profile when every connection must use hybrid key exchange.
 TLS over TCP and QUIC use the same client and server configurations. [Configure TLS](tls.md#configure-each-end)
 
@@ -31,17 +31,18 @@ fn strict_client(options: ClientOptions<'_>) -> Result<ClientConfig, Error> {
 
 For a server, use `ServerConfig::with_key_exchange(options, KeyExchangeProfile::Strict)`.
 Give the configuration to the TLS stream, HTTP client or server, or QUIC connection.
-If the peer offers no common group, the handshake fails with `Kind::Unsupported`. Use a peer that supports the required group.
+If the peers have no common group, the handshake fails with `Kind::Unsupported`. Keep the required profile and configure a common group on the peer.
 
 ## Read the result
 
-Read `negotiated()` after the handshake. On a Tokio TLS stream, await `handshake()` to get the same report.
+In the core, read `negotiated()` after the handshake. On a Tokio or rsasync TLS stream, await `handshake()`.
+On a [QUIC connection](quic.md#read-the-negotiated-security-evidence) of either binding, pass a closure to `negotiated`.
 `group` displays `X25519MLKEM768`, `X25519`, or `P-256` (`Group::SECP256R1`).
 For either classical group, `classical_selection` explains the choice.
 
 | `classical_selection` | What this end observed |
 | --- | --- |
-| `Some(ClassicalSelection::PeerSelected)` | The client offered hybrid. The server selected X25519 or P-256. The server can still support hybrid. |
+| `Some(ClassicalSelection::PeerSelected)` | The server selected X25519 or P-256 from an offer that included hybrid. Its other capabilities remain unknown. |
 | `Some(ClassicalSelection::NoHybridOffer)` | This default server received an offer without X25519MLKEM768. |
 | `Some(ClassicalSelection::ExplicitProfile)` | This end's caller required X25519. |
 | `None` | The connection negotiated X25519MLKEM768. |
