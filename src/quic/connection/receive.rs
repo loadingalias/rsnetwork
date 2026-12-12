@@ -354,16 +354,9 @@ impl Connection {
     /// A probe timeout of `level` ended: its next packet is a probe (RFC 9002, section 6.2.4). The
     /// frames of the two oldest packets that wait for their acknowledgement go out again, so a
     /// lost flight of the handshake needs no further round trip: the probe carries the first
-    /// frames, and the window admits the others. With no such packet, the probe is a PING. Each
-    /// other space with data in flight sends it again in the same probe, in coalesced packets.
+    /// frames, and the window admits the others. With no such packet, the probe is a PING.
     fn probe(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
-        for other in Level::ALL {
-            let space = &self.spaces[other as usize];
-            let in_flight = space.keys.is_some() && space.history.pto_start().is_some();
-            if other == level || (in_flight && (other != Level::Data || self.confirmed)) {
-                self.resend(other, work)?;
-            }
-        }
+        self.resend(level, work)?;
         let path = &mut self.paths.active;
         path.backoff = path.backoff.saturating_add(1);
         path.mtu.timed_out();
@@ -375,21 +368,28 @@ impl Connection {
     }
 
     /// Makes the next packet of `level` a probe with the frames of the two oldest packets of
-    /// `level` that wait for their acknowledgement.
+    /// `level` that wait for their acknowledgement. Each other space with data in flight sends it
+    /// again in the same probe, in coalesced packets (RFC 9002, sections 6.2.3 and 6.2.4).
     fn resend(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
-        let space = &mut self.spaces[level as usize];
-        space.probe = true;
-        for _ in 0..PROBE_PACKETS {
-            let records = space.history.take_oldest(&mut self.paths, (work, &self.limits.turn));
-            for record in records.iter() {
-                let waiting = (&mut space.retry, &mut space.credit);
-                again(
-                    record,
-                    &mut self.ids,
-                    &mut self.streams,
-                    &mut self.handshake_done,
-                    waiting,
-                )?;
+        let confirmed = self.confirmed;
+        for (other, space) in Level::ALL.into_iter().zip(&mut self.spaces) {
+            let in_flight = space.keys.is_some() && space.history.pto_start().is_some();
+            if other != level && !(in_flight && (other != Level::Data || confirmed)) {
+                continue;
+            }
+            space.probe = true;
+            for _ in 0..PROBE_PACKETS {
+                let records = space.history.take_oldest(&mut self.paths, (work, &self.limits.turn));
+                for record in records.iter() {
+                    let waiting = (&mut space.retry, &mut space.credit);
+                    again(
+                        record,
+                        &mut self.ids,
+                        &mut self.streams,
+                        &mut self.handshake_done,
+                        waiting,
+                    )?;
+                }
             }
         }
         Ok(())

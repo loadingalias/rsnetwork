@@ -962,16 +962,22 @@ fn a_server_sends_its_initial_data_again_at_once_when_the_client_hello_comes_aga
     }
     // CRYPTO data that the server read before shows that the client did not get the Initial data
     // of the server. The server sends that data again at once, and not at its own probe timeout
-    // (RFC 9002, section 6.2.3). An acknowledgement alone has less than 100 bytes.
+    // (RFC 9002, section 6.2.3), with its Handshake data in the same probe. An acknowledgement
+    // alone has less than 100 bytes.
     let _turn = pair.server().drive(now);
     let again = Pair::send(pair.server(), now);
+    let sizes = again.iter().map(Vec::len).collect::<Vec<_>>();
     assert!(
         again
             .iter()
             .any(|datagram| is_initial(datagram) && datagram.len() >= 1200),
-        "the server sent {:?} bytes",
-        again.iter().map(Vec::len).collect::<Vec<_>>()
+        "the server sent {sizes:?} bytes"
     );
+    let handshake = again
+        .iter()
+        .flat_map(|datagram| packets(datagram))
+        .any(|packet| !is_initial(&packet));
+    assert!(handshake, "no Handshake packet in {sizes:?} bytes");
 }
 
 #[test]
