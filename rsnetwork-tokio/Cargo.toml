@@ -67,6 +67,11 @@ name = "diagnostics"
 name = "h2_interop"
 path = "tests/h2/interop.rs"
 
+# The endpoint of the QUIC interop runner (`tests/quic/run.sh`).
+[[example]]
+name = "quic_runner"
+path = "tests/quic/runner.rs"
+
 # The endpoint of the HTTP/1.1 interop runs with independent peers (`tests/h1/run.sh` of the
 # repository).
 [[example]]
