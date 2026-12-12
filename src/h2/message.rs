@@ -32,8 +32,8 @@ pub enum Refusal {
     /// The decoded lines are larger than the header list limit. The decode kept the compression
     /// state in step, so the connection continues: refuse the stream.
     TooLarge,
-    /// The budget cannot pay for the head. The stream did not go up: reset it with
-    /// `REFUSED_STREAM`, so the peer can send it again.
+    /// The budget or the allocator cannot pay for the head. The stream did not go up: reset it
+    /// with `REFUSED_STREAM`, so the peer can send it again.
     Capacity,
 }
 
@@ -507,7 +507,7 @@ impl Head {
         if let Some(rest) = charge.amount().checked_sub(kept).filter(|&rest| rest > 0) {
             drop(charge.split(rest));
         }
-        Ok(charged(bytes, charge))
+        charged(bytes, charge).ok_or(Refusal::Capacity)
     }
 
     fn refuse(&mut self, refusal: Refusal) -> Flow {

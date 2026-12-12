@@ -636,9 +636,9 @@ impl Conn {
         let kept = if views < DATAGRAM_VIEWS {
             Some((data, true))
         } else {
-            crate::message::region(len, &self.budget).map(|(mut bytes, charge)| {
+            crate::message::region(len, &self.budget).and_then(|(mut bytes, charge)| {
                 bytes.extend_from_slice(data.bytes());
-                (crate::message::charged(bytes, charge), false)
+                Some((crate::message::charged(bytes, charge)?, false))
             })
         };
         if let Some(kept) = kept
@@ -2200,7 +2200,7 @@ impl<S: Socket> SendStream<S> {
             len = len.min(max);
             let (mut bytes, charge) = crate::message::region(len, budget).ok_or(COPY)?;
             bytes.extend_from_slice(&data[..len]);
-            Ok(crate::message::charged(bytes, charge))
+            crate::message::charged(bytes, charge).ok_or(COPY)
         });
         sent.map_ok(|()| len)
     }

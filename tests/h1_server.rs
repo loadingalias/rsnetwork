@@ -12,7 +12,7 @@ use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress
 use rsnetwork::h1::{BodyLimits, Framing, Limits, RequestParser, Server, ServerEvent};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Field, Status};
-use rstypes::capacity::Budget;
+use rstypes::capacity::{Budget, Permit};
 
 mod counting;
 
@@ -719,6 +719,40 @@ fn a_head_across_regions_joins_with_a_charge_and_no_copy_of_its_body() {
         units > LIMITS.head_bytes as u64 && units > budget.available(),
         "{units}"
     );
+}
+
+/// A request head across regions whose lease the allocator refuses ends the connection with
+/// `Kind::Overload` and gives no request, because the bytes of the head are gone. The join and its
+/// charge go with the refusal, one time.
+#[test]
+fn a_head_whose_join_lease_the_allocator_refuses_ends_the_connection_with_overload() {
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut host = Host::with(BODY, &budget);
+    let idle = budget.available();
+    host.receive(&REQUEST[..5]);
+    host.inbound
+        .push(Received {
+            region: Lease::from(REQUEST[5..].to_vec()),
+            endpoint: ENDPOINT,
+            capacity: 1 << 16,
+        })
+        .unwrap();
+    // The one allocation of a lease of a charged buffer.
+    let lease = Lease::owner_layout::<(Vec<u8>, Permit)>();
+    counting::REFUSE.set(Some(lease));
+    let end = (0..8).find_map(
+        |_| match host.server.drive(&mut host.inbound, &mut host.outbound, NOW) {
+            (Some(event), _) => panic!("an event after the refusal: {event:?}"),
+            (None, turn) => match turn.progress {
+                Progress::Terminal(end) => Some(end),
+                _ => None,
+            },
+        },
+    );
+    counting::REFUSE.set(None);
+    assert_matches!(end, Some(Err(error)) if error.kind() == Kind::Overload);
+    assert_eq!(budget.available(), idle);
 }
 
 /// A trailer section that continues across received regions, cut at each position, gives the

@@ -2223,7 +2223,8 @@ impl<E: Engine> Tls<E> {
     }
 
     /// Gives the written ciphertext to the output queue, when it has a place: the region of the
-    /// host first, and then the own bytes.
+    /// host first, and then the own bytes. When the allocator refuses the lease of the own bytes,
+    /// their records are gone, so the connection ends, with no `close_notify` after them.
     fn flush(&mut self, outbound: &mut Outbound) {
         if outbound.free() > 0
             && let Some(host) = self.host.take_if(|host| !host.loan.filled().is_empty())
@@ -2236,13 +2237,15 @@ impl<E: Engine> Tls<E> {
         }
         let written = core::mem::replace(&mut self.written, Bytes::output(&self.budget));
         let size = written.bytes.capacity();
-        let lease = Lease::from_owner(
-            Charged {
-                bytes: written.bytes,
-                _charge: written.charge,
-            },
-            size,
-        );
+        let owner = Charged {
+            bytes: written.bytes,
+            _charge: written.charge,
+        };
+        let Ok(lease) = Lease::from_owner(owner, size) else {
+            self.notify = false;
+            self.end = Some(Err(crate::message::LEASE_REFUSED));
+            return;
+        };
         let pushed = outbound.push(lease);
         assert!(pushed.is_ok(), "a queue with a free place takes each region");
     }
@@ -2327,6 +2330,7 @@ impl<E: Engine> Engine for Tls<E> {
             },
         };
         self.flush(outbound);
+        let end = self.end.unwrap_or(end);
         (
             None,
             Turn {

@@ -6,7 +6,8 @@
 //! each allocation keeps its owner, so a free on behalf of another owner still subtracts from the
 //! right one. [`LIVE`] holds the live heap of each owner, and the allocator calls [`CHECK`] after
 //! each allocation or growth of an owned block. A reallocation changes the size of its block in
-//! place, as the charge of a capacity counts it.
+//! place, as the charge of a capacity counts it. While [`REFUSE`] holds a layout, the allocator
+//! refuses each allocation of that layout on its thread, as an allocator with no memory does.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
@@ -26,6 +27,8 @@ thread_local! {
     /// The bytes of the live blocks of each owner, by the size of each layout.
     pub(crate) static LIVE: Cell<[u64; OWNERS + 1]> = const { Cell::new([0; OWNERS + 1]) };
     pub(crate) static CHECK: Cell<Option<Check>> = const { Cell::new(None) };
+    /// The layout whose allocations this thread refuses.
+    pub(crate) static REFUSE: Cell<Option<Layout>> = const { Cell::new(None) };
 }
 
 /// Counts the allocations of each thread, and keeps the live heap of each owner.
@@ -62,6 +65,9 @@ fn account(owner: usize, grown: usize, shrunk: usize) {
 // alignment and size. `dealloc` and `realloc` compute the same header from the same layout.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if REFUSE.get() == Some(layout) {
+            return core::ptr::null_mut();
+        }
         ALLOCATIONS.set(ALLOCATIONS.get() + 1);
         let header = header(layout);
         let Some(outer) = layout

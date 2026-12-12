@@ -44,7 +44,8 @@ pub enum Outcome {
     Truncated,
     /// The peer reset the stream or the connection, with the code of a protocol that has one.
     Reset(Option<u64>),
-    /// The application cancelled the body.
+    /// The application cancelled the body, or this end could not keep it: its budget or its
+    /// allocator refused the storage of a part.
     Cancelled,
     /// The framing of the body broke the rules of its protocol.
     Malformed,
@@ -403,9 +404,17 @@ impl Inflow {
             self.count -= 1;
             view
         } else {
-            self.spill
-                .take()
-                .map(|(bytes, charge)| crate::message::charged(bytes, charge))
+            self.spill.take().and_then(|(bytes, charge)| {
+                let len = bytes.len() as u64;
+                let part = crate::message::charged(bytes, charge);
+                if part.is_none() {
+                    // The allocator refused the lease, so these bytes are gone: the body ends, and
+                    // their credit goes back to the peer.
+                    self.discarded = self.discarded.saturating_add(len);
+                    self.outcome = Some(Outcome::Cancelled);
+                }
+                part
+            })
         };
         match part {
             Some(part) => {

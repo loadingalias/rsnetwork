@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::drive::{Inbound, Outbound, TurnLimits};
+use rsnetwork::capacity::Credit;
+use rsnetwork::drive::{Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, Limits as HeadLimits};
 use rsnetwork::host::{Connection, Io as _, Next, Socket, Tcp};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -285,6 +286,27 @@ fn writes_before_one_output_seal_into_one_slot_as_one_output() {
         client.stream.output(&mut pool).is_none(),
         "one output holds the three records"
     );
+}
+
+/// A write that seals into the own output, whose lease the allocator refuses, ends the connection
+/// with `Kind::Overload`. Its records are gone, so no output follows them.
+#[test]
+fn an_own_output_whose_lease_the_allocator_refuses_ends_the_connection_with_overload() {
+    let mut pool = pool(4);
+    let (mut client, _server) = connected(&mut pool);
+    // With no free slot, the write seals into the own output.
+    let held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
+    client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+    // The one allocation of the lease of the own output: its bytes and its credit.
+    let lease = Lease::owner_layout::<(Vec<u8>, Credit)>();
+    counting::REFUSE.set(Some(lease));
+    let output = client.stream.output(&mut pool);
+    counting::REFUSE.set(None);
+    assert!(output.is_none());
+    assert!(client.stream.output(&mut pool).is_none());
+    let error = client.stream.drive(now()).unwrap_err();
+    assert_eq!(error.kind(), Kind::Overload);
+    drop(held);
 }
 
 #[test]

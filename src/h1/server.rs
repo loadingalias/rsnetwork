@@ -14,7 +14,7 @@ use super::write::write_response;
 use super::{Framing, RequestHead, RequestParser, RetainedRequest};
 use crate::body::Outcome;
 use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work, misuse};
-use crate::message::Version;
+use crate::message::{LEASE_REFUSED, Version};
 use crate::value::{Field, Method, Status};
 
 /// The default head timeout of a [`Server`]: 30 seconds. It is the default header read timeout of
@@ -374,6 +374,10 @@ impl Server {
                     self.capacity = Some(units);
                     return Ok(None);
                 }
+                Read::Refused => {
+                    self.end = Some(Err(LEASE_REFUSED));
+                    return Ok(None);
+                }
             }
         }
     }
@@ -404,6 +408,10 @@ impl Server {
             Step::Wait => return Ok(None),
             Step::Capacity(units) => {
                 self.capacity = Some(units);
+                return Ok(None);
+            }
+            Step::Refused => {
+                self.end = Some(Err(LEASE_REFUSED));
                 return Ok(None);
             }
         };

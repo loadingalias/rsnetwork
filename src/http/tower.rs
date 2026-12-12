@@ -15,7 +15,7 @@ use super::{Adapter, HeaderMap, Request, Respond, Response};
 use crate::body::{Outcome, Part, Trailers};
 use crate::buffer::Lease;
 use crate::drive::{Error, Kind};
-use crate::message::{RequestHead, charged, lease_charge, region};
+use crate::message::{LEASE_REFUSED, RequestHead, charged, lease_charge, region};
 
 /// The native input of a Tower request. A pending read registers the task's waker with the host.
 pub trait ReadBody {
@@ -250,7 +250,7 @@ impl Adapter {
             }
         }
         Ok(Trailers {
-            lines: charged(bytes, charge),
+            lines: charged(bytes, charge).ok_or(LEASE_REFUSED)?,
         })
     }
 
@@ -266,20 +266,20 @@ impl Adapter {
         if bytes.is_unique() {
             let vec = Vec::from(bytes);
             if vec.capacity() == len {
-                return Ok(charged(vec, charge));
+                return charged(vec, charge).ok_or(LEASE_REFUSED);
             }
             drop(charge);
             if let Some(full) = lease_charge(vec.capacity(), &self.budget) {
-                return Ok(charged(vec, full));
+                return charged(vec, full).ok_or(LEASE_REFUSED);
             }
             let (mut owned, charge) = region(len, &self.budget).ok_or(ROOM)?;
             owned.extend_from_slice(&vec);
-            return Ok(charged(owned, charge));
+            return charged(owned, charge).ok_or(LEASE_REFUSED);
         }
         // A shared slice can pin an allocation of unknown size. Admit only its visible bytes.
         let mut owned = Vec::new();
         owned.try_reserve_exact(len).map_err(|_| ROOM)?;
         owned.extend_from_slice(&bytes);
-        Ok(charged(owned, charge))
+        charged(owned, charge).ok_or(LEASE_REFUSED)
     }
 }

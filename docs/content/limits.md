@@ -14,6 +14,11 @@ Each part of a connection reserves its memory from the budget before it allocate
 construction is `Kind::Overload`, and it allocates nothing. Thus a connection is admitted whole,
 before the engine parses its first byte.
 
+The budget pays for the one allocation of each lease of a charged buffer, but the system allocator
+can still refuse it. Then the bytes of that buffer are gone: a head or a received body part ends
+its stream or its connection with `Kind::Overload`, or its body ends with `Outcome::Cancelled`. TLS
+output ends the connection with no `close_notify`. Nothing aborts the process.
+
 A pool of `rsnetwork::buffer` charges each of its allocations: each slot at its size, rounded up
 to its alignment, a 16-byte entry for each slot, and the shared state of the pool.
 

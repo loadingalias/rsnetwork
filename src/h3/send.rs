@@ -13,7 +13,7 @@ use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
 use crate::drive::{Error as HostError, Kind as HostKind, storage};
 use crate::h2::message;
-use crate::message::{charged, region};
+use crate::message::{LEASE_REFUSED, charged, region};
 use crate::priority::Priority;
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
@@ -409,7 +409,12 @@ impl Connection {
         let start = prefix_at - n;
         bytes[start..prefix_at].copy_from_slice(&header[..n]);
         bytes[prefix_at..PREFIX_ROOM].copy_from_slice(prefix.bytes());
-        let first = charged(bytes, charge)
+        let Some(lease) = charged(bytes, charge) else {
+            // The encoder already wrote its instructions for this section, which now never comes.
+            self.closing = Some(Code::Internal);
+            return Err(LEASE_REFUSED.into());
+        };
+        let first = lease
             .view(start..)
             .expect("the encoded header and fields share a region");
         let len = first.initialized() as u64;

@@ -35,6 +35,8 @@ pub(super) enum Read {
     /// A trailer section continues in the next region, and the budget cannot pay for its join of
     /// this many bytes now.
     Capacity(u64),
+    /// The allocator refused the lease of the trailer section: the connection ends.
+    Refused,
 }
 
 /// The outcome of a body whose input ended before the end of the body. After a reset of the
@@ -209,6 +211,7 @@ impl BodyReader {
             Step::Wait if inbound.ended() => Read::Truncated,
             Step::Wait => Read::Wait,
             Step::Capacity(units) => Read::Capacity(units),
+            Step::Refused => Read::Refused,
         })
     }
 

@@ -26,6 +26,8 @@ pub(super) enum Step {
     Wait,
     /// The budget cannot pay for a join of this many bytes now.
     Capacity(u64),
+    /// The allocator refused the lease of the section, so its bytes are gone: the connection ends.
+    Refused,
 }
 
 /// Copies the bytes of the front regions of `inbound` into the join in `slot`, until `end` finds
@@ -70,7 +72,7 @@ pub(super) fn join(
                     return Ok(Step::Wait);
                 };
                 bytes.truncate(len);
-                return Ok(Step::Complete(charged(bytes, permit)));
+                return Ok(charged(bytes, permit).map_or(Step::Refused, Step::Complete));
             }
             // A full join with no end is over the limit of the section.
             None if take == 0 => return Err(ParseError::HeadTooLarge),

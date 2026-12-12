@@ -2258,7 +2258,7 @@ impl Multiplex {
     /// The body of `stream`.
     fn chunk(&self, stream: u32) -> Lease {
         if stream == 1 {
-            Lease::from_owner(Arc::clone(&self.stalled), BODY)
+            Lease::from_owner(Arc::clone(&self.stalled), BODY).unwrap()
         } else {
             self.body.clone()
         }

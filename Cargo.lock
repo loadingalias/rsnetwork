@@ -600,7 +600,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rsasync"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#862914eaeb013452dfe14414d3a3c9f803bef837"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#8028b8fc8748138cc8f0340efcb48bad1f0d6a49"
 dependencies = [
  "rscrypto 0.13.0",
  "rssocket",
@@ -685,12 +685,12 @@ dependencies = [
 [[package]]
 name = "rssocket"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#862914eaeb013452dfe14414d3a3c9f803bef837"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#8028b8fc8748138cc8f0340efcb48bad1f0d6a49"
 
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#862914eaeb013452dfe14414d3a3c9f803bef837"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#8028b8fc8748138cc8f0340efcb48bad1f0d6a49"
 
 [[package]]
 name = "rustls"

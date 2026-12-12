@@ -20,6 +20,7 @@ use core::fmt;
 use rstypes::buffer::Lease;
 use rstypes::capacity::{Budget, Permit};
 
+use crate::drive::{Error, Kind};
 use crate::h1::{self, RetainedRequest, RetainedResponse};
 use crate::h2::message::{Request as H2Request, Response as H2Response};
 use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm};
@@ -330,8 +331,14 @@ pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
     Some((bytes, charge))
 }
 
-/// A lease of `bytes`, which keeps `charge` until its last view drops.
-pub(crate) fn charged(bytes: Vec<u8>, charge: Permit) -> Lease {
+/// A lease of `bytes`, which keeps `charge` until its last view drops. Gives `None` when the
+/// allocator refuses the one allocation of the lease, which `charge` pays for: the bytes and the
+/// charge then go.
+pub(crate) fn charged(bytes: Vec<u8>, charge: Permit) -> Option<Lease> {
     let capacity = bytes.capacity();
-    Lease::from_owner(Owned { bytes, _charge: charge }, capacity)
+    Lease::from_owner(Owned { bytes, _charge: charge }, capacity).ok()
 }
+
+/// The end of a connection whose allocator refused the lease of bytes that it had taken or sealed.
+pub(crate) const LEASE_REFUSED: Error =
+    Error::new(Kind::Overload, "the allocator refused the lease of a charged region");

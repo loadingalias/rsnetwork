@@ -14,6 +14,7 @@ use super::{Framing, ResponseHead, ResponseParser, RetainedResponse};
 use crate::body::Outcome;
 use crate::drive::misuse;
 use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
+use crate::message::LEASE_REFUSED;
 use crate::value::{Authority, Field, Method, Target};
 
 /// The client side of one HTTP/1.1 connection, with no I/O.
@@ -430,6 +431,10 @@ impl Client {
                     self.capacity = Some(units);
                     return Ok(None);
                 }
+                Read::Refused => {
+                    self.end = Some(Err(LEASE_REFUSED));
+                    return Ok(None);
+                }
             }
         }
     }
@@ -498,6 +503,10 @@ impl Client {
             Step::Wait => return Ok(None),
             Step::Capacity(units) => {
                 self.capacity = Some(units);
+                return Ok(None);
+            }
+            Step::Refused => {
+                self.end = Some(Err(LEASE_REFUSED));
                 return Ok(None);
             }
         };

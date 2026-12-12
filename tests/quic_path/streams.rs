@@ -671,7 +671,9 @@ fn a_probe_backs_off_without_declaring_loss_and_an_ack_releases_the_retained_reg
     let stream = pair.open(Direction::Unidirectional);
     let owner: Arc<[u8]> = (0..4000).map(byte).collect();
     let backing = Arc::downgrade(&owner);
-    pair.client.send(stream, Lease::from_owner(owner, 4000), false).unwrap();
+    pair.client
+        .send(stream, Lease::from_owner(owner, 4000).unwrap(), false)
+        .unwrap();
     let lost = sent_at(&mut pair.client, ms(1));
     let in_flight = lost.iter().map(|d| d.len() as u64).sum::<u64>();
     assert!(lost.len() > 1);

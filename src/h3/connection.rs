@@ -230,7 +230,7 @@ pub(super) fn copy(data: &[u8], pool: &mut Pool, budget: &Budget) -> Option<Leas
     }
     let (mut bytes, charge) = region(data.len(), budget)?;
     bytes.extend_from_slice(data);
-    Some(charged(bytes, charge))
+    charged(bytes, charge)
 }
 
 pub(super) struct Scratch {
@@ -252,7 +252,7 @@ impl Scratch {
         self.loan = WriteLoan::new(buffer);
         Some(lease)
     }
-    fn lease(self) -> Lease {
+    fn lease(self) -> Option<Lease> {
         charged(self.loan.into_inner(), self.charge)
     }
 }
@@ -440,6 +440,9 @@ pub struct Connection {
     /// first drive that found no open request, while the encoder holds lines.
     rest: Option<Deadline>,
     pub(super) failed: Option<Error>,
+    /// The code that closes the connection at its next turn: a call with no QUIC connection left
+    /// the QPACK encoder out of step with the streams.
+    pub(super) closing: Option<Code>,
     /// The qlog of the QUIC connection, or `None`.
     trace: Option<Trace>,
     /// The time of the last drive: the time of each qlog event of this engine.
@@ -531,6 +534,7 @@ impl Connection {
                 .unwrap_or(usize::MAX)
                 .max(1),
             failed: None,
+            closing: None,
             trace: transport.trace().cloned(),
             clock: None,
         })
@@ -648,6 +652,9 @@ impl Connection {
             ));
             return Ok(Step::Event(Event::Closed(result)));
         }
+        if let Some(code) = self.closing.take() {
+            return Err(code.into());
+        }
         if !self.out.started() {
             if q.negotiated().is_none() {
                 return Ok(Step::Wait);
@@ -693,12 +700,11 @@ impl Connection {
                     self.blocked_used -= suffix.loan.capacity();
                 }
                 if r.suffix.is_some() || r.suffix_fin {
-                    self.input = Some(Input {
-                        id,
-                        bytes: r.suffix.take().map_or_else(empty, Scratch::lease),
-                        at: 0,
-                        fin: mem::take(&mut r.suffix_fin),
-                    });
+                    let fin = mem::take(&mut r.suffix_fin);
+                    let Some(bytes) = r.suffix.take().map_or_else(|| Some(empty()), Scratch::lease) else {
+                        return Ok(self.refuse(q, i, Code::ExcessiveLoad)?.map_or(Step::Again, Step::Event));
+                    };
+                    self.input = Some(Input { id, bytes, at: 0, fin });
                 }
             }
             return Ok(next.map_or(Step::Again, Step::Event));
@@ -905,7 +911,10 @@ impl Connection {
                     if !end {
                         return Ok(None);
                     }
-                    state.join.take().expect("the last part ends the join").lease()
+                    match state.join.take().expect("the last part ends the join").lease() {
+                        Some(section) => section,
+                        None => return self.refuse(q, i, Code::ExcessiveLoad),
+                    }
                 };
                 return self.decode(q, i, section);
             }
@@ -945,9 +954,12 @@ impl Connection {
                 let Ok(mut owned) = Scratch::new(size, &self.budget) else {
                     return self.refuse(q, i, Code::ExcessiveLoad);
                 };
-                self.blocked_used += size;
                 assert_eq!(owned.loan.fill_from(section.bytes()), section.initialized());
-                r.blocked = Some(owned.lease());
+                let Some(blocked) = owned.lease() else {
+                    return self.refuse(q, i, Code::ExcessiveLoad);
+                };
+                self.blocked_used += size;
+                self.requests[i].blocked = Some(blocked);
                 return Ok(None);
             }
             Err(qpack::DecodeError::TooLarge) => return self.refuse(q, i, Code::ExcessiveLoad),
