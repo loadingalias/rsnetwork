@@ -6,6 +6,10 @@ handshake. For HTTP, see [HTTP/3](http3.md). On Tokio and on rsasync, an `Endpoi
 sockets and one task that drives each of its connections. Each other type is a handle that your
 tasks share.
 
+[A request protocol over raw QUIC](quic-protocol-example.md) is a complete program with streams,
+datagrams, a trust failure, backpressure, a timeout, a cancellation, and a close, on Tokio and on
+rsasync.
+
 rsnetwork is in development and has no release. The API has run evidence on macOS aarch64 and on
 Linux x86_64 (glibc and musl), with the tests of `rsnetwork-tokio/tests/quic.rs`, on the
 current-thread and the multi-thread runtime of Tokio. Linux aarch64 has no run evidence yet. On

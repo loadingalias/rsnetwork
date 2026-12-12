@@ -45,5 +45,11 @@ required-features = ["tower"]
 name = "streaming"
 test = true
 
+# A request protocol over raw QUIC on a local worker, with streams and datagrams, which
+# `cargo xtask test` runs as a test.
+[[example]]
+name = "quic_protocol"
+test = true
+
 [lints]
 workspace = true
