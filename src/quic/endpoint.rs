@@ -96,6 +96,9 @@ pub enum Route {
     Dropped,
     /// The listener has no room for a new handshake.
     Refused,
+    /// The datagram is of a connection of the endpoint of this worker number, of the same keys:
+    /// give it to that endpoint. [`Endpoint::worker_of`] tells it with no change of the listener.
+    Forward(u64),
 }
 
 pub(super) struct Issuer {
@@ -257,14 +260,52 @@ impl Endpoint {
         Ok(())
     }
 
+    /// The worker number of another endpoint of these keys whose connection `datagram` is of, as
+    /// [`Route::Forward`] gives it, with no change of this listener: a datagram that is not an
+    /// Initial packet, whose destination connection ID this listener does not route, and whose
+    /// route names another worker. The route does not authenticate the sender: the connection of
+    /// that worker checks each packet.
+    pub fn worker_of(&self, datagram: &[u8]) -> Option<u64> {
+        let Ok(Header::Protected { kind, dcid, .. }) = Header::parse(datagram, keys::CID_BYTES) else {
+            return None;
+        };
+        if self.routes.get(&Key::Local(dcid)).is_some() {
+            return None;
+        }
+        self.elsewhere(kind, &dcid)
+    }
+
+    /// The worker number of another endpoint of these keys that issued `dcid`, for a packet of
+    /// `kind` that this listener does not route. A client chooses the ID of its first Initial
+    /// packets, so an Initial packet starts its connection where it lands.
+    fn elsewhere(&self, kind: PacketKind, dcid: &ConnectionId) -> Option<u64> {
+        if kind == PacketKind::Initial {
+            return None;
+        }
+        self.keys.worker(dcid).filter(|&worker| worker != self.worker)
+    }
+
+    /// The worker number of this listener, and its keys.
+    #[cfg(all(
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub(crate) const fn worker(&self) -> (u64, &Arc<EndpointKeys>) {
+        (self.worker, &self.keys)
+    }
+
     /// Routes one complete UDP payload that arrived on `path`. Pass the same datagram and path to an
     /// accepted or existing connection. The caller supplies space for the stateless reply, which
     /// goes back on `path`. A 1,200-byte buffer fits every reply.
     pub fn route(&mut self, path: Path, bytes: &[u8], reply: &mut [u8], now: Instant) -> Result<Route, Error> {
         let route = self.routed(path, bytes, reply, now)?;
-        // A connection captures each datagram that it takes, and the endpoint each other one.
+        // A connection captures each datagram that it takes, the endpoint of another worker each
+        // datagram that it forwards, and this endpoint each other one.
         if let Some(capture) = &self.config.diagnostics.capture
-            && !matches!(route, Route::Accepted(_) | Route::Existing(_))
+            && !matches!(route, Route::Accepted(_) | Route::Existing(_) | Route::Forward(_))
         {
             let datagram = |from, to, bytes| Datagram {
                 from,
@@ -320,6 +361,9 @@ impl Endpoint {
         // The connection decides what a datagram from a new address means (RFC 9000, section 9).
         if let Some(handle) = self.routes.get(&Key::Local(dcid)) {
             return Ok(Route::Existing(handle));
+        }
+        if let Some(worker) = self.elsewhere(kind, &dcid) {
+            return Ok(Route::Forward(worker));
         }
         if kind != PacketKind::Initial {
             if kind == PacketKind::OneRtt && bytes.len() > 21 && self.keys.worker(&dcid) == Some(self.worker) {

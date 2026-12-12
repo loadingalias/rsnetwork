@@ -363,7 +363,7 @@ enum Source {
 /// The start of the accept tasks of a server. Each task takes its places on its worker first, and
 /// accepts only after each task holds them. So a server that cannot take them on one worker
 /// accepts no connection on any worker.
-struct Start {
+pub(crate) struct Start {
     /// The tasks that do not hold their places yet, or `None` after a refusal of the start.
     taking: Mutex<Option<u32>>,
     /// Wakes each wait when the start settles.
@@ -371,7 +371,7 @@ struct Start {
 }
 
 impl Start {
-    fn new(tasks: u32) -> Self {
+    pub(crate) fn new(tasks: u32) -> Self {
         Self {
             taking: Mutex::new(Some(tasks)),
             settled: rsasync::event::Event::new(),
@@ -380,7 +380,7 @@ impl Start {
 
     /// Counts a task that holds its places (`true`), or refuses the start (`false`): for a task
     /// that cannot take them, or for a call of `serve` that ends before the start.
-    fn report(&self, held: bool) {
+    pub(crate) fn report(&self, held: bool) {
         let settled = {
             let mut taking = self.taking.lock().unwrap_or_else(PoisonError::into_inner);
             *taking = taking.filter(|_| held).map(|tasks| tasks.saturating_sub(1));
@@ -394,7 +394,7 @@ impl Start {
     /// Waits until the start settles. Gives `true` when each task holds its places, and `false`
     /// at a refusal. Each task reports in its first poll, and only the shutdown of the runtime
     /// stops one before it, which ends this wait too.
-    async fn wait(&self) -> bool {
+    pub(crate) async fn wait(&self) -> bool {
         loop {
             // The wait counts from its call, so a start that settles after the check ends it.
             let settled = self.settled.wait();

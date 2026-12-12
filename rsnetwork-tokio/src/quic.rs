@@ -94,6 +94,21 @@ impl Endpoint {
         Self::start(bind::Endpoint::server(udp, listener, pools))
     }
 
+    /// A server endpoint on `socket` with `listener` in the group `workers`, as
+    /// [`bind::Endpoint::server_in`] gives: the endpoints of the other worker numbers of its keys
+    /// give it the datagrams of its connections, and it gives them theirs.
+    ///
+    /// Refuses as [`server`](Self::server) and `server_in` do.
+    pub fn server_in(
+        socket: UdpSocket,
+        listener: quic::Endpoint,
+        workers: &bind::Workers,
+        pools: Pools,
+    ) -> Result<Self, Error> {
+        let udp = Udp::new(socket).map_err(socket_error)?;
+        Self::start(bind::Endpoint::server_in(udp, listener, workers, pools))
+    }
+
     /// A server endpoint on `socket` with `listener`, as [`server`](Self::server) gives, whose
     /// connections carry HTTP/3 with `settings`. Offer the ALPN name `h3` in the TLS
     /// configuration of `listener`.

@@ -485,16 +485,55 @@ fn one_live_listener_holds_each_worker_and_a_listener_of_another_worker_resets_n
     let limits = EndpointLimits::default();
     let second = Endpoint::new(&server, keys.clone(), 37, limits, Limits::DEFAULT, &budget());
     assert_matches!(second, Err(error) if error.kind() == Kind::Misuse);
-    // A listener of another worker takes over while the first one drains: a packet of the live
-    // connection that reaches it gets no reset.
+    // A listener of another worker gives a packet of the live connection no reset: it routes it
+    // to the worker of the connection, with no change of its state.
     let mut next = Endpoint::new(&server, keys.clone(), 38, limits, Limits::DEFAULT, &budget()).unwrap();
     client.ping();
     let packet = Pair::send(&mut client, at(0)).remove(0);
     let mut reply = [0; 1200];
-    assert_eq!(next.route(addr, &packet, &mut reply, at(0)).unwrap(), Route::Dropped);
+    assert_eq!((next.worker_of(&packet), endpoint.worker_of(&packet)), (Some(37), None));
+    assert_eq!(
+        next.route(addr, &packet, &mut reply, at(0)).unwrap(),
+        Route::Forward(37)
+    );
     // The first listener ends, and its worker number is free again.
     drop(endpoint);
     Endpoint::new(&server, keys, 37, limits, Limits::DEFAULT, &budget()).unwrap();
+}
+
+#[test]
+fn the_connection_ids_of_one_connection_share_no_visible_field() {
+    let (config, server, keys) = configs();
+    let limits = Limits {
+        connection_ids_max: 8,
+        ..Limits::DEFAULT
+    };
+    let admission = EndpointLimits {
+        connections_max: 4,
+        handshakes_max: 2,
+        retry_at: 2,
+        ..EndpointLimits::default()
+    };
+    let mut endpoint = Endpoint::new(&server, keys.clone(), 37, admission, limits, &budget()).unwrap();
+    let route = path(CLIENT_PORT, SERVER_PORT);
+    let mut client = Connection::client(&config, "server.test", route, limits, &budget(), at(0)).unwrap();
+    let handle = handshake(&mut endpoint, &mut client, address(4301)).handle;
+    let ids: Vec<ConnectionId> = endpoint
+        .with_connection(handle, |c| c.local_ids())
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(ids.len(), 8);
+    assert!(ids.iter().all(|id| keys.worker(id) == Some(37)));
+    // An observer sees each byte of each ID. At each position, the IDs of the connection take
+    // more than one value: the worker number and the issue order are in one encrypted block.
+    for (position, byte) in ids[0].as_bytes().iter().enumerate() {
+        assert!(
+            ids.iter().any(|id| id.as_bytes()[position] != *byte),
+            "each ID of the connection has the same byte at {position}"
+        );
+    }
 }
 
 #[test]

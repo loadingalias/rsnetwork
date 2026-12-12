@@ -10,8 +10,8 @@ rsnetwork is in development and has no release. The API has run evidence on macO
 Linux x86_64 (glibc and musl), with the tests of `rsnetwork-tokio/tests/quic.rs`, on the
 current-thread and the multi-thread runtime of Tokio. Linux aarch64 has no run evidence yet. On
 rsasync, the same cases run in the local and the movable mode with
-`rsnetwork-rsasync/tests/quic.rs`, on macOS aarch64 with kqueue. rsasync on Linux has no run
-evidence yet.
+`rsnetwork-rsasync/tests/quic.rs`, on macOS aarch64 with kqueue and on Linux x86_64 (Ubuntu 26.04)
+with io_uring.
 
 ## Prerequisites
 
@@ -21,7 +21,9 @@ evidence yet.
 - A `tls::ServerConfig` and a `tls::ClientConfig`, as on the [TLS page](tls.md#configure-each-end).
   Put the ALPN name of your protocol in their `protocols`: QUIC needs one (RFC 9001, section 8.1).
 - For a server: `quic::EndpointKeys`, which the workers of one service share, and a listener,
-  `quic::Endpoint`, with its `EndpointLimits` and the `quic::Limits` of each connection.
+  `quic::Endpoint`, with its `EndpointLimits` and the `quic::Limits` of each connection. To serve
+  one address from several threads, see
+  [serve one address on several workers](#serve-one-address-on-several-workers).
 - `Pools` for the receive regions. Give slots of 64 KiB: on Linux, one coalesced receive (GRO)
   fills up to 64 KiB, and the endpoint drops a receive that its slot truncates.
 - A budget for each connection: see [limits](limits.md#quic).
@@ -441,6 +443,79 @@ The socket receives into the regions of `pools`, which the transport opens in pl
 copy. A receive that waits keeps its region, so give the pools one slot for each socket of the
 endpoint, more than the views that your streams keep. HTTP/3 does not run on rsasync yet.
 
+## Serve one address on several workers
+
+Each listener has a worker number, the third argument of `quic::Endpoint::new`. The connection
+IDs that it issues carry that number, encrypted with its `EndpointKeys`, so two IDs of one
+connection share no visible byte. Listeners of one set of keys, each with its own worker number,
+can serve one address: for example one socket on each thread, in a reuse-port group. The kernel
+gives each datagram to a socket by a hash of its addresses. When a client moves to a new address,
+its datagrams can reach another worker. `rsnetwork::bind::quic::Workers` joins the endpoints of
+these listeners. An endpoint gives each receive region whose first datagram has an ID of another
+worker to the queue of that worker, with no copy, and that worker opens it. Each connection stays
+on the worker that took its first datagram.
+
+On rsasync, `quic::Server::serve` does all of this on the local workers of the runtime, on Linux.
+It binds one socket on each worker in a reuse-port group, makes the listener of each worker with
+your function, and runs your handler for each connection on its worker. This server uses the
+`echo` function of [the example above](#run-quic-on-rsasync):
+
+```rust
+use core::net::SocketAddr;
+use std::sync::Arc;
+
+use rsasync::driver::UdpOptions;
+use rsasync::runtime::Handle;
+use rsnetwork::drive::Error;
+use rsnetwork::host::Pools;
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::tls::ServerConfig;
+use rsnetwork_rsasync::quic::Server;
+
+/// Serves `address` on each local worker of the runtime of `handle`.
+async fn serve_on_each_worker(
+    handle: &mut Handle,
+    address: SocketAddr,
+    config: ServerConfig,
+    pools: Pools,
+) -> Result<Server, Error> {
+    let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT)?);
+    let budget = pools.budget().clone();
+    // Each worker makes its listener with its own worker number.
+    let make = move |worker| {
+        let limits = EndpointLimits::default();
+        quic::Endpoint::new(&config, Arc::clone(&keys), worker, limits, Limits::DEFAULT, &budget)
+    };
+    Server::serve(handle, address, UdpOptions::default(), pools, make, echo).await
+}
+```
+
+- The server serves only when each worker holds its listener and its endpoint, so no worker took a
+  connection before. Else `serve` refuses with the error of the first worker that failed: of your
+  function, of its endpoint, or of the bind.
+- `server.forwards(worker)` gives the counts of one worker: `forwarded`, the regions that it gave
+  to another worker; `dropped`, the regions that it dropped because the queue of their worker was
+  full; and `misrouted`, the datagrams of another worker that it could not forward, for example a
+  later datagram of a coalesced receive. The connection of a dropped datagram counts a loss and
+  sends again. These counts show that the drop was local.
+- The queue of each worker has 16 places. A queued region holds a slot of the pools of the worker
+  that received it, until the other worker drops it.
+- `server.close(code).await` closes each connection with `code`, and joins each task: the driver
+  of each worker, and the task of each connection after its handler returns. A drop of the server
+  cancels each task.
+
+macOS gives each datagram of a reuse-port group to the socket that bound last, so the server is
+only on Linux. On another binding, or with your own threads, make the group yourself:
+`Workers::new(workers, places, pools.budget())` with the number of workers, and for each worker
+`Endpoint::server_in(socket, listener, &workers, pools)` with its listener. `workers.report(worker)`
+gives its counts. `server_in` refuses with `Kind::Misuse` when the worker number of the listener
+is not below the number of workers, or when another endpoint of the group has other keys.
+
+The forward path has run evidence on macOS aarch64 with kqueue, with two local workers of rsasync
+that bind one address one after the other, and the server on Linux x86_64 (Ubuntu 26.04) with
+io_uring, with a client that moves until another worker takes its datagrams
+(`rsnetwork-rsasync/tests/quic_workers.rs`). Linux aarch64 has no run evidence yet.
+
 ## Drive QUIC from your own loop
 
 The endpoint of each binding is the driver of `rsnetwork::bind::quic` on the UDP socket of the
@@ -452,7 +527,10 @@ sends in its call, and a completion socket, whose kernel works on the region lat
 contract with no copy. Without a runtime, drive a `quic::Connection` from your own loop:
 see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
 of one coalesced receive to several connections splits the walk with `Datagrams::split`, and gives
-each datagram to its connection.
+each datagram to its connection. `quic::Endpoint::route` gives `Route::Forward(worker)` for a
+datagram of a connection of another worker of the same keys, and `worker_of(datagram)` tells it
+before the route, with no change of the listener: give that datagram to the listener of that
+worker.
 
 ## Version-specific packet protection
 

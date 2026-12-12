@@ -149,8 +149,8 @@ On macOS, each datagram goes alone and arrives alone: macOS has no segmentation 
   ends with it. This costs one small allocation, the count of the holders of the region, for each
   batch of up to 64 KiB, and no copy.
 
-The rsasync socket has run evidence on macOS aarch64 with kqueue, in each mode. Linux has no run
-evidence yet.
+The rsasync socket has run evidence in each mode on macOS aarch64 with kqueue, and on Linux x86_64
+(Ubuntu 26.04) with io_uring, with GSO and GRO. Linux aarch64 has no run evidence yet.
 
 ## On your own event loop
 

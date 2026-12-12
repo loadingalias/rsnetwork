@@ -36,6 +36,12 @@ use crate::Clock;
 use crate::socket::{Armed, expired};
 use crate::udp::Udp;
 
+// The kernel spreads the datagrams of a reuse-port group only on Linux.
+#[cfg(target_os = "linux")]
+mod server;
+#[cfg(target_os = "linux")]
+pub use server::Server;
+
 /// The UDP socket of a QUIC endpoint, in the mode of `S`.
 #[derive(Debug)]
 pub struct Socket<S> {
@@ -50,6 +56,17 @@ pub struct Socket<S> {
     sending: Option<(usize, usize)>,
     /// The output region that a send holds comes back here when the kernel ends with it.
     home: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+/// `options` with the options of a QUIC socket: the packet metadata, don't-fragment, and on Linux
+/// the coalesced receive.
+fn quic_options(options: UdpOptions) -> UdpOptions {
+    UdpOptions {
+        metadata: true,
+        dont_fragment: true,
+        gro: cfg!(target_os = "linux"),
+        ..options
+    }
 }
 
 /// The output region that a send holds, as the bytes of its datagrams. Its drop gives the region
@@ -84,14 +101,12 @@ impl<S: Udp> Socket<S> {
     /// Refuses when the worker has no room for the bind, or when the system refuses the address
     /// or an option.
     pub async fn bind(address: SocketAddr, options: UdpOptions) -> Result<Self, Error> {
-        let options = UdpOptions {
-            metadata: true,
-            dont_fragment: true,
-            gro: cfg!(target_os = "linux"),
-            ..options
-        };
-        let socket = S::bind(address, options).await?;
-        Ok(Self {
+        Ok(Self::adopt(S::bind(address, quic_options(options)).await?))
+    }
+
+    /// The QUIC socket of `socket`, which a bind with [`quic_options`] made.
+    fn adopt(socket: S) -> Self {
+        Self {
             local: socket.local_addr(),
             socket,
             report: Report::default(),
@@ -99,7 +114,7 @@ impl<S: Udp> Socket<S> {
             datagrams: Datagrams::with_capacity(BATCH),
             sending: None,
             home: Arc::new(Mutex::new(None)),
-        })
+        }
     }
 
     /// The counts of the sends and receives of the socket, from the results of the kernel: a
@@ -345,6 +360,22 @@ impl<S: Udp> Endpoint<S> {
     /// [`accept`]: bind::Endpoint::accept
     pub fn server(socket: Socket<S>, listener: quic::Endpoint, pools: Pools) -> Result<Self, Error> {
         let (inner, driver) = bind::Endpoint::server(socket, listener, pools)?;
+        Self::start(inner, driver)
+    }
+
+    /// A server endpoint on `socket` with `listener` in the group `workers`, as
+    /// [`bind::Endpoint::server_in`] gives: the endpoints of the other worker numbers of its keys
+    /// give it the datagrams of its connections, and it gives them theirs. Its driver runs in a
+    /// task, as for [`client`](Self::client).
+    ///
+    /// Refuses as `server_in` does, and when the runtime spawns no task.
+    pub fn server_in(
+        socket: Socket<S>,
+        listener: quic::Endpoint,
+        workers: &bind::Workers,
+        pools: Pools,
+    ) -> Result<Self, Error> {
+        let (inner, driver) = bind::Endpoint::server_in(socket, listener, workers, pools)?;
         Self::start(inner, driver)
     }
 

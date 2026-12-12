@@ -123,35 +123,35 @@ impl Counts {
     }
 }
 
-/// The close of a server, which each of its accept tasks waits for: its deadline, once it is set.
-/// Only the accept tasks wait on it, so it has one waker place for each one, and the connections
-/// wait on their own [`Close`].
+/// The close of a server, which each of its accept tasks waits for: its value, once it is set, the
+/// deadline of a TCP server or the code of a QUIC server. Only the accept tasks wait on it, so it
+/// has one waker place for each one, and the connections wait on their own [`Close`].
 #[derive(Debug)]
-pub(crate) struct Signal {
-    state: Mutex<(Option<Deadline>, Vec<Option<Waker>>)>,
+pub(crate) struct Signal<T = Deadline> {
+    state: Mutex<(Option<T>, Vec<Option<Waker>>)>,
 }
 
-impl Signal {
-    /// The close of a server with `tasks` accept tasks, with no deadline yet.
+impl<T: Copy> Signal<T> {
+    /// The close of a server with `tasks` accept tasks, not set yet.
     pub(crate) fn new(tasks: u32) -> Self {
         Self {
             state: Mutex::new((None, (0..tasks).map(|_| None).collect())),
         }
     }
 
-    /// Sets the deadline of the close, and wakes each wait.
-    pub(crate) fn close(&self, deadline: Deadline) {
+    /// Sets the close to `value`, and wakes each wait.
+    pub(crate) fn close(&self, value: T) {
         let wakers = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = Some(deadline);
+            state.0 = Some(value);
             core::mem::take(&mut state.1)
         };
         wakers.into_iter().flatten().for_each(Waker::wake);
     }
 
-    /// The deadline of the close, or `None` before it: then `cx`, the accept task with the index
+    /// The value of the close, or `None` before it: then `cx`, the accept task with the index
     /// `task`, wakes at the close.
-    pub(crate) fn poll(&self, task: usize, cx: &Context<'_>) -> Option<Deadline> {
+    pub(crate) fn poll(&self, task: usize, cx: &Context<'_>) -> Option<T> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (deadline, wakers) = &mut *state;
         if deadline.is_none() {

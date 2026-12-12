@@ -290,7 +290,7 @@ impl<S: Socket> Endpoint<S> {
         pools: Pools,
     ) -> Result<(Self, Driver<S>), Error> {
         let listener = Box::try_new(listener).map_err(|_| NO_ROOM)?;
-        Self::start(socket, End::Server(listener), pools, Some(settings))
+        Self::start(socket, End::Server(listener), pools, Some(settings), None)
     }
 
     /// Waits for the next HTTP/3 connection whose handshake completed, as

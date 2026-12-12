@@ -257,16 +257,9 @@ impl Pools {
         found.map_err(|_| Error::new(Kind::Misuse, "the thread exits: it has no pool"))?
     }
 
-    /// The budget that the pools charge, which the QUIC endpoint of a binding charges too.
-    #[cfg(feature = "tls")]
-    #[cfg(all(
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))]
-    pub(crate) fn budget(&self) -> &Budget {
+    /// The budget that the pools charge, which the QUIC endpoints of a binding and their forward
+    /// queues charge too.
+    pub fn budget(&self) -> &Budget {
         &self.0.budget
     }
 

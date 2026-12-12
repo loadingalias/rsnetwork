@@ -49,6 +49,9 @@ use crate::quic::{
 use crate::tls::{ExportError, Negotiated};
 
 pub mod http3;
+mod workers;
+
+pub use workers::{Forwards, Workers};
 
 /// The events that the driver takes from one connection in one step. Then the connection goes on
 /// in the next turn of the driver.
@@ -503,6 +506,8 @@ pub struct State<S: Socket> {
     /// The budget of the pools: it pays for the output region of each socket, and for the address
     /// tokens of a client.
     budget: Budget,
+    /// The forward queues of a server of a group, and the index of the queue of this endpoint.
+    group: Option<(Workers, usize)>,
     /// The connection that sends first in the next turn.
     next: usize,
     _slots: Option<Permit>,
@@ -795,6 +800,7 @@ impl<S: Socket> State<S> {
             locals,
             joining: Vec::new(),
             budget,
+            group: None,
             end,
             slots: Vec::new(),
             by_slot: Vec::new(),
@@ -996,15 +1002,37 @@ impl<S: Socket> State<S> {
 
     /// Gives each datagram of a received region to its connection. Gives the length of a
     /// stateless reply in `reply`, and its path, when the listener answers one of them.
+    ///
+    /// A server of a group gives a region whose first datagram is of a connection of another
+    /// worker to that worker, whole: the datagrams of one coalesced receive have one source and
+    /// one destination. A datagram of another worker that the endpoint cannot forward drops, and
+    /// the endpoint counts it: a later datagram of a region, or one of a forwarded region.
     fn arrive(
         &mut self,
-        region: Backing,
-        received: Received,
+        Arrived {
+            region,
+            received,
+            forwarded,
+            ..
+        }: Arrived,
         reply: &mut [u8; REPLY_BYTES],
         now: Instant,
         wakes: &mut Vec<Waker>,
     ) -> Option<(usize, Path)> {
         let cid_bytes = self.cid_bytes?;
+        if let (Some((workers, own)), End::Server(listener)) = (&self.group, &self.end)
+            && !forwarded
+        {
+            let bytes = &region.bytes()[..received.len.min(region.initialized())];
+            let first = received
+                .endpoint
+                .segment
+                .map_or(bytes.len(), |size| size.get().min(bytes.len()));
+            if let Some(worker) = listener.worker_of(&bytes[..first]) {
+                workers.give(*own, worker, region, received, wakes);
+                return None;
+            }
+        }
         let (path, walk) = received.packets(region, cid_bytes).ok()?;
         let mut walk = walk.split();
         let mut answer = None;
@@ -1020,6 +1048,12 @@ impl<S: Socket> State<S> {
                 }
                 Some(Ok(Route::Reply(len))) => {
                     answer.get_or_insert((len, path));
+                    None
+                }
+                Some(Ok(Route::Forward(_))) => {
+                    if let Some((workers, own)) = &self.group {
+                        workers.misrouted(*own);
+                    }
                     None
                 }
                 Some(Ok(Route::Dropped | Route::Refused) | Err(_)) => None,
@@ -1210,6 +1244,8 @@ struct Arrived {
     port: usize,
     region: Backing,
     received: Received,
+    /// The endpoint of another worker received the region, and forwarded it here.
+    forwarded: bool,
 }
 
 /// The driver of the sockets of one endpoint: it moves the datagrams of each connection of the
@@ -1224,6 +1260,8 @@ pub struct Driver<S: Socket> {
     /// its call gives it back at once, so these sockets share it. A socket whose receive waits
     /// keeps its own region until the receive ends.
     spare: Option<Backing>,
+    /// The forward queues of a server of a group, and the index of the queue of this endpoint.
+    group: Option<(Workers, usize)>,
     reply: [u8; REPLY_BYTES],
     /// The socket that receives first in the next turn.
     next: usize,
@@ -1234,6 +1272,16 @@ impl<S: Socket> core::fmt::Debug for Driver<S> {
         f.debug_struct("Driver")
             .field("sockets", &self.ports.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// A driver that ends closes the queue of its worker, so the regions in it go back to their
+/// pools, and each later one drops.
+impl<S: Socket> Drop for Driver<S> {
+    fn drop(&mut self) {
+        if let Some((workers, own)) = &self.group {
+            workers.close(*own);
+        }
     }
 }
 
@@ -1284,8 +1332,15 @@ impl<S: Socket> Driver<S> {
                         ports.append(&mut state.joining);
                         moved = true;
                     }
-                    let answer = arrived.and_then(|Arrived { port, region, received }| {
-                        Some((port, state.arrive(region, received, reply, now, wakes)?))
+                    let answer = arrived.and_then(|arrived| {
+                        // A forwarded region came to the socket of another worker at the address of
+                        // the group, which a socket of this endpoint has too.
+                        let port = if arrived.forwarded {
+                            state.port(arrived.received.endpoint.local)
+                        } else {
+                            arrived.port
+                        };
+                        Some((port, state.arrive(arrived, reply, now, wakes)?))
                     });
                     state.driver = Some(cx.waker().clone());
                     for port in 0..ports.len() {
@@ -1387,6 +1442,16 @@ impl<S: Socket> Driver<S> {
     /// Receives one region of a socket, from the socket after the last one that received: gives
     /// the region, or `None` after a receive that the socket truncated or that a peer refused.
     fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Arrived>, Error>> {
+        if let Some((workers, own)) = &self.group
+            && let Some((region, received)) = workers.take(*own, cx)
+        {
+            return Poll::Ready(Ok(Some(Arrived {
+                port: 0,
+                region,
+                received,
+                forwarded: true,
+            })));
+        }
         let count = self.ports.len();
         for offset in 0..count {
             let port = (self.next + offset) % count;
@@ -1411,7 +1476,12 @@ impl<S: Socket> Driver<S> {
                         Kind::Misuse,
                         "a UDP socket of the QUIC endpoint gave no region with its datagrams",
                     ))?;
-                    Ok(Some(Arrived { port, region, received }))
+                    Ok(Some(Arrived {
+                        port,
+                        region,
+                        received,
+                        forwarded: false,
+                    }))
                 }
                 Ok(Arrival::Truncated) => {
                     self.keep(region);
@@ -1488,7 +1558,7 @@ impl<S: Socket> Endpoint<S> {
             names_max: TOKEN_NAMES_DEFAULT,
             _room: None,
         };
-        Self::start(socket, End::Client(tokens), pools, None)
+        Self::start(socket, End::Client(tokens), pools, None, None)
     }
 
     /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`,
@@ -1499,10 +1569,42 @@ impl<S: Socket> Endpoint<S> {
     /// Refuses with [`Kind::Overload`] when the budget of the listener or the allocator refuses.
     pub fn server(socket: S, listener: quic::Endpoint, pools: Pools) -> Result<(Self, Driver<S>), Error> {
         let listener = Box::try_new(listener).map_err(|_| NO_ROOM)?;
-        Self::start(socket, End::Server(listener), pools, None)
+        Self::start(socket, End::Server(listener), pools, None, None)
     }
 
-    fn start(socket: S, end: End, pools: Pools, http: Option<http3::Settings>) -> Result<(Self, Driver<S>), Error> {
+    /// A server endpoint on `socket` with `listener`, as [`server`](Self::server) gives, in the
+    /// group `workers`: the endpoints of the other worker numbers of the keys of `listener` give
+    /// it the datagrams of its connections, and it gives them theirs. Give each endpoint of the
+    /// group the address of the group, for example one socket of a reuse-port group on each
+    /// thread.
+    ///
+    /// Refuses as [`server`](Self::server) does, and with [`Kind::Misuse`] when the worker number
+    /// of `listener` has no queue in `workers`, or when another endpoint of `workers` has other
+    /// keys.
+    pub fn server_in(
+        socket: S,
+        listener: quic::Endpoint,
+        workers: &Workers,
+        pools: Pools,
+    ) -> Result<(Self, Driver<S>), Error> {
+        let (worker, keys) = listener.worker();
+        let own = workers.join(worker, keys)?;
+        let listener = Box::try_new(listener).map_err(|_| NO_ROOM);
+        let started = listener
+            .and_then(|listener| Self::start(socket, End::Server(listener), pools, None, Some((workers.clone(), own))));
+        if started.is_err() {
+            workers.close(own);
+        }
+        started
+    }
+
+    fn start(
+        socket: S,
+        end: End,
+        pools: Pools,
+        http: Option<http3::Settings>,
+        group: Option<(Workers, usize)>,
+    ) -> Result<(Self, Driver<S>), Error> {
         let budget = pools.budget().clone();
         let local = socket.local_addr();
         // The room of the ports of the driver and of the addresses of the state.
@@ -1513,6 +1615,7 @@ impl<S: Socket> Endpoint<S> {
         ports.push(first);
         let mut state = State::new(end, local, budget)?;
         state.http = http;
+        state.group.clone_from(&group);
         let shared = S::share(state);
         let driver = Driver {
             shared: shared.clone(),
@@ -1520,6 +1623,7 @@ impl<S: Socket> Endpoint<S> {
             pools,
             slot: SlotWait::default(),
             spare: None,
+            group,
             reply: [0; REPLY_BYTES],
             next: 0,
         };
