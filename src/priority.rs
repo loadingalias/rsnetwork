@@ -103,7 +103,14 @@ impl Priority {
     /// it gives the default as one line too.
     pub fn of_lines<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut parameters = Parameters::default();
-        for line in lines {
+        for (index, mut line) in lines.into_iter().enumerate() {
+            // After the comma of the join, the dictionary skips spaces and tabs (RFC 9651, section
+            // 4.2.2). A line alone skips only spaces.
+            while let [b' ' | b'\t', rest @ ..] = line
+                && index > 0
+            {
+                line = rest;
+            }
             let mut members = 0_usize;
             let parsed = structured::dictionary(line, |key, value| {
                 members = members.saturating_add(1);

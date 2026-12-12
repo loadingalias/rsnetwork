@@ -99,7 +99,17 @@ fn request(method: Method<'_>, target: Target<'_>, form: TargetForm<'_>, authori
         return;
     }
     let host = Field::new(b"Host", authority.as_bytes()).expect("an authority is a field value");
-    let mut out = WriteLoan::new(Vec::with_capacity(4096));
+    // The values, and at most 64 bytes of the start line, the separators, and the framing field.
+    let parts = [
+        method.as_bytes(),
+        target.as_bytes(),
+        authority.as_bytes(),
+        field.name(),
+        field.value(),
+    ];
+    let mut out = WriteLoan::new(Vec::with_capacity(
+        parts.iter().map(|part| part.len()).sum::<usize>() + 64,
+    ));
     write_request(&mut out, method, target, &[host, field], Framing::Length(0))
         .expect("the writer takes checked values");
     let bytes = out.into_inner();
@@ -130,7 +140,7 @@ fn request(method: Method<'_>, target: Target<'_>, form: TargetForm<'_>, authori
 
 /// Writes a response with the status and the field, and parses it back.
 fn response(status: Status, field: Field<'_>) {
-    let mut out = WriteLoan::new(Vec::with_capacity(4096));
+    let mut out = WriteLoan::new(Vec::with_capacity(field.name().len() + field.value().len() + 64));
     write_head(&mut out, status, &[field], Framing::Length(0)).expect("the writer takes checked values");
     let bytes = out.into_inner();
     let head = ResponseParser::new(WIDE).parse(&bytes, Method::GET);

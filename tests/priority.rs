@@ -152,6 +152,23 @@ fn the_field_of_each_priority_reads_back_as_that_priority() {
     }
 }
 
+/// The lines of a field give the priority of their join with a comma and a space (RFC 9651,
+/// section 4.2): after the comma, the dictionary skips a tab too. The fuzz target `priority`
+/// found the tab (`fuzz/seeds/priority/e1-20261212`).
+#[test]
+fn the_lines_of_a_field_skip_the_whitespace_that_their_join_skips() {
+    for lines in [
+        &[&b"u"[..], b"\ti"][..],
+        &[b"u=1", b" \t i"],
+        &[b"i", b"\t"],
+        &[b"\ti", b"u=1"],
+    ] {
+        let joined = lines.join(&b", "[..]);
+        let expected = Priority::parse(&joined).unwrap_or(Priority::DEFAULT);
+        assert_eq!(Priority::of_lines(lines.iter().copied()), expected, "{lines:?}");
+    }
+}
+
 #[test]
 fn the_last_member_of_a_parameter_wins_also_when_the_receiver_ignores_its_value() {
     let urgent = |urgency| Priority {
