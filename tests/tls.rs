@@ -29,8 +29,8 @@ use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimi
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    Authentication, ChaCha20Rng, ClientConfig, ClientOptions, Closure, Copies, Entropy, Group, Handshake, Identity,
-    KeyExchangeProfile, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Tls,
+    Authentication, ChaCha20Rng, ClassicalSelection, ClientConfig, ClientOptions, Closure, Copies, Entropy, Group,
+    Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Tls,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -833,6 +833,23 @@ fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts
     assert_eq!(pair.body, BODY);
 }
 
+fn profile_client(profile: KeyExchangeProfile, entropy: Entropy, resumption: Resumption) -> ClientConfig {
+    ClientConfig::with_key_exchange(
+        ClientOptions {
+            roots: &[certificate(CA)],
+            identity: None,
+            protocols: &[b"http/1.1"],
+            resumption,
+            budget: &budget(),
+            clock: Arc::new(At(VALID)),
+            entropy,
+            diagnostics: Default::default(),
+        },
+        profile,
+    )
+    .unwrap()
+}
+
 #[test]
 fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_order() {
     use rustls::crypto::kx::NamedGroup;
@@ -840,25 +857,12 @@ fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_orde
     for (profile, expected) in [
         (
             KeyExchangeProfile::Default,
-            &[NamedGroup::X25519MLKEM768, NamedGroup::X25519][..],
+            &[NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::secp256r1][..],
         ),
         (KeyExchangeProfile::Strict, &[NamedGroup::X25519MLKEM768][..]),
         (KeyExchangeProfile::Classical, &[NamedGroup::X25519][..]),
     ] {
-        let config = ClientConfig::with_key_exchange(
-            ClientOptions {
-                roots: &[certificate(CA)],
-                identity: None,
-                protocols: &[],
-                resumption: Resumption::Off,
-                budget: &budget(),
-                clock: Arc::new(At(VALID)),
-                entropy: Entropy::System,
-                diagnostics: Default::default(),
-            },
-            profile,
-        )
-        .unwrap();
+        let config = profile_client(profile, Entropy::System, Resumption::Off);
         let mut connection = client(&config, "server.test", LIMITS);
         drive(&mut connection, |_, _| {});
         let mut input = VecInput::default();
@@ -881,20 +885,7 @@ fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_orde
 fn a_seeded_run_replays_each_byte_of_its_handshake_and_request() {
     let run = |seed: u8, profile, expected| {
         let root = ChaCha20Rng::from_seed([seed; ChaCha20Rng::SEED_SIZE]);
-        let client = ClientConfig::with_key_exchange(
-            ClientOptions {
-                roots: &[certificate(CA)],
-                identity: None,
-                protocols: &[b"http/1.1"],
-                resumption: Resumption::Off,
-                budget: &budget(),
-                clock: Arc::new(At(VALID)),
-                entropy: Entropy::Seeded(root.child(b"client\0\0", 0)),
-                diagnostics: Default::default(),
-            },
-            profile,
-        )
-        .unwrap();
+        let client = profile_client(profile, Entropy::Seeded(root.child(b"client\0\0", 0)), Resumption::Off);
         let server = ServerConfig::with_key_exchange(
             ServerOptions {
                 identity: identity(SERVER),
@@ -922,7 +913,7 @@ fn a_seeded_run_replays_each_byte_of_its_handshake_and_request() {
         (KeyExchangeProfile::Strict, (Group::X25519_MLKEM768, None)),
         (
             KeyExchangeProfile::Classical,
-            (Group::X25519, Some(rsnetwork::tls::ClassicalSelection::ExplicitProfile)),
+            (Group::X25519, Some(ClassicalSelection::ExplicitProfile)),
         ),
     ] {
         let first = run(1, profile, expected);
@@ -948,6 +939,10 @@ fn peer_config(suite: &'static Tls13CipherSuite, fragment: Option<usize>) -> Arc
         tls13_cipher_suites: Cow::Owned(vec![suite]),
         ..rscrypto_rustls::default_provider()
     };
+    peer_with(provider, fragment)
+}
+
+fn peer_with(provider: CryptoProvider, fragment: Option<usize>) -> Arc<rustls::ServerConfig> {
     let chain = Arc::new(Chain::from_cert_chain(vec![certificate(SERVER.0)]).unwrap());
     let key = PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap();
     let mut config = rustls::ServerConfig::builder_with_details(Arc::new(provider), Arc::new(At(VALID)))
@@ -1042,6 +1037,31 @@ fn round(client: &mut Connection<Tls<Client>>, peer: &mut Peer, body: &mut Vec<u
     let response = peer.send(RESPONSE);
     give(client, &response, Receive::Lent);
     exchange(client, peer, body);
+}
+
+#[test]
+fn a_p256_only_server_can_request_a_share_on_both_full_and_resumed_handshakes() {
+    let server = peer_with(
+        CryptoProvider {
+            kx_groups: Cow::Owned(vec![rscrypto_rustls::kx_group::SECP256R1]),
+            ..rscrypto_rustls::default_provider()
+        },
+        None,
+    );
+    let entropy = Entropy::Seeded(ChaCha20Rng::from_seed([1; ChaCha20Rng::SEED_SIZE]));
+    let config = profile_client(KeyExchangeProfile::Default, entropy, SESSIONS);
+    for handshake in [Handshake::Retried, Handshake::ResumedWithRetry] {
+        let mut peer = Peer::new(&server);
+        let mut client = client(&config, "server.test", LIMITS);
+        let mut body = Vec::new();
+        round(&mut client, &mut peer, &mut body);
+        assert_eq!(body, BODY);
+        let facts = client.parts().0.negotiated().unwrap();
+        assert_eq!(
+            (facts.group, facts.classical_selection, facts.handshake),
+            (Group::SECP256R1, Some(ClassicalSelection::PeerSelected), handshake)
+        );
+    }
 }
 
 #[test]

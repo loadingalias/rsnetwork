@@ -76,8 +76,8 @@ certificate, or an ALPN name that is empty or longer than 255 bytes. With
 `Resumption::Process(n)`, they charge the `n` places of the session store to `budget` first, and
 refuse with `Kind::Overload` when it cannot pay.
 
-`ClientConfig::new` and `ServerConfig::new` use the default hybrid profile. The first ClientHello offers X25519MLKEM768 and X25519 with both key shares.
-Use `with_key_exchange` to require hybrid or classical key exchange for a configuration. [Choose a key-exchange profile](pq-profiles.md)
+`ClientConfig::new` and `ServerConfig::new` prefer X25519MLKEM768, then X25519, then P-256.
+The client sends a P-256 share only on request. Use `with_key_exchange` to [require hybrid or X25519 alone](pq-profiles.md).
 
 The TLS 1.3 cipher suites are AES-256-GCM, AES-128-GCM, and ChaCha20-Poly1305. TLS 1.2 and 0-RTT are off.
 
@@ -271,14 +271,14 @@ pool has each slot back, and the budget has each other byte back.
 
 ## Negotiated facts
 
-`Tls::negotiated()` gives `None` before the handshake completed. After it, it gives:
+`Tls::negotiated()` gives `None` until the handshake completes. Then it gives `Some(Negotiated)`.
 
 | Field | Value |
 | --- | --- |
-| `group` | The key-exchange group, by its IANA code point: `Group::X25519_MLKEM768` or `Group::X25519` |
-| `classical_selection` | Why this end negotiated X25519, or `None` for hybrid key exchange |
+| `group` | `Group::X25519_MLKEM768`, `Group::X25519`, or `Group::SECP256R1` (P-256) |
+| `classical_selection` | [Why this end negotiated a classical group](pq-profiles.md#read-the-result), or `None` for hybrid key exchange |
 | `protocol` | The ALPN name that the server selected, or `None` |
-| `handshake` | `Handshake::Full`, `Handshake::Retried` (after a HelloRetryRequest), or `Handshake::Resumed` |
+| `handshake` | Without a HelloRetryRequest, `Handshake::Full` or `Handshake::Resumed`. With one, `Handshake::Retried` or `Handshake::ResumedWithRetry`. |
 | `peer` | `Some(Peer { certificate, authentication })`: the DER of the end-entity certificate of the peer that your roots verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `None` for a client with no certificate |
 
 ECDSA, Ed25519, and RSA are classical signatures. ML-DSA (FIPS 204, with the identifiers of RFC

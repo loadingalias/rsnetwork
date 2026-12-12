@@ -7,7 +7,8 @@ use super::Group;
 /// The key exchanges this end permits. Certificate authentication has its own policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyExchangeProfile {
-    /// Offer X25519MLKEM768 and X25519. A server prefers the hybrid group, even when it needs a second ClientHello.
+    /// Prefer X25519MLKEM768, then X25519, then P-256. The client sends a P-256 share only on request.
+    /// The server requests the hybrid share if the client lists the hybrid group without its share.
     #[default]
     Default,
     /// Require X25519MLKEM768. A classical-only peer cannot complete the handshake.
@@ -17,7 +18,7 @@ pub enum KeyExchangeProfile {
 }
 
 impl KeyExchangeProfile {
-    /// The explanation to retain if the completed handshake selects X25519.
+    /// The reason to report if the handshake selects a classical group.
     pub(super) fn if_classical(self, default: ClassicalSelection) -> Option<ClassicalSelection> {
         match self {
             Self::Default => Some(default),
@@ -30,7 +31,7 @@ impl KeyExchangeProfile {
 /// Why the authenticated handshake selected a classical key exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassicalSelection {
-    /// The server selected X25519 from this client's offer of both hybrid and classical groups.
+    /// The server selected a classical group from this client's offer of hybrid and classical groups.
     PeerSelected,
     /// This default server received a client offer without X25519MLKEM768.
     NoHybridOffer,
@@ -43,6 +44,7 @@ impl fmt::Display for Group {
         match *self {
             Self::X25519_MLKEM768 => f.write_str("X25519MLKEM768"),
             Self::X25519 => f.write_str("X25519"),
+            Self::SECP256R1 => f.write_str("P-256"),
             Self(code) => write!(f, "0x{code:04x}"),
         }
     }

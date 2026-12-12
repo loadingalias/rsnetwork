@@ -432,7 +432,7 @@ mod run {
                 let (first, rest) = names.split_first().ok_or("REQUESTS names no URL")?;
                 client.fetch(&[first]).await?;
                 let handshake = client.fetch(rest).await?;
-                if handshake != Handshake::Resumed {
+                if !matches!(handshake, Handshake::Resumed | Handshake::ResumedWithRetry) {
                     return Err(format!("the second connection did not resume: {handshake:?}").into());
                 }
             }

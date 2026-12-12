@@ -111,6 +111,45 @@ async fn connect(
     Ok(result)
 }
 
+async fn accept(groups: &str) -> (Group, Option<ClassicalSelection>, Handshake) {
+    let (listener, address) = support::listener().await;
+    let mut peer = start(
+        openssl("s_client")
+            .args([
+                "-connect",
+                &address.to_string(),
+                "-tls1_3",
+                "-groups",
+                groups,
+                "-servername",
+                "server.test",
+                "-verify_hostname",
+                "server.test",
+                "-verify_return_error",
+                "-CAstore",
+                "ca.der",
+                "-no-CAfile",
+                "-no-CApath",
+                "-attime",
+                "1798761600",
+                "-brief",
+            ])
+            .stdout(Stdio::null()),
+    );
+    let (tcp, _) = tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let memory = support::budget();
+    let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &memory).unwrap();
+    let mut stream = Stream::new(core, tcp, support::pools(&memory)).unwrap();
+    let facts = stream.handshake().await.unwrap();
+    let result = (facts.group, facts.classical_selection, facts.handshake);
+    stream.close().await.unwrap();
+    finished(&mut peer);
+    result
+}
+
 #[test]
 #[ignore = "run separately on the Ubuntu 26.04 OpenSSL interop host"]
 fn openssl_selects_classical_from_a_hybrid_offer_and_retries_for_the_missing_hybrid_share() {
@@ -141,44 +180,32 @@ fn openssl_selects_classical_from_a_hybrid_offer_and_retries_for_the_missing_hyb
             assert_eq!(connect(address, Strict).await.unwrap_err().kind(), Kind::Unsupported);
             finished(&mut peer);
 
-            let (listener, address) = support::listener().await;
-            // OpenSSL offers both groups and sends an initial key share only for the starred group.
-            let mut peer = start(
-                openssl("s_client")
-                    .args([
-                        "-connect",
-                        &address.to_string(),
-                        "-tls1_3",
-                        "-groups",
-                        "X25519MLKEM768:*X25519",
-                        "-servername",
-                        "server.test",
-                        "-verify_hostname",
-                        "server.test",
-                        "-verify_return_error",
-                        "-CAstore",
-                        "ca.der",
-                        "-no-CAfile",
-                        "-no-CApath",
-                        "-attime",
-                        "1798761600",
-                        "-brief",
-                    ])
-                    .stdout(Stdio::null()),
-            );
-            let (tcp, _) = tokio::time::timeout(PATIENCE, listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let memory = support::budget();
-            let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &memory).unwrap();
-            let mut stream = Stream::new(core, tcp, support::pools(&memory)).unwrap();
-            let facts = stream.handshake().await.unwrap();
+            let (mut peer, address) = server("P-256", "3");
             assert_eq!(
-                (facts.group, facts.classical_selection, facts.handshake),
+                connect(address, Default).await.unwrap(),
+                (
+                    Group::SECP256R1,
+                    Some(ClassicalSelection::PeerSelected),
+                    Handshake::Retried
+                )
+            );
+            for profile in [Strict, Classical] {
+                assert_eq!(connect(address, profile).await.unwrap_err().kind(), Kind::Unsupported);
+            }
+            finished(&mut peer);
+
+            // OpenSSL initially sends only the starred share. The server still prefers hybrid.
+            assert_eq!(
+                accept("X25519MLKEM768:*X25519").await,
                 (Group::X25519_MLKEM768, None, Handshake::Retried)
             );
-            stream.close().await.unwrap();
-            finished(&mut peer);
+            assert_eq!(
+                accept("P-256").await,
+                (
+                    Group::SECP256R1,
+                    Some(ClassicalSelection::NoHybridOffer),
+                    Handshake::Full
+                )
+            );
         });
 }

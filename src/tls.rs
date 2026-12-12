@@ -10,7 +10,7 @@
 //!
 //! - **Configuration.** [`ClientConfig`] and [`ServerConfig`] take each choice explicitly: the
 //!   trust roots, the identity of each end, ALPN, resumption, and the wall clock that checks the
-//!   validity of certificates. The default client offers X25519MLKEM768 first and X25519 second.
+//!   validity of certificates. The default client offers X25519MLKEM768, X25519, then P-256.
 //!   The default server selects X25519MLKEM768 whenever the client offers it.
 //!   [`KeyExchangeProfile`] also permits a strict hybrid profile or an explicit classical profile.
 //!   Each configuration has its own provider.
@@ -58,9 +58,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
 use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Violation};
+use rscrypto_rustls::kx_group::{P256Group, X25519Group, X25519MlKem768Group};
 #[cfg(feature = "os-entropy")]
-use rscrypto_rustls::kx_group::{X25519, X25519MLKEM768};
-use rscrypto_rustls::kx_group::{X25519Group, X25519MlKem768Group};
+use rscrypto_rustls::kx_group::{SECP256R1, X25519, X25519MLKEM768};
 use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
@@ -211,13 +211,16 @@ impl fmt::Debug for Entropy {
 static SCOPED: ScopedRandom = ScopedRandom;
 /// The keys of a seeded configuration draw from the scope that loads or uses them.
 static SCOPED_KEYS: rscrypto_rustls::sign::Provider = rscrypto_rustls::sign::Provider::scoped();
-/// The key-exchange groups of a seeded configuration, in the order of the default provider:
-/// X25519MLKEM768, then X25519. Each draws its key shares from the scope.
-static SCOPED_HYBRID: X25519MlKem768Group = X25519MlKem768Group::new(&SCOPED);
-static SCOPED_X25519: X25519Group = X25519Group::new(&SCOPED);
-static SCOPED_GROUPS: [&dyn SupportedKxGroup; 2] = [&SCOPED_HYBRID, &SCOPED_X25519];
+
+/// Both entropy sources use the same preference order. Only the first two groups share key material.
+type Groups = [&'static dyn SupportedKxGroup; 3];
+static SCOPED_GROUPS: Groups = [
+    &X25519MlKem768Group::new(&SCOPED),
+    &X25519Group::new(&SCOPED),
+    &P256Group::new(&SCOPED),
+];
 #[cfg(feature = "os-entropy")]
-static SYSTEM_GROUPS: [&dyn SupportedKxGroup; 2] = [X25519MLKEM768, X25519];
+static SYSTEM_GROUPS: Groups = [X25519MLKEM768, X25519, SECP256R1];
 
 /// The ticket keys of a provider: none. A server resumes from its own session store, so rustls
 /// asks for no stateless ticket.
@@ -252,7 +255,7 @@ impl Source {
         let (secure_random, key_provider, groups): (
             &'static dyn SecureRandom,
             &'static dyn KeyProvider,
-            &'static [&'static dyn SupportedKxGroup; 2],
+            &'static Groups,
         ) = match self.entropy {
             Entropy::Seeded(_) => (&SCOPED, &SCOPED_KEYS, &SCOPED_GROUPS),
             #[cfg(feature = "os-entropy")]
@@ -269,7 +272,7 @@ impl Source {
             kx_groups: Cow::Borrowed(match profile {
                 KeyExchangeProfile::Default => groups,
                 KeyExchangeProfile::Strict => &groups[..1],
-                KeyExchangeProfile::Classical => &groups[1..],
+                KeyExchangeProfile::Classical => &groups[1..2],
             }),
             signature_verification_algorithms: rscrypto_rustls::verify::SUPPORTED_ALGORITHMS,
             secure_random,
@@ -642,17 +645,21 @@ impl Group {
     pub const X25519_MLKEM768: Self = Self(0x11ec);
     /// X25519 alone, a classical group.
     pub const X25519: Self = Self(0x001d);
+    /// NIST P-256 (secp256r1), a classical group.
+    pub const SECP256R1: Self = Self(0x0017);
 }
 
 /// How the handshake of a connection ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handshake {
-    /// A full handshake.
+    /// A full handshake without a HelloRetryRequest.
     Full,
-    /// A full handshake in which the server asked for another key share (HelloRetryRequest).
+    /// A full handshake with a HelloRetryRequest.
     Retried,
-    /// A resumption of an earlier session of this process.
+    /// The connection resumed a session of this process without a HelloRetryRequest.
     Resumed,
+    /// The connection resumed a session of this process with a HelloRetryRequest.
+    ResumedWithRetry,
 }
 
 /// What the handshake of a connection negotiated: the security evidence of the connection.
@@ -663,7 +670,7 @@ pub enum Handshake {
 pub struct Negotiated<'a> {
     /// The key-exchange group.
     pub group: Group,
-    /// Why this connection used X25519. A hybrid exchange gives `None`.
+    /// Why this connection used a classical group. A hybrid exchange gives `None`.
     pub classical_selection: Option<ClassicalSelection>,
     /// The application protocol that ALPN selected, or `None`.
     pub protocol: Option<&'a [u8]>,
@@ -1199,6 +1206,7 @@ impl Facts {
         let group = Group(u16::from(group.name()));
         let classical_selection = match (group, if_classical) {
             (Group::X25519, Some(reason)) => Some(reason),
+            (Group::SECP256R1, Some(reason)) if reason != ClassicalSelection::ExplicitProfile => Some(reason),
             (Group::X25519_MLKEM768, policy) if policy != Some(ClassicalSelection::ExplicitProfile) => None,
             _ => {
                 return Err(Error::new(
@@ -1211,11 +1219,12 @@ impl Facts {
             group,
             classical_selection,
             protocol,
-            // A handshake that neither resumed nor retried is full.
             handshake: match kind {
-                HandshakeKind::Resumed => Handshake::Resumed,
+                HandshakeKind::Full => Handshake::Full,
                 HandshakeKind::FullWithHelloRetryRequest => Handshake::Retried,
-                _ => Handshake::Full,
+                HandshakeKind::Resumed => Handshake::Resumed,
+                HandshakeKind::ResumedWithHelloRetryRequest => Handshake::ResumedWithRetry,
+                _ => return Err(Error::new(Kind::Unsupported, "unknown TLS handshake kind")),
             },
             peer,
         }))

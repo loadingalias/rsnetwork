@@ -130,21 +130,10 @@ accepts its records. Then `write` refuses with `Kind::Overload` until output goe
 
 ## Evidence
 
-`negotiated()` gives `None` before the handshake completed, and then `Negotiated`:
-
-| Field | Value |
-| --- | --- |
-| `group` | The key-exchange group: `Group::X25519_MLKEM768`, a post-quantum hybrid, or `Group::X25519` |
-| `classical_selection` | Why this end negotiated X25519, or `None` for hybrid key exchange. [Read the key-exchange result](pq-profiles.md#read-the-result) |
-| `protocol` | The ALPN name that the server selected, or `None` |
-| `handshake` | `Handshake::Full`, `Retried`, or `Resumed` |
-| `peer` | `Some(Peer { certificate, authentication })` when the peer showed a certificate that your roots verified, and `None` for a client with no certificate |
-
-`Peer::certificate` is the DER of the end-entity certificate of the peer. `Peer::authentication`
-is its key algorithm, which signed the handshake: `Authentication::EcdsaP256`, `EcdsaP384`,
-`Ed25519`, and `Rsa` are classical signatures, and `MlDsa44`, `MlDsa65`, and `MlDsa87` are
-post-quantum signatures. Post-quantum key exchange and post-quantum authentication are two
-guarantees, so a hybrid `group` does not make the authentication post-quantum.
+`negotiated()` gives `None` until the handshake completes. Then it gives the [negotiated TLS facts](tls.md#negotiated-facts).
+For a database server that accepts only P-256, use the [default profile](pq-profiles.md).
+Check for `Group::SECP256R1` and `Some(ClassicalSelection::PeerSelected)` on the client.
+Read `peer.authentication` separately. The certificate key and the key-exchange group can differ.
 
 ## Errors
 

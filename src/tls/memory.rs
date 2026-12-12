@@ -50,8 +50,8 @@ const KEPT: u64 = 3 * 25 / 6 + 2 * 2 + 1;
 /// The working memory of a call that does not depend on its bytes: a key exchange, a signature
 /// and its check, and the key schedule.
 const CALL: u64 = 16 * 1024;
-/// The state of a client handshake besides its record keys: the key shares of X25519MLKEM768 and
-/// X25519, the transcript, and the key schedule.
+/// The client handshake state covers the largest key share (X25519MLKEM768), the transcript,
+/// and the key schedule. A P-256 share replaces the hybrid share on HelloRetryRequest.
 const CLIENT_STATE: u64 = 20 * 1024;
 /// The state of a client handshake for each ALPN name that it offers, and for each byte of a name.
 const PROTOCOL: u64 = 96;
@@ -493,8 +493,8 @@ impl ClientStore {
 }
 
 impl ClientSessionStore for ClientStore {
-    // The client offers a key share for each of its groups, so a hint saves no round trip, and a
-    // hint of X25519 removes the hybrid group from each later ClientHello.
+    // A classical hint would suppress the initial hybrid share on later connections, even after
+    // the server adds hybrid support.
     fn set_kx_hint(&self, _: ClientSessionKey<'static>, _: NamedGroup) {}
 
     fn kx_hint(&self, _: &ClientSessionKey<'_>) -> Option<NamedGroup> {
