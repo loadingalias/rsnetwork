@@ -775,18 +775,29 @@ fn a_stop_after_the_peer_acknowledged_each_byte_and_the_end_keeps_the_complete_d
 }
 
 #[test]
-fn a_server_reads_no_1_rtt_packet_before_its_handshake_completes() {
-    // The client has its 1-RTT keys, and the server did not see its Finished message.
+fn a_server_opens_four_1_rtt_packets_that_arrive_before_its_handshake_completes_when_it_completes() {
+    // The client has its 1-RTT keys, and the server did not see its Finished message. The server
+    // reads no 1-RTT packet before its handshake completes (RFC 9001, section 5.7).
     let (mut server, mut rogue) = pair(Limits::DEFAULT, false);
-    assert!(!server.is_confirmed());
-    assert!(attack(&mut server, &mut rogue, &[stream(0, 0, b"early", false)]).is_empty());
-    for datagram in rogue.crypto(1) {
-        assert!(give(&mut server, &datagram).is_empty());
+    for id in 0..5 {
+        assert!(attack(&mut server, &mut rogue, &[stream(4 * id, 0, b"early", false)]).is_empty());
     }
+    // The Finished message arrives: the server opens the first four packets with no round trip,
+    // and the client sends the fifth one again.
+    let events: Vec<_> = rogue
+        .crypto(1)
+        .iter()
+        .flat_map(|datagram| give(&mut server, datagram))
+        .collect();
     assert!(server.is_confirmed());
-    // The data that the server did not read arrives again.
-    let events = attack(&mut server, &mut rogue, &[stream(0, 0, b"early", false)]);
-    assert_matches!(&events[..], [Event::Stream { data, .. }] if data.bytes() == b"early");
+    let ids: Vec<_> = events
+        .iter()
+        .map(|event| match event {
+            Event::Stream { stream, data, .. } if data.bytes() == b"early" => stream.get(),
+            other => panic!("unexpected event {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, [0, 4, 8, 12]);
 }
 
 #[test]

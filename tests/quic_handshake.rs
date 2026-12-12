@@ -1041,3 +1041,35 @@ fn a_probe_timeout_sends_again_the_data_of_each_space_in_flight() {
         probe.len()
     );
 }
+
+#[test]
+fn a_client_opens_the_handshake_packets_that_arrive_before_the_server_hello_when_it_arrives() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(0));
+    }
+    // The Handshake packets of the server arrive before its Initial packets.
+    let flight: Vec<_> = Pair::send(pair.server(), at(0))
+        .iter()
+        .flat_map(|datagram| packets(datagram))
+        .collect();
+    let (initial, handshake): (Vec<_>, Vec<_>) = flight.into_iter().partition(|packet| is_initial(packet));
+    for packet in handshake {
+        Pair::give(&mut pair.client, packet, at(5));
+    }
+    for packet in initial {
+        Pair::give(&mut pair.client, packet, at(10));
+    }
+    // The client kept the Handshake packets until it had their keys (RFC 9001, section 4.1.4), so
+    // the first flight of the server completes its handshake: its Finished message goes out.
+    let _turn = pair.client.drive(at(10));
+    let sent: Vec<_> = Pair::send(&mut pair.client, at(10))
+        .iter()
+        .flat_map(|d| packets(d))
+        .collect();
+    assert!(sent.iter().any(|packet| !is_initial(packet)), "no Handshake packet");
+}

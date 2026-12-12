@@ -48,6 +48,9 @@ impl Connection {
             }
             let suffix = datagram.and_then(endpoint::reset_suffix).copied();
             let Some(next) = datagrams.next_packet() else {
+                if self.reopen(&mut work, now) {
+                    continue;
+                }
                 break;
             };
             match next {
@@ -115,8 +118,9 @@ impl Connection {
             self.outcome = Some(Err(error));
         }
         let event = self.next_event(&mut work, now);
-        // A scan that a limit of the turn stopped goes on in the next turn.
-        self.more |= work.reached(&self.limits.turn);
+        // A scan that a limit of the turn stopped goes on in the next turn, and so does a packet
+        // whose keys came.
+        self.more |= work.reached(&self.limits.turn) || (event.is_none() && self.reopen(&mut work, now));
         (event, self.turn())
     }
 
@@ -404,6 +408,61 @@ impl Connection {
         }
     }
 
+    /// Keeps a copy of `packet` of `level`, which arrived on `path` ahead of its keys, while fewer
+    /// than [`AHEAD_MAX`] wait and the budget has room. A packet of a space whose keys are gone
+    /// drops.
+    fn hold(&mut self, packet: packet::Protected<'_>, level: Level, path: Path, ecn: Ecn) {
+        self.unopened(level);
+        let bytes = packet.bytes();
+        let full = self.ahead.len() == AHEAD_MAX;
+        if full || level == Level::Initial || self.spaces[level as usize].discarded {
+            return;
+        }
+        let Ok(_storage) = self.budget.reserve((bytes.len() + size_of::<Ahead>()) as u64) else {
+            return;
+        };
+        if self.ahead.try_reserve_exact(1).is_ok()
+            && let Ok(bytes) = crate::host::try_copy(bytes)
+        {
+            self.ahead.push(Ahead {
+                bytes,
+                level,
+                path,
+                ecn,
+                _storage,
+            });
+        }
+    }
+
+    /// Opens the oldest packet that waits for keys that this end has now, at `now`. Gives whether
+    /// one opened. The store leaves with its last packet, and at the end of the connection.
+    fn reopen(&mut self, work: &mut Work, now: Instant) -> bool {
+        if self.ending.is_some() {
+            self.ahead = Vec::new();
+        }
+        let ready = |level| match level {
+            Level::Data => self.one_rtt.is_some() && self.peer.is_some(),
+            level => self.spaces[level as usize].keys.is_some(),
+        };
+        if self.reading.is_some() {
+            return false;
+        }
+        let Some(at) = self.ahead.iter().position(|ahead| ready(ahead.level)) else {
+            return false;
+        };
+        let ahead = self.ahead.remove(at);
+        if self.ahead.is_empty() {
+            self.ahead = Vec::new();
+        }
+        let mut region = Datagrams::new(Backing::from(ahead.bytes), None, self.local_cid.as_bytes().len());
+        if let Some(Ok(packet)) = region.next_packet()
+            && let Err(failure) = self.packet(packet, ahead.path, work, now, ahead.ecn)
+        {
+            self.fail(failure, now);
+        }
+        true
+    }
+
     /// A client got a packet of `level` that it cannot open yet. With no Handshake keys after
     /// rustls read each Initial byte that arrived, the rest of the Initial data of the server was
     /// lost (RFC 9002, section 6.2.3).
@@ -606,7 +665,7 @@ impl Connection {
                 // No 1-RTT packet is read before the handshake completes (RFC 9001, section
                 // 5.7): the parameters of the peer, which the frames need, come with it.
                 let Some(keys) = self.one_rtt.as_mut().filter(|_| self.peer.is_some()) else {
-                    self.unopened(level);
+                    self.hold(packet, level, path, ecn);
                     return Ok(());
                 };
                 let unmasked = match packet.unmask(&*keys.remote.header, expected) {
@@ -630,7 +689,7 @@ impl Connection {
             }
             _ => {
                 let Some(keys) = &space.keys else {
-                    self.unopened(level);
+                    self.hold(packet, level, path, ecn);
                     return Ok(());
                 };
                 packet

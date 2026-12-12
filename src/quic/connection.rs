@@ -30,7 +30,7 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use rstypes::buffer::{Buffer as _, Lease};
+use rstypes::buffer::{Backing, Buffer as _, Lease};
 use rstypes::capacity::{Budget, Credit, Permit};
 use rstypes::time::{Deadline, Instant};
 use rustls::error::AlertDescription;
@@ -274,6 +274,20 @@ enum Early {
     Unused,
     Due,
     Spent,
+}
+
+/// The packets that arrive ahead of their keys and wait for them (RFC 9001, sections 4.1.4 and
+/// 5.7): the client data after its Finished message, and the Handshake data before the
+/// ServerHello. The peer sends a packet past the limit again.
+const AHEAD_MAX: usize = 4;
+
+/// A copy of a packet that arrived ahead of its keys, charged to the budget.
+struct Ahead {
+    bytes: Vec<u8>,
+    level: Level,
+    path: Path,
+    ecn: Ecn,
+    _storage: Permit,
 }
 
 /// One packet number space: its keys, its CRYPTO streams, and its packet numbers.
@@ -821,6 +835,8 @@ pub struct Connection {
     ping: bool,
     /// The one resend of the Initial data before its probe timeout (RFC 9002, section 6.2.3).
     early: Early,
+    /// The packets that wait for their keys, in the order of their arrival.
+    ahead: Vec<Ahead>,
     /// The interval of the keep-alive, and the time of its last PING.
     keep_alive: Option<(Duration, Instant)>,
     traffic: Traffic,
@@ -1253,6 +1269,7 @@ impl Connection {
             received: false,
             non_probing: None,
             early: Early::Unused,
+            ahead: Vec::new(),
             confirmed: false,
             handshake_done: false,
             ping: false,
