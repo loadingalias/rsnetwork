@@ -802,6 +802,31 @@ fn the_end_of_input_tells_a_close_notify_from_a_transport_end_without_one() {
     );
 }
 
+/// The contract of `Io::reset`: output that waits can never go, so the release does not wait for
+/// it. The transport of the server fails before the connection sealed its `close_notify`, as a
+/// host sees when the peer resets before the first turn after a close.
+#[test]
+fn a_connection_that_ended_releases_after_a_reset_with_no_wait_for_its_close_notify() {
+    let (client, server) = (
+        client_config(CA, None, VALID, Resumption::Off),
+        server_config(None, Resumption::Off),
+    );
+    let mut pair = Pair::new(&client, "server.test", &server);
+    pair.request(&[]);
+    pair.run();
+    // The server answers a request that closes the connection, and ends.
+    pair.request(&[Field::new(b"connection", b"close").unwrap()]);
+    drive(&mut pair.client, |_, _| {});
+    let mut request = VecDeque::new();
+    take(&mut pair.client, &mut request, 1);
+    give(&mut pair.server, &request[0], Receive::Lent);
+    drive(&mut pair.server, answer);
+    assert!(pair.server.release().is_none(), "the response and close_notify wait");
+    pair.server.reset();
+    drive(&mut pair.server, |_, _| {});
+    assert!(pair.server.release().is_some());
+}
+
 #[test]
 fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts() {
     // Unused copies of the root make the Certificate message span two records.

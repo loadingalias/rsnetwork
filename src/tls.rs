@@ -2340,10 +2340,16 @@ impl<E: Engine> Engine for Tls<E> {
         };
         self.flush(outbound);
         let end = self.end.unwrap_or(end);
+        // After a reset of the transport, no byte can go, so the end waits for none.
+        let progress = if inbound.is_reset() {
+            Progress::Terminal(end)
+        } else {
+            self.ending(end)
+        };
         (
             None,
             Turn {
-                progress: self.ending(end),
+                progress,
                 deadline: None,
             },
         )
