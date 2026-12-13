@@ -76,7 +76,8 @@ run() {
 }
 
 echo "== $runs runs of $bytes bytes"
-for number in $(seq 1 "$runs"); do
+# `seq 1 0` of macOS counts down, so the loop counts itself.
+for ((number = 1; number <= runs; number++)); do
 	echo "-- run $number"
 	run "$bulk client $address:$port tests/tls $bytes"
 done
@@ -84,7 +85,7 @@ done
 echo "== io_uring"
 on "$server" "sudo ls -l /proc/$pid/fd | grep -c io_uring | sed 's/^/server io_uring instances: /'"
 # The handshake and the idle timeout of the client bound its wait.
-on "$client" "cd ~/rsnetwork && $bulk client $address:$port tests/tls $bytes > /dev/null & client=\$!; sleep 1; sudo ls -l /proc/\$client/fd | grep -c io_uring | sed 's/^/client io_uring instances: /'; wait \$client"
+on "$client" "cd ~/rsnetwork; $bulk client $address:$port tests/tls $bytes > /dev/null & client=\$!; sleep 1; sudo ls -l /proc/\$client/fd | grep -c io_uring | sed 's/^/client io_uring instances: /'; wait \$client"
 
 echo "== profile"
 on "$server" "sudo sh -c 'setsid nohup perf record -q -F 999 -g -p $pid -o /tmp/server.perf > /dev/null 2>&1 &'"
