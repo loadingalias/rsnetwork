@@ -95,8 +95,8 @@ for end in server client; do
 	host="$server"
 	[ "$end" = client ] && host="$client"
 	echo "-- $end, by symbol"
-	on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children --sort symbol --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | head -40"
+	on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children -g none --sort symbol --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | sed -E 's/[ -]+\$//' | head -40"
 	echo "-- $end, by object"
-	on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children --sort dso --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | head -10"
+	on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children -g none --sort dso --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | sed -E 's/[ -]+\$//' | head -10"
 done
 on "$server" "pkill -f 'quic_bulk server' || true; grep -c 'Err(' /tmp/bulk-server.log | sed 's/^/server lines with an error: /' || true"
