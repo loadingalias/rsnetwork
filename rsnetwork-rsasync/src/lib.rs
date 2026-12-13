@@ -38,6 +38,11 @@
 
 mod blocking;
 pub mod client;
+#[cfg(all(
+    feature = "dns",
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
+pub mod dns;
 mod hand;
 pub mod local;
 pub mod movable;

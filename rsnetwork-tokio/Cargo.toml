@@ -26,6 +26,8 @@ futures-io = { version = "0.3.34", default-features = false, features = ["std"],
 
 [features]
 coding = ["rsnetwork/coding"]
+# The stub resolver with HTTPS records on the sockets of Tokio (`dns`).
+dns = ["rsnetwork/dns"]
 futures-io = ["dep:futures-io"]
 http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]

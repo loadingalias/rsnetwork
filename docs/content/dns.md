@@ -3,8 +3,10 @@
 The stub resolver asks recursive DNS servers that you choose for the addresses of a name and for
 its HTTPS records (RFC 9460). An HTTPS record names the protocols of the origin (`alpn`), its port,
 address hints, and its ECH configuration. Each answer has a TTL, and a bounded cache keeps it until
-the TTL ends. The resolver is an engine with no socket and no clock: your host opens its sockets,
-moves its datagrams, and gives it the time.
+the TTL ends. The resolver is an engine with no socket and no clock. On Tokio and on rsasync, the binding
+gives it sockets and time, so one call looks up a name: see
+[look up a name on Tokio or rsasync](#look-up-a-name-on-tokio-or-rsasync). On another host, your
+host opens its sockets, moves its datagrams, and gives it the time.
 
 rsnetwork is in development and has no release. The resolver does no DNSSEC validation: trust the
 servers that you configure, and the path to them.
@@ -19,8 +21,9 @@ To get addresses only, from the resolver of the operating system, see
 - A `dns::ChaCha20Rng` seeded in this process: `ChaCha20Rng::from_seed(seed)` with 32 random bytes
   from the operating system. It gives the ID and the source port of each query. The resolver refuses
   to draw from a copy of the process that a fork made.
-- UDP sockets, and TCP for a cut answer. On the caller-driven host, the `udp` and `tcp` features give
-  `host::udp::Udp` and `host::Tcp`.
+- UDP sockets, and TCP for a cut answer. The `dns` feature of `rsnetwork-tokio` or
+  `rsnetwork-rsasync` gives them on that runtime. On the caller-driven host, the `udp` and `tcp`
+  features give `host::udp::Udp` and `host::Tcp`.
 
 ## Make a resolver
 
@@ -58,7 +61,69 @@ system.
 The resolver charges its lookup slots and its cache to the budget when you make it. Each resolution
 and each cached answer charges its own bytes, and gives them back when it drops.
 
-## Run a lookup
+## Look up a name on Tokio or rsasync
+
+The `dns` feature of each binding gives a `dns::Resolver`: the resolver of the core with its
+cache, which the tasks of the runtime share. `lookup(&name, records, deadline).await` does each
+action of the lookup in the task of its caller. It binds a UDP socket for the address family of the
+servers, sends each query, receives each answer, and asks again over TCP after a cut answer. No
+other task runs. On Tokio:
+
+```rust
+use core::alloc::Layout;
+use core::num::{NonZeroU32, NonZeroU64};
+use core::time::Duration;
+
+use rsnetwork::capacity::Budget;
+use rsnetwork::dns::wire::NameBuf;
+use rsnetwork::dns::{ChaCha20Rng, Config, Limits, Records};
+use rsnetwork_tokio::dns::Resolver;
+use rsnetwork_tokio::{Clock, Pools};
+
+/// Gives the addresses and the ALPN names of `example.com`.
+async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = Budget::new(NonZeroU64::new(1 << 24).ok_or("zero budget")?);
+    let servers = ["192.0.2.53:53".parse()?];
+    let slot = Layout::new::<[u8; 64 * 1024]>();
+    let pools = Pools::new(&budget, NonZeroU32::new(16).ok_or("no slot")?, slot);
+    let config = Config {
+        servers: &servers,
+        limits: Limits::DEFAULT,
+        budget: &budget,
+        entropy: ChaCha20Rng::try_generate()?,
+    };
+    let resolver = Resolver::new(config, pools)?;
+    let name = NameBuf::from_ascii(b"example.com")?;
+    let deadline = Clock.deadline(Duration::from_secs(5));
+    let resolution = resolver.lookup(&name, Records::AddressesAndHttps, deadline).await?;
+    for address in resolution.addresses() {
+        println!("{address}");
+    }
+    for service in resolution.services() {
+        println!("priority {}: {:?}", service.priority, service.params().collect::<Vec<_>>());
+    }
+    Ok(())
+}
+```
+
+- **Share it.** Clones share one resolver and its cache. On Tokio and on the movable pool of
+  rsasync, a lookup is `Send`, so it can run in each task. On a local worker of rsasync, the
+  resolver stays on its worker.
+- **Pools.** The query sockets receive into the slots of `pools`, and a TCP connection takes its
+  regions there too. Give slots of 64 KiB: on Linux, a socket of Tokio can coalesce answers into
+  one receive of up to 64 KiB. A lookup that waits for an answer keeps one slot for each socket.
+- **Cancel.** Drop the future of a lookup to cancel it: its sockets and its TCP connections close
+  in the drop, and its slot is free for the next lookup.
+- **Errors.** A lookup gives the errors of [the table below](#errors). It refuses with
+  `Kind::Overload` when each of the `limits.lookups` slots is in use.
+- **rsasync.** Use `rsnetwork_rsasync::dns::Resolver<S>`, where `S` is `rsasync::local::UdpSocket`
+  or `rsasync::movable::UdpSocket`, with `rsnetwork_rsasync::Clock`. Call `lookup` in a task of a
+  worker, or in the root of `Runtime::block_on`.
+
+The lookups of a binding have run evidence on macOS aarch64, on Tokio and on rsasync with kqueue,
+with the tests of `rsnetwork-tokio/tests/dns.rs` and `rsnetwork-rsasync/tests/dns.rs`.
+
+## Run a lookup on your own loop
 
 1. Call `resolver.lookup(&name, records, deadline, now)`. `name` is a `dns::wire::NameBuf`, for
    example `NameBuf::from_ascii(b"example.com")?`. `records` is `Records::Addresses` or

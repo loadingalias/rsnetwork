@@ -49,8 +49,17 @@ pub(crate) mod sealed {
         /// The state that the driver and the handles share: with no lock on a local worker, and
         /// with a lock on the movable pool.
         type Shared<X>: Clone;
+        /// The TCP stream of the mode.
+        #[cfg(feature = "dns")]
+        type Stream: crate::Tcp;
 
-        fn bind(address: SocketAddr, options: UdpOptions) -> impl Future<Output = Result<Self, Error>>;
+        /// Binds a socket: refuses when the worker cannot start the bind, and gives the result of
+        /// the system.
+        fn bind(address: SocketAddr, options: UdpOptions)
+        -> impl Future<Output = Result<std::io::Result<Self>, Error>>;
+        /// A TCP stream of the mode connected to `peer`.
+        #[cfg(feature = "dns")]
+        fn connect(peer: SocketAddr) -> impl Future<Output = std::io::Result<Self::Stream>>;
         fn local_addr(&self) -> SocketAddr;
         /// Polls the receive that the socket keeps between two polls, into the region of `buffer`.
         fn poll_recv_from(
@@ -78,9 +87,18 @@ pub(crate) mod sealed {
 /// The calls of the socket of `$mode`, which have the same names in both modes.
 macro_rules! calls {
     ($mode:ident) => {
-        async fn bind(address: SocketAddr, options: UdpOptions) -> Result<Self, Error> {
+        async fn bind(address: SocketAddr, options: UdpOptions) -> Result<io::Result<Self>, Error> {
             let bound = $mode::UdpSocket::bind(address, options).map_err(|refused| refusal(refused.reason()))?;
-            bound.await.map_err(|_| ENDED)?.map_err(bind_error)
+            bound.await.map_err(|_| ENDED)
+        }
+
+        #[cfg(feature = "dns")]
+        async fn connect(peer: SocketAddr) -> io::Result<$mode::TcpStream> {
+            let connecting = $mode::TcpStream::connect(peer, rsasync::driver::TcpOptions::default())
+                .map_err(|_| io::Error::other("the worker refused the TCP connect"))?;
+            connecting
+                .await
+                .map_err(|_| io::Error::other("the worker of the TCP connect stopped"))?
         }
 
         fn local_addr(&self) -> SocketAddr {
@@ -109,7 +127,7 @@ macro_rules! calls {
 const ENDED: Error = Error::new(rsnetwork::drive::Kind::Cancelled, "the worker of the socket stopped");
 
 /// The error of a bind that the system refused.
-fn bind_error(_: io::Error) -> Error {
+pub(crate) fn bind_error(_: io::Error) -> Error {
     Error::new(
         rsnetwork::drive::Kind::Unsupported,
         "the UDP socket refused the address or the options of a QUIC endpoint",
@@ -118,6 +136,8 @@ fn bind_error(_: io::Error) -> Error {
 
 impl sealed::Mode for local::UdpSocket {
     type Shared<X> = Rc<RefCell<X>>;
+    #[cfg(feature = "dns")]
+    type Stream = local::TcpStream;
 
     calls!(local);
 
@@ -136,6 +156,8 @@ impl sealed::Mode for local::UdpSocket {
 
 impl sealed::Mode for movable::UdpSocket {
     type Shared<X> = Arc<Mutex<X>>;
+    #[cfg(feature = "dns")]
+    type Stream = movable::TcpStream;
 
     calls!(movable);
 

@@ -18,6 +18,8 @@ rsnetwork = { path = "..", version = "0.1.0-alpha.1", features = ["udp"] }
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["movable"] }
 
 [features]
+# The stub resolver with HTTPS records on the sockets of rsasync (`dns`).
+dns = ["rsnetwork/dns"]
 # Mount an `http`-typed handler on the local server.
 http = ["rsnetwork/http"]
 # Mount a Tower service on the local server.

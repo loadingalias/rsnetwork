@@ -599,8 +599,23 @@ impl Resolver {
     /// The next action for the host at `now`. Do it before the next call: a send or a connect
     /// borrows its query from the resolver.
     pub fn poll(&mut self, now: Instant) -> Action<'_> {
+        self.poll_slots(0..self.lookups.len(), now)
+    }
+
+    /// The next action of `lookup` alone at `now`, as [`poll`](Self::poll) gives it: a host that
+    /// drives each lookup in the task of its caller takes the actions of that lookup only. Gives
+    /// [`Action::Wait`] with no deadline for a lookup that ended.
+    pub fn poll_lookup(&mut self, lookup: LookupId, now: Instant) -> Action<'_> {
+        match usize::try_from(lookup.slot) {
+            Ok(slot) if find(&mut self.lookups, lookup).is_some() => self.poll_slots(slot..=slot, now),
+            _ => Action::Wait { deadline: None },
+        }
+    }
+
+    /// The next action of the lookups in `slots`.
+    fn poll_slots(&mut self, slots: impl IntoIterator<Item = usize>, now: Instant) -> Action<'_> {
         let mut next: Option<Instant> = None;
-        for slot in 0..self.lookups.len() {
+        for slot in slots {
             let Some(lookup) = self.lookups[slot].as_mut() else {
                 continue;
             };

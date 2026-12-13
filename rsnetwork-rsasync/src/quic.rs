@@ -34,7 +34,7 @@ use rsnetwork::time::{Deadline, Instant};
 
 use crate::Clock;
 use crate::socket::{Armed, expired};
-use crate::udp::Udp;
+use crate::udp::{Udp, bind_error};
 
 // The kernel spreads the datagrams of a reuse-port group only on Linux.
 #[cfg(target_os = "linux")]
@@ -101,11 +101,14 @@ impl<S: Udp> Socket<S> {
     /// Refuses when the worker has no room for the bind, or when the system refuses the address
     /// or an option.
     pub async fn bind(address: SocketAddr, options: UdpOptions) -> Result<Self, Error> {
-        Ok(Self::adopt(S::bind(address, quic_options(options)).await?))
+        Ok(Self::adopt(
+            S::bind(address, quic_options(options)).await?.map_err(bind_error)?,
+        ))
     }
 
-    /// The QUIC socket of `socket`, which a bind with [`quic_options`] made.
-    fn adopt(socket: S) -> Self {
+    /// The socket of `socket`, which a bind with the packet metadata made: with [`quic_options`]
+    /// for a QUIC endpoint.
+    pub(crate) fn adopt(socket: S) -> Self {
         Self {
             local: socket.local_addr(),
             socket,

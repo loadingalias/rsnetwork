@@ -35,6 +35,16 @@ use crate::time::{Deadline, Instant};
 
 pub mod client;
 #[cfg(all(
+    feature = "dns",
+    feature = "tls",
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub mod dns;
+#[cfg(all(
     feature = "tls",
     feature = "udp",
     any(
