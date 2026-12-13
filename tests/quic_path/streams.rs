@@ -385,6 +385,35 @@ fn an_unreliable_datagram_goes_only_to_a_peer_that_takes_it_and_a_full_queue_ref
     pair.client.send_unreliable(region(0, room)).unwrap();
 }
 
+/// The contract of [`Event::Sent`]: each region of the stream is in a packet, so the stream takes
+/// its most regions again. A host gives one region, sends it, and gives three more before it
+/// takes the events, as an application on another thread does.
+#[test]
+fn a_stream_takes_its_most_regions_after_each_sent_event_that_the_application_takes() {
+    let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);
+    let stream = pair.open(Direction::Unidirectional);
+    pair.client.send(stream, region(0, 10), false).unwrap();
+    assert!(!sent(&mut pair.client).is_empty());
+    for at in 1..STREAM_REGIONS_MAX {
+        pair.client.send(stream, region(at * 10, 10), false).unwrap();
+    }
+    let mut offset = STREAM_REGIONS_MAX * 10;
+    let mut told = 0;
+    for _ in 0..2 {
+        for event in driven_at(&mut pair.client, now()) {
+            if matches!(event, Event::Sent { stream: id } if id == stream) {
+                told += 1;
+                for _ in 0..STREAM_REGIONS_MAX {
+                    pair.client.send(stream, region(offset, 10), false).unwrap();
+                    offset += 10;
+                }
+            }
+        }
+        assert!(!sent(&mut pair.client).is_empty());
+    }
+    assert!(told > 0, "the stream tells when its regions are in a packet");
+}
+
 #[test]
 fn a_stream_takes_its_regions_up_to_its_bound_and_refuses_what_its_state_forbids() {
     let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);

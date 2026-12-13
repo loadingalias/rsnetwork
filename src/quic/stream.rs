@@ -1378,6 +1378,9 @@ impl Streams {
                 self.send_queued += len as u64;
             }
         }
+        // A `Sent` event that waits is from before this region. The stream tells it again when
+        // this region is in a packet.
+        self.slots[slot].notify &= !notify::SENT;
         let Some(send) = &mut self.slots[slot].send else {
             return Ok(());
         };
