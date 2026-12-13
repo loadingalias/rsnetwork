@@ -89,6 +89,11 @@ impl Ids {
         self.local.map(|slot| slot.map(|l| l.id.id))
     }
 
+    /// Whether `id` is a live ID of this end. Each packet asks, so this reads the IDs in place.
+    pub(super) fn issues(&self, id: ConnectionId) -> bool {
+        self.local.iter().flatten().any(|local| local.id.id == id)
+    }
+
     pub(super) fn first_peer(&mut self, id: ConnectionId, reset: Option<[u8; 16]>) {
         self.remote[0] = Some(Id { sequence: 0, id, reset });
     }

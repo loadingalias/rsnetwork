@@ -638,7 +638,7 @@ pub struct Turn {
     pub progress: Progress,
     /// The earliest deadline of the engine's timers. Drive the engine again when it is reached,
     /// also if nothing else arrives. A new or earlier deadline replaces the host's wait on the
-    /// same turn.
+    /// same turn. A turn with [`Progress::Pending`] can give none: the next drive gives it.
     pub deadline: Option<Deadline>,
 }
 

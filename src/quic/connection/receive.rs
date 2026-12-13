@@ -99,7 +99,7 @@ impl Connection {
     /// connection ID that this end issued, or the first destination of the client while the
     /// server has its Initial keys.
     fn ours(&self, kind: PacketKind, dcid: ConnectionId) -> bool {
-        self.ids.issued().contains(&Some(dcid))
+        self.ids.issues(dcid)
             || (matches!(self.end, End::Server { .. })
                 && kind == PacketKind::Initial
                 && dcid == self.retry_cid.unwrap_or(self.original_cid)
@@ -167,6 +167,14 @@ impl Connection {
 
     /// The result of a call.
     fn turn(&mut self) -> Turn {
+        // The host drives again at once after `Pending`, and that turn gives the deadline. Each
+        // event of a receive ends in this branch, so a packet does not pay for the timers.
+        if self.outcome.is_none() && self.wait.is_none() && self.more {
+            return Turn {
+                progress: Progress::Pending,
+                deadline: None,
+            };
+        }
         let deadline = match self.deadline() {
             Ok(at) => at.map(Deadline::at),
             Err(error) => {
@@ -1031,7 +1039,7 @@ impl Connection {
                         .map_err(|code| Failure::transport(code, 0x19, VIOLATION))?
                     {
                         self.issue_id()?;
-                        if !self.ids.issued().contains(&Some(self.local_cid)) {
+                        if !self.ids.issues(self.local_cid) {
                             self.local_cid = reading.destination;
                         }
                     }
