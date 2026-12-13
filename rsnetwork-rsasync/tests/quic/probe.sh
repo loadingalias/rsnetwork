@@ -15,8 +15,8 @@
 #
 # 1. The hosts, the kernel, the MTU, and socket buffers of 16 MiB at most (`rmem_max`,
 #    `wmem_max`).
-# 2. Five runs of a download of PROBE_BYTES (4 GiB). Each prints the line of the client and of
-#    the server, and the busy CPU time of each host, softirq included, from `/proc/stat`.
+# 2. PROBE_RUNS runs (5) of a download of PROBE_BYTES (4 GiB). Each prints the line of the client
+#    and of the server, and the busy CPU time of each host, softirq included, from `/proc/stat`.
 # 3. The `io_uring` instance of each process, from its open files.
 # 4. A profile of each end during one more run: `perf record` at 999 Hz, and the functions above
 #    1% of self time, and the split between the kernel and the process.
@@ -24,6 +24,7 @@ set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-x64}"
 bytes="${PROBE_BYTES:-4294967296}"
+runs="${PROBE_RUNS:-5}"
 port=4433
 bulk=./target/release/examples/quic_bulk
 
@@ -55,7 +56,7 @@ on "$server" "$build" &
 on "$client" "$build" &
 wait
 on "$server" "cd ~/rsnetwork && (setsid nohup $bulk server 0.0.0.0:$port tests/tls > /tmp/bulk-server.log 2>&1 &); sleep 1; cat /tmp/bulk-server.log"
-pid="$(on "$server" 'pgrep -f "quic_bulk server"')"
+pid="$(on "$server" 'pgrep -x quic_bulk')"
 
 # The busy CPU time of a host in seconds, from the first line of `/proc/stat`: each field but idle
 # and iowait, in ticks of 1/100 s.
@@ -66,7 +67,7 @@ run() {
 	local s0 c0 s1 c1 line
 	s0="$(on "$server" "$busy")"
 	c0="$(on "$client" "$busy")"
-	line="$(on "$client" "cd ~/rsnetwork && $1")"
+	line="$(on "$client" "cd ~/rsnetwork && timeout 120 $1")"
 	s1="$(on "$server" "$busy")"
 	c1="$(on "$client" "$busy")"
 	echo "$line"
@@ -74,21 +75,22 @@ run() {
 	echo "HOSTS server_busy_seconds=$(awk -v a="$s0" -v b="$s1" 'BEGIN { print b - a }') client_busy_seconds=$(awk -v a="$c0" -v b="$c1" 'BEGIN { print b - a }')"
 }
 
-echo "== runs of $bytes bytes"
-for number in 1 2 3 4 5; do
+echo "== $runs runs of $bytes bytes"
+for number in $(seq 1 "$runs"); do
 	echo "-- run $number"
 	run "$bulk client $address:$port tests/tls $bytes"
 done
 
 echo "== io_uring"
 on "$server" "sudo ls -l /proc/$pid/fd | grep -c io_uring | sed 's/^/server io_uring instances: /'"
-on "$client" "cd ~/rsnetwork && ($bulk client $address:$port tests/tls $bytes > /dev/null &); sleep 1; sudo ls -l /proc/\$(pgrep -f 'quic_bulk client')/fd | grep -c io_uring | sed 's/^/client io_uring instances: /'; while pgrep -f 'quic_bulk client' > /dev/null; do sleep 0.2; done"
+# The handshake and the idle timeout of the client bound its wait.
+on "$client" "cd ~/rsnetwork && $bulk client $address:$port tests/tls $bytes > /dev/null & client=\$!; sleep 1; sudo ls -l /proc/\$client/fd | grep -c io_uring | sed 's/^/client io_uring instances: /'; wait \$client"
 
 echo "== profile"
 on "$server" "sudo sh -c 'setsid nohup perf record -q -F 999 -g -p $pid -o /tmp/server.perf > /dev/null 2>&1 &'"
 sleep 1
-run "sudo perf record -q -F 999 -g -o /tmp/client.perf -- $bulk client $address:$port tests/tls $bytes 2> /dev/null"
-on "$server" 'sudo pkill -INT -x perf; while pgrep -x perf > /dev/null; do sleep 0.2; done'
+run "sudo perf record -q -F 999 -g -o /tmp/client.perf -- $bulk client $address:$port tests/tls $bytes"
+on "$server" 'sudo pkill -INT -x perf; timeout 60 sh -c "while pgrep -x perf > /dev/null; do sleep 0.2; done"'
 for end in server client; do
 	host="$server"
 	[ "$end" = client ] && host="$client"
