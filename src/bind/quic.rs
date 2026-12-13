@@ -1121,7 +1121,7 @@ impl<S: Socket> State<S> {
                 index,
                 generation: slot.generation,
             };
-            if dcid.is_some_and(|dcid| connection.local_ids().contains(&Some(dcid))) {
+            if dcid.is_some_and(|dcid| connection.is_local_id(dcid)) {
                 return Some(key);
             }
             if by_peer.is_none() && connection.path().peer == path.peer {

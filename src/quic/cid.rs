@@ -86,7 +86,7 @@ impl Ids {
     }
 
     pub(super) fn issued(&self) -> [Option<ConnectionId>; PLACES] {
-        self.local.map(|slot| slot.map(|l| l.id.id))
+        self.local.each_ref().map(|slot| slot.as_ref().map(|l| l.id.id))
     }
 
     /// Whether `id` is a live ID of this end. Each packet asks, so this reads the IDs in place.

@@ -130,7 +130,7 @@ Each drive gives a `Turn`:
 | Field | Meaning |
 | --- | --- |
 | `progress` | A `Progress`, below |
-| `deadline` | The earliest deadline of the engine's timers, an `rsnetwork::time::Deadline`. Drive the engine again when it is reached, also if no input arrives. A new or earlier deadline replaces your wait on the same turn. A `Pending` turn can give none, because you drive again with no wait: the next turn gives it |
+| `deadline` | The earliest deadline of the engine's timers, an `rsnetwork::time::Deadline`. Drive the engine again when it is reached, also if no input arrives. A new or earlier deadline replaces your wait on the same turn. A `Pending` turn can give none, because you drive again with no wait: the next turn gives it. The turn of `quic::Connection::receive` gives none: `drive` gives it, after the last `transmit` |
 
 | `Progress` | Next action of the host |
 | --- | --- |

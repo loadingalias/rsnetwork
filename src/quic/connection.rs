@@ -849,6 +849,8 @@ pub struct Connection {
     wait: Option<u64>,
     /// Work waits for the next call: a limit of a turn stopped it, or the call gave an event.
     more: bool,
+    /// The time of the last run of the timers in a receive.
+    timed: Option<Instant>,
     /// The CRYPTO data on which the last rustls call made no progress: its level, its bytes in
     /// order, and whether the call before it made none either. It stays across turns, so rustls
     /// runs again only for more data, another level, or another state.
@@ -1281,6 +1283,7 @@ impl Connection {
             failures: 0,
             wait: None,
             more: false,
+            timed: None,
             stall: None,
             message: 0,
             streams: Streams::new(
@@ -1360,6 +1363,11 @@ impl Connection {
     /// Gives the live local destination IDs. An endpoint routes each of these to this connection.
     pub fn local_ids(&self) -> [Option<ConnectionId>; CONNECTION_IDS_MAX as usize] {
         self.ids.issued()
+    }
+
+    /// Whether `id` is a live local destination ID, with no copy of the IDs.
+    pub fn is_local_id(&self, id: ConnectionId) -> bool {
+        self.ids.issues(id)
     }
 
     /// The path that carries the connection: the destination of its datagrams, but for the

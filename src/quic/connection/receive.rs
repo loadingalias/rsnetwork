@@ -7,14 +7,18 @@ impl Connection {
     /// Opens the packets of `datagrams`, the received region, which arrived on `path`. Runs the
     /// handshake on their CRYPTO data, and reads the frames of the streams. A packet that this end
     /// cannot open is discarded. Gives the next event, and stops there: call again with the same
-    /// region and path while the call gives an event or [`Progress::Pending`].
+    /// region and path while the call gives an event or [`Progress::Pending`]. Its turn gives no
+    /// deadline: [`drive`](Self::drive) gives it, after the last [`transmit`](Self::transmit).
     ///
     /// A server takes the packets of each path, and follows its peer to the path of its newest
     /// packet. A client takes only the packets of its path, and of the path that it left.
     pub fn receive(&mut self, datagrams: &mut Datagrams, path: Path, now: Instant) -> (Option<Event>, Turn) {
         let mut work = Work::default();
         self.more = false;
-        if let Err(error) = self.timers(now, &mut work) {
+        // Each packet of a region comes with the same time, and pays for the timers one time.
+        if self.timed.replace(now) != Some(now)
+            && let Err(error) = self.timers(now, &mut work)
+        {
             self.outcome = Some(Err(error));
         }
         loop {
@@ -25,7 +29,8 @@ impl Connection {
                 break;
             }
             if work.reached(&self.limits.turn) {
-                self.more = true;
+                // The timers of the next call go on with a scan that the limit stopped.
+                (self.more, self.timed) = (true, None);
                 break;
             }
             let ecn = datagrams.ecn;
@@ -121,7 +126,18 @@ impl Connection {
         // A scan that a limit of the turn stopped goes on in the next turn, and so does a packet
         // whose keys came.
         self.more |= work.reached(&self.limits.turn) || (event.is_none() && self.reopen(&mut work, now));
-        (event, self.turn())
+        let mut turn = self.turn();
+        // The host drives again at once after `Pending`, and that turn gives the deadline.
+        if turn.progress != Progress::Pending {
+            match self.deadline() {
+                Ok(at) => turn.deadline = at.map(Deadline::at),
+                Err(error) => {
+                    self.outcome = Some(Err(error));
+                    turn = self.turn();
+                }
+            }
+        }
+        (event, turn)
     }
 
     /// Gives the next event: the end of the connection, then the events of the streams that wait,
@@ -165,30 +181,19 @@ impl Connection {
         None
     }
 
-    /// The result of a call.
-    fn turn(&mut self) -> Turn {
-        // The host drives again at once after `Pending`, and that turn gives the deadline. Each
-        // event of a receive ends in this branch, so a packet does not pay for the timers.
-        if self.outcome.is_none() && self.wait.is_none() && self.more {
-            return Turn {
-                progress: Progress::Pending,
-                deadline: None,
-            };
-        }
-        let deadline = match self.deadline() {
-            Ok(at) => at.map(Deadline::at),
-            Err(error) => {
-                self.outcome = Some(Err(error));
-                None
-            }
-        };
+    /// The result of a call, with no deadline: only a drive computes the timers, so a packet
+    /// does not pay for them.
+    fn turn(&self) -> Turn {
         let progress = match (self.outcome, self.wait) {
             (Some(outcome), _) => Progress::Terminal(outcome),
             (None, Some(units)) => Progress::Blocked(Blocked::Capacity(units)),
             (None, None) if self.more => Progress::Pending,
             (None, None) => Progress::Blocked(Blocked::Input),
         };
-        Turn { progress, deadline }
+        Turn {
+            progress,
+            deadline: None,
+        }
     }
 
     /// The earliest timer of the connection.
