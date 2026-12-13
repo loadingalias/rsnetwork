@@ -152,7 +152,8 @@ where `limits` is an `h3::Limits`. Then, in each turn of your loop:
    at `deadline()`.
 3. Make the calls of the exchange, for example `request`, `respond`, `write`, and `next` at the
    server, and `send`, `response`, and `collect` at the client.
-4. Send the datagrams of QUIC, and wait for the earliest of its deadline and `deadline()`.
+4. Send the datagrams of QUIC. Then call `quic.drive` again, and wait for the earliest of the
+   deadline of that turn and `deadline()`. The turn of `quic.receive` gives no deadline.
 
 The differences from HTTP/1.1 and HTTP/2:
 
