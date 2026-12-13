@@ -218,11 +218,17 @@ pub async fn until<B: Transport, T>(
 }
 
 /// Moves the bytes of the connection of `transport` until its release: its end, after the
-/// transport accepted each output. Gives the end of the connection. It gives the connection no
-/// time. Thus it is only for a connection whose release waits for no deadline, such as a client
-/// after its close.
+/// transport accepted each output. Gives the end of the connection. Each turn drives the
+/// connection, as [`Io::release`] says: a close that waits for its output, and a reset of the
+/// transport, end only in a drive.
 async fn release<B: Transport>(transport: &mut B) -> Result<<B::Connection as Io>::End, Error> {
-    let released = until(transport, |connection, _| Ok(connection.release())).await?;
+    let released = until(transport, |connection, now| {
+        if connection.release().is_none() {
+            connection.advance(now)?;
+        }
+        Ok(connection.release())
+    })
+    .await?;
     released.ok_or(Error::new(Kind::Misuse, "the connection released with no end"))
 }
 
