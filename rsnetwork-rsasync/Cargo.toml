@@ -35,6 +35,12 @@ axum.workspace = true
 name = "h1_interop_rsasync"
 path = "tests/h1/interop.rs"
 
+# The bulk probe of N322: one download over one raw QUIC stream on a local worker, which
+# `tests/quic/probe.sh` runs on a pair of hosts.
+[[example]]
+name = "quic_bulk"
+path = "tests/quic/bulk.rs"
+
 # An unmodified axum application behind the Tower adapter of both modes, which `cargo xtask test`
 # runs as a test.
 [[example]]
