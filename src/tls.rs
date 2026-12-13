@@ -64,7 +64,7 @@ use rscrypto_rustls::kx_group::{SECP256R1, X25519, X25519MLKEM768};
 use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
-use rustls::client::ClientSessionStore;
+use rustls::client::{ClientSessionStore, verify_server_name};
 use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{Credentials, Identity as Chain, SelectedCredential, SingleCredential};
 use rustls::crypto::{CryptoProvider, KeyProvider, SecureRandom, TicketProducer, TicketerFactory};
@@ -73,8 +73,8 @@ use rustls::error::{AlertDescription, CertificateError, InvalidMessage, PeerMisb
 use rustls::kernel::KernelConnection;
 use rustls::pki_types::ServerName;
 use rustls::server::{
-    ClientHello, NoServerSessionStorage, PreferServerOrder, ServerCredentialResolver, StoresServerSessions,
-    Tls13Tickets, WebPkiClientVerifier,
+    ClientHello, NoServerSessionStorage, ParsedCertificate, PreferServerOrder, ServerCredentialResolver,
+    StoresServerSessions, Tls13Tickets, WebPkiClientVerifier,
 };
 use rustls::split::SplitConnection;
 use rustls::{
@@ -687,6 +687,19 @@ pub struct Peer<'a> {
     pub certificate: &'a [u8],
     /// The key algorithm of the certificate, which signed the handshake.
     pub authentication: Authentication,
+}
+
+impl Peer<'_> {
+    /// Whether the certificate is valid for `name`, a DNS name or an IP address, by its subject
+    /// alternative names. A pool asks before a connection serves another name of its server
+    /// ([`Pool::coalesce`](crate::client::pool::Pool::coalesce)): the handshake checked the chain
+    /// of the certificate, and this checks only the name.
+    pub fn covers(&self, name: &str) -> bool {
+        let certificate = CertificateDer::from(self.certificate);
+        ServerName::try_from(name).is_ok_and(|name| {
+            ParsedCertificate::try_from(&certificate).is_ok_and(|parsed| verify_server_name(&parsed, &name).is_ok())
+        })
+    }
 }
 
 /// The key algorithm of the end-entity certificate of a peer, which signed its handshake. ECDSA,

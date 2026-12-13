@@ -37,6 +37,7 @@ pub mod establish;
 mod http2;
 #[cfg(feature = "tls")]
 mod http3;
+pub mod pool;
 
 pub use establish::{Operation, ResponseDeadline};
 

@@ -827,6 +827,24 @@ fn a_connection_that_ended_releases_after_a_reset_with_no_wait_for_its_close_not
     assert!(pair.server.release().is_some());
 }
 
+/// A pool uses a connection for a second name only when its certificate is valid for that name
+/// (`client::pool::Pool::coalesce`). The certificate of the server has the one name `server.test`.
+#[test]
+fn the_certificate_of_a_peer_covers_only_its_own_names() {
+    let (client, server) = (
+        client_config(CA, None, VALID, Resumption::Off),
+        server_config(None, Resumption::Off),
+    );
+    let mut pair = Pair::new(&client, "server.test", &server);
+    pair.request(&[]);
+    pair.run();
+    let peer = pair.client.parts().0.negotiated().unwrap().peer.unwrap();
+    assert!(peer.covers("server.test") && peer.covers("SERVER.test"));
+    for name in ["other.test", "test", "a.server.test", "192.0.2.1", "not a name"] {
+        assert!(!peer.covers(name), "{name}");
+    }
+}
+
 #[test]
 fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts() {
     // Unused copies of the root make the Certificate message span two records.
