@@ -185,17 +185,8 @@ fn a_lookup_asks_each_question_from_a_drawn_port_and_gives_the_addresses_and_the
     assert!(first.sends.iter().all(|(from, to, _)| *from == socket && *to == FIRST));
 
     let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
+    // The A answer comes first: the IPv6 addresses still come first in the resolution.
     let answers = [
-        (
-            Type::AAAA,
-            respond(
-                &send_of(&first, Type::AAAA).2,
-                0,
-                false,
-                &[rr(28, 300, &v6.octets())],
-                &[],
-            ),
-        ),
         (
             Type::A,
             respond(
@@ -203,6 +194,16 @@ fn a_lookup_asks_each_question_from_a_drawn_port_and_gives_the_addresses_and_the
                 0,
                 false,
                 &[rr(1, 60, &[192, 0, 2, 7])],
+                &[],
+            ),
+        ),
+        (
+            Type::AAAA,
+            respond(
+                &send_of(&first, Type::AAAA).2,
+                0,
+                false,
+                &[rr(28, 300, &v6.octets())],
                 &[],
             ),
         ),

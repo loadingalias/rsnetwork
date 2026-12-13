@@ -984,13 +984,18 @@ fn retry(
 
 /// Keeps the address of `data` in `addresses`, while they hold fewer than their capacity.
 fn keep(addresses: &mut Vec<IpAddr>, data: Data<'_>) {
-    let address = match data {
-        Data::A(address) => IpAddr::V4(address),
-        Data::Aaaa(address) => IpAddr::V6(address),
+    // The IPv6 addresses come first, and each family keeps the order of its answers, whichever
+    // answer arrives first.
+    let (address, at) = match data {
+        Data::A(address) => (IpAddr::V4(address), addresses.len()),
+        Data::Aaaa(address) => (
+            IpAddr::V6(address),
+            addresses.iter().position(IpAddr::is_ipv4).unwrap_or(addresses.len()),
+        ),
         _ => return,
     };
     if addresses.len() < addresses.capacity() {
-        addresses.push(address);
+        addresses.insert(at, address);
     }
 }
 
