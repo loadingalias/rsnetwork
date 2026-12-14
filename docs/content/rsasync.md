@@ -204,8 +204,10 @@ as for each connection of the binding.
 - **Drive.** The connection has no task of its own. The handle that awaits drives the connection
   for each stream: it waits for the receive and the send queue of the stream. After each turn,
   only the handles whose streams changed wake. Thus a stalled body holds back only its own stream.
-- **Send.** Each handle puts its own output into the send queue of the stream, in its own call. It
-  does not wait for the handle that drives.
+- **Send.** A call returns when the connection took its output. The handle that drives puts the
+  output of each call before its turn into the send queue together, so a burst of calls costs one
+  place of the queue, and over TLS one seal. A call does not wait for that turn. With no other
+  call that waits, a call puts its own output into the send queue.
 - **Idle.** Only an awaited call drives the connection. While no exchange awaits, await
   `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
   of the server and reads a GOAWAY. `drive` gives the end of the connection.
@@ -310,9 +312,9 @@ So:
   moves it into the send queue. So the handler of an HTTP/1.1 request has the rules above.
 - On HTTP/2, the connection holds one body chunk for each stream until the turn of that stream
   and the window of the peer. A write returns when the connection took its chunk. The next write
-  of the stream waits for the chunk, and only its stream wakes it. Each call of a handle of the
-  connection moves the chunks that wait into the send queue, so a connection with a chunk that
-  waits needs a call that awaits.
+  of the stream waits for the chunk, and only its stream wakes it. The call that drives moves the
+  chunks that wait into the send queue, so a connection with a chunk that waits needs a call that
+  awaits.
 - The connection learns the exact prefix that the kernel took, with no system call. Over TLS, it
   counts the plaintext of complete records only.
 - A write after the transport failed refuses with `Kind::Partial`. A TLS close that meets a reset

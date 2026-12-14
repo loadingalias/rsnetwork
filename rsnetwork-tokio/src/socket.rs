@@ -66,6 +66,12 @@ impl shared::Interest for Interest {
     }
 }
 
+/// The output bytes of `connection` that the socket did not take: in its queue, and before it.
+fn unsent<C: Io>(connection: &C) -> u64 {
+    let outstanding = connection.outstanding();
+    outstanding.bytes.strict_add(outstanding.unqueued_bytes)
+}
+
 /// What `next` waits for, or `None` when it does not wait.
 fn interest(next: Next) -> Option<Interest> {
     match next {
@@ -175,19 +181,25 @@ impl<C: Io> Transport for Socket<C> {
     }
 
     /// After the call that gives a value, it writes the output of that call, with no wait, so it
-    /// holds no value.
+    /// holds no value. With another call that waits, it leaves that output to the call that
+    /// waits: one write then takes the output of each call before it.
     fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
         slot: &mut SlotWait,
-        _: Hold,
+        hold: Hold,
     ) -> Result<Turn<T, Interest>, Error> {
         let Some(tcp) = self.tcp.as_mut() else {
             // A shared connection closes its socket after its release, while other handles can
             // still call: such a call gives what a call after the release gives.
             return Ok(Turn::Done(call(&mut self.connection, Clock.now())?, None));
         };
+        let before = unsent(&self.connection);
         if let Some(value) = call(&mut self.connection, Clock.now())? {
+            // With no interest, the shared record wakes the call that waits.
+            if hold == Hold::Never && unsent(&self.connection) > before {
+                return Ok(Turn::Done(Some(value), None));
+            }
             // The output of the call goes now, also when the next call comes late. A pump
             // refuses only an input region, after its writes, and the next call meets that.
             let pumped = self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool));

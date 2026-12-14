@@ -117,7 +117,10 @@ pub trait Transport: Sized {
     /// [`Turn::Now`] when bytes moved or the connection has more work, and [`Turn::Wait`] with
     /// what the connection waits for. A transport that sends with no call, as a send queue does,
     /// can keep the value of the call in `state`, when `hold` allows it. Then it gives the value
-    /// after it took the output of the call. Refuses with the error of `call` or of the transport.
+    /// after it took the output of the call. With [`Hold::Never`], a turn whose call queued output
+    /// gives `Done` with no interest, and leaves that output to the call that waits: its next turn
+    /// moves the output of each call before it together. Refuses with the error of `call` or of
+    /// the transport.
     fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut Self::Connection, Instant) -> Result<Option<T>, Error>,
@@ -189,7 +192,8 @@ pub enum Hold {
     /// can hold its value until the transport took the output.
     Output,
     /// Another call of the connection waits, and moves the output after this call: the call
-    /// gives its value at once.
+    /// gives its value at once, and leaves its output to that call. So one move takes the output
+    /// of each call before it.
     Never,
 }
 

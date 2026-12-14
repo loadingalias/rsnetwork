@@ -263,6 +263,9 @@ client.close().await?;
 - **Drive.** The connection has no task of its own. The handle that awaits drives the connection
   for each stream, under a short lock that no wait holds. After each turn, only the handles whose
   streams changed wake. Thus a stalled body holds back only its own stream.
+- **Send.** A call returns when the connection took its output. The handle that drives writes the
+  output of each call before its turn together, so a burst of calls costs one write, and over TLS
+  one seal. With no other call that waits, a call writes its own output.
 - **Idle.** Only an awaited call drives the connection. While no exchange awaits, await
   `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
   of the server and reads a GOAWAY. `drive` gives the end of the connection.

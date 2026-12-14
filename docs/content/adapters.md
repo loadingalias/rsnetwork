@@ -239,11 +239,13 @@ it keeps between its polls.
 | `now()` | The time now, on the clock of the connection |
 | `close()` | Close the socket now, and give the output that did not go. The future ends after the close. After a clean release, the peer reads the end of the stream. Else the close resets |
 
-`hold` is for a socket that sends with no call, as a send queue does. With `Hold::Output`, no
-other call of the connection waits. Then the call can keep its value in `state` until the socket
-took the output of the call. With `Hold::Never`, another call waits and moves that output, so give
-the value at once. A socket that sends the output in the turn of the call does not use `hold`. A
-socket that drops before the release of its connection resets the connection.
+`hold` tells the turn who moves the output of its call. With `Hold::Output`, no other call of the
+connection waits, so the turn moves it. A socket that sends with no call, as a send queue does, can
+then keep the value in `state` until the socket took that output. With `Hold::Never`, another call
+waits. When `call` gives a value and queued output, give `Turn::Done(value, None)` at once, and do
+not move that output: the shared record wakes the call that waits, and its next turn moves the
+output of each call before it together. So a burst of calls costs one send, and over TLS one seal.
+A socket that drops before the release of its connection resets the connection.
 
 `bind::Share` has these items:
 

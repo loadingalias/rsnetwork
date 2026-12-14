@@ -6,10 +6,12 @@
 //! holds no buffer and no borrow of the stream, and a call that ends leaves the receive with the
 //! stream: the next call takes the bytes that came, also on another worker of the movable pool.
 //!
-//! Each output goes into the send queue of the stream (rsasync R419), at once and in stream order.
-//! A driver of rsasync sends the queue, also while no call runs, and the connection learns the
-//! exact prefix that the kernel took from the queue, with no system call. So a write returns when
-//! the queue took its output, and a call waits for the kernel only when the connection has no room.
+//! Each output goes into the send queue of the stream (rsasync R419) in stream order: in the turn
+//! of its call, or, with another call that waits, in the next turn of that call, together with the
+//! output of each call before it. A driver of rsasync sends the queue, also while no call runs, and
+//! the connection learns the exact prefix that the kernel took from the queue, with no system
+//! call. So a write returns when the queue or the call that waits took its output, and a call waits
+//! for the kernel only when the connection has no room.
 //!
 //! The socket gives the effects of rsasync to the calls of [`rsnetwork::bind`] through
 //! [`Transport`] and [`Share`]. A call is a loop of two steps. [`Transport::turn`] calls the
@@ -238,8 +240,9 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
 
     /// A call that gave its value with output that the send queue has no room for keeps the value
     /// in `kept`, and gives it when the queue took that output: a write returns when rsasync owns
-    /// its bytes. A call that queued no output, such as a read, gives its value at once, and so
-    /// does each call that `hold` does not let hold its value.
+    /// its bytes. A call that queued no output, such as a read, gives its value at once. With
+    /// another call that waits, a call that queued output also gives its value at once, and the
+    /// call that waits moves that output into the send queue.
     fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
@@ -256,13 +259,7 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             // still call: such a call gives what a call after the release gives.
             return Ok(Turn::Done(call(connection, Clock.now())?, None));
         };
-        let turn = link.turn(stream, connection, (call, kept), Clock.now())?;
-        // The call that waits moves the output of this call into the send queue.
-        Ok(match (kept.take_if(|_| hold == Hold::Never), turn) {
-            (Some(value), Turn::Wait(interest)) => Turn::Done(Some(value), Some(interest)),
-            (Some(value), _) => Turn::Done(Some(value), None),
-            (None, turn) => turn,
-        })
+        link.turn(stream, connection, (call, kept), hold, Clock.now())
     }
 
     /// The stream and its send queue keep the waker of the latest poll. Refuses when the driver
@@ -496,6 +493,7 @@ impl Link {
             &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
             &mut Option<T>,
         ),
+        hold: Hold,
         now: Instant,
     ) -> Result<Turn<T, Interest>, Error> {
         let mut moved = self.progress(stream, connection);
@@ -527,6 +525,13 @@ impl Link {
                 call(connection, now)?.map(|value| (value, output(connection) > before))
             }
         };
+        // The call that waits seals and queues this output with that of each call before it, at
+        // its next turn. With no interest, the shared record wakes it.
+        if hold == Hold::Never
+            && let Some((value, true)) = given
+        {
+            return Ok(Turn::Done(Some(value), None));
+        }
         self.send(stream, connection)?;
         if let Some((value, owes)) = given {
             if !owes || self.in_queue(connection) {
