@@ -38,7 +38,7 @@
 # p99.9 of Nighthawk, its overflows, the requests that its sequencer blocked, the CPUs that the
 # server process used, and the CPU use of the generator host. The two CPU counts cover about 10 s
 # of steady load, after 8 s of warm-up. The server count divides by the uptime of its host over the
-# same interval. A window with a failed response or an overflow also prints `COUNTERS`, each
+# same interval. A window with a failed response also prints `COUNTERS`, each
 # counter of Nighthawk, then the increments of the TCP counters of the server host in the window,
 # and the last errors of the server. A window that gives no result prints `FAILED`, the error of
 # Nighthawk, whether the server runs, and the end of the server log, and the probe goes on.
@@ -109,7 +109,7 @@ total = sum(y - x for x, y in zip(a, b))
 generator = (total - (b[3] - a[3]) - (b[4] - a[4])) / total
 verdict = "ok" if achieved >= 0.99 * int(rate) and failed == 0 and code == "0" else "short"
 print("WINDOW connections=%s group=%s handshake=%s offered=%s achieved=%.0f p50=%.3fms p99=%.3fms p999=%.3fms overflow=%d blocked=%d failed=%d server_cpus=%.2f generator_busy=%.0f%% %s" % (connections, group, curves, rate, achieved, at(0.5), at(0.99), at(0.999), overflow, blocked, failed, server, generator * 100, verdict))
-if failed or overflow:
+if failed:
     print("COUNTERS " + " ".join("%s=%d" % item for item in sorted(counters.items())))
 if counts:
     # perf stat -x, lines: value,unit,event,... over the same interval as the server CPUs.
@@ -179,7 +179,8 @@ for name in $servers; do
 		echo "$line"
 		achieved="$(sed -n 's/.* achieved=\([0-9]*\) .*/\1/p' <<<"$line")"
 		[ "${achieved:-0}" -gt "$saturation" ] && saturation=$achieved
-		[[ "$line" == *" ok" ]] || break
+		# A window prints more lines after a failure: its verdict is in its first line.
+		[[ "$(head -1 <<<"$line")" == WINDOW*" ok" ]] || break
 	done
 	echo "saturation $name: $saturation"
 	if [ "$saturation" -eq 0 ]; then
