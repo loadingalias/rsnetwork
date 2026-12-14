@@ -12,6 +12,9 @@ repository. It has run evidence on macOS (aarch64), on the current-thread runtim
 multi-thread runtime of Tokio: HTTP/1.1, HTTP/2 over TCP with prior knowledge and over TLS with
 ALPN `h2`, and TLS streams.
 
+To let the client select the connection and the version of each request, with a pool, use
+`rsnetwork_tokio::client::Client`: see [the automatic client](selection.md#the-automatic-client).
+
 [Stream over HTTP/1.1 on Tokio](tokio-example.md) is a complete program on a runtime of two
 threads, over TLS: a trust failure, partial I/O, backpressure, a cancel, a deadline, and the close
 of the server. To run a protocol of your own over QUIC on Tokio (`rsnetwork_tokio::quic`), see

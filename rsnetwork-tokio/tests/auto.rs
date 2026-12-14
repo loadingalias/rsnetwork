@@ -1,0 +1,439 @@
+//! The automatic client on Tokio (N524): one request call over a pooled connection, HTTP/3, HTTP/2,
+//! and HTTP/1.1, with real sockets over loopback. The server serves HTTP/1.1 and HTTP/2 over TLS,
+//! and HTTP/3 on a QUIC endpoint when a case needs it. Its handler advertises the UDP port of the
+//! case in `alt-svc`: the endpoint, a relay that delays each datagram, or a socket that never
+//! answers.
+#![cfg(test)]
+#![cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+
+#[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
+mod support;
+
+use core::alloc::Layout;
+use core::net::{Ipv4Addr, SocketAddr};
+use core::num::{NonZeroU32, NonZeroUsize};
+use core::time::Duration;
+use std::sync::Arc;
+
+use rsnetwork::bind::auto::Config;
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::{Lease, WriteLoan};
+use rsnetwork::client::Request;
+use rsnetwork::client::establish::{Dial, Operation};
+use rsnetwork::client::pool::{self, KeyExchange};
+use rsnetwork::client::select::{self, Policy, Reason, Selected, Versions};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::message::Version;
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::server::Response;
+use rsnetwork::tls::{self, CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
+use rsnetwork::value::{Authority, Field, Scheme, Status};
+use rsnetwork_tokio::client::{Client, Dialer};
+use rsnetwork_tokio::quic::{Endpoint, Settings};
+use rsnetwork_tokio::server::{Exchange, Report, Server};
+use rsnetwork_tokio::{Blocking, Clock, Pools};
+use support::{At, PATIENCE, SERVER, Transport, budget, on_each_runtime};
+use tokio::sync::Notify;
+
+const ROTATED: (&[u8], &[u8]) = (
+    include_bytes!("../../tests/tls/rotated.der"),
+    include_bytes!("../../tests/tls/rotated.key.der"),
+);
+
+const SETTINGS: Settings = Settings {
+    limits: rsnetwork::h3::Limits {
+        requests: 100,
+        field_section_bytes: 64 << 10,
+        blocked_bytes: 256 << 10,
+        control_bytes: 4096,
+        decoder: rsnetwork::qpack::Limits {
+            table_bytes: 4096,
+            blocked_streams: 16,
+            list_bytes: 64 << 10,
+            work: 64 << 10,
+        },
+        encoder: rsnetwork::qpack::EncoderLimits {
+            table_bytes: 4096,
+            sections: 100,
+        },
+    },
+    body_bytes: 1 << 20,
+};
+
+/// Receive regions of 64 KiB, which hold the largest coalesced receive.
+fn pools() -> Pools {
+    Pools::new(
+        &budget(),
+        NonZeroU32::new(16).unwrap(),
+        Layout::array::<u8>(64 * 1024).unwrap(),
+    )
+}
+
+/// An HTTP/3 server endpoint on loopback with the certificate and the key of `identity`.
+fn endpoint(identity: (&[u8], &[u8])) -> Endpoint {
+    let config = ServerConfig::new(ServerOptions {
+        identity: Identity {
+            chain: vec![CertificateDer::from(identity.0.to_vec())],
+            key: PrivateKeyDer::try_from(identity.1.to_vec()).unwrap(),
+        },
+        client_roots: None,
+        protocols: &[b"h3"],
+        resumption: Resumption::Off,
+        budget: &budget(),
+        clock: Arc::new(At),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
+    .unwrap();
+    let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
+    let listener = quic::Endpoint::new(
+        &config,
+        keys,
+        0,
+        EndpointLimits::default(),
+        quic::Limits::DEFAULT,
+        &budget(),
+    )
+    .unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    Endpoint::http3_server(socket, listener, SETTINGS, pools()).unwrap()
+}
+
+/// A relay on loopback that forwards each datagram between one client and `server` after
+/// `delay`: a slow path.
+async fn relay(server: SocketAddr, delay: Duration) -> u16 {
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let port = socket.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut client, mut bytes) = (None, vec![0; 65_536]);
+        while let Ok((len, from)) = socket.recv_from(&mut bytes).await {
+            let to = if from == server {
+                client
+            } else {
+                client = Some(from);
+                Some(server)
+            };
+            let (socket, datagram) = (Arc::clone(&socket), bytes[..len].to_vec());
+            if let Some(to) = to {
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _sent = socket.send_to(&datagram, to).await;
+                });
+            }
+        }
+    });
+    port
+}
+
+/// What a case serves.
+struct Origin {
+    server: Server,
+    port: u16,
+    hold: Arc<Notify>,
+}
+
+/// A server over TLS on loopback for HTTP/1.1 and HTTP/2, and for HTTP/3 on `h3`. Each response
+/// has `ok`, and advertises `alt_svc`, a UDP port, when it has one. A request for `/hold` waits
+/// for a notice of `hold`.
+async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
+    let (listener, address) = support::listener().await;
+    let hold = Arc::new(Notify::new());
+    let handler = {
+        let hold = Arc::clone(&hold);
+        move |mut exchange: Exchange| {
+            let hold = Arc::clone(&hold);
+            async move {
+                if exchange.head().target().as_bytes() == b"/hold" {
+                    hold.notified().await;
+                }
+                let value = alt_svc.map(|port| format!("h3=\":{port}\""));
+                let field = value
+                    .as_ref()
+                    .map(|value| Field::new(b"alt-svc", value.as_bytes()).unwrap());
+                let response = Response {
+                    status: Status::new(200).unwrap(),
+                    fields: field.as_slice(),
+                    length: Some(2),
+                };
+                exchange.respond(&response).await?;
+                exchange.write(&Lease::from(&b"ok"[..])).await?;
+                exchange.finish().await
+            }
+        }
+    };
+    let make = || Ok(support::core_server(Transport::Tls));
+    let mut server = Server::serve(listener, NonZeroUsize::new(16).unwrap(), pools(), make, handler.clone());
+    if let Some(h3) = h3 {
+        server.serve_http3(h3, Duration::from_secs(60), handler);
+    }
+    Origin {
+        server,
+        port: address.port(),
+        hold,
+    }
+}
+
+/// The configuration of a client that takes `versions`, and whose idle connections stay for
+/// `idle`. QUIC gives up a handshake after `patience`. `server.test` resolves to loopback.
+fn config(versions: Versions, idle: Duration, patience: Duration) -> Config {
+    Config {
+        tls: support::client_with(&[b"h3"], tls::KeyExchangeProfile::Default),
+        limits: support::CLIENT,
+        tls_limits: support::TLS,
+        quic_limits: quic::Limits {
+            handshake_timeout: patience,
+            idle_timeout: Some(patience),
+            ..quic::Limits::DEFAULT
+        },
+        http3: SETTINGS,
+        pool: pool::Limits {
+            idle,
+            ..pool::Limits::default()
+        },
+        select: select::Limits::default(),
+        dial: Dial::default(),
+        policy: Policy {
+            versions,
+            need: KeyExchange::Classical,
+        },
+        partition: Vec::new(),
+        resolve: vec![(
+            b"server.test".to_vec(),
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+        )],
+        budget: budget(),
+    }
+}
+
+/// A client of `config`, with a QUIC endpoint on loopback when `quic` is true.
+fn start(config: Config, quic: bool) -> Client {
+    let endpoint = quic.then(|| Endpoint::client(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), pools()).unwrap());
+    let dialer = Dialer::new(Blocking::new(NonZeroUsize::new(4).unwrap()), endpoint);
+    Client::new(dialer, config, pools()).unwrap()
+}
+
+/// A client that takes `versions`, as [`config`] says.
+fn client(versions: Versions, quic: bool, idle: Duration, patience: Duration) -> Client {
+    start(config(versions, idle, patience), quic)
+}
+
+/// A GET of `target` to `server.test` at `port`: the version, the reason, and whether a pooled
+/// connection took it.
+async fn get(client: &Client, port: u16, target: &[u8]) -> Result<(Version, Reason, bool), Error> {
+    let authority = format!("server.test:{port}");
+    let request = Request {
+        authority: Authority::new(authority.as_bytes()).unwrap(),
+        target: rsnetwork::value::Target::new(target).unwrap(),
+        ..support::get()
+    };
+    let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
+    let mut sent = client.send(Scheme::HTTPS, &request, &mut operation).await?;
+    let report = sent.report();
+    let found = (
+        report.version,
+        report.reason,
+        matches!(report.selected, Selected::Pooled(_)),
+    );
+    sent.response().await?;
+    let mut region = WriteLoan::new(Vec::with_capacity(16));
+    assert!(matches!(sent.collect(&mut region).await?, Collect::Complete(None)));
+    assert_eq!(region.filled(), b"ok");
+    Ok(found)
+}
+
+/// The connections that the server accepted, after its close.
+async fn accepted(origin: Origin) -> Report {
+    origin.server.close(Clock.deadline(PATIENCE)).await
+}
+
+const IDLE: Duration = Duration::from_millis(100);
+const LONG: Duration = Duration::from_secs(60);
+
+#[test]
+fn a_warm_connection_serves_with_no_handshake_and_a_new_one_takes_http3_after_alt_svc() {
+    on_each_runtime(|| async {
+        let h3 = endpoint(SERVER);
+        let port = h3.local_addr().port();
+        let origin = serve(Some(h3), Some(port)).await;
+        let client = client(Versions::ALL, true, IDLE, PATIENCE);
+        // The first request knows no HTTP/3 endpoint: TCP is the one transport.
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Only, false))
+        );
+        // The warm connection serves the next one with no handshake.
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Pooled, true))
+        );
+        // After its idle time, a new connection races QUIC first, as `alt-svc` taught.
+        tokio::time::sleep(2 * IDLE).await;
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http3, Reason::Unmeasured, false))
+        );
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        let report = accepted(origin).await;
+        assert_eq!((report.accepted, report.failed, report.aborted), (2, 0, 0));
+    });
+}
+
+#[test]
+fn blocked_udp_gives_http2_with_the_reason_and_then_starts_no_quic() {
+    on_each_runtime(|| async {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let origin = serve(None, Some(silent.local_addr().unwrap().port())).await;
+        let patience = Duration::from_millis(600);
+        let client = client(Versions::ALL, true, IDLE, patience);
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Only, false))
+        );
+        tokio::time::sleep(2 * IDLE).await;
+        // QUIC has no answer in its delay, and TCP wins.
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Raced, false))
+        );
+        // The QUIC attempt gives up after its patience: QUIC stays out.
+        tokio::time::sleep(patience + 2 * IDLE).await;
+        let (version, reason, pooled) = get(&client, origin.port, b"/").await.unwrap();
+        assert_eq!((version, pooled), (Version::Http2, false));
+        assert!(matches!(reason, Reason::Blocked { .. }), "{reason:?}");
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        accepted(origin).await;
+    });
+}
+
+#[test]
+fn a_quic_connection_that_completes_after_a_tcp_win_serves_a_later_request() {
+    on_each_runtime(|| async {
+        let h3 = endpoint(SERVER);
+        let slow = relay(h3.local_addr(), Duration::from_millis(300)).await;
+        let origin = serve(Some(h3), Some(slow)).await;
+        let client = client(Versions::ALL, true, IDLE, Duration::from_secs(8));
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Only, false))
+        );
+        tokio::time::sleep(2 * IDLE).await;
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Raced, false))
+        );
+        // The QUIC attempt completes on its slow path, and joins the pool.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http3, Reason::Pooled, true))
+        );
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        accepted(origin).await;
+    });
+}
+
+#[test]
+fn a_quic_trust_failure_does_not_fall_back_to_tcp() {
+    on_each_runtime(|| async {
+        // The QUIC endpoint has a certificate for another name.
+        let h3 = endpoint(ROTATED);
+        let port = h3.local_addr().port();
+        let origin = serve(Some(h3), Some(port)).await;
+        let client = client(Versions::ALL, true, IDLE, PATIENCE);
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http2, Reason::Only, false))
+        );
+        tokio::time::sleep(2 * IDLE).await;
+        for _ in 0..2 {
+            let refused = get(&client, origin.port, b"/").await.map_err(|error| error.kind());
+            assert_eq!(refused, Err(Kind::Trust));
+        }
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        // Only the first request made a TCP connection.
+        assert_eq!(accepted(origin).await.accepted, 1);
+    });
+}
+
+#[test]
+fn a_client_that_requires_http3_gets_a_typed_refusal_when_udp_is_blocked() {
+    on_each_runtime(|| async {
+        let origin = serve(None, None).await;
+        let client = client(Versions::only(Version::Http3), true, IDLE, Duration::from_millis(600));
+        let refused = get(&client, origin.port, b"/").await;
+        assert!(
+            matches!(refused, Err(ref error) if error.kind() == Kind::Deadline),
+            "{refused:?}"
+        );
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        assert_eq!(accepted(origin).await.accepted, 0);
+    });
+}
+
+#[test]
+fn a_request_at_the_stream_limit_waits_and_opens_no_second_connection() {
+    on_each_runtime(|| async {
+        let origin = serve(None, None).await;
+        // The client keeps one stream for each HTTP/2 connection.
+        let mut config = config(Versions::TCP, LONG, PATIENCE);
+        config.limits.h2.settings.max_concurrent_streams = 1;
+        let client = start(config, false);
+        let port = origin.port;
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { get(&client, port, b"/hold").await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move { get(&client, port, b"/").await }
+        });
+        // The second request waits while the first holds the stream.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished());
+        origin.hold.notify_one();
+        assert_eq!(first.await.unwrap(), Ok((Version::Http2, Reason::Only, false)));
+        assert_eq!(second.await.unwrap(), Ok((Version::Http2, Reason::Pooled, true)));
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        assert_eq!(accepted(origin).await.accepted, 1);
+    });
+}
+
+#[test]
+fn a_connection_that_the_peer_closed_while_idle_serves_no_request() {
+    on_each_runtime(|| async {
+        let origin = serve(None, None).await;
+        let client = client(Versions::TCP.without(Version::Http2), false, LONG, PATIENCE);
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http11, Reason::Only, false))
+        );
+        // The server closes the idle connection after its head timeout.
+        tokio::time::sleep(support::HEAD_TIMEOUT * 2).await;
+        assert_eq!(
+            get(&client, origin.port, b"/").await,
+            Ok((Version::Http11, Reason::Only, false))
+        );
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        assert_eq!(accepted(origin).await.accepted, 2);
+    });
+}
+
+#[test]
+fn the_close_ends_each_connection_and_refuses_later_requests() {
+    on_each_runtime(|| async {
+        let h3 = endpoint(SERVER);
+        let port = h3.local_addr().port();
+        let origin = serve(Some(h3), Some(port)).await;
+        let client = client(Versions::ALL, true, LONG, PATIENCE);
+        get(&client, origin.port, b"/").await.unwrap();
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        let refused = get(&client, origin.port, b"/").await.map_err(|error| error.kind());
+        assert_eq!(refused, Err(Kind::Misuse));
+        let report = accepted(origin).await;
+        assert_eq!((report.accepted, report.failed, report.aborted), (1, 0, 0));
+    });
+}

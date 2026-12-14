@@ -4,7 +4,8 @@
 makes and closes each connection, and the pool holds the connections as values of your type.
 
 rsnetwork is in development and has no release. The pool is a policy of the core, with its tests in
-`tests/client_pool.rs`. No binding has a pooled client yet. To select between the pooled
+`tests/client_pool.rs`. The automatic client of a binding holds one:
+see [the automatic client](selection.md#the-automatic-client). To select between the pooled
 connections of several versions and a new connection, see
 [select the connection for a request](selection.md).
 
@@ -77,6 +78,9 @@ The TLS configuration is not a part of the key, because one pool belongs to one 
   `Negotiated::group`.
 - It is younger than `Limits::lifetime`.
 - It is from after the last `retire`.
+
+`holds(&key, need, now)` gives `true` when a connection of the key has each property but a free
+place: a request can wait for its place, as the automatic client does for HTTP/2 and HTTP/3.
 
 ## One connection for several names
 

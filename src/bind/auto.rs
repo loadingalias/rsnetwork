@@ -1,0 +1,896 @@
+//! The automatic client: one request call over HTTP/1.1, HTTP/2, and HTTP/3, on the transports of
+//! a binding.
+//!
+//! [`Client::send`] takes a connection of its pool, or makes one: it resolves the name, plans the
+//! candidates with the selection policy of the core, races QUIC and TCP with TLS, and puts the
+//! winner in the pool. Each step is a policy of the core: the [`Pool`], the [`Selector`], and the
+//! race of [`client::establish`]. This module adds the effects of the binding, through its
+//! [`Dialer`], and one [`Sent`] type for the request in flight. The client starts no task.
+
+use core::future::poll_fn;
+use core::mem::DropGuard;
+use core::net::{IpAddr, SocketAddr};
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
+use std::io;
+
+use super::client::{Http as Tls, Http1, Http2, Selected as Version};
+use super::quic::http3::{self, Client as Http3, Sent as Http3Sent};
+use super::quic::{Endpoint, Socket as Udp};
+use super::{Share, Transport};
+use crate::body::{Collect, Part, Read};
+use crate::buffer::{BufferMut, Lease, WriteLoan};
+use crate::capacity::{Budget, Permit};
+use crate::client::establish::{ConnectError, Dial, Operation, Step, Transport as Way};
+use crate::client::pool::{self, Id, Key, KeyExchange, Pool};
+use crate::client::select::{self, Origin, Policy, Report, Selected, Selector, Service, Versions};
+use crate::client::{self, Informational, Request};
+use crate::drive::{Error, Kind, misuse, storage};
+use crate::host::Pools;
+use crate::message::{ResponseHead, Version as Protocol};
+use crate::quic;
+use crate::time::Instant;
+use crate::tls::{self, ClientConfig};
+use crate::value::{Authority, Field, Host, Scheme};
+
+const ENDED: Error = Error::new(Kind::Misuse, "the client is closed");
+const ROOM: Error = Error::new(Kind::Overload, "the budget refused the state of the client");
+const WAITERS: Error = Error::new(Kind::Overload, "too many requests wait for a connection");
+const EXPIRED: Error = Error::new(Kind::Deadline, "the deadline came before a connection was ready");
+const NO_QUIC: Error = Error::new(Kind::Unsupported, "the client has no QUIC endpoint");
+
+/// The effects of a binding that the automatic client needs, beside the transport of its TCP
+/// connections. A binding implements it one time, and gives the client its own name.
+pub trait Dialer: Clone {
+    /// The UDP socket of the QUIC endpoint of the binding.
+    type Udp: Udp;
+    /// The transport of one TCP connection of the client.
+    type Tcp: Share<Connection = client::Http>;
+
+    /// Connects a TCP stream to `peer`. A future that drops closes its socket.
+    fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<<Self::Tcp as Transport>::Stream>>;
+
+    /// The addresses of `host` at `port`, from the resolver of the host, at most `dial`
+    /// allows. The lookup spends one work unit of `operation`.
+    fn lookup(
+        &self,
+        host: &str,
+        port: u16,
+        dial: &Dial,
+        operation: &mut Operation,
+    ) -> impl Future<Output = Result<Vec<SocketAddr>, ConnectError>>;
+
+    /// The local address that the host selects for `peer`, with no packet: the key of the
+    /// network. A new key starts with no learned state.
+    fn network(&self, peer: SocketAddr) -> io::Result<SocketAddr>;
+
+    /// The QUIC endpoint of the client, or `None` for a client with no HTTP/3.
+    fn endpoint(&self) -> Option<&Endpoint<Self::Udp>>;
+}
+
+/// The configuration of a [`Client`].
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The TLS configuration: the trust roots, the client identity, and the key-exchange profile.
+    /// List `h3` in its protocols for HTTP/3: QUIC offers them, and TCP offers `h2` and
+    /// `http/1.1` as the policy allows.
+    pub tls: ClientConfig,
+    /// The limits of each HTTP/1.1 and HTTP/2 connection.
+    pub limits: client::Limits,
+    /// The limits of each TLS connection over TCP.
+    pub tls_limits: tls::Limits,
+    /// The limits of each QUIC connection.
+    pub quic_limits: quic::Limits,
+    /// The HTTP/3 limits of each QUIC connection.
+    pub http3: http3::Settings,
+    /// The bounds of the pool. Its connections also bound the requests that wait at one time.
+    pub pool: pool::Limits,
+    /// The bounds of the learned state.
+    pub select: select::Limits,
+    /// The addresses of one lookup at most, and the delay of a candidate with no learned time.
+    pub dial: Dial,
+    /// The versions that a request can use, and its least key exchange.
+    pub policy: Policy,
+    /// The privacy partition of each request, at most 32 bytes.
+    pub partition: Vec<u8>,
+    /// Addresses for names, which answer the lookup of their name with no resolver: each name
+    /// in lowercase, and its addresses. The port of the request replaces their port.
+    pub resolve: Vec<(Vec<u8>, Vec<SocketAddr>)>,
+    /// The budget of each connection, of the pool, and of the learned state.
+    pub budget: Budget,
+}
+
+/// A connection in the pool.
+enum Conn<D: Dialer> {
+    /// `None` while a request holds it.
+    Http1(Option<Http1<D::Tcp>>),
+    Http2(Http2<D::Tcp>),
+    Http3(Http3<D::Udp>),
+}
+
+/// The QUIC attempt that had no result when a TCP candidate won, and the origin that it serves.
+struct Late<D: Dialer> {
+    client: Http3<D::Udp>,
+    started: Instant,
+    peer: SocketAddr,
+    https: bool,
+    authority: Vec<u8>,
+    network: [u8; 16],
+    _charge: Permit,
+}
+
+/// The state that the handles of a client share, under one lock.
+struct Inner<D: Dialer> {
+    config: Config,
+    pool: Pool<Conn<D>>,
+    selector: Selector,
+    waiters: Vec<Waker>,
+    /// The origin key of each race in flight.
+    racing: Vec<Vec<u8>>,
+    late: Vec<Late<D>>,
+    /// The key of the network of the last race.
+    network: [u8; 16],
+    _charges: [Permit; 3],
+    closed: bool,
+}
+
+/// The automatic client of a binding. Clones share its pool and its learned state. See the
+/// [module](self).
+pub struct Client<D: Dialer> {
+    dialer: D,
+    pools: Pools,
+    shared: <D::Tcp as Share>::Shared<Inner<D>>,
+}
+
+impl<D: Dialer> Clone for Client<D> {
+    fn clone(&self) -> Self {
+        Self {
+            dialer: self.dialer.clone(),
+            pools: self.pools.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<D: Dialer> core::fmt::Debug for Client<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client").finish_non_exhaustive()
+    }
+}
+
+/// What a request does next.
+enum Next<D: Dialer> {
+    Take(Id, Conn<D>, Report),
+    Race(Vec<u8>),
+}
+
+/// The key of a network: the local IP address, in its IPv6 form.
+fn network_key(local: IpAddr) -> [u8; 16] {
+    match local {
+        IpAddr::V4(address) => address.to_ipv6_mapped().octets(),
+        IpAddr::V6(address) => address.octets(),
+    }
+}
+
+/// The origin of a request of `authority`, in `partition` on `network`.
+fn origin<'a>(https: bool, authority: Authority<'a>, partition: &'a [u8], network: &'a [u8; 16]) -> Origin<'a> {
+    Origin {
+        scheme: if https { Scheme::HTTPS } else { Scheme::HTTP },
+        authority,
+        partition,
+        network,
+    }
+}
+
+impl<D: Dialer> Inner<D> {
+    fn wake(&mut self) {
+        self.waiters.drain(..).for_each(Waker::wake);
+    }
+
+    /// Takes the end of each late QUIC attempt that has one: a connection that completed goes in
+    /// the pool with no exchange.
+    fn take_late(&mut self, cx: &Context<'_>, now: Instant) {
+        let mut at = 0;
+        while let Some(late) = self.late.get(at) {
+            let Poll::Ready(end) = late.client.established(cx) else {
+                at += 1;
+                continue;
+            };
+            let late = self.late.swap_remove(at);
+            let origin = origin(
+                late.https,
+                Authority(&late.authority),
+                &self.config.partition,
+                &late.network,
+            );
+            self.selector
+                .late(&origin, late.started, end.map_err(ConnectError::Operation), now);
+            if end.is_ok() {
+                let key = key(&origin, Protocol::Http3);
+                let exchange = late.client.negotiated(exchange);
+                let capacity = capacity(&self.config, Protocol::Http3);
+                if let Ok(id) = self
+                    .pool
+                    .insert(&key, late.peer, exchange, capacity, Conn::Http3(late.client), now)
+                {
+                    let _close = self.pool.release(id, now);
+                }
+            }
+        }
+    }
+
+    /// Decides what a request of the origin does now, or makes `cx` wake when a connection or a
+    /// race ends.
+    fn next(
+        &mut self,
+        https: bool,
+        authority: Authority<'_>,
+        cx: &Context<'_>,
+        now: Instant,
+    ) -> Result<Option<Next<D>>, Error> {
+        if self.closed {
+            return Err(ENDED);
+        }
+        self.take_late(cx, now);
+        while self.pool.expire(now).is_some() {}
+        let (policy, partition) = (self.config.policy, self.config.partition.as_slice());
+        let origin = origin(https, authority, partition, &self.network);
+        if let Some(report) = self
+            .selector
+            .pooled(&mut self.pool, &origin, policy, &[], now, |_| false)
+        {
+            let id = match report.selected {
+                Selected::Pooled(id) => Some(id),
+                Selected::New(_) => None,
+            };
+            let id = id.expect("a pooled report names a connection of the pool");
+            let conn = match self.pool.get(id).expect("the pool gave the connection") {
+                Conn::Http1(held) => Conn::Http1(held.take()),
+                Conn::Http2(client) => Conn::Http2(client.clone()),
+                Conn::Http3(client) => Conn::Http3(client.clone()),
+            };
+            return Ok(Some(Next::Take(id, conn, report)));
+        }
+        let multiplexed = [Protocol::Http2, Protocol::Http3]
+            .into_iter()
+            .any(|version| self.pool.holds(&key(&origin, version), policy.need, now));
+        let racing = pool::origin_bytes(origin.scheme, authority, partition)
+            .map(|(bytes, _)| bytes.collect::<Vec<u8>>())
+            .ok_or(misuse("a request needs an authority with a port or a known scheme"))?;
+        if !multiplexed && !self.racing.contains(&racing) {
+            if self.racing.len() == self.racing.capacity() {
+                return Err(WAITERS);
+            }
+            self.racing.push(racing.clone());
+            return Ok(Some(Next::Race(racing)));
+        }
+        if !self.waiters.iter().any(|waiter| waiter.will_wake(cx.waker())) {
+            if self.waiters.len() == self.waiters.capacity() {
+                return Err(WAITERS);
+            }
+            self.waiters.push(cx.waker().clone());
+        }
+        Ok(None)
+    }
+
+    /// Ends the exchange of `id`: `conn` goes back to its place, or leaves the pool when it ended.
+    fn give_back(&mut self, id: Id, conn: Option<Conn<D>>, now: Instant) {
+        let ended = match (&conn, self.pool.get(id)) {
+            (Some(Conn::Http1(Some(client))), _) => client.ended(),
+            (_, Some(Conn::Http2(client))) => client.ended(),
+            (_, Some(Conn::Http3(client))) => client.ended(),
+            _ => false,
+        };
+        if ended {
+            self.pool.remove(id);
+        } else {
+            if let (Some(Conn::Http1(held)), Some(Conn::Http1(client))) = (self.pool.get(id), conn) {
+                *held = client;
+            }
+            let _close = self.pool.release(id, now);
+        }
+        self.wake();
+    }
+}
+
+/// The key of `origin` in the pool for `version`.
+fn key<'a>(origin: &Origin<'a>, version: Protocol) -> Key<'a> {
+    Key {
+        scheme: origin.scheme,
+        authority: origin.authority,
+        version,
+        partition: origin.partition,
+    }
+}
+
+/// The exchanges that a connection of `version` carries at one time: the streams that the
+/// client keeps for it.
+fn capacity(config: &Config, version: Protocol) -> core::num::NonZeroU32 {
+    let streams = match version {
+        Protocol::Http2 => config.limits.h2.settings.max_concurrent_streams,
+        Protocol::Http3 => u32::try_from(config.http3.limits.requests).unwrap_or(u32::MAX),
+        _ => 1,
+    };
+    core::num::NonZeroU32::new(streams).unwrap_or(core::num::NonZeroU32::MIN)
+}
+
+/// The error of a race, with the category of the last address.
+fn plain(error: ConnectError) -> Error {
+    match error {
+        ConnectError::Operation(error) => error,
+        ConnectError::Io(_) => Error::new(Kind::Unsupported, "no address of the origin answered"),
+    }
+}
+
+/// The key exchange of a connection from its negotiated facts. A connection with no TLS is
+/// classical.
+fn exchange(negotiated: Option<tls::Negotiated<'_>>) -> KeyExchange {
+    negotiated.map_or(KeyExchange::Classical, |negotiated| KeyExchange::from(negotiated.group))
+}
+
+/// One attempt of a race: a TCP connect with its TLS handshake, or a QUIC handshake.
+enum Attempt<T, D: Dialer> {
+    Tcp { future: Pin<Box<T>>, _charge: Permit },
+    Quic(Http3<D::Udp>),
+}
+
+/// The connection that won a race.
+enum Won<D: Dialer> {
+    Tcp(Version<D::Tcp>),
+    Quic(Http3<D::Udp>),
+}
+
+impl<D: Dialer> Client<D> {
+    /// Makes a client with `dialer`, the effects of its binding, and `config`. `pools` give the
+    /// receive regions of its TCP connections. Refuses with [`Kind::Overload`] when the budget of
+    /// `config` refuses the pool or the learned state.
+    pub fn new(dialer: D, config: Config, pools: Pools) -> Result<Self, Error> {
+        let budget = config.budget.clone();
+        let slots = config.pool.connections_max.get();
+        let (waiters, waiting) = storage(slots, &budget).ok_or(ROOM)?;
+        let (racing, races) = storage(slots, &budget).ok_or(ROOM)?;
+        let (late, lates) = storage(slots, &budget).ok_or(ROOM)?;
+        let inner = Inner {
+            pool: Pool::new(config.pool, &budget)?,
+            selector: Selector::new(config.select, &budget)?,
+            config,
+            waiters,
+            racing,
+            late,
+            network: [0; 16],
+            _charges: [waiting, races, lates],
+            closed: false,
+        };
+        Ok(Self {
+            dialer,
+            pools,
+            shared: D::Tcp::share(inner),
+        })
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Inner<D>) -> R) -> R {
+        D::Tcp::with(&self.shared, f)
+    }
+
+    /// Sends `request` to the origin of `scheme` and its authority, under `operation`: its
+    /// deadline covers the lookup, the race, the response head, and each byte of the body, and
+    /// each lookup and connection attempt spends one of its work units.
+    ///
+    /// A connection of the pool that takes the request comes first, with no handshake. Else the
+    /// request waits for the race of another request of its origin, or for a stream of an
+    /// HTTP/2 or HTTP/3 connection of its origin, or races a new connection, as the selection
+    /// page says. Gives the request in flight: send its body with [`Sent::write`], and read the
+    /// response with its other calls. [`Sent::report`] says which connection it took, and why.
+    ///
+    /// Refuses with [`Kind::Misuse`] for a scheme other than `http` and `https` and after the
+    /// close, with [`Kind::Deadline`] at the deadline of `operation`, with [`Kind::Trust`] when a
+    /// trust check of a candidate fails, and as the race and the client of the connection
+    /// refuse.
+    pub async fn send(
+        &self,
+        scheme: Scheme<'_>,
+        request: &Request<'_>,
+        operation: &mut Operation,
+    ) -> Result<Sent<D>, Error> {
+        let https = scheme == Scheme::HTTPS;
+        if !https && scheme != Scheme::HTTP {
+            return Err(misuse("the client sends only http and https requests"));
+        }
+        let authority = request.authority;
+        let budget = self.with(|inner| inner.config.budget.clone());
+        let (mut owned, _charge) = storage(authority.as_bytes().len(), &budget).ok_or(ROOM)?;
+        owned.extend_from_slice(authority.as_bytes());
+        let deadline = operation.deadline();
+        loop {
+            let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
+            let next = poll_fn(|cx| {
+                if let Some(next) = self.with(|inner| inner.next(https, authority, cx, D::Tcp::now()))? {
+                    return Poll::Ready(Ok(next));
+                }
+                match D::Tcp::expired(cx, deadline, timer.as_mut()) {
+                    Ok(false) => Poll::Pending,
+                    Ok(true) => Poll::Ready(Err(EXPIRED)),
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })
+            .await?;
+            let (id, conn, report) = match next {
+                Next::Take(id, mut conn, report) => {
+                    let alive = match &mut conn {
+                        Conn::Http1(client) => client.as_mut().is_some_and(Http1::alive),
+                        Conn::Http2(client) => client.alive(),
+                        Conn::Http3(client) => !client.ended(),
+                    };
+                    if !alive {
+                        self.with(|inner| inner.pool.remove(id));
+                        continue;
+                    }
+                    (id, conn, report)
+                }
+                Next::Race(racing) => {
+                    let done = DropGuard::new(racing, |racing| {
+                        self.with(|inner| {
+                            inner.racing.retain(|key| *key != racing);
+                            inner.wake();
+                        });
+                    });
+                    let raced = self.race(https, authority, operation).await;
+                    drop(done);
+                    raced?
+                }
+            };
+            // A request that drops before its start gives its place back.
+            let placed = DropGuard::new(id, |id| self.with(|inner| inner.give_back(id, None, D::Tcp::now())));
+            let leg = self.start(conn, request, operation).await;
+            let id = DropGuard::dismiss(placed);
+            let leg = match leg {
+                Ok(leg) => leg,
+                Err((conn, error)) => {
+                    self.with(|inner| inner.give_back(id, conn, D::Tcp::now()));
+                    return Err(error);
+                }
+            };
+            return Ok(Sent {
+                leg,
+                id,
+                client: self.clone(),
+                https,
+                authority: owned,
+                report,
+                head: false,
+            });
+        }
+    }
+
+    /// Sends `request` on `conn`. A refusal gives the connection back, for its place.
+    async fn start(
+        &self,
+        conn: Conn<D>,
+        request: &Request<'_>,
+        operation: &Operation,
+    ) -> Result<Leg<D>, (Option<Conn<D>>, Error)> {
+        match conn {
+            Conn::Http1(Some(mut client)) => match client.send(request, operation).await {
+                Ok(()) => Ok(Leg::Http1(Some(client))),
+                Err(error) => Err((Some(Conn::Http1(Some(client))), error)),
+            },
+            Conn::Http1(None) => Err((None, misuse("a request holds the HTTP/1.1 connection"))),
+            Conn::Http2(client) => match client.send(request, operation).await {
+                Ok(exchange) => Ok(Leg::Http2(exchange)),
+                Err(error) => Err((Some(Conn::Http2(client)), error)),
+            },
+            Conn::Http3(client) => match client.send(request, operation).await {
+                Ok(sent) => Ok(Leg::Http3(sent)),
+                Err(error) => Err((Some(Conn::Http3(client)), error)),
+            },
+        }
+    }
+
+    /// The addresses of `host` at `port`: from the configured addresses of the name, or from the
+    /// lookup of the dialer.
+    async fn lookup(&self, host: Host<'_>, port: u16, operation: &mut Operation) -> Result<Vec<SocketAddr>, Error> {
+        let name = match host {
+            Host::Ip(address) => return Ok(vec![SocketAddr::new(address, port)]),
+            Host::Name(name) => name,
+        };
+        let (fixed, dial) = self.with(|inner| {
+            let fixed = inner
+                .config
+                .resolve
+                .iter()
+                .find(|(known, _)| known.eq_ignore_ascii_case(name));
+            let fixed = fixed.map(|(_, addresses)| {
+                addresses
+                    .iter()
+                    .map(|address| SocketAddr::new(address.ip(), port))
+                    .collect()
+            });
+            (fixed, inner.config.dial)
+        });
+        if let Some(addresses) = fixed {
+            return Ok(addresses);
+        }
+        let name = core::str::from_utf8(name).map_err(|_| misuse("a host name is ASCII"))?;
+        match self.dialer.lookup(name, port, &dial, operation).await {
+            Ok(addresses) => Ok(addresses),
+            Err(ConnectError::Operation(error)) => Err(error),
+            Err(ConnectError::Io(_)) => Err(Error::new(
+                Kind::Unsupported,
+                "the resolver found no address for the name",
+            )),
+        }
+    }
+
+    /// Makes a connection to the origin, and puts it in the pool with the exchange of the request.
+    async fn race(
+        &self,
+        https: bool,
+        authority: Authority<'_>,
+        operation: &mut Operation,
+    ) -> Result<(Id, Conn<D>, Report), Error> {
+        let port = authority.port().unwrap_or(if https { 443 } else { 80 });
+        let addresses = self.lookup(authority.host(), port, operation).await?;
+        let first = *addresses
+            .first()
+            .ok_or(Error::new(Kind::Unsupported, "the name has no address"))?;
+        let network = self
+            .dialer
+            .network(first)
+            .map_or([0; 16], |local| network_key(local.ip()));
+        let alternative = self.with(|inner| {
+            inner.network = network;
+            let origin = origin(https, authority, &inner.config.partition, &inner.network);
+            let alternative = inner.selector.alternative(&origin, D::Tcp::now())?;
+            Some((
+                alternative.host.map(|host| match host {
+                    Host::Ip(address) => Err(address),
+                    Host::Name(name) => Ok(name.to_vec()),
+                }),
+                alternative.port,
+            ))
+        });
+        let alternative = match alternative {
+            None => Vec::new(),
+            Some((None, port)) => addresses
+                .iter()
+                .map(|address| SocketAddr::new(address.ip(), port))
+                .collect(),
+            Some((Some(Err(address)), port)) => vec![SocketAddr::new(address, port)],
+            Some((Some(Ok(name)), port)) => self.lookup(Host::Name(&name), port, operation).await?,
+        };
+        let h3 = Versions::only(Protocol::Http3);
+        let services = [
+            Service {
+                versions: h3,
+                addresses: &alternative,
+            },
+            Service {
+                versions: Versions::TCP,
+                addresses: &addresses,
+            },
+        ];
+        let now = D::Tcp::now();
+        let (plan, budget, config) = self.with(|inner| {
+            let origin = origin(https, authority, &inner.config.partition, &inner.network);
+            let budget = inner.config.budget.clone();
+            let plan = inner.selector.plan(
+                &origin,
+                inner.config.policy,
+                &services,
+                &inner.config.dial,
+                now,
+                &budget,
+            );
+            (plan, budget, inner.config.clone())
+        });
+        let plan = plan?;
+        let reason = plan.reason();
+        let name = match authority.host() {
+            Host::Name(name) => core::str::from_utf8(name)
+                .map_err(|_| misuse("a host name is ASCII"))?
+                .to_owned(),
+            Host::Ip(address) => address.to_string(),
+        };
+        let name = name.as_str();
+        let deadline = operation.deadline();
+        let mut race = plan.race(operation, now, &budget).map_err(plain)?;
+        let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
+        let tcp = |peer: SocketAddr| {
+            let dialer = self.dialer.clone();
+            let (config, pools, budget) = (&config, self.pools.clone(), budget.clone());
+            async move {
+                let core = if https {
+                    let limits = (config.limits, config.tls_limits);
+                    client::Http::tls(
+                        &config.tls,
+                        name,
+                        config.policy.versions,
+                        limits,
+                        deadline,
+                        D::Tcp::now().domain(),
+                        &budget,
+                    )?
+                } else {
+                    client::Http::from(client::Http1::plain(config.limits, D::Tcp::now().domain(), &budget)?)
+                };
+                let stream = dialer
+                    .connect(peer)
+                    .await
+                    .map_err(|error| ConnectError::Io(error.kind()))?;
+                let pending =
+                    Tls::<D::Tcp>::new(core, stream, pools).map_err(|error| ConnectError::Io(error.kind()))?;
+                Ok::<_, ConnectError>(pending.select().await?)
+            }
+        };
+        let quic = |peer: SocketAddr| {
+            let endpoint = self.dialer.endpoint().ok_or(NO_QUIC)?;
+            let path = endpoint
+                .path(peer)
+                .map_err(|_| Error::new(Kind::Unsupported, "the host has no route to the peer"))?;
+            let connection =
+                quic::Connection::client(&config.tls, name, path, config.quic_limits, &budget, D::Tcp::now())?;
+            Http3::start(endpoint, connection, config.http3)
+        };
+        let won = poll_fn(|cx| {
+            loop {
+                let step = race.advance(
+                    D::Tcp::now(),
+                    |candidate, place| match candidate.transport {
+                        Way::Tcp => {
+                            let future = tcp(candidate.address);
+                            let charge = budget.reserve(size_of_val(&future) as u64).map_err(|_| ROOM)?;
+                            let future = Box::try_new(future).map_err(|_| ROOM)?;
+                            Ok((
+                                Attempt::<_, D>::Tcp {
+                                    future: Box::into_pin(future),
+                                    _charge: charge,
+                                },
+                                place,
+                            ))
+                        }
+                        Way::Quic => Ok((Attempt::Quic(quic(candidate.address)?), place)),
+                    },
+                    |(attempt, _)| match attempt {
+                        Attempt::Tcp { future, .. } => future.as_mut().poll(cx).map(|won| won.map(Won::<D>::Tcp)),
+                        Attempt::Quic(client) => client.established(cx).map(|end| {
+                            end.map(|()| Won::<D>::Quic(client.clone()))
+                                .map_err(ConnectError::Operation)
+                        }),
+                    },
+                );
+                match step {
+                    Ok(Step::Connected(won)) => return Poll::Ready(Ok(won)),
+                    Err(error) => return Poll::Ready(Err(error)),
+                    Ok(Step::Wait(at)) => match D::Tcp::expired(cx, at, timer.as_mut()) {
+                        Ok(true) => {}
+                        Ok(false) => return Poll::Pending,
+                        Err(error) => return Poll::Ready(Err(error.into())),
+                    },
+                }
+            }
+        })
+        .await;
+        let won = won.map_err(plain)?;
+        let (conn, version, exchange) = match won {
+            Won::Tcp(Version::Http1(mut client)) => {
+                let exchange = exchange(client.negotiated());
+                (Conn::Http1(Some(client)), Protocol::Http11, exchange)
+            }
+            Won::Tcp(Version::Http2(client)) => {
+                let exchange = client.negotiated(exchange);
+                (Conn::Http2(client), Protocol::Http2, exchange)
+            }
+            Won::Quic(client) => {
+                let exchange = client.negotiated(exchange);
+                (Conn::Http3(client), Protocol::Http3, exchange)
+            }
+        };
+        let now = D::Tcp::now();
+        self.with(|inner| {
+            let origin = origin(https, authority, &inner.config.partition, &inner.network);
+            let (report, late) = inner.selector.finish(&origin, reason, race, version, now)?;
+            if let Some(late) = late
+                && let Attempt::Quic(client) = late.attempt.0
+                && inner.late.len() < inner.late.capacity()
+            {
+                let peer = report
+                    .tried()
+                    .find(|(candidate, _)| candidate.transport == Way::Quic)
+                    .map(|(candidate, _)| candidate.address);
+                let (mut authority_bytes, charge) = storage(authority.as_bytes().len(), &budget).ok_or(ROOM)?;
+                authority_bytes.extend_from_slice(authority.as_bytes());
+                inner.late.push(Late {
+                    client,
+                    started: late.started,
+                    peer: peer.unwrap_or(first),
+                    https,
+                    authority: authority_bytes,
+                    network,
+                    _charge: charge,
+                });
+            }
+            let peer = match report.selected {
+                Selected::New(peer) => Some(peer),
+                Selected::Pooled(_) => None,
+            };
+            let peer = peer.expect("a race gives a new connection");
+            let held = match &conn {
+                Conn::Http1(_) => Conn::Http1(None),
+                Conn::Http2(client) => Conn::Http2(client.clone()),
+                Conn::Http3(client) => Conn::Http3(client.clone()),
+            };
+            let capacity = capacity(&inner.config, version);
+            let id = inner
+                .pool
+                .insert(&key(&origin, version), peer, exchange, capacity, held, now)
+                .map_err(|(error, _)| error)?;
+            inner.wake();
+            Ok((id, conn, report))
+        })
+    }
+
+    /// Closes the client: no new request goes, each connection closes after its last exchange,
+    /// and at `drain` the connections that still carry an exchange close. Gives the first failure
+    /// of a close.
+    pub async fn close(&self, drain: crate::time::Deadline) -> Result<(), Error> {
+        self.with(|inner| {
+            inner.closed = true;
+            inner.pool.retire(drain);
+            inner.late.clear();
+            inner.wake();
+        });
+        let mut result = Ok(());
+        loop {
+            let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
+            let due = poll_fn(|cx| {
+                let due = self.with(|inner| {
+                    let due = inner.pool.expire(D::Tcp::now());
+                    if due.is_none() && !inner.pool.is_empty() && inner.waiters.len() < inner.waiters.capacity() {
+                        inner.waiters.push(cx.waker().clone());
+                    }
+                    (due, inner.pool.is_empty())
+                });
+                match due {
+                    (Some(conn), _) => Poll::Ready(Some(conn)),
+                    (None, true) => Poll::Ready(None),
+                    (None, false) => match D::Tcp::expired(cx, drain, timer.as_mut()) {
+                        Ok(false) => Poll::Pending,
+                        _ => Poll::Ready(self.with(|inner| inner.pool.expire(D::Tcp::now()))),
+                    },
+                }
+            })
+            .await;
+            let Some(conn) = due else { return result };
+            let closed = match conn {
+                Conn::Http1(Some(client)) => client.close().await,
+                Conn::Http1(None) => Ok(()),
+                Conn::Http2(client) => client.close().await,
+                Conn::Http3(client) => client.close().await,
+            };
+            result = result.and(closed);
+        }
+    }
+}
+
+/// The client of the connection of a request in flight.
+enum Leg<D: Dialer> {
+    Http1(Option<Http1<D::Tcp>>),
+    Http2(super::client::Exchange<D::Tcp>),
+    Http3(Http3Sent<D::Udp>),
+}
+
+/// One request of a [`Client`] in flight: the calls of the clients of each version. When it
+/// drops, its connection goes back to the pool: an HTTP/1.1 body that it left unread drains
+/// before the next request, and an HTTP/2 or HTTP/3 stream that did not end resets.
+pub struct Sent<D: Dialer> {
+    leg: Leg<D>,
+    id: Id,
+    client: Client<D>,
+    https: bool,
+    authority: Vec<u8>,
+    report: Report,
+    head: bool,
+}
+
+impl<D: Dialer> core::fmt::Debug for Sent<D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sent")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs `$body` with `$client` bound to the client of each version of `$leg`.
+macro_rules! each {
+    ($leg:expr, $client:ident => $body:expr) => {
+        match $leg {
+            Leg::Http1(client) => {
+                let $client = client.as_mut().expect("the request holds its connection");
+                $body
+            }
+            Leg::Http2($client) => $body,
+            Leg::Http3($client) => $body,
+        }
+    };
+}
+
+impl<D: Dialer> Sent<D> {
+    /// The connection that the request took, its version, the candidates tried, and the reason.
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// Queues `data` as the next bytes of the request body, with no copy.
+    pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
+        each!(&mut self.leg, client => client.write(data).await)
+    }
+
+    /// Ends the request body.
+    pub async fn finish(&mut self) -> Result<(), Error> {
+        each!(&mut self.leg, client => client.finish().await)
+    }
+
+    /// Ends the request body with `trailers`.
+    pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
+        each!(&mut self.leg, client => client.finish_with_trailers(trailers).await)
+    }
+
+    /// Gives the next informational (1xx) head, and `None` after the final head.
+    pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
+        each!(&mut self.leg, client => client.informational().await)
+    }
+
+    /// Gives the response head. Its `alt-svc` field teaches the client the HTTP/3 endpoint of the
+    /// origin.
+    pub async fn response(&mut self) -> Result<ResponseHead, Error> {
+        let head = each!(&mut self.leg, client => client.response().await)?;
+        if !self.head {
+            self.head = true;
+            let values = head
+                .fields()
+                .filter(|field| field.name() == b"alt-svc")
+                .map(|field| field.value());
+            self.client.with(|inner| {
+                let origin = origin(
+                    self.https,
+                    Authority(&self.authority),
+                    &inner.config.partition,
+                    &inner.network,
+                );
+                inner.selector.advertise(&origin, values, D::Tcp::now());
+            });
+        }
+        Ok(head)
+    }
+
+    /// Gives the next part of the response body, with no copy, or its end.
+    pub async fn next(&mut self) -> Result<Part, Error> {
+        each!(&mut self.leg, client => client.next().await)
+    }
+
+    /// Copies the next bytes of the response body into `region`, or gives its outcome.
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
+        each!(&mut self.leg, client => client.read_into(region).await)
+    }
+
+    /// Collects the response body into `region`.
+    pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
+        each!(&mut self.leg, client => client.collect(region).await)
+    }
+
+    /// The bytes of the response body that the request gave so far.
+    pub fn delivered(&mut self) -> u64 {
+        each!(&mut self.leg, client => client.delivered())
+    }
+}
+
+impl<D: Dialer> Drop for Sent<D> {
+    fn drop(&mut self) {
+        let conn = match &mut self.leg {
+            Leg::Http1(client) => Some(Conn::Http1(client.take())),
+            _ => None,
+        };
+        let id = self.id;
+        self.client.with(|inner| inner.give_back(id, conn, D::Tcp::now()));
+    }
+}

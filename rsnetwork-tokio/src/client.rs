@@ -49,3 +49,94 @@ pub type Http = rsnetwork::bind::client::Http<Socket<rsnetwork::client::Http>>;
 
 /// The client of the version that the server selected on an [`Http`].
 pub type Selected = rsnetwork::bind::client::Selected<Socket<rsnetwork::client::Http>>;
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub use auto::{Client, Dialer, Sent};
+
+/// The automatic client on Tokio.
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod auto {
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::io;
+
+    use rsnetwork::bind;
+    use rsnetwork::client::establish::{ConnectError, Dial, Operation};
+    use rsnetwork::drive::{Error, Kind};
+    use tokio::net::TcpStream;
+
+    use crate::udp::Udp;
+    use crate::{Blocking, Clock, Socket};
+
+    /// The effects of Tokio for the automatic [`Client`]: TCP connects, host lookups on the
+    /// admitted blocking service, the network key, and the QUIC endpoint of the client.
+    #[derive(Clone, Debug)]
+    pub struct Dialer {
+        blocking: Blocking,
+        endpoint: Option<crate::quic::Endpoint>,
+    }
+
+    impl Dialer {
+        /// Makes the effects of a client: `blocking` runs its lookups, and `endpoint`, a client
+        /// endpoint of [`quic::Endpoint::client`](crate::quic::Endpoint::client), carries its
+        /// HTTP/3 connections. With no endpoint, the client uses TCP only.
+        pub fn new(blocking: Blocking, endpoint: Option<crate::quic::Endpoint>) -> Self {
+            Self { blocking, endpoint }
+        }
+    }
+
+    impl bind::auto::Dialer for Dialer {
+        type Udp = Udp;
+        type Tcp = Socket<rsnetwork::client::Http>;
+
+        async fn connect(&self, peer: SocketAddr) -> io::Result<TcpStream> {
+            TcpStream::connect(peer).await
+        }
+
+        async fn lookup(
+            &self,
+            host: &str,
+            port: u16,
+            dial: &Dial,
+            operation: &mut Operation,
+        ) -> Result<Vec<SocketAddr>, ConnectError> {
+            let deadline = operation.deadline();
+            let lookup = self
+                .blocking
+                .lookup_with(host, port, dial.addresses_max, || operation.attempt(Clock.now()));
+            let looked = tokio::time::timeout_at(Clock.tokio(deadline), lookup)
+                .await
+                .map_err(|_| Error::new(Kind::Deadline, "the deadline came during address lookup"))?;
+            let (addresses, _place) = looked?.map_err(|error| ConnectError::Io(error.kind()))?;
+            Ok(addresses)
+        }
+
+        fn network(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+            let local = if peer.is_ipv4() {
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+            } else {
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+            };
+            let socket = std::net::UdpSocket::bind(local)?;
+            socket.connect(peer)?;
+            socket.local_addr()
+        }
+
+        fn endpoint(&self) -> Option<&bind::quic::Endpoint<Udp>> {
+            self.endpoint.as_deref()
+        }
+    }
+
+    /// The automatic client on Tokio: one request call over HTTP/1.1, HTTP/2, and HTTP/3, with
+    /// its pool and its selection policy, as [`rsnetwork::bind::auto`] says. Make it with
+    /// `Client::new(dialer, config, pools)`. Clones share it. It starts no task.
+    pub type Client = bind::auto::Client<Dialer>;
+
+    /// One request of a [`Client`] in flight, with the calls of each version.
+    pub type Sent = bind::auto::Sent<Dialer>;
+}

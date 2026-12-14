@@ -33,6 +33,15 @@ use crate::host::shared::{self, Step, Streams, Turn, Waits, waking};
 use crate::host::{Io, Pools};
 use crate::time::{Deadline, Instant};
 
+#[cfg(all(
+    feature = "tls",
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub mod auto;
 pub mod client;
 #[cfg(all(
     feature = "dns",
@@ -290,6 +299,20 @@ impl<B: Share<Connection: Streams>> Handle<B> {
     /// negotiated protocol.
     fn look<R>(&self, look: impl FnOnce(&mut B::Connection) -> R) -> R {
         B::with(&self.0, |state| look(state.transport_mut().0.connection_mut()))
+    }
+
+    /// Runs `f` with the transport, under the lock, for a turn with no wait of a connection that
+    /// no call waits for.
+    #[cfg(all(
+        feature = "tls",
+        feature = "udp",
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    fn with_transport<R>(&self, f: impl FnOnce(&mut B) -> R) -> R {
+        B::with(&self.0, |state| f(&mut state.transport_mut().0))
     }
 
     /// Runs `change`, a call that does not wait, such as a cancel, the close of a stream, or a

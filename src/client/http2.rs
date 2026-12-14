@@ -248,6 +248,12 @@ impl Http2 {
         })
     }
 
+    /// Whether the connection takes a new request: it did not close, the server sent no GOAWAY,
+    /// and it did not end.
+    pub(crate) fn takes(&self) -> bool {
+        !self.closing && !self.goaway && !matches!(self.link.wait(), Wait::Ended(_))
+    }
+
     /// Sends `request` on a new stream, with `deadline` for its exchange, at `now`, and gives the
     /// stream. A request with the length `Some(0)` is complete at once. For another body, send it
     /// with [`write`](Self::write), and end it with [`finish`](Self::finish).
@@ -277,7 +283,7 @@ impl Http2 {
         }
         // The input that waits can hold a GOAWAY, which ends the reuse of the connection.
         while self.pump(now)? {}
-        if self.closing || self.goaway || matches!(self.link.wait(), Wait::Ended(_)) {
+        if !self.takes() {
             return Err(misuse("the connection takes no more requests: make a new client"));
         }
         let Request {

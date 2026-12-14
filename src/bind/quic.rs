@@ -1649,6 +1649,18 @@ impl<S: Socket> Endpoint<S> {
         connection: quic::Connection,
         http: Option<http3::Settings>,
     ) -> Result<Connection<S>, Error> {
+        let connection = self.open(connection, http)?;
+        poll_fn(|cx| connection.poll_established(cx)).await?;
+        Ok(connection)
+    }
+
+    /// Starts `connection` with the HTTP/3 layer of `http`, and gives its handle at once: the
+    /// driver runs its handshake.
+    pub(crate) fn open(
+        &self,
+        connection: quic::Connection,
+        http: Option<http3::Settings>,
+    ) -> Result<Connection<S>, Error> {
         let key = locked::<S, _>(&self.shared, |state, wakes| {
             if !matches!(state.end, End::Client(_)) {
                 return Err(NOT_CLIENT);
@@ -1688,12 +1700,10 @@ impl<S: Socket> Endpoint<S> {
             state.wake_driver(wakes);
             Ok(key)
         })?;
-        let connection = Connection {
+        Ok(Connection {
             shared: self.shared.clone(),
             key,
-        };
-        poll_fn(|cx| connection.poll_established(cx)).await?;
-        Ok(connection)
+        })
     }
 
     /// Waits for the next connection whose handshake completed, in their order.
@@ -2023,7 +2033,16 @@ impl<S: Socket> Connection<S> {
         self.locked(|state, wakes| state.call(self.key, wakes, |conn, connection, _| f(conn, connection)))
     }
 
-    fn poll_established(&self, cx: &Context<'_>) -> Poll<Result<(), Error>> {
+    /// Whether the connection ended, or its peer closes it.
+    pub(crate) fn ended(&self) -> bool {
+        self.locked(|state, _| {
+            state
+                .conn(self.key)
+                .is_none_or(|conn| conn.end.is_some() || conn.peer_close.is_some())
+        })
+    }
+
+    pub(crate) fn poll_established(&self, cx: &Context<'_>) -> Poll<Result<(), Error>> {
         self.locked(|state, _| {
             let Some(conn) = state.conn(self.key) else {
                 return Poll::Ready(Err(CLOSED));

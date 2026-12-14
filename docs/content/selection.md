@@ -6,8 +6,60 @@ allows. No protocol order is fixed. The selector has no I/O: your host makes the
 connections, and the selector tells it which candidates to start, and when.
 
 rsnetwork is in development and has no release. The selector is a policy of the core, with its
-tests in `tests/client_select.rs`. No binding has an automatic client yet. To use one version
-only, see [choose a dedicated client](#choose-a-dedicated-client).
+tests in `tests/client_select.rs`. The automatic client of a binding does each step below for you:
+see [the automatic client](#the-automatic-client). To use one version only, see
+[choose a dedicated client](#choose-a-dedicated-client).
+
+## The automatic client
+
+`rsnetwork::bind::auto::Client` is one request call over HTTP/1.1, HTTP/2, and HTTP/3. It holds a
+pool and a selector, resolves the name, races QUIC and TCP with TLS, and puts the winner in the
+pool. It starts no task. On Tokio its name is `rsnetwork_tokio::client::Client`. Its tests in
+`rsnetwork-tokio/tests/auto.rs` are its run evidence, on macOS (aarch64) over loopback.
+
+1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
+2. Make a `bind::auto::Config`: the TLS configuration with `h3` in its protocols, the limits, the
+   policy, and the partition of the requests.
+3. Make the client with `Client::new(dialer, config, pools)`. Clones share it.
+4. For each request, call `send(scheme, &request, &mut operation)`. It gives a `Sent` with the
+   calls of each client: `write`, `finish`, `response`, `next`, `read_into`, `collect`, and the
+   others. `report()` gives the report of the selection.
+5. Call `close(drain)` at the end.
+
+```rust,ignore
+use rsnetwork::bind::auto::Config;
+use rsnetwork::client::Operation;
+use rsnetwork::value::Scheme;
+use rsnetwork_tokio::client::{Client, Dialer};
+use rsnetwork_tokio::quic::Endpoint;
+use rsnetwork_tokio::{Blocking, Clock};
+
+let endpoint = Endpoint::client(std::net::UdpSocket::bind("0.0.0.0:0")?, pools.clone())?;
+let dialer = Dialer::new(Blocking::new(jobs_max), Some(endpoint));
+let client = Client::new(dialer, config, pools)?;
+let mut operation = Operation::new(Clock.deadline(Duration::from_secs(10)), work);
+let mut sent = client.send(Scheme::HTTPS, &request, &mut operation).await?;
+let head = sent.response().await?;
+println!("{:?} because {:?}", sent.report().version, sent.report().reason);
+```
+
+- A pooled connection that takes the request comes first. Before the client gives it, one turn
+  with no wait reads what the peer sent, so a connection that the peer closed while it waited
+  leaves the pool and serves no request.
+- At most one race runs for an origin. A request of the same origin waits for its end, inside its
+  deadline. A request waits for a stream of an HTTP/2 or HTTP/3 connection of its origin, and opens
+  no second one. HTTP/1.1 opens a connection for each request in flight, up to the pool.
+- The client learns an HTTP/3 endpoint from the `alt-svc` field of each response head.
+- When a TCP candidate wins, the QUIC attempt that started first goes on. Each later call of the
+  client takes its end: a connection that completed joins the pool, and a failure keeps QUIC out.
+- `Config::resolve` gives fixed addresses for names, as `curl --resolve` does. A name with no fixed
+  addresses goes to the resolver of the host.
+- The client is on Linux (x86_64 and aarch64) and macOS (aarch64), the targets of the QUIC
+  endpoint.
+
+Not yet: HTTPS records through the stub resolver, the path measurement of each connection, and a
+second name on one connection. Redirects and retries are on [their own page](redirects.md): the
+client does not apply them yet.
 
 ## Use the selector
 
@@ -254,8 +306,8 @@ your application decides it.
 
 | Need | Use |
 | --- | --- |
-| The soonest connection among the versions that the origin offers | The selector, with `Versions::ALL` |
-| One version, with pooled reuse and learned delays | The selector, with `Versions::only(version)` |
+| The soonest connection among the versions that the origin offers | The automatic client, with `Versions::ALL` |
+| One version, with pooled reuse and learned delays | The automatic client, with `Versions::only(version)` |
 | One connection that you make and hold yourself | `client::Http1`, `client::Http2`, or `client::Http3` on your own socket: see [the clients](client.md) and [HTTP/3](http3.md#send-http3-requests-on-tokio) |
 
 The dedicated clients make no selection. They have the same message, body, deadline, and trust

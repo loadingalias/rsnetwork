@@ -128,7 +128,7 @@ impl Key<'_> {
 /// An origin and a partition as bytes, and the count of them before the host: each part but the
 /// host, with its length, and then the host. Gives `None` with no port, with a scheme above 255
 /// bytes, or with a partition above [`PARTITION_BYTES_MAX`].
-pub(super) fn origin_bytes<'a>(
+pub(crate) fn origin_bytes<'a>(
     scheme: Scheme<'a>,
     authority: Authority<'a>,
     partition: &'a [u8],
@@ -313,12 +313,32 @@ impl<C> Pool<C> {
     /// Whether the connection of `slot` takes one more exchange now, for a request that needs
     /// `need`.
     fn takes(&self, slot: u32, need: KeyExchange, now: Instant) -> bool {
+        self.serves(slot, need, now)
+            && self.slots[slot as usize]
+                .as_ref()
+                .is_some_and(|entry| entry.busy < entry.capacity)
+    }
+
+    /// Whether the connection of `slot` serves a request that needs `need`, when it has a free
+    /// place.
+    fn serves(&self, slot: u32, need: KeyExchange, now: Instant) -> bool {
         self.slots[slot as usize].as_ref().is_some_and(|entry| {
             entry.epoch == self.epoch
-                && entry.busy < entry.capacity
+                && entry.capacity > 0
                 && entry.exchange >= need
                 && entry.old.is_none_or(|old| now.as_nanos() < old.as_nanos())
         })
+    }
+
+    /// Whether the pool holds a connection of `key` that serves a request that needs `need`, also
+    /// one with no free place now: a request can wait for its place.
+    pub fn holds(&self, key: &Key<'_>, need: KeyExchange, now: Instant) -> bool {
+        let Some((key, _)) = key.bytes() else {
+            return false;
+        };
+        let len = key.clone().count();
+        self.run(key)
+            .any(|slot| self.key(slot).len() == len && self.serves(slot, need, now))
     }
 
     /// Counts one more exchange on the connection of `slot`, which leaves the idle list.

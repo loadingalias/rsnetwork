@@ -270,6 +270,56 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     }
 }
 
+/// The checks of the automatic client (`bind::auto`) on a connection that waits in its pool.
+#[cfg(all(
+    feature = "tls",
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
+    /// Whether the connection takes a request now: two turns with no wait read what the peer
+    /// sent, so a connection that the peer closed while it waited ends.
+    pub(crate) fn alive(&mut self) -> bool {
+        let mut state = B::Call::default();
+        let mut look = |connection: &mut B::Connection, now| connection.advance(now).map(|()| None::<()>);
+        (0..2).all(|_| self.transport.turn(&mut look, &mut state, super::Hold::Never).is_ok()) && !self.ended()
+    }
+
+    /// Whether the connection ended.
+    pub(crate) fn ended(&self) -> bool {
+        matches!(self.transport.connection().wait(), crate::host::Wait::Ended(_))
+    }
+}
+
+#[cfg(all(
+    feature = "tls",
+    feature = "udp",
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
+    /// Whether the connection takes a request now: two turns with no wait read what the peer
+    /// sent, for example a GOAWAY.
+    pub(crate) fn alive(&self) -> bool {
+        let mut look = |connection: &mut B::Connection, now| connection.advance(now).map(|()| None::<()>);
+        self.handle.with_transport(|transport| {
+            let mut state = B::Call::default();
+            (0..2).all(|_| transport.turn(&mut look, &mut state, super::Hold::Never).is_ok())
+                && transport.connection_mut().carried().takes()
+        })
+    }
+
+    /// Whether the connection takes no new request.
+    pub(crate) fn ended(&self) -> bool {
+        self.handle.look(|client| !client.carried().takes())
+    }
+}
+
 /// One HTTP/2 client connection on the transport of a binding, which many tasks share.
 ///
 /// It has the calls of [`client::Http2`], with its rules. A clone is one more handle of the same

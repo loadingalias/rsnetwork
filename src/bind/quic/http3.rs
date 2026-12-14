@@ -717,6 +717,28 @@ impl<S: Socket> fmt::Debug for Client<S> {
 }
 
 impl<S: Socket> Client<S> {
+    /// Starts `connection`, a client connection of the core with the ALPN name `h3`, and gives its
+    /// client at once: [`established`](Self::established) gives the end of its handshake.
+    pub(crate) fn start(
+        endpoint: &Endpoint<S>,
+        connection: quic::Connection,
+        settings: Settings,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            connection: endpoint.open(connection, Some(settings))?,
+        })
+    }
+
+    /// The end of the handshake, or `Pending` before it.
+    pub(crate) fn established(&self, cx: &Context<'_>) -> Poll<Result<(), Error>> {
+        self.connection.poll_established(cx)
+    }
+
+    /// Whether the connection ended, or its peer closes it.
+    pub(crate) fn ended(&self) -> bool {
+        self.connection.ended()
+    }
+
     /// Sends `request` on a new stream, with `deadline` for its exchange, as
     /// [`client::Http3::send`] does. It waits while the connection has no place for it.
     pub async fn send(&self, request: &Request<'_>, deadline: impl Into<ResponseDeadline>) -> Result<Sent<S>, Error> {
