@@ -46,6 +46,24 @@ const CUT_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 8);
 /// ALPN names `h3` and `h2` (RFC 9460, section 7.1).
 const BINDING: &[u8] = &[0, 1, 0, 0, 1, 0, 6, 2, b'h', b'3', 2, b'h', b'2'];
 
+/// The free TCP ports that [`sockets`] tries for its UDP socket.
+const PORT_TRIES: usize = 16;
+
+/// A TCP listener and a UDP socket at one port of `127.0.0.1`. The kernel gives a TCP port that
+/// is free for TCP only: another process can hold the UDP port of the same number, so another
+/// TCP port comes after `AddrInUse`.
+fn sockets() -> (TcpListener, UdpSocket) {
+    for _ in 0..PORT_TRIES {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        match UdpSocket::bind(listener.local_addr().unwrap()) {
+            Ok(udp) => return (listener, udp),
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+    panic!("no TCP port of {PORT_TRIES} had a free UDP port of the same number");
+}
+
 /// A DNS server on `127.0.0.1`, over UDP and TCP at one port:
 ///
 /// - `example.test`: an A, an AAAA, and an HTTPS record.
@@ -68,9 +86,8 @@ pub(crate) struct Seen {
 
 impl Server {
     pub(crate) fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (listener, udp) = sockets();
         let address = listener.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).unwrap();
         udp.set_read_timeout(Some(TICK)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let (seen, stop) = (Arc::new(Mutex::new(Seen::default())), Arc::new(AtomicBool::new(false)));

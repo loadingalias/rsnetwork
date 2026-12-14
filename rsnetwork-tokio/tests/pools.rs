@@ -21,6 +21,7 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Waker};
+use core::time::Duration;
 use std::alloc::System;
 use std::sync::Arc;
 use std::task::Wake;
@@ -37,6 +38,10 @@ const LIMITS: StreamLimits = StreamLimits {
     queue: NonZeroUsize::new(16).unwrap(),
     handshake_timeout: Some(PATIENCE),
 };
+
+/// The sleeps before the count of a steady exchange, each one a wait of the thread that runs it.
+const WARM_SLEEPS: u32 = 3;
+const WARM_SLEEP: Duration = Duration::from_millis(10);
 
 /// The query and the answer of one exchange, as in a database protocol.
 static QUERY: [u8; 64] = [b'q'; 64];
@@ -141,6 +146,13 @@ fn a_steady_tls_exchange_allocates_nothing_on_either_runtime() {
         // Tokio makes its list of deferred wakes at the first one, for example when the binding
         // spends the cooperative budget of the task. A yield pays for it before the count.
         tokio::task::yield_now().await;
+        // On the multi-thread runtime, this future runs on the thread of `block_on`, whose park
+        // waits on a condition variable. On macOS, std allocates that variable at the first wait,
+        // which only a loaded host reaches in the exchanges. Sleeps make that first wait come
+        // before the count.
+        for _ in 0..WARM_SLEEPS {
+            tokio::time::sleep(WARM_SLEEP).await;
+        }
         let before = allocations();
         for _ in 0..200 {
             client.write(&query).await.unwrap();
