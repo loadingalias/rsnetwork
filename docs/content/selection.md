@@ -1,0 +1,272 @@
+# Select the connection for a request
+
+`rsnetwork::client::select::Selector` decides which connection carries a request. A request goes
+on the connection that is expected to serve it soonest, among the candidates that your policy
+allows. No protocol order is fixed. The selector has no I/O: your host makes the lookups and the
+connections, and the selector tells it which candidates to start, and when.
+
+rsnetwork is in development and has no release. The selector is a policy of the core, with its
+tests in `tests/client_select.rs`. No binding has an automatic client yet. To use one version
+only, see [choose a dedicated client](#choose-a-dedicated-client).
+
+## Use the selector
+
+1. Make one `Selector` and one [pool](pool.md) for each TLS configuration.
+2. For each request, call `pooled` with no address. A report means that a pooled connection takes
+   the request, with no handshake.
+3. With `None`, resolve the name, and call `pooled` again with the addresses. An HTTP/2 or HTTP/3
+   connection of another name of the same server can then take the request.
+4. With `None` again, call `plan` with the [services](#the-services) of the origin. Keep
+   `plan.reason()`, and call `plan.race`.
+5. Drive the race with `advance`, as in the [address race](establishment.md#drive-the-race-from-your-event-loop).
+   An attempt completes after its handshake and its trust checks.
+6. Call `finish` with the race and the version of the connection. It learns from the race, and
+   gives the report. Put the connection in the pool.
+7. Give each response head with an `alt-svc` field to `advertise`. At the release of a connection,
+   give its round-trip time and its loss to `measured`.
+
+A new origin has no learned state. QUIC starts first, and its handshake completes here:
+
+```rust
+use core::num::{NonZeroU64, NonZeroUsize};
+use core::task::Poll;
+
+use rsnetwork::capacity::{Budget, Permit};
+use rsnetwork::client::Operation;
+use rsnetwork::client::establish::{Candidate, ConnectError, Dial, Step, Transport};
+use rsnetwork::client::pool::KeyExchange;
+use rsnetwork::client::select::{Limits, Origin, Policy, Reason, Selector, Service, Versions};
+use rsnetwork::message::Version;
+use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use rsnetwork::value::{Authority, Scheme};
+
+let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
+let mut selector = Selector::new(Limits::default(), &budget)?;
+let at = |ms: u64| Instant::new(ClockDomain::new(1, Suspend::Pauses), ms * 1_000_000);
+let origin = Origin {
+    scheme: Scheme::HTTPS,
+    authority: Authority::new(b"example.com")?,
+    partition: b"user-17",
+    network: b"192.0.2.7",
+};
+let policy = Policy { versions: Versions::ALL, need: KeyExchange::Classical };
+// The HTTPS record of the name offers each version at its address.
+let addresses = ["192.0.2.1:443".parse()?];
+let services = [Service { versions: Versions::ALL, addresses: &addresses }];
+let plan = selector.plan(&origin, policy, &services, &Dial::default(), at(0), &budget)?;
+let reason = plan.reason();
+
+let work = NonZeroUsize::new(4).expect("not zero");
+let mut operation = Operation::new(Deadline::at(at(5_000)), work);
+let mut race = plan.race(&mut operation, at(0), &budget)?;
+// The host starts each attempt, and gives its connection when its handshake completed.
+let start = |candidate: &Candidate, place: Permit| Ok((*candidate, place));
+let connected = |(candidate, _): &mut (Candidate, Permit)| Poll::Ready(Ok::<_, ConnectError>(candidate.transport));
+let step = race.advance(at(0), start, connected)?;
+assert!(matches!(step, Step::Connected(Transport::Quic)));
+let (report, late) = selector.finish(&origin, reason, race, Version::Http3, at(30))?;
+assert_eq!((report.version, report.reason), (Version::Http3, Reason::Unmeasured));
+assert!(late.is_none());
+```
+
+The doctest of `client::select` runs this example. Use the clock of your binding for each time.
+
+## The origin and the policy
+
+The selector keeps its learned state for each `Origin`, and shares none between two of them.
+
+| Field of `Origin` | Rule |
+| --- | --- |
+| `scheme` | Only `https` has TLS, and thus QUIC and HTTP/3 |
+| `authority` | The host and the port of the origin |
+| `partition` | The privacy partition of your application, as in the [pool key](pool.md#the-key) |
+| `network` | At most 32 bytes that name the network, for example the local address and the interface. The selector compares them byte for byte. A new key starts with no learned state |
+
+`Policy` holds the rules of your application for one request.
+
+| Field of `Policy` | Rule |
+| --- | --- |
+| `versions` | The versions that the request can use. `Versions::ALL` allows each one. `Versions::only(Version::Http3)` requires one. `Versions::ALL.without(Version::Http2)` forbids one |
+| `need` | The least key exchange that the request takes from a pooled connection, as in the [pool](pool.md#what-a-connection-must-have) |
+
+The trust roots, the client identity, and the key-exchange profile belong to the TLS
+configuration. So one selector and one pool belong to one configuration.
+
+## The services
+
+A `Service` is one endpoint that serves the origin: the versions that it offers, and its addresses
+with its port. Give the services in the order of your preference.
+
+| Source | Service |
+| --- | --- |
+| The origin itself | `Versions::TCP`, with the addresses of its name. Put it last: it is the fallback |
+| An HTTPS record of the name (RFC 9460) | The versions, the port, and the target that `select::records` reads, with the addresses of the target |
+| The alternative from `Selector::alternative` | `Versions::only(Version::Http3)`, with the addresses of its host and its port |
+
+A QUIC candidate needs each of these items: the `https` scheme, HTTP/3 in the policy, and a
+service that offers HTTP/3. A policy that allows only HTTP/3 makes each service a QUIC candidate.
+A connection is used only after its handshake authenticated the origin, so a wrong record cannot
+select a peer that the trust roots refuse.
+
+## The order of the candidates
+
+| Learned state of the origin on its network | Order | Reason in the report |
+| --- | --- | --- |
+| The policy and the services allow one transport | That transport | `Only` |
+| None | QUIC, then TCP, as in Happy Eyeballs version 3 | `Unmeasured` |
+| The QUIC handshake time is not above the TCP time | QUIC, then TCP | `Measured` |
+| The QUIC handshake time is above the TCP time | TCP, then QUIC | `Measured` |
+| QUIC failed a short time before, and the policy allows TCP | TCP only | `Blocked` |
+
+- In one transport, the addresses start in turns of their families, each family in its order.
+  Each address counts one time.
+- A candidate starts when the candidate before it has no result in its delay, or failed. Starts
+  stay at least 10 ms apart.
+- The delay after a candidate is the learned handshake time of its transport and four times its
+  deviation, from 10 ms to 2 s. With no learned time, it is `Dial::delay`, 250 ms by default.
+- The first candidate that completes its handshake and its trust checks wins. The race then
+  drops each other attempt, but one [late QUIC attempt](#a-quic-attempt-that-completes-late).
+- A QUIC time that is older than 5 minutes is no evidence for the order. The next new connection
+  measures QUIC in first place again.
+
+## The report
+
+`pooled` and `finish` give a `Report`.
+
+| Part | Meaning |
+| --- | --- |
+| `version` | The version of the connection |
+| `selected` | `Selected::Pooled(id)`, or `Selected::New(address)` |
+| `reason` | Why the selection gave this connection |
+| `tried()` | Each candidate that started, with its `Outcome`: `Connected` with its time, `Failed` with its error, or `Unanswered` with its start |
+
+| `Reason` | Meaning |
+| --- | --- |
+| `Pooled` | A pooled connection took the request, with no handshake |
+| `Only` | One transport was possible |
+| `Unmeasured` | No learned state decided. QUIC was first, and it completed first |
+| `Measured { quic, tcp }` | The learned handshake times put the transport of the connection first, and it completed first |
+| `Raced` | The transport that was first had no result in its delay, or failed. The other transport completed first |
+| `Blocked { until }` | QUIC failed on this network a short time before, for example because the network blocks UDP. No QUIC candidate started |
+
+When a race fails, `advance` gives the error, and `race.candidates()` gives each candidate with
+its outcome.
+
+## Pooled connections
+
+`pooled` looks for a connection of the request in each version that the policy allows. With
+addresses, it then looks for an HTTP/2 or HTTP/3 connection of another name of the same server.
+Your `covers` check gets each such connection: check its certificate against the name of the
+request, as in [one connection for several names](pool.md#one-connection-for-several-names).
+
+When the pool holds connections of both transports, the selector compares their learned paths. The
+score of a path is its round-trip time divided by the part of its packets that arrive. A
+connection on TCP comes first when the score of TCP is lower. With no such evidence, HTTP/3 comes
+first, then HTTP/2, then HTTP/1.1. A connection that carries many requests thus comes before one
+that carries one request.
+
+## A QUIC attempt that completes late
+
+When a TCP candidate wins while a QUIC attempt has no result, `finish` gives that attempt as a
+`Late`. The race keeps at most one: the QUIC attempt that started first.
+
+1. Drive the attempt to its end.
+2. Call `Selector::late` with its start and its end.
+3. If its connection completed, insert it in the pool, and release its exchange at once. It then
+   serves a later request.
+
+A completed attempt gives the selector the QUIC handshake time. A failed attempt keeps QUIC out,
+as [blocked UDP](#blocked-udp) says. The attempt holds its place in the work of the operation
+until you drop it.
+
+## Blocked UDP
+
+The first request on a network cannot know that the network blocks UDP. QUIC gets its delay, then
+TCP starts and wins, and the report says `Raced`. When each QUIC attempt of the request failed,
+the selector keeps QUIC out for 5 minutes. A new connection in that time starts TCP at once, and
+its report says `Blocked`. After that time, a request tries QUIC first again. Each next failure
+in a row doubles the time, at most 8 times.
+
+A QUIC connection that completes ends the count. A policy that requires HTTP/3 always tries QUIC,
+and gets the error of its last attempt.
+
+## Trust failures
+
+A trust failure never makes another candidate the selection. When an attempt fails with
+`Kind::Trust`, the race ends with that error at once. No other candidate starts, and each pending
+attempt drops. The selector learns nothing from it, so the next request tries the same order
+again.
+
+## Alternatives from `alt-svc`
+
+`advertise` reads the values of the `alt-svc` field lines of one response head (RFC 7838). Call it
+only for a response that has the field.
+
+- The selector keeps the first alternative for `h3`, for the time of its `ma` parameter: 24 hours
+  with no `ma`, and at most `Limits::idle`.
+- A new field replaces the alternative. `clear`, or a field with no `h3` alternative, removes it.
+- An alternative can name another host. Resolve that host, and connect to its addresses. The
+  connection still authenticates as the origin, so check its certificate against the name of the
+  origin.
+- The selector ignores the field of an `http` origin.
+- An alternative belongs to its origin, its partition, and its network key.
+
+`alternative` gives the alternative until its lifetime ends: `host` is `None` for the host of the
+origin.
+
+## HTTPS records
+
+With the `dns` feature, `select::records` reads the HTTPS records of a name, for example
+[`Resolution::services`](dns.md#read-a-resolution).
+
+| Result | Meaning |
+| --- | --- |
+| `Records::Alias(name)` | A record in AliasMode. Look up the HTTPS records and the addresses of `name` instead. Set a limit for the aliases that you follow |
+| `Records::Endpoints(list)` | The endpoints of the records in ServiceMode that the client can use, the lowest priority first, at most 8 |
+
+Each `Endpoint` has its `target` (`None` for the name of the record), its `port` (`None` for the
+port of the origin), and its `versions`. A TCP protocol in the record gives `Versions::TCP`,
+because TLS selects between HTTP/1.1 and HTTP/2. A record with a mandatory key that the client
+does not have, for example `ech`, gives no endpoint. The address hints have no effect: the
+addresses come from the lookup of the target.
+
+## Limits
+
+| Limit | Value | Meaning |
+| --- | --- | --- |
+| `Limits::origins` | 256 by default | The origins with learned state. One more origin replaces the one with the oldest use. The replacement looks at each origin one time |
+| `Limits::idle` | 1 day by default | The time that the state of an origin stays after its last use |
+| `Dial::addresses_max` | 16 by default | The addresses of one transport in one plan |
+| `Dial::delay` | 250 ms by default | The delay after a candidate with no learned handshake time (RFC 8305). Provisional |
+| Delay floor and ceiling | 10 ms and 2 s | From Happy Eyeballs version 3 |
+| Network key | 32 bytes | A longer key learns nothing |
+| Retry time | 5 minutes, doubled at most 8 times | How long a QUIC failure keeps QUIC out, and how long a slower QUIC time keeps TCP first. Provisional |
+| Late QUIC attempts | 1 for each race | The others drop at the win |
+
+A provisional value has no measurement yet. `Selector::new` charges its table for
+`Limits::origins` origins to the budget, and allocates it one time. Each origin charges the bytes
+of its key and of its alternative. `len()` gives the origins with learned state.
+
+## Choose a dedicated client
+
+Use the selector when the origin and the network decide the version. Use a dedicated client when
+your application decides it.
+
+| Need | Use |
+| --- | --- |
+| The soonest connection among the versions that the origin offers | The selector, with `Versions::ALL` |
+| One version, with pooled reuse and learned delays | The selector, with `Versions::only(version)` |
+| One connection that you make and hold yourself | `client::Http1`, `client::Http2`, or `client::Http3` on your own socket: see [the clients](client.md) and [HTTP/3](http3.md#send-http3-requests-on-tokio) |
+
+The dedicated clients make no selection. They have the same message, body, deadline, and trust
+rules.
+
+## Errors
+
+| Call | Refusal |
+| --- | --- |
+| `Selector::new` | `Kind::Overload`: the budget refused the table |
+| `plan` | `Kind::Unsupported`: no address offers a version that the policy allows. `Kind::Overload`: one transport has more addresses than `Dial::addresses_max`, or the budget refused. `Kind::Misuse`: `Dial::delay` is below 10 ms |
+| `Plan::race`, `Race::advance` | As the [address race](establishment.md#long-lived-responses-and-failures) refuses. A handshake failure is `ConnectError::Operation`, and a `Kind::Trust` failure ends the race |
+| `finish` | `Kind::Misuse`: the race has no winner |
+| `advertise`, `measured`, `late` | None. With no room in the budget, the selector learns nothing |

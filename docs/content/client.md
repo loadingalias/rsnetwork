@@ -17,6 +17,7 @@ you drive the queues yourself.
 
 To include DNS and TCP connection time, create one `client::Operation` before lookup and pass it to `send`. [Connect within one deadline](establishment.md)
 To keep a connection for the next request, give it to a `client::pool::Pool`. [Reuse connections with a pool](pool.md)
+To let the origin and the network decide between HTTP/1.1, HTTP/2, and HTTP/3, use a `client::select::Selector`. [Select the connection for a request](selection.md)
 
 - A host that moves bytes between the socket and the client, and reads a monotonic clock.
 - `client::Limits`: the limits of the HTTP/1.1 response head (see [HTTP/1.1](http1.md#limits)),

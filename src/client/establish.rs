@@ -3,7 +3,6 @@
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::{NonZeroU64, NonZeroUsize};
-use core::ops::Range;
 use core::task::Poll;
 use core::time::Duration;
 use std::io;
@@ -15,7 +14,10 @@ use crate::time::{Deadline, Instant};
 const EXPIRED: Error = Error::new(Kind::Deadline, "the operation reached its deadline");
 const SPENT: Error = Error::new(Kind::Overload, "the operation spent its attempt budget");
 const ROOM: Error = Error::new(Kind::Overload, "the budget refused the address race");
-const MIN_DELAY: Duration = Duration::from_millis(10);
+const LIST: Error = Error::new(Kind::Overload, "the address list exceeds its limit");
+const DELAY: Error = misuse("address attempts need at least ten milliseconds between starts");
+/// The least time between the starts of two attempts (RFC 8305, section 5).
+pub(super) const MIN_DELAY: Duration = Duration::from_millis(10);
 
 /// The absolute lifetime of an exchange and its optional response-body idle limit.
 /// Pass an absolute [`Deadline`] or a reference to an [`Operation`] to the client's `send`.
@@ -165,10 +167,12 @@ impl Default for Dial {
     }
 }
 
-/// A local admission or time error, or the last address or resolver error category.
+/// A local admission or time error, the failure of a handshake, or the last address or resolver
+/// error category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectError {
-    /// The operation, host, or capacity refused the work.
+    /// The operation, host, or capacity refused the work, or a handshake failed. A failure of
+    /// [`Kind::Trust`] ends its race at once: no other candidate starts.
     Operation(Error),
     /// The operating system could not resolve or connect to an address.
     Io(io::ErrorKind),
@@ -188,10 +192,52 @@ impl fmt::Display for ConnectError {
 }
 impl core::error::Error for ConnectError {}
 
-/// The result of driving an address race.
+impl ConnectError {
+    /// Whether a trust check failed. No other candidate can correct it.
+    pub(super) fn is_trust(&self) -> bool {
+        matches!(self, Self::Operation(error) if error.kind() == Kind::Trust)
+    }
+}
+
+/// The transport of a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// TCP, with TLS for an `https` origin. It carries HTTP/1.1 or HTTP/2.
+    Tcp,
+    /// QUIC. It carries HTTP/3.
+    Quic,
+}
+
+/// One address to try with one transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// The transport of the attempt.
+    pub transport: Transport,
+    /// The address of the peer.
+    pub address: SocketAddr,
+    /// The time from the start of this candidate to the start of the next one, while this one
+    /// has no result.
+    pub delay: Duration,
+}
+
+/// What became of a candidate in its race.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The race ended before the candidate started.
+    Unstarted,
+    /// The attempt started at this time, and had no result when the race ended.
+    Unanswered(Instant),
+    /// The attempt completed this long after its start.
+    Connected(Duration),
+    /// The attempt failed.
+    Failed(ConnectError),
+}
+
+/// The result of driving a race.
 #[derive(Debug)]
 pub enum Step<S> {
-    /// The winning connection. The race has dropped each losing handle.
+    /// The winning connection. The race has dropped each losing handle. One QUIC attempt can
+    /// stay after a TCP candidate won: `Selector::finish` of the selection gives it.
     Connected(S),
     /// Drive on attempt readiness or at this absolute time, whichever comes first.
     Wait(Deadline),
@@ -200,16 +246,17 @@ pub enum Step<S> {
 /// The caller-driven race. The host owns how an attempt starts, becomes ready, and cancels on drop.
 pub struct Race<'a, A> {
     operation: &'a mut Operation,
-    addresses: &'a [SocketAddr],
-    order: Vec<usize>,
-    groups: [Range<usize>; 2],
-    family: usize,
-    active: Vec<A>,
+    candidates: Vec<(Candidate, Outcome)>,
+    /// The index of the next candidate to start.
+    next: usize,
+    /// Each attempt with no result, in the order of the starts: the index of its candidate, its
+    /// start, and its handle.
+    active: Vec<(usize, Instant, A)>,
+    late: Option<A>,
     _memory: [Permit; 2],
-    delay: Duration,
     last_start: Option<Instant>,
     next_start: Deadline,
-    last_error: io::ErrorKind,
+    last_error: ConnectError,
     ended: bool,
 }
 
@@ -226,69 +273,119 @@ impl Dial {
     /// Checks the clock, lifetime, work, and stagger before starting a lookup or a race.
     pub fn check(&self, operation: &Operation, now: Instant) -> Result<(), Error> {
         operation.check(now)?;
-        if self.delay < MIN_DELAY {
-            return Err(misuse("address attempts need at least ten milliseconds between starts"));
-        }
+        self.stagger()?;
         if operation.remaining() == 0 {
             return Err(SPENT);
         }
         Ok(())
     }
 
-    /// Makes a race for a bounded resolver result. The first occurrence of each socket address keeps its place.
-    /// `memory` pays for the ordering and the live handle slots. The host pays for each handle's external state.
+    /// Refuses a delay below ten milliseconds.
+    pub(super) fn stagger(&self) -> Result<(), Error> {
+        if self.delay < MIN_DELAY { Err(DELAY) } else { Ok(()) }
+    }
+
+    /// Makes a TCP race for a bounded resolver result. The first occurrence of each socket address keeps its place.
+    /// `memory` pays for the candidates and the live handle slots. The host pays for each handle's external state.
     pub fn race<'a, A>(
         &self,
-        addresses: &'a [SocketAddr],
+        addresses: &[SocketAddr],
         operation: &'a mut Operation,
         now: Instant,
         memory: &Budget,
     ) -> Result<Race<'a, A>, ConnectError> {
         self.check(operation, now)?;
         if addresses.len() > self.addresses_max.get() {
-            return Err(Error::new(Kind::Overload, "the address list exceeds its limit").into());
+            return Err(LIST.into());
         }
-        let first = addresses
-            .first()
-            .ok_or(ConnectError::Io(io::ErrorKind::AddrNotAvailable))?;
-        let (mut order, order_charge) = storage(addresses.len(), memory).ok_or(ROOM)?;
-        order.extend(0..addresses.len());
-        order.sort_unstable_by_key(|&i| (addresses[i], i));
-        order.dedup_by_key(|i| addresses[*i]);
-        order.sort_unstable_by_key(|&i| (addresses[i].is_ipv4() != first.is_ipv4(), i));
-        let boundary = order.partition_point(|&i| addresses[i].is_ipv4() == first.is_ipv4());
-        let groups = [0..boundary, boundary..order.len()];
-        let slots = operation.remaining().min(order.len());
-        let (active, handle_charge) = storage(slots, memory).ok_or(ROOM)?;
-        Ok(Race {
-            operation,
-            addresses,
-            order,
-            groups,
-            family: 0,
-            active,
-            _memory: [order_charge, handle_charge],
-            delay: self.delay,
-            last_start: None,
-            next_start: Deadline::at(now),
-            last_error: io::ErrorKind::AddrNotAvailable,
-            ended: false,
-        })
+        let (mut candidates, charge) = storage(addresses.len(), memory).ok_or(ROOM)?;
+        interleave(addresses, Transport::Tcp, self.delay, &mut candidates);
+        Race::new(candidates, charge, operation, now, memory)
     }
 }
 
-impl<A> Race<'_, A> {
-    /// Checks pending attempts and starts at most one address. `start` must return without waiting for a connection.
-    /// `poll` returns the socket when connected, its I/O error category, or `Pending`.
+/// Adds each address of `addresses` that `candidates` does not hold for `transport`, with `delay`:
+/// one of the family of the first address, then one of the other family, in turns, each family
+/// in its order (RFC 8305, section 4). The caller gives room for each address.
+pub(super) fn interleave(
+    addresses: &[SocketAddr],
+    transport: Transport,
+    delay: Duration,
+    candidates: &mut Vec<(Candidate, Outcome)>,
+) {
+    let Some(first) = addresses.first() else {
+        return;
+    };
+    // The next address to look at, for the family of the first address and for the other one.
+    let mut cursors = [0; 2];
+    while cursors.iter().any(|cursor| *cursor < addresses.len()) {
+        for (cursor, same) in cursors.iter_mut().zip([true, false]) {
+            while let Some(address) = addresses.get(*cursor) {
+                *cursor += 1;
+                let held = candidates
+                    .iter()
+                    .any(|(held, _)| held.transport == transport && held.address == *address);
+                if (address.is_ipv4() == first.is_ipv4()) == same && !held {
+                    let candidate = Candidate {
+                        transport,
+                        address: *address,
+                        delay,
+                    };
+                    candidates.push((candidate, Outcome::Unstarted));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl<'a, A> Race<'a, A> {
+    /// Makes the race of `candidates`, in their order. `charge` pays for them, and `memory` for
+    /// the live handle slots.
+    pub(super) fn new(
+        candidates: Vec<(Candidate, Outcome)>,
+        charge: Permit,
+        operation: &'a mut Operation,
+        now: Instant,
+        memory: &Budget,
+    ) -> Result<Self, ConnectError> {
+        operation.check(now)?;
+        if operation.remaining() == 0 {
+            return Err(SPENT.into());
+        }
+        if candidates.is_empty() {
+            return Err(ConnectError::Io(io::ErrorKind::AddrNotAvailable));
+        }
+        let slots = operation.remaining().min(candidates.len());
+        let (active, handles) = storage(slots, memory).ok_or(ROOM)?;
+        Ok(Self {
+            operation,
+            candidates,
+            next: 0,
+            active,
+            late: None,
+            _memory: [charge, handles],
+            last_start: None,
+            next_start: Deadline::at(now),
+            last_error: ConnectError::Io(io::ErrorKind::AddrNotAvailable),
+            ended: false,
+        })
+    }
+
+    /// Checks pending attempts and starts at most one candidate. `start` must return without waiting for a connection.
+    /// `poll` returns the connection after its handshake and its trust checks, its failure, or `Pending`.
     /// Move the place into any host job that cannot cancel on drop. Keep it until that job ends.
+    ///
+    /// A failure of [`Kind::Trust`] ends the race with that failure: no other candidate starts,
+    /// and each pending handle drops.
     pub fn advance<S>(
         &mut self,
         now: Instant,
-        start: impl FnOnce(SocketAddr, Permit) -> Result<A, Error>,
-        poll: impl FnMut(&mut A) -> Poll<Result<S, io::ErrorKind>>,
+        start: impl FnOnce(&Candidate, Permit) -> Result<A, Error>,
+        poll: impl FnMut(&mut A) -> Poll<Result<S, ConnectError>>,
     ) -> Result<Step<S>, ConnectError> {
         if self.ended {
-            return Err(misuse("the address race has ended").into());
+            return Err(misuse("the race has ended").into());
         }
         let step = self.turn(now, start, poll);
         if !matches!(step, Ok(Step::Wait(_))) {
@@ -301,69 +398,99 @@ impl<A> Race<'_, A> {
     fn turn<S>(
         &mut self,
         now: Instant,
-        start: impl FnOnce(SocketAddr, Permit) -> Result<A, Error>,
-        mut poll: impl FnMut(&mut A) -> Poll<Result<S, io::ErrorKind>>,
+        start: impl FnOnce(&Candidate, Permit) -> Result<A, Error>,
+        mut poll: impl FnMut(&mut A) -> Poll<Result<S, ConnectError>>,
     ) -> Result<Step<S>, ConnectError> {
         self.operation.check(now)?;
         let lifetime = self.operation.deadline();
-        let mut winner = None;
-        let mut failure = None;
-        self.active.retain_mut(|attempt| {
-            if winner.is_some() {
-                return false;
+        let (mut winner, mut failure) = (None, None);
+        let candidates = &mut self.candidates;
+        self.active.retain_mut(|(at, started, attempt)| {
+            // After a winner or a trust failure, the turn asks no other attempt.
+            if winner.is_some() || failure.is_some_and(|failure: ConnectError| failure.is_trust()) {
+                return true;
             }
             match poll(attempt) {
-                Poll::Pending => true,
-                Poll::Ready(Ok(socket)) => {
-                    winner = Some(socket);
-                    false
-                }
-                Poll::Ready(Err(kind)) => {
-                    failure = Some(kind);
-                    false
+                Poll::Pending => return true,
+                Poll::Ready(Ok(connection)) => winner = Some((*at, *started, connection)),
+                Poll::Ready(Err(error)) => {
+                    candidates[*at].1 = Outcome::Failed(error);
+                    failure = Some(error);
                 }
             }
+            false
         });
-        if let Some(socket) = winner {
-            return Ok(Step::Connected(socket));
-        }
-        if let Some(kind) = failure {
-            self.last_error = kind;
+        if let Some(error) = failure {
+            if error.is_trust() {
+                return Err(error);
+            }
+            self.last_error = error;
             self.next_start = after(
                 self.last_start.expect("a pending attempt has a start time"),
                 MIN_DELAY,
                 lifetime,
             );
         }
+        if let Some((at, started, connection)) = winner {
+            return Ok(self.win(at, started, connection, now));
+        }
         if self.operation.remaining() > 0
             && self.next_start.is_reached(now) == Ok(true)
-            && let Some(at) = self.groups[self.family]
-                .next()
-                .or_else(|| self.groups[1 - self.family].next())
+            && let Some((candidate, _)) = self.candidates.get(self.next).copied()
         {
-            self.family = 1 - self.family;
-            let mut attempt = start(self.addresses[self.order[at]], self.operation.attempt(now)?)?;
+            let at = self.next;
+            self.next += 1;
+            let mut attempt = start(&candidate, self.operation.attempt(now)?)?;
+            self.candidates[at].1 = Outcome::Unanswered(now);
             self.last_start = Some(now);
-            self.next_start = after(now, self.delay, lifetime);
+            self.next_start = after(now, candidate.delay, lifetime);
             match poll(&mut attempt) {
-                Poll::Pending => self.active.push(attempt),
-                Poll::Ready(Ok(socket)) => return Ok(Step::Connected(socket)),
-                Poll::Ready(Err(kind)) => {
-                    self.last_error = kind;
+                Poll::Pending => self.active.push((at, now, attempt)),
+                Poll::Ready(Ok(connection)) => return Ok(self.win(at, now, connection, now)),
+                Poll::Ready(Err(error)) => {
+                    self.candidates[at].1 = Outcome::Failed(error);
+                    if error.is_trust() {
+                        return Err(error);
+                    }
+                    self.last_error = error;
                     self.next_start = after(now, MIN_DELAY, lifetime);
                 }
             }
         }
-        let addresses_left = self.groups.iter().any(|group| !group.is_empty());
-        if addresses_left && self.operation.remaining() > 0 {
+        let candidates_left = self.next < self.candidates.len();
+        if candidates_left && self.operation.remaining() > 0 {
             return Ok(Step::Wait(self.next_start));
         }
         if !self.active.is_empty() {
             return Ok(Step::Wait(lifetime));
         }
-        if addresses_left {
+        if candidates_left {
             return Err(SPENT.into());
         }
-        Err(ConnectError::Io(self.last_error))
+        Err(self.last_error)
+    }
+
+    /// Records the winner. When it is a TCP candidate, the QUIC attempt that started first and
+    /// has no result stays: its candidate is the first one with [`Outcome::Unanswered`].
+    fn win<S>(&mut self, at: usize, started: Instant, connection: S, now: Instant) -> Step<S> {
+        self.candidates[at].1 = Outcome::Connected(now.duration_since(started).unwrap_or_default());
+        let quic = |(other, ..): &(usize, Instant, A)| self.candidates[*other].0.transport == Transport::Quic;
+        if self.candidates[at].0.transport == Transport::Tcp
+            && let Some(late) = self.active.iter().position(quic)
+        {
+            self.late = Some(self.active.remove(late).2);
+        }
+        Step::Connected(connection)
+    }
+
+    /// The candidates in their order, each with its outcome.
+    pub fn candidates(&self) -> &[(Candidate, Outcome)] {
+        &self.candidates
+    }
+
+    /// The candidates with their outcomes, their charge, and the QUIC attempt that stayed.
+    pub(super) fn into_parts(self) -> (Vec<(Candidate, Outcome)>, Permit, Option<A>) {
+        let [charge, _] = self._memory;
+        (self.candidates, charge, self.late)
     }
 }

@@ -161,7 +161,8 @@ answer through `dns::Exchange` on `host::Tcp`.
 A record set of HTTPS records with one record that is not valid gives no record at all, and the
 addresses still resolve (RFC 9460, section 2.2). The parameters of an AliasMode record are not
 read (section 2.4.2). The resolver gives an AliasMode record as it is: to use it, look up its
-target.
+target. `client::select::records` reads the records as the endpoints of an origin: see
+[HTTPS records](selection.md#https-records).
 
 ## What the resolver checks
 

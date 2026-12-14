@@ -117,42 +117,52 @@ pub struct Key<'a> {
 }
 
 impl Key<'_> {
-    /// The key as bytes, and the count of them before the host: each part but the host, with its
-    /// length, and then the host. So the keys of the names of one server differ only in the
-    /// host. Gives `None` for a key with no port, a scheme above 255 bytes, or a partition above
-    /// [`PARTITION_BYTES_MAX`].
+    /// The key as bytes, and the count of them before the host: the protocol, then the bytes of
+    /// [`origin_bytes`]. So the keys of the names of one server differ only in the host.
     fn bytes(&self) -> Option<(impl Iterator<Item = u8> + Clone + '_, usize)> {
-        let (scheme, partition) = (self.scheme.as_bytes(), self.partition);
-        let port = self.authority.port().or_else(|| {
-            [(Scheme::HTTPS, 443), (Scheme::HTTP, 80)]
-                .into_iter()
-                .find_map(|(known, port)| scheme.eq_ignore_ascii_case(known.as_bytes()).then_some(port))
-        })?;
-        let lens = [u8::try_from(scheme.len()).ok()?, u8::try_from(partition.len()).ok()?];
-        if partition.len() > PARTITION_BYTES_MAX {
-            return None;
-        }
-        // An address is a zero byte and its 16 bytes. A name has no zero byte, so no name is
-        // equal to an address.
-        let (name, address) = match self.authority.host() {
-            Host::Name(name) => (name, None),
-            Host::Ip(IpAddr::V4(address)) => (&[][..], Some(address.to_ipv6_mapped())),
-            Host::Ip(IpAddr::V6(address)) => (&[][..], Some(address)),
-        };
-        let bytes = [self.version as u8, lens[0]]
-            .into_iter()
-            .chain(scheme.iter().map(u8::to_ascii_lowercase))
-            .chain(port.to_be_bytes())
-            .chain([lens[1]])
-            .chain(partition.iter().copied())
-            .chain(name.iter().map(u8::to_ascii_lowercase))
-            .chain(
-                address
-                    .into_iter()
-                    .flat_map(|address| [0].into_iter().chain(address.octets())),
-            );
-        Some((bytes, 5 + scheme.len() + partition.len()))
+        let (origin, host) = origin_bytes(self.scheme, self.authority, self.partition)?;
+        Some(([self.version as u8].into_iter().chain(origin), host + 1))
     }
+}
+
+/// An origin and a partition as bytes, and the count of them before the host: each part but the
+/// host, with its length, and then the host. Gives `None` with no port, with a scheme above 255
+/// bytes, or with a partition above [`PARTITION_BYTES_MAX`].
+pub(super) fn origin_bytes<'a>(
+    scheme: Scheme<'a>,
+    authority: Authority<'a>,
+    partition: &'a [u8],
+) -> Option<(impl Iterator<Item = u8> + Clone + 'a, usize)> {
+    let scheme = scheme.as_bytes();
+    let port = authority.port().or_else(|| {
+        [(Scheme::HTTPS, 443), (Scheme::HTTP, 80)]
+            .into_iter()
+            .find_map(|(known, port)| scheme.eq_ignore_ascii_case(known.as_bytes()).then_some(port))
+    })?;
+    let lens = [u8::try_from(scheme.len()).ok()?, u8::try_from(partition.len()).ok()?];
+    if partition.len() > PARTITION_BYTES_MAX {
+        return None;
+    }
+    // An address is a zero byte and its 16 bytes. A name has no zero byte, so no name is
+    // equal to an address.
+    let (name, address) = match authority.host() {
+        Host::Name(name) => (name, None),
+        Host::Ip(IpAddr::V4(address)) => (&[][..], Some(address.to_ipv6_mapped())),
+        Host::Ip(IpAddr::V6(address)) => (&[][..], Some(address)),
+    };
+    let bytes = [lens[0]]
+        .into_iter()
+        .chain(scheme.iter().map(u8::to_ascii_lowercase))
+        .chain(port.to_be_bytes())
+        .chain([lens[1]])
+        .chain(partition.iter().copied())
+        .chain(name.iter().map(u8::to_ascii_lowercase))
+        .chain(
+            address
+                .into_iter()
+                .flat_map(|address| [0].into_iter().chain(address.octets())),
+        );
+    Some((bytes, 4 + scheme.len() + partition.len()))
 }
 
 /// The key exchange of a connection, from the group that its handshake reports, and the least

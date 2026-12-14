@@ -4,7 +4,9 @@
 makes and closes each connection, and the pool holds the connections as values of your type.
 
 rsnetwork is in development and has no release. The pool is a policy of the core, with its tests in
-`tests/client_pool.rs`. No binding has a pooled client yet.
+`tests/client_pool.rs`. No binding has a pooled client yet. To select between the pooled
+connections of several versions and a new connection, see
+[select the connection for a request](selection.md).
 
 ## Use the pool
 

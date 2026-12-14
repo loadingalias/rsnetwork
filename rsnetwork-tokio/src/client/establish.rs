@@ -8,7 +8,7 @@ use std::io;
 
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::Operation;
-use rsnetwork::client::establish::{ConnectError, Dial, Step};
+use rsnetwork::client::establish::{Candidate, ConnectError, Dial, Step};
 use rsnetwork::drive::{Error, Kind};
 use tokio::net::TcpStream;
 
@@ -86,13 +86,13 @@ pub async fn connect_with<F: Future<Output = io::Result<TcpStream>>>(
     runtime()?;
     let mut timer = pin!(tokio::time::sleep_until(Clock.tokio(armed)));
     poll_fn(|cx| {
-        let start = |address, place| {
+        let start = |candidate: &Candidate, place| {
             let charge = memory.reserve(size_of::<F>() as u64).map_err(|_| NO_ROOM)?;
-            let future = Box::try_new(connect(address)).map_err(|_| NO_ROOM)?;
+            let future = Box::try_new(connect(candidate.address)).map_err(|_| NO_ROOM)?;
             Ok((Box::into_pin(future), place, charge))
         };
         match race.advance(Clock.now(), start, |(future, _, _)| {
-            Poll::Ready(ready!(future.as_mut().poll(cx)).map_err(|error| error.kind()))
+            Poll::Ready(ready!(future.as_mut().poll(cx)).map_err(|error| ConnectError::Io(error.kind())))
         }) {
             Ok(Step::Wait(deadline)) => {
                 if deadline != armed {

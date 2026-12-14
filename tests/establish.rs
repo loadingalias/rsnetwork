@@ -8,7 +8,7 @@ use std::io;
 
 use rsnetwork::capacity::{Budget, Permit};
 use rsnetwork::client::Operation;
-use rsnetwork::client::establish::{ConnectError, Dial, Step};
+use rsnetwork::client::establish::{Candidate, ConnectError, Dial, Step};
 use rsnetwork::drive::Kind;
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 
@@ -27,11 +27,11 @@ fn failed_addresses_interleave_in_resolver_order_and_spend_the_shared_work_once(
     let mut op = Operation::new(Deadline::at(at(1_000)), NonZeroUsize::new(4).unwrap());
     let mem = memory();
     let mut order = Vec::new();
-    let mut start = |addr, place| {
-        order.push(addr);
+    let mut start = |candidate: &Candidate, place| {
+        order.push(candidate.address);
         Ok(place)
     };
-    let refused = |_: &mut Permit| Poll::Ready(Err::<(), _>(io::ErrorKind::ConnectionRefused));
+    let refused = |_: &mut Permit| Poll::Ready(Err::<(), _>(ConnectError::Io(io::ErrorKind::ConnectionRefused)));
     let mut race = Dial::default().race(&addresses, &mut op, at(0), &mem).unwrap();
     for (now, wake) in [(0, 10), (9, 10), (10, 20), (20, 30)] {
         assert_matches!(race.advance(at(now), &mut start, refused),Ok(Step::Wait(t)) if t==Deadline::at(at(wake)));
@@ -52,7 +52,7 @@ fn a_deadline_drops_the_wait_and_uncancellable_host_work_stays_occupied() {
     ];
     let mut op = Operation::new(Deadline::at(at(400)), NonZeroUsize::new(2).unwrap());
     let mut jobs = Vec::new();
-    let mut start = |_, place| {
+    let mut start = |_: &Candidate, place| {
         jobs.push(place);
         Ok(())
     };

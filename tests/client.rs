@@ -767,7 +767,7 @@ fn one_deadline_expires_in_the_body_after_the_second_family_connects() {
     use rsnetwork::buffer::Pool;
     use rsnetwork::capacity::Permit;
     use rsnetwork::client::Operation;
-    use rsnetwork::client::establish::{Dial, Step};
+    use rsnetwork::client::establish::{Candidate, ConnectError, Dial, Step};
     use rsnetwork::host::{Next, Tcp};
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
@@ -788,13 +788,14 @@ fn one_deadline_expires_in_the_body_after_the_second_family_connects() {
     // The host withholds the first completion. Both handles own real sockets.
     let mut race = Dial::default().race(&addresses, &mut op, at(40), &mem).unwrap();
     let mut started = Vec::new();
-    let mut start = |addr, place| {
+    let mut start = |candidate: &Candidate, place| {
+        let addr = candidate.address;
         started.push(addr);
         Ok((if addr == v4 { second.take() } else { first.take() }, place, addr == v4))
     };
     let poll = |attempt: &mut (Option<TcpStream>, Permit, bool)| {
         if attempt.2 {
-            Poll::Ready(Ok(attempt.0.take().unwrap()))
+            Poll::Ready(Ok::<_, ConnectError>(attempt.0.take().unwrap()))
         } else {
             Poll::Pending
         }

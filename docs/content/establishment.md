@@ -54,9 +54,12 @@ Reading the current response spends no further attempt units.
 1. Set the lifetime on your monotonic clock. Reserve a lookup on your blocking service. [Resolve a name](resolver.md#caller-driven-hosts)
 2. Charge the lookup with `operation.attempt(now)`. Move its permit into the worker until the lookup ends.
 3. Pass the addresses, `&mut operation`, the time, and the memory budget to `Dial::race`.
-4. Call `race.advance(now, start, poll)`. Have `start` initiate a nonblocking connection and keep its permit with the attempt.
+4. Call `race.advance(now, start, poll)`. `start` gets the `Candidate`: have it initiate a nonblocking connection to `candidate.address`, and keep its permit with the attempt.
+   `poll` gives the socket of an attempt, its failure as a `ConnectError`, or `Pending`.
 5. On `Step::Wait(time)`, wake on socket readiness or at `time`, whichever comes first. Drive the race again.
 6. On `Step::Connected(socket)`, drop the race. Give the socket to the HTTP binding and pass `&operation` to `send`.
+
+`Dial::race` makes TCP candidates only. To race QUIC and TCP for one request, with delays from measured handshake times, use the selection policy. [Select the connection for a request](selection.md)
 
 Dropping a race cancels its active handles. If the host cannot stop a job, its owner keeps the permit until completion.
 `operation.occupied()` includes that work. On HTTP/2, a caller waiting for space to send must also wake at `operation.deadline()`.
@@ -66,6 +69,7 @@ Dropping a race cancels its active handles. If the host cannot stop a job, its o
 Use `Operation::with_body_idle(duration)` to bound a pause in the response body.
 The final response head starts the idle timer. Only nonempty body data renews it. The original lifetime always applies, including during an unfinished upload.
 
-During establishment, `ConnectError::Operation` identifies deadline expiry, a capacity refusal, or invalid settings.
-`ConnectError::Io` gives the resolver or socket error category. During HTTP, expiry gives `Kind::Deadline`.
+During establishment, `ConnectError::Operation` identifies deadline expiry, a capacity refusal, invalid settings, or a failed handshake of an attempt.
+An attempt that fails with `Kind::Trust` ends its race at once, and no other address starts.
+`ConnectError::Io` gives the resolver or socket error category. `race.candidates()` gives each candidate with its `Outcome`. During HTTP, expiry gives `Kind::Deadline`.
 Use `delivered()` to find how many body bytes the client already gave you. [HTTP client errors](client.md#errors)
