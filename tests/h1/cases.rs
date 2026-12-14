@@ -87,7 +87,12 @@ pub(crate) const TLS: tls::Limits = tls::Limits {
 /// The HTTP/2 limits, which the limits of each connection hold. No connection of these runs uses
 /// HTTP/2.
 const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings::INITIAL,
+    // The budget pays for the stream table and each header list, so both are finite.
+    settings: h2::Settings {
+        max_concurrent_streams: 128,
+        max_header_list_size: 16 * 1024,
+        ..h2::Settings::INITIAL
+    },
     work: 64 * 1024,
     encoder_table_bytes: 4096,
     connection_window: 1 << 20,

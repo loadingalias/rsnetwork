@@ -31,8 +31,9 @@
 #
 # Each window is 30 s. It prints one line: the offered and the achieved rate, p50, p99, and
 # p99.9 of Nighthawk, its overflows, the requests that its sequencer blocked, the CPUs that the
-# server process used, and the CPU use of the generator host. The two CPU counts cover 10 s of
-# steady load, after 8 s of warm-up.
+# server process used, and the CPU use of the generator host. The two CPU counts cover about 10 s
+# of steady load, after 8 s of warm-up. The server count divides by the uptime of its host over the
+# same interval.
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-x64}"
@@ -75,6 +76,7 @@ ticks="$(on "$server" 'getconf CLK_TCK')"
 parse='
 import json, sys
 rate, group, ticks, s0, s1, g0, g1, code, connections = sys.argv[1:10]
+(t0, u0), (t1, u1) = (map(float, s.split()) for s in (s0, s1))
 d = json.load(sys.stdin)
 g = next(r for r in d["results"] if r["name"] == "global")
 counters = {c["name"]: int(c["value"]) for c in g["counters"]}
@@ -88,7 +90,7 @@ failures = ("benchmark.http_4xx", "benchmark.http_5xx", "benchmark.stream_resets
 failed = sum(counters.get(name, 0) for name in failures)
 overflow = counters.get("benchmark.pool_overflow", 0)
 curves = ",".join(name[len("ssl.curves."):] for name in counters if name.startswith("ssl.curves."))
-server = (float(s1) - float(s0)) / float(ticks) / 10
+server = (t1 - t0) / float(ticks) / (u1 - u0)
 a, b = ([int(x) for x in line.split()[1:]] for line in (g0, g1))
 total = sum(y - x for x, y in zip(a, b))
 generator = (total - (b[3] - a[3]) - (b[4] - a[4])) / total
@@ -105,10 +107,11 @@ window() {
 	local load=$!
 	sleep 8
 	local s0 g0 s1 g1
-	s0="$(on "$server" "awk '{ print \$14 + \$15 }' /proc/$pid/stat")"
+	# The ticks of the server and the uptime of its host, read together.
+	s0="$(on "$server" "echo \$(awk '{ print \$14 + \$15 }' /proc/$pid/stat) \$(cut -d' ' -f1 /proc/uptime)")"
 	g0="$(on "$client" "head -1 /proc/stat")"
 	sleep 10
-	s1="$(on "$server" "awk '{ print \$14 + \$15 }' /proc/$pid/stat")"
+	s1="$(on "$server" "echo \$(awk '{ print \$14 + \$15 }' /proc/$pid/stat) \$(cut -d' ' -f1 /proc/uptime)")"
 	g1="$(on "$client" "head -1 /proc/stat")"
 	wait "$load"
 	on "$client" 'cat /tmp/nh.json' |
@@ -136,6 +139,10 @@ for name in $servers; do
 		[[ "$line" == *" ok" ]] || break
 	done
 	echo "saturation $name: $saturation"
+	if [ "$saturation" -eq 0 ]; then
+		on "$server" "tail -5 /tmp/probe-$name.log; sudo kill $pid || true; sleep 1"
+		continue
+	fi
 	rate=$((saturation * 70 / 100))
 	rate=$((rate - rate % 60))
 
@@ -152,7 +159,7 @@ for name in $servers; do
 		on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency 15 --rps $((rate / 15)) --duration 35 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-X25519.json)\" --output-format json https://$address:$port/1k > /dev/null 2>&1" &
 		load=$!
 		sleep 8
-		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 5 -g none 2> /dev/null | grep -E '^ +[0-9]' | head -60"
+		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 5 -g none 2> /dev/null | grep -E '^ +[0-9]' | head -60 | cut -c1-220"
 		wait "$load"
 	fi
 	on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
