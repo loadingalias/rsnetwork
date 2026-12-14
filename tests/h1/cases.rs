@@ -53,7 +53,7 @@ use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, Negotiated,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
+    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -156,7 +156,7 @@ pub(crate) fn server_config(directory: &Path) -> Result<ServerConfig> {
 
 fn client_config(root: &Path) -> Result<ClientConfig> {
     Ok(ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(std::fs::read(root)?)],
+        trust: Trust::Roots(&[CertificateDer::from(std::fs::read(root)?)]),
         identity: None,
         protocols: &[b"http/1.1"],
         resumption: Resumption::Off,

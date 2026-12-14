@@ -31,6 +31,7 @@ use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     Authentication, ChaCha20Rng, ClassicalSelection, ClientConfig, ClientOptions, Closure, Copies, Entropy, Group,
     Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Tls,
+    Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -120,7 +121,7 @@ fn server_config(client_roots: Option<&[u8]>, resumption: Resumption) -> ServerC
 
 fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: Resumption) -> ClientConfig {
     ClientConfig::new(ClientOptions {
-        roots: &[certificate(root)],
+        trust: Trust::Roots(&[certificate(root)]),
         identity,
         protocols: &[b"h2", b"http/1.1"],
         resumption,
@@ -550,7 +551,7 @@ fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_cer
 
     let config = ClientConfig::with_crls(
         ClientOptions {
-            roots: &[certificate(include_bytes!("tls/crl/crl-root.der"))],
+            trust: Trust::Roots(&[certificate(include_bytes!("tls/crl/crl-root.der"))]),
             identity: None,
             protocols: &[b"http/1.1"],
             resumption: Resumption::Off,
@@ -656,7 +657,8 @@ fn each_ml_dsa_certificate_of_the_server_names_its_own_parameter_set() {
             evidence.peer,
             Some(rsnetwork::tls::Peer {
                 certificate: leaf,
-                authentication
+                authentication,
+                trust: rsnetwork::tls::Verifier::Roots,
             })
         );
     }
@@ -879,7 +881,7 @@ fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts
 fn profile_client(profile: KeyExchangeProfile, entropy: Entropy, resumption: Resumption) -> ClientConfig {
     ClientConfig::with_key_exchange(
         ClientOptions {
-            roots: &[certificate(CA)],
+            trust: Trust::Roots(&[certificate(CA)]),
             identity: None,
             protocols: &[b"http/1.1"],
             resumption,

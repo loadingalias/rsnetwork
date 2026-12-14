@@ -814,7 +814,7 @@ pub struct Connection {
     /// The regular exporter of the completed handshake (RFC 8446, section 7.5). rustls gives it
     /// one time.
     exporter: Option<rustls::KeyingMaterialExporter>,
-    if_classical: Option<tls::ClassicalSelection>,
+    report: tls::Report,
     peer: Option<Parameters>,
     limits: Limits,
     budget: Budget,
@@ -1065,7 +1065,7 @@ impl Connection {
                     left: None,
                 },
                 Tls::Failed,
-                config.if_classical,
+                config.report.clone(),
             ),
             (stream, random, held, config.cost, Arc::clone(&config.own)),
             (local_cid, original_cid, original_cid),
@@ -1151,7 +1151,7 @@ impl Connection {
                     left: None,
                 },
                 Tls::Server(ServerHandshake::NeedsInput(ServerHandshake::start(TlsVersion::V1))),
-                config.if_classical,
+                config.report.clone(),
             ),
             (stream, random, held, config.cost, Arc::clone(&config.own)),
             (local_cid, scid, dcid),
@@ -1187,7 +1187,7 @@ impl Connection {
     }
 
     fn new(
-        (end, tls, if_classical): (End, Tls, Option<tls::ClassicalSelection>),
+        (end, tls, report): (End, Tls, tls::Report),
         (stream, random, held, cost, own): (
             Option<rscrypto_rustls::replay::Stream>,
             &'static dyn rustls::crypto::SecureRandom,
@@ -1261,7 +1261,7 @@ impl Connection {
             initial_peer: None,
             facts: None,
             exporter: None,
-            if_classical,
+            report,
             peer: None,
             limits,
             budget: budget.clone(),

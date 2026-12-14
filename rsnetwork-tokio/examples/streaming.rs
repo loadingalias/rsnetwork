@@ -28,7 +28,7 @@ use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::time::Deadline;
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions,
+    Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rsnetwork_tokio::client::Http1;
@@ -484,7 +484,7 @@ async fn write_until_refused(
 async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http1> {
     let budget = budget()?;
     let config = ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(root.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[b"http/1.1"],
         resumption: Resumption::Off,

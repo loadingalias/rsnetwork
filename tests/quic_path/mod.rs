@@ -32,7 +32,7 @@ use rsnetwork::quic::{Connection, Event, Limits, Path, STREAM_REGIONS_MAX, Strea
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, TimeProvider, UnixTime,
+    ServerConfig, ServerOptions, TimeProvider, Trust, UnixTime,
 };
 
 /// The steps of one run: each step is a time at which an end has a deadline or a datagram arrives.
@@ -265,7 +265,7 @@ pub(crate) fn configs_with(
 ) -> (ClientConfig, ServerConfig) {
     let entropy = |label: &[u8; 8]| seed.map_or(Entropy::System, |seed| Entropy::Seeded(root(seed).child(label, 0)));
     let client = ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(CA.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
         identity: None,
         protocols: &[protocol],
         resumption: Resumption::Off,

@@ -16,7 +16,7 @@ use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
 use rsnetwork::host::Io as _;
 use rsnetwork::tls::{
     Authentication, CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Group, Identity, Limits, Peer,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits,
+    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Trust, Verifier,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
@@ -83,7 +83,7 @@ fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
-        roots: &roots,
+        trust: Trust::Roots(&roots),
         identity: mutual.then(|| identity(CLIENT)),
         protocols: &[b"postgresql"],
         resumption: Resumption::Off,
@@ -255,7 +255,8 @@ fn the_evidence_names_the_key_exchange_and_the_authentication_of_the_peer() {
         evidence.peer,
         Some(Peer {
             certificate: SERVER.0,
-            authentication: Authentication::EcdsaP256
+            authentication: Authentication::EcdsaP256,
+            trust: Verifier::Roots,
         })
     );
     assert_eq!(server.negotiated().expect("the handshake completed").peer, None);
@@ -266,7 +267,8 @@ fn the_evidence_names_the_key_exchange_and_the_authentication_of_the_peer() {
         server.negotiated().expect("the handshake completed").peer,
         Some(Peer {
             certificate: CLIENT.0,
-            authentication: Authentication::EcdsaP256
+            authentication: Authentication::EcdsaP256,
+            trust: Verifier::Roots,
         })
     );
 }

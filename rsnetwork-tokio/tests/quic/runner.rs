@@ -51,7 +51,7 @@ mod run {
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork::tls::{
         CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Handshake, Identity, PemObject as _,
-        PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
+        PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
     };
     use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream};
     use rsnetwork_tokio::{Clock, Pools};
@@ -394,7 +394,7 @@ mod run {
         let roots =
             CertificateDer::pem_file_iter(certs.join("ca.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
         let config = ClientConfig::new(ClientOptions {
-            roots: &roots,
+            trust: Trust::Roots(&roots),
             identity: None,
             protocols: &[ALPN],
             resumption: Resumption::Process(SESSIONS),

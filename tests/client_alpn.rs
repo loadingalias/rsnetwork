@@ -22,7 +22,7 @@ use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
 use rsnetwork::time::Deadline;
 use rsnetwork::tls::{
     ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions,
+    ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -116,7 +116,7 @@ fn server(protocols: &[&[u8]]) -> Http {
 /// lists no protocol: the connection offers its own.
 fn client(name: &str, versions: Versions, budget: &Budget) -> Result<client::Http, Error> {
     let config = ClientConfig::new(ClientOptions {
-        roots: &[certificate(CA)],
+        trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols: &[],
         resumption: Resumption::Off,

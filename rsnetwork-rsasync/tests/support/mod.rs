@@ -27,7 +27,7 @@ use rsnetwork::host::Pools;
 use rsnetwork::server::{self};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, RECORD_BYTES_MAX, Resumption,
-    ServerConfig, ServerOptions,
+    ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork_rsasync::client::{Http1, Http2};
 use rsnetwork_rsasync::server::Http;
@@ -77,7 +77,7 @@ pub(crate) fn client_config() -> ClientConfig {
 
 fn client_with(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(CA.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
         identity: None,
         protocols,
         resumption: Resumption::Off,

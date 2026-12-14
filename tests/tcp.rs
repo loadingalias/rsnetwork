@@ -31,7 +31,7 @@ use rsnetwork::server::{self, Cleartext, Delivery, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
     ClientConfig, ClientOptions, Copies, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, RECORD_BYTES_MAX,
-    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, UnixTime,
+    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, Trust, UnixTime,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -228,7 +228,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
 
 fn client_config(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
-        roots: &[certificate(CA)],
+        trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols,
         resumption: Resumption::Off,

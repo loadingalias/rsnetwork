@@ -20,7 +20,7 @@ use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCo
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     Authentication, ClassicalSelection, ClientConfig, ClientOptions, Entropy, ExportError, Group, Handshake, Identity,
-    KeyExchangeProfile, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions,
+    KeyExchangeProfile, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions, Trust,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
@@ -71,7 +71,7 @@ fn client_config(root: &[u8], resumption: Resumption) -> ClientConfig {
 fn client_profile(root: &[u8], resumption: Resumption, profile: KeyExchangeProfile) -> ClientConfig {
     ClientConfig::with_key_exchange(
         ClientOptions {
-            roots: &[certificate(root)],
+            trust: Trust::Roots(&[certificate(root)]),
             identity: None,
             protocols: &[ALPN],
             resumption,

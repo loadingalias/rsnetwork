@@ -56,7 +56,7 @@ use rsnetwork::h2;
 use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions,
+    Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use rsnetwork_tokio::server::{Exchange, Server};
@@ -502,7 +502,7 @@ const GOAWAY: &str = r#"<!doctype html><title>rsnetwork h2 goaway</title><script
 
 fn client_config(directory: &Path) -> Result<ClientConfig> {
     Ok(ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(read(directory, "ca.der")?)],
+        trust: Trust::Roots(&[CertificateDer::from(read(directory, "ca.der")?)]),
         identity: None,
         protocols: &[b"h2"],
         resumption: Resumption::Off,

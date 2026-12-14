@@ -19,7 +19,7 @@ use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Entropy, Handshake, Identity, Limits, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Tls,
+    ServerConfig, ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -154,7 +154,7 @@ impl Profile {
 fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     let (client_budget, server_budget) = (budget(CLIENT_END, 1 << 24), budget(SERVER_END, 1 << 24));
     let client = ClientConfig::new(ClientOptions {
-        roots: &[certificate(profile.server.1)],
+        trust: Trust::Roots(&[certificate(profile.server.1)]),
         identity: profile.client_chain.clone().map(|chain| identity(CLIENT, chain)),
         protocols: &[b"h2", b"http/1.1"],
         resumption: profile.resumption,

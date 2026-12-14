@@ -19,7 +19,7 @@ use rsnetwork::quic::packet::Side;
 use rsnetwork::quic::{Connection, Event, Limits, PeerClose, StreamId};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Group, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions,
+    Resumption, ServerConfig, ServerOptions, Trust,
 };
 
 mod udp;
@@ -98,7 +98,7 @@ fn main() -> Result<()> {
     let (socket, endpoint, side, expected, close) = match role.as_str() {
         "client" => {
             client = ClientConfig::new(ClientOptions {
-                roots: &[CertificateDer::from(&include_bytes!("../tls/ca.der")[..])],
+                trust: Trust::Roots(&[CertificateDer::from(&include_bytes!("../tls/ca.der")[..])]),
                 identity: None,
                 protocols: &[ALPN],
                 resumption: Resumption::Off,

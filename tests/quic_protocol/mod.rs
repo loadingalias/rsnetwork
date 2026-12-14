@@ -29,7 +29,7 @@ use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, RED
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions,
+    ServerConfig, ServerOptions, Trust,
 };
 
 pub(crate) type Result<T> = core::result::Result<T, Box<dyn StdError + Send + Sync>>;
@@ -436,7 +436,7 @@ fn listener() -> Result<quic::Endpoint> {
 /// A client configuration that trusts only `root`.
 fn client_config(root: &[u8]) -> Result<ClientConfig> {
     Ok(ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(root.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[ALPN],
         resumption: Resumption::Off,

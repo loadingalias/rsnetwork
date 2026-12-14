@@ -25,7 +25,7 @@ use rsnetwork::host::{Connection, Io as _, Next, Socket, Tcp};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer,
-    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Tls,
+    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Tls, Trust,
 };
 
 mod counting;
@@ -207,7 +207,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
-        roots: &roots,
+        trust: Trust::Roots(&roots),
         identity: None,
         protocols: &[b"postgresql"],
         resumption: Resumption::Off,

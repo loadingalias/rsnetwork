@@ -31,7 +31,7 @@ use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions,
+    Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -230,7 +230,7 @@ impl Host {
     fn connect(&self, root: &[u8]) -> Result<Client> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
-            roots: &[CertificateDer::from(root.to_vec())],
+            trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
             identity: None,
             protocols: &[b"http/1.1"],
             resumption: Resumption::Off,

@@ -21,7 +21,7 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Error, Kind, TurnLimits};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Closure, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, StreamLimits,
+    Resumption, ServerConfig, ServerOptions, StreamLimits, Trust,
 };
 use rsnetwork_tokio::tls::Stream;
 use rsnetwork_tokio::{Clock, Pools};
@@ -405,7 +405,7 @@ async fn connection(tcp: TcpStream, config: ServerConfig, signals: Arc<Signals>)
 async fn connect(address: SocketAddr, root: &[u8]) -> Result<Stream> {
     let budget = budget()?;
     let config = ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(root.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[PROTOCOL],
         resumption: Resumption::Off,

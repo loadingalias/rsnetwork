@@ -16,7 +16,7 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions,
+    ServerOptions, Trust,
 };
 use rsnetwork_tokio::{Clock, Pools};
 use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
@@ -67,7 +67,7 @@ pub(crate) fn client_config() -> ClientConfig {
 pub(crate) fn client_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ClientConfig {
     ClientConfig::with_key_exchange(
         ClientOptions {
-            roots: &[CertificateDer::from(CA.to_vec())],
+            trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
             identity: None,
             protocols,
             resumption: Resumption::Off,

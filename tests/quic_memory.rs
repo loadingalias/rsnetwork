@@ -27,7 +27,7 @@ use rsnetwork::quic::{Connection, Event, Limits, Path};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     ClientConfig, ClientOptions, Entropy, Handshake, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
-    TimeProvider, UnixTime,
+    TimeProvider, Trust, UnixTime,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
@@ -175,7 +175,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
     // charged, to their own budgets.
     let client_config = {
         ClientConfig::new(ClientOptions {
-            roots: &[certificate(root)],
+            trust: Trust::Roots(&[certificate(root)]),
             identity: None,
             protocols: &protocols,
             resumption: profile.resumption,
@@ -384,7 +384,7 @@ fn a_stream_limit_of_10_000_allocates_nothing_for_the_streams_that_are_not_in_us
 #[test]
 fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
     let config = ClientConfig::new(ClientOptions {
-        roots: &[certificate(CA)],
+        trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols: &[b"h3"],
         resumption: Resumption::Off,
@@ -502,7 +502,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
     let (client_clock, server_clock) = (Taking::new(&client_budget), Taking::new(&server_budget));
     let sessions = Resumption::Process(NonZeroUsize::new(8).unwrap());
     let client_config = ClientConfig::new(ClientOptions {
-        roots: &[certificate(CA)],
+        trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols: &[b"h3"],
         resumption: sessions,

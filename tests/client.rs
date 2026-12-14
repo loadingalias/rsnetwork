@@ -26,7 +26,7 @@ use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
 use {
     rsnetwork::tls::{
         ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption, ServerConfig,
-        ServerOptions, Tls,
+        ServerOptions, Tls, Trust,
     },
     std::sync::Arc,
 };
@@ -218,7 +218,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
 #[cfg(feature = "os-entropy")]
 fn client_config(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
-        roots: &[certificate(CA)],
+        trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols,
         resumption: Resumption::Off,

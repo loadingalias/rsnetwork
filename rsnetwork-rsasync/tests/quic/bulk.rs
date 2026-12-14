@@ -62,7 +62,7 @@ mod probe {
     use rsnetwork::time::{Deadline, Instant};
     use rsnetwork::tls::{
         CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer, Resumption,
-        ServerConfig, ServerOptions,
+        ServerConfig, ServerOptions, Trust,
     };
     use rsnetwork_rsasync::Clock;
     use rsnetwork_rsasync::quic::Socket;
@@ -183,7 +183,7 @@ mod probe {
     async fn client(server: SocketAddr, tls: &Path, bytes: u64) -> Result<()> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
-            roots: &[CertificateDer::from(std::fs::read(tls.join("ca.der"))?)],
+            trust: Trust::Roots(&[CertificateDer::from(std::fs::read(tls.join("ca.der"))?)]),
             identity: None,
             protocols: &[ALPN],
             resumption: Resumption::Off,

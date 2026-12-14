@@ -29,7 +29,7 @@ use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::time::Deadline;
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, Negotiated,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
+    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rsnetwork_tokio::client::Http2;
@@ -690,7 +690,7 @@ async fn handle(mut exchange: Exchange, signals: Arc<Signals>) -> core::result::
 async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http2> {
     let budget = budget()?;
     let config = ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(root.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[b"h2"],
         resumption: Resumption::Off,
@@ -869,7 +869,7 @@ mod http3 {
     ) -> Result<core::result::Result<Http3Client, Error>> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
-            roots: &[CertificateDer::from(root.to_vec())],
+            trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
             identity: None,
             protocols: &[b"h3"],
             resumption: Resumption::Off,

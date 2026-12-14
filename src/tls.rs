@@ -40,6 +40,7 @@
 //!   [`Closure::Unnotified`]. Only a protocol with its own framing can then tell that no byte is
 //!   lost.
 
+mod anchors;
 pub(crate) mod export;
 pub(crate) mod memory;
 mod peer;
@@ -83,6 +84,7 @@ use rustls::{
 };
 use sent::Sent;
 
+pub use anchors::{ANCHOR_BYTES_MAX, Anchors, DIRECTORY_ENTRIES_MAX, Source};
 pub use export::{EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX, ExportError, RESERVED_LABEL_PREFIX};
 pub use profile::{ClassicalSelection, KeyExchangeProfile};
 pub use rscrypto::ChaCha20Rng;
@@ -130,11 +132,22 @@ pub enum Resumption {
     Process(NonZeroUsize),
 }
 
+/// The anchors that the chain of a server must reach. rscrypto verifies each chain, with no
+/// network request.
+#[derive(Clone, Copy, Debug)]
+pub enum Trust<'a> {
+    /// The anchors of the operating system, which [`Anchors::system`] read: the default trust
+    /// profile.
+    System(&'a Anchors),
+    /// Only these roots. They replace the anchors of the operating system.
+    Roots(&'a [CertificateDer<'a>]),
+}
+
 /// The choices of a TLS client.
 #[derive(Debug)]
 pub struct ClientOptions<'a> {
-    /// The roots that the chain of the server must reach. Only these roots are trusted.
-    pub roots: &'a [CertificateDer<'a>],
+    /// The anchors that the chain of the server must reach.
+    pub trust: Trust<'a>,
     /// The identity of the client, for a server that asks for one (mTLS), or `None`.
     pub identity: Option<Identity>,
     /// The application protocols to offer, the most preferred first (ALPN). Empty offers none.
@@ -236,12 +249,12 @@ impl TicketerFactory for NoTickets {
 }
 
 /// The randomness of a configuration, and the index of the next stream of a seeded one.
-pub(crate) struct Source {
+pub(crate) struct Randomness {
     entropy: Entropy,
     next: AtomicU64,
 }
 
-impl Source {
+impl Randomness {
     fn new(entropy: Entropy) -> Self {
         Self {
             entropy,
@@ -325,8 +338,8 @@ const KEY: &[u8; 8] = b"tls-key\0";
 pub struct ClientConfig {
     pub(crate) config: Arc<rustls::ClientConfig>,
     resumption: Resumption,
-    pub(crate) entropy: Arc<Source>,
-    pub(crate) if_classical: Option<ClassicalSelection>,
+    pub(crate) entropy: Arc<Randomness>,
+    pub(crate) report: Report,
     /// What each connection charges for rustls.
     pub(crate) cost: Cost,
     pub(crate) own: Arc<Owns>,
@@ -337,8 +350,8 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// Makes the configuration with the default key-exchange profile. Refuses with [`Kind::Misuse`] when it has no root,
-    /// a root or the identity is not valid, or a protocol name is empty or longer than 255 bytes,
+    /// Makes the configuration with the default key-exchange profile. Refuses with [`Kind::Misuse`] when
+    /// [`Trust::Roots`] has no root, a root or the identity is not valid, or a protocol name is empty or longer than 255 bytes,
     /// and with [`Kind::Overload`] when `budget` cannot pay for the places of the session store.
     pub fn new(options: ClientOptions<'_>) -> Result<Self, Error> {
         Self::with_key_exchange(options, KeyExchangeProfile::Default)
@@ -350,14 +363,14 @@ impl ClientConfig {
         Self::with_crls(options, profile, [])
     }
 
-    /// Prepares the trusted roots and the caller's certificate revocation lists once for TLS and QUIC.
+    /// Prepares the trust anchors and the caller's certificate revocation lists once for TLS and QUIC.
     /// A malformed list refuses configuration. With lists present, the verifier checks each issuer in the chain.
     pub fn with_crls(
         options: ClientOptions<'_>,
         profile: KeyExchangeProfile,
         crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
     ) -> Result<Self, Error> {
-        let entropy = Source::new(options.entropy);
+        let entropy = Randomness::new(options.entropy);
         let identity = options.identity.is_some();
         // The ClientHello carries each ALPN name with its length.
         let own = options
@@ -369,7 +382,11 @@ impl ClientConfig {
             Resumption::Off => None,
             Resumption::Process(sessions) => Some(Arc::new(ClientStore::new(options.budget, sessions.get())?)),
         };
-        let verifier = rscrypto_rustls::verify::PreparedServerVerifier::builder(roots(options.roots)?)
+        let (roots, anchors) = match options.trust {
+            Trust::System(anchors) => (Arc::clone(&anchors.roots), Some(Arc::clone(&anchors.source))),
+            Trust::Roots(list) => (roots(list)?, None),
+        };
+        let verifier = rscrypto_rustls::verify::PreparedServerVerifier::builder(roots)
             .with_crls(crls)
             .build()
             .map_err(|_| Error::new(Kind::Misuse, "the TLS verifier refused the revocation lists"))?;
@@ -398,7 +415,10 @@ impl ClientConfig {
             config: Arc::new(config),
             resumption: options.resumption,
             entropy: Arc::new(entropy),
-            if_classical: profile.if_classical(ClassicalSelection::PeerSelected),
+            report: Report {
+                if_classical: profile.if_classical(ClassicalSelection::PeerSelected),
+                anchors,
+            },
             cost: Cost::client(options.protocols, identity),
             own: Arc::new(Owns::new(own)),
             store,
@@ -427,8 +447,8 @@ pub struct ServerConfig {
     pub(crate) config: Arc<rustls::ServerConfig>,
     identity: Arc<Rotation>,
     resumption: Resumption,
-    pub(crate) entropy: Arc<Source>,
-    pub(crate) if_classical: Option<ClassicalSelection>,
+    pub(crate) entropy: Arc<Randomness>,
+    pub(crate) report: Report,
     /// What each connection charges for rustls.
     pub(crate) cost: Cost,
     pub(crate) own: Arc<Owns>,
@@ -450,7 +470,7 @@ impl ServerConfig {
     /// Makes a server configuration with the selected key-exchange profile for TLS and QUIC.
     /// The identity, certificate checks, and configuration errors follow [`Self::new`].
     pub fn with_key_exchange(options: ServerOptions<'_>, profile: KeyExchangeProfile) -> Result<Self, Error> {
-        let entropy = Source::new(options.entropy);
+        let entropy = Randomness::new(options.entropy);
         let hints = Own::new(options.client_roots.unwrap_or_default());
         let own = Own::new(&options.identity.chain).plus(hints);
         let session_storage: Arc<dyn StoresServerSessions> = match options.resumption {
@@ -490,7 +510,10 @@ impl ServerConfig {
             identity,
             resumption: options.resumption,
             entropy: Arc::new(entropy),
-            if_classical: profile.if_classical(ClassicalSelection::NoHybridOffer),
+            report: Report {
+                if_classical: profile.if_classical(ClassicalSelection::NoHybridOffer),
+                anchors: None,
+            },
             cost: Cost::server(options.client_roots),
             own: Arc::new(Owns::new(own)),
             hints,
@@ -562,7 +585,11 @@ fn chain(chain: Vec<CertificateDer<'static>>) -> Result<Arc<Chain<'static>>, Err
 }
 
 /// The credential of a server identity, after a check that the key matches the certificate.
-fn credential(identity: Identity, provider: &CryptoProvider, entropy: &Source) -> Result<Arc<SingleCredential>, Error> {
+fn credential(
+    identity: Identity,
+    provider: &CryptoProvider,
+    entropy: &Randomness,
+) -> Result<Arc<SingleCredential>, Error> {
     let chain = chain(identity.chain)?;
     scoped(entropy.stream(KEY).as_ref(), || {
         Credentials::from_der(chain, identity.key, provider)
@@ -680,13 +707,35 @@ pub struct Negotiated<'a> {
     pub peer: Option<Peer<'a>>,
 }
 
-/// How the peer of a connection authenticated: the certificate that the trust roots verified.
+/// How the peer of a connection authenticated: the certificate that the trust anchors verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer<'a> {
     /// The DER of the end-entity certificate of the peer.
     pub certificate: &'a [u8],
     /// The key algorithm of the certificate, which signed the handshake.
     pub authentication: Authentication,
+    /// The trust profile that verified the chain of the certificate.
+    pub trust: Verifier<'a>,
+}
+
+/// The trust profile that verified a chain. rscrypto verified each signature of the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verifier<'a> {
+    /// The roots of the configuration: [`Trust::Roots`] of a client, or the client roots of a
+    /// server.
+    Roots,
+    /// The anchors of the operating system, from this source: [`Trust::System`]. The policy that
+    /// a platform applies only in its own verifier does not apply, for example certificate
+    /// transparency and a distrust after a date.
+    System(&'a Source),
+}
+
+/// What a configuration adds to the facts of each of its handshakes.
+#[derive(Clone, Debug)]
+pub(crate) struct Report {
+    pub(crate) if_classical: Option<ClassicalSelection>,
+    /// The source of the anchors of the system, or `None` for the roots of the configuration.
+    anchors: Option<Arc<Source>>,
 }
 
 impl Peer<'_> {
@@ -1159,6 +1208,7 @@ pub(crate) struct Facts {
     protocol: Option<Protocol>,
     handshake: Handshake,
     peer: Option<Evidence>,
+    anchors: Option<Arc<Source>>,
 }
 
 /// The authentication of the peer, which the connection keeps: a copy of its end-entity
@@ -1179,13 +1229,14 @@ impl Facts {
             peer: self.peer.as_ref().map(|evidence| Peer {
                 certificate: &evidence.certificate,
                 authentication: evidence.authentication,
+                trust: self.anchors.as_deref().map_or(Verifier::Roots, Verifier::System),
             }),
         }
     }
 
     /// The facts of a completed handshake, or `None` when rustls lacks one of them. Refuses with
     /// [`Kind::Overload`] when the memory for the certificate of the peer is not available.
-    pub(crate) fn of(common: &CommonState, if_classical: Option<ClassicalSelection>) -> Result<Option<Self>, Error> {
+    pub(crate) fn of(common: &CommonState, report: &Report) -> Result<Option<Self>, Error> {
         let peer = match common.peer_identity().map(|identity| identity.identity()) {
             Some(Chain::X509(chain)) => {
                 let der = chain.end_entity.as_ref();
@@ -1217,7 +1268,7 @@ impl Facts {
             None => None,
         };
         let group = Group(u16::from(group.name()));
-        let classical_selection = match (group, if_classical) {
+        let classical_selection = match (group, report.if_classical) {
             (Group::X25519, Some(reason)) => Some(reason),
             (Group::SECP256R1, Some(reason)) if reason != ClassicalSelection::ExplicitProfile => Some(reason),
             (Group::X25519_MLKEM768, policy) if policy != Some(ClassicalSelection::ExplicitProfile) => None,
@@ -1240,6 +1291,7 @@ impl Facts {
                 _ => return Err(Error::new(Kind::Unsupported, "unknown TLS handshake kind")),
             },
             peer,
+            anchors: report.anchors.clone(),
         }))
     }
 }
@@ -1491,7 +1543,7 @@ pub struct Tls<E> {
     phase: Phase,
     /// What the handshake negotiated, after it completed.
     facts: Option<Facts>,
-    if_classical: Option<ClassicalSelection>,
+    report: Report,
     /// The stream of each draw of the connection, or `None` for the system.
     stream: Option<replay::Stream>,
     /// The charge of the memory of rustls.
@@ -1601,7 +1653,7 @@ impl<E: Engine> Tls<E> {
         held.after(0, &own);
         let session = session.map_err(|error| refused(&error))?;
         Ok(Self::new(
-            (Session::Client(session), stream, config.if_classical),
+            (Session::Client(session), stream, config.report.clone()),
             (held, config.cost, Arc::clone(&config.own), config.store.clone()),
             (written, sent),
             engine,
@@ -1636,7 +1688,7 @@ impl<E: Engine> Tls<E> {
         held.after(0, &own);
         let session = session.map_err(|error| refused(&error))?;
         Ok(Self::new(
-            (Session::Server(session), stream, config.if_classical),
+            (Session::Server(session), stream, config.report.clone()),
             (held, config.cost, Arc::clone(&config.own), None),
             (written, sent),
             engine,
@@ -1647,7 +1699,7 @@ impl<E: Engine> Tls<E> {
     }
 
     fn new(
-        (session, stream, if_classical): (Session, Option<replay::Stream>, Option<ClassicalSelection>),
+        (session, stream, report): (Session, Option<replay::Stream>, Report),
         (held, cost, own, tickets): (Held, Cost, Arc<Owns>, Option<Arc<ClientStore>>),
         (written, sent): (Bytes, Sent),
         engine: E,
@@ -1661,7 +1713,7 @@ impl<E: Engine> Tls<E> {
             outbound,
             phase: Phase::Handshake(session),
             facts: None,
-            if_classical,
+            report,
             stream,
             held,
             cost,
@@ -2028,7 +2080,7 @@ impl<E: Engine> Tls<E> {
         let Phase::Handshake(session) = core::mem::replace(&mut self.phase, Phase::Failed) else {
             return Ok(());
         };
-        self.facts = Facts::of(session.common(), self.if_classical)?;
+        self.facts = Facts::of(session.common(), &self.report)?;
         let (kernel, secrets, exporter) = Kernel::new(session)?;
         let kept = match kernel {
             Kernel::Client(_) => peer,

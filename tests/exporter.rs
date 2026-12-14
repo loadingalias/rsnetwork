@@ -27,7 +27,7 @@ use rsnetwork::host::Io as _;
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Closure, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX,
     Entropy, ExportError, Handshake, Identity, Limits, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
-    ServerOptions, Stream, StreamLimits,
+    ServerOptions, Stream, StreamLimits, Trust,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
@@ -65,7 +65,7 @@ type Proof = [u8; 32];
 fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
     let roots = [CertificateDer::from(CA.to_vec())];
     let client = ClientConfig::new(ClientOptions {
-        roots: &roots,
+        trust: Trust::Roots(&roots),
         identity: None,
         protocols: &[b"example"],
         resumption,

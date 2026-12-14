@@ -23,7 +23,7 @@ use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, RED
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions,
+    ServerOptions, Trust,
 };
 
 use crate::support::{At, CA, SERVER, budget};
@@ -69,7 +69,7 @@ pub(crate) fn configs() -> (ClientConfig, ServerConfig) {
 
 pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerConfig) {
     let client = ClientConfig::new(ClientOptions {
-        roots: &[CertificateDer::from(root.to_vec())],
+        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[ALPN],
         resumption: Resumption::Off,

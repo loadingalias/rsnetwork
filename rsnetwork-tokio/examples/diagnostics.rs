@@ -34,7 +34,7 @@ mod run {
     use rsnetwork::server::Response;
     use rsnetwork::tls::{
         self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-        Resumption, ServerConfig, ServerOptions, StreamLimits,
+        Resumption, ServerConfig, ServerOptions, StreamLimits, Trust,
     };
     use rsnetwork::value::{Authority, Method, Status, Target};
     use rsnetwork_tokio::quic::{Endpoint, Settings};
@@ -267,7 +267,7 @@ mod run {
 
     fn client_config(protocol: &[u8], diagnostics: Sinks) -> Result<ClientConfig> {
         Ok(ClientConfig::new(ClientOptions {
-            roots: &[CertificateDer::from(CA)],
+            trust: Trust::Roots(&[CertificateDer::from(CA)]),
             identity: None,
             protocols: &[protocol],
             resumption: Resumption::Off,

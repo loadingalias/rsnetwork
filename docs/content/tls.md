@@ -16,8 +16,9 @@ release of rustls, until rustls 0.24.0 is released.
   it then has no TLS and no dependency other than `rstypes`.
 - For a server: its certificate chain, end-entity certificate first, and the private key of that
   certificate.
-- For a client: the root certificates that it trusts. The client trusts only these roots. This
-  release does not read the trust anchors of the operating system.
+- For a client: the anchors that it trusts. Read the anchors of the operating system with
+  `Anchors::system()` (see [Trust the anchors of the system](#trust-the-anchors-of-the-system)), or
+  give your own root certificates.
 - A wall clock for the validity of certificates. `DefaultTimeProvider` reads the clock of the
   system. A test can give its own `TimeProvider`.
 
@@ -37,10 +38,84 @@ fn identity(chain_pem: &[u8], key_pem: &[u8]) -> Result<(Vec<CertificateDer<'sta
 `CertificateDer::pem_file_iter` and `PrivateKeyDer::from_pem_file` read a file.
 
 To check certificate revocation, use `ClientConfig::with_crls(options, profile, crls)`.
-Supply the trusted roots in `options` and the signed DER lists from their issuers in `crls`.
+Supply the trust anchors in `options` and the signed DER lists from their issuers in `crls`.
 The client prepares the lists once. TLS and QUIC connections that share the configuration use the same verifier.
 A malformed list refuses configuration. A revoked certificate stops the handshake with a trust error.
 Use `ClientConfig::new` when the application supplies no lists.
+
+## Trust the anchors of the system
+
+`Anchors::system()` reads the trust anchors of the operating system as data. Give them to the
+client with `Trust::System`. rscrypto then verifies each chain to one of them, for TLS and QUIC.
+Verification makes no network request.
+
+```rust
+use std::sync::Arc;
+
+use rsnetwork::capacity::Budget;
+use rsnetwork::drive::Error;
+use rsnetwork::tls::{Anchors, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Resumption, Trust};
+
+fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
+    let anchors = Anchors::system()?;
+    ClientConfig::new(ClientOptions {
+        trust: Trust::System(&anchors),
+        identity: None,
+        protocols: &[b"h2", b"http/1.1"],
+        resumption: Resumption::Off,
+        budget,
+        clock: Arc::new(DefaultTimeProvider),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
+}
+```
+
+`Anchors::system()` reads these sources:
+
+1. With `SSL_CERT_FILE` or `SSL_CERT_DIR` set, it reads only what they name, on each target, as
+   OpenSSL does. A directory of `SSL_CERT_DIR` gives only its files with hashed names, for example
+   `062cdee6.0`.
+2. On Linux, it reads the first bundle file of the distribution that exists:
+   `/etc/ssl/certs/ca-certificates.crt` (Debian, Ubuntu, Gentoo, Arch),
+   `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL 6), `/etc/ssl/ca-bundle.pem` (openSUSE),
+   `/etc/pki/tls/cacert.pem` (OpenELEC), `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`
+   (CentOS, RHEL 7), or `/etc/ssl/cert.pem` (Alpine).
+3. On another target, it refuses with `Kind::Unsupported`. This release reads the anchors of
+   Linux only. Give your own roots with `Trust::Roots`, or set `SSL_CERT_FILE`.
+
+`Trust::Roots(&roots)` trusts only `roots`. They replace the anchors of the system: a chain to a
+system root then refuses.
+
+Know these limits of the anchors of the system:
+
+- A root that the administrator distrusts is not in the bundle: the tools of the distribution,
+  `update-ca-certificates` on Debian and `update-ca-trust` on Fedora, remove it.
+- The policy that a platform applies only in its own verifier does not apply. Examples are
+  certificate transparency and a distrust after a date.
+- Revocation uses only the lists that you give `ClientConfig::with_crls`.
+- A read takes at most `ANCHOR_BYTES_MAX` (4 MiB) from its files, and at most
+  `DIRECTORY_ENTRIES_MAX` (4,096) entries from each directory.
+
+`Anchors::source()` gives `Source::Bundle(path)` or `Source::Environment { file, directories }`.
+`Anchors::count()` gives the number of anchors, and `Anchors::ignored()` the number of
+certificates of the source that cannot be an anchor. Each connection also reports the source in
+[`Peer::trust`](#negotiated-facts).
+
+The anchors do not change after the read. To take a change of the system, call `Anchors::system()`
+again, make a new `ClientConfig`, and [retire the connections of the old
+one](pool.md#change-the-trust-roots-the-client-identity-or-the-profile).
+
+| Cause | `Kind` | Reason |
+| --- | --- | --- |
+| The target has no reader of its anchors, and no variable is set | `Unsupported` | `` this target has no reader of its trust anchors: give the roots to trust, or set `SSL_CERT_FILE` `` |
+| No bundle file of the list exists | `Unsupported` | `` the system has no trust bundle: give the roots to trust, or set `SSL_CERT_FILE` `` |
+| A file or a directory that a variable names cannot be read | `Misuse` | `` a trust file or directory of `SSL_CERT_FILE` or `SSL_CERT_DIR` cannot be read `` |
+| A bundle is not valid PEM | `Misuse` | `a trust bundle of the system is not valid PEM` |
+| The sources hold no anchor | `Misuse` | `the trust bundles of the system hold no anchor` |
+| The files hold more than `ANCHOR_BYTES_MAX` bytes | `Overload` | `` the trust bundles of the system hold more than `ANCHOR_BYTES_MAX` bytes `` |
+| A directory holds more than `DIRECTORY_ENTRIES_MAX` entries | `Overload` | `` a directory of `SSL_CERT_DIR` holds more than `DIRECTORY_ENTRIES_MAX` entries `` |
+| The memory for the files is not available | `Overload` | `the memory for the trust bundles is not available` |
 
 ## Configure each end
 
@@ -50,7 +125,7 @@ and rustls 0.24 has no default provider of the process.
 
 | `ClientOptions` field | Meaning |
 | --- | --- |
-| `roots` | The roots that the chain of the server must reach. At least one |
+| `trust` | `Trust::System(&anchors)`: the anchors of the system. `Trust::Roots(&roots)`: only these roots, at least one |
 | `identity` | The certificate chain and key of the client, for a server that asks for one (mTLS), or `None` |
 | `protocols` | The ALPN names to offer, the most preferred first. Empty offers none |
 | `resumption` | `Resumption::Off`, or `Resumption::Process(n)` (see [Resumption](#resumption)) |
@@ -71,7 +146,7 @@ and rustls 0.24 has no default provider of the process.
 | `diagnostics` | The key log, the capture, and the qlog of each connection. `Sinks::default()` has none |
 
 `ClientConfig::new` and `ServerConfig::new` refuse with `Kind::Misuse` when a configuration
-cannot work: no root, a certificate that does not parse, a key that does not match its
+cannot work: `Trust::Roots` with no root, a certificate that does not parse, a key that does not match its
 certificate, or an ALPN name that is empty or longer than 255 bytes. With
 `Resumption::Process(n)`, they charge the `n` places of the session store to `budget` first, and
 refuse with `Kind::Overload` when it cannot pay.
@@ -279,7 +354,7 @@ pool has each slot back, and the budget has each other byte back.
 | `classical_selection` | [Why this end negotiated a classical group](pq-profiles.md#read-the-result), or `None` for hybrid key exchange |
 | `protocol` | The ALPN name that the server selected, or `None` |
 | `handshake` | Without a HelloRetryRequest, `Handshake::Full` or `Handshake::Resumed`. With one, `Handshake::Retried` or `Handshake::ResumedWithRetry`. |
-| `peer` | `Some(Peer { certificate, authentication })`: the DER of the end-entity certificate of the peer that your roots verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `None` for a client with no certificate |
+| `peer` | `Some(Peer { certificate, authentication, trust })`: the DER of the end-entity certificate of the peer that your anchors verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `trust` is `Verifier::System(source)` for the anchors of the system, and `Verifier::Roots` for the roots of the configuration. `None` for a client with no certificate |
 
 ECDSA, Ed25519, and RSA are classical signatures. ML-DSA (FIPS 204, with the identifiers of RFC
 9881) is a post-quantum signature. Post-quantum key exchange and post-quantum authentication are
@@ -359,7 +434,7 @@ layer. Send the rest of the output before the release.
 | --- | --- | --- |
 | The certificate of the peer expired | `Trust` | `the peer certificate expired` |
 | The certificate is not valid for the name of the server | `Trust` | `the peer certificate is not valid for its name` |
-| The chain reaches no root of the configuration | `Trust` | `the peer certificate chain reaches no trusted root` |
+| The chain reaches no anchor of the configuration | `Trust` | `the peer certificate chain reaches no trusted root` |
 | A server that asks for a client certificate got none | `Trust` | `the peer showed no certificate` |
 | The peer refused the certificate of this end | `Trust` | `the peer refused the certificate of this end` |
 | The peer and this end have no group, suite, or ALPN name in common | `Unsupported` | `the peer has no TLS parameters in common with this end`, or `the peer found no TLS parameters in common` |
