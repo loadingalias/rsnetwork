@@ -25,8 +25,12 @@
 #    than 99% of its offered rate or a response fails. The saturation is the highest achieved rate.
 # 2. Five windows at 70% of the saturation with X25519, with 15 and then with 60 connections.
 # 3. One window at that rate with X25519MLKEM768 and 15 connections.
-# 4. One window at the saturation with 60 connections: its server CPUs show the CPUs that stay idle.
-# 5. For an rsnetwork server, an inclusive profile at 70% with 15 connections: `perf record` of
+# 4. One window at that rate with X25519 and 15 connections that counts the events of the server
+#    with `perf stat` over its CPU interval: the send and receive system calls, the calls of
+#    `io_uring_enter` and the requests that they submit, the futex calls, and the context switches
+#    (N235). It prints each count for each response.
+# 5. One window at the saturation with 60 connections: its server CPUs show the CPUs that stay idle.
+# 6. For an rsnetwork server, an inclusive profile at 70% with 15 connections: `perf record` of
 #    20 s with call graphs, and the functions above 3% with their children, with no inlined frame
 #    and no frame of the runtime that only wraps the next one.
 #
@@ -34,14 +38,19 @@
 # p99.9 of Nighthawk, its overflows, the requests that its sequencer blocked, the CPUs that the
 # server process used, and the CPU use of the generator host. The two CPU counts cover about 10 s
 # of steady load, after 8 s of warm-up. The server count divides by the uptime of its host over the
-# same interval. A window that gives no result prints `FAILED`, the error of Nighthawk, whether
-# the server runs, and the end of the server log, and the probe goes on.
+# same interval. A window with a failed response or an overflow also prints `COUNTERS`, each
+# counter of Nighthawk, then the increments of the TCP counters of the server host in the window,
+# and the last errors of the server. A window that gives no result prints `FAILED`, the error of
+# Nighthawk, whether the server runs, and the end of the server log, and the probe goes on.
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-x64}"
 port=8443
 servers="${PROBE_SERVERS:-tokio rsasync hyper}"
-rates="${PROBE_RATES:-20000 40000 60000 80000 100000 130000 160000 200000 240000 280000}"
+rates="${PROBE_RATES:-20000 40000 60000 80000 100000 130000 160000 200000 240000 280000 320000 360000}"
+# The events of the counted window of N235: the sends and the receives of each I/O path, the
+# submissions of io_uring, the futex calls of the locks, and the context switches.
+events=syscalls:sys_enter_sendto,syscalls:sys_enter_sendmsg,syscalls:sys_enter_writev,syscalls:sys_enter_write,syscalls:sys_enter_recvfrom,syscalls:sys_enter_read,syscalls:sys_enter_io_uring_enter,io_uring:io_uring_submit_req,syscalls:sys_enter_futex,context-switches
 image=envoyproxy/nighthawk-dev@sha256:49354226f58b00d5a4c7b3fe8eef63dc9f725fa48ce3686b31043f88f0802dad
 
 hosts="$(~/dev-machines/dev-machine nodes rsnetwork "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
@@ -73,11 +82,13 @@ on "$server" "command -v perf > /dev/null || (sudo apt-get -qq update && sudo DE
 on "$server" 'cd ~/rsnetwork && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
 on "$server" 'cd ~/rsnetwork/benches/rivals/hyper && cargo build --quiet --release --locked'
 ticks="$(on "$server" 'getconf CLK_TCK')"
+# Each event of the counted window must exist on the server host.
+on "$server" "sudo perf stat -x, -e $events -- true 2>&1 >/dev/null | cut -d, -f1,3"
 
 # Reads the JSON of Nighthawk on its input, and prints the line of a window.
 parse='
 import json, sys
-rate, group, ticks, s0, s1, g0, g1, code, connections = sys.argv[1:10]
+rate, group, ticks, s0, s1, g0, g1, code, connections, counts = sys.argv[1:11]
 (t0, u0), (t1, u1) = (map(float, s.split()) for s in (s0, s1))
 d = json.load(sys.stdin)
 g = next(r for r in d["results"] if r["name"] == "global")
@@ -98,21 +109,39 @@ total = sum(y - x for x, y in zip(a, b))
 generator = (total - (b[3] - a[3]) - (b[4] - a[4])) / total
 verdict = "ok" if achieved >= 0.99 * int(rate) and failed == 0 and code == "0" else "short"
 print("WINDOW connections=%s group=%s handshake=%s offered=%s achieved=%.0f p50=%.3fms p99=%.3fms p999=%.3fms overflow=%d blocked=%d failed=%d server_cpus=%.2f generator_busy=%.0f%% %s" % (connections, group, curves, rate, achieved, at(0.5), at(0.99), at(0.999), overflow, blocked, failed, server, generator * 100, verdict))
+if failed or overflow:
+    print("COUNTERS " + " ".join("%s=%d" % item for item in sorted(counters.items())))
+if counts:
+    # perf stat -x, lines: value,unit,event,... over the same interval as the server CPUs.
+    responses = achieved * (u1 - u0)
+    each = []
+    for line in counts.splitlines():
+        fields = line.split(",")
+        if len(fields) > 2 and fields[0].replace(".", "").isdigit():
+            each.append("%s=%.3f" % (fields[2].split(":")[-1], float(fields[0]) / responses))
+    print("COUNTS for each response: " + " ".join(each))
 '
 
 # Runs one window at the total offered rate `$1` with the group `$2` and `$3` connections, and
 # prints its line, which ends with `ok` when it achieved 99% of the offered rate with no failed
 # response.
 window() {
-	local rate=$1 group=$2 connections=$3
+	local rate=$1 group=$2 connections=$3 counted=${4:-}
 	on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $connections --rps $((rate / connections)) --duration 30 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-$group.json)\" --output-format json https://$address:$port/1k > /tmp/nh.json 2> /tmp/nh.err; echo \$? > /tmp/nh.exit" &
 	local load=$!
+	# The increments of the TCP counters of the server start here.
+	on "$server" 'nstat -n || true'
 	sleep 8
 	local s0 g0 s1 g1
 	# The ticks of the server and the uptime of its host, read together.
 	s0="$(on "$server" "echo \$(awk '{ print \$14 + \$15 }' /proc/$pid/stat) \$(cut -d' ' -f1 /proc/uptime)")"
 	g0="$(on "$client" "head -1 /proc/stat")"
-	sleep 10
+	local counts=""
+	if [ -n "$counted" ]; then
+		counts="$(on "$server" "sudo perf stat -x, -e $events -p $pid -- sleep 10 2>&1 >/dev/null")"
+	else
+		sleep 10
+	fi
 	s1="$(on "$server" "echo \$(awk '{ print \$14 + \$15 }' /proc/$pid/stat) \$(cut -d' ' -f1 /proc/uptime)")"
 	g1="$(on "$client" "head -1 /proc/stat")"
 	wait "$load"
@@ -122,8 +151,14 @@ window() {
 		on "$server" "kill -0 $pid && echo 'the server runs' || echo 'the server ended'; tail -5 /tmp/probe-$name.log"
 		return
 	fi
-	on "$client" 'cat /tmp/nh.json' |
-		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$(on "$client" 'cat /tmp/nh.exit')" "$connections"
+	local line
+	line="$(on "$client" 'cat /tmp/nh.json' |
+		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$(on "$client" 'cat /tmp/nh.exit')" "$connections" "$counts")"
+	echo "$line"
+	if [[ "$line" == *COUNTERS* ]]; then
+		# The TCP counters of the server host since the start of the window, and the errors of the server.
+		on "$server" "nstat | grep -E 'Tcp(Ext)?(ListenOverflows|ListenDrops|AttemptFails|EstabResets|TCPAbortOn[A-Za-z]+|TCPBacklogDrop|TCPMemoryPressures)' || true; grep ERROR /tmp/probe-$name.log | tail -5"
+	fi
 }
 
 for name in $servers; do
@@ -156,9 +191,11 @@ for name in $servers; do
 
 	echo "== $name at 70% of the saturation: $rate"
 	for connections in 15 60; do
-		for run in 1 2 3 4 5; do window "$rate" X25519 "$connections"; done
+		for _ in 1 2 3 4 5; do window "$rate" X25519 "$connections"; done
 	done
 	window "$rate" X25519MLKEM768 15
+	echo "== $name counts at $rate"
+	window "$rate" X25519 15 counted
 	echo "== $name at the saturation with 60 connections"
 	window "$((saturation - saturation % 60))" X25519 60
 
