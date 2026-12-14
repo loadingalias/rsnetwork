@@ -27,13 +27,15 @@
 # 3. One window at that rate with X25519MLKEM768 and 15 connections.
 # 4. One window at the saturation with 60 connections: its server CPUs show the CPUs that stay idle.
 # 5. For an rsnetwork server, an inclusive profile at 70% with 15 connections: `perf record` of
-#    20 s with call graphs, and the functions above 5%, with their children.
+#    20 s with call graphs, and the functions above 3% with their children, with no inlined frame
+#    and no frame of the runtime that only wraps the next one.
 #
 # Each window is 30 s. It prints one line: the offered and the achieved rate, p50, p99, and
 # p99.9 of Nighthawk, its overflows, the requests that its sequencer blocked, the CPUs that the
 # server process used, and the CPU use of the generator host. The two CPU counts cover about 10 s
 # of steady load, after 8 s of warm-up. The server count divides by the uptime of its host over the
-# same interval.
+# same interval. A window that gives no result prints `FAILED`, the error of Nighthawk, whether
+# the server runs, and the end of the server log, and the probe goes on.
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-x64}"
@@ -114,6 +116,12 @@ window() {
 	s1="$(on "$server" "echo \$(awk '{ print \$14 + \$15 }' /proc/$pid/stat) \$(cut -d' ' -f1 /proc/uptime)")"
 	g1="$(on "$client" "head -1 /proc/stat")"
 	wait "$load"
+	if ! on "$client" 'test -s /tmp/nh.json'; then
+		echo "FAILED connections=$connections group=$group offered=$rate exit=$(on "$client" 'cat /tmp/nh.exit') short"
+		on "$client" 'tail -3 /tmp/nh.err'
+		on "$server" "kill -0 $pid && echo 'the server runs' || echo 'the server ended'; tail -5 /tmp/probe-$name.log"
+		return
+	fi
 	on "$client" 'cat /tmp/nh.json' |
 		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$(on "$client" 'cat /tmp/nh.exit')" "$connections"
 }
@@ -159,7 +167,7 @@ for name in $servers; do
 		on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency 15 --rps $((rate / 15)) --duration 35 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-X25519.json)\" --output-format json https://$address:$port/1k > /dev/null 2>&1" &
 		load=$!
 		sleep 8
-		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 5 -g none 2> /dev/null | grep -E '^ +[0-9]' | head -60 | cut -c1-220"
+		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 3 -g none 2> /dev/null | grep -E '^ +[0-9]' | grep -v -E '\(inlined\)|0x0000|catch_unwind|poll_future|poll_inner|thread_start|__rust_begin|Harness<|Core<|Box<dyn|with_budget|enter_runtime|blocking::|Scoped<' | head -80 | cut -c1-220"
 		wait "$load"
 	fi
 	on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
