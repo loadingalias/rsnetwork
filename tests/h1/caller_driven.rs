@@ -128,7 +128,7 @@ impl<C: Io> Link<C> {
 }
 
 fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
-    let config = Arc::new(cases::server_config(directory)?);
+    let config = Arc::new(cases::server_config(directory, &[b"http/1.1"])?);
     let listener = TcpListener::bind(address)?;
     cases::line(&format!("LISTEN {}", listener.local_addr()?));
     let live = Arc::new(AtomicUsize::new(0));

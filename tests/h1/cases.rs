@@ -138,14 +138,14 @@ pub(crate) fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 30).expect("not zero"))
 }
 
-pub(crate) fn server_config(directory: &Path) -> Result<ServerConfig> {
+pub(crate) fn server_config(directory: &Path, protocols: &[&[u8]]) -> Result<ServerConfig> {
     Ok(ServerConfig::new(ServerOptions {
         identity: Identity {
             chain: vec![CertificateDer::from(std::fs::read(directory.join("server.der"))?)],
             key: PrivateKeyDer::try_from(std::fs::read(directory.join("server.key.der"))?)?,
         },
         client_roots: None,
-        protocols: &[b"http/1.1"],
+        protocols,
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
@@ -240,6 +240,14 @@ pub(crate) async fn route<E: Exchange>(mut exchange: E) -> core::result::Result<
             discard(&mut exchange).await?;
             exchange.respond(&ok(Some(16))).await?;
             exchange.write(&Lease::from(&b"rsnetwork http/1"[..])).await?;
+            exchange.finish().await
+        }
+        // The small response of the probes (N211, N234): 1024 bytes of one static region.
+        b"/1k" => {
+            static KIB: [u8; 1024] = [b'k'; 1024];
+            discard(&mut exchange).await?;
+            exchange.respond(&ok(Some(1024))).await?;
+            exchange.write(&Lease::from(&KIB[..])).await?;
             exchange.finish().await
         }
         _ => {

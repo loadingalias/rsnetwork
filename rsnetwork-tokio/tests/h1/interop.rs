@@ -48,7 +48,7 @@ async fn start() -> Result<()> {
 }
 
 async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
-    let config = cases::server_config(directory)?;
+    let config = cases::server_config(directory, &[b"http/1.1"])?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     cases::line(&format!("LISTEN {}", listener.local_addr()?));
     let make = move || {

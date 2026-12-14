@@ -1,25 +1,33 @@
 #!/usr/bin/env bash
-# The early probe of N211: HTTPS HTTP/2 responses of 1 KiB on the Tokio binding, on a pair of
-# hosts. Node 1 runs the interop endpoint (`h2_interop server`, route `/1k`) on each of its CPUs,
-# built with frame pointers and line tables for the profile. Node 2 runs Nighthawk, the load
-# generator of Envoy, at the digest below: open loop at a fixed rate, with 15 event loops and one
-# connection of 100 streams for each, TLS 1.3 to `server.test` with ALPN `h2`. The traffic uses
-# the private addresses of the pair. The security group of the pair must let node 2 reach TCP
-# port 8443 of node 1.
+# The HTTP/2 probes of N211 and N234: HTTPS HTTP/2 responses of 1 KiB, on a pair of hosts. Node 1
+# runs each server of PROBE_SERVERS in turn, on CPUs 0 and 1 (`taskset`), with one worker for each:
+#
+# - `tokio`: the interop endpoint on the Tokio binding (`h2_interop server`, route `/1k`).
+# - `rsasync`: the interop endpoint on the local workers of the rsasync binding, one listener on
+#   each worker (`ALPN=h2 WORKERS=2 h1_interop_rsasync server local`, route `/1k`).
+# - `hyper`: hyper with h2 and tokio-rustls in its fastest configuration (`benches/rivals/hyper`).
+#
+# The rsnetwork servers build with frame pointers and line tables for the profile. Node 2 runs
+# Nighthawk, the load generator of Envoy, at the digest below: open loop at a fixed rate, one
+# connection of at most 100 streams for each of its event loops, TLS 1.3 to `server.test` with ALPN
+# `h2`. The traffic uses the private addresses of the pair. The security group of the pair must let
+# node 2 reach TCP port 8443 of node 1.
 #
 # Run it from the checkout as the local recipe of an ephemeral pair target:
 #
-#   DEV_MACHINE_AWS_PLACEMENT_GROUP=dev-machines-pair \
+#   DEV_MACHINE_AWS_PLACEMENT_GROUP=dev-machines-Placement-0IP54JA2PNQH DEV_MACHINE_MAX_LEASE_MINUTES=150 \
 #     ~/dev-machines/dev-machine run rsnetwork aws-pair-x64 --ephemeral --execute --local \
 #     bash rsnetwork-tokio/tests/h2/probe.sh
 #
-# The steps:
+# The steps for each server:
 #
-# 1. Each offered rate of PROBE_RATES with X25519, until a window achieves less than 99% of its
-#    offered rate or a response fails. The saturation is the highest achieved rate.
-# 2. Five windows at 70% of the saturation, with X25519.
-# 3. One window at that rate with X25519MLKEM768.
-# 4. A profile of the server at that rate: `perf record` of 20 s, and the functions above 2%.
+# 1. Each offered rate of PROBE_RATES with X25519 and 15 connections, until a window achieves less
+#    than 99% of its offered rate or a response fails. The saturation is the highest achieved rate.
+# 2. Five windows at 70% of the saturation with X25519, with 15 and then with 60 connections.
+# 3. One window at that rate with X25519MLKEM768 and 15 connections.
+# 4. One window at the saturation with 60 connections: its server CPUs show the CPUs that stay idle.
+# 5. For an rsnetwork server, an inclusive profile at 70% with 15 connections: `perf record` of
+#    20 s with call graphs, and the functions above 5%, with their children.
 #
 # Each window is 30 s. It prints one line: the offered and the achieved rate, p50, p99, and
 # p99.9 of Nighthawk, its overflows, the requests that its sequencer blocked, the CPUs that the
@@ -29,8 +37,8 @@ set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-x64}"
 port=8443
-workers=15
-rates="${PROBE_RATES:-50000 100000 200000 300000 400000 500000 600000 800000}"
+servers="${PROBE_SERVERS:-tokio rsasync hyper}"
+rates="${PROBE_RATES:-20000 40000 60000 80000 100000 130000 160000 200000 240000 280000}"
 image=envoyproxy/nighthawk-dev@sha256:49354226f58b00d5a4c7b3fe8eef63dc9f725fa48ce3686b31043f88f0802dad
 
 hosts="$(~/dev-machines/dev-machine nodes rsnetwork "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
@@ -40,12 +48,15 @@ client="$(sed -n 2p <<<"$hosts")"
 # Runs the command `$2` on host `$1`. A command over SSH has no login shell, so it gets the path of
 # the toolchain here.
 on() {
+	# The command expands here, on purpose: it carries the values of this script.
+	# shellcheck disable=SC2029
 	~/dev-machines/ssh-bin/ssh "ubuntu@$1" "PATH=\$HOME/.cargo/bin:\$PATH; $2"
 }
 
 echo "== hosts"
 echo "revision: $(git rev-parse HEAD)$(git diff --quiet HEAD || echo ' (with local changes)')"
 for host in "$server" "$client"; do on "$host" 'uname -rv; nproc; lscpu | grep -m1 "Model name"'; done
+on "$server" 'lscpu -e=CPU,CORE,SOCKET | head -3'
 address="$(on "$server" "ip -4 -o addr show scope global | awk '!/tailscale/ { split(\$4, a, \"/\"); print a[1]; exit }'")"
 echo "server address: $address"
 
@@ -56,15 +67,14 @@ for group in X25519 X25519MLKEM768; do
 	on "$client" "cat > /tmp/tls-$group.json" <<<"$tls"
 done
 on "$server" "command -v perf > /dev/null || (sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-tools-\$(uname -r) linux-tools-common > /dev/null); perf --version"
-on "$server" 'cd ~/rsnetwork && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop'
-on "$server" "cd ~/rsnetwork && (setsid nohup ./target/release/examples/h2_interop server 0.0.0.0:$port tests/tls > /tmp/probe-server.log 2>&1 &); sleep 1; cat /tmp/probe-server.log"
-pid="$(on "$server" 'pgrep -x h2_interop')"
+on "$server" 'cd ~/rsnetwork && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
+on "$server" 'cd ~/rsnetwork/benches/rivals/hyper && cargo build --quiet --release --locked'
 ticks="$(on "$server" 'getconf CLK_TCK')"
 
 # Reads the JSON of Nighthawk on its input, and prints the line of a window.
 parse='
 import json, sys
-rate, group, ticks, s0, s1, g0, g1, code = sys.argv[1:9]
+rate, group, ticks, s0, s1, g0, g1, code, connections = sys.argv[1:10]
 d = json.load(sys.stdin)
 g = next(r for r in d["results"] if r["name"] == "global")
 counters = {c["name"]: int(c["value"]) for c in g["counters"]}
@@ -83,14 +93,15 @@ a, b = ([int(x) for x in line.split()[1:]] for line in (g0, g1))
 total = sum(y - x for x, y in zip(a, b))
 generator = (total - (b[3] - a[3]) - (b[4] - a[4])) / total
 verdict = "ok" if achieved >= 0.99 * int(rate) and failed == 0 and code == "0" else "short"
-print("WINDOW group=%s handshake=%s offered=%s achieved=%.0f p50=%.3fms p99=%.3fms p999=%.3fms overflow=%d blocked=%d failed=%d server_cpus=%.2f generator_busy=%.0f%% %s" % (group, curves, rate, achieved, at(0.5), at(0.99), at(0.999), overflow, blocked, failed, server, generator * 100, verdict))
+print("WINDOW connections=%s group=%s handshake=%s offered=%s achieved=%.0f p50=%.3fms p99=%.3fms p999=%.3fms overflow=%d blocked=%d failed=%d server_cpus=%.2f generator_busy=%.0f%% %s" % (connections, group, curves, rate, achieved, at(0.5), at(0.99), at(0.999), overflow, blocked, failed, server, generator * 100, verdict))
 '
 
-# Runs one window at the total offered rate `$1` with the group `$2`, and prints its line, which
-# ends with `ok` when it achieved 99% of the offered rate with no failed response.
+# Runs one window at the total offered rate `$1` with the group `$2` and `$3` connections, and
+# prints its line, which ends with `ok` when it achieved 99% of the offered rate with no failed
+# response.
 window() {
-	local rate=$1 group=$2
-	on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $workers --rps $((rate / workers)) --duration 30 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-$group.json)\" --output-format json https://$address:$port/1k > /tmp/nh.json 2> /tmp/nh.err; echo \$? > /tmp/nh.exit" &
+	local rate=$1 group=$2 connections=$3
+	on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $connections --rps $((rate / connections)) --duration 30 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-$group.json)\" --output-format json https://$address:$port/1k > /tmp/nh.json 2> /tmp/nh.err; echo \$? > /tmp/nh.exit" &
 	local load=$!
 	sleep 8
 	local s0 g0 s1 g1
@@ -101,30 +112,48 @@ window() {
 	g1="$(on "$client" "head -1 /proc/stat")"
 	wait "$load"
 	on "$client" 'cat /tmp/nh.json' |
-		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$(on "$client" 'cat /tmp/nh.exit')"
+		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$(on "$client" 'cat /tmp/nh.exit')" "$connections"
 }
 
-echo "== saturation"
-saturation=0
-for rate in $rates; do
-	line="$(window "$rate" X25519)"
-	echo "$line"
-	achieved="$(sed -n 's/.* achieved=\([0-9]*\) .*/\1/p' <<<"$line")"
-	[ "${achieved:-0}" -gt "$saturation" ] && saturation=$achieved
-	[[ "$line" == *" ok" ]] || break
+for name in $servers; do
+	case "$name" in
+	tokio) command='./target/release/examples/h2_interop server' ;;
+	rsasync) command='env ALPN=h2 WORKERS=2 ./target/release/examples/h1_interop_rsasync server local' ;;
+	hyper) command='./benches/rivals/hyper/target/release/rsnetwork-rival-hyper' ;;
+	*) echo "unknown server $name" >&2; exit 1 ;;
+	esac
+	echo "== server $name"
+	pid="$(on "$server" "cd ~/rsnetwork && (setsid nohup taskset -c 0,1 $command 0.0.0.0:$port tests/tls > /tmp/probe-$name.log 2>&1 & echo \$!)")"
+	sleep 2
+	on "$server" "cat /tmp/probe-$name.log; grep Cpus_allowed_list /proc/$pid/status; ls /proc/$pid/task | wc -l"
+
+	saturation=0
+	for rate in $rates; do
+		line="$(window "$rate" X25519 15)"
+		echo "$line"
+		achieved="$(sed -n 's/.* achieved=\([0-9]*\) .*/\1/p' <<<"$line")"
+		[ "${achieved:-0}" -gt "$saturation" ] && saturation=$achieved
+		[[ "$line" == *" ok" ]] || break
+	done
+	echo "saturation $name: $saturation"
+	rate=$((saturation * 70 / 100))
+	rate=$((rate - rate % 60))
+
+	echo "== $name at 70% of the saturation: $rate"
+	for connections in 15 60; do
+		for run in 1 2 3 4 5; do window "$rate" X25519 "$connections"; done
+	done
+	window "$rate" X25519MLKEM768 15
+	echo "== $name at the saturation with 60 connections"
+	window "$((saturation - saturation % 60))" X25519 60
+
+	if [ "$name" != hyper ]; then
+		echo "== $name inclusive profile at $rate"
+		on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency 15 --rps $((rate / 15)) --duration 35 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-X25519.json)\" --output-format json https://$address:$port/1k > /dev/null 2>&1" &
+		load=$!
+		sleep 8
+		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 5 -g none 2> /dev/null | grep -E '^ +[0-9]' | head -60"
+		wait "$load"
+	fi
+	on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
 done
-echo "saturation: $saturation"
-rate=$((saturation * 70 / 100))
-rate=$((rate - rate % workers))
-
-echo "== 70% of the saturation: $rate"
-for run in 1 2 3 4 5; do window "$rate" X25519; done
-window "$rate" X25519MLKEM768
-
-echo "== profile at $rate"
-on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $workers --rps $((rate / workers)) --duration 35 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-X25519.json)\" --output-format json https://$address:$port/1k > /dev/null 2>&1" &
-load=$!
-sleep 8
-on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --no-children --sort symbol --percent-limit 2 2> /dev/null | grep -E '^ +[0-9]' | head -40"
-wait "$load"
-on "$server" "grep -c ERROR /tmp/probe-server.log || true; pkill -x h2_interop || true"

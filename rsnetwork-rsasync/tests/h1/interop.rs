@@ -7,7 +7,7 @@
 //! `acceptor` serves on the local workers through one acceptor (`Placement::Acceptor`); `movable`
 //! serves each connection in a movable task, and runs the client cases in a movable task. The
 //! other arguments are those of `cases.rs`. `WORKERS` in the environment sets the workers, 4 by
-//! default.
+//! default. `ALPN=h2` makes the server accept HTTP/2 in place of HTTP/1.1, for the probe of N234.
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "../../../tests/h1/cases.rs"]
@@ -115,7 +115,12 @@ mod linux {
     }
 
     fn serve(runtime: &Runtime, mode: &str, address: SocketAddr, directory: &Path) -> Result<()> {
-        let config = Arc::new(cases::server_config(directory)?);
+        let protocols: &[&[u8]] = if std::env::var("ALPN").as_deref() == Ok("h2") {
+            &[b"h2"]
+        } else {
+            &[b"http/1.1"]
+        };
+        let config = Arc::new(cases::server_config(directory, protocols)?);
         let make = move || {
             server::Http::tls(
                 &config,

@@ -1,0 +1,31 @@
+[package]
+name = "rsnetwork-rival-hyper"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# The hyper rival of the HTTP/2 probe of N234, in a workspace of its own: its closure, with the C of
+# aws-lc, never enters a lock file of rsnetwork, and its release profile is the fastest of hyper.
+[workspace]
+
+[dependencies]
+bytes = "=1.12.2"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["server", "http2"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+default = { level = "deny", priority = -1 }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
