@@ -5,6 +5,10 @@ section 8.4.1). The codecs come from rscodec. You select the coding, and you dri
 body decodes by itself. A decoder writes at most the bytes that its limits allow, so a
 decompression bomb stops at its bound, and a body is complete only after its checks pass.
 
+rsnetwork has no zstd coding, because no consumer needs it. A body coded with zstd gives
+`Error::Unsupported`. A server sends zstd only when `Accept-Encoding` allows it, and the browsers
+that allow zstd also allow gzip.
+
 rsnetwork is in development and has no release. The feature is off by default: turn on `coding`
 in `rsnetwork`, or in `rsnetwork-tokio`. A build without it has no codec. The encoder waits for a
 change of rscodec: on a thread of 2 MiB, a debug build of its 650 KiB state overflows the stack.
