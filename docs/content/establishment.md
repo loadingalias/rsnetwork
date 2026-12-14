@@ -45,7 +45,7 @@ A failed attempt allows the next address to start sooner. Starts stay at least 1
 Each admitted lookup and each TCP attempt spends one work unit, including failures. Four units allow one lookup and up to three TCP attempts.
 An admitted attempt can still succeed after the last unit is spent. The winner closes all losing sockets that the host can cancel.
 
-Keep the same `Operation` when your application permits a fallback, retry, or redirect.
+Keep the same `Operation` when your application permits a fallback, retry, or redirect. [Follow redirects and send a request again](redirects.md)
 Charge a new request attempt on an existing socket with `operation.attempt(now)` and hold its permit until that attempt ends.
 Reading the current response spends no further attempt units.
 

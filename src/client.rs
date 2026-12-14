@@ -36,6 +36,7 @@
 #[cfg(feature = "tls")]
 pub(crate) mod alpn;
 pub mod establish;
+pub mod follow;
 mod http2;
 #[cfg(feature = "tls")]
 mod http3;
@@ -104,6 +105,18 @@ pub struct Request<'a> {
     /// is not known. HTTP/1.1 sends an unknown length in chunks.
     pub length: Option<u64>,
 }
+
+/// The failure of a request that the server did not process: it reset the stream with
+/// `REFUSED_STREAM` (RFC 9113, section 8.7) or `H3_REQUEST_REJECTED` (RFC 9114, section 4.1.1).
+/// Send the request again.
+pub const UNPROCESSED: Error = Error::new(Kind::Overload, "the server did not process the request: send it again");
+
+/// The failure of a request that the server did not process: its GOAWAY named a stream below it.
+/// Send the request again on a new connection.
+pub const UNPROCESSED_AFTER_GOAWAY: Error = Error::new(
+    Kind::Overload,
+    "the server did not process the request: send it again on a new connection",
+);
 
 /// The most informational (1xx) heads that one exchange keeps until `informational` takes them.
 /// The client counts each later one, and drops it.

@@ -312,7 +312,7 @@ fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
         "no request after the shutdown"
     );
     // The client learns that the server did not process the second request.
-    assert_matches!(duo.response(b, ms(0)), Err(error) if error.kind() == Kind::Overload);
+    assert_eq!(duo.response(b, ms(0)).err(), Some(client::UNPROCESSED));
     assert_matches!(
         duo.client.send(&mut duo.cq, &get(b"/c"), later(), ms(0)),
         Err(error) if error.kind() == Kind::Misuse

@@ -12,14 +12,15 @@ use std::collections::VecDeque;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::client::{Http1, INFORMATIONAL_MAX, Informational, Limits, Request};
+use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
+use rsnetwork::client::{Http1, INFORMATIONAL_MAX, Informational, Limits, Operation, Request};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits, Framing, Server, ServerEvent};
 use rsnetwork::h2;
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::message::ResponseHead;
 use rsnetwork::time::{Deadline, Instant};
-use rsnetwork::value::{Authority, Field, Method, Status, Target};
+use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
 #[cfg(feature = "os-entropy")]
 use {
@@ -422,6 +423,40 @@ fn send(
         pair.transport();
     }
     panic!("the client did not take the request after 16 tries");
+}
+
+/// A POST whose transport fails after the request went out: the client reports that its
+/// processing is not known, and the request goes again only with the replay mark of the caller
+/// and a body that the caller keeps (N507).
+#[test]
+fn a_post_after_a_reset_reports_uncertain_completion_and_goes_again_only_with_the_mark() {
+    let mut client = Http1::plain(LIMITS, clock(), &budget()).unwrap();
+    let post = Request {
+        method: Method::POST,
+        length: Some(5),
+        ..get()
+    };
+    assert!(client.send(&post, Deadline::at(at(1_000)), at(0)).unwrap());
+    client.write(&Lease::from(&b"order"[..]), at(0)).unwrap();
+    client.finish(at(0)).unwrap();
+    while let Some(output) = client.output(&mut own_regions()) {
+        client.ack(output.id, output.region.initialized()).unwrap();
+    }
+    client.reset();
+    let error = (0..4)
+        .find_map(|_| client.response(at(1)).err())
+        .expect("the reset ends the exchange");
+    assert_eq!(error.kind(), Kind::Uncertain);
+    for (marks, again) in [
+        ((Body::Retained, Replay::Never), false),
+        ((Body::OneShot, Replay::Safe), false),
+        ((Body::Retained, Replay::Safe), true),
+    ] {
+        let follow = Follow::new(Rules::default(), Scheme::HTTP, &post, marks, &budget()).unwrap();
+        let mut operation = Operation::new(Deadline::at(at(1_000)), NonZeroUsize::new(2).unwrap());
+        let expected = if again { Ok(()) } else { Err(error) };
+        assert_eq!(follow.again(error, &mut operation, at(1)), expected, "{marks:?}");
+    }
 }
 
 #[test]

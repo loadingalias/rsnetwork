@@ -479,8 +479,9 @@ fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
             pair.transport(at(0));
             let _ = pair.client.response(a, at(0)).unwrap();
         }
-        // The client learns at once that the server did not process the second request.
-        assert_matches!(pair.client.response(b, at(0)), Err(error) if error.kind() == Kind::Overload);
+        // The client learns at once that the server did not process the second request: the
+        // server refused its stream.
+        assert_eq!(pair.client.response(b, at(0)).err(), Some(client::UNPROCESSED));
         assert_matches!(pair.client.send(&get(b"/c"), later(), at(0)), Err(error) if error.kind() == Kind::Misuse);
         // The first request drains: its response completes after the GOAWAY.
         pair.answer(stream, b"drained", at(0));
@@ -1209,8 +1210,12 @@ fn the_client_learns_which_requests_the_server_did_not_process_and_refuses_a_mal
         client.collect(streams[1], at(0), &mut region).unwrap(),
         Collect::Interrupted(Outcome::Malformed)
     );
-    assert_matches!(client.response(streams[2], at(0)), Err(error) if error.kind() == Kind::Overload);
-    assert_matches!(client.response(streams[3], at(0)), Err(error) if error.kind() == Kind::Overload);
+    // REFUSED_STREAM, and a GOAWAY below the stream: the server did not process either one.
+    assert_eq!(client.response(streams[2], at(0)).err(), Some(client::UNPROCESSED));
+    assert_eq!(
+        client.response(streams[3], at(0)).err(),
+        Some(client::UNPROCESSED_AFTER_GOAWAY)
+    );
     assert_matches!(client.send(&get(b"/4"), later(), at(0)), Err(error) if error.kind() == Kind::Misuse);
     let field = Field::new(b"connection", b"close").unwrap();
     let fields = [field];

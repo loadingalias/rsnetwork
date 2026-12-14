@@ -21,7 +21,7 @@ Match on `error.kind()` to select the recovery. `error.reason()` gives the fixed
 | `Deadline` | The deadline came before the operation completed | Give a new deadline if the operation is still useful |
 | `Cancelled` | The caller cancelled the operation | None: the caller stopped it |
 | `Partial` | Only a part of the data arrived or went before the end | Do not use the part as a complete value |
-| `Uncertain` | The operation ended with no proof of whether the peer completed it | Retry only an operation that is safe to do two times |
+| `Uncertain` | The operation ended with no proof of whether the peer completed it | Retry only an operation that is safe to do two times. `client::follow::Follow::again` applies the rule: [send a request again](redirects.md#send-a-request-again) |
 
 A deadline or a cancellation ends interest. It does not release a region that the transport
 still holds: see [drive a protocol engine](drive.md).

@@ -1,0 +1,139 @@
+# Follow redirects and send a request again
+
+`rsnetwork::client::follow::Follow` holds one request across its redirects and its attempts. It
+decides which redirect to follow, what the next request is, and when a failed request can go
+again. It has no I/O: your host, or a binding, sends each request with the HTTP/1.1, HTTP/2, or
+HTTP/3 client, under one `client::Operation`.
+
+rsnetwork is in development and has no release. The rules are a policy of the core, with their
+tests in `tests/client_follow.rs`. No binding follows redirects by itself yet.
+
+## Use the rules
+
+1. Make one `Follow` for each request: `Follow::new(rules, scheme, &request, (body, replay),
+   &budget)`. The target of the request is in the origin form, for example `/a/b?q`.
+2. Before each connection, call `admits(&addresses)` with the addresses of the authority. It
+   applies your egress policy.
+3. Send `follow.request()` to `follow.scheme()` and its authority. Send the body when
+   `sends_body()` gives `true`.
+4. At the response head, call `response(head.status(), head.fields(), &mut operation, now)`.
+   - `Next::Done`: the response is the result.
+   - `Next::Redirect`: leave the body of the response unread, and go to step 2.
+5. When an attempt fails before its response head, call `again(error, &mut operation, now)`.
+   `Ok(())` means: send the request again on another connection. Else give the error to the
+   caller.
+
+```rust
+use core::num::{NonZeroU64, NonZeroUsize};
+
+use rsnetwork::capacity::Budget;
+use rsnetwork::client::follow::{Body, Follow, Next, Replay, Rules};
+use rsnetwork::client::{Operation, Request};
+use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
+
+let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
+let at = |ms: u64| Instant::new(ClockDomain::new(1, Suspend::Pauses), ms * 1_000_000);
+let mut operation = Operation::new(Deadline::at(at(5_000)), NonZeroUsize::new(4).expect("not zero"));
+let fields = [Field::new(b"authorization", b"Bearer abc")?];
+let request = Request {
+    method: Method::GET,
+    target: Target::new(b"/a/b")?,
+    authority: Authority::new(b"example.com")?,
+    fields: &fields,
+    length: Some(0),
+};
+let mut follow = Follow::new(Rules::default(), Scheme::HTTPS, &request, (Body::Retained, Replay::Never), &budget)?;
+// The server moves the resource to another origin: give the status and the fields of the head.
+let location = Field::new(b"location", b"https://cdn.example/c")?;
+assert_eq!(follow.response(Status::new(301)?, [location], &mut operation, at(10))?, Next::Redirect);
+let next = follow.request();
+assert_eq!((next.authority.as_bytes(), next.target.as_bytes()), (&b"cdn.example"[..], &b"/c"[..]));
+// The credentials of the first origin stay there.
+assert!(next.fields.is_empty());
+```
+
+The doctest of `client::follow` runs this example.
+
+## Redirects
+
+A 301, 302, 303, 307, or 308 response with a `location` field is a redirect. The method follows
+the Fetch standard, which RFC 9110, section 15.4, permits:
+
+| Status | Next request |
+| --- | --- |
+| 301, 302 | POST becomes GET with no body. Each other method stays, with its body |
+| 303 | Each method but GET and HEAD becomes GET with no body |
+| 307, 308 | The method and the body stay |
+| Each other status | No redirect: the response is the result |
+
+- A change to GET drops the body, and the fields that describe it: `content-encoding`,
+  `content-language`, `content-location`, and `content-type`.
+- A redirect that keeps a `Body::OneShot` body is not followed, because the body cannot go again.
+  The 307 or 308 response is the result, as in Go and reqwest.
+- `location` resolves against the URI of the request now (RFC 3986, section 5.2): absolute,
+  `//host/path`, `/path`, `?query`, and relative paths with `.` and `..`. A fragment drops.
+- A location that is not a URI refuses with `Kind::Malformed`. A scheme other than `http` and
+  `https` refuses with `Kind::Unsupported`.
+
+## Credentials across origins
+
+A redirect to another origin drops `authorization`, `cookie`, `proxy-authorization`, and each
+field of `Rules::sensitive`. The origin is the scheme, the host, and the port: another port is
+another origin. The fields stay dropped for each later request, also after a redirect back to the
+first origin. Give the names in `Rules::sensitive` in lowercase.
+
+## Limits and downgrades
+
+| Field of `Rules` | Default | Meaning |
+| --- | --- | --- |
+| `redirects_max` | 10 | The redirects of one request. One more refuses with `Kind::Overload`. With 0, a redirect is the result |
+| `downgrade` | `Downgrade::Refuse` | A redirect from `https` to `http` refuses with `Kind::Trust`. `Downgrade::Allow` follows it |
+| `sensitive` | none | More field names that a redirect to another origin drops |
+| `egress` | none | Your egress policy, as below |
+
+Each redirect also spends one work unit of the `Operation`, and the deadline of the operation
+covers each request. A loop thus ends at the first limit that it reaches.
+
+Migration from reqwest and Go: both follow a redirect from `https` to `http` by default. Set
+`downgrade: Downgrade::Allow` to keep that behavior.
+
+## The egress policy
+
+`Rules::egress` is a function of your application: `Fn(Scheme, Authority, &[SocketAddr]) -> bool`.
+It gives `false` for a destination that a request must not reach, for example an internal host
+(server-side request forgery).
+
+- At each redirect, `response` asks it with no address, before the lookup.
+- Before each connection, `admits(&addresses)` asks it with the addresses of the authority. Call
+  it after each lookup, so a name that resolves to an internal address refuses.
+
+A refusal is `Kind::Trust`.
+
+## Send a request again
+
+`again` decides after a failure of an attempt before its response head. Call it after the call
+of the attempt gave the error, so two attempts of one request never run at one time.
+
+| Failure | Goes again when |
+| --- | --- |
+| `client::UNPROCESSED`: the server reset the stream with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` | The body can go again |
+| `client::UNPROCESSED_AFTER_GOAWAY`: a GOAWAY named a stream below the request | The body can go again. Use a new connection |
+| `Kind::Uncertain`: the connection ended, or the stream reset, before the response head | `Replay::Safe`, and the body can go again |
+| Each other failure | Never |
+
+The body can go again when it is `Body::Retained`, or when the request has no body. A
+`Body::OneShot` body never goes again: the client does not keep a copy to make a retry possible.
+Each attempt spends one work unit of the operation. With no work left, `again` gives the failure.
+
+Mark a request `Replay::Safe` only when the server can process it two times with no harm, for
+example a GET, or a PUT of the same value. No request goes in 0-RTT.
+
+## Errors
+
+| Call | Refusal |
+| --- | --- |
+| `Follow::new` | `Kind::Misuse`: the target is not in the origin form. `Kind::Overload`: the budget refused |
+| `response` | `Kind::Overload`: more than `redirects_max` redirects, no work left, or the budget refused. `Kind::Malformed`: the location is not a URI. `Kind::Unsupported`: another scheme. `Kind::Trust`: a downgrade, or a destination that the egress policy refuses. `Kind::Deadline`: the operation reached its deadline |
+| `admits` | `Kind::Trust`: the egress policy refused the destination |
+| `again` | The failure of the attempt, when the request does not go again |

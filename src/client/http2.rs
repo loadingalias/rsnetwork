@@ -906,7 +906,7 @@ impl Http2 {
                     exchange.ended = true;
                     exchange.reset = None;
                     let error = if code == ErrorCode::REFUSED_STREAM {
-                        Error::new(Kind::Overload, "the server did not process the request: send it again")
+                        super::UNPROCESSED
                     } else {
                         Error::new(Kind::Uncertain, "the server reset the stream before the response")
                     };
@@ -924,13 +924,7 @@ impl Http2 {
                     exchange.changed = true;
                     exchange.ended = true;
                     exchange.reset = None;
-                    exchange.end(
-                        Error::new(
-                            Kind::Overload,
-                            "the server did not process the request: send it again on a new connection",
-                        ),
-                        Outcome::Reset(None),
-                    );
+                    exchange.end(super::UNPROCESSED_AFTER_GOAWAY, Outcome::Reset(None));
                 }
             }
             Step::Request { .. } => {}

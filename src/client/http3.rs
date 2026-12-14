@@ -686,13 +686,7 @@ impl Http3 {
                 self.goaway = true;
                 for exchange in &mut self.exchanges {
                     if exchange.id.get() >= first {
-                        exchange.end(
-                            Error::new(
-                                Kind::Overload,
-                                "the server did not process the request: send it again on a new connection",
-                            ),
-                            Outcome::Reset(None),
-                        );
+                        exchange.end(super::UNPROCESSED_AFTER_GOAWAY, Outcome::Reset(None));
                     }
                 }
                 return;
@@ -734,9 +728,7 @@ impl Http3 {
             }
             (None, Some(Part::End(outcome))) => {
                 let error = match outcome {
-                    Outcome::Reset(Some(code)) if code == Code::RequestRejected as u64 => {
-                        Error::new(Kind::Overload, "the server did not process the request: send it again")
-                    }
+                    Outcome::Reset(Some(code)) if code == Code::RequestRejected as u64 => super::UNPROCESSED,
                     Outcome::Reset(_) => Error::new(Kind::Uncertain, "the server reset the stream before the response"),
                     _ => MALFORMED,
                 };

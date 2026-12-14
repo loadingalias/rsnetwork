@@ -20,6 +20,7 @@ you drive the queues yourself.
 To include DNS and TCP connection time, create one `client::Operation` before lookup and pass it to `send`. [Connect within one deadline](establishment.md)
 To keep a connection for the next request, give it to a `client::pool::Pool`. [Reuse connections with a pool](pool.md)
 To let the origin and the network decide between HTTP/1.1, HTTP/2, and HTTP/3, use a `client::select::Selector`. [Select the connection for a request](selection.md)
+To follow redirects and send a failed request again, use a `client::follow::Follow`. [Follow redirects and send a request again](redirects.md)
 
 - A host that moves bytes between the socket and the client, and reads a monotonic clock.
 - `client::Limits`: the limits of the HTTP/1.1 response head (see [HTTP/1.1](http1.md#limits)),
@@ -356,7 +357,7 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | The server switched protocols (101, or a 2xx answer to CONNECT) | `Unsupported` | `the client does not switch protocols` |
 | The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |
 | HTTP/2: the server reset the stream before the response head | `Uncertain` | `the server reset the stream before the response` |
-| HTTP/2: the server did not process the request | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY |
+| HTTP/2: the server did not process the request | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY. These are the constants `client::UNPROCESSED` and `client::UNPROCESSED_AFTER_GOAWAY`: [send a request again](redirects.md#send-a-request-again) |
 | HTTP/2: a request after the close, after a GOAWAY, or after the end | `Misuse` | `the connection takes no more requests: make a new client` |
 | HTTP/2: a malformed response section | `Malformed` | `the server sent a malformed response` |
 | HTTP/2: the server did not select `h2` over TLS | `Unsupported` | `the server did not select HTTP/2` |
