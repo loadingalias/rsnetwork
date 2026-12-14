@@ -6,7 +6,14 @@
 //! outcome and prints one line. The page `docs/content/quic-protocol-example.md` tells what each
 //! case shows.
 
-#![feature(future_join)]
+// `join!` runs both ends of a connection, on the targets of the QUIC endpoint.
+#![cfg_attr(
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", target_arch = "aarch64")
+    ),
+    feature(future_join)
+)]
 
 #[cfg(any(
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
