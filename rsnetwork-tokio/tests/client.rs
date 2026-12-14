@@ -22,9 +22,11 @@ use std::time::Instant;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::Request;
+use rsnetwork::client::select::Versions;
 use rsnetwork::drive::{Inbound, Kind, Outbound};
 use rsnetwork::h1::{self, Framing, ServerEvent};
 use rsnetwork::host::{Connection, Io as _};
+use rsnetwork::message::Version;
 use rsnetwork::tls::Tls;
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use rsnetwork_tokio::client::Http1;
@@ -506,5 +508,30 @@ fn the_awaited_call_gives_each_early_hint_and_then_none_at_the_final_head() {
         assert_eq!(client.response().await.unwrap().status().code(), 200);
         server.join().unwrap();
         client.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_tls_client_takes_the_version_that_the_server_selects_and_its_request_completes() {
+    on_each_runtime(|| async {
+        let only_h1 = Versions::TCP.without(Version::Http2);
+        for (versions, h2) in [(Versions::ALL, true), (only_h1, false)] {
+            let (listener, address) = support::listener().await;
+            let serving = tokio::spawn(async move {
+                let mut server = support::server(Transport::Tls, &listener).await;
+                let mut exchange = server.request().await.unwrap().expect("a request");
+                exchange.respond(&ok(Some(2))).await.unwrap();
+                exchange.write(&Lease::from(&b"ok"[..])).await.unwrap();
+                exchange.finish().await.unwrap();
+                drop(exchange);
+                assert!(server.request().await.unwrap().is_none());
+                server.close().await.unwrap()
+            });
+            let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let pools = support::pools(&support::budget());
+            let client = rsnetwork_tokio::client::Http::new(support::core_selecting(versions), stream, pools).unwrap();
+            assert_eq!(support::get_on_selected(client).await, (h2, b"ok".to_vec()));
+            assert_eq!(serving.await.unwrap().result, Ok(()));
+        }
     });
 }

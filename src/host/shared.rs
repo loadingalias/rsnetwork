@@ -449,12 +449,28 @@ mod sealed {
     pub trait Sealed {}
 
     impl Sealed for crate::client::Http2 {}
+    #[cfg(feature = "tls")]
+    impl Sealed for crate::client::Http {}
     impl Sealed for crate::server::Http {}
 }
 
 impl Streams for crate::client::Http2 {
     fn changed(&mut self, each: impl FnMut(Stream)) {
         Self::changed(self, each);
+    }
+
+    fn ended(&self) -> bool {
+        ended(crate::host::Io::wait(self))
+    }
+}
+
+/// Before the selection and on HTTP/1.1, no stream changes.
+#[cfg(feature = "tls")]
+impl Streams for crate::client::Http {
+    fn changed(&mut self, each: impl FnMut(Stream)) {
+        if let Some(client) = self.http2_mut() {
+            client.changed(each);
+        }
     }
 
     fn ended(&self) -> bool {

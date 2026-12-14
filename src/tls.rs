@@ -1543,6 +1543,20 @@ impl<E: Engine> Tls<E> {
         config: &ClientConfig,
         name: &str,
         engine: E,
+        queues: (Inbound, Outbound),
+        limits: Limits,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        Self::offering(config, name, None, engine, queues, limits, budget)
+    }
+
+    /// Makes the client end of a connection, as [`client`](Self::client) does, that offers the
+    /// ALPN names `offer` in place of those of `config`, when it is `Some`.
+    pub(crate) fn offering(
+        config: &ClientConfig,
+        name: &str,
+        offer: Option<&[&[u8]]>,
+        engine: E,
         (inbound, outbound): (Inbound, Outbound),
         limits: Limits,
         budget: &Budget,
@@ -1557,15 +1571,31 @@ impl<E: Engine> Tls<E> {
             ServerName::DnsName(dns) => dns.as_ref().len(),
             _ => 0,
         };
+        // An offer of its own adds its names, and the extension that carries them, to the
+        // ClientHello and to what rustls holds.
+        let offer_bytes = offer.map_or(0, |offer| {
+            8 + offer.len() * size_of::<ApplicationProtocol<'_>>()
+                + offer.iter().map(|name| 1 + name.len()).sum::<usize>()
+        });
+        let offer = offer.map(protocols).transpose()?;
         let own = config.own.get();
-        let mut held = Held::new(budget, &config.cost, 2 * name_bytes as u64, &own)?;
+        let mut held = Held::new(budget, &config.cost, 2 * (name_bytes + offer_bytes) as u64, &own)?;
         let mut written = Bytes::output(budget);
-        written.room(own.flight() + name_bytes).map_err(|_| OUTPUT_REFUSED)?;
+        written
+            .room(own.flight() + name_bytes + offer_bytes)
+            .map_err(|_| OUTPUT_REFUSED)?;
         let name = name.to_owned();
         let stream = config.entropy.stream(CONNECTION);
         let Bytes { bytes, charge, .. } = &mut written;
         let session = memory::handshake(&mut held, charge, || {
-            scoped(stream.as_ref(), || config.config.connect(name).build(bytes))
+            scoped(stream.as_ref(), || {
+                let builder = config.config.connect(name);
+                match offer {
+                    Some(offer) => builder.with_alpn(offer),
+                    None => builder,
+                }
+                .build(bytes)
+            })
         });
         written.settle(OUTPUT_REFUSED)?;
         held.after(0, &own);
@@ -1667,6 +1697,11 @@ impl<E: Engine> Tls<E> {
     /// The inner engine, for a look at its state.
     pub(crate) const fn engine(&self) -> &E {
         &self.engine
+    }
+
+    /// The connection with `engine` in place of its inner engine, with each other part.
+    pub(crate) fn with_engine<F>(self, engine: F) -> Tls<F> {
+        Tls { engine, ..self }
     }
 
     /// What the handshake negotiated, or `None` before it completed.

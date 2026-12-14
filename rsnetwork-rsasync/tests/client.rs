@@ -31,12 +31,14 @@ use std::time::Instant;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::Request;
+use rsnetwork::client::select::Versions;
 use rsnetwork::drive::{Inbound, Kind, Outbound};
 use rsnetwork::h1::{self, Framing, ServerEvent};
 use rsnetwork::host::{Connection, Io as _};
+use rsnetwork::message::Version;
 use rsnetwork::tls::Tls;
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
-use rsnetwork_rsasync::client::Http1;
+use rsnetwork_rsasync::client::{self, Http1};
 use rsnetwork_rsasync::{Clock, Socket, Tcp};
 use support::{ALERT_RECORD, Last, PATIENCE, Proxy, Transport, get, join, ok, within};
 
@@ -292,6 +294,30 @@ each_mode! {
             drop(client);
             assert_eq!(proxy.last_records().1, Some(ALERT_RECORD));
         });
+    }
+
+    #[test]
+    fn a_tls_client_takes_the_version_that_the_server_selects_and_its_request_completes() {
+        let only_h1 = Versions::TCP.without(Version::Http2);
+        for (versions, h2) in [(Versions::ALL, true), (only_h1, false)] {
+            mode::run(|| async move {
+                let (mut listener, address) = mode::listener().await;
+                let serving = mode::spawn(async move {
+                    let mut server = mode::server(Transport::Tls, &mut listener).await;
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    exchange.respond(&ok(Some(2))).await.unwrap();
+                    exchange.write(&Lease::from(&b"ok"[..])).await.unwrap();
+                    exchange.finish().await.unwrap();
+                    drop(exchange);
+                    assert!(server.request().await.unwrap().is_none());
+                    server.close().await.unwrap()
+                });
+                let stream = mode::connect(address).await;
+                let client = client::Http::new(support::core_selecting(versions), stream, support::pools()).unwrap();
+                assert_eq!(support::get_on_selected(client).await, (h2, b"ok".to_vec()));
+                assert_eq!(join(serving).await.result, Ok(()));
+            });
+        }
     }
 
     #[test]

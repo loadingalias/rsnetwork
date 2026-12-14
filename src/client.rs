@@ -33,6 +33,8 @@
 //! - **One connection.** When the connection ends, the client takes no more requests: make a new
 //!   one.
 
+#[cfg(feature = "tls")]
+pub(crate) mod alpn;
 pub mod establish;
 mod http2;
 #[cfg(feature = "tls")]
@@ -62,6 +64,8 @@ use crate::message::ResponseHead;
 use crate::tls::{self, ClientConfig, Closure, Negotiated, Tls};
 use crate::value::{Authority, Field, Method, Target};
 
+#[cfg(feature = "tls")]
+pub use alpn::Http;
 pub use http2::Http2;
 #[cfg(feature = "tls")]
 pub use http3::Http3;

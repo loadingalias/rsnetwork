@@ -13,7 +13,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
+use rsnetwork::bind::Share;
+use rsnetwork::bind::client::{Http, Selected};
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::WriteLoan;
 use rsnetwork::capacity::Budget;
+use rsnetwork::client::select::Versions;
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::TurnLimits;
 use rsnetwork::h1::{self, BodyLimits};
@@ -125,6 +130,54 @@ pub(crate) fn core_client(transport: Transport) -> client::Http1 {
         )
         .unwrap(),
     }
+}
+
+/// A client of the core over TLS, on the clock of the binding, that offers the ALPN names of
+/// `versions`: the server selects its version.
+pub(crate) fn core_selecting(versions: Versions) -> client::Http {
+    let deadline = Clock.deadline(PATIENCE);
+    let (config, budget) = (client_config(), budget());
+    client::Http::tls(
+        &config,
+        "server.test",
+        versions,
+        (CLIENT, TLS),
+        deadline,
+        Clock.domain(),
+        &budget,
+    )
+    .unwrap()
+}
+
+/// Awaits the version that the server selects for `client`, sends one GET on it, reads the whole
+/// body, and closes the client. Gives whether the version is HTTP/2, and the body.
+pub(crate) async fn get_on_selected<B: Share<Connection = client::Http>>(client: Http<B>) -> (bool, Vec<u8>) {
+    let mut region = WriteLoan::new(Vec::with_capacity(64));
+    let deadline = Clock.deadline(PATIENCE);
+    let h2 = match client.select().await.unwrap() {
+        Selected::Http2(client) => {
+            let mut exchange = client.send(&get(), deadline).await.unwrap();
+            exchange.response().await.unwrap();
+            assert!(matches!(
+                exchange.collect(&mut region).await.unwrap(),
+                Collect::Complete(None)
+            ));
+            drop(exchange);
+            client.close().await.unwrap();
+            true
+        }
+        Selected::Http1(mut client) => {
+            client.send(&get(), deadline).await.unwrap();
+            client.response().await.unwrap();
+            assert!(matches!(
+                client.collect(&mut region).await.unwrap(),
+                Collect::Complete(None)
+            ));
+            client.close().await.unwrap();
+            false
+        }
+    };
+    (h2, region.filled().to_vec())
 }
 
 /// The limits of a client of the tests.

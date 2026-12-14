@@ -196,7 +196,7 @@ impl Http2 {
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
         let connection = Connection::new(session, inbound, outbound, Some(clock))?;
-        Self::new(Link::Plain(connection), heads, (clock, limits, budget), scheme)
+        Self::new(|| Link::Plain(connection), heads, (clock, limits, budget), scheme)
     }
 
     /// Makes a client connection over TLS to the server `name`, a DNS name or an IP address. The
@@ -218,11 +218,13 @@ impl Http2 {
         let tls = Tls::client(config, name, session, (inbound, outbound), tls, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let connection = Connection::new(tls, inbound, outbound, Some(clock))?;
-        Self::new(Link::Tls(connection), heads, (clock, limits, budget), Scheme::HTTPS)
+        Self::new(|| Link::Tls(connection), heads, (clock, limits, budget), Scheme::HTTPS)
     }
 
-    fn new(
-        link: Link<Session>,
+    /// The client of the connection that `link` gives. `link` runs after each part that the
+    /// budget can refuse, so a refusal leaves the connection with the caller.
+    pub(super) fn new(
+        link: impl FnOnce() -> Link<Session>,
         heads: Pool,
         (clock, limits, budget): (ClockDomain, Limits, &Budget),
         scheme: Scheme<'static>,
@@ -233,7 +235,7 @@ impl Http2 {
             "the budget or the memory refused the table of the streams",
         ))?;
         Ok(Self {
-            link,
+            link: link(),
             heads,
             clock,
             limits,

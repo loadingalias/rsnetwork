@@ -278,8 +278,12 @@ enum Next<T> {
 impl<B: Share<Connection: Streams>> Handle<B> {
     /// Binds `connection` to `stream`, as [`Transport::new`] does, for many handles.
     fn new(connection: B::Connection, stream: B::Stream, pools: Pools) -> io::Result<Self> {
-        let transport = B::new(connection, stream, pools)?;
-        Ok(Self(B::share(shared::Shared::new(Link(transport)))))
+        B::new(connection, stream, pools).map(Self::from_transport)
+    }
+
+    /// Shares `transport`, a transport that one task owned so far.
+    fn from_transport(transport: B) -> Self {
+        Self(B::share(shared::Shared::new(Link(transport))))
     }
 
     /// Runs `look`, a call that changes nothing that a wait depends on, such as a read of the

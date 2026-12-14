@@ -259,7 +259,8 @@ your application decides it.
 | One connection that you make and hold yourself | `client::Http1`, `client::Http2`, or `client::Http3` on your own socket: see [the clients](client.md) and [HTTP/3](http3.md#send-http3-requests-on-tokio) |
 
 The dedicated clients make no selection. They have the same message, body, deadline, and trust
-rules.
+rules. Between HTTP/1.1 and HTTP/2 on one TCP candidate, `client::Http` takes the version that the
+server selects with ALPN: see [let the server select the version](client.md#let-the-server-select-the-version).
 
 ## Errors
 

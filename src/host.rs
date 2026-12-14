@@ -219,6 +219,10 @@ mod sealed {
     impl<E: super::Engine> Sealed for crate::tls::Tls<E> {}
     #[cfg(feature = "tls")]
     impl Sealed for crate::tls::stream::Raw {}
+    #[cfg(feature = "tls")]
+    impl Sealed for crate::client::alpn::Idle {}
+    #[cfg(feature = "tls")]
+    impl Sealed for crate::client::Http {}
 
     impl<E: super::Engine> Sealed for super::Connection<E> {}
     impl Sealed for crate::client::Http1 {}
@@ -456,6 +460,20 @@ impl<E: Engine> Connection<E> {
     /// The engine, for a look at its state.
     pub(crate) fn engine(&self) -> &E {
         &self.engine
+    }
+
+    /// The connection with the engine that `map` makes of its engine, and the same queues and
+    /// state. An engine with no event keeps none, so nothing is lost.
+    #[cfg(feature = "tls")]
+    pub(crate) fn map<F: Engine>(self, map: impl FnOnce(E) -> F) -> Connection<F>
+    where
+        E: Engine<Event = !>,
+    {
+        Connection {
+            engine: map(self.engine),
+            kept: Kept(None),
+            ..self
+        }
     }
 
     /// The output queue, for a look at its state.

@@ -37,3 +37,15 @@ pub type Http2 = rsnetwork::bind::client::Http2<Socket<rsnetwork::client::Http2>
 /// An exchange that drops leaves its stream: when its exchange did not end, the stream resets
 /// with `CANCEL`, and the connection goes on.
 pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::Http2>>;
+
+/// One HTTP/1.1 and HTTP/2 client connection over TLS on a Tokio TCP socket, before the server
+/// selected its version with ALPN.
+///
+/// Make it with `Http::new(client, stream, pools)`, where `client` is a
+/// [`rsnetwork::client::Http`]. `select` awaits the TLS handshake, and gives the
+/// [`Selected::Http1`] or the [`Selected::Http2`] client of that version, with the calls of
+/// [`Http1`] or [`Http2`].
+pub type Http = rsnetwork::bind::client::Http<Socket<rsnetwork::client::Http>>;
+
+/// The client of the version that the server selected on an [`Http`].
+pub type Selected = rsnetwork::bind::client::Selected<Socket<rsnetwork::client::Http>>;

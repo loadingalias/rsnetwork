@@ -5,7 +5,9 @@
 the response head, and read the body. The deadline covers the TLS handshake, the head, and each
 byte of the body. Each read drives the connection, so the body is the only object that you call
 while it arrives. Each client gives explicit control of one version, with the same message, body,
-deadline, and trust rules. [HTTP/2](#http2) says where `Http2` differs. `client::Http3` sends the
+deadline, and trust rules. [HTTP/2](#http2) says where `Http2` differs. `client::Http` lets the
+server select HTTP/1.1 or HTTP/2: see [let the server select the version](#let-the-server-select-the-version).
+`client::Http3` sends the
 same requests over QUIC: see [HTTP/3](http3.md#send-http3-requests-on-tokio).
 
 rsnetwork is in development and has no release. The clients do no I/O. A binding, or your own event
@@ -212,6 +214,54 @@ response never carries a request.
 - A body that the close delimits is complete only after the `close_notify` of the server. When the
   transport ends without it, the body ends `Outcome::Truncated`, because its end is not proven.
 
+## Let the server select the version
+
+`client::Http` is one connection over TLS for HTTP/1.1 and HTTP/2. The server selects the version
+with ALPN, and the connection then is the `Http1` or the `Http2` of that version, on the same TLS
+connection. You need no second handshake, and you name no ALPN protocol.
+
+1. Make it with `client::Http::tls(&config, name, versions, (limits, tls_limits), deadline, clock,
+   &budget)`. `versions` is a `client::select::Versions`: it offers `h2` when it has HTTP/2, and
+   `http/1.1` when it has HTTP/1.1. The protocols of `config` have no effect. `deadline` ends the
+   handshake: give the deadline of the operation.
+2. Move the bytes of the transport, as for each client. `version(now)` drives the handshake, and
+   gives `Version::Http2` or `Version::Http11` when the server selected it, or `None` before that.
+3. Make the calls of the exchange on `http1_mut()` or `http2_mut()`.
+
+On a binding, `Http::new(client, stream, pools)` binds it, and `select().await` gives
+`Selected::Http1` or `Selected::Http2`, with the calls of the binding's `Http1` or `Http2`:
+
+```rust,ignore
+use rsnetwork::client::select::Versions;
+use rsnetwork_tokio::client::{Http, Selected};
+
+let deadline = Clock.deadline(Duration::from_secs(5));
+let core = rsnetwork::client::Http::tls(&config, "example.com", Versions::ALL, (limits, tls), deadline, Clock.domain(), &budget)?;
+match Http::new(core, stream, pools)?.select().await? {
+    Selected::Http2(client) => {
+        let mut exchange = client.send(&request, deadline).await?;
+        let head = exchange.response().await?;
+    }
+    Selected::Http1(mut client) => {
+        client.send(&request, deadline).await?;
+        let head = client.response().await?;
+    }
+}
+```
+
+- No byte of a version goes out before the answer of the server. A server that knows only HTTP/1.1
+  never gets the preface of HTTP/2.
+- A server that selects no protocol speaks HTTP/1.1. When `versions` has no HTTP/1.1, the
+  connection refuses with `Kind::Unsupported`.
+- A server with no protocol in common refuses the handshake. rustls refuses an answer outside the
+  offer (RFC 7301, section 3.2).
+- A failed handshake, for example `Kind::Trust`, ends the connection. Its alert goes out before the
+  release, and `select` closes the transport.
+- Over plain TCP, choose the version: `client::Http::from(Http1::plain(..))`, or `from(Http2::plain(..))`
+  with prior knowledge.
+
+The dedicated `Http1` and `Http2` stay: use them when you require one version.
+
 ## HTTP/2
 
 `client::Http2` has the calls of `Http1`. It carries many exchanges at a time, so `send` gives the
@@ -310,6 +360,9 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | HTTP/2: a request after the close, after a GOAWAY, or after the end | `Misuse` | `the connection takes no more requests: make a new client` |
 | HTTP/2: a malformed response section | `Malformed` | `the server sent a malformed response` |
 | HTTP/2: the server did not select `h2` over TLS | `Unsupported` | `the server did not select HTTP/2` |
+| `client::Http`: `versions` has neither HTTP/1.1 nor HTTP/2 | `Misuse` | `a connection over TCP needs HTTP/1.1 or HTTP/2 in its versions` |
+| `client::Http`: the deadline came before the TLS handshake completed | `Deadline` | `the deadline came before the TLS handshake completed` |
+| `client::Http`: the server selected no protocol, and `versions` has no HTTP/1.1 | `Unsupported` | `the server did not select HTTP/2` |
 
 The errors of the engine and of TLS come through unchanged: see [HTTP/1.1](http1.md#errors) and
 [TLS](tls.md#errors). No error shows a body or the text of the peer.
