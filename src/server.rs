@@ -505,7 +505,9 @@ impl Http {
                     return Ok(false);
                 }
             }
-            Protocol::H2(..) => self.h2_accept(stream)?,
+            Protocol::H2(..) => {
+                self.h2_accept(stream)?;
+            }
             Protocol::Pending => return Err(NOT_OPEN),
         }
         self.pump(now)?;

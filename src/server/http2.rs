@@ -67,9 +67,10 @@ fn h2_of(link: &mut Link<Protocol>) -> (&mut Session, &mut H2, &mut Outbound) {
     }
 }
 
-/// The index of stream `id` in `exchanges`, which are in the order of their identifiers.
-fn find(exchanges: &[Exchange], id: u32) -> Option<usize> {
-    exchanges.binary_search_by_key(&id, |exchange| exchange.id).ok()
+/// The index of the exchange of stream `id`, from `order`.
+fn find(order: &[(u32, usize)], id: u32) -> Option<usize> {
+    let at = order.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+    Some(order[at].1)
 }
 
 /// A finish of a body that its length does not allow.
@@ -153,8 +154,12 @@ impl Exchange {
 /// of the application on its stream puts it in `settle`, one time each.
 #[derive(Debug)]
 pub(crate) struct H2 {
-    /// In the order of their requests, which is the order of their identifiers.
+    /// A removal moves only the last exchange, into the place of the removed one. So a stream
+    /// that ends does not move the exchanges of the streams that wait.
     exchanges: Vec<Exchange>,
+    /// The identifier and the index of each exchange, in the order of their requests, which is
+    /// the order of their identifiers.
+    order: Vec<(u32, usize)>,
     /// The streams whose work before the next drive [`Http::h2_before_drive`] does, oldest first.
     /// Each engine close of a stream comes in a call or an event of that stream, so a stream that
     /// is not in it has no such work.
@@ -163,7 +168,7 @@ pub(crate) struct H2 {
     changes: Vec<u32>,
     /// The streams whose request waits for [`Http::request`].
     fresh: usize,
-    _charges: [Permit; 3],
+    _charges: [Permit; 4],
     /// The deadline of the connection while it has no stream.
     pub(super) idle: Option<Deadline>,
     timeout: Option<Duration>,
@@ -182,15 +187,17 @@ impl H2 {
             "the budget or the memory refused the table of the streams",
         );
         let (exchanges, table) = storage(count, budget).ok_or(refused)?;
+        let (order, ordered) = storage(count, budget).ok_or(refused)?;
         let (settle, settled) = storage(count, budget).ok_or(refused)?;
         let (changes, changed) = storage(count, budget).ok_or(refused)?;
         Ok(Self {
             exchanges,
+            order,
             // The conversion keeps the buffer of the `Vec`, with no new allocation.
             settle: VecDeque::from(settle),
             changes,
             fresh: 0,
-            _charges: [table, settled, changed],
+            _charges: [table, ordered, settled, changed],
             idle: None,
             timeout: limits.head_timeout,
             goaway: false,
@@ -201,14 +208,14 @@ impl H2 {
     /// Gives each stream that changed since the last call, as [`Http::changed`] says.
     pub(super) fn changed(&mut self, mut each: impl FnMut(Stream)) {
         for id in self.changes.drain(..) {
-            let index = find(&self.exchanges, id).expect("a stream leaves the changes when its exchange goes");
+            let index = find(&self.order, id).expect("a stream leaves the changes when its exchange goes");
             self.exchanges[index].changed = false;
             each(Stream(u64::from(id)));
         }
     }
 
     fn find(&self, stream: Stream) -> Option<usize> {
-        find(&self.exchanges, u32::try_from(stream.0).ok()?)
+        find(&self.order, u32::try_from(stream.0).ok()?)
     }
 
     /// Records that the stream at `index` changed, for [`Http::changed`].
@@ -237,7 +244,17 @@ impl H2 {
 
     /// Removes the exchange at `index`, and its stream from the lists.
     fn remove(&mut self, index: usize) {
-        let exchange = self.exchanges.remove(index);
+        let exchange = self.exchanges.swap_remove(index);
+        let at = |order: &[(u32, usize)], id| {
+            order
+                .binary_search_by_key(&id, |&(id, _)| id)
+                .expect("each exchange is in the order")
+        };
+        self.order.remove(at(&self.order, exchange.id));
+        if let Some(moved) = self.exchanges.get(index) {
+            let moved = at(&self.order, moved.id);
+            self.order[moved].1 = index;
+        }
         if exchange.changed {
             self.changes.retain(|&id| id != exchange.id);
         }
@@ -258,16 +275,16 @@ impl H2 {
         }
     }
 
-    /// The stream that the application has. Each call of the application on its stream comes
-    /// here, so the stream gets the work of that call before the next drive.
-    fn given(&mut self, stream: Stream) -> Result<&mut Exchange, Error> {
+    /// The index of the stream that the application has. Each call of the application on its
+    /// stream comes here, so the stream gets the work of that call before the next drive.
+    fn given(&mut self, stream: Stream) -> Result<usize, Error> {
         let index = self.find(stream).ok_or(NOT_OPEN)?;
         let exchange = &self.exchanges[index];
         if !matches!(exchange.stage, Stage::Given) || exchange.closed {
             return Err(NOT_OPEN);
         }
         self.mark(index);
-        Ok(&mut self.exchanges[index])
+        Ok(index)
     }
 
     pub(super) fn read_into<B: BufferMut>(
@@ -275,11 +292,13 @@ impl H2 {
         stream: Stream,
         region: &mut WriteLoan<B>,
     ) -> Result<Read<'_>, Error> {
-        Ok(self.given(stream)?.inflow.consumer().read_into(region))
+        let index = self.given(stream)?;
+        Ok(self.exchanges[index].inflow.consumer().read_into(region))
     }
 
     pub(super) fn next(&mut self, stream: Stream) -> Result<Option<Part>, Error> {
-        Ok(self.given(stream)?.inflow.consumer().next())
+        let index = self.given(stream)?;
+        Ok(self.exchanges[index].inflow.consumer().next())
     }
 
     pub(super) fn collect<B: BufferMut>(
@@ -287,7 +306,8 @@ impl H2 {
         stream: Stream,
         region: &mut WriteLoan<B>,
     ) -> Result<Collect, Error> {
-        let consumer = self.given(stream)?.inflow.consumer();
+        let index = self.given(stream)?;
+        let consumer = self.exchanges[index].inflow.consumer();
         if consumer.wants_data() {
             return Ok(Collect::More);
         }
@@ -379,11 +399,12 @@ impl Http {
     pub(super) fn h2_next(&mut self) -> Option<(Stream, RequestHead)> {
         let shutdown = self.shutdown.is_some();
         let h2 = self.h2();
-        let mut index = 0;
-        while h2.fresh > 0 && index < h2.exchanges.len() {
+        let mut at = 0;
+        while h2.fresh > 0 && at < h2.order.len() {
+            let index = h2.order[at].1;
+            at += 1;
             let exchange = &mut h2.exchanges[index];
             if !matches!(exchange.stage, Stage::Fresh(_)) {
-                index += 1;
                 continue;
             }
             h2.fresh -= 1;
@@ -391,7 +412,6 @@ impl Http {
                 exchange.stage = Stage::Refused(ErrorCode::REFUSED_STREAM);
                 exchange.refuse(ErrorCode::REFUSED_STREAM, Outcome::Cancelled);
                 h2.mark(index);
-                index += 1;
                 continue;
             }
             let Stage::Fresh(head) = core::mem::replace(&mut exchange.stage, Stage::Given) else {
@@ -404,19 +424,21 @@ impl Http {
 
     /// Gives the next queued part of the body of `stream` to its consumer.
     pub(super) fn h2_feed(&mut self, stream: Stream) -> Result<(), Error> {
-        self.h2_accept(stream)?;
-        self.h2().given(stream)?.inflow.feed();
+        let index = self.h2_accept(stream)?;
+        self.h2().exchanges[index].inflow.feed();
         Ok(())
     }
 
     /// Accepts the request body of `stream`: a request that waits for `100 Continue` gets it at
-    /// the next drive with room, before its final head.
-    pub(super) fn h2_accept(&mut self, stream: Stream) -> Result<(), Error> {
-        let exchange = self.h2().given(stream)?;
+    /// the next drive with room, before its final head. Gives the index of its exchange.
+    pub(super) fn h2_accept(&mut self, stream: Stream) -> Result<usize, Error> {
+        let h2 = self.h2();
+        let index = h2.given(stream)?;
+        let exchange = &mut h2.exchanges[index];
         if exchange.expect == Expect::Waits {
             exchange.expect = Expect::Owed;
         }
-        Ok(())
+        Ok(index)
     }
 
     /// Sends the `100 Continue` that the stream at `index` owes. Gives `false` when the head
@@ -454,7 +476,7 @@ impl Http {
         }
         // A settle marks no stream, so the list only gets shorter here.
         while let Some(&id) = self.h2().settle.front() {
-            let index = find(&self.h2().exchanges, id).expect("a stream leaves the settle list when its exchange goes");
+            let index = find(&self.h2().order, id).expect("a stream leaves the settle list when its exchange goes");
             match self.h2_settle(index)? {
                 Settled::Kept => {
                     let h2 = self.h2();
@@ -643,11 +665,16 @@ impl Http {
                     h2.exchanges.len() < h2.exchanges.capacity(),
                     "the engine carries at most as many streams as the table holds"
                 );
+                assert!(
+                    h2.order.last().is_none_or(|&(last, _)| last < exchange.id),
+                    "the identifier of each new stream is larger than each before"
+                );
                 if matches!(exchange.stage, Stage::Fresh(_)) {
                     h2.fresh += 1;
                 }
+                let index = h2.exchanges.len();
+                h2.order.push((exchange.id, index));
                 h2.exchanges.push(exchange);
-                let index = h2.exchanges.len() - 1;
                 h2.touch(index);
                 h2.mark(index);
             }
@@ -747,8 +774,8 @@ impl Http {
             exchange.reset = None;
         }
         let h2 = self.h2();
-        for index in 0..h2.exchanges.len() {
-            h2.touch(index);
+        for at in 0..h2.order.len() {
+            h2.touch(h2.order[at].1);
         }
         h2.remove_closed();
     }
@@ -790,8 +817,7 @@ impl Http {
     /// client reset it.
     fn h2_live(&mut self, stream: Stream) -> Result<usize, Error> {
         let h2 = self.h2();
-        h2.given(stream)?;
-        let index = h2.find(stream).ok_or(NOT_OPEN)?;
+        let index = h2.given(stream)?;
         let exchange = &h2.exchanges[index];
         if exchange.ended && exchange.out.is_none_or(|out| !out.flow.finished) {
             return Err(Error::new(
@@ -1012,7 +1038,8 @@ impl Http {
     /// Ends each stream at the deadline of a shutdown.
     pub(super) fn h2_expire(&mut self, error: Error) {
         let h2 = self.h2();
-        for index in 0..h2.exchanges.len() {
+        for at in 0..h2.order.len() {
+            let index = h2.order[at].1;
             h2.exchanges[index].end(Outcome::Cancelled, error);
             h2.touch(index);
             h2.mark(index);

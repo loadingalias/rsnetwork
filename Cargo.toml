@@ -120,6 +120,13 @@ name = "quic_interop"
 path = "tests/quic/interop.rs"
 required-features = ["os-entropy"]
 
+# The instructions of the core HTTP/2 server for each response, on macOS (N235). Not a test.
+[[bench]]
+name = "core_cost"
+harness = false
+test = false
+required-features = ["tls"]
+
 [lints]
 workspace = true
 
