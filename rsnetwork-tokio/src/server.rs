@@ -385,11 +385,10 @@ where
 )]
 enum Next {
     Request(Result<Option<Exchange>, Error>),
-    Handled(Result<Result<(), Error>, JoinError>),
     /// The signal changed: the deadline of the close, or `None` when its server dropped.
     Close(Option<Deadline>),
-    /// The HTTP/3 endpoint to advertise changed.
-    Advert,
+    /// The HTTP/3 endpoint to advertise changed to this one, or `None` when the server dropped.
+    Advert(Option<AltSvc>),
 }
 
 /// How the task of a connection ended.
@@ -473,21 +472,27 @@ where
     // the advertisement.
     let mut advertising = true;
     connection.advertise(*advert.borrow_and_update());
+    // The waits for the close and for the advertisement last across the loop, so a request adds
+    // no wait of its own.
+    let mut changed = pin!(closed(&mut signal));
+    let mut advertised = pin!(advertisement(advert));
     loop {
+        // An ended handler leaves the set here, so its end adds no turn of the loop.
+        while let Some(handled) = handlers.try_join_next() {
+            failed |= !matches!(handled, Ok(Ok(())));
+        }
         let next = {
             let mut request = pin!(connection.next());
-            let mut changed = pin!(closed(&mut signal));
-            let mut advertised = pin!(advert.changed());
             poll_fn(|cx| {
                 if !closing && let Poll::Ready(deadline) = changed.as_mut().poll(cx) {
                     return Poll::Ready(Next::Close(deadline));
                 }
-                if advertising && let Poll::Ready(changed) = advertised.as_mut().poll(cx) {
-                    advertising = changed.is_ok();
-                    return Poll::Ready(Next::Advert);
-                }
-                if let Poll::Ready(Some(handled)) = handlers.poll_join_next(cx) {
-                    return Poll::Ready(Next::Handled(handled));
+                if advertising && let Poll::Ready((advert, changed)) = advertised.as_mut().poll(cx) {
+                    advertising = changed.is_some();
+                    if advertising {
+                        advertised.set(advertisement(advert));
+                    }
+                    return Poll::Ready(Next::Advert(changed.flatten()));
                 }
                 request.as_mut().poll(cx).map(Next::Request)
             })
@@ -498,8 +503,7 @@ where
                 closing = true;
                 shutdown(&connection, deadline);
             }
-            Next::Advert => connection.advertise(advertising.then(|| *advert.borrow_and_update()).flatten()),
-            Next::Handled(handled) => failed |= !matches!(handled, Ok(Ok(()))),
+            Next::Advert(alt_svc) => connection.advertise(alt_svc),
             Next::Request(Ok(Some(exchange)))
                 if !matches!(exchange.head().version(), Version::Http10 | Version::Http11) =>
             {
@@ -508,7 +512,6 @@ where
             Next::Request(Ok(Some(exchange))) => {
                 // An HTTP/1.1 handler runs in this task, and the close of the server reaches it.
                 let mut handled = pin!(handler(exchange));
-                let mut changed = pin!(closed(&mut signal));
                 let handled = poll_fn(|cx| {
                     if !closing && let Poll::Ready(deadline) = changed.as_mut().poll(cx) {
                         closing = true;
@@ -531,6 +534,15 @@ where
         failed |= !matches!(handled, Ok(Ok(())));
     }
     !failed & connection.end().await
+}
+
+/// The next advertisement of `advert`, with the receiver for the wait after it: `None` when the
+/// server dropped its sender.
+async fn advertisement(
+    mut advert: watch::Receiver<Option<AltSvc>>,
+) -> (watch::Receiver<Option<AltSvc>>, Option<Option<AltSvc>>) {
+    let changed = advert.changed().await.ok().map(|()| *advert.borrow_and_update());
+    (advert, changed)
 }
 
 /// The deadline of the close of the server, when `signal` changes: `None` when the server dropped

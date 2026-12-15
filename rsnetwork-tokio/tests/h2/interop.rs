@@ -118,9 +118,10 @@ fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 30).expect("not zero"))
 }
 
-/// The receive regions: 16 of 16 KiB for each thread.
+/// The receive regions: 16 for each thread, each of which holds a whole TLS record.
 fn pools(budget: &Budget) -> core::result::Result<Pools, drive::Error> {
-    let slot = Layout::array::<u8>(16 * 1024).map_err(|_| drive::Error::new(Kind::Misuse, "the slot layout"))?;
+    let slot =
+        Layout::array::<u8>(tls::RECORD_BYTES_MAX).map_err(|_| drive::Error::new(Kind::Misuse, "the slot layout"))?;
     Ok(Pools::new(budget, NonZeroU32::new(16).expect("not zero"), slot))
 }
 
