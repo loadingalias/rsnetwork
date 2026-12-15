@@ -22,8 +22,8 @@ rsnetwork is in development and has no release. The [client](client.md#http2) an
    chunk.
 
 A stream holds one chunk at a time. From `data` to the `Sent` event of the chunk, `data` refuses
-with `Kind::Misuse`, and `headers` refuses a trailer section. A chunk with `end_stream` gives no
-`Sent` event, because the body ends with it. To end a body after its last `Sent` event with no
+with `Kind::Misuse`, and `headers` refuses a trailer section. A chunk with `end_stream` also gives
+a `Sent` event, and its stream ends only after that event. To end a body after its last `Sent` event with no
 trailer section, give an empty chunk with `end_stream`. Its DATA frame needs no credit (RFC 9113,
 section 6.9.1), so it goes into the output queue at once. An empty chunk with no `end_stream`
 refuses with `Kind::Misuse`.

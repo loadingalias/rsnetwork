@@ -78,11 +78,12 @@
 //! assert_eq!(head.authority().map(|authority| authority.as_bytes()), Some(&b"www.example.com"[..]));
 //!
 //! // The response on stream 1: a header section, and its body, which ends the stream. The next
-//! // drive sends the body in one DATA frame.
+//! // drive sends the body in one DATA frame, and gives `Sent` when it is in the output queue.
 //! let status = FieldLine { name: b":status", value: b"200", never_indexed: false };
 //! server.headers(&mut outbound, 1, [status].into_iter(), false, Backing::from(Vec::with_capacity(64)))?;
 //! server.data(&mut outbound, 1, Lease::from(b"hello".to_vec()), true)?;
-//! assert!(server.drive(&mut inbound, &mut outbound, now).0.is_none());
+//! let (event, _) = server.drive(&mut inbound, &mut outbound, now);
+//! assert!(matches!(event, Some(Event::Sent { stream: 1 })));
 //!
 //! // The output: the server's SETTINGS frame and WINDOW_UPDATE, the acknowledgement of the
 //! // client's SETTINGS frame, the HEADERS frame, and last the DATA frame.

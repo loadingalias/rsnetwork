@@ -91,10 +91,13 @@ enum Expect {
     Owed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EmptyBody {
+/// Where the body of a response ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEnd {
+    /// At its declared length: [`Http::respond`].
+    Length,
+    /// At its finish: [`Http::respond_streaming`].
     Finish,
-    AwaitEnd,
 }
 
 /// The limits of a server connection, which the caller sets.
@@ -514,10 +517,11 @@ impl Http {
         Ok(true)
     }
 
-    /// Sends the head of `response` to the request of `stream`, at `now`. A length of `Some(0)`
-    /// finishes the response here. On HTTP/2, a response to HEAD or a status of 204 or 304 also
-    /// finishes here. For other responses, send any body bytes with [`write`](Self::write),
-    /// then call [`finish`](Self::finish).
+    /// Sends the head of `response` to the request of `stream`, at `now`. A declared length ends
+    /// the body at its last byte, so a length of `Some(0)` finishes the response here. On HTTP/2,
+    /// the DATA frame of the last byte ends the stream, and a response to HEAD or a status of 204
+    /// or 304 also finishes here. For other responses, send any body bytes with
+    /// [`write`](Self::write), then call [`finish`](Self::finish).
     ///
     /// Gives `false` when the transport still holds the regions of the heads before: wait as
     /// [`wait`](Self::wait) says, and respond again. Refuses with [`Kind::Misuse`] when the stream
@@ -525,28 +529,28 @@ impl Http {
     /// [`Kind::Unsupported`] for a 101 response or a 2xx response to CONNECT: this server does
     /// not change the protocol.
     pub fn respond(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
-        self.respond_head(stream, response, EmptyBody::Finish, now)
+        self.respond_head(stream, response, BodyEnd::Length, now)
     }
 
-    /// Sends the head as [`respond`](Self::respond) does. On HTTP/2, a regular zero-length body stays open
-    /// for [`finish_with_trailers`](Self::finish_with_trailers) or [`finish`](Self::finish).
-    /// A response to HEAD or a status of 204 or 304 still ends at its head on HTTP/2.
+    /// Sends the head as [`respond`](Self::respond) does. On HTTP/2, the body stays open for
+    /// [`finish_with_trailers`](Self::finish_with_trailers) or [`finish`](Self::finish), also at
+    /// its declared length. A response to HEAD or a status of 204 or 304 still ends at its head.
     /// On HTTP/1.1, only chunked framing permits trailers.
     pub fn respond_streaming(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
-        self.respond_head(stream, response, EmptyBody::AwaitEnd, now)
+        self.respond_head(stream, response, BodyEnd::Finish, now)
     }
 
     fn respond_head(
         &mut self,
         stream: Stream,
         response: &Response<'_>,
-        empty: EmptyBody,
+        end: BodyEnd,
         now: Instant,
     ) -> Result<bool, Error> {
         self.writable(now)?;
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_respond(stream, response, now),
-            Protocol::H2(..) => self.h2_respond(stream, response, empty, now),
+            Protocol::H2(..) => self.h2_respond(stream, response, end, now),
             Protocol::Pending => Err(NOT_OPEN),
         }
     }
@@ -581,7 +585,8 @@ impl Http {
     /// queue is full, or, on HTTP/2, while the chunk before waits for the output: wait, and call
     /// again. Refuses with [`Kind::Overload`] when the trailer section is larger than the head
     /// region. On HTTP/1.1, refuses with [`Kind::Misuse`] when the length of the response is
-    /// known: only chunks carry trailers.
+    /// known: only chunks carry trailers. On HTTP/2, refuses with [`Kind::Misuse`] after the body
+    /// of [`respond`](Self::respond) ended at its declared length.
     pub fn finish_with_trailers(
         &mut self,
         stream: Stream,

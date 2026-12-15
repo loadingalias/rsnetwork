@@ -141,10 +141,10 @@ fn echo(
 }
 ```
 
-A response with the length `Some(0)` finishes at `respond`.
-On HTTP/2, a response to HEAD or a status of 204 or 304 also finishes at `respond`.
+A declared length ends the body at its last byte, so a response with the length `Some(0)` finishes at `respond`.
+On HTTP/2, the DATA frame of the last byte ends the stream, and a response to HEAD or a status of 204 or 304 also finishes at `respond`.
 Call `finish` for other responses, including an HTTP/1 response to HEAD with a positive representation length.
-To send HTTP/2 trailers after an empty body, use `respond_streaming`, then `finish_with_trailers`.
+To send HTTP/2 trailers after a body of declared length, use `respond_streaming`, then `finish_with_trailers`.
 An unknown length selects chunks on HTTP/1.1. On HTTP/1.0, the body ends at connection close. On HTTP/2, it ends with the stream.
 
 ## Streams
@@ -173,7 +173,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `accept(stream, now)` | `true`: the request body is accepted, and a request that waits for `100 Continue` gets it before the response head. `false`, on HTTP/1.1 only: the output queue has no room: send the output, and call again. See [100 Continue](#100-continue) |
 | `respond(stream, &response, now)` | `true`: the response head went out. `false`: the transport still holds the regions of the heads before |
 | `write(stream, &data, now)`, `finish(stream, now)` | The response body, with no copy, and its end. A call that finds no room refuses with `Kind::Overload`: send the output, and call again. Over TLS, `output(&mut pool)` seals the plaintext that waits |
-| `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the transport holds the regions of the heads before, while the output queue is full, or, on HTTP/2, while the chunk before waits for the output: send the output, and call again. A section larger than `head.head_bytes` refuses at once with `Kind::Overload`. On HTTP/1.1, only a body of unknown length, in chunks, has trailers |
+| `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the transport holds the regions of the heads before, while the output queue is full, or, on HTTP/2, while the chunk before waits for the output: send the output, and call again. A section larger than `head.head_bytes` refuses at once with `Kind::Overload`. On HTTP/1.1, only a body of unknown length, in chunks, has trailers. On HTTP/2, a body of `respond` that ended at its declared length has none |
 | `prioritize(stream, priority)` | On HTTP/2, gives the response the priority, and the send scheduler orders it by it from the next frame. A later PRIORITY_UPDATE of the client changes it again. On HTTP/1.1, and for a stream whose response ended, it changes nothing. See [multiplexing](multiplexing.md#set-the-priority-of-a-response) |
 | `cancel(stream)` | Ends the exchange: see [cancel](#cancel) |
 | `close(stream)` | Ends the handler of the stream, and frees its place. A response that is not finished is cancelled |

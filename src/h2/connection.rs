@@ -817,7 +817,7 @@ impl Connection {
     /// `end_stream` ends the body with the last byte of the chunk. In each drive, the scheduler
     /// sends DATA frames of at most 16,384 bytes in the order of the priorities of the streams,
     /// within the two send windows, as views of `data`. When the chunk is all in the output queue, the drive gives
-    /// [`Event::Sent`]: give the next chunk then. A stream holds one chunk at a time, so a
+    /// [`Event::Sent`]: give the next chunk then. A chunk with `end_stream` gives it too. A stream holds one chunk at a time, so a
     /// stream that waits for credit holds back only itself.
     ///
     /// An empty `data` with `end_stream` needs no credit, so its DATA frame goes into the output

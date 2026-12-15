@@ -387,6 +387,22 @@ fn http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls()
 }
 
 #[test]
+fn a_body_of_declared_length_ends_at_its_last_byte_and_a_later_finish_completes_it() {
+    let mut pair = Pair::plain();
+    let a = pair.send(&get(b"/a"), later(), at(0));
+    let (stream, _) = pair.request(at(0));
+    assert!(pair.server.respond(stream, &ok(Some(5)), at(0)).unwrap());
+    pair.server
+        .write(stream, &Lease::from(b"hello".to_vec()), at(0))
+        .unwrap();
+    // The client gets the whole response before the finish, and the server drives in between.
+    pair.response(a, at(0)).unwrap();
+    assert_matches!(pair.collect(a, at(0)), (body, Collect::Complete(None)) if body == b"hello");
+    pair.server.finish(stream, at(0)).unwrap();
+    assert_eq!(pair.server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
+}
+
+#[test]
 fn a_complete_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_partial() {
     // Over TCP, the count is exact: each DATA payload byte that the transport accepted.
     let mut pair = Pair::plain();

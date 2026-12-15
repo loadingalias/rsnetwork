@@ -165,6 +165,8 @@ pub(crate) struct Outflow {
     pub(crate) written: u64,
     /// A chunk of the body waits for its `Event::Sent`.
     pub(crate) chunk: bool,
+    /// The chunk that waits ends the stream: the body ended at its declared length.
+    pub(crate) last: bool,
     /// The application finished the body.
     pub(crate) finished: bool,
     /// The frame that ends the stream is in the output queue. After a `finish` while a chunk
@@ -185,6 +187,7 @@ impl Outflow {
             length,
             written: 0,
             chunk: false,
+            last: false,
             finished: end_stream,
             ended: end_stream,
         }
@@ -201,19 +204,28 @@ impl Outflow {
         self.length.is_some_and(|length| self.written != length)
     }
 
-    /// Queues `data` as the next chunk of stream `id`, with no copy. A chunk with bytes waits in
-    /// its stream, so a full output queue cannot refuse it.
+    /// Queues `data` as the next chunk of stream `id`, with no copy, and with the end of the
+    /// stream when `last`. A chunk with bytes waits in its stream, so a full output queue cannot
+    /// refuse it.
     pub(crate) fn write(
         &mut self,
         connection: &mut Connection,
         outbound: &mut Outbound,
         id: u32,
         data: &Lease,
+        last: bool,
     ) -> Result<(), Error> {
-        connection.data(outbound, id, data.clone(), false)?;
+        connection.data(outbound, id, data.clone(), last)?;
         self.written += data.initialized() as u64;
-        self.chunk = true;
+        (self.chunk, self.last) = (true, last);
         Ok(())
+    }
+
+    /// The chunk that waited is in the output queue, with the end of the stream when it was the
+    /// last.
+    pub(crate) fn sent(&mut self) {
+        self.chunk = false;
+        self.ended |= self.last;
     }
 
     /// Queues the frame that ends stream `id`, after the application finished the body and its

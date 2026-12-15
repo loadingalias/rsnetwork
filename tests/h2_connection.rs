@@ -1120,7 +1120,7 @@ fn data_goes_out_with_no_copy() {
     let data = Lease::from(b"hello".to_vec());
     let sent = client.connection.data(&mut client.outbound, stream, data.clone(), true);
     assert_eq!(sent.map_err(|error| error.kind()), Ok(()));
-    assert_eq!(client.run(), (vec![], WAIT));
+    assert_eq!(client.run(), (vec![Seen::Sent(stream)], WAIT));
     let header = client.outbound.submit().expect("the header");
     assert_eq!(header.region.bytes(), head(5, 0x0, 0x1, 1));
     client.outbound.ack(header.id, 9).expect("outstanding");

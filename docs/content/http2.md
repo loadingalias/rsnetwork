@@ -283,7 +283,7 @@ and is within its limit. Its input waits for your handlers, as the TCP window ma
 wait. The other frames of the connection wait too, so end the handler of a reset stream soon.
 
 A stream that ends with END_STREAM in both directions, or with your `reset`, frees its slot at
-once. A client holds the slots of reset streams too: `open` refuses with `Kind::Overload` until
+once. When your END_STREAM is on a chunk, the slot frees at the `Sent` event of that chunk. A client holds the slots of reset streams too: `open` refuses with `Kind::Overload` until
 you close one.
 
 ### Messages

@@ -7,7 +7,7 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Closed, Delivery, EmptyBody, Expect, Response};
+use super::{BodyEnd, Closed, Delivery, Expect, Response};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, misuse, storage};
 use crate::h1;
@@ -297,7 +297,7 @@ impl Http3 {
         response: &Response<'_>,
         now: Instant,
     ) -> Result<bool, Error> {
-        self.respond_head(q, stream, response, EmptyBody::Finish, now)
+        self.respond_head(q, stream, response, BodyEnd::Length, now)
     }
 
     /// Sends the head as [`respond`](Self::respond) does. A zero-length body stays open for
@@ -309,7 +309,7 @@ impl Http3 {
         response: &Response<'_>,
         now: Instant,
     ) -> Result<bool, Error> {
-        self.respond_head(q, stream, response, EmptyBody::AwaitEnd, now)
+        self.respond_head(q, stream, response, BodyEnd::Finish, now)
     }
 
     fn respond_head(
@@ -317,7 +317,7 @@ impl Http3 {
         q: &mut quic::Connection,
         stream: Stream,
         response: &Response<'_>,
-        empty: EmptyBody,
+        end: BodyEnd,
         now: Instant,
     ) -> Result<bool, Error> {
         self.writable(now)?;
@@ -350,7 +350,7 @@ impl Http3 {
                 .chain(message::lines(fields))
                 .chain(length_line)
         };
-        let end = bodiless || (length == Some(0) && empty == EmptyBody::Finish);
+        let end = bodiless || (length == Some(0) && end == BodyEnd::Length);
         self.h3.lines(exchange.id, lines, end)?;
         let (start, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
         exchange.expect = Expect::None;

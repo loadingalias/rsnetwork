@@ -362,7 +362,7 @@ impl Streams {
     /// slot stays held until the application closes it.
     fn close_done(&mut self, index: usize) {
         let stream = &self.table[index];
-        if stream.sending == Part::Done && stream.receiving == Part::Done {
+        if stream.sending == Part::Done && stream.receiving == Part::Done && !matches!(stream.body, Body::Sent) {
             self.end_at(index, Closed::Ended);
         }
     }
@@ -1016,11 +1016,11 @@ impl Streams {
             if rest.initialized() > 0 {
                 *data = rest;
                 *queued = stays;
-            } else if end {
-                stream.body = Body::Idle;
-                stream.sending = Part::Done;
-                self.close_done(index);
             } else {
+                // A chunk that ends the stream closes it at its `Event::Sent`.
+                if end {
+                    stream.sending = Part::Done;
+                }
                 stream.body = Body::Sent;
                 assert!(
                     self.sent.len() < self.limit,
@@ -1039,6 +1039,7 @@ impl Streams {
         let id = self.sent.pop_front()?;
         let index = self.ringed(id);
         self.table[index].body = Body::Idle;
+        self.close_done(index);
         Some(id)
     }
 

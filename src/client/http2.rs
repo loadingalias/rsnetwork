@@ -364,7 +364,9 @@ impl Http2 {
         let index = self.chunk_sent(stream, index, now)?.ok_or(CHUNK_WAITS)?;
         let exchange = &mut self.exchanges[index];
         let (session, outbound) = self.link.engine();
-        exchange.out.write(session.connection(), outbound, exchange.id, data)?;
+        exchange
+            .out
+            .write(session.connection(), outbound, exchange.id, data, false)?;
         self.pump(now).map(drop)
     }
 
@@ -921,7 +923,7 @@ impl Http2 {
             }
             Step::Sent { stream } => {
                 if let Some(index) = at(&mut self.exchanges, stream) {
-                    self.exchanges[index].out.chunk = false;
+                    self.exchanges[index].out.sent();
                 }
             }
             Step::GoAway { last_stream } => {

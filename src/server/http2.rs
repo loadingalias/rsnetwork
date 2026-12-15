@@ -13,7 +13,7 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
-use super::{AltSvc, Delivery, EmptyBody, Expect, Http, Limits, Protocol, Response};
+use super::{AltSvc, BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response};
 use crate::body::Inflow;
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
@@ -51,6 +51,7 @@ struct Out {
     partial: u64,
     /// The transport accepted the frame that ends the stream.
     complete: bool,
+    end: BodyEnd,
     error: Option<Error>,
 }
 
@@ -524,7 +525,7 @@ impl Http {
         if exchange.closed
             && matches!(exchange.stage, Stage::Given)
             && !exchange.ended
-            && exchange.out.is_none_or(|out| !out.flow.finished)
+            && exchange.out.is_none_or(|out| !(out.flow.finished || out.flow.last))
         {
             exchange.refuse(ErrorCode::CANCEL, Outcome::Cancelled);
         }
@@ -738,7 +739,7 @@ impl Http {
                 if let Some(index) = h2.find(Stream(u64::from(stream)))
                     && let Some(out) = &mut h2.exchanges[index].out
                 {
-                    out.flow.chunk = false;
+                    out.flow.sent();
                 }
             }
             // The engine drains the streams up to the last one, and then ends.
@@ -819,7 +820,7 @@ impl Http {
         let h2 = self.h2();
         let index = h2.given(stream)?;
         let exchange = &h2.exchanges[index];
-        if exchange.ended && exchange.out.is_none_or(|out| !out.flow.finished) {
+        if exchange.ended && exchange.out.is_none_or(|out| !(out.flow.finished || out.flow.ended)) {
             return Err(Error::new(
                 Kind::Partial,
                 "the stream ended before the end of the response",
@@ -832,7 +833,7 @@ impl Http {
         &mut self,
         stream: Stream,
         response: &Response<'_>,
-        empty: EmptyBody,
+        end: BodyEnd,
         now: Instant,
     ) -> Result<bool, Error> {
         let index = self.h2_live(stream)?;
@@ -862,7 +863,7 @@ impl Http {
             .chain(alt_svc)
             .chain(message::lines(fields))
             .chain(length_line);
-        let end_stream = bodiless || (length == Some(0) && empty == EmptyBody::Finish);
+        let end_stream = bodiless || (length == Some(0) && end == BodyEnd::Length);
         let (session, ..) = self.h2_parts();
         if session.connection().block_room(lines.clone()) > self.limits.head.head_bytes {
             return Err(Error::new(
@@ -888,6 +889,7 @@ impl Http {
             accepted: 0,
             partial: 0,
             complete: false,
+            end,
             error: None,
         });
         self.pump(now)?;
@@ -925,12 +927,15 @@ impl Http {
         if out.flow.passes(len) {
             return Err(misuse("the body passes the length of the response"));
         }
+        // The DATA frame of the last declared byte ends the stream.
+        let last = out.end == BodyEnd::Length && out.flow.length == Some(out.flow.written + len);
         let index = self.h2_chunk_sent(stream, now)?.ok_or(CHUNK_WAITS)?;
         // No drive moves this exchange.
         let (session, h2, outbound) = self.h2_parts();
         let exchange = &mut h2.exchanges[index];
         if let Some(out) = &mut exchange.out {
-            out.flow.write(session.connection(), outbound, exchange.id, data)?;
+            out.flow
+                .write(session.connection(), outbound, exchange.id, data, last)?;
         }
         self.pump(now).map(drop)
     }
@@ -944,6 +949,9 @@ impl Http {
         }
         if let Some(out) = &mut self.h2().exchanges[index].out {
             out.flow.finished = true;
+        }
+        if out.flow.last {
+            return Ok(());
         }
         self.h2_end(index)?;
         self.pump(now).map(drop)
@@ -969,6 +977,11 @@ impl Http {
         let (_, out) = self.h2_body(stream)?;
         if out.flow.short() {
             return Err(SHORT);
+        }
+        if out.flow.last {
+            return Err(misuse(
+                "the body ended at its declared length: respond_streaming keeps a body open for trailers",
+            ));
         }
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
