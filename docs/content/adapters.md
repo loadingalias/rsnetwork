@@ -175,6 +175,15 @@ concerns: the handle of each stream that changed, the first handle that waits fo
 new driver when the driver ends. A wake of each handle at each event costs work for each stream at
 each turn. A wake of only the driver stalls the others.
 
+A server loop that calls `request` again soon after each request, and runs each HTTP/2 handler in
+a task of its own, makes its `request` calls the owner of the I/O with `own_io`, as the Tokio and
+rsasync servers do. The owner keeps the drive while it runs, so the calls of the handlers move no
+bytes: they queue their output and return, and the next turn of the owner sends the output of many
+streams in one write. A handler call that must wait while the owner runs takes the drive, so no
+call waits for an owner that does other work. Call `yield_drive` before an HTTP/2 handler runs in
+the task of the loop. `request` gives up the drive by itself before an HTTP/1.1 handler and before
+the drain.
+
 The handles that wait for a place wait in two orders, and each move of the connection wakes the
 first handle of each one:
 

@@ -186,7 +186,11 @@ impl Server {
         let (close, signal) = watch::channel(None);
         let advert = Arc::new(watch::Sender::new(None));
         // The connection of an accepted socket, or `None` when `make` or the socket refused.
-        let start = move |stream| Http::new(make().ok()?, stream, pools.clone()).ok();
+        let start = move |stream| {
+            let mut connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
+            connection.own_io();
+            Some(connection)
+        };
         let signals = (signal, advert.subscribe());
         let task = tokio::spawn(accept(listener, connections_max, start, Arc::new(handler), signals));
         Self {

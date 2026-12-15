@@ -117,9 +117,9 @@ pub trait Transport: Sized {
     /// [`Turn::Now`] when bytes moved or the connection has more work, and [`Turn::Wait`] with
     /// what the connection waits for. A transport that sends with no call, as a send queue does,
     /// can keep the value of the call in `state`, when `hold` allows it. Then it gives the value
-    /// after it took the output of the call. With [`Hold::Never`], a turn whose call queued output
-    /// gives `Done` with no interest, and leaves that output to the call that waits: its next turn
-    /// moves the output of each call before it together. Refuses with the error of `call` or of
+    /// after it took the output of the call. With [`Hold::Never`], a turn whose call gives a value
+    /// gives `Done` with no interest, and moves no bytes: the call that drives moves them at its
+    /// next turn, with the bytes of each call before it. Refuses with the error of `call` or of
     /// the transport.
     fn turn<T>(
         &mut self,
@@ -191,9 +191,9 @@ pub enum Hold {
     /// No other call of the connection waits, so no other call moves that output. Thus the call
     /// can hold its value until the transport took the output.
     Output,
-    /// Another call of the connection waits, and moves the output after this call: the call
-    /// gives its value at once, and leaves its output to that call. So one move takes the output
-    /// of each call before it.
+    /// Another call of the connection waits, or an owner keeps the drive, and moves the bytes
+    /// after this call: the call gives its value at once, and moves no bytes. So one move takes
+    /// the output of each call before it.
     Never,
 }
 
@@ -337,9 +337,30 @@ impl<B: Share<Connection: Streams>> Handle<B> {
         mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
         // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
-        let mut wait = DropGuard::new(self.wait(waits), |wait| self.leave(&wait));
+        let mut wait = DropGuard::new(self.wait(waits), |wait| self.leave(&wait.registration));
         let mut timer = pin!(B::Timer::default());
-        poll_fn(|cx| self.poll(cx, &mut wait, &mut call, timer.as_mut())).await
+        poll_fn(|cx| {
+            let Wait { registration, state } = &mut *wait;
+            self.poll(cx, registration, state, &mut call, timer.as_mut())
+        })
+        .await
+    }
+
+    /// Calls `call` as [`until`](Self::until) does, for the owner of the I/O of the connection:
+    /// its registration lasts across its calls, as [`shared::Shared::own`] says.
+    async fn until_owned<T>(
+        &self,
+        owner: &mut shared::Registration,
+        mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
+        let mut state = B::Call::default();
+        let mut timer = pin!(B::Timer::default());
+        poll_fn(|cx| self.poll(cx, owner, &mut state, &mut call, timer.as_mut())).await
+    }
+
+    /// The registration of the owner of the I/O of the connection.
+    fn own(&self) -> shared::Registration {
+        B::with(&self.0, shared::Shared::own)
     }
 
     /// A new call that waits for `waits` when it gives `None`.
@@ -350,20 +371,21 @@ impl<B: Share<Connection: Streams>> Handle<B> {
         }
     }
 
-    /// Ends `wait` before its value: it leaves its place, and gives its drive on.
-    fn leave<T>(&self, wait: &Wait<B, T>) {
-        waking(|wakes| B::with(&self.0, |state| state.leave(&wait.registration, wakes)));
+    /// Ends the call of `registration` before its value: it leaves its place, and gives its drive
+    /// on.
+    fn leave(&self, registration: &shared::Registration) {
+        waking(|wakes| B::with(&self.0, |state| state.leave(registration, wakes)));
     }
 
     /// One poll of [`until`](Self::until). A call that is ready left its place.
     fn poll<T>(
         &self,
         cx: &mut Context<'_>,
-        wait: &mut Wait<B, T>,
+        registration: &mut shared::Registration,
+        state: &mut B::Call<T>,
         call: &mut impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
         mut timer: Pin<&mut B::Timer>,
     ) -> Poll<Result<Option<T>, Error>> {
-        let Wait { registration, state } = wait;
         for _ in 0..TURNS_PER_POLL {
             let next = waking(|wakes| {
                 B::with(&self.0, |shared| {

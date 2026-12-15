@@ -66,12 +66,6 @@ impl shared::Interest for Interest {
     }
 }
 
-/// The output bytes of `connection` that the socket did not take: in its queue, and before it.
-fn unsent<C: Io>(connection: &C) -> u64 {
-    let outstanding = connection.outstanding();
-    outstanding.bytes.strict_add(outstanding.unqueued_bytes)
-}
-
 /// What `next` waits for, or `None` when it does not wait.
 fn interest(next: Next) -> Option<Interest> {
     match next {
@@ -194,10 +188,9 @@ impl<C: Io> Transport for Socket<C> {
             // still call: such a call gives what a call after the release gives.
             return Ok(Turn::Done(call(&mut self.connection, Clock.now())?, None));
         };
-        let before = unsent(&self.connection);
         if let Some(value) = call(&mut self.connection, Clock.now())? {
-            // With no interest, the shared record wakes the call that waits.
-            if hold == Hold::Never && unsent(&self.connection) > before {
+            // With no interest, the shared record wakes the call that drives.
+            if hold == Hold::Never {
                 return Ok(Turn::Done(Some(value), None));
             }
             // The output of the call goes now, also when the next call comes late. A pump

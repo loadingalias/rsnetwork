@@ -7,7 +7,9 @@
 //! the connection gives the streams that changed, and only their handles wake: no task, no
 //! channel, and no copy. The call of another handle can give the connection an event that the
 //! driver does not wait for, such as an earlier deadline or output for the transport. Then the
-//! driver wakes, and waits again for each event of the connection. A handle that waits for a
+//! driver wakes, and waits again for each event of the connection. A connection can have an owner
+//! of its I/O ([`Shared::own`]), such as the request loop of a server: it keeps the drive while it
+//! runs, so the calls of the other handles move no bytes. A handle that waits for a
 //! place of the connection waits in its order: one order for a new stream, and one for the calls
 //! of a stream, such as room for a head. When the connection moves, only the first handle of each
 //! order wakes. A call of a stream that cannot take its place gives the wake to the next one,
@@ -81,6 +83,8 @@ pub struct Registration {
     waits: Waits,
     /// The call took its place in the order of the places: a wake takes it out again.
     queued: bool,
+    /// The calls of the owner of the I/O of the connection: see [`Shared::own`].
+    owner: bool,
 }
 
 /// What one turn of the transport did for a call.
@@ -136,6 +140,8 @@ struct Driver<I> {
     waker: Waker,
     /// What its last turn waits for, or `None` after a wake that makes it turn again.
     armed: Option<I>,
+    /// The driver is the owner of the I/O, which keeps the drive while it runs.
+    owner: bool,
 }
 
 impl<T: Transport> Shared<T> {
@@ -170,11 +176,25 @@ impl<T: Transport> Shared<T> {
             key: self.next,
             waits,
             queued: false,
+            owner: false,
         }
     }
 
-    /// Whether no call other than that of `registration` waits. Then no other call moves the
-    /// bytes of the connection after this one ends. So a binding whose transport sends with no
+    /// Records the owner of the I/O of the connection: one task whose calls wait for a change of
+    /// the connection and turn again after each value, such as the request loop of a server. It
+    /// keeps the drive between its calls, so each other call gives its value at once and leaves
+    /// its bytes to the owner. A call that must wait while the owner runs takes the drive. Give the
+    /// registration to each call of the owner, and to [`leave`](Self::leave) when the owner stops
+    /// turning, for example before a handler runs in its task.
+    pub fn own(&mut self) -> Registration {
+        Registration {
+            owner: true,
+            ..self.register(Waits::Connection)
+        }
+    }
+
+    /// Whether no call other than that of `registration` waits, and no owner keeps the drive. Then
+    /// no other call moves the bytes of the connection after this one ends. So a binding whose transport sends with no
     /// call can hold the value of this call until the transport took its output.
     pub fn alone(&self, registration: &Registration) -> bool {
         let mine = |waiter: u64| waiter == registration.key;
@@ -222,7 +242,23 @@ impl<T: Transport> Shared<T> {
                 if value.is_some() && waits != Waits::Connection {
                     self.wake_place(Some(key), wakes);
                 }
-                self.leave(registration, wakes);
+                if registration.owner {
+                    // The owner turns again soon, and its next turn moves the bytes of each call
+                    // before it: it keeps the drive, and needs no wake while it runs.
+                    self.watchers.retain(|&(waiter, _)| waiter != key);
+                    let driver = self.driver.get_or_insert_with(|| Driver {
+                        key,
+                        waker: waker.clone(),
+                        armed: None,
+                        owner: true,
+                    });
+                    if driver.key == key {
+                        driver.armed = None;
+                        return Step::Ready(Ok(value));
+                    }
+                } else {
+                    self.leave(registration, wakes);
+                }
                 self.rearm(after, wakes);
                 Step::Ready(Ok(value))
             }
@@ -235,7 +271,13 @@ impl<T: Transport> Shared<T> {
                     self.moved(Some(key), wakes);
                 }
                 self.enter(registration, waker, wakes);
-                if self.driver.as_ref().is_some_and(|driver| driver.key != key) {
+                // An owner that runs can be busy with other work, so a call that waits takes its
+                // drive. The owner takes it back when no call drives.
+                if self
+                    .driver
+                    .as_ref()
+                    .is_some_and(|driver| driver.key != key && !(driver.owner && driver.armed.is_none()))
+                {
                     self.rearm(Some(interest), wakes);
                     return Step::Pending;
                 }
@@ -243,6 +285,7 @@ impl<T: Transport> Shared<T> {
                     key,
                     waker: waker.clone(),
                     armed: Some(interest),
+                    owner: registration.owner,
                 });
                 Step::Drive(interest)
             }

@@ -591,6 +591,7 @@ where
     R: Future<Output = ()>,
 {
     let (mut failed, mut closing) = (false, false);
+    connection.own_io();
     loop {
         // The wait for a request ends at the close of the server, which starts the shutdown.
         let request = {
@@ -634,8 +635,12 @@ where
                     *held = Some(task);
                 }
             }),
-            // With no free task, the handler runs here, and the next request comes after it.
-            Err(handling) => until_close(handling, &mut shutdown(&connection, close, &mut closing)).await,
+            // With no free task, the handler runs here, and moves its own bytes. The next request
+            // comes after it.
+            Err(handling) => {
+                connection.yield_drive();
+                until_close(handling, &mut shutdown(&connection, close, &mut closing)).await;
+            }
         }
     }
     // The connection takes no more requests: each handler ends, and then the connection releases.

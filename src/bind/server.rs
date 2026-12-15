@@ -21,7 +21,7 @@ use super::{Handle, Share};
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::drive::{Error, Kind, queued};
-use crate::host::shared::{BodyStep, Waits};
+use crate::host::shared::{BodyStep, Registration, Waits};
 use crate::host::{self, Io as _, Pools};
 #[cfg(feature = "tower")]
 use crate::http::tower::{self, ReadBody, RequestBody, Service};
@@ -47,7 +47,8 @@ const REGIONS_PER_YIELD: u32 = 32;
 ///
 /// It has the calls of [`server::Http`], with its rules. [`request`](Self::request) gives each
 /// request on its own [`Exchange`], which can go to a task of its own. The handle that awaits
-/// drives the connection for each exchange, under a short lock. It wakes only the handles whose
+/// drives the connection for each exchange, under a short lock, or the loop that calls `request`
+/// after [`own_io`](Self::own_io). It wakes only the handles whose
 /// streams changed: no task, no channel, and no copy. On HTTP/1.1, the next request comes after
 /// the exchange before it dropped and the transport accepted its response. On HTTP/2, requests
 /// come while the exchanges before them go on, at most `SETTINGS_MAX_CONCURRENT_STREAMS`.
@@ -56,6 +57,16 @@ const REGIONS_PER_YIELD: u32 = 32;
 /// resets.
 pub struct Http<B: Share<Connection = server::Http>> {
     handle: Handle<B>,
+    /// The registration of [`request`](Self::request) after [`own_io`](Self::own_io): the owner of
+    /// the I/O of the connection.
+    owner: Option<Registration>,
+}
+
+/// A connection that drops gives up its drive, so a call that waits drives.
+impl<B: Share<Connection = server::Http>> Drop for Http<B> {
+    fn drop(&mut self) {
+        self.yield_drive();
+    }
 }
 
 impl<B: Share<Connection = server::Http>> fmt::Debug for Http<B> {
@@ -71,21 +82,44 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     pub fn new(server: server::Http, stream: B::Stream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
             handle: Handle::new(server, stream, pools)?,
+            owner: None,
         })
+    }
+
+    /// Makes the calls of [`request`](Self::request) the owner of the I/O of the connection, for
+    /// a loop that calls `request` again soon after each request and runs each handler of HTTP/2
+    /// in a task of its own, as the server of a binding does. Then the loop moves the bytes of
+    /// each exchange, and the calls of the exchanges move none: no system call, and one send for
+    /// the output of many streams. Call [`yield_drive`](Self::yield_drive) before a handler of
+    /// HTTP/2 runs in the task of the loop.
+    pub fn own_io(&mut self) {
+        self.owner.get_or_insert_with(|| self.handle.own());
     }
 
     /// Gives the next request on its own exchange when it arrives. Gives `None` when the
     /// connection takes no more requests: the client closed, the connection closes, or it ended.
     /// Refuses as [`server::Http::request`] does.
     pub async fn request(&mut self) -> Result<Option<Exchange<B>>, Error> {
-        let request = self.handle.until(Waits::Connection, |server, now| {
+        let call = |server: &mut server::Http, now| {
             Ok(match server.request(now)? {
                 Some(request) => Some(Some(request)),
                 None if matches!(server.wait(), host::Wait::Linger { .. } | host::Wait::Ended(_)) => Some(None),
                 None => None,
             })
-        });
-        let request = request.await?.flatten();
+        };
+        let request = match &mut self.owner {
+            Some(owner) => self.handle.until_owned(owner, call).await,
+            None => self.handle.until(Waits::Connection, call).await,
+        };
+        let request = request?.flatten();
+        // A handler of HTTP/1.1 runs in this task, and the drain waits for the handlers: then the
+        // calls of the other handles drive.
+        if request
+            .as_ref()
+            .is_none_or(|(_, head)| matches!(head.version(), Version::Http10 | Version::Http11))
+        {
+            self.yield_drive();
+        }
         Ok(request.map(|(stream, head)| Exchange {
             handle: self.handle.clone(),
             stream,
@@ -94,6 +128,15 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             #[cfg(feature = "http")]
             regions: 0,
         }))
+    }
+
+    /// Gives up the drive of the connection until the next [`request`](Self::request). Call it
+    /// before a handler of HTTP/2 runs in the task that calls `request`: then the calls of that
+    /// handler move their own bytes.
+    pub fn yield_drive(&self) {
+        if let Some(owner) = &self.owner {
+            self.handle.leave(owner);
+        }
     }
 
     /// Advertises the HTTP/3 endpoint `alt_svc` on each later response, as
@@ -116,6 +159,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     pub async fn close(self) -> Result<Closed, Error> {
         let now = B::now();
         let never = Deadline::at(Instant::new(now.domain(), u64::MAX));
+        self.yield_drive();
         self.handle.change(|server| server.shutdown(never, now))?;
         // Each call gives the time to the server, so its linger and its deadlines end.
         let released = self.handle.until(Waits::Connection, |server, now| {
@@ -354,8 +398,14 @@ impl<B: Share<Connection = server::Http>> Incoming<B> {
     pub fn poll_next(&mut self, cx: &mut Context<'_>, mut timer: Pin<&mut B::Timer>) -> Poll<Result<Part, Error>> {
         let handle = self.handle().ok_or(ENDED)?;
         let stream = self.stream;
-        let wait = self.wait.get_or_insert_with(|| handle.wait(Waits::Stream(stream)));
-        let part = ready!(handle.poll(cx, wait, &mut |server, now| server.next(stream, now), timer.as_mut()));
+        let Wait { registration, state } = self.wait.get_or_insert_with(|| handle.wait(Waits::Stream(stream)));
+        let part = ready!(handle.poll(
+            cx,
+            registration,
+            state,
+            &mut |server, now| server.next(stream, now),
+            timer.as_mut()
+        ));
         // The read that ended left its place.
         self.wait = None;
         timer.set(B::Timer::default());
@@ -377,7 +427,7 @@ impl<B: Share<Connection = server::Http>> Drop for Incoming<B> {
         if let Some(wait) = &self.wait
             && let Some(handle) = self.handle()
         {
-            handle.leave(wait);
+            handle.leave(&wait.registration);
         }
     }
 }

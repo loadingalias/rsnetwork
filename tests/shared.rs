@@ -249,9 +249,18 @@ struct Handle {
 
 impl Handle {
     fn new(shared: &mut Shared<Memory>, waits: Waits) -> Self {
+        Self::of(shared.register(waits))
+    }
+
+    /// The handle of the owner of the I/O.
+    fn owner(shared: &mut Shared<Memory>) -> Self {
+        Self::of(shared.own())
+    }
+
+    fn of(registration: Registration) -> Self {
         let count = Arc::new(Count::default());
         Self {
-            registration: shared.register(waits),
+            registration,
             waker: Waker::from(Arc::clone(&count)),
             count,
         }
@@ -335,6 +344,38 @@ fn get() -> Request<'static> {
 
 fn later() -> Deadline {
     Deadline::at(at(60_000))
+}
+
+/// A call that drives the connection and gives a value at once, as a request loop does.
+fn drive(client: &mut client::Http2, now: Instant) -> Result<Option<()>, Error> {
+    client.drive(now).map(Some)
+}
+
+/// The owner of the I/O gives a value and runs on: it keeps the drive, so another call is not
+/// alone, and its value wakes nobody. Then the owner waits, and drives.
+#[test]
+fn an_owner_keeps_the_drive_while_it_runs() {
+    let mut shared = Shared::new(Memory::new(8));
+    let mut owner = Handle::owner(&mut shared);
+    let mut other = Handle::new(&mut shared, Waits::Connection);
+    assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Ready(Some(())));
+    assert!(!shared.alone(&other.registration), "the owner keeps the drive");
+    assert_eq!(poll(&mut shared, &mut other, drive), Polled::Ready(Some(())));
+    assert_eq!(owner.wakes(), 0, "a running owner needs no wake");
+    assert_eq!(poll(&mut shared, &mut owner, |_, _| Ok(None::<()>)), Polled::Drives);
+}
+
+/// The owner runs, for example a handler in its task: a call that must wait takes the drive, so
+/// no call waits for an owner that does other work. The owner then waits for a wake.
+#[test]
+fn a_call_that_waits_while_the_owner_runs_takes_the_drive() {
+    let mut shared = Shared::new(Memory::new(8));
+    let stream = send(&mut shared, later());
+    let mut owner = Handle::owner(&mut shared);
+    let mut handle = Handle::new(&mut shared, Waits::Stream(stream));
+    assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Ready(Some(())));
+    assert_eq!(poll(&mut shared, &mut handle, response(stream)), Polled::Drives);
+    assert_eq!(poll(&mut shared, &mut owner, |_, _| Ok(None::<()>)), Polled::Waits);
 }
 
 /// The handles of two streams wait, and the response of the second arrives in a turn of the

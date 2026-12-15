@@ -528,7 +528,7 @@ impl Link {
         // The call that waits seals and queues this output with that of each call before it, at
         // its next turn. With no interest, the shared record wakes it.
         if hold == Hold::Never
-            && let Some((value, true)) = given
+            && let Some((value, _)) = given
         {
             return Ok(Turn::Done(Some(value), None));
         }
