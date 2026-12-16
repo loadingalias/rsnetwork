@@ -455,9 +455,10 @@ connection share no visible byte. Listeners of one set of keys, each with its ow
 can serve one address: for example one socket on each thread, in a reuse-port group. The kernel
 gives each datagram to a socket by a hash of its addresses. When a client moves to a new address,
 its datagrams can reach another worker. `rsnetwork::bind::quic::Workers` joins the endpoints of
-these listeners. An endpoint gives each receive region whose first datagram has an ID of another
-worker to the queue of that worker, with no copy, and that worker opens it. Each connection stays
-on the worker that took its first datagram.
+these listeners. The listener checks for a stateless reset and routes the first datagram once.
+If the route names another worker, the listener gives that worker the whole receive region without a copy.
+The receiving worker still checks the connection ID and authenticates the packet.
+Each connection stays on the worker that took its first datagram.
 
 On rsasync, `quic::Server::serve` does all of this on the local workers of the runtime, on Linux.
 It binds one socket on each worker in a reuse-port group, makes the listener of each worker with

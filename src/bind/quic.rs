@@ -1020,25 +1020,38 @@ impl<S: Socket> State<S> {
         wakes: &mut Vec<Waker>,
     ) -> Option<(usize, Path)> {
         let cid_bytes = self.cid_bytes?;
-        if let (Some((workers, own)), End::Server(listener)) = (&self.group, &self.end)
+        // Route the first datagram while the worker can still give the whole region to its owner.
+        let mut first_route = None;
+        if let (Some((workers, own)), End::Server(listener)) = (&self.group, &mut self.end)
             && !forwarded
+            && received.len != 0
         {
-            let bytes = &region.bytes()[..received.len.min(region.initialized())];
+            let bytes = region.bytes().get(..received.len)?;
             let first = received
                 .endpoint
                 .segment
                 .map_or(bytes.len(), |size| size.get().min(bytes.len()));
-            if let Some(worker) = listener.worker_of(&bytes[..first]) {
+            let path = Path {
+                local: received.endpoint.local,
+                peer: received.endpoint.peer,
+            };
+            let route = listener.route(path, &bytes[..first], reply, now);
+            if let Ok(Route::Forward(worker)) = route {
                 workers.give(*own, worker, region, received, wakes);
                 return None;
             }
+            first_route = Some(route);
         }
         let (path, walk) = received.packets(region, cid_bytes).ok()?;
         let mut walk = walk.split();
         let mut answer = None;
         while let Some(bytes) = walk.datagram() {
             let route = match &mut self.end {
-                End::Server(listener) => Some(listener.route(path, bytes, reply, now)),
+                End::Server(listener) => Some(
+                    first_route
+                        .take()
+                        .unwrap_or_else(|| listener.route(path, bytes, reply, now)),
+                ),
                 End::Client(_) => None,
             };
             let key = match route {
