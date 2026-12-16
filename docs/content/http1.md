@@ -175,7 +175,7 @@ For a request with a deadline over TCP or TLS, and body reads that drive the con
 | `body_bytes` | The bytes of a body: its Content-Length, or the sum of its chunk sizes. A body over it refuses before its data |
 | `drain_bytes` | The unread body bytes that an engine reads and discards to reuse the connection |
 | `extension_bytes` | The chunk extensions of one chunk line |
-| `trailer_bytes` | The bytes of a trailer section |
+| `trailer_bytes` | The trailer section includes its final CR LF. Set at least 2 bytes to accept a chunked body |
 | `trailer_fields` | The number of trailer field lines |
 
 `TurnLimits` bounds the work of each drive call: see [limits](limits.md).
@@ -209,9 +209,10 @@ the `keep-alive` option. A response that the close ends does not persist.
 
 | Case | Behavior |
 | --- | --- |
-| A head or a trailer section that continues in the next received region | The engine copies its bytes into one region of at most `head_bytes` or `trailer_bytes`. This is one counted copy, which the budget pays for until the last view of the head drops. Each new region adds only its new bytes, and the bytes after the section keep their region. When the budget cannot pay, the turn is `Blocked(Blocked::Capacity(n))`. Thus the budget bounds the memory of many slow partial heads, and the head timeout of the server bounds their time |
+| An empty trailer section | The decoder accepts its final CR LF in one or two regions without allocating a buffer |
+| A head or a nonempty trailer section that continues in the next received region | The engine copies its bytes into one region of at most `head_bytes` or `trailer_bytes`. This is one counted copy, which the budget pays for until the last view of the head drops. Each new region adds only its new bytes, and the bytes after the section keep their region. When the budget cannot pay, the turn is `Blocked(Blocked::Capacity(n))`. Thus the budget bounds the memory of many slow partial heads, and the head timeout of the server bounds their time |
 | The head timeout of the server | From when the server waits for a request head, after the connection starts or after a response, to the end of the head. At its deadline, a connection with no byte of a head closes with no error, and one with part of a head gets `408` and ends with `Kind::Deadline`. The default is `HEAD_TIMEOUT`, 30 seconds: the default header read timeout of the hyper HTTP/1 server, and half of the 60-second `client_header_timeout` of nginx. Change it with `Server::head_timeout`, and turn it off with `None` |
-| Obsolete line folding in a response head | The client replaces each folding with SP before it reads the fields (RFC 9112, section 5.2). This is one counted copy: the head goes into a join of at most `head_bytes`, which the budget pays for, as a head that continues in the next region does. A head with no folding has no copy. The server refuses a request with a folding with `400`, as section 5.2 permits |
+| Obsolete line folding in a response head | The client replaces each folding with SP before it reads the fields (RFC 9112, section 5.2). This is one counted copy: the head goes into a join of at most `head_bytes`, which the budget pays for, as a head that continues in the next region does. A complete head in one region needs no copy if it has no folding. The server refuses a request with a folding with `400`, as section 5.2 permits |
 | Empty lines (CR LF) before a request line | The server ignores them (RFC 9112, section 2.2). A bare LF refuses, as in a head |
 | Pipelined requests | The server reads the next request only after the response before it is complete, so the responses go in the order of the requests |
 | A response before the end of the request body | The server reads and discards the rest, up to `drain_bytes`, then reads the next request. A Content-Length body that is longer gets `connection: close`, and a chunked body that passes the limit closes the connection |
@@ -266,10 +267,11 @@ The engines use these parts, which are public for a host that needs only a part:
 A complete head in one receive needs no allocation. The parser checks each field name up to the colon and each value up to the line end.
 If `parse` returns `Ok(None)`, append more bytes and call the same parser with the full prefix.
 After success, `&input[head.consumed()..]` holds the body or the next message. A field iterator borrows the received bytes.
+To [find a field](values.md#find-a-field) by name, use `head.fields().get(name)` or `head.fields().named(name)`.
 Use `head.fields().count()` to count field lines, including repeated names. HTTP/1 request and response heads retain the count from validation.
 After reading some fields, `count()` gives the number still to read in constant time.
 
-To avoid a second scan, call `parser.parse_with_fields(input, &mut fields)` on a `RequestParser`.
+If you need all request fields during parsing, call `parser.parse_with_fields(input, &mut fields)` on a `RequestParser`.
 Reserve `limits.fields` entries in a `Vec<rsnetwork::value::Field<'_>>` to accept the full field limit.
 The parser never grows the vector. It returns `ParseError::TooManyFields` if a request exceeds the capacity or the field limit.
 

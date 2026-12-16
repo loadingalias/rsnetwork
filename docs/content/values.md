@@ -57,6 +57,15 @@ Each value is a view of the bytes that you give, with the same lifetime. To keep
 bytes, keep the bytes. A parsed request head can keep its received region with no copy: see
 `retain` in [parsers and writers](http1.md#parsers-and-writers).
 
+## Find a field
+
+Call `head.fields()` or `trailers.fields()` to get a `message::Fields` iterator.
+Use `fields.get(b"content-type")` for the first match. It returns `None` if the field is absent.
+Use `fields.named(b"set-cookie")` for all matches in received order. Each repeated field keeps its own value.
+
+Both calls search the remaining lines without advancing `fields`. They ignore ASCII case in the name.
+The returned fields borrow the original bytes. Neither call allocates.
+
 ## Methods
 
 A method is case-sensitive, and an extension method stays as it is. Two methods are equal only

@@ -128,7 +128,7 @@ The body is complete only at `Read::Done(Outcome::Complete(trailers))`: after it
 its trailers. Each other outcome leaves a part, for example `Outcome::Truncated`. The head is a
 `message::ResponseHead`: `status()`, `fields()`, `length()`, `version()`, and `h1()` for the facts
 that only HTTP/1.1 has. Its fields are views of the received bytes on HTTP/1.1, and a copy of the
-decoded lines of their exact size on HTTP/2.
+decoded lines of their exact size on HTTP/2. Use [field lookup](values.md#find-a-field) to read one or all values by name.
 
 ## The calls
 
@@ -174,7 +174,7 @@ async fn hints(client: &mut Http1) -> Result<Vec<Vec<u8>>, Error> {
     let mut links = Vec::new();
     while let Some(next) = client.informational().await? {
         if let Informational::Head(head) = next {
-            let link = head.fields().filter(|field| field.name().eq_ignore_ascii_case(b"link"));
+            let link = head.fields().named(b"link");
             links.extend(link.map(|field| field.value().to_vec()));
         }
     }

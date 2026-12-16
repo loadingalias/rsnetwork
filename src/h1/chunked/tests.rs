@@ -130,6 +130,21 @@ fn a_chunked_body_over_a_limit_refuses_before_its_data() {
         trailer_fields: 2,
         ..BODY
     };
+    // The final empty line takes two bytes, including when CR and LF arrive separately.
+    for cuts in [&[][..], &[4]] {
+        let empty = |trailer_bytes| {
+            decode(
+                BodyLimits {
+                    trailer_bytes,
+                    ..limits
+                },
+                b"0\r\n\r\n",
+                cuts,
+            )
+        };
+        assert_eq!(empty(1), Err(ParseError::HeadTooLarge));
+        assert_eq!(empty(2), Ok(Some((Vec::new(), Vec::new(), 5))));
+    }
     let refused = |input: &[u8]| decode(limits, input, &[]).err();
     assert_eq!(refused(b"11\r\n"), Some(ParseError::BodyTooLarge));
     assert_eq!(refused(b"8\r\n12345678\r\n9\r\n"), Some(ParseError::BodyTooLarge));

@@ -755,6 +755,23 @@ fn a_head_whose_join_lease_the_allocator_refuses_ends_the_connection_with_overlo
     assert_eq!(budget.available(), idle);
 }
 
+/// A split final CR LF needs no join buffer. The next request keeps its first byte.
+#[test]
+fn an_empty_trailer_section_needs_no_allocation_at_a_split() {
+    let mut host = Host::new(BODY);
+    host.receive(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r");
+    host.receive(b"\nGET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+    assert_matches!(
+        host.server.drive(&mut host.inbound, &mut host.outbound, NOW).0,
+        Some(ServerEvent::Request(_))
+    );
+    let (event, count) = allocations(|| host.server.drive(&mut host.inbound, &mut host.outbound, NOW).0);
+    assert_matches!(event, Some(ServerEvent::End(Outcome::Complete(None))));
+    assert_eq!(count, 0);
+    host.respond(200, &[], Framing::Length(0), &[]);
+    assert_eq!(host.drive().0, [request(b"GET", b"/next"), Seen::End(Vec::new())]);
+}
+
 /// A trailer section that continues across received regions, cut at each position, gives the
 /// same trailers.
 #[test]

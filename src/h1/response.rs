@@ -42,7 +42,7 @@ impl ResponseParser {
 }
 
 /// Checks the response through its empty line. The body can follow it in `input`.
-fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) -> Result<ResponseHead<'a>, ParseError> {
+pub(super) fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) -> Result<ResponseHead<'a>, ParseError> {
     let (status_line, block) = raw_line(input).ok_or(ParseError::Malformed)?;
     // status-line = HTTP-version SP status-code SP [ reason-phrase ] (RFC 9112, section 4). The
     // parser also accepts no space after the status code, as sent by some servers.
@@ -111,12 +111,12 @@ fn framing(version: Version, status: Status, method: Method<'_>, facts: &Facts<'
 pub struct ResponseHead<'a> {
     /// The head, from the first byte of the status line to the end of the empty line.
     bytes: &'a [u8],
-    layout: Layout,
+    pub(super) layout: Layout,
 }
 
 /// The positions of the checked parts of a head, from its first byte, and its facts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Layout {
+pub(super) struct Layout {
     status: Status,
     /// The reason ends at the CR LF before the field block.
     reason_start: usize,
@@ -196,7 +196,7 @@ impl fmt::Debug for ResponseHead<'_> {
 pub struct RetainedResponse {
     /// A view of exactly the bytes of the head.
     pub(crate) region: Lease,
-    layout: Layout,
+    pub(super) layout: Layout,
 }
 
 impl RetainedResponse {

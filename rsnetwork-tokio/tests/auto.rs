@@ -150,9 +150,12 @@ async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
                     hold.notified().await;
                 }
                 let value = alt_svc.map(|port| format!("h3=\":{port}\""));
-                let field = value
-                    .as_ref()
-                    .map(|value| Field::new(b"alt-svc", value.as_bytes()).unwrap());
+                let name = if exchange.head().version() == Version::Http11 {
+                    b"Alt-Svc"
+                } else {
+                    b"alt-svc"
+                };
+                let field = value.as_ref().map(|value| Field::new(name, value.as_bytes()).unwrap());
                 let response = Response {
                     status: Status::new(200).unwrap(),
                     fields: field.as_slice(),
@@ -255,29 +258,28 @@ const LONG: Duration = Duration::from_secs(60);
 #[test]
 fn a_warm_connection_serves_with_no_handshake_and_a_new_one_takes_http3_after_alt_svc() {
     on_each_runtime(|| async {
-        let h3 = endpoint(SERVER);
-        let port = h3.local_addr().port();
-        let origin = serve(Some(h3), Some(port)).await;
-        let client = client(Versions::ALL, true, IDLE, PATIENCE);
-        // The first request knows no HTTP/3 endpoint: TCP is the one transport.
-        assert_eq!(
-            get(&client, origin.port, b"/").await,
-            Ok((Version::Http2, Reason::Only, false))
-        );
-        // The warm connection serves the next one with no handshake.
-        assert_eq!(
-            get(&client, origin.port, b"/").await,
-            Ok((Version::Http2, Reason::Pooled, true))
-        );
-        // After its idle time, a new connection races QUIC first, as `alt-svc` taught.
-        tokio::time::sleep(2 * IDLE).await;
-        assert_eq!(
-            get(&client, origin.port, b"/").await,
-            Ok((Version::Http3, Reason::Unmeasured, false))
-        );
-        client.close(Clock.deadline(PATIENCE)).await.unwrap();
-        let report = accepted(origin).await;
-        assert_eq!((report.accepted, report.failed, report.aborted), (2, 0, 0));
+        for (versions, tcp) in [
+            (Versions::ALL, Version::Http2),
+            (Versions::ALL.without(Version::Http2), Version::Http11),
+        ] {
+            let h3 = endpoint(SERVER);
+            let port = h3.local_addr().port();
+            let origin = serve(Some(h3), Some(port)).await;
+            let client = client(versions, true, IDLE, PATIENCE);
+            // The first request knows no HTTP/3 endpoint: TCP is the one transport.
+            assert_eq!(get(&client, origin.port, b"/").await, Ok((tcp, Reason::Only, false)));
+            // The warm connection serves the next one with no handshake.
+            assert_eq!(get(&client, origin.port, b"/").await, Ok((tcp, Reason::Pooled, true)));
+            // After its idle time, a new connection races QUIC first, as `alt-svc` taught.
+            tokio::time::sleep(2 * IDLE).await;
+            assert_eq!(
+                get(&client, origin.port, b"/").await,
+                Ok((Version::Http3, Reason::Unmeasured, false))
+            );
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            let report = accepted(origin).await;
+            assert_eq!((report.accepted, report.failed, report.aborted), (2, 0, 0));
+        }
     });
 }
 

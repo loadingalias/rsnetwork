@@ -846,10 +846,7 @@ impl<D: Dialer> Sent<D> {
         let head = each!(&mut self.leg, client => client.response().await)?;
         if !self.head {
             self.head = true;
-            let values = head
-                .fields()
-                .filter(|field| field.name() == b"alt-svc")
-                .map(|field| field.value());
+            let values = head.fields().named(b"alt-svc").map(|field| field.value());
             self.client.with(|inner| {
                 let origin = origin(
                     self.https,

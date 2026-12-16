@@ -646,12 +646,8 @@ impl Http {
                         exchange.declared = head.length();
                         exchange.head = head.method() == Method::HEAD;
                         exchange.connect = head.method() == Method::CONNECT;
-                        // A request with no body needs no 100. HTTP/2 field names are lowercase,
-                        // and a field value has no whitespace at its ends (RFC 9113, section 8.2.1).
-                        let expects = head.fields().any(|field| {
-                            field.name() == b"expect" && field.value().eq_ignore_ascii_case(b"100-continue")
-                        });
-                        if expects && !end_stream {
+                        // A request with no body needs no 100.
+                        if !end_stream && head.expects_continue() {
                             exchange.expect = Expect::Waits;
                         }
                         Stage::Fresh(head)

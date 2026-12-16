@@ -8,9 +8,9 @@ use rstypes::capacity::Budget;
 
 use super::body::{BodyReader, BodyWriter, Read, cut, full, write_error};
 use super::head::{BodyLimits, Limits, ParseError, has_option};
-use super::join::{Join, Step, join};
+use super::join::{Join, Section, Step, join};
 use super::write::write_request_head;
-use super::{Framing, ResponseHead, ResponseParser, RetainedResponse};
+use super::{Framing, ResponseParser, RetainedResponse};
 use crate::body::Outcome;
 use crate::drive::misuse;
 use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
@@ -36,7 +36,6 @@ use crate::value::{Authority, Field, Method, Target};
 pub struct Client {
     limits: Limits,
     body: BodyLimits,
-    parser: ResponseParser,
     writer: BodyWriter,
     /// The budget that pays for the pool and for each join.
     budget: Budget,
@@ -144,7 +143,6 @@ impl Client {
         Ok(Self {
             limits,
             body,
-            parser: ResponseParser::new(limits),
             writer: BodyWriter::new(outbound, budget)?,
             budget: budget.clone(),
             join: None,
@@ -462,65 +460,58 @@ impl Client {
             )));
             return Ok(None);
         }
+        let mut section = Section::Partial(self.limits.head_bytes);
         if self.join.is_none() {
             let Some(front) = inbound.front() else { return Ok(None) };
             let region = &front.region;
-            match self.parser.parse(region.bytes(), self.method) {
+            let bytes = region.bytes();
+            match ResponseParser::new(self.limits).parse(bytes, self.method) {
                 Ok(Some(head)) => {
                     let consumed = head.consumed();
-                    let event = self.accept(head, region)?;
+                    let retained = head.retain(region).ok_or(ParseError::Malformed)?;
+                    let event = self.accept(retained)?;
                     inbound.consume(consumed).map_err(|_| ParseError::Malformed)?;
                     return Ok(Some(event));
                 }
                 // A head with obsolete line folding gets a copy in the join, which unfolds it.
-                Err(ParseError::Malformed) if folded(region.bytes()) => {}
+                Err(ParseError::Malformed) if folded(bytes.get(..self.limits.head_bytes).unwrap_or(bytes)) => {
+                    section = Section::Folded(self.limits.head_bytes);
+                }
                 Ok(None) => {}
                 Err(refusal) => return Err(refusal),
             }
         }
-        let (parser, method) = (&mut self.parser, self.method);
-        let step = join(
-            &mut self.join,
-            &self.budget,
-            self.limits.head_bytes,
-            inbound,
-            |bytes| match parser.parse(bytes, method).map(|head| head.map(|head| head.consumed())) {
-                Err(ParseError::Malformed) if unfold(bytes) => {
-                    Ok(parser.parse(bytes, method)?.map(|head| head.consumed()))
-                }
+        let step = join(&mut self.join, &self.budget, section, inbound, |bytes| {
+            let check = |input: &[u8]| super::response::check(input, &self.limits, self.method).map(|head| head.layout);
+            match check(bytes) {
+                Err(ParseError::Malformed) if unfold(bytes) => check(bytes),
                 parsed => parsed,
-            },
-        )?;
-        let region = match step {
-            Step::Complete(region) => region,
+            }
+        })?;
+        match step {
+            Step::Complete(region, layout) => self.accept(RetainedResponse { region, layout }).map(Some),
             Step::Wait if inbound.ended() => {
                 self.end = Some(Err(Error::new(
                     Kind::Uncertain,
                     "the connection closed in the response head",
                 )));
-                return Ok(None);
+                Ok(None)
             }
-            Step::Wait => return Ok(None),
+            Step::Wait => Ok(None),
             Step::Capacity(units) => {
                 self.capacity = Some(units);
-                return Ok(None);
+                Ok(None)
             }
             Step::Refused => {
                 self.end = Some(Err(LEASE_REFUSED));
-                return Ok(None);
+                Ok(None)
             }
-        };
-        let Some(head) = self.parser.parse(region.bytes(), self.method)? else {
-            return Err(ParseError::Malformed);
-        };
-        self.accept(head, &region).map(Some)
+        }
     }
 
-    /// Takes the response of a complete `head` in `region`.
-    fn accept(&mut self, head: ResponseHead<'_>, region: &Lease) -> Result<ClientEvent, ParseError> {
-        let Some(retained) = head.retain(region) else {
-            return Err(ParseError::Malformed);
-        };
+    /// Applies the framing and connection policy of a checked response.
+    fn accept(&mut self, retained: RetainedResponse) -> Result<ClientEvent, ParseError> {
+        let head = retained.head();
         let code = head.status().code();
         let framing = head.framing();
         // A server switches only to a protocol that the request asked for (RFC 9110, section

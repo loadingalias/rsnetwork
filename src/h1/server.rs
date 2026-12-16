@@ -9,9 +9,9 @@ use rstypes::time::{Deadline, Instant};
 
 use super::body::{BodyReader, BodyWriter, Read, cut, full, write_error};
 use super::head::{BodyLimits, Limits, ParseError, has_option};
-use super::join::{Join, Step, join};
+use super::join::{Join, Section, Step, join};
 use super::write::write_response;
-use super::{Framing, RequestHead, RequestParser, RetainedRequest};
+use super::{Framing, RequestParser, RetainedRequest};
 use crate::body::Outcome;
 use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work, misuse};
 use crate::message::{LEASE_REFUSED, Version};
@@ -42,7 +42,6 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct Server {
     limits: Limits,
     body: BodyLimits,
-    parser: RequestParser,
     writer: BodyWriter,
     /// The budget that pays for the pool and for each join.
     budget: Budget,
@@ -170,7 +169,6 @@ impl Server {
         Ok(Self {
             limits,
             body,
-            parser: RequestParser::new(limits),
             writer: BodyWriter::new(outbound, budget)?,
             budget: budget.clone(),
             join: None,
@@ -392,33 +390,33 @@ impl Server {
             }
             let Some(front) = inbound.front() else { return Ok(None) };
             let region = &front.region;
-            if let Some(head) = self.parser.parse(region.bytes())? {
+            if let Some(head) = RequestParser::new(self.limits).parse(region.bytes())? {
                 let consumed = head.consumed();
-                let event = self.accept(head, region)?;
+                let retained = head.retain(region).ok_or(ParseError::Malformed)?;
+                let event = self.accept(retained)?;
                 inbound.consume(consumed).map_err(|_| ParseError::Malformed)?;
                 return Ok(Some(event));
             }
         }
-        let parser = &mut self.parser;
-        let step = join(&mut self.join, &self.budget, self.limits.head_bytes, inbound, |bytes| {
-            Ok(parser.parse(bytes)?.map(|head| head.consumed()))
-        })?;
-        let region = match step {
-            Step::Complete(region) => region,
-            Step::Wait => return Ok(None),
+        let step = join(
+            &mut self.join,
+            &self.budget,
+            Section::Partial(self.limits.head_bytes),
+            inbound,
+            |bytes| super::request::check(bytes, &self.limits, |_| {}).map(|head| head.layout),
+        )?;
+        match step {
+            Step::Complete(region, layout) => self.accept(RetainedRequest { region, layout }).map(Some),
+            Step::Wait => Ok(None),
             Step::Capacity(units) => {
                 self.capacity = Some(units);
-                return Ok(None);
+                Ok(None)
             }
             Step::Refused => {
                 self.end = Some(Err(LEASE_REFUSED));
-                return Ok(None);
+                Ok(None)
             }
-        };
-        let Some(head) = self.parser.parse(region.bytes())? else {
-            return Err(ParseError::Malformed);
-        };
-        self.accept(head, &region).map(Some)
+        }
     }
 
     /// Discards the empty lines before a request line (RFC 9112, section 2.2). Their bytes count
@@ -450,8 +448,9 @@ impl Server {
         Ok(())
     }
 
-    /// Takes the request of a complete `head` in `region`: its facts, and the reader of its body.
-    fn accept(&mut self, head: RequestHead<'_>, region: &Lease) -> Result<ServerEvent, ParseError> {
+    /// Applies the framing and connection policy of a checked request.
+    fn accept(&mut self, retained: RetainedRequest) -> Result<ServerEvent, ParseError> {
+        let head = retained.head();
         if core::mem::take(&mut self.empty).saturating_add(head.consumed()) > self.limits.head_bytes {
             return Err(ParseError::HeadTooLarge);
         }
@@ -463,9 +462,6 @@ impl Server {
         if framing == Framing::Close {
             return Err(ParseError::Framing);
         }
-        let Some(retained) = head.retain(region) else {
-            return Err(ParseError::Malformed);
-        };
         let version = head.version();
         self.request = Request {
             version: Some(version),

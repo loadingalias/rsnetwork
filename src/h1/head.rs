@@ -91,39 +91,49 @@ impl Search {
     /// resets the search for the next head.
     pub(super) fn head<'a>(&mut self, input: &'a [u8], limit: usize) -> Result<Option<&'a [u8]>, ParseError> {
         let window = input.get(..limit).unwrap_or(input);
-        let Some(end) = self.find_end(window)? else {
+        let (prefix, next) = window.split_at(self.searched.min(window.len()));
+        let Some(used) = find_end(prefix, next)? else {
             if input.len() >= limit {
                 return Err(ParseError::HeadTooLarge);
             }
+            self.searched = window.len();
             return Ok(None);
         };
         self.searched = 0;
-        Ok(Some(&window[..end]))
+        Ok(Some(&window[..prefix.len() + used]))
     }
+}
 
-    /// Finds the end of the head in `window`: the position after its empty line. Refuses a CR
-    /// that is not before an LF, and an LF that is not after a CR.
-    fn find_end(&mut self, window: &[u8]) -> Result<Option<usize>, ParseError> {
-        let mut rest = &window[self.searched.min(window.len())..];
-        while let Some((&byte, tail)) = rest.split_first() {
-            let at = window.len() - rest.len();
-            if window[..at].ends_with(b"\r") {
-                if byte != b'\n' {
-                    return Err(ParseError::Malformed);
-                }
-                if window[..at].ends_with(b"\r\n\r") {
-                    return Ok(Some(at + 1));
-                }
-                rest = tail;
-            } else if byte == b'\n' {
+/// Finds the first empty line after the start line. Returns the bytes used from `next`.
+/// Only the last three bytes of the checked prefix can affect a split CR LF CR LF.
+pub(super) fn find_end(prefix: &[u8], next: &[u8]) -> Result<Option<usize>, ParseError> {
+    let mut cr = prefix.ends_with(b"\r");
+    let mut after_line = prefix.trim_suffix(b"\r").ends_with(b"\r\n");
+    let mut rest = next;
+    while !rest.is_empty() {
+        if !cr {
+            let at = byte_position(rest, |b| (b == b'\r') | (b == b'\n'));
+            let Some((&byte, tail)) = rest[at..].split_first() else {
+                break;
+            };
+            if byte != b'\r' {
                 return Err(ParseError::Malformed);
-            } else {
-                rest = &rest[byte_position(rest, |b| (b == b'\r') | (b == b'\n')).max(1)..];
             }
+            after_line &= at == 0;
+            rest = tail;
         }
-        self.searched = window.len();
-        Ok(None)
+        let Some((&byte, tail)) = rest.split_first() else { break };
+        if byte != b'\n' {
+            return Err(ParseError::Malformed);
+        }
+        if after_line {
+            return Ok(Some(next.len() - tail.len()));
+        }
+        rest = tail;
+        cr = false;
+        after_line = true;
     }
+    Ok(None)
 }
 
 /// Splits off a line at CR LF. Its caller checks the grammar of the line.
@@ -240,6 +250,7 @@ pub(super) fn has_option(fields: &[Field<'_>], option: &[u8]) -> bool {
 }
 
 /// Takes one field from a block that the protocol has already checked.
+#[inline(always)]
 pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
     let (name, rest) = block.split_once(|&byte| byte == b':')?;
     let (value, end) = rest.split_at(byte_position(rest, |b| b == b'\r'));

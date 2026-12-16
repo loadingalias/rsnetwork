@@ -79,9 +79,9 @@ the Fetch standard, which RFC 9110, section 15.4, permits:
 ## Credentials across origins
 
 A redirect to another origin drops `authorization`, `cookie`, `proxy-authorization`, and each
-field of `Rules::sensitive`. The origin is the scheme, the host, and the port: another port is
-another origin. The fields stay dropped for each later request, also after a redirect back to the
-first origin. Give the names in `Rules::sensitive` in lowercase.
+field of `Rules::sensitive`. A change to the scheme, host, or port changes the origin.
+The client keeps these fields out of later requests, even after a redirect back to the first origin.
+The client ignores ASCII case in all field names, including `Location` and the names in `Rules::sensitive`.
 
 ## Limits and downgrades
 

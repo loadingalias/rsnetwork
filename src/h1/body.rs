@@ -8,7 +8,7 @@ use rstypes::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rstypes::capacity::Budget;
 
 use super::head::{BodyLimits, Limits, ParseError};
-use super::join::{Join, Step, join};
+use super::join::{Join, Section, Step, join};
 use super::write::{begin_chunk, last_chunk};
 use super::{ChunkDecoder, ChunkStep, Framing, WriteError};
 use crate::body::{Outcome, Trailers};
@@ -167,7 +167,7 @@ impl BodyReader {
                 ChunkStep::More => self.trailers(inbound, budget),
                 ChunkStep::Data { framing, data } => {
                     work.add(framing + data, usize::from(data > 0));
-                    let view = region.view(framing..framing + data);
+                    let view = (data != 0).then(|| region.view(framing..framing + data)).flatten();
                     self.take(inbound, view, framing + data)
                 }
                 ChunkStep::End { len, trailers } => {
@@ -190,23 +190,17 @@ impl BodyReader {
         let State::Chunked(decoder) = &mut self.state else {
             return Ok(Read::Wait);
         };
-        let mut lines = 0..0;
-        let step = join(&mut self.join, budget, self.trailer_bytes, inbound, |bytes| {
-            match decoder.decode(bytes)? {
-                ChunkStep::End { len, trailers } => {
-                    lines = trailers;
-                    Ok(Some(len))
-                }
-                ChunkStep::More => Ok(None),
-                // The decoder is in the trailer section, which has no data.
-                ChunkStep::Data { .. } => Err(ParseError::Framing),
-            }
-        })?;
+        let step = join(
+            &mut self.join,
+            budget,
+            Section::Partial(self.trailer_bytes),
+            inbound,
+            |bytes| decoder.check_trailers(bytes),
+        )?;
         Ok(match step {
-            Step::Complete(region) => {
+            Step::Complete(region, lines) => {
                 self.state = State::Done;
-                let trailers = (!lines.is_empty()).then(|| region.view(lines)).flatten();
-                Read::End(trailers.map(|lines| Trailers { lines }))
+                Read::End(region.view(lines).map(|lines| Trailers { lines }))
             }
             Step::Wait if inbound.ended() => Read::Truncated,
             Step::Wait => Read::Wait,

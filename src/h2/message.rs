@@ -439,11 +439,7 @@ impl Head {
                     block: &self.bytes[self.fields.unwrap_or(self.len)..self.len],
                     known_remaining: 0,
                 };
-                Priority::of_lines(
-                    fields
-                        .filter(|field| field.name() == b"priority")
-                        .map(|field| field.value()),
-                )
+                Priority::of_lines(fields.named(b"priority").map(|field| field.value()))
             }
         }
     }

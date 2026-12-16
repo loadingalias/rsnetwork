@@ -223,7 +223,8 @@ echo, call `accept` first, and then respond.
 
 The HTTP/1.1 head is a view of the received bytes, with no copy. The HTTP/2 head copies the
 decoded lines into a charged region of their exact size, so its memory follows the size of the
-head. `message::ResponseHead` is the head of a response at the [client](client.md).
+head. Use [field lookup](values.md#find-a-field) to read one or all values by name.
+`message::ResponseHead` is the head of a response at the [client](client.md).
 
 ## Delivery
 

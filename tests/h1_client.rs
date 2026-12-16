@@ -76,6 +76,35 @@ fn outcome(outcome: Outcome) -> Seen {
     }
 }
 
+/// A folded response can split inside the fold or the final line end. Only the head is unfolded.
+#[test]
+fn a_split_response_keeps_its_unfolded_fields_and_leaves_the_body_alone() {
+    const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nX: a\r\n\tb\r\nx: c:d\r\nContent-Length: 4\r\n\r\n";
+    for cut in 1..HEAD.len() {
+        let mut host = Host::new();
+        host.request(b"GET", b"/", Framing::Length(0), b"");
+        host.receive(&HEAD[..cut]);
+        host.receive(&[&HEAD[cut..], b"\r\n x"].concat());
+        let (Some(ClientEvent::Response(response)), _) = host.client.drive(&mut host.inbound) else {
+            panic!("no response at split {cut}");
+        };
+        assert_eq!(
+            host.drive(),
+            (vec![Seen::Data(b"\r\n x".to_vec()), Seen::End(Vec::new())], WAIT)
+        );
+        let head = response.head();
+        assert_eq!(head.reason(), b"OK");
+        assert_eq!(head.fields().get(b"x").unwrap().value(), b"a   b");
+        assert!(head.fields().get(b"x: c").is_none());
+        assert!(
+            head.fields()
+                .named(b"X")
+                .map(|f| f.value())
+                .eq([b"a   b".as_slice(), b"c:d"])
+        );
+    }
+}
+
 const WAIT: Progress = Progress::Blocked(Blocked::Input);
 
 /// The host of one connection: the queues, and the engine.

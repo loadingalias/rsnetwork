@@ -64,6 +64,33 @@ pub struct Fields<'a> {
     pub(crate) known_remaining: usize,
 }
 
+impl<'a> Fields<'a> {
+    /// The first remaining field with this name, ignoring ASCII case. Leaves the iterator in place.
+    pub fn get(&self, name: &[u8]) -> Option<Field<'a>> {
+        self.named(name).next()
+    }
+
+    /// All remaining fields with this name in wire order, ignoring ASCII case.
+    pub fn named<'n>(&self, name: &'n [u8]) -> impl Iterator<Item = Field<'a>> + use<'a, 'n> {
+        let mut block = self.block;
+        core::iter::from_fn(move || {
+            while let Some(&byte) = block.get(name.len()) {
+                // A match needs a colon at this offset. Only the first colon ends the name.
+                if byte == b':' {
+                    let field = h1::next_field(&mut block)?;
+                    if field.name().eq_ignore_ascii_case(name) {
+                        return Some(field);
+                    }
+                } else {
+                    // A checked line ends at the first CR LF.
+                    block = block.get(crate::value::field_text_len(block) + 2..)?;
+                }
+            }
+            None
+        })
+    }
+}
+
 impl<'a> Iterator for Fields<'a> {
     type Item = Field<'a>;
 
@@ -169,6 +196,16 @@ impl RequestHead {
         match &self.0 {
             RequestForm::H1(head) => head.head().fields(),
             RequestForm::Multiplexed(head, _) => head.fields(),
+        }
+    }
+
+    pub(crate) fn expects_continue(&self) -> bool {
+        match &self.0 {
+            RequestForm::H1(head) => head.head().expects_continue(),
+            RequestForm::Multiplexed(head, _) => head
+                .fields()
+                .named(b"expect")
+                .any(|field| field.value().eq_ignore_ascii_case(b"100-continue")),
         }
     }
 

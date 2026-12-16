@@ -73,6 +73,8 @@ enum State {
     DataLf,
     /// After the last chunk line, in the trailer section.
     Trailers,
+    /// After the CR of an empty trailer section.
+    TrailerLf,
     /// After the end of the body.
     Done,
 }
@@ -132,8 +134,26 @@ impl ChunkDecoder {
                     };
                     return Ok(ChunkStep::Data { framing: at, data });
                 }
+                State::Trailers if byte == b'\r' => self.state = State::TrailerLf,
+                State::TrailerLf if byte == b'\n' => {
+                    self.state = State::Done;
+                    return Ok(ChunkStep::End {
+                        len: at + 1,
+                        trailers: 0..0,
+                    });
+                }
                 State::Trailers if at > 0 => break,
-                State::Trailers => return self.trailers(input),
+                State::Trailers => {
+                    let Some(section) = self.search.head(input, self.limits.trailer_bytes)? else {
+                        return Ok(ChunkStep::More);
+                    };
+                    let trailers = self.check_trailers(section)?;
+                    self.state = State::Done;
+                    return Ok(ChunkStep::End {
+                        len: section.len(),
+                        trailers,
+                    });
+                }
                 State::Done => break,
                 _ => self.framing(byte)?,
             }
@@ -164,6 +184,7 @@ impl ChunkDecoder {
             },
             State::Extension { size, len, at } => return self.extension(size, len, at, byte),
             State::SizeEnd { size } if byte == b'\n' => match size {
+                0 if self.limits.trailer_bytes < 2 => return Err(ParseError::HeadTooLarge),
                 0 => State::Trailers,
                 size => State::Data { left: size },
             },
@@ -208,35 +229,19 @@ impl ChunkDecoder {
         Ok(())
     }
 
-    /// Reads the trailer section at the start of `input`, which the last chunk line ended.
-    fn trailers(&mut self, input: &[u8]) -> Result<ChunkStep, ParseError> {
-        let end = match input {
-            [b'\r', b'\n', ..] => 2,
-            [b'\r'] => return Ok(ChunkStep::More),
-            [b'\r', ..] => return Err(ParseError::Framing),
-            _ => match self.search.head(input, self.limits.trailer_bytes)? {
-                Some(section) => {
-                    let limits = Limits {
-                        head_bytes: self.limits.trailer_bytes,
-                        fields: self.limits.trailer_fields,
-                        ..self.fields
-                    };
-                    let (facts, _) = scan(section, &limits, |_| {})?;
-                    // A sender must not send a framing field as a trailer field (RFC 9110,
-                    // section 6.5.1). A peer that merges the trailers could frame by it.
-                    if facts.length.is_some() || facts.coding.is_some() {
-                        return Err(ParseError::Framing);
-                    }
-                    section.len()
-                }
-                None => return Ok(ChunkStep::More),
-            },
+    /// Checks a complete trailer section and gives the range before the empty line.
+    pub(super) fn check_trailers(&self, section: &[u8]) -> Result<Range<usize>, ParseError> {
+        let limits = Limits {
+            head_bytes: self.limits.trailer_bytes,
+            fields: self.limits.trailer_fields,
+            ..self.fields
         };
-        self.state = State::Done;
-        Ok(ChunkStep::End {
-            len: end,
-            trailers: 0..end - 2,
-        })
+        let (facts, _) = scan(section, &limits, |_| {})?;
+        // A trailer cannot change the framing of the message (RFC 9110, section 6.5.1).
+        if facts.length.is_some() || facts.coding.is_some() {
+            return Err(ParseError::Framing);
+        }
+        Ok(0..section.len() - 2)
     }
 }
 

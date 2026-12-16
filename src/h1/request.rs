@@ -69,7 +69,11 @@ impl RequestParser {
 }
 
 /// Checks the request through its empty line. The body can follow it in `input`.
-fn check<'a>(input: &'a [u8], limits: &Limits, keep: impl FnMut(Field<'a>)) -> Result<RequestHead<'a>, ParseError> {
+pub(super) fn check<'a>(
+    input: &'a [u8],
+    limits: &Limits,
+    keep: impl FnMut(Field<'a>),
+) -> Result<RequestHead<'a>, ParseError> {
     let (method, rest) = input.split_once(|&byte| byte == b' ').ok_or(ParseError::Malformed)?;
     let method = Method::new(method).map_err(|_| ParseError::Malformed)?;
     // In origin form, the path check also finds the space before the version.
@@ -160,12 +164,12 @@ fn framing(version: Version, facts: &Facts<'_>) -> Result<Framing, ParseError> {
 pub struct RequestHead<'a> {
     /// The head, from the first byte of the request line to the end of the empty line.
     bytes: &'a [u8],
-    layout: Layout,
+    pub(super) layout: Layout,
 }
 
 /// The positions of the checked parts of a head, from its first byte, and its facts.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Layout {
+pub(super) struct Layout {
     /// The end of the method, which starts at the first byte.
     method: usize,
     /// The number of checked field lines.
@@ -283,7 +287,7 @@ impl fmt::Debug for RequestHead<'_> {
 pub struct RetainedRequest {
     /// A view of exactly the bytes of the head.
     pub(crate) region: Lease,
-    layout: Layout,
+    pub(super) layout: Layout,
 }
 
 impl RetainedRequest {

@@ -223,11 +223,10 @@ impl Inbound {
         let Some(front) = self.regions.front_mut() else {
             return if len == 0 { Ok(()) } else { Err(AckError::TooLarge) };
         };
-        let rest = front.region.view(len..).ok_or(AckError::TooLarge)?;
-        if rest.initialized() == 0 {
+        if len == front.region.initialized() {
             self.regions.pop_front();
         } else {
-            front.region = rest;
+            front.region = front.region.view(len..).ok_or(AckError::TooLarge)?;
         }
         Ok(())
     }

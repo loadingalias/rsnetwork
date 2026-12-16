@@ -95,8 +95,8 @@ pub struct Rules<'a> {
     pub redirects_max: u8,
     /// Whether a redirect from `https` to `http` is followed.
     pub downgrade: Downgrade,
-    /// The names of more fields that a redirect to another origin drops, in lowercase, for
-    /// example `x-api-key`.
+    /// The names of more fields that a redirect to another origin drops.
+    /// Names match without regard to ASCII case.
     pub sensitive: &'a [&'a [u8]],
     /// The egress policy of the application, or `None` for no policy.
     pub egress: Option<Egress<'a>>,
@@ -330,7 +330,9 @@ impl<'a> Follow<'a> {
             307 | 308 => false,
             _ => return Ok(Next::Done),
         };
-        let location = fields.into_iter().find(|field| field.name() == b"location");
+        let location = fields
+            .into_iter()
+            .find(|field| field.name().eq_ignore_ascii_case(b"location"));
         let resends = get || self.body == Body::Retained || !self.sends_body();
         let Some(location) = location.filter(|_| resends && self.rules.redirects_max > 0) else {
             return Ok(Next::Done);
@@ -362,9 +364,8 @@ impl<'a> Follow<'a> {
             .is_some_and(|(new, old)| new.eq(old));
         let sensitive = self.rules.sensitive;
         self.fields.retain(|field| {
-            let name = field.name();
-            let credential = CREDENTIALS.contains(&name) || sensitive.contains(&name);
-            (same || !credential) && !(get && BODY_FIELDS.contains(&name))
+            let named = |name: &&[u8]| field.name().eq_ignore_ascii_case(name);
+            (same || !CREDENTIALS.iter().chain(sensitive).any(named)) && !(get && BODY_FIELDS.iter().any(named))
         });
         if get {
             self.method = Method::GET;

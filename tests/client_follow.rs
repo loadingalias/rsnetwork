@@ -37,7 +37,7 @@ fn start<'a>(rules: Rules<'a>, request: &Request<'a>, body: Body, budget: &Budge
 
 /// The answer to `follow` of a response with `status` and the location `location`.
 fn redirect(follow: &mut Follow<'_>, status: u16, location: &[u8], operation: &mut Operation) -> Result<Next, Error> {
-    let field = Field::new(b"location", location).unwrap();
+    let field = Field::new(b"Location", location).unwrap();
     follow.response(Status::new(status).unwrap(), [field], operation, at(1))
 }
 
@@ -61,20 +61,20 @@ fn now(follow: &Follow<'_>) -> (String, Vec<String>) {
 #[test]
 fn a_redirect_to_another_origin_drops_the_credentials_and_they_never_come_back() {
     let fields = [
-        Field::new(b"authorization", b"Bearer abc").unwrap(),
+        Field::new(b"Authorization", b"Bearer abc").unwrap(),
         Field::new(b"cookie", b"id=1").unwrap(),
-        Field::new(b"proxy-authorization", b"Basic eDp5").unwrap(),
+        Field::new(b"PROXY-Authorization", b"Basic eDp5").unwrap(),
         Field::new(b"x-api-key", b"k").unwrap(),
         Field::new(b"accept", b"*/*").unwrap(),
     ];
     let get = request(Method::GET, b"/a", &fields, Some(0));
     let rules = Rules {
-        sensitive: &[b"x-api-key"],
+        sensitive: &[b"X-Api-Key"],
         ..Rules::default()
     };
     let (budget, mut operation) = (budget(), operation(8));
     let mut follow = start(rules, &get, Body::Retained, &budget);
-    let all = ["authorization", "cookie", "proxy-authorization", "x-api-key", "accept"].map(String::from);
+    let all = ["Authorization", "cookie", "PROXY-Authorization", "x-api-key", "accept"].map(String::from);
     // The same origin, also with another case and with the default port, keeps each field.
     for location in [&b"/b"[..], b"HTTPS://SERVER.test:443/c"] {
         assert_eq!(redirect(&mut follow, 302, location, &mut operation), Ok(Next::Redirect));
@@ -100,7 +100,7 @@ fn a_redirect_to_another_origin_drops_the_credentials_and_they_never_come_back()
 #[test]
 fn the_status_decides_the_method_and_the_body_of_the_next_request() {
     let fields = [
-        Field::new(b"content-type", b"text/plain").unwrap(),
+        Field::new(b"Content-Type", b"text/plain").unwrap(),
         Field::new(b"accept", b"*/*").unwrap(),
     ];
     let budget = budget();

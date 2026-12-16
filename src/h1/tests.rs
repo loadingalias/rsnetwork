@@ -455,8 +455,12 @@ fn fields_keep_their_order_and_name_case_from_parse_to_write() {
     let input = b"GET / HTTP/1.1\r\nHost: a\r\nX-Tag: a\r\nx-tag: b\r\nX-TAG: c\r\n\r\n";
     let head = parser().parse(input).unwrap().unwrap();
     let mut remaining = head.fields();
+    assert_eq!(remaining.get(b"x-TAG").unwrap().value(), b"a");
     assert_eq!(remaining.size_hint(), (4, Some(4)));
     assert_eq!(remaining.nth(1).unwrap().value(), b"a");
+    assert!(remaining.get(b"host").is_none());
+    assert_eq!(remaining.get(b"X-Tag").unwrap().value(), b"b");
+    assert!(remaining.named(b"X-Tag").map(|f| f.value()).eq([b"b", b"c"]));
     assert_eq!(remaining.size_hint(), (2, Some(2)));
     assert_eq!(remaining.count(), 2);
     let fields: Vec<Field<'_>> = head.fields().collect();

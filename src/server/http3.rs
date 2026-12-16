@@ -754,10 +754,7 @@ impl Http3 {
                 } else {
                     exchange.head = head.method() == Method::HEAD;
                     exchange.connect = head.method() == Method::CONNECT;
-                    let expects = head
-                        .fields()
-                        .any(|field| field.name() == b"expect" && field.value().eq_ignore_ascii_case(b"100-continue"));
-                    if expects {
+                    if head.expects_continue() {
                         exchange.expect = Expect::Waits;
                     }
                     exchange.stage = Stage::Fresh(head);

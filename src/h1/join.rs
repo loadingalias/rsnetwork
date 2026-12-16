@@ -3,7 +3,7 @@
 use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 
-use super::head::ParseError;
+use super::head::{ParseError, find_end};
 use crate::drive::Inbound;
 use crate::message::{Owned, charged, region};
 
@@ -18,10 +18,16 @@ pub(super) struct Join {
     permit: Permit,
 }
 
+/// The parser has checked the first region for an end, except for a folded response.
+pub(super) enum Section {
+    Partial(usize),
+    Folded(usize),
+}
+
 /// What a step of a join found.
-pub(super) enum Step {
+pub(super) enum Step<T> {
     /// The section is complete: the joined region, which holds exactly the section.
-    Complete(Lease),
+    Complete(Lease, T),
     /// The section continues after the queued regions.
     Wait,
     /// The budget cannot pay for a join of this many bytes now.
@@ -30,22 +36,16 @@ pub(super) enum Step {
     Refused,
 }
 
-/// Copies the bytes of the front regions of `inbound` into the join in `slot`, until `end` finds
-/// the end of the section in the joined bytes.
-///
-/// `end` reads the joined bytes from the start of the section, and gives the length of the
-/// section when they hold all of it. It can rewrite the bytes of a complete section in place,
-/// with no change of their length, as the client does to unfold a response head. The join consumes from `inbound` only the bytes of the
-/// section, so the bytes after it keep their owner. It starts in `slot` when it has no join yet:
-/// it reserves `limit` units of `budget`, and the allocation of the lease of the section, before it
-/// allocates.
-pub(super) fn join(
+/// Copy only through the empty line. Validate the complete section before consuming the last
+/// input bytes. Keep the checked positions with the lease so the engine need not parse it again.
+pub(super) fn join<T>(
     slot: &mut Option<Join>,
     budget: &Budget,
-    limit: usize,
+    section: Section,
     inbound: &mut Inbound,
-    mut end: impl FnMut(&mut [u8]) -> Result<Option<usize>, ParseError>,
-) -> Result<Step, ParseError> {
+    check: impl FnOnce(&mut [u8]) -> Result<T, ParseError>,
+) -> Result<Step<T>, ParseError> {
+    let (Section::Partial(limit) | Section::Folded(limit)) = section;
     loop {
         let Some(front) = inbound.front() else {
             return Ok(Step::Wait);
@@ -61,22 +61,23 @@ pub(super) fn join(
                 slot.insert(Join { bytes, permit })
             }
         };
-        let before = join.bytes.len();
-        let take = front.region.initialized().min(limit - before);
-        join.bytes.extend_from_slice(&front.region.bytes()[..take]);
-        match end(&mut join.bytes)? {
-            Some(len) => {
-                let used = len.checked_sub(before).ok_or(ParseError::Malformed)?;
-                inbound.consume(used).map_err(|_| ParseError::Malformed)?;
-                let Some(Join { mut bytes, permit }) = slot.take() else {
-                    return Ok(Step::Wait);
-                };
-                bytes.truncate(len);
-                return Ok(charged(bytes, permit).map_or(Step::Refused, Step::Complete));
-            }
-            // A full join with no end is over the limit of the section.
-            None if take == 0 => return Err(ParseError::HeadTooLarge),
-            None => inbound.consume(take).map_err(|_| ParseError::Malformed)?,
+        let take = front.region.initialized().min(limit - join.bytes.len());
+        let next = &front.region.bytes()[..take];
+        let end = if join.bytes.is_empty() && matches!(section, Section::Partial(_)) {
+            None
+        } else {
+            find_end(&join.bytes, next)?
+        };
+        join.bytes.extend_from_slice(&next[..end.unwrap_or(take)]);
+        if let Some(used) = end {
+            let checked = check(&mut join.bytes)?;
+            inbound.consume(used).map_err(|_| ParseError::Malformed)?;
+            let Join { bytes, permit } = slot.take().ok_or(ParseError::Malformed)?;
+            return Ok(charged(bytes, permit).map_or(Step::Refused, |region| Step::Complete(region, checked)));
         }
+        if join.bytes.len() >= limit {
+            return Err(ParseError::HeadTooLarge);
+        }
+        inbound.consume(take).map_err(|_| ParseError::Malformed)?;
     }
 }
