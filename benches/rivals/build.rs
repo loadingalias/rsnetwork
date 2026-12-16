@@ -114,12 +114,17 @@ fn main() {
         .files(sources(&nghttp3, &[]))
         .files(sources(&src.join("lightning/src"), &[]))
         .compile("rivals");
-    // `fbparse.h` in each of its forms on this CPU: NEON or AVX2 with no macro, and AVX-512 in
-    // 256-bit and in 512-bit registers. `src/http1.rs` names the same forms from the same features.
-    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    let wide = ["avx512bw", "avx512vl"]
-        .iter()
-        .all(|feature| features.split(',').any(|have| have == *feature));
+    // The C rivals always use the host CPU, even when Rust uses its default target.
+    let wide = cfg_select! {
+        target_arch = "x86_64" => {
+            std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512vl")
+        }
+        _ => false,
+    };
+    println!("cargo::rustc-check-cfg=cfg(fbparse_wide)");
+    if wide {
+        println!("cargo::rustc-cfg=fbparse_wide");
+    }
     let forms: &[(&str, &[&str])] = &[
         ("rv_fbparse", &[]),
         ("rv_fbparse_ymm", &["FP_USE_AVX512"]),

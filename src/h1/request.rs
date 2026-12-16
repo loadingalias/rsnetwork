@@ -1,6 +1,7 @@
 //! The request head parser.
 
 use core::fmt;
+use core::num::NonZeroUsize;
 
 use rstypes::buffer::{Buffer as _, Lease};
 
@@ -127,17 +128,18 @@ pub(super) fn check<'a>(
         TargetParts::Absolute { authority, .. } | TargetParts::Authority(authority) => Some(authority),
         TargetParts::Origin | TargetParts::Asterisk => host,
     };
-    let span = |part: &[u8]| {
+    let authority = authority.and_then(|authority| {
+        let part = authority.as_bytes();
         let start = offset(head, part);
-        (start, start + part.len())
-    };
+        Some((start, NonZeroUsize::new(start + part.len())?))
+    });
     Ok(RequestHead {
         bytes: head,
         layout: Layout {
             method: method.as_bytes().len(),
             field_count: facts.field_count,
             fields: input.len() - block.len(),
-            authority: authority.map(|authority| span(authority.as_bytes())),
+            authority,
             framing,
             version,
             persistent: !facts.close && (version == Version::Http11 || facts.keep_alive),
@@ -186,7 +188,7 @@ pub(super) struct Layout {
     /// The start of the field lines.
     fields: usize,
     /// The start and the end of the authority: in the target, or in the Host field.
-    authority: Option<(usize, usize)>,
+    authority: Option<(usize, NonZeroUsize)>,
     framing: Framing,
     version: Version,
     persistent: bool,
@@ -220,7 +222,7 @@ impl<'a> RequestHead<'a> {
     /// gives `None`.
     pub fn authority(&self) -> Option<Authority<'a>> {
         let (start, end) = self.layout.authority?;
-        Some(Authority(&self.bytes[start..end]))
+        Some(Authority(&self.bytes[start..end.get()]))
     }
 
     /// The field lines, in their received order. Repeated names stay as separate fields.

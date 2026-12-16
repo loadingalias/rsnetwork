@@ -214,7 +214,9 @@ fn a_field_name_ends_at_the_first_colon_and_accepts_each_token_octet() {
     let token = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let wire = b"GET / HTTP/1.1\r\nHost: a\r\nX?Y: v\r\n\r\n";
     let at = wire.iter().position(|&byte| byte == b'?').unwrap();
-    for mut wire in [wire.to_vec(), [wire.as_slice(), &[0; 32]].concat()] {
+    for padding in [0, 8, 32] {
+        let mut wire = wire.to_vec();
+        wire.resize(wire.len() + padding, 0);
         for byte in u8::MIN..=u8::MAX {
             wire[at] = byte;
             let parsed = parser().parse(&wire);
@@ -263,6 +265,9 @@ fn only_a_complete_unambiguous_request_exposes_its_fields() {
     let mut parser = parser();
     let mut fields = Vec::with_capacity(5);
     parser.parse_with_fields(LENGTH_HEAD, &mut fields).unwrap().unwrap();
+    let next = b"GET / HTTP/1.1\r\nHost: next.example\r\n\r\n";
+    parser.parse_with_fields(next, &mut fields).unwrap().unwrap();
+    assert_eq!(fields, [Field::new(b"Host", b"next.example").unwrap()]);
     let ambiguous = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
     assert_eq!(
         parser.parse_with_fields(ambiguous, &mut fields),

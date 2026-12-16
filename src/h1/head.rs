@@ -195,28 +195,25 @@ pub(super) fn scan<'a>(
         if facts.field_count > limits.fields {
             return Err(ParseError::TooManyFields);
         }
-        let (name, value) = field_line(&mut rest, limits)?;
-        keep(Field {
-            name,
-            value: trim_whitespace(value),
-        });
-        if keyword(name, b"content-length") {
+        let field @ Field { name, value } = field_line(&mut rest, limits)?;
+        keep(field);
+        if keyword(name, b"host") {
+            if facts.host.replace(value).is_some() {
+                return Err(ParseError::Malformed);
+            }
+        } else if keyword(name, b"content-length") {
             if facts.length.is_some() {
                 return Err(ParseError::Framing);
             }
-            facts.length = Some(decimal(trim_whitespace(value)).ok_or(ParseError::Framing)?);
+            facts.length = Some(decimal(value).ok_or(ParseError::Framing)?);
         } else if keyword(name, b"transfer-encoding") {
             coded = true;
             for coding in list(value) {
                 codings += 1;
                 last = Some(coding);
             }
-        } else if keyword(name, b"host") {
-            if facts.host.replace(trim_whitespace(value)).is_some() {
-                return Err(ParseError::Malformed);
-            }
         } else if keyword(name, b"connection") {
-            if keyword(trim_whitespace(value), b"keep-alive") {
+            if keyword(value, b"keep-alive") {
                 facts.keep_alive = true;
                 continue;
             }
@@ -228,7 +225,7 @@ pub(super) fn scan<'a>(
         } else if keyword(name, b"upgrade") {
             upgrade_field = true;
         } else if keyword(name, b"expect") {
-            facts.expect_continue |= keyword(trim_whitespace(value), b"100-continue");
+            facts.expect_continue |= keyword(value, b"100-continue");
         }
     }
     facts.upgrade = upgrade_option && upgrade_field;
@@ -284,23 +281,26 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
 /// at the name because a token contains no field-value control byte.
 #[inline(always)]
 fn field_bounds(input: &[u8]) -> Option<(usize, usize)> {
-    use core::simd::{
-        cmp::{SimdPartialEq, SimdPartialOrd},
-        u8x32,
+    #[inline(always)]
+    fn common<const N: usize>(prefix: &[u8; N], tail: &[u8]) -> Option<(usize, usize)> {
+        use core::simd::{
+            Simd,
+            cmp::{SimdPartialEq, SimdPartialOrd},
+        };
+        let bytes = Simd::from_array(*prefix);
+        let letters = ((bytes | Simd::splat(32)) - Simd::splat(b'a')).simd_lt(Simd::splat(26));
+        let colon = (!letters & bytes.simd_ne(Simd::splat(b'-'))).first_set()?;
+        (prefix[colon] == b':').then(|| (colon, field_control(prefix).unwrap_or_else(|| N + field_text_len(tail))))
+    }
+    let bounds = if let Some((prefix, tail)) = input.split_first_chunk::<32>() {
+        common(prefix, tail)
+    } else {
+        input
+            .split_first_chunk::<16>()
+            .and_then(|(prefix, tail)| common(prefix, tail))
     };
-
-    if let Some((prefix, tail)) = input.split_first_chunk::<32>() {
-        let bytes = u8x32::from_array(*prefix);
-        let letters = ((bytes | u8x32::splat(32)) - u8x32::splat(b'a')).simd_lt(u8x32::splat(26));
-        let other = !letters & bytes.simd_ne(u8x32::splat(b'-'));
-        if let Some(colon) = other.first_set()
-            && prefix[colon] == b':'
-        {
-            return Some((
-                colon,
-                field_control(prefix).unwrap_or_else(|| 32 + field_text_len(tail)),
-            ));
-        }
+    if bounds.is_some() {
+        return bounds;
     }
     // Short input, long names, digits and the remaining token punctuation.
     let colon = input.iter().position(|&byte| !is_tchar(byte))?;
@@ -308,40 +308,36 @@ fn field_bounds(input: &[u8]) -> Option<(usize, usize)> {
     Some((colon, colon + 1 + field_text_len(value)))
 }
 
-/// Checks and consumes one field line. The value can still have leading and trailing spaces or tabs.
+/// Checks and consumes one field line.
 #[inline(always)]
-fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<(&'a [u8], &'a [u8]), ParseError> {
+fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<Field<'a>, ParseError> {
     let input = *rest;
-    let checked = field_bounds(input).and_then(|(colon, cr)| {
-        Some((
-            &input[..colon],
-            &input[colon + 1..cr],
-            input[cr..].strip_prefix(b"\r\n")?,
-        ))
-    });
-    // Even malformed text gets a size refusal when its complete field exceeds a limit.
-    let (name, mut value, next) = match checked {
-        Some(parts) => parts,
-        None => {
-            let (line, next) = raw_line(input).ok_or(ParseError::Malformed)?;
-            let (name, value) = line.split_once(|&byte| byte == b':').ok_or(ParseError::Malformed)?;
-            (name, value, next)
-        }
-    };
-    if name.len() > limits.name_bytes {
+    let (colon, cr) = field_bounds(input).ok_or_else(|| malformed_field(input, limits))?;
+    let next = input[cr..]
+        .strip_prefix(b"\r\n")
+        .ok_or_else(|| malformed_field(input, limits))?;
+    let name = &input[..colon];
+    let value = trim_whitespace(&input[colon + 1..cr]);
+    if name.len() > limits.name_bytes || value.len() > limits.value_bytes {
         return Err(ParseError::FieldTooLarge);
     }
-    if value.len() > limits.value_bytes {
-        value = trim_whitespace(value);
-        if value.len() > limits.value_bytes {
-            return Err(ParseError::FieldTooLarge);
-        }
-    }
-    if checked.is_none() || name.is_empty() {
+    if name.is_empty() {
         return Err(ParseError::Malformed);
     }
     *rest = next;
-    Ok((name, value))
+    Ok(Field { name, value })
+}
+
+/// A complete oversized line takes precedence over a syntax error.
+#[cold]
+fn malformed_field(input: &[u8], limits: &Limits) -> ParseError {
+    if let Some((line, _)) = raw_line(input)
+        && let Some((name, value)) = line.split_once(|&byte| byte == b':')
+        && (name.len() > limits.name_bytes || trim_whitespace(value).len() > limits.value_bytes)
+    {
+        return ParseError::FieldTooLarge;
+    }
+    ParseError::Malformed
 }
 
 /// Removes the spaces and HTABs at the start and at the end of `bytes`.

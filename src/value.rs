@@ -377,23 +377,14 @@ impl<'a> Authority<'a> {
 
     /// The host.
     pub fn host(&self) -> Host<'a> {
-        let (host, _) = split_host(self.0);
-        let ip = match host {
-            [b'[', literal @ .., b']'] => Ipv6Addr::parse_ascii(literal)
-                .ok()
-                .map(|ip| IpAddr::V6(ip).to_canonical()),
-            _ => Ipv4Addr::parse_ascii(host).ok().map(IpAddr::V4),
-        };
-        ip.map_or(Host::Name(host), Host::Ip)
+        parse_host(self.0).expect("a checked authority has a host").0
     }
 
     /// The port, if the authority has one. An empty port, as in `example.com:`, gives `None`,
     /// because RFC 9110, section 4.2.3, makes it equivalent to no port.
     pub fn port(&self) -> Option<u16> {
-        match split_host(self.0) {
-            (_, [b':', digits @ ..]) => decimal(digits).and_then(|port| u16::try_from(port).ok()),
-            _ => None,
-        }
+        let (_, digits) = self.0.rsplit_once(|&byte| byte == b':')?;
+        decimal(digits).and_then(|port| u16::try_from(port).ok())
     }
 }
 
@@ -411,46 +402,67 @@ impl fmt::Debug for Host<'_> {
 
 /// Whether `bytes` is a host and an optional port, with the refusals of [`Authority`].
 fn is_authority(bytes: &[u8]) -> bool {
-    let (host, rest) = split_host(bytes);
-    let host_ok = match host {
-        [b'[', literal @ .., b']'] => Ipv6Addr::parse_ascii(literal).is_ok(),
-        [] | [b'[', ..] => false,
-        // A name can start and end with a digit. Only a complete address can skip the last-label check.
-        [b'0'..=b'9', .., b'0'..=b'9'] if Ipv4Addr::parse_ascii(host).is_ok() => true,
-        _ => !ends_in_number(host),
-    };
-    let port_ok = match rest {
-        [] | [b':'] => true,
-        [b':', digits @ ..] => decimal(digits).is_some_and(|port| u16::try_from(port).is_ok()),
+    match parse_host(bytes) {
+        Some((_, [] | [b':'])) => true,
+        Some((_, [b':', digits @ ..])) => decimal(digits).is_some_and(|port| u16::try_from(port).is_ok()),
         _ => false,
-    };
-    host_ok && port_ok
+    }
 }
 
-/// Splits an authority into its host and the rest, which is empty or starts with `:`.
-fn split_host(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let end = if bytes.first() == Some(&b'[') {
-        bytes
-            .iter()
-            .position(|&byte| byte == b']')
-            .map_or(bytes.len(), |at| at + 1)
-    } else {
-        // An invalid name byte stays in the suffix. Only a colon can start a port.
-        static NAME: [bool; 256] = {
-            let mut allowed = [false; 256];
-            let mut byte = 0_u8;
-            while byte < 128 {
-                allowed[byte as usize] = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
-                byte += 1;
-            }
-            allowed
+/// Parse a strict dotted address and leave the port for the caller.
+#[inline]
+fn ipv4(mut input: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
+    let mut octets = [0_u8; 4];
+    for (index, octet) in octets.iter_mut().enumerate() {
+        if index != 0 {
+            input = input.strip_prefix(b".")?;
+        }
+        let [first @ b'0'..=b'9', tail @ ..] = input else {
+            return None;
         };
-        bytes
-            .iter()
-            .position(|&byte| !NAME[usize::from(byte)])
-            .unwrap_or(bytes.len())
+        input = tail;
+        *octet = first - b'0';
+        // A zero octet ends at its first digit. The next byte must be a separator or the end.
+        if *octet != 0 {
+            for _ in 0..2 {
+                let [digit @ b'0'..=b'9', rest @ ..] = input else { break };
+                *octet = octet.checked_mul(10)?.checked_add(digit - b'0')?;
+                input = rest;
+            }
+        }
+    }
+    matches!(input, [] | [b':', ..]).then_some((Ipv4Addr::from(octets), input))
+}
+
+/// A host and the unparsed suffix, which must be empty or start with a colon.
+#[inline(always)]
+fn parse_host(bytes: &[u8]) -> Option<(Host<'_>, &[u8])> {
+    if let [b'[', literal @ ..] = bytes {
+        let (address, tail) = literal.split_once(|&byte| byte == b']')?;
+        let ip = Ipv6Addr::parse_ascii(address).ok()?;
+        return Some((Host::Ip(IpAddr::V6(ip).to_canonical()), tail));
+    }
+    if matches!(bytes, [b'0'..=b'9', ..])
+        && let Some((ip, tail)) = ipv4(bytes)
+    {
+        return Some((Host::Ip(IpAddr::V4(ip)), tail));
+    }
+    // An invalid name byte stays in the suffix. Only a colon can start a port.
+    static NAME: [bool; 256] = {
+        let mut allowed = [false; 256];
+        let mut byte = 0_u8;
+        while byte < 128 {
+            allowed[byte as usize] = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
+            byte += 1;
+        }
+        allowed
     };
-    bytes.split_at(end)
+    let end = bytes
+        .iter()
+        .position(|&byte| !NAME[usize::from(byte)])
+        .unwrap_or(bytes.len());
+    let (name, tail) = bytes.split_at(end);
+    (!name.is_empty() && !ends_in_number(name)).then_some((Host::Name(name), tail))
 }
 
 /// Whether the last label of `name` is a number: decimal digits, or `0x` and hexadecimal digits.
@@ -519,7 +531,7 @@ fn is_scheme(bytes: &[u8]) -> bool {
 
 /// First forbidden byte in a field value. Tabs and bytes above DEL are valid.
 #[inline]
-pub(crate) fn field_control(block: &[u8; 32]) -> Option<usize> {
+pub(crate) fn field_control<const N: usize>(block: &[u8; N]) -> Option<usize> {
     use core::simd::{
         Simd,
         cmp::{SimdPartialEq, SimdPartialOrd},
@@ -537,6 +549,12 @@ pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
         rest = skip_printable(rest);
     }
     while let Some((block, tail)) = rest.split_first_chunk::<32>() {
+        if let Some(end) = field_control(block) {
+            return bytes.len() - rest.len() + end;
+        }
+        rest = tail;
+    }
+    if let Some((block, tail)) = rest.split_first_chunk::<16>() {
         if let Some(end) = field_control(block) {
             return bytes.len() - rest.len() + end;
         }

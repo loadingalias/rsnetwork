@@ -205,7 +205,7 @@ fn an_unknown_method_stays_as_it_is_and_is_never_get() {
 #[test]
 fn an_authority_gives_its_host_and_port_or_refuses() {
     let v4 = |a, b, c, d| Host::Ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
-    let accepted: [(&[u8], Host<'_>, Option<u16>); 14] = [
+    let accepted: [(&[u8], Host<'_>, Option<u16>); 17] = [
         (b"example.com", Host::Name(b"example.com"), None),
         (b"EXAMPLE.com:8080", Host::Name(b"EXAMPLE.com"), Some(8080)),
         (b"example.com:", Host::Name(b"example.com"), None),
@@ -215,6 +215,9 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
             Host::Name(b"xn--nxasmq6b.example"),
             Some(80),
         ),
+        (b"0.0.0.0:", v4(0, 0, 0, 0), None),
+        (b"255.255.255.255:0", v4(255, 255, 255, 255), Some(0)),
+        (b"1.2.3.4.example:80", Host::Name(b"1.2.3.4.example"), Some(80)),
         (b"192.0.2.16", v4(192, 0, 2, 16), None),
         (b"3d.example1", Host::Name(b"3d.example1"), None),
         (b"192.0.2.16:65535", v4(192, 0, 2, 16), Some(65535)),
@@ -229,7 +232,7 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
         (b"_dmarc.example.com", Host::Name(b"_dmarc.example.com"), None),
         (b"xn--bcher-kva.example", Host::Name(b"xn--bcher-kva.example"), None),
     ];
-    let refused: [&[u8]; 25] = [
+    let refused: [&[u8]; 30] = [
         b"",
         b":80",
         b"user@example.com",
@@ -250,6 +253,11 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
         b"2130706433",
         b"1.2.3.4.",
         b"1.2.3.256",
+        b"256.0.0.1:80",
+        b"1.02.3.4",
+        b"1.2.3.04:80",
+        b"1.2.3.4000",
+        b"1.2.3.4.5",
         b"example.0x1f",
         b"example.123",
         b"ex%61mple.com",

@@ -242,13 +242,13 @@ mod c {
     parser!(Pico, "pico", phr_parse_request);
     parser!(Fbparse, "fbparse", rv_fbparse);
     parser!(
-        #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+        #[cfg(fbparse_wide)]
         FbparseYmm,
         "fbparse-ymm",
         rv_fbparse_ymm
     );
     parser!(
-        #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+        #[cfg(fbparse_wide)]
         FbparseZmm,
         "fbparse-zmm",
         rv_fbparse_zmm
@@ -881,9 +881,9 @@ macro_rules! rivals {
             $routine::<Pico>($input),
             $routine::<Lightning>($input),
             $routine::<Fbparse>($input),
-            #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+            #[cfg(fbparse_wide)]
             $routine::<c::FbparseYmm>($input),
-            #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vl"))]
+            #[cfg(fbparse_wide)]
             $routine::<c::FbparseZmm>($input),
         ]
     };

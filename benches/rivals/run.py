@@ -68,11 +68,12 @@ def fetch():
         print(name, commit[:12], flush=True)
 
 
-def build(feature=None):
+def build(feature=None, *, default_cpu=False):
     """The timed program; with the feature `count`, the program that counts the bytes that each codec
     holds; with the feature `cycles`, the program that times in cycles."""
     target = HERE / "target" / feature if feature else HERE / "target"
-    env = dict(os.environ, RUSTUP_AUTO_INSTALL="0", RUSTFLAGS="-Ctarget-cpu=native", CARGO_TARGET_DIR=str(target))
+    flags = "" if default_cpu else "-Ctarget-cpu=native"
+    env = dict(os.environ, RUSTUP_AUTO_INSTALL="0", RUSTFLAGS=flags, CARGO_TARGET_DIR=str(target))
     command = ["cargo", "build", "--locked", "--release", *(["--features", feature] if feature else [])]
     subprocess.run(command, cwd=HERE, env=env, check=True)
     return target / "release" / "rsnetwork-rivals"
@@ -115,24 +116,24 @@ def run(binary, home, first, filter_, cpu, quick=False):
     return medians(home), notes
 
 
-def check(cpu):
+def check(cpu, default_cpu=False):
     """Each field check and byte count, with no time."""
-    _, notes = run(build("count"), HERE / "target" / "check", "rsnetwork", "^$", cpu)
+    _, notes = run(build("count", default_cpu=default_cpu), HERE / "target" / "check", "rsnetwork", "^$", cpu)
     print(*notes, sep="\n", flush=True)
     return notes
 
 
-def quick(filter_, cpu, cycles):
+def quick(filter_, cpu, cycles, default_cpu=False):
     """One pair with short cases, at once: a direction, not a claim."""
-    binary = build("cycles" if cycles else None)
+    binary = build("cycles" if cycles else None, default_cpu=default_cpu)
     work = HERE / "target" / "quick" / time.strftime("%Y%m%dT%H%M%S")
     pair = [run(binary, work / first, first, filter_, cpu, quick=True) for first in ("rsnetwork", "rivals")]
     report([[medians_ for medians_, _ in pair]], pair[0][1], "cycles" if cycles else "ns")
 
 
-def measure(filter_, cpu):
-    notes = check(cpu)
-    binary = build()
+def measure(filter_, cpu, default_cpu=False):
+    notes = check(cpu, default_cpu)
+    binary = build(default_cpu=default_cpu)
     work = HERE / "target" / "runs" / time.strftime("%Y%m%dT%H%M%S")
     pairs, attempt = [], 0
     while len(pairs) < PAIRS:
@@ -148,7 +149,8 @@ def measure(filter_, cpu):
         pairs.append(runs)
         print("pair", len(pairs), "done, load", round(os.getloadavg()[0], 2), flush=True)
     (work / "results.json").write_text(json.dumps(
-        {"pairs": [[{f"{g}|{n}": v for (g, n), v in run.items()} for run in pair] for pair in pairs], "notes": notes},
+        {"rust_cpu": "default" if default_cpu else "native",
+         "pairs": [[{f"{g}|{n}": v for (g, n), v in run.items()} for run in pair] for pair in pairs], "notes": notes},
         indent=1))
     report(pairs, notes)
     print("Results", work / "results.json")
@@ -195,17 +197,18 @@ def main():
     parser.add_argument("--filter", default="", help="Criterion case filter (regular expression)")
     parser.add_argument("--cpu", type=int, help="the logical CPU of each process, with taskset (Linux)")
     parser.add_argument("--cycles", action="store_true", help="quick only: time in CPU cycles of the process (macOS)")
+    parser.add_argument("--default-cpu", action="store_true", help="use the default Rust target CPU and keep C rivals native")
     args = parser.parse_args()
     if args.cycles and args.mode != "quick":
         parser.error("--cycles is for quick only")
     if args.mode == "fetch":
         fetch()
     elif args.mode == "check":
-        check(args.cpu)
+        check(args.cpu, args.default_cpu)
     elif args.mode == "quick":
-        quick(args.filter, args.cpu, args.cycles)
+        quick(args.filter, args.cpu, args.cycles, args.default_cpu)
     else:
-        measure(args.filter, args.cpu)
+        measure(args.filter, args.cpu, args.default_cpu)
 
 
 if __name__ == "__main__":
