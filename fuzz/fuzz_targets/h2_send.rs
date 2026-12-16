@@ -22,7 +22,8 @@
 //! - Its payload is the next bytes of the body of its stream, which the application gave, and
 //!   END_STREAM is on the last byte of a body that ends with it.
 //!
-//! `Sent` comes only after each byte of its chunk went out. When the connection waits for input,
+//! Each chunk, including one with END_STREAM, gives at most one `Sent`, after all its bytes went
+//! out. When the connection waits for input,
 //! no stream has body bytes that both windows admit. When it waits for output, the output queue
 //! is not empty. The connection, with its queues, holds at most its charge, and it holds no byte
 //! after it drops. Each charge returns when the connection drops.
@@ -100,6 +101,8 @@ fn byte(stream: u32, offset: usize) -> u8 {
 struct Stream {
     /// The bytes that the application gave.
     given: usize,
+    /// The application waits for the Sent event of the chunk that it gave.
+    pending: bool,
     /// The bytes that went out.
     sent: usize,
     /// The WINDOW_UPDATE increments of the peer.
@@ -239,6 +242,7 @@ fn give(connection: &mut Connection, outbound: &mut Outbound, model: &mut Model,
     tracked(|| connection.data(outbound, id, chunk, end_stream))
         .expect("an open stream takes a chunk after its Sent event");
     stream.given = end;
+    stream.pending = true;
 }
 
 /// Drives one connection of `role` over `input`, cut into regions of `cut` bytes.
@@ -350,11 +354,12 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                 }
                 Some(Act::Next(id)) => {
                     let stream = model.streams.entry(id).or_default();
+                    assert!(stream.pending, "Sent on {id} without a pending chunk");
                     assert_eq!(stream.sent, stream.given, "Sent on {id} before its chunk went out");
+                    stream.pending = false;
                     if stream.given < plan.body {
                         give(&mut connection, &mut outbound, &mut model, id);
-                    } else {
-                        assert!(plan.trailers, "Sent on {id} after the chunk that ends it");
+                    } else if plan.trailers {
                         let region = Backing::from(Vec::with_capacity(64));
                         tracked(|| {
                             connection.headers(&mut outbound, id, [line(b"x-t", b"1")].into_iter(), true, region)
