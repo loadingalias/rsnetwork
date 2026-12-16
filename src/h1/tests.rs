@@ -164,6 +164,11 @@ fn a_line_end_at_any_offset_leaves_the_binary_body_intact() {
                 &wire[field_end - value_len..field_end]
             );
         }
+        if value_len != 0 {
+            wire[field_end - 1] = 0x7f;
+            assert_eq!(parser().parse(&wire[..field_end + 4]), Err(ParseError::Malformed));
+            wire[field_end - 1] = 0xff;
+        }
         let mut parser = parser();
         assert_eq!(parser.parse(&wire[..=field_end]), Ok(None));
         wire[field_end + 1] = b'X';

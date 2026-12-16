@@ -45,7 +45,7 @@ fn parts(form: TargetForm<'_>) -> Parts<'_> {
 /// with no port, and an absolute form with no authority.
 #[test]
 fn a_target_has_one_of_the_four_forms_or_refuses() {
-    let accepted: [(&[u8], Parts<'_>); 14] = [
+    let accepted: &[(&[u8], Parts<'_>)] = &[
         // RFC 9112, sections 3.2.1 to 3.2.4.
         (b"/where?q=now", ("origin", None, None, b"/where", Some(b"q=now"))),
         (
@@ -62,6 +62,7 @@ fn a_target_has_one_of_the_four_forms_or_refuses() {
             b"www.example.com:80",
             ("authority", None, Some(b"www.example.com:80"), b"", None),
         ),
+        (b"[::1]:0", ("authority", None, Some(b"[::1]:0"), b"", None)),
         (b"*", ("asterisk", None, None, b"", None)),
         (
             b"http://www.example.org:8001",
@@ -107,7 +108,7 @@ fn a_target_has_one_of_the_four_forms_or_refuses() {
             ("authority", None, Some(b"[2001:db8::7]:443"), b"", None),
         ),
     ];
-    let refused: [&[u8]; 22] = [
+    let refused: &[&[u8]] = &[
         b"",
         b"a/b",
         b"/a#frag",
@@ -130,9 +131,12 @@ fn a_target_has_one_of_the_four_forms_or_refuses() {
         b"www.example.com",
         b"www.example.com:",
         b"www.example.com:80/x",
+        b"[::1]",
+        b"[::1]:",
+        b"[::1]:65536",
     ];
     let ((), count) = allocations(|| {
-        for (bytes, expected) in accepted {
+        for &(bytes, expected) in accepted {
             let target = Target::new(bytes);
             assert_eq!(
                 target.map(|target| target.as_bytes()),
@@ -147,7 +151,7 @@ fn a_target_has_one_of_the_four_forms_or_refuses() {
                 bytes.escape_ascii()
             );
         }
-        for bytes in refused {
+        for &bytes in refused {
             assert_eq!(
                 Target::new(bytes),
                 Err(InvalidValue::Target),
@@ -195,8 +199,8 @@ fn an_unknown_method_stays_as_it_is_and_is_never_get() {
     assert_eq!(count, 0);
 }
 
-/// An authority gives its host and port (RFC 3986, section 3.2). An IPv6 address that holds an
-/// IPv4 address gives the IPv4 address, which a connection to it reaches. An authority refuses user
+/// An authority gives its host and port (RFC 3986, section 3.2). Only an IPv4-mapped IPv6
+/// address gives the IPv4 address. An authority refuses user
 /// information and an empty host (RFC 9110, section 4.2), a port above 65535, and a defective IP
 /// literal. A name has only letters, digits, `-`, `.`, and `_`: a later reader can decode
 /// `ex%61mple.com` to `example.com`, past a check of the name. A name also refuses if its last
@@ -205,7 +209,7 @@ fn an_unknown_method_stays_as_it_is_and_is_never_get() {
 #[test]
 fn an_authority_gives_its_host_and_port_or_refuses() {
     let v4 = |a, b, c, d| Host::Ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
-    let accepted: [(&[u8], Host<'_>, Option<u16>); 17] = [
+    let accepted: &[(&[u8], Host<'_>, Option<u16>)] = &[
         (b"example.com", Host::Name(b"example.com"), None),
         (b"EXAMPLE.com:8080", Host::Name(b"EXAMPLE.com"), Some(8080)),
         (b"example.com:", Host::Name(b"example.com"), None),
@@ -226,13 +230,26 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
             Host::Ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))),
             None,
         ),
+        (b"[::]", Host::Ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), None),
+        (
+            b"[1:2:3:4:5:6:7::]",
+            Host::Ip(IpAddr::V6(Ipv6Addr::new(1, 2, 3, 4, 5, 6, 7, 0))),
+            None,
+        ),
+        (
+            b"[2001:0DB8:abcd:4321:5678:90ab:255.254.253.252]:443",
+            Host::Ip(IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0xdb8, 0xabcd, 0x4321, 0x5678, 0x90ab, 0xfffe, 0xfdfc,
+            ))),
+            Some(443),
+        ),
         (b"[::ffff:127.0.0.1]:443", v4(127, 0, 0, 1), Some(443)),
         (b"[::1]:0", Host::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), Some(0)),
         (b"a-1.example", Host::Name(b"a-1.example"), None),
         (b"_dmarc.example.com", Host::Name(b"_dmarc.example.com"), None),
         (b"xn--bcher-kva.example", Host::Name(b"xn--bcher-kva.example"), None),
     ];
-    let refused: [&[u8]; 30] = [
+    let refused: &[&[u8]] = &[
         b"",
         b":80",
         b"user@example.com",
@@ -245,6 +262,14 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
         b"[::1",
         b"::1",
         b"[::1]x",
+        b"[1::2::3]",
+        b"[1:2:3:4:5:6:7]",
+        b"[1:2:3:4:5:6:7:8:]",
+        b"[1:2:3:4:5:6:7::8]",
+        b"[::00000]",
+        b"[::ffff:127.0.00.1]",
+        b"[1:2:3:4:5:6:7:192.0.2.1]",
+        b"[1:2:3:4:5:6::192.0.2.1]",
         b"[v1.fe]",
         b"[fe80::1%25eth0]",
         b"127.1",
@@ -265,7 +290,7 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
         b"a!b.com",
     ];
     let ((), count) = allocations(|| {
-        for (bytes, host, port) in accepted {
+        for &(bytes, host, port) in accepted {
             let authority = Authority::new(bytes);
             assert_eq!(
                 authority.map(|authority| (authority.as_bytes(), authority.host(), authority.port())),
@@ -274,7 +299,7 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
                 bytes.escape_ascii()
             );
         }
-        for bytes in refused {
+        for &bytes in refused {
             assert_eq!(
                 Authority::new(bytes).map(|authority| authority.as_bytes()),
                 Err(InvalidValue::Authority),

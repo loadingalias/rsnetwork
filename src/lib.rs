@@ -55,11 +55,11 @@
 #![cfg_attr(feature = "tls", feature(allocator_ext, type_changing_struct_update))]
 // The HPACK and QPACK encoders zero the free bytes of a block, and then write it in place.
 #![feature(maybe_uninit_fill)]
+// Read unsigned decimal fields from the wire bytes.
+#![feature(int_from_ascii)]
 // HTTP field validation and the AVX-512 Huffman encoder use safe vector loads.
 // Long HTTP values can request the next cache lines before the scan reaches them.
 #![feature(portable_simd, hint_prefetch)]
-// Parse the IP literals of an authority directly from the wire bytes.
-#![feature(addr_parse_ascii)]
 
 pub use rstypes::{buffer, capacity, time};
 

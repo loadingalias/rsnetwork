@@ -294,9 +294,11 @@ fn field_bounds(input: &[u8]) -> Option<(usize, usize)> {
     }
     let bounds = if let Some((prefix, tail)) = input.split_first_chunk::<32>() {
         common(prefix, tail)
+    } else if let Some((prefix, tail)) = input.split_first_chunk::<16>() {
+        common(prefix, tail)
     } else {
         input
-            .split_first_chunk::<16>()
+            .split_first_chunk::<8>()
             .and_then(|(prefix, tail)| common(prefix, tail))
     };
     if bounds.is_some() {

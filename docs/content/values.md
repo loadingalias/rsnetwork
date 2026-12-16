@@ -98,8 +98,8 @@ information and an empty host. An authority form refuses a missing or empty port
 `Authority::host()` gives a `Host`:
 
 - `Host::Ip(address)` for an IPv4 address, such as `192.0.2.16`, or an IPv6 address in brackets,
-  such as `[2001:db8::7]`. An IPv6 address that holds an IPv4 address, such as
-  `[::ffff:127.0.0.1]`, gives the IPv4 address, because a connection to it reaches that address.
+  such as `[2001:db8::7]`. An IPv4-mapped IPv6 address such as `[::ffff:127.0.0.1]` gives `127.0.0.1`.
+  Other IPv6 addresses stay IPv6, even when they end in decimal octets, as in `[2001:db8::192.0.2.1]`.
 - `Host::Name(bytes)` for a registered name, such as a DNS name, in the case that it was given.
   A name has only ASCII letters, digits, `-`, `.`, and `_`. An internationalized name arrives in
   its `xn--` ASCII form, such as `xn--bcher-kva.example`. Compare names with

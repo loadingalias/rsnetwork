@@ -148,8 +148,8 @@ impl<'a> Target<'a> {
                 scheme,
                 authority,
                 path_query,
-            } => is_scheme(scheme.0) && is_authority(authority.0) && path_query_tail(path_query).is_empty(),
-            TargetParts::Authority(authority) => is_authority(authority.0) && authority.port().is_some(),
+            } => is_scheme(scheme.0) && check_authority(authority.0).is_ok() && path_query_tail(path_query).is_empty(),
+            TargetParts::Authority(authority) => matches!(check_authority(authority.0), Ok(Some(_))),
             TargetParts::Asterisk => true,
         };
         if valid { Ok(form) } else { Err(InvalidValue::Target) }
@@ -352,8 +352,8 @@ pub struct Authority<'a>(pub(crate) &'a [u8]);
 /// The host of an [`Authority`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Host<'a> {
-    /// An IP address. An IPv6 address that holds an IPv4 address, such as `[::ffff:127.0.0.1]`,
-    /// gives that IPv4 address, because a connection to it reaches that address.
+    /// An IP address. An IPv4-mapped IPv6 address such as `[::ffff:127.0.0.1]` gives `127.0.0.1`.
+    /// Other IPv6 addresses stay IPv6, even with a dotted suffix.
     Ip(IpAddr),
     /// A registered name, such as a DNS name, as bytes. Compare names with
     /// [`eq_ignore_ascii_case`](slice::eq_ignore_ascii_case), because the case has no meaning.
@@ -363,11 +363,7 @@ pub enum Host<'a> {
 impl<'a> Authority<'a> {
     /// Checks an authority, or refuses it.
     pub fn new(bytes: &'a [u8]) -> Result<Self, InvalidValue> {
-        if is_authority(bytes) {
-            Ok(Self(bytes))
-        } else {
-            Err(InvalidValue::Authority)
-        }
+        check_authority(bytes).map(|_| Self(bytes))
     }
 
     /// The authority, as bytes.
@@ -384,7 +380,7 @@ impl<'a> Authority<'a> {
     /// because RFC 9110, section 4.2.3, makes it equivalent to no port.
     pub fn port(&self) -> Option<u16> {
         let (_, digits) = self.0.rsplit_once(|&byte| byte == b':')?;
-        decimal(digits).and_then(|port| u16::try_from(port).ok())
+        port(digits)
     }
 }
 
@@ -400,16 +396,20 @@ impl fmt::Debug for Host<'_> {
     }
 }
 
-/// Whether `bytes` is a host and an optional port, with the refusals of [`Authority`].
-fn is_authority(bytes: &[u8]) -> bool {
+/// Check the host and return its port. CONNECT needs a nonempty port.
+fn check_authority(bytes: &[u8]) -> Result<Option<u16>, InvalidValue> {
     match parse_host(bytes) {
-        Some((_, [] | [b':'])) => true,
-        Some((_, [b':', digits @ ..])) => decimal(digits).is_some_and(|port| u16::try_from(port).is_ok()),
-        _ => false,
+        Some((_, [] | [b':'])) => Ok(None),
+        Some((_, [b':', digits @ ..])) => port(digits).map(Some).ok_or(InvalidValue::Authority),
+        _ => Err(InvalidValue::Authority),
     }
 }
 
-/// Parse a strict dotted address and leave the port for the caller.
+fn port(digits: &[u8]) -> Option<u16> {
+    decimal(digits)?.try_into().ok()
+}
+
+/// Parse four strict decimal octets. The caller checks the suffix.
 #[inline]
 fn ipv4(mut input: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
     let mut octets = [0_u8; 4];
@@ -431,19 +431,75 @@ fn ipv4(mut input: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
             }
         }
     }
-    matches!(input, [] | [b':', ..]).then_some((Ipv4Addr::from(octets), input))
+    Some((Ipv4Addr::from(octets), input))
+}
+
+/// Reads an IPv6 literal through its closing bracket. A dotted suffix takes two groups.
+fn ipv6(mut input: &[u8]) -> Option<(Ipv6Addr, &[u8])> {
+    let mut groups = [0_u16; 8];
+    let mut used = 0;
+    let mut gap = None;
+    while used < groups.len() {
+        if let Some(rest) = input.strip_prefix(b"::") {
+            if gap.replace(used).is_some() {
+                return None;
+            }
+            input = rest;
+            if input.starts_with(b"]") {
+                break;
+            }
+        } else if used != 0 {
+            input = input.strip_prefix(b":")?;
+        }
+
+        let start = input;
+        for _ in 0..4 {
+            let (&byte, rest) = input.split_first()?;
+            let Some(digit) = char::from(byte).to_digit(16) else {
+                break;
+            };
+            groups[used] = groups[used] << 4 | u16::try_from(digit).ok()?;
+            input = rest;
+        }
+        if start.len() == input.len() {
+            return None;
+        }
+        if input.starts_with(b".") {
+            // The address needs two groups for IPv4 and at least one for a double colon.
+            if used + usize::from(gap.is_some()) > 6 {
+                return None;
+            }
+            let (ip, rest) = ipv4(start)?;
+            let [a, b, c, d] = ip.octets();
+            groups[used] = u16::from_be_bytes([a, b]);
+            groups[used + 1] = u16::from_be_bytes([c, d]);
+            used += 2;
+            input = rest;
+            break;
+        }
+        used += 1;
+        if input.starts_with(b"]") {
+            break;
+        }
+    }
+    let tail = input.strip_prefix(b"]")?;
+    match gap {
+        Some(at) if used < 8 => groups[at..].rotate_right(8 - used),
+        None if used == 8 => {}
+        _ => return None,
+    }
+    Some((Ipv6Addr::from(groups), tail))
 }
 
 /// A host and the unparsed suffix, which must be empty or start with a colon.
 #[inline(always)]
 fn parse_host(bytes: &[u8]) -> Option<(Host<'_>, &[u8])> {
     if let [b'[', literal @ ..] = bytes {
-        let (address, tail) = literal.split_once(|&byte| byte == b']')?;
-        let ip = Ipv6Addr::parse_ascii(address).ok()?;
+        let (ip, tail) = ipv6(literal)?;
         return Some((Host::Ip(IpAddr::V6(ip).to_canonical()), tail));
     }
     if matches!(bytes, [b'0'..=b'9', ..])
-        && let Some((ip, tail)) = ipv4(bytes)
+        && let Some((ip, tail @ ([] | [b':', ..]))) = ipv4(bytes)
     {
         return Some((Host::Ip(IpAddr::V4(ip)), tail));
     }
@@ -664,15 +720,11 @@ pub(crate) fn is_tchar(byte: u8) -> bool {
 
 /// The value of one or more decimal digits, if it fits in a `u64`.
 pub(crate) fn decimal(digits: &[u8]) -> Option<u64> {
-    if digits.is_empty() {
+    // Rust accepts a leading plus sign. HTTP permits digits only.
+    if digits.starts_with(b"+") {
         return None;
     }
-    digits.iter().try_fold(0_u64, |value, &digit| {
-        if !digit.is_ascii_digit() {
-            return None;
-        }
-        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
-    })
+    u64::from_ascii_bytes(digits).ok()
 }
 
 /// A refusal of a constructor: the bytes are not a value of the kind that the variant names.
