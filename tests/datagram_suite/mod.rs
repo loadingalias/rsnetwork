@@ -308,23 +308,39 @@ impl<S: Socket> Net for Sockets<S> {
                 "the host carries each datagram that the path of the test carries, here of {segment} bytes"
             );
             let receiver = self.sockets.get_mut(&first.path.local).unwrap();
-            while count > 0 {
+            let sent = batch.lend();
+            let mut expected = sent.chunks(segment);
+            let mut unrelated = 0;
+            while expected.len() > 0 {
                 let mut region = region(1 << 16);
                 let Arrival::Received(arrival) = receiver.recv(&mut region).unwrap() else {
                     panic!("each datagram of the path fits in 64 KiB");
                 };
+                // A wildcard socket can also get traffic for a previous owner of its port.
+                // A wrong address on any datagram of this send must still fail the test.
+                let bytes = filled(&region);
+                if arrival.endpoint.peer != from && !sent.chunks(segment).any(|part| bytes.starts_with(part)) {
+                    const UNRELATED_MAX: usize = 8;
+                    unrelated += 1;
+                    assert!(
+                        unrelated <= UNRELATED_MAX,
+                        "too much unrelated traffic on the test port"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     (arrival.endpoint.local, arrival.endpoint.peer),
                     (to, from),
                     "the socket names the receiver and the sender of each datagram"
                 );
-                let datagrams = arrival
-                    .endpoint
-                    .segment
-                    .map_or(1, |segment| arrival.len.div_ceil(segment.get()));
-                count = count
-                    .checked_sub(datagrams)
-                    .expect("a receive holds only datagrams of its send");
+                assert!(!bytes.is_empty(), "each receive carries a QUIC packet");
+                let size = arrival.endpoint.segment.map_or(arrival.len, NonZeroUsize::get);
+                for datagram in bytes.chunks(size) {
+                    assert!(
+                        expected.next() == Some(datagram),
+                        "each datagram keeps its bytes and boundary"
+                    );
+                }
                 let (_, datagrams) = arrival.packets(region.unwrap(), cid_bytes).unwrap();
                 received.push((first.path, datagrams));
             }
