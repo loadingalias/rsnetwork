@@ -414,11 +414,9 @@ fn is_authority(bytes: &[u8]) -> bool {
     let (host, rest) = split_host(bytes);
     let host_ok = match host {
         [b'[', literal @ .., b']'] => Ipv6Addr::parse_ascii(literal).is_ok(),
-        [] => false,
+        [] | [b'[', ..] => false,
         _ if ends_in_number(host) => Ipv4Addr::parse_ascii(host).is_ok(),
-        _ => host
-            .iter()
-            .all(|&byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte)),
+        _ => true,
     };
     let port_ok = match rest {
         [] | [b':'] => true,
@@ -436,7 +434,20 @@ fn split_host(bytes: &[u8]) -> (&[u8], &[u8]) {
             .position(|&byte| byte == b']')
             .map_or(bytes.len(), |at| at + 1)
     } else {
-        bytes.iter().position(|&byte| byte == b':').unwrap_or(bytes.len())
+        // An invalid name byte stays in the suffix. Only a colon can start a port.
+        static NAME: [bool; 256] = {
+            let mut allowed = [false; 256];
+            let mut byte = 0_u8;
+            while byte < 128 {
+                allowed[byte as usize] = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
+                byte += 1;
+            }
+            allowed
+        };
+        bytes
+            .iter()
+            .position(|&byte| !NAME[usize::from(byte)])
+            .unwrap_or(bytes.len())
     };
     bytes.split_at(end)
 }
@@ -445,6 +456,9 @@ fn split_host(bytes: &[u8]) -> (&[u8], &[u8]) {
 /// A WHATWG URL parser and `inet_aton` read such a name as an IPv4 address.
 fn ends_in_number(name: &[u8]) -> bool {
     let name = name.trim_suffix(b".");
+    if !matches!(name.last(), Some(b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'x' | b'X')) {
+        return false;
+    }
     let last = name.rsplit(|&byte| byte == b'.').next().unwrap_or(name);
     match last {
         [b'0', b'x' | b'X', hex @ ..] => hex.iter().all(u8::is_ascii_hexdigit),
@@ -527,7 +541,38 @@ pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
         }
         rest = tail;
     }
+    if rest.len() >= READ_AHEAD {
+        rest = skip_printable(rest);
+    }
     bytes.len() - rest.len() + byte_position(rest, |byte| ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f))
+}
+
+// Keep eight blocks between the prefetch and the scan. Short values use the exact scan directly.
+const READ_AHEAD: usize = 8 * 256;
+
+#[inline(never)]
+fn skip_printable(mut rest: &[u8]) -> &[u8] {
+    // A whole run of printable ASCII needs no further checks. Subtraction maps 0x20..=0x7e
+    // to 0..=94. A tab or a high byte returns this block to the exact scan.
+    use core::hint::{Locality, prefetch_read};
+    use core::simd::{
+        cmp::{SimdOrd, SimdPartialOrd},
+        u8x64,
+    };
+    while let Some((block, tail)) = rest.split_first_chunk::<256>() {
+        let parts = block.as_chunks::<64>().0;
+        let shifted = |index: usize| u8x64::from_array(parts[index]) - u8x64::splat(32);
+        let left = shifted(0).simd_max(shifted(1));
+        let right = shifted(2).simd_max(shifted(3));
+        if left.simd_max(right).simd_ge(u8x64::splat(95)).any() {
+            break;
+        }
+        if let Some(next) = rest.get(READ_AHEAD) {
+            prefetch_read(next, Locality::L1);
+        }
+        rest = tail;
+    }
+    rest
 }
 
 /// The position of the first matching byte, or the length if no byte matches.

@@ -212,6 +212,10 @@ pub(super) fn scan<'a>(
                 return Err(ParseError::Malformed);
             }
         } else if named(b"connection") {
+            if trim_whitespace(value).eq_ignore_ascii_case(b"keep-alive") {
+                facts.keep_alive = true;
+                continue;
+            }
             for option in list(value) {
                 facts.close |= option.eq_ignore_ascii_case(b"close");
                 facts.keep_alive |= option.eq_ignore_ascii_case(b"keep-alive");

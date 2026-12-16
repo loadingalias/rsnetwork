@@ -74,8 +74,14 @@ pub(super) fn check<'a>(
     limits: &Limits,
     keep: impl FnMut(Field<'a>),
 ) -> Result<RequestHead<'a>, ParseError> {
-    let (method, rest) = input.split_once(|&byte| byte == b' ').ok_or(ParseError::Malformed)?;
-    let method = Method::new(method).map_err(|_| ParseError::Malformed)?;
+    let (method, rest) = if let Some(rest) = input.strip_prefix(b"GET ") {
+        (Method::GET, rest)
+    } else if let Some(rest) = input.strip_prefix(b"POST ") {
+        (Method::POST, rest)
+    } else {
+        let (method, rest) = input.split_once(|&byte| byte == b' ').ok_or(ParseError::Malformed)?;
+        (Method::new(method).map_err(|_| ParseError::Malformed)?, rest)
+    };
     // In origin form, the path check also finds the space before the version.
     let (form, rest) = if rest.starts_with(b"/") {
         (TargetParts::Origin, path_query_tail(rest))
@@ -87,10 +93,13 @@ pub(super) fn check<'a>(
         let (target, rest) = rest.split_at(end);
         (Target::checked_form(target).map_err(|_| ParseError::Malformed)?, rest)
     };
-    let Some(([b' ', version @ .., b'\r', b'\n'], block)) = rest.split_first_chunk::<11>() else {
+    let (version, block) = if let Some(block) = rest.strip_prefix(b" HTTP/1.1\r\n") {
+        (Version::Http11, block)
+    } else if let Some(([b' ', version @ .., b'\r', b'\n'], block)) = rest.split_first_chunk::<11>() {
+        (parse_version(version)?, block)
+    } else {
         return Err(ParseError::Malformed);
     };
-    let version = parse_version(version)?;
     // Only CONNECT has the authority form, and only OPTIONS has the asterisk form (RFC 9112,
     // section 3.2). A CONNECT request has the authority form (RFC 9110, section 9.3.6).
     let form_ok = match form {
