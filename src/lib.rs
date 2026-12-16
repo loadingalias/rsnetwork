@@ -57,6 +57,8 @@
 #![feature(maybe_uninit_fill)]
 // The AVX-512 Huffman encoder loads and stores its registers with no unsafe code.
 #![cfg_attr(target_arch = "x86_64", feature(portable_simd))]
+// Parse the IP literals of an authority directly from the wire bytes.
+#![feature(addr_parse_ascii)]
 
 pub use rstypes::{buffer, capacity, time};
 

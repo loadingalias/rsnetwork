@@ -221,7 +221,7 @@ impl ChunkDecoder {
                         fields: self.limits.trailer_fields,
                         ..self.fields
                     };
-                    let (facts, _) = scan(section, &limits)?;
+                    let (facts, _) = scan(section, &limits, |_| {})?;
                     // A sender must not send a framing field as a trailer field (RFC 9110,
                     // section 6.5.1). A peer that merges the trailers could frame by it.
                     if facts.length.is_some() || facts.coding.is_some() {

@@ -15,6 +15,7 @@ use core::hint::black_box;
 
 use criterion::Criterion;
 use rsnetwork::h1::{Framing, Limits, RequestHead, RequestParser};
+use rsnetwork::value::Field;
 
 use self::c::{Fbparse, Head, Headers, Lightning, Padded, Parser, Pico};
 use super::{Measured, Routine, Timed, checked, group, records};
@@ -699,10 +700,10 @@ fn route(method: &[u8], path: &[u8]) -> (u8, Option<u64>) {
 
 /// The consumer on rsnetwork, as the kernel bench has it: the parse gave the framing.
 #[inline(always)]
-fn answer<'a>(head: &RequestHead<'a>, input_bytes: usize) -> Answer<'a> {
+fn answer<'a>(head: &RequestHead<'a>, fields: &[Field<'a>], input_bytes: usize) -> Answer<'a> {
     let (route, id) = route(head.method().as_bytes(), head.target().as_bytes());
-    let token = head
-        .fields()
+    let token = fields
+        .iter()
         .find(|field| field.name().eq_ignore_ascii_case(b"authorization"))
         .and_then(|field| field.value().strip_prefix(b"Bearer "));
     let end = match head.framing() {
@@ -754,18 +755,19 @@ fn ours_raw(parser: &mut RequestParser, request: &[u8]) {
 }
 
 #[inline(never)]
-fn ours_logic(parser: &mut RequestParser, request: &[u8]) {
-    let head = parser.parse(request).unwrap().unwrap();
-    black_box(answer(&head, request.len()));
+fn ours_logic<'a>(parser: &mut RequestParser, request: &'a [u8], fields: &mut Vec<Field<'a>>) {
+    let head = parser.parse_with_fields(request, fields).unwrap().unwrap();
+    black_box(answer(&head, fields, request.len()));
 }
 
 /// `Ok` if `P` reads each request as rsnetwork does: the method, the target, each field line, the
 /// head length, and the answers of the consumer.
 fn agrees<P: Parser>(heads: &[Padded], headers: &mut Headers) -> Result<(), String> {
     let mut parser = RequestParser::new(LIMITS);
+    let mut fields = Vec::with_capacity(FIELDS);
     for (at, input) in heads.iter().enumerate() {
         let request = input.request();
-        let ours = parser.parse(request).unwrap().unwrap();
+        let ours = parser.parse_with_fields(request, &mut fields).unwrap().unwrap();
         let Some(theirs) = P::parse(input, headers) else {
             return Err(format!("it refuses request {at}"));
         };
@@ -773,8 +775,8 @@ fn agrees<P: Parser>(heads: &[Padded], headers: &mut Headers) -> Result<(), Stri
         if theirs.method != ours.method().as_bytes()
             || theirs.target != ours.target().as_bytes()
             || theirs.consumed != ours.consumed()
-            || !lines.eq(ours.fields().map(|field| (field.name(), field.value())))
-            || rival_answer(&theirs, request.len()) != Some(answer(&ours, request.len()))
+            || !lines.eq(fields.iter().map(|field| (field.name(), field.value())))
+            || rival_answer(&theirs, request.len()) != Some(answer(&ours, &fields, request.len()))
         {
             return Err(format!("it reads request {at} in another way than rsnetwork"));
         }
@@ -903,13 +905,16 @@ pub fn cases(c: &mut Criterion<Measured>, ours_first: bool) {
         let heads = heads.as_slice();
         // Each record is one request: a head, and the body that its framing gives.
         let (mut raw, mut logic) = (RequestParser::new(LIMITS), RequestParser::new(LIMITS));
+        let mut fields = Vec::with_capacity(FIELDS);
         for input in heads {
             let request = input.request();
             let end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
             let head = raw.parse(request).unwrap().unwrap();
             assert_eq!(head.consumed(), end);
             assert_eq!(head.framing(), Framing::Length((request.len() - end) as u64));
-            assert_eq!(answer(&head, request.len()).3, Some(request.len() as u64));
+            assert_eq!(logic.parse_with_fields(request, &mut fields).unwrap(), Some(head));
+            assert!(head.fields().eq(fields.iter().copied()));
+            assert_eq!(answer(&head, &fields, request.len()).3, Some(request.len() as u64));
         }
         let ours: [Timed<'_>; 2] = [
             Box::new(move |b| {
@@ -922,7 +927,7 @@ pub fn cases(c: &mut Criterion<Measured>, ours_first: bool) {
             Box::new(move |b| {
                 b.iter(|| {
                     for input in black_box(heads) {
-                        ours_logic(&mut logic, input.request());
+                        ours_logic(&mut logic, input.request(), &mut fields);
                     }
                 });
             }),

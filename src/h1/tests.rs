@@ -86,7 +86,23 @@ fn split_and_byte_at_a_time_input_give_the_same_head() {
     for (head, after, expected) in cases {
         let input = [head, after].concat();
         assert_eq!(parse(&mut parser(), &input), Some(expected.clone()));
+        let mut fields = Vec::with_capacity(expected.2.len());
         for split in 1..input.len() {
+            let mut collecting = parser();
+            let first = collecting.parse_with_fields(&input[..split], &mut fields).unwrap();
+            if split < head.len() {
+                assert!(first.is_none() && fields.is_empty());
+                assert!(collecting.parse_with_fields(&input, &mut fields).unwrap().is_some());
+            } else {
+                assert!(first.is_some());
+            }
+            assert!(
+                fields
+                    .iter()
+                    .map(|f| (f.name(), f.value()))
+                    .eq(expected.2.iter().copied())
+            );
+
             let mut parser = parser();
             let first = parse(&mut parser, &input[..split]);
             assert_eq!(
@@ -215,6 +231,26 @@ fn a_field_name_ends_at_the_first_colon_and_accepts_each_token_octet() {
     }
 }
 
+#[test]
+fn only_a_complete_unambiguous_request_exposes_its_fields() {
+    let mut parser = parser();
+    let mut fields = Vec::with_capacity(5);
+    parser.parse_with_fields(LENGTH_HEAD, &mut fields).unwrap().unwrap();
+    let ambiguous = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert_eq!(
+        parser.parse_with_fields(ambiguous, &mut fields),
+        Err(ParseError::Framing)
+    );
+    assert!(fields.is_empty());
+    let mut short = Vec::with_capacity(1);
+    assert_eq!(
+        parser.parse_with_fields(LENGTH_HEAD, &mut short),
+        Err(ParseError::TooManyFields)
+    );
+    assert!(short.is_empty());
+    assert_eq!(short.capacity(), 1);
+}
+
 /// Framing that two parsers could read in two ways refuses. A request with such framing can
 /// smuggle a second request past a proxy (RFC 9112, section 11.2).
 #[test]
@@ -285,6 +321,8 @@ fn each_syntax_defect_refuses() {
         (b"GET /a HTTP/1.1 \r\nHost: a\r\n\r\n", ParseError::Malformed),
         (b"G(T /a HTTP/1.1\r\nHost: a\r\n\r\n", ParseError::Malformed),
         (b"GET /\x01a HTTP/1.1\r\nHost: a\r\n\r\n", ParseError::Malformed),
+        (b"GET /a%2 HTTP/1.1\r\nHost: a\r\n\r\n", ParseError::Malformed),
+        (b"GET /a%20?x=%zz HTTP/1.1\r\nHost: a\r\n\r\n", ParseError::Malformed),
         (b"GET /a http/1.1\r\nHost: a\r\n\r\n", ParseError::Malformed),
         (b"GET /aHTTP/1.1\r\nHost: a\r\n\r\n", ParseError::Malformed),
         (b"GET /a HTTP/1.0 HTTP/2.0\r\nHost: a\r\n\r\n", ParseError::Malformed),

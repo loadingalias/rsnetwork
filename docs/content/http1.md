@@ -240,7 +240,7 @@ the last output. `From` converts a
 | `ParseError` | Cause | Response | Kind |
 | --- | --- | --- | --- |
 | `HeadTooLarge` | The head or the trailer section is longer than its limit | 431 | `Overload` |
-| `TooManyFields` | The head or the trailer section has more field lines than its limit | 431 | `Overload` |
+| `TooManyFields` | The field count exceeds the head limit, trailer limit, or supplied vector capacity | 431 | `Overload` |
 | `FieldTooLarge` | A field name or a field value is longer than its limit | 431 | `Overload` |
 | `Malformed` | The start line, a field line, or a line end does not obey RFC 9112. Or the method does not permit the form of the target, or the Host fields are not valid for the version | 400 | `Malformed` |
 | `Version` | The version is not HTTP/1.0 or HTTP/1.1 | 505 | `Unsupported` |
@@ -268,6 +268,13 @@ If `parse` returns `Ok(None)`, append more bytes and call the same parser with t
 After success, `&input[head.consumed()..]` holds the body or the next message. A field iterator borrows the received bytes.
 Use `head.fields().count()` to count field lines, including repeated names. HTTP/1 request and response heads retain the count from validation.
 After reading some fields, `count()` gives the number still to read in constant time.
+
+To avoid a second scan, call `parser.parse_with_fields(input, &mut fields)` on a `RequestParser`.
+Reserve `limits.fields` entries in a `Vec<rsnetwork::value::Field<'_>>` to accept the full field limit.
+The parser never grows the vector. It returns `ParseError::TooManyFields` if a request exceeds the capacity or the field limit.
+
+Each call clears the vector. A partial or rejected head leaves it empty.
+On success, the fields borrow the input and keep their received order, including repeated names.
 
 ## Debug output
 

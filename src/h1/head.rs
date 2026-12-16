@@ -166,7 +166,11 @@ pub(super) struct Facts<'a> {
 /// Checks the fields through the empty line. Gives their facts and the number of bytes after the head.
 ///
 /// Refuses a second Content-Length field, a length that is not a `u64`, and a second Host field.
-pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>, usize), ParseError> {
+pub(super) fn scan<'a>(
+    mut rest: &'a [u8],
+    limits: &Limits,
+    mut keep: impl FnMut(Field<'a>),
+) -> Result<(Facts<'a>, usize), ParseError> {
     let mut facts = Facts::default();
     // The codings of each Transfer-Encoding field line, as one list (RFC 9110, section 5.3).
     let (mut coded, mut codings, mut last) = (false, 0_usize, None);
@@ -177,6 +181,10 @@ pub(super) fn scan<'a>(mut rest: &'a [u8], limits: &Limits) -> Result<(Facts<'a>
             return Err(ParseError::TooManyFields);
         }
         let (name, value) = field_line(&mut rest, limits)?;
+        keep(Field {
+            name,
+            value: trim_whitespace(value),
+        });
         let named = |known: &[u8]| name.eq_ignore_ascii_case(known);
         if named(b"content-length") {
             if facts.length.is_some() {
@@ -243,6 +251,7 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
 }
 
 /// Checks and consumes one field line. The value can still have leading and trailing spaces or tabs.
+#[inline(always)]
 fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<(&'a [u8], &'a [u8]), ParseError> {
     let input = *rest;
     let name_end = input
@@ -311,8 +320,8 @@ pub enum ParseError {
     /// The head is longer than [`Limits::head_bytes`], or the trailer section is longer than
     /// [`BodyLimits::trailer_bytes`]. Respond with 431.
     HeadTooLarge,
-    /// The head has more field lines than [`Limits::fields`], or the trailer section has more
-    /// than [`BodyLimits::trailer_fields`]. Respond with 431.
+    /// The field count exceeds [`Limits::fields`], the supplied field capacity, or
+    /// [`BodyLimits::trailer_fields`] for trailers. Respond with 431.
     TooManyFields,
     /// A field name is longer than [`Limits::name_bytes`], or a field value is longer than
     /// [`Limits::value_bytes`]. Respond with 431.

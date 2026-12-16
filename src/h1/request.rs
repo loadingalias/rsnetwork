@@ -5,9 +5,9 @@ use core::fmt;
 use rstypes::buffer::{Buffer as _, Lease};
 
 use super::Framing;
-use super::head::{Coding, Facts, Limits, ParseError, Search, offset, parse_version, raw_line, scan, view_of};
+use super::head::{Coding, Facts, Limits, ParseError, Search, offset, parse_version, scan, view_of};
 use crate::message::{Fields, Version};
-use crate::value::{Authority, Method, Target, TargetParts};
+use crate::value::{Authority, Field, Method, Target, TargetParts, path_query_tail};
 
 /// Parses HTTP/1.1 and HTTP/1.0 request heads in received bytes, with no copy and no allocation.
 ///
@@ -39,22 +39,51 @@ impl RequestParser {
     /// Refuses a head that is longer than [`Limits::head_bytes`] as soon as that many bytes have
     /// no end of the head in them. A line end that is not CR LF refuses as soon as it arrives.
     pub fn parse<'a>(&mut self, input: &'a [u8]) -> Result<Option<RequestHead<'a>>, ParseError> {
-        self.search
-            .parse(input, self.limits.head_bytes, |window| check(window, &self.limits))
+        self.search.parse(input, self.limits.head_bytes, |window| {
+            check(window, &self.limits, |_| {})
+        })
+    }
+
+    /// Parses as [`parse`](Self::parse) does and records the fields in the same pass.
+    ///
+    /// Each call clears `fields`. Only a complete, accepted head leaves fields in it.
+    /// The fields borrow `input` and keep wire order, including repeated names.
+    /// The parser never grows the vector. If the head exceeds its capacity or [`Limits::fields`],
+    /// the call returns [`ParseError::TooManyFields`].
+    pub fn parse_with_fields<'a>(
+        &mut self,
+        input: &'a [u8],
+        fields: &mut Vec<Field<'a>>,
+    ) -> Result<Option<RequestHead<'a>>, ParseError> {
+        fields.clear();
+        let mut limits = self.limits;
+        limits.fields = limits.fields.min(fields.capacity());
+        let result = self.search.parse(input, limits.head_bytes, |window| {
+            check(window, &limits, |field| fields.push(field))
+        });
+        if !matches!(result, Ok(Some(_))) {
+            fields.clear();
+        }
+        result
     }
 }
 
 /// Checks the request through its empty line. The body can follow it in `input`.
-fn check<'a>(input: &'a [u8], limits: &Limits) -> Result<RequestHead<'a>, ParseError> {
-    let (request_line, block) = raw_line(input).ok_or(ParseError::Malformed)?;
-    // The final space and HTTP-version have a fixed width (RFC 9112, section 2.3).
-    let Some((method_target, [b' ', version @ ..])) = request_line.split_last_chunk::<9>() else {
-        return Err(ParseError::Malformed);
+fn check<'a>(input: &'a [u8], limits: &Limits, keep: impl FnMut(Field<'a>)) -> Result<RequestHead<'a>, ParseError> {
+    let (method, rest) = input.split_once(|&byte| byte == b' ').ok_or(ParseError::Malformed)?;
+    let method = Method::new(method).map_err(|_| ParseError::Malformed)?;
+    // In origin form, the path check also finds the space before the version.
+    let (form, rest) = if rest.starts_with(b"/") {
+        (TargetParts::Origin, path_query_tail(rest))
+    } else {
+        let end = rest
+            .iter()
+            .position(|&byte| byte == b' ')
+            .ok_or(ParseError::Malformed)?;
+        let (target, rest) = rest.split_at(end);
+        (Target::checked_form(target).map_err(|_| ParseError::Malformed)?, rest)
     };
-    let (method, target) = method_target
-        .split_once(|&byte| byte == b' ')
-        .ok_or(ParseError::Malformed)?;
-    let (Ok(method), Ok(form)) = (Method::new(method), Target::checked_form(target)) else {
+    let Some(([b' ', version @ .., b'\r', b'\n'], block)) = rest.split_first_chunk::<11>() else {
         return Err(ParseError::Malformed);
     };
     let version = parse_version(version)?;
@@ -69,7 +98,7 @@ fn check<'a>(input: &'a [u8], limits: &Limits) -> Result<RequestHead<'a>, ParseE
         return Err(ParseError::Malformed);
     }
 
-    let (facts, remaining) = scan(block, limits)?;
+    let (facts, remaining) = scan(block, limits, keep)?;
     let head = &input[..input.len() - remaining];
     let framing = framing(version, &facts)?;
     // The Host point. An HTTP/1.1 request has one Host field, and an HTTP/1.0 request has one or

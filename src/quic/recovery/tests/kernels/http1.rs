@@ -5,6 +5,7 @@ use criterion::{Criterion, Throughput};
 
 use super::records;
 use crate::h1::{Framing, Limits, RequestHead, RequestParser};
+use crate::value::Field;
 
 const LIMITS: Limits = Limits {
     head_bytes: 32 << 10,
@@ -52,11 +53,11 @@ fn route(head: &RequestHead<'_>) -> (u8, Option<u64>) {
 }
 
 #[inline(never)]
-fn with_logic(parser: &mut RequestParser, bytes: &[u8]) {
-    let head = parser.parse(bytes).unwrap().unwrap();
+fn with_logic<'a>(parser: &mut RequestParser, bytes: &'a [u8], fields: &mut Vec<Field<'a>>) {
+    let head = parser.parse_with_fields(bytes, fields).unwrap().unwrap();
     let (route, id) = route(&head);
-    let token = head
-        .fields()
+    let token = fields
+        .iter()
         .find(|f| f.name().eq_ignore_ascii_case(b"authorization"))
         .and_then(|f| f.value().strip_prefix(b"Bearer "));
     let end = match head.framing() {
@@ -87,15 +88,21 @@ pub(super) fn heads(c: &mut Criterion) {
             assert_eq!(head.framing(), Framing::Length((request.len() - end) as u64));
         }
         group.throughput(Throughput::Elements(count as u64));
-        for (mode, parse) in [("raw", raw as fn(&mut RequestParser, &[u8])), ("logic", with_logic)] {
-            group.bench_function(format!("{name}_{mode}"), |b| {
-                b.iter(|| {
-                    for request in black_box(&requests) {
-                        parse(&mut parser, request);
-                    }
-                })
-            });
-        }
+        group.bench_function(format!("{name}_raw"), |b| {
+            b.iter(|| {
+                for request in black_box(&requests) {
+                    raw(&mut parser, request);
+                }
+            })
+        });
+        let mut fields = Vec::with_capacity(LIMITS.fields);
+        group.bench_function(format!("{name}_logic"), |b| {
+            b.iter(|| {
+                for request in black_box(&requests) {
+                    with_logic(&mut parser, request, &mut fields);
+                }
+            })
+        });
     }
     let mut parser = RequestParser::new(Limits { fields: 16, ..LIMITS });
     let head = parser.parse(BROWSER).unwrap().unwrap();

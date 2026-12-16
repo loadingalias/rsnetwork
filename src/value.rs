@@ -143,12 +143,12 @@ impl<'a> Target<'a> {
     pub(crate) fn checked_form(bytes: &'a [u8]) -> Result<TargetParts<'a>, InvalidValue> {
         let form = Self(bytes).parts();
         let valid = match form {
-            TargetParts::Origin => is_path_query(bytes),
+            TargetParts::Origin => path_query_tail(bytes).is_empty(),
             TargetParts::Absolute {
                 scheme,
                 authority,
                 path_query,
-            } => is_scheme(scheme.0) && is_authority(authority.0) && is_path_query(path_query),
+            } => is_scheme(scheme.0) && is_authority(authority.0) && path_query_tail(path_query).is_empty(),
             TargetParts::Authority(authority) => is_authority(authority.0) && authority.port().is_some(),
             TargetParts::Asterisk => true,
         };
@@ -235,8 +235,9 @@ fn split_query(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
         .map_or((bytes, None), |(path, query)| (path, Some(query)))
 }
 
+/// Returns the bytes after a path and query.
 /// The first `?` starts the query. Later `?` bytes are query data (RFC 3986, sections 3.3 and 3.4).
-fn is_path_query(bytes: &[u8]) -> bool {
+pub(crate) fn path_query_tail(bytes: &[u8]) -> &[u8] {
     static LITERAL: [bool; 256] = {
         let mut allowed = [false; 256];
         let mut byte = 0_u8;
@@ -260,10 +261,10 @@ fn is_path_query(bytes: &[u8]) -> bool {
         {
             rest = next;
         } else {
-            return false;
+            break;
         }
     }
-    true
+    rest
 }
 
 /// A status code: a number from 100 to 599 (RFC 9110, section 15).
@@ -378,8 +379,10 @@ impl<'a> Authority<'a> {
     pub fn host(&self) -> Host<'a> {
         let (host, _) = split_host(self.0);
         let ip = match host {
-            [b'[', literal @ .., b']'] => parse::<Ipv6Addr>(literal).map(|ip| IpAddr::V6(ip).to_canonical()),
-            _ => parse::<Ipv4Addr>(host).map(IpAddr::V4),
+            [b'[', literal @ .., b']'] => Ipv6Addr::parse_ascii(literal)
+                .ok()
+                .map(|ip| IpAddr::V6(ip).to_canonical()),
+            _ => Ipv4Addr::parse_ascii(host).ok().map(IpAddr::V4),
         };
         ip.map_or(Host::Name(host), Host::Ip)
     }
@@ -410,9 +413,9 @@ impl fmt::Debug for Host<'_> {
 fn is_authority(bytes: &[u8]) -> bool {
     let (host, rest) = split_host(bytes);
     let host_ok = match host {
-        [b'[', literal @ .., b']'] => parse::<Ipv6Addr>(literal).is_some(),
+        [b'[', literal @ .., b']'] => Ipv6Addr::parse_ascii(literal).is_ok(),
         [] => false,
-        _ if ends_in_number(host) => parse::<Ipv4Addr>(host).is_some(),
+        _ if ends_in_number(host) => Ipv4Addr::parse_ascii(host).is_ok(),
         _ => host
             .iter()
             .all(|&byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte)),
@@ -436,11 +439,6 @@ fn split_host(bytes: &[u8]) -> (&[u8], &[u8]) {
         bytes.iter().position(|&byte| byte == b':').unwrap_or(bytes.len())
     };
     bytes.split_at(end)
-}
-
-/// Parses an IP address in the text form of RFC 3986, section 3.2.2.
-fn parse<T: core::str::FromStr>(bytes: &[u8]) -> Option<T> {
-    core::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
 /// Whether the last label of `name` is a number: decimal digits, or `0x` and hexadecimal digits.
