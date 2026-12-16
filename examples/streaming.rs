@@ -392,23 +392,26 @@ impl Host {
     fn timeout(&mut self) -> Result<String> {
         let mut client = self.connect(CA)?;
         let request = get(b"/late")?;
-        let deadline = self.deadline(LATE);
-        self.until(&mut client, |http, now| {
+        // Drive this client's clock explicitly. A scheduling delay during TLS must not
+        // move the deadline from the body read to the handshake.
+        let now = self.now();
+        let deadline = Deadline::at(now.checked_add(LATE)?);
+        self.until(&mut client, |http, _| {
             Ok(http.send(&request, deadline, now)?.then_some(()))
         })??;
-        self.until(&mut client, client::Http1::response)??;
+        self.until(&mut client, |http, _| http.response(now))??;
         let mut region = WriteLoan::new(Vec::with_capacity(64));
-        while region.filled().len() < LATE_PART.len() {
-            check(
-                matches!(self.read(&mut client, &mut region)?, Step::Bytes(_)),
-                "a part of /late",
-            )?;
-        }
-        let expired = self
-            .until(&mut client, |http, now| match http.read_into(now, &mut region)? {
-                Read::Wait => Ok(None),
-                _ => Ok(Some(())),
-            })?
+        let waiting = self.until(&mut client, |http, _| {
+            Ok(match http.read_into(now, &mut region)? {
+                Read::Bytes(_) => None,
+                Read::Wait if region.filled().len() < LATE_PART.len() => None,
+                step => Some(matches!(step, Read::Wait)),
+            })
+        })??;
+        check(waiting, "/late waits for the rest of the body")?;
+        let expired = client
+            .http
+            .read_into(deadline.instant(), &mut region)
             .err()
             .ok_or("/late has more bytes")?;
         check(expired.kind() == Kind::Deadline, "/late met its deadline")?;
@@ -417,7 +420,10 @@ impl Host {
             usize::try_from(delivered).ok() == Some(LATE_PART.len()) && region.filled() == LATE_PART,
             "the client kept the part that came",
         )?;
-        let closed = self.close(client)?.err().ok_or("the close forgot the deadline")?;
+        let closed = self
+            .close(client, deadline.instant())?
+            .err()
+            .ok_or("the close forgot the deadline")?;
         check(closed.kind() == Kind::Deadline, "the close gives the deadline")?;
         self.signals.late = true;
         let seen = self.seen()?;
@@ -457,7 +463,7 @@ impl Host {
             matches!(collected, Collect::Complete(None)) && region.filled() == b"drained",
             "/drain completed",
         )?;
-        self.close(client)??;
+        self.close(client, self.now())??;
         while !self.peers.is_empty() {
             self.serve()?;
             std::thread::sleep(POLL);
@@ -504,8 +510,8 @@ impl Host {
     }
 
     /// Closes `client`, and drives it until its release. Gives its end.
-    fn close(&mut self, mut client: Client) -> Result<core::result::Result<(), Error>> {
-        let closed = client.http.close(self.now());
+    fn close(&mut self, mut client: Client, now: Instant) -> Result<core::result::Result<(), Error>> {
+        let closed = client.http.close(now);
         let end = loop {
             if let Some(end) = client.http.release() {
                 break end;
