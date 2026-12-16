@@ -212,21 +212,23 @@ fn field_limits_keep_their_error_when_a_name_or_value_is_malformed() {
 #[test]
 fn a_field_name_ends_at_the_first_colon_and_accepts_each_token_octet() {
     let token = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut wire = *b"GET / HTTP/1.1\r\nHost: a\r\nX?Y: v\r\n\r\n";
+    let wire = b"GET / HTTP/1.1\r\nHost: a\r\nX?Y: v\r\n\r\n";
     let at = wire.iter().position(|&byte| byte == b'?').unwrap();
-    for byte in u8::MIN..=u8::MAX {
-        wire[at] = byte;
-        let parsed = parser().parse(&wire);
-        if byte == b':' || token.contains(&byte) {
-            let field = parsed.unwrap().unwrap().fields().nth(1).unwrap();
-            let expected = if byte == b':' {
-                (&b"X"[..], &b"Y: v"[..])
+    for mut wire in [wire.to_vec(), [wire.as_slice(), &[0; 32]].concat()] {
+        for byte in u8::MIN..=u8::MAX {
+            wire[at] = byte;
+            let parsed = parser().parse(&wire);
+            if byte == b':' || token.contains(&byte) {
+                let field = parsed.unwrap().unwrap().fields().nth(1).unwrap();
+                let expected = if byte == b':' {
+                    (&b"X"[..], &b"Y: v"[..])
+                } else {
+                    (&wire[at - 1..=at + 1], &b"v"[..])
+                };
+                assert_eq!((field.name(), field.value()), expected, "octet {byte}");
             } else {
-                (&wire[at - 1..=at + 1], &b"v"[..])
-            };
-            assert_eq!((field.name(), field.value()), expected, "octet {byte}");
-        } else {
-            assert_eq!(parsed, Err(ParseError::Malformed), "octet {byte}");
+                assert_eq!(parsed, Err(ParseError::Malformed), "octet {byte}");
+            }
         }
     }
 }

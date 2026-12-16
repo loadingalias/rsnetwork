@@ -7,7 +7,7 @@ use rstypes::buffer::{Buffer as _, Lease};
 
 use crate::drive::{Error, Kind};
 use crate::message::Version;
-use crate::value::{Field, Status, byte_position, decimal, field_text_len, is_tchar};
+use crate::value::{Field, Status, byte_position, decimal, field_control, field_text_len, is_tchar};
 
 /// The limits of one head, which the caller sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,15 +73,20 @@ impl Search {
         limit: usize,
         check: impl FnOnce(&'a [u8]) -> Result<T, ParseError>,
     ) -> Result<Option<T>, ParseError> {
-        if self.searched == 0 {
-            let window = input.get(..limit).unwrap_or(input);
-            return match check(window) {
-                Ok(head) => Ok(Some(head)),
-                // Report grammar errors only after a full head. Line-end and size errors take precedence.
-                Err(error) => self.head(input, limit)?.map(|_| Err(error)).transpose(),
+        let first = self.searched == 0;
+        let window = if first {
+            input.get(..limit).unwrap_or(input)
+        } else {
+            let Some(head) = self.head(input, limit)? else {
+                return Ok(None);
             };
+            head
+        };
+        match check(window) {
+            // Report grammar errors only after a full head. Line-end and size errors take precedence.
+            Err(error) if first => self.head(input, limit)?.map(|_| Err(error)).transpose(),
+            result => result.map(Some),
         }
-        self.head(input, limit)?.map(check).transpose()
     }
 
     /// Gives the complete head at the start of `input`, or `None` while it is not complete.
@@ -195,45 +200,56 @@ pub(super) fn scan<'a>(
             name,
             value: trim_whitespace(value),
         });
-        let named = |known: &[u8]| name.eq_ignore_ascii_case(known);
-        if named(b"content-length") {
+        if keyword(name, b"content-length") {
             if facts.length.is_some() {
                 return Err(ParseError::Framing);
             }
             facts.length = Some(decimal(trim_whitespace(value)).ok_or(ParseError::Framing)?);
-        } else if named(b"transfer-encoding") {
+        } else if keyword(name, b"transfer-encoding") {
             coded = true;
             for coding in list(value) {
                 codings += 1;
                 last = Some(coding);
             }
-        } else if named(b"host") {
+        } else if keyword(name, b"host") {
             if facts.host.replace(trim_whitespace(value)).is_some() {
                 return Err(ParseError::Malformed);
             }
-        } else if named(b"connection") {
-            if trim_whitespace(value).eq_ignore_ascii_case(b"keep-alive") {
+        } else if keyword(name, b"connection") {
+            if keyword(trim_whitespace(value), b"keep-alive") {
                 facts.keep_alive = true;
                 continue;
             }
             for option in list(value) {
-                facts.close |= option.eq_ignore_ascii_case(b"close");
-                facts.keep_alive |= option.eq_ignore_ascii_case(b"keep-alive");
-                upgrade_option |= option.eq_ignore_ascii_case(b"upgrade");
+                facts.close |= keyword(option, b"close");
+                facts.keep_alive |= keyword(option, b"keep-alive");
+                upgrade_option |= keyword(option, b"upgrade");
             }
-        } else if named(b"upgrade") {
+        } else if keyword(name, b"upgrade") {
             upgrade_field = true;
-        } else if named(b"expect") {
-            facts.expect_continue |= trim_whitespace(value).eq_ignore_ascii_case(b"100-continue");
+        } else if keyword(name, b"expect") {
+            facts.expect_continue |= keyword(trim_whitespace(value), b"100-continue");
         }
     }
     facts.upgrade = upgrade_option && upgrade_field;
     facts.coding = coded.then(|| match last {
-        Some(last) if last.eq_ignore_ascii_case(b"chunked") && codings == 1 => Coding::Chunked,
-        Some(last) if last.eq_ignore_ascii_case(b"chunked") => Coding::ChunkedLast,
+        Some(last) if keyword(last, b"chunked") && codings == 1 => Coding::Chunked,
+        Some(last) if keyword(last, b"chunked") => Coding::ChunkedLast,
         _ => Coding::Other,
     });
     Ok((facts, rest.len() - 2))
+}
+
+/// Check a lowercase keyword a word at a time. Only letters can ignore the case bit.
+#[inline(always)]
+fn keyword<const N: usize>(text: &[u8], lower: &[u8; N]) -> bool {
+    let Ok(bytes) = <&[u8; N]>::try_from(text) else {
+        return false;
+    };
+    bytes.iter().zip(lower).fold(true, |matched, (&byte, &expected)| {
+        let case = if expected.is_ascii_lowercase() { 0x20 } else { 0 };
+        matched & (byte | case == expected)
+    })
 }
 
 /// The elements of a comma-separated list, with no whitespace around them and no empty element
@@ -248,8 +264,7 @@ fn list(value: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Whether a `Connection` field of `fields` has `option`.
 pub(super) fn has_option(fields: &[Field<'_>], option: &[u8]) -> bool {
     fields.iter().any(|field| {
-        field.name.eq_ignore_ascii_case(b"connection")
-            && list(field.value).any(|each| each.eq_ignore_ascii_case(option))
+        keyword(field.name, b"connection") && list(field.value).any(|each| each.eq_ignore_ascii_case(option))
     })
 }
 
@@ -265,18 +280,44 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
     })
 }
 
+/// Find the colon and the end of a common field in parallel. Both searches start
+/// at the name because a token contains no field-value control byte.
+#[inline(always)]
+fn field_bounds(input: &[u8]) -> Option<(usize, usize)> {
+    use core::simd::{
+        cmp::{SimdPartialEq, SimdPartialOrd},
+        u8x32,
+    };
+
+    if let Some((prefix, tail)) = input.split_first_chunk::<32>() {
+        let bytes = u8x32::from_array(*prefix);
+        let letters = ((bytes | u8x32::splat(32)) - u8x32::splat(b'a')).simd_lt(u8x32::splat(26));
+        let other = !letters & bytes.simd_ne(u8x32::splat(b'-'));
+        if let Some(colon) = other.first_set()
+            && prefix[colon] == b':'
+        {
+            return Some((
+                colon,
+                field_control(prefix).unwrap_or_else(|| 32 + field_text_len(tail)),
+            ));
+        }
+    }
+    // Short input, long names, digits and the remaining token punctuation.
+    let colon = input.iter().position(|&byte| !is_tchar(byte))?;
+    let value = input[colon..].strip_prefix(b":")?;
+    Some((colon, colon + 1 + field_text_len(value)))
+}
+
 /// Checks and consumes one field line. The value can still have leading and trailing spaces or tabs.
 #[inline(always)]
 fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<(&'a [u8], &'a [u8]), ParseError> {
     let input = *rest;
-    let name_end = input
-        .iter()
-        .position(|&byte| !is_tchar(byte))
-        .ok_or(ParseError::Malformed)?;
-    let (name, tail) = input.split_at(name_end);
-    let checked = tail.strip_prefix(b":").and_then(|raw| {
-        let (value, end) = raw.split_at(field_text_len(raw));
-        Some((name, value, end.strip_prefix(b"\r\n")?))
+    let checked = field_bounds(input).and_then(|(colon, cr)| {
+        Some((
+            &input[..colon],
+            &input[colon + 1..cr],
+            input[cr..].strip_prefix(b"\r\n")?,
+        ))
     });
     // Even malformed text gets a size refusal when its complete field exceeds a limit.
     let (name, mut value, next) = match checked {

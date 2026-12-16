@@ -205,7 +205,7 @@ fn an_unknown_method_stays_as_it_is_and_is_never_get() {
 #[test]
 fn an_authority_gives_its_host_and_port_or_refuses() {
     let v4 = |a, b, c, d| Host::Ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d)));
-    let accepted: [(&[u8], Host<'_>, Option<u16>); 12] = [
+    let accepted: [(&[u8], Host<'_>, Option<u16>); 14] = [
         (b"example.com", Host::Name(b"example.com"), None),
         (b"EXAMPLE.com:8080", Host::Name(b"EXAMPLE.com"), Some(8080)),
         (b"example.com:", Host::Name(b"example.com"), None),
@@ -215,6 +215,8 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
             Host::Name(b"xn--nxasmq6b.example"),
             Some(80),
         ),
+        (b"192.0.2.16", v4(192, 0, 2, 16), None),
+        (b"3d.example1", Host::Name(b"3d.example1"), None),
         (b"192.0.2.16:65535", v4(192, 0, 2, 16), Some(65535)),
         (
             b"[2001:db8::7]",

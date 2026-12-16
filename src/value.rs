@@ -415,8 +415,9 @@ fn is_authority(bytes: &[u8]) -> bool {
     let host_ok = match host {
         [b'[', literal @ .., b']'] => Ipv6Addr::parse_ascii(literal).is_ok(),
         [] | [b'[', ..] => false,
-        _ if ends_in_number(host) => Ipv4Addr::parse_ascii(host).is_ok(),
-        _ => true,
+        // A name can start and end with a digit. Only a complete address can skip the last-label check.
+        [b'0'..=b'9', .., b'0'..=b'9'] if Ipv4Addr::parse_ascii(host).is_ok() => true,
+        _ => !ends_in_number(host),
     };
     let port_ok = match rest {
         [] | [b':'] => true,
@@ -516,33 +517,30 @@ fn is_scheme(bytes: &[u8]) -> bool {
             .all(|&byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
 }
 
+/// First forbidden byte in a field value. Tabs and bytes above DEL are valid.
+#[inline]
+pub(crate) fn field_control(block: &[u8; 32]) -> Option<usize> {
+    use core::simd::{
+        Simd,
+        cmp::{SimdPartialEq, SimdPartialOrd},
+    };
+
+    let bytes = Simd::from_array(*block);
+    let low = bytes.simd_lt(Simd::splat(32)) & bytes.simd_ne(Simd::splat(b'\t'));
+    (low | bytes.simd_eq(Simd::splat(127))).first_set()
+}
+
 /// The leading field text, including spaces, tabs, and bytes above DEL (RFC 9110, section 5.5).
 pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
     let mut rest = bytes;
-    // Short field values often end in the first few words. Longer runs use the bulk scan below.
-    for _ in 0..4 {
-        let Some((word, tail)) = rest.split_first_chunk::<8>() else {
-            break;
-        };
-        let lanes = u64::from_le_bytes(*word);
-        let del = lanes ^ u64::from_le_bytes([0x7f; 8]);
-        // Subtraction marks a low control byte or DEL. A borrow can mark a later lane.
-        // Little-endian order makes the first marked lane exact.
-        let marks = ((lanes.wrapping_sub(u64::from_le_bytes([0x20; 8])) & !lanes)
-            | (del.wrapping_sub(u64::from_le_bytes([1; 8])) & !del))
-            & u64::from_le_bytes([0x80; 8]);
-        if marks != 0 {
-            let at = marks.trailing_zeros() as usize / 8;
-            if word[at] != b'\t' {
-                return bytes.len() - rest.len() + at;
-            }
-            rest = &rest[at + 1..];
-            break;
-        }
-        rest = tail;
-    }
     if rest.len() >= READ_AHEAD {
         rest = skip_printable(rest);
+    }
+    while let Some((block, tail)) = rest.split_first_chunk::<32>() {
+        if let Some(end) = field_control(block) {
+            return bytes.len() - rest.len() + end;
+        }
+        rest = tail;
     }
     bytes.len() - rest.len() + byte_position(rest, |byte| ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f))
 }
@@ -564,7 +562,14 @@ fn skip_printable(mut rest: &[u8]) -> &[u8] {
         let shifted = |index: usize| u8x64::from_array(parts[index]) - u8x64::splat(32);
         let left = shifted(0).simd_max(shifted(1));
         let right = shifted(2).simd_max(shifted(3));
-        if left.simd_max(right).simd_ge(u8x64::splat(95)).any() {
+        let high = left.simd_max(right);
+        // NEON can reduce a maximum directly. Other targets can test the comparison mask.
+        let stop = if cfg!(target_arch = "aarch64") {
+            core::simd::num::SimdUint::reduce_max(high) >= 95
+        } else {
+            high.simd_ge(u8x64::splat(95)).any()
+        };
+        if stop {
             break;
         }
         if let Some(next) = rest.get(READ_AHEAD) {
