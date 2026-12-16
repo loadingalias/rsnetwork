@@ -567,7 +567,24 @@ pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
 const READ_AHEAD: usize = 8 * 256;
 
 #[inline(never)]
-fn skip_printable(mut rest: &[u8]) -> &[u8] {
+fn skip_printable(rest: &[u8]) -> &[u8] {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
+    if std::is_x86_feature_detected!("avx512bw") {
+        /// # Safety
+        /// The CPU must support AVX-512BW.
+        #[target_feature(enable = "avx512bw")]
+        fn wide(rest: &[u8]) -> &[u8] {
+            printable_blocks(rest)
+        }
+        // SAFETY: The current CPU supports byte comparisons in 512-bit registers.
+        #[expect(unsafe_code, reason = "the host passed the AVX-512BW feature check")]
+        return unsafe { wide(rest) };
+    }
+    printable_blocks(rest)
+}
+
+#[inline(always)]
+fn printable_blocks(mut rest: &[u8]) -> &[u8] {
     // A whole run of printable ASCII needs no further checks. Subtraction maps 0x20..=0x7e
     // to 0..=94. A tab or a high byte returns this block to the exact scan.
     use core::hint::{Locality, prefetch_read};
@@ -575,7 +592,9 @@ fn skip_printable(mut rest: &[u8]) -> &[u8] {
         cmp::{SimdOrd, SimdPartialOrd},
         u8x64,
     };
-    while let Some((block, tail)) = rest.split_first_chunk::<256>() {
+    // Overlap the first block by at most 63 bytes. Each later block starts on a 64-byte boundary.
+    let mut overlap = rest.as_ptr().addr() & 63;
+    while let Some(block) = rest.first_chunk::<256>() {
         let parts = block.as_chunks::<64>().0;
         let shifted = |index: usize| u8x64::from_array(parts[index]) - u8x64::splat(32);
         let left = shifted(0).simd_max(shifted(1));
@@ -593,7 +612,8 @@ fn skip_printable(mut rest: &[u8]) -> &[u8] {
         if let Some(next) = rest.get(READ_AHEAD) {
             prefetch_read(next, Locality::L1);
         }
-        rest = tail;
+        rest = &rest[256 - overlap..];
+        overlap = 0;
     }
     rest
 }
