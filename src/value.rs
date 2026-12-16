@@ -340,12 +340,10 @@ impl fmt::Debug for Field<'_> {
 /// The constructor refuses user information, which RFC 9110, section 4.2.4, forbids, and an
 /// empty host, which section 4.2.1 forbids. It also refuses a port above 65535.
 ///
-/// A registered name has only ASCII letters, digits, `-`, `.`, and `_`. An internationalized
-/// name arrives in its `xn--` ASCII form. The constructor refuses a percent-encoding and each
-/// other byte that RFC 3986 permits in a name, because a later reader can decode `ex%61mple.com`
-/// to `example.com`. It also refuses a name whose last label is a number but that is not an IPv4
-/// address, such as `127.1` or `0x7f.1`, because other parsers read it as an IPv4 address. Thus a
-/// check of a name sees the host that a connection reaches.
+/// A registered name accepts only ASCII letters, digits, `-`, `.` and `_`. Use the `xn--` ASCII
+/// form for internationalized names. Percent escapes can hide the host from a name check.
+/// For example, another parser can decode `ex%61mple.com` to `example.com`. A numeric final label
+/// requires four decimal IPv4 octets without leading zeros. This excludes `127.1` and `0x7f.1`.
 #[derive(Clone, Copy)]
 pub struct Authority<'a>(pub(crate) &'a [u8]);
 
@@ -513,10 +511,14 @@ fn parse_host(bytes: &[u8]) -> Option<(Host<'_>, &[u8])> {
         }
         allowed
     };
-    let end = bytes
-        .iter()
-        .position(|&byte| !NAME[usize::from(byte)])
-        .unwrap_or(bytes.len());
+    // Check a group without a branch per byte. Locate the first exception in the remaining input.
+    let mut rest = bytes;
+    while let Some((group, tail)) = rest.split_first_chunk::<8>()
+        && group.iter().fold(true, |ok, &byte| ok & NAME[usize::from(byte)])
+    {
+        rest = tail;
+    }
+    let end = bytes.len() - rest.len() + rest.iter().take_while(|&&byte| NAME[usize::from(byte)]).count();
     let (name, tail) = bytes.split_at(end);
     (!name.is_empty() && !ends_in_number(name)).then_some((Host::Name(name), tail))
 }

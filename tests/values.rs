@@ -311,6 +311,22 @@ fn an_authority_gives_its_host_and_port_or_refuses() {
     assert_eq!(count, 0);
 }
 
+#[test]
+fn a_registered_name_checks_each_octet_before_the_port() {
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._";
+    let mut bytes = *b"abcdefghijklmnopXz:443";
+    for byte in u8::MIN..=u8::MAX {
+        bytes[16] = byte;
+        for start in 0..=16 {
+            let host = &bytes[start..];
+            let name = Host::Name(&bytes[start..18]);
+            let expected = allowed.contains(&byte).then_some((name, Some(443)));
+            let actual = Authority::new(host).ok().map(|a| (a.host(), a.port()));
+            assert_eq!(actual, expected, "{host:?}");
+        }
+    }
+}
+
 /// A status is a number from 100 to 599 (RFC 9110, section 15). The case of a scheme has no
 /// meaning (RFC 3986, section 3.1), so `HTTP` is the scheme `http`. A scheme starts with a letter.
 #[test]

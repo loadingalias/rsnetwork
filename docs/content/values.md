@@ -108,21 +108,18 @@ information and an empty host. An authority form refuses a missing or empty port
 `Authority::port()` gives the port, or `None` for no port. An empty port, as in `example.com:`,
 also gives `None`, because RFC 9110 makes it equivalent to no port.
 
-An authority refuses these forms, so that no other reader can read a different host from the
-same bytes:
+`Authority::new` rejects the following forms to prevent different readings of the same host.
 
 - User information, such as `user@example.com`, which RFC 9110 forbids in HTTP.
-- A percent-encoding or another byte that RFC 3986 permits in a name, such as `ex%61mple.com`,
-  `exa$mple.com`, or `a!b.com`. A later reader can decode `ex%61mple.com` to `example.com`, so a
-  check of the name would not see the host that a connection reaches.
+- A byte outside the name alphabet above, even if RFC 3986 permits it.
+  Examples include `ex%61mple.com`, `exa$mple.com` and `a!b.com`. Another parser could decode `ex%61mple.com` to `example.com`.
 - An empty host, such as `:80`.
 - A port above 65535, or a port with a byte that is not a digit.
 - An IPv6 address with no brackets, a zone such as `%25eth0`, or a future IP literal such as
   `[v1.fe]`.
-- A name whose last label is a number but that is not an IPv4 address of four decimal parts, such
-  as `127.1`, `0x7f.0.0.1`, `0177.0.0.1`, `2130706433`, or `1.2.3.4.`. WHATWG URL parsers and
-  `inet_aton` read these names as IPv4 addresses, so a check of the name would not see the address
-  that a connection reaches.
+- A numeric final label, including one before a trailing dot, unless the host is a strict IPv4 address.
+  Use four decimal octets without leading zeros. Other parsers can treat `127.1`, `0x7f.0.0.1`, `0177.0.0.1` or `2130706433` as addresses.
+  `Authority::new` also rejects `1.2.3.4.`.
 
 ## Errors
 
