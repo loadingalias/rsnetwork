@@ -58,8 +58,14 @@ system.
 | `ttl_max`, `negative_ttl_max` | 1 day, 1 hour | The longest time that the cache keeps an answer, and a negative answer |
 | `udp_payload` | 1,232 | The UDP payload that a query offers, which no path fragments |
 
-The resolver charges its lookup slots and its cache to the budget when you make it. Each resolution
-and each cached answer charges its own bytes, and gives them back when it drops.
+The resolver charges its lookup slots and its cache to the budget when you make it.
+Up to 16 configured cache entries use a vector. Larger caches also reserve a keyed index and an expiry heap.
+On a 64-bit host, allow 40 extra bytes per entry for these structures, or 20 KiB at the default limit.
+If construction returns `Kind::Overload`, increase the budget or reduce the number of slots or entries.
+
+Each resolution and each cached answer gives back its charge when it drops.
+The cache charges the original response size even when it keeps only the validated addresses.
+When space runs out, the cache removes expired answers first, then the answers that expire soonest.
 
 ## Look up a name on Tokio or rsasync
 

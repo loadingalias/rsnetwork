@@ -328,6 +328,46 @@ fn a_cached_answer_expires_at_its_ttl() {
 }
 
 #[test]
+fn an_address_limit_on_one_lookup_does_not_truncate_the_cached_record_set() {
+    let budget = budget();
+    let mut resolver = resolver(
+        &[FIRST],
+        Limits {
+            addresses: NonZeroUsize::new(2).unwrap(),
+            ..Limits::DEFAULT
+        },
+        &budget,
+    );
+    resolver
+        .lookup(
+            &name("example.com"),
+            Records::Addresses,
+            Deadline::at(at(10_000)),
+            at(0),
+        )
+        .unwrap();
+    let first = run(&mut resolver, at(0));
+    // The A record arrives first. Only one of the two AAAA records fits this lookup.
+    let (socket, peer, query) = send_of(&first, Type::A);
+    resolver.receive(
+        *socket,
+        *peer,
+        &respond(query, 0, false, &[rr(1, 30, &[192, 0, 2, 7])], &[]),
+        at(0),
+    );
+    let (socket, peer, query) = send_of(&first, Type::AAAA);
+    let records = [rr(28, 60, &[1; 16]), rr(28, 60, &[2; 16])];
+    resolver.receive(*socket, *peer, &respond(query, 0, false, &records, &[]), at(0));
+    assert_matches!(&run(&mut resolver, at(0)).done[..], [(_, Ok(result))] if result.addresses().iter().any(IpAddr::is_ipv4));
+    let cached = resolve(&mut resolver, at(1), |_| panic!("both answers are live"));
+    let [(_, Ok(result))] = &cached.done[..] else {
+        panic!("the cache must answer");
+    };
+    assert_eq!(result.addresses(), [IpAddr::from([1; 16]), IpAddr::from([2; 16])]);
+    assert_eq!(result.expires(), at(30_000));
+}
+
+#[test]
 fn a_negative_answer_expires_at_its_ttl() {
     // RFC 2308, section 5: the TTL of the SOA record bounds by its minimum, here 30 s.
     let budget = budget();

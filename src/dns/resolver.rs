@@ -3,6 +3,7 @@
 //! [`Action`] of [`Resolver::poll`], and gives each datagram, each TCP answer, and the time.
 
 use core::cmp::Ordering;
+use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::{NonZeroU8, NonZeroUsize};
 use core::time::Duration;
@@ -228,11 +229,18 @@ pub struct Resolution {
 
 /// The response that holds the HTTPS records of a name, and the name that owns them after its
 /// aliases.
-#[derive(Debug)]
 struct Https {
     message: Box<[u8]>,
     owner: NameBuf,
     _charge: Permit,
+}
+
+impl fmt::Debug for Https {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Https")
+            .field("message_bytes", &self.message.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Resolution {
@@ -277,7 +285,6 @@ impl Resolution {
 }
 
 /// The resolver: its servers, its cache, and its lookups.
-#[derive(Debug)]
 pub struct Resolver {
     servers: Vec<SocketAddr>,
     limits: Limits,
@@ -289,6 +296,15 @@ pub struct Resolver {
     /// The query of the last [`Action::Send`] or [`Action::Connect`].
     out: [u8; QUERY_BYTES_MAX],
     _charge: Permit,
+}
+
+impl fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Resolver")
+            .field("servers", &self.servers.len())
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -399,7 +415,7 @@ fn after(now: Instant, seconds: u32, max: Duration) -> Instant {
 enum Taken {
     /// The records of the type for `owner`, the name after the aliases, with the least TTL of
     /// them.
-    Records { ttl: u32, owner: NameBuf },
+    Records { ttl: u32, owner: NameBuf, count: usize },
     /// An alias to `target` with no record of the type after it.
     Alias { target: NameBuf, followed: u8 },
     /// No record of the type and no alias: the name has no record of the type.
@@ -422,14 +438,20 @@ fn take<'m>(message: &Message<'m>, name: &NameBuf, kind: Type, chain: u8, mut ke
             .peekable();
         if set.peek().is_some() {
             let mut least = ttl;
+            let mut count = 0;
             for record in set.clone() {
                 if matches!(record.data, Data::Malformed(_)) {
                     return Taken::Malformed;
                 }
                 least = least.min(record.ttl);
+                count += 1;
             }
             set.for_each(|record| keep(record.data));
-            return Taken::Records { ttl: least, owner };
+            return Taken::Records {
+                ttl: least,
+                owner,
+                count,
+            };
         }
         let Some(alias) = message
             .answers()
@@ -500,8 +522,13 @@ impl Resolver {
         Ok(Self {
             servers,
             limits: config.limits,
+            cache: Cache::new(
+                config.limits.cache_entries,
+                config.limits.cache_bytes,
+                config.budget,
+                &config.entropy,
+            )?,
             entropy: config.entropy,
-            cache: Cache::new(config.limits.cache_entries, config.limits.cache_bytes, config.budget)?,
             lookups: slots,
             generation: 0,
             budget: config.budget.clone(),
@@ -547,6 +574,13 @@ impl Resolver {
             if let Some((answer, expires)) = self.cache.get(name, *kind, now) {
                 lookup.expires = Some(earlier(lookup.expires, expires));
                 match answer {
+                    Answer::Addresses(addresses) => {
+                        // QUESTIONS visits AAAA first, so the addresses stay in family order.
+                        let room = lookup.addresses.capacity() - lookup.addresses.len();
+                        lookup
+                            .addresses
+                            .extend_from_slice(&addresses[..room.min(addresses.len())]);
+                    }
                     Answer::Records(stored) => {
                         let message = Message::parse(stored)
                             .map_err(|_| Error::new(Kind::Malformed, "a cached DNS answer does not parse"))?;
@@ -891,13 +925,22 @@ impl Resolver {
         match header.flags.rcode() {
             Rcode::NO_ERROR => {
                 let room = limits.chain.saturating_sub(question.chain);
+                let before = found.addresses.len();
                 let taken = take(message, &question.name, question.kind, room, |data| {
                     keep(&mut found.addresses, data);
                 });
                 match taken {
-                    Taken::Records { ttl, owner } => {
+                    Taken::Records { ttl, owner, count } => {
                         let expires = after(now, ttl, limits.ttl_max);
-                        cache.insert(&question.name, question.kind, Stored::Records(bytes), expires, now);
+                        // The other family can take some of the address slots. Never cache a partial set.
+                        let stored =
+                            if found.addresses.len() - before == count && count <= bytes.len() / size_of::<IpAddr>() {
+                                let start = if question.kind == Type::A { before } else { 0 };
+                                Stored::Addresses(&found.addresses[start..start + count], bytes.len())
+                            } else {
+                                Stored::Records(bytes)
+                            };
+                        cache.insert(&question.name, question.kind, stored, expires, now);
                         found.expires = Some(earlier(found.expires, expires));
                         if question.kind == Type::HTTPS {
                             found.https = https(budget, bytes, owner);
