@@ -600,9 +600,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rsasync"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#ac6f5c1ce7410141a7b99d4c3ecc8fd85bce90d1"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#eafb2735cd5d1c60e5e6eba2d1033a922ba04ae4"
 dependencies = [
- "rscrypto 0.13.0",
+ "rscrypto",
  "rssocket",
  "rstypes",
 ]
@@ -610,30 +610,24 @@ dependencies = [
 [[package]]
 name = "rscodec"
 version = "0.1.0"
-source = "git+https://github.com/loadingalias/rscodec?branch=main#c2e1100e963aa23b4fc82eab85c55b1534350a0c"
+source = "git+https://github.com/loadingalias/rscodec?branch=main#804313083217b8a7696bf3df862c54ae7d878031"
 dependencies = [
- "rscrypto 0.13.0",
+ "rscrypto",
 ]
 
 [[package]]
 name = "rscrypto"
-version = "0.13.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
-
-[[package]]
-name = "rscrypto"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d64971473ba58aeb34de2cbeaf46bfeba23c3afadde50d825eca588ebd93da82"
+checksum = "f761a7e78f29ea5e01ec4e910ae3c665f32f62869ff4327fdff5398f1682cb60"
 
 [[package]]
 name = "rscrypto-rustls"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ebc41a8c6baf5c7232ae7bc9034aaad29ec7b13c9518d06fe07f2a4fe7128e4"
+checksum = "c70bd748389fe0a993afa6f6550971489eefdfe91802d099cd6470f133268afd"
 dependencies = [
- "rscrypto 0.14.0",
+ "rscrypto",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -652,7 +646,7 @@ dependencies = [
  "httparse",
  "rsasync",
  "rscodec",
- "rscrypto 0.14.0",
+ "rscrypto",
  "rscrypto-rustls",
  "rssocket",
  "rstypes",
@@ -685,12 +679,12 @@ dependencies = [
 [[package]]
 name = "rssocket"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#ac6f5c1ce7410141a7b99d4c3ecc8fd85bce90d1"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#eafb2735cd5d1c60e5e6eba2d1033a922ba04ae4"
 
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#ac6f5c1ce7410141a7b99d4c3ecc8fd85bce90d1"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#eafb2735cd5d1c60e5e6eba2d1033a922ba04ae4"
 
 [[package]]
 name = "rustls"
@@ -1064,7 +1058,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "rscrypto 0.14.0",
+ "rscrypto",
 ]
 
 [[package]]
