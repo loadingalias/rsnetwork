@@ -241,27 +241,34 @@ fn a_field_name_ends_at_the_first_colon_and_accepts_each_token_octet() {
 }
 
 #[test]
-fn a_long_ignored_field_checks_controls_at_block_boundaries() {
-    let mut wire = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
-    let start = wire.len();
-    let end = start + 4096;
-    wire.resize(end, b'a');
-    wire.extend_from_slice(b"\r\n\r\n");
-    let mut parser = RequestParser::new(Limits {
-        head_bytes: wire.len(),
-        value_bytes: end - start,
-        ..LIMITS
-    });
-    for at in (start..start + 320).chain(end - 320..end) {
-        for byte in [0, 8, 11, 31, 127] {
-            wire[at] = byte;
-            assert_eq!(parser.parse(&wire), Err(ParseError::Malformed), "offset {at}");
+fn an_ignored_field_checks_controls_at_block_boundaries() {
+    // Include the field name, colon, space and both line ends in the 8 to 32 bytes left.
+    for len in (1..=25).chain([4096]) {
+        let mut wire = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
+        let start = wire.len();
+        let end = start + len;
+        wire.resize(end, b'a');
+        wire.extend_from_slice(b"\r\n\r\n");
+        let mut parser = RequestParser::new(Limits {
+            head_bytes: wire.len(),
+            value_bytes: len,
+            ..LIMITS
+        });
+        for at in (start..end).filter(|&at| at - start < 320 || end - at <= 320) {
+            for byte in [0, 8, 11, 31, 127] {
+                wire[at] = byte;
+                assert_eq!(
+                    parser.parse(&wire),
+                    Err(ParseError::Malformed),
+                    "length {len}, offset {at}"
+                );
+            }
+            for byte in [b'\t', 0x80, 0xff] {
+                wire[at] = byte;
+                assert!(parser.parse(&wire).unwrap().is_some());
+            }
+            wire[at] = b'a';
         }
-        for byte in [b'\t', 0x80, 0xff] {
-            wire[at] = byte;
-            assert!(parser.parse(&wire).unwrap().is_some());
-        }
-        wire[at] = b'a';
     }
 }
 

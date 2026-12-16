@@ -282,24 +282,40 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
 #[inline(always)]
 fn field_bounds(input: &[u8]) -> Option<(usize, usize)> {
     #[inline(always)]
-    fn common<const N: usize>(prefix: &[u8; N], tail: &[u8]) -> Option<(usize, usize)> {
+    fn common<const N: usize>(input: &[u8]) -> Option<(usize, usize)> {
         use core::simd::{
             Simd,
             cmp::{SimdPartialEq, SimdPartialOrd},
         };
+        let (prefix, tail) = input.split_first_chunk::<N>()?;
         let bytes = Simd::from_array(*prefix);
         let letters = ((bytes | Simd::splat(32)) - Simd::splat(b'a')).simd_lt(Simd::splat(26));
         let colon = (!letters & bytes.simd_ne(Simd::splat(b'-'))).first_set()?;
-        (prefix[colon] == b':').then(|| (colon, field_control(prefix).unwrap_or_else(|| N + field_text_len(tail))))
+        if prefix[colon] != b':' {
+            return None;
+        }
+        let end = if N == 32 {
+            // A tab or high byte can precede the line end. Recheck this block with the full field grammar.
+            let stop = (bytes - Simd::splat(32)).simd_ge(Simd::splat(95)).first_set();
+            let control = match stop {
+                Some(i) if prefix[i] != b'\r' => field_control(prefix),
+                other => other,
+            };
+            control.unwrap_or_else(|| N + field_text_len(tail))
+        } else {
+            // Fewer than two blocks remain. Check both ends and keep the first control in wire order.
+            let (before, last) = input.split_last_chunk::<N>()?;
+            let end = before.len() + field_control(last).unwrap_or(N);
+            field_control(prefix).unwrap_or(end)
+        };
+        Some((colon, end))
     }
-    let bounds = if let Some((prefix, tail)) = input.split_first_chunk::<32>() {
-        common(prefix, tail)
-    } else if let Some((prefix, tail)) = input.split_first_chunk::<16>() {
-        common(prefix, tail)
+    let bounds = if input.len() >= 32 {
+        common::<32>(input)
+    } else if input.len() >= 16 {
+        common::<16>(input)
     } else {
-        input
-            .split_first_chunk::<8>()
-            .and_then(|(prefix, tail)| common(prefix, tail))
+        common::<8>(input)
     };
     if bounds.is_some() {
         return bounds;
