@@ -51,9 +51,10 @@ pub(crate) trait Binding {
     async fn server(listener: quic::Endpoint) -> Self::Endpoint;
     /// A client endpoint on a UDP socket of `127.0.0.1`.
     async fn client() -> Self::Endpoint;
-    /// Moves `client` to a new UDP socket of `127.0.0.1`. Gives its address, or the refusal of
-    /// the move.
-    async fn rebind(client: &Self::Endpoint) -> Result<SocketAddr, Error>;
+    /// A bound socket that the client can switch to without waiting.
+    type Bound;
+    async fn bind() -> Self::Bound;
+    fn rebind(client: &Self::Endpoint, socket: Self::Bound) -> Result<SocketAddr, Error>;
     /// Closes `endpoint` with the code 0, and joins its driver.
     async fn close(endpoint: &Self::Endpoint) -> Result<(), Error>;
     async fn sleep(duration: Duration);
@@ -500,7 +501,7 @@ pub(crate) async fn a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connecti
 >() {
     let ends = ends::<B>(Limits::DEFAULT, Limits::DEFAULT).await;
     echo::<B>(&ends.at_client, &ends.at_server, b"before", 3).await;
-    let moved = B::rebind(&ends.client).await.unwrap();
+    let moved = B::rebind(&ends.client, B::bind().await).unwrap();
     assert_eq!(ends.client.local_addr(), moved);
     // The reply is many times the bytes of the request: the server sends it only after it
     // validated the new address (RFC 9000, section 8).
@@ -518,14 +519,19 @@ pub(crate) async fn a_rebind_with_no_spare_connection_id_refuses_and_changes_not
     };
     let ends = ends::<B>(two_ids, Limits::DEFAULT).await;
     echo::<B>(&ends.at_client, &ends.at_server, b"before", 3).await;
-    let first = B::rebind(&ends.client).await.unwrap();
-    // The ID of the path that the client left waits for the validation of the new path.
-    let refused = B::rebind(&ends.client).await.unwrap_err();
-    assert_eq!(refused.kind(), Kind::Overload);
-    assert_eq!(ends.client.local_addr(), first);
+    // Reserve both ports while the original socket still owns its port.
+    let first = B::bind().await;
+    let next = B::bind().await;
+    // The callback holds the server state. It cannot validate the new path between client calls.
+    let (moved, refused) = ends
+        .at_server
+        .negotiated(|_| (B::rebind(&ends.client, first), B::rebind(&ends.client, next)))
+        .unwrap();
+    assert_eq!(refused.unwrap_err().kind(), Kind::Overload);
+    assert_eq!(ends.client.local_addr(), moved.unwrap());
     // After the validation, the client retires that ID, and the server gives a new one.
     B::within(ends.at_client.spare_id()).await.unwrap();
-    let second = B::rebind(&ends.client).await.unwrap();
+    let second = B::rebind(&ends.client, B::bind().await).unwrap();
     echo::<B>(&ends.at_client, &ends.at_server, b"after", 3).await;
     assert_eq!(ends.at_server.path().unwrap().peer, second);
     ends.close().await;

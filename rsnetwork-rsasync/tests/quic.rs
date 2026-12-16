@@ -73,8 +73,11 @@ impl<S: Udp> quic_api::Binding for Rsasync<S> {
     async fn client() -> Endpoint<S> {
         Endpoint::client(bound().await, pools()).unwrap()
     }
-    async fn rebind(client: &Endpoint<S>) -> Result<SocketAddr, Error> {
-        let socket = bound::<S>().await;
+    type Bound = Socket<S>;
+    async fn bind() -> Socket<S> {
+        bound().await
+    }
+    fn rebind(client: &Endpoint<S>, socket: Socket<S>) -> Result<SocketAddr, Error> {
         let address = socket.local_addr();
         client.rebind(socket).map(|()| address)
     }

@@ -48,8 +48,11 @@ impl quic_api::Binding for Tokio {
     async fn client() -> Endpoint {
         client()
     }
-    async fn rebind(client: &Endpoint) -> Result<SocketAddr, Error> {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    type Bound = UdpSocket;
+    async fn bind() -> UdpSocket {
+        UdpSocket::bind("127.0.0.1:0").unwrap()
+    }
+    fn rebind(client: &Endpoint, socket: UdpSocket) -> Result<SocketAddr, Error> {
         let address = socket.local_addr().unwrap();
         client.rebind(socket).map(|()| address)
     }
