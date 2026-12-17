@@ -221,9 +221,11 @@ echo, call `accept` first, and then respond.
 | `version()` | `Version::Http10` or `Version::Http11` | `Version::Http2` |
 | `h1()` | The HTTP/1.1 head, with its facts: persistence, `100 Continue`, upgrade | `None` |
 
-The HTTP/1.1 head is a view of the received bytes, with no copy. The HTTP/2 head copies the
-decoded lines into a charged region of their exact size, so its memory follows the size of the
-head. Use [field lookup](values.md#find-a-field) to read one or all values by name.
+The HTTP/1.1 head refers to the current request bytes. If the head spans receive regions, the server joins them in one region.
+The server can also save up to 256 bytes of [selected request fields](http1.md#reuse-a-request-parser) for later requests on that connection.
+
+The HTTP/2 head copies the decoded lines into a charged region of their exact size.
+Use [field lookup](values.md#find-a-field) to read one or all values by name.
 `message::ResponseHead` is the head of a response at the [client](client.md).
 
 ## Delivery
