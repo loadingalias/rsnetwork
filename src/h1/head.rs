@@ -184,9 +184,9 @@ pub(super) struct Facts<'a> {
 pub(super) fn scan<'a>(
     mut rest: &'a [u8],
     limits: &Limits,
+    mut facts: Facts<'a>,
     mut keep: impl FnMut(Field<'a>),
 ) -> Result<(Facts<'a>, usize), ParseError> {
-    let mut facts = Facts::default();
     // The codings of each Transfer-Encoding field line, as one list (RFC 9110, section 5.3).
     let (mut coded, mut codings, mut last) = (false, 0_usize, None);
     let (mut upgrade_option, mut upgrade_field) = (false, false);

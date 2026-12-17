@@ -606,6 +606,13 @@ pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
     if rest.len() >= READ_AHEAD {
         rest = skip_printable(rest);
     }
+    // Skip complete runs before finding the exact control in the last block.
+    while let Some((block, tail)) = rest.split_first_chunk::<64>() {
+        if !printable(core::simd::u8x64::from_array(*block) - core::simd::u8x64::splat(32)) {
+            break;
+        }
+        rest = tail;
+    }
     while let Some((block, tail)) = rest.split_first_chunk::<32>() {
         if let Some(end) = field_control(block) {
             return bytes.len() - rest.len() + end;
@@ -621,7 +628,7 @@ pub(crate) fn field_text_len(bytes: &[u8]) -> usize {
     bytes.len() - rest.len() + byte_position(rest, |byte| ((byte < b' ') & (byte != b'\t')) | (byte == 0x7f))
 }
 
-// Keep eight blocks between the prefetch and the scan. Short values use the exact scan directly.
+// Keep eight blocks between the prefetch and the scan.
 const READ_AHEAD: usize = 8 * 256;
 
 #[inline(never)]
@@ -646,10 +653,7 @@ fn printable_blocks(mut rest: &[u8]) -> &[u8] {
     // A whole run of printable ASCII needs no further checks. Subtraction maps 0x20..=0x7e
     // to 0..=94. A tab or a high byte returns this block to the exact scan.
     use core::hint::{Locality, prefetch_read};
-    use core::simd::{
-        cmp::{SimdOrd, SimdPartialOrd},
-        u8x64,
-    };
+    use core::simd::{cmp::SimdOrd, u8x64};
     // Overlap the first block by at most 63 bytes. Each later block starts on a 64-byte boundary.
     let mut overlap = rest.as_ptr().addr() & 63;
     while let Some(block) = rest.first_chunk::<256>() {
@@ -657,14 +661,7 @@ fn printable_blocks(mut rest: &[u8]) -> &[u8] {
         let shifted = |index: usize| u8x64::from_array(parts[index]) - u8x64::splat(32);
         let left = shifted(0).simd_max(shifted(1));
         let right = shifted(2).simd_max(shifted(3));
-        let high = left.simd_max(right);
-        // NEON can reduce a maximum directly. Other targets can test the comparison mask.
-        let stop = if cfg!(target_arch = "aarch64") {
-            core::simd::num::SimdUint::reduce_max(high) >= 95
-        } else {
-            high.simd_ge(u8x64::splat(95)).any()
-        };
-        if stop {
+        if !printable(left.simd_max(right)) {
             break;
         }
         if let Some(next) = rest.get(READ_AHEAD) {
@@ -674,6 +671,16 @@ fn printable_blocks(mut rest: &[u8]) -> &[u8] {
         overlap = 0;
     }
     rest
+}
+
+#[inline(always)]
+fn printable(shifted: core::simd::u8x64) -> bool {
+    use core::simd::{cmp::SimdPartialOrd, num::SimdUint, u8x64};
+    if cfg!(target_arch = "aarch64") {
+        shifted.reduce_max() < 95
+    } else {
+        shifted.simd_lt(u8x64::splat(95)).all()
+    }
 }
 
 /// The position of the first matching byte, or the length if no byte matches.

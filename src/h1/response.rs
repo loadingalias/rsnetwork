@@ -62,7 +62,7 @@ pub(super) fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) ->
         return Err(ParseError::Malformed);
     }
 
-    let (facts, remaining) = scan(block, limits, |_| {})?;
+    let (facts, remaining) = scan(block, limits, Facts::default(), |_| {})?;
     let head = &input[..input.len() - remaining];
     let framing = framing(version, status, method, &facts)?;
     Ok(ResponseHead {

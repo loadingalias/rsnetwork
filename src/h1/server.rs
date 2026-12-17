@@ -40,7 +40,7 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// After the connection ends, each call that writes refuses with [`Kind::Misuse`] and queues
 /// nothing. Thus after a refusal, its error response is the last output.
 pub struct Server {
-    limits: Limits,
+    parser: RequestParser,
     body: BodyLimits,
     writer: BodyWriter,
     /// The budget that pays for the pool and for each join.
@@ -167,7 +167,7 @@ impl Server {
         budget: &Budget,
     ) -> Result<Self, Error> {
         Ok(Self {
-            limits,
+            parser: RequestParser::new(limits),
             body,
             writer: BodyWriter::new(outbound, budget)?,
             budget: budget.clone(),
@@ -390,7 +390,7 @@ impl Server {
             }
             let Some(front) = inbound.front() else { return Ok(None) };
             let region = &front.region;
-            if let Some(head) = RequestParser::new(self.limits).parse(region.bytes())? {
+            if let Some(head) = self.parser.parse(region.bytes())? {
                 let consumed = head.consumed();
                 let retained = head.retain(region).ok_or(ParseError::Malformed)?;
                 let event = self.accept(retained)?;
@@ -401,9 +401,9 @@ impl Server {
         let step = join(
             &mut self.join,
             &self.budget,
-            Section::Partial(self.limits.head_bytes),
+            Section::Partial(self.parser.limits.head_bytes),
             inbound,
-            |bytes| super::request::check(bytes, &self.limits, |_| {}).map(|head| head.layout),
+            |bytes| self.parser.joined(bytes),
         )?;
         match step {
             Step::Complete(region, layout) => self.accept(RetainedRequest { region, layout }).map(Some),
@@ -437,7 +437,7 @@ impl Server {
             }
             let rest = bytes.len() - skip;
             self.empty = self.empty.saturating_add(skip);
-            if self.empty > self.limits.head_bytes {
+            if self.empty > self.parser.limits.head_bytes {
                 return Err(ParseError::HeadTooLarge);
             }
             inbound.consume(skip).map_err(|_| ParseError::Malformed)?;
@@ -451,7 +451,7 @@ impl Server {
     /// Applies the framing and connection policy of a checked request.
     fn accept(&mut self, retained: RetainedRequest) -> Result<ServerEvent, ParseError> {
         let head = retained.head();
-        if core::mem::take(&mut self.empty).saturating_add(head.consumed()) > self.limits.head_bytes {
+        if core::mem::take(&mut self.empty).saturating_add(head.consumed()) > self.parser.limits.head_bytes {
             return Err(ParseError::HeadTooLarge);
         }
         let framing = head.framing();
@@ -472,7 +472,7 @@ impl Server {
             switch: false,
         };
         self.close = !head.persistent();
-        self.read = ReadState::Body(BodyReader::new(framing, self.body, self.limits));
+        self.read = ReadState::Body(BodyReader::new(framing, self.body, self.parser.limits));
         self.write = Write::Waiting;
         Ok(ServerEvent::Request(retained))
     }

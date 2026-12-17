@@ -258,14 +258,27 @@ The engines use these parts, which are public for a host that needs only a part:
 
 | Item | Use |
 | --- | --- |
-| `RequestParser`, `ResponseParser` | Parse a head in the received bytes, with no copy. Give all of the bytes of the head each time that more arrive. `ResponseParser::parse` takes the method of the request |
+| `RequestParser`, `ResponseParser` | Parse a head in the received bytes. Give all of the bytes of the head each time that more arrive. `ResponseParser::parse` takes the method of the request |
 | `RequestHead`, `ResponseHead` | The checked head: its values, `version`, `framing`, `persistent`, and `consumed`. `retain(&lease)` keeps it after the call as a view of its backing |
 | `ChunkDecoder` | Decodes a chunked body in any pieces and gives the position of each run of data |
 | `write_head`, `write_request` | Write a response or a request head into the free capacity of a `WriteLoan`. A refusal writes nothing |
 | `begin_chunk`, `end_chunk`, `last_chunk` | Write the framing of a chunked body. `last_chunk` writes the trailers |
 
 A complete head in one receive needs no allocation or padding. The input slice can end at the final `\r\n\r\n`.
-The parser checks each field name up to the colon and each value up to the line end.
+Use one `RequestParser` for each connection. The server does this for you.
+On the second accepted head, the parser can copy up to six complete field lines into 256 bytes of internal storage.
+The first line must be Host. The parser stops before a line outside this list.
+
+- User-Agent, Accept, Accept-Encoding, Accept-Language and Accept-Charset
+- Sec-CH-UA, Sec-CH-UA-Mobile, Sec-CH-UA-Platform and Upgrade-Insecure-Requests
+- Connection with only the keep-alive option
+
+The parser never copies Cookie, Authorization, Referer or an unknown field into this storage.
+A clone of the parser also holds these bytes. Use a new parser when the connection or privacy boundary changes.
+
+The parser reuses the checks only when every byte matches, including the line endings.
+If only Host matches, the parser can reuse that line alone.
+It checks the request line and the remaining fields each time. All fields in the result refer to the current input.
 If `parse` returns `Ok(None)`, append more bytes and call the same parser with the full prefix.
 After success, `&input[head.consumed()..]` holds the body or the next message. A field iterator borrows the received bytes.
 To [find a field](values.md#find-a-field) by name, use `head.fields().get(name)` or `head.fields().named(name)`.

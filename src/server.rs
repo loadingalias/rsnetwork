@@ -248,9 +248,12 @@ pub struct Closed {
 /// The engine of a server connection and the exchanges that run on it: the version that ALPN or
 /// the limits selected, or none yet, while the TLS handshake runs.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a connection holds its one engine in place, and a box would add an allocation to each connection"
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "a connection holds its one engine in place, and a box would add an allocation to each connection"
+    )
 )]
 pub(crate) enum Protocol {
     #[cfg_attr(

@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use super::head::{BodyLimits, Limits, ParseError, Search, scan};
+use super::head::{BodyLimits, Facts, Limits, ParseError, Search, scan};
 use crate::value::is_tchar;
 
 /// Decodes a chunked body in the bytes that arrive, in any pieces, with no copy.
@@ -236,7 +236,7 @@ impl ChunkDecoder {
             fields: self.limits.trailer_fields,
             ..self.fields
         };
-        let (facts, _) = scan(section, &limits, |_| {})?;
+        let (facts, _) = scan(section, &limits, Facts::default(), |_| {})?;
         // A trailer cannot change the framing of the message (RFC 9110, section 6.5.1).
         if facts.length.is_some() || facts.coding.is_some() {
             return Err(ParseError::Framing);

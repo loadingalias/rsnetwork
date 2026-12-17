@@ -295,6 +295,133 @@ fn only_a_complete_unambiguous_request_exposes_its_fields() {
     assert_eq!(short.capacity(), 1);
 }
 
+fn after_two_heads(head: &[u8]) -> RequestParser {
+    let mut parser = parser();
+    for _ in 0..2 {
+        parser.parse(head).unwrap().unwrap();
+    }
+    parser
+}
+
+/// A changed Connection field must not keep an HTTP/1.0 connection open.
+#[test]
+fn keep_alive_applies_only_to_matching_fields_at_the_prefix_limit() {
+    let start = b"GET / HTTP/1.0\r\n";
+    let lines = b"Host: a.test\r\nConnection: Keep-Alive\r\nUser-Agent: ";
+    for bytes in 255..=257 {
+        let agent = vec![b'x'; bytes - lines.len() - 2];
+        let first = [start.as_slice(), lines, &agent, b"\r\n\r\n"].concat();
+        let mut parser = after_two_heads(&first);
+        let mut fields = Vec::with_capacity(3);
+        let head = parser.parse_with_fields(&first, &mut fields).unwrap().unwrap();
+        assert!(head.persistent());
+        assert_eq!(fields[2].value(), agent);
+
+        let changed = [
+            start.as_slice(),
+            b"Host: a.test\r\nConnection: close\r\nUser-Agent: ",
+            &agent,
+            b"\r\n\r\n",
+        ]
+        .concat();
+        let head = parser.parse_with_fields(&changed, &mut fields).unwrap().unwrap();
+        assert!(!head.persistent());
+        assert_eq!(fields[1].value(), b"close");
+        assert!(
+            !parser
+                .parse(b"GET / HTTP/1.0\r\nHost: a.test\r\n\r\n")
+                .unwrap()
+                .unwrap()
+                .persistent()
+        );
+    }
+}
+
+/// A repeated field section still needs the full empty line and leaves the next request unread.
+#[test]
+fn repeated_fields_end_at_the_first_complete_empty_line() {
+    let first = b"POST / HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+    let mut parser = after_two_heads(first);
+    let second = b"GET /next HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\r\n";
+    let pipeline = [second.as_slice(), first].concat();
+    let head = parser.parse(&pipeline).unwrap().unwrap();
+    assert_eq!(head.consumed(), second.len());
+    assert_eq!(head.framing(), Framing::Length(0));
+    assert!(head.persistent());
+
+    let mut fields = Vec::with_capacity(2);
+    let partial = &pipeline[..second.len() - 1];
+    assert_eq!(parser.parse_with_fields(partial, &mut fields), Ok(None));
+    assert!(fields.is_empty());
+    let complete = parser.parse_with_fields(&pipeline, &mut fields).unwrap().unwrap();
+    assert_eq!(complete, head);
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[1].value(), b"*/*");
+}
+
+/// A repeated field prefix does not fix the request target, framing or connection options.
+#[test]
+fn repeated_fields_borrow_the_current_input_and_check_the_suffix() {
+    let prefix = b"Host: peer.test\r\nAccept:\ttext/plain\r\nUser-Agent: x\r\n";
+    let first = [b"GET / HTTP/1.1\r\n".as_slice(), prefix, b"\r\n"].concat();
+    let mut parser = after_two_heads(&first);
+    assert!(!format!("{parser:?}").contains("peer.test"));
+
+    let start = b"POST /upload HTTP/1.1\r\n";
+    let next = [
+        start.as_slice(),
+        prefix,
+        b"Content-Length: 3\r\nConnection: close\r\n\r\nabc",
+    ]
+    .concat();
+    let mut fields = Vec::with_capacity(5);
+    let split = start.len() + prefix.len();
+    assert!(parser.parse_with_fields(&next[..split], &mut fields).unwrap().is_none());
+    assert!(fields.is_empty());
+    let head = parser.parse_with_fields(&next, &mut fields).unwrap().unwrap();
+    assert_eq!(head.consumed(), next.len() - 3);
+    assert_eq!(head.framing(), Framing::Length(3));
+    assert_eq!(head.target().as_bytes(), b"/upload");
+    assert!(!head.persistent());
+    assert_eq!(head.authority().unwrap().as_bytes(), b"peer.test");
+    assert_eq!(fields.len(), 5);
+    assert_eq!(fields[1].value(), b"text/plain");
+    assert!(fields.iter().all(|f| next.as_ptr_range().contains(&f.value().as_ptr())));
+    assert!(head.fields().eq(fields.iter().copied()));
+
+    let duplicate = [start.as_slice(), prefix, b"Host: other.test\r\n\r\n"].concat();
+    assert_eq!(
+        parser.parse_with_fields(&duplicate, &mut fields),
+        Err(ParseError::Malformed)
+    );
+    assert!(fields.is_empty());
+    let mut short = Vec::with_capacity(2);
+    assert_eq!(
+        parser.parse_with_fields(&first, &mut short),
+        Err(ParseError::TooManyFields)
+    );
+    assert!(short.is_empty());
+    assert_eq!(short.capacity(), 2);
+}
+
+/// A change to any part of a field invalidates its earlier checks, even at the same length.
+#[test]
+fn a_changed_host_or_field_control_cannot_reuse_validation() {
+    let valid = b"GET / HTTP/1.1\r\nHost: a.test\r\nAccept: */*\r\n\r\n";
+    let mut parser = after_two_heads(valid);
+    for invalid in [
+        b"GET / HTTP/1.1\r\nHost: a:bad!\r\nAccept: */*\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a.test\r\nAccept: */\x7f\r\n\r\n",
+    ] {
+        assert_eq!(parser.parse(invalid), Err(ParseError::Malformed));
+    }
+    let changed = b"GET / HTTP/1.1\r\nHost: b.test\r\nAccept: */*\r\n\r\n";
+    assert_eq!(
+        parser.parse(changed).unwrap().unwrap().authority().unwrap().as_bytes(),
+        b"b.test"
+    );
+}
+
 /// Framing that two parsers could read in two ways refuses. A request with such framing can
 /// smuggle a second request past a proxy (RFC 9112, section 11.2).
 #[test]

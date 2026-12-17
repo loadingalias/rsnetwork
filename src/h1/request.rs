@@ -10,15 +10,19 @@ use super::head::{Coding, Facts, Limits, ParseError, Search, offset, parse_versi
 use crate::message::{Fields, Version};
 use crate::value::{Authority, Field, Method, Target, TargetParts, path_query_tail};
 
-/// Parses HTTP/1.1 and HTTP/1.0 request heads in received bytes, with no copy and no allocation.
+/// Parses HTTP/1.1 and HTTP/1.0 request heads in place without allocation.
+///
+/// Use one parser per connection. It can copy up to 256 bytes of selected fields from the
+/// second accepted head for exact comparison. Each result borrows only the current input.
 ///
 /// Give [`parse`](Self::parse) all of the received bytes of a head each time that more arrive.
 /// The parser records how far it searched for the end of the head. Thus each byte is searched one
 /// time, also when the bytes arrive one at a time.
 #[derive(Clone, Debug)]
 pub struct RequestParser {
-    limits: Limits,
+    pub(super) limits: Limits,
     search: Search,
+    prefix: Reuse,
 }
 
 impl RequestParser {
@@ -27,6 +31,7 @@ impl RequestParser {
         Self {
             limits,
             search: Search::new(),
+            prefix: Reuse::First,
         }
     }
 
@@ -41,7 +46,7 @@ impl RequestParser {
     /// no end of the head in them. A line end that is not CR LF refuses as soon as it arrives.
     pub fn parse<'a>(&mut self, input: &'a [u8]) -> Result<Option<RequestHead<'a>>, ParseError> {
         self.search.parse(input, self.limits.head_bytes, |window| {
-            check(window, &self.limits, |_| {})
+            check(window, &self.limits, &mut self.prefix, None)
         })
     }
 
@@ -60,20 +65,200 @@ impl RequestParser {
         let mut limits = self.limits;
         limits.fields = limits.fields.min(fields.capacity());
         let result = self.search.parse(input, limits.head_bytes, |window| {
-            check(window, &limits, |field| fields.push(field))
+            check(window, &limits, &mut self.prefix, Some(fields))
         });
         if !matches!(result, Ok(Some(_))) {
             fields.clear();
         }
         result
     }
+
+    /// The join found the empty line. The next call starts another head.
+    pub(super) fn joined(&mut self, bytes: &[u8]) -> Result<Layout, ParseError> {
+        self.search = Search::new();
+        check(bytes, &self.limits, &mut self.prefix, None).map(|head| head.layout)
+    }
 }
 
-/// Checks the request through its empty line. The body can follow it in `input`.
-pub(super) fn check<'a>(
+/// Learn once. A single request pays no cost to record fields.
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the prefix stays inline so learning never allocates"
+)]
+enum Reuse {
+    First,
+    Learn,
+    Skip,
+    Ready(Prefix),
+}
+
+impl Reuse {
+    #[inline(never)]
+    fn remember(&mut self, block: &[u8], lines: &[Option<Field<'_>>; PREFIX_FIELDS]) {
+        *self = Prefix::learn(block, lines).map_or(Self::Skip, Self::Ready);
+    }
+}
+
+/// Complete, checked lines starting with Host. None can change framing.
+#[derive(Clone)]
+struct Prefix {
+    len: u16,
+    count: u8,
+    keep_alive: bool,
+    lines: [Span; PREFIX_FIELDS],
+    bytes: [u8; PREFIX_BYTES],
+}
+
+const PREFIX_BYTES: usize = 256;
+const PREFIX_FIELDS: usize = 6;
+
+#[derive(Clone, Copy, Default)]
+struct Span {
+    start: u8,
+    name_len: u8,
+    value: u8,
+    value_len: u8,
+}
+
+impl Prefix {
+    fn learn(block: &[u8], fields: &[Option<Field<'_>>; PREFIX_FIELDS]) -> Option<Self> {
+        let mut prefix = Self {
+            bytes: [0; PREFIX_BYTES],
+            len: 0,
+            lines: [Span::default(); PREFIX_FIELDS],
+            count: 0,
+            keep_alive: false,
+        };
+        for (slot, Field { name, value }) in prefix.lines.iter_mut().zip(fields.iter().flatten().copied()) {
+            let end = offset(block, value) + value.len();
+            if end > PREFIX_BYTES - 2 || !block[end..].starts_with(b"\r\n") {
+                break;
+            }
+            if prefix.count == 0 {
+                if !name.eq_ignore_ascii_case(b"host") {
+                    return None;
+                }
+            } else if name.eq_ignore_ascii_case(b"connection") && value.eq_ignore_ascii_case(b"keep-alive") {
+                prefix.keep_alive = true;
+            } else if ![
+                b"user-agent".as_slice(),
+                b"accept",
+                b"accept-encoding",
+                b"accept-language",
+                b"accept-charset",
+                b"sec-ch-ua",
+                b"sec-ch-ua-mobile",
+                b"sec-ch-ua-platform",
+                b"upgrade-insecure-requests",
+            ]
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            {
+                break;
+            }
+            // Every offset is within the checked line, including an empty value.
+            let start = u8::try_from(prefix.len).ok()?;
+            *slot = Span {
+                start,
+                name_len: u8::try_from(name.len()).ok()?,
+                value: u8::try_from(offset(block, value)).ok()?,
+                value_len: u8::try_from(value.len()).ok()?,
+            };
+            prefix.len = u16::try_from(end + 2).ok()?;
+            prefix.count += 1;
+        }
+        if prefix.count == 0 {
+            return None;
+        }
+        let len = usize::from(prefix.len);
+        prefix.bytes[..len].copy_from_slice(&block[..len]);
+        Some(prefix)
+    }
+
+    // Compare both ends of short prefixes without a variable-length memory call.
+    #[inline(always)]
+    fn matched<'a>(&self, block: &'a [u8]) -> Option<&'a [u8]> {
+        let len = usize::from(self.len);
+        let (current, rest) = block.split_at_checked(len)?;
+        let saved = &self.bytes[..len];
+        let equal = if (32..=64).contains(&len) {
+            use core::simd::{num::SimdUint, u8x32};
+            let diff = |at| u8x32::from_slice(&current[at..]) ^ u8x32::from_slice(&saved[at..]);
+            let different = diff(0) | diff(len - 32);
+            if cfg!(target_arch = "aarch64") {
+                different.reduce_max() == 0
+            } else {
+                different == u8x32::splat(0)
+            }
+        } else {
+            current == saved
+        };
+        equal.then_some(rest)
+    }
+
+    #[inline(always)]
+    fn read<'a>(
+        &mut self,
+        block: &'a [u8],
+        limit: usize,
+        fields: Option<&mut Vec<Field<'a>>>,
+    ) -> Option<(&'a [u8], Facts<'a>)> {
+        let (rest, field_count, keep_alive) = if let Some(rest) = self.matched(block) {
+            (rest, usize::from(self.count), self.keep_alive)
+        } else {
+            // A change after Host need not invalidate the authority. Recheck all later fields.
+            let host = u16::from(self.lines[0].value) + u16::from(self.lines[0].value_len) + 2;
+            let rest = block.strip_prefix(&self.bytes[..usize::from(host)])?;
+            if block.len() >= usize::from(self.len) {
+                self.bytes[usize::from(host)..usize::from(self.len)].fill(0);
+                self.len = host;
+                self.count = 1;
+                self.keep_alive = false;
+            }
+            (rest, 1, false)
+        };
+        if field_count > limit {
+            return None;
+        }
+        let part = |start: u8, len: u8| {
+            let start = usize::from(start);
+            &block[start..start + usize::from(len)]
+        };
+        let value = |line: Span| part(line.value, line.value_len);
+        if let Some(fields) = fields {
+            fields.extend(self.lines[..field_count].iter().map(|&line| Field {
+                name: part(line.start, line.name_len),
+                value: value(line),
+            }));
+        }
+        Some((
+            rest,
+            Facts {
+                field_count,
+                host: Some(value(self.lines[0])),
+                keep_alive,
+                ..Facts::default()
+            },
+        ))
+    }
+}
+
+impl fmt::Debug for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prefix")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Check through the empty line. The body can follow it in the input.
+#[inline(always)]
+fn check<'a>(
     input: &'a [u8],
     limits: &Limits,
-    keep: impl FnMut(Field<'a>),
+    reuse: &mut Reuse,
+    mut fields: Option<&mut Vec<Field<'a>>>,
 ) -> Result<RequestHead<'a>, ParseError> {
     let (method, rest) = if let Some(rest) = input.strip_prefix(b"GET ") {
         (Method::GET, rest)
@@ -84,8 +269,8 @@ pub(super) fn check<'a>(
         (Method::new(method).map_err(|_| ParseError::Malformed)?, rest)
     };
     // In origin form, the path check also finds the space before the version.
-    let (form, rest) = if rest.starts_with(b"/") {
-        (TargetParts::Origin, path_query_tail(rest))
+    let (form, rest) = if let Some(path) = rest.strip_prefix(b"/") {
+        (TargetParts::Origin, path_query_tail(path))
     } else {
         let end = rest
             .iter()
@@ -112,7 +297,31 @@ pub(super) fn check<'a>(
         return Err(ParseError::Malformed);
     }
 
-    let (facts, remaining) = scan(block, limits, keep)?;
+    let matched = match reuse {
+        Reuse::Ready(prefix) => prefix.read(block, limits.fields, fields.as_deref_mut()),
+        _ => None,
+    };
+    let mut keep = move |field| {
+        if let Some(fields) = &mut fields {
+            fields.push(field);
+        }
+    };
+    let mut learned = None;
+    let (facts, remaining) = match matched {
+        // A complete match needs no field scan. The next bytes can start another request.
+        Some((rest, facts)) if let Some(after) = rest.strip_prefix(b"\r\n") => (facts, after.len()),
+        Some((rest, facts)) => scan(rest, limits, facts, keep)?,
+        None if matches!(reuse, Reuse::Learn) => {
+            let mut slots = learned.insert([None; PREFIX_FIELDS]).iter_mut();
+            scan(block, limits, Facts::default(), |field| {
+                if let Some(slot) = slots.next() {
+                    *slot = Some(field);
+                }
+                keep(field);
+            })?
+        }
+        None => scan(block, limits, Facts::default(), keep)?,
+    };
     let head = &input[..input.len() - remaining];
     let framing = framing(version, &facts)?;
     // The Host point. An HTTP/1.1 request has one Host field, and an HTTP/1.0 request has one or
@@ -120,6 +329,7 @@ pub(super) fn check<'a>(
     // authority gives the authority of the request, and the Host value then has no effect (RFC
     // 9112, sections 3.2.2 and 3.3).
     let host = match (facts.host, version) {
+        (Some(value), _) if matched.is_some() => Some(Authority(value)),
         (Some(value), _) => Some(Authority::new(value).map_err(|_| ParseError::Malformed)?),
         (None, Version::Http10) => None,
         (None, _) => return Err(ParseError::Malformed),
@@ -133,6 +343,11 @@ pub(super) fn check<'a>(
         let start = offset(head, part);
         Some((start, NonZeroUsize::new(start + part.len())?))
     });
+    if let Some(lines) = &learned {
+        reuse.remember(block, lines);
+    } else if matches!(reuse, Reuse::First) {
+        *reuse = Reuse::Learn;
+    }
     Ok(RequestHead {
         bytes: head,
         layout: Layout {
