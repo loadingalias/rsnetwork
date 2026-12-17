@@ -17,14 +17,13 @@ The raw QUIC API runs in both modes too, on the UDP sockets of rsasync: see
 [run QUIC on rsasync](quic.md#run-quic-on-rsasync). On Linux, `quic::Server` serves one QUIC
 address on each local worker: see [serve one address on several workers](quic.md#serve-one-address-on-several-workers).
 
-rsnetwork is in development and has no release. `rsnetwork-rsasync` is a package of the rsnetwork
-repository. It has items only on Linux and macOS, on x86_64 and aarch64. Both modes have run
-evidence on Linux on x86_64 with io_uring, and the local mode also on aarch64 with io_uring. On
-macOS, both modes have run evidence on aarch64 with kqueue: the tests of the package pass there.
-macOS on x86_64 has no run evidence. The HTTP/1.1 conformance suite runs through the binding on a
-local stream, and on a movable stream in a movable task. HTTP/2 has run evidence in both modes on
-macOS on aarch64 with kqueue, over TCP with prior knowledge and over TLS with ALPN `h2`. HTTP/2 on
-Linux has no run evidence yet.
+rsnetwork is in development and has no release. The `rsnetwork-rsasync` package supplies this
+binding on Linux and macOS for x86_64 and aarch64.
+
+The HTTP/1.1 conformance suite and the HTTP/2 tests pass in both modes on Linux x86_64 with
+io_uring and macOS aarch64 with kqueue. The HTTP/2 tests cover TCP with prior knowledge and
+TLS with ALPN `h2`. The local mode also has run evidence on Linux aarch64 with io_uring.
+macOS x86_64 has no run evidence.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
