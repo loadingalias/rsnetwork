@@ -29,14 +29,16 @@ use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimi
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    Authentication, ChaCha20Rng, ClassicalSelection, ClientConfig, ClientOptions, Closure, Copies, Entropy, Group,
-    Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Tls,
-    Trust,
+    Authentication, ChaCha20Rng, CipherSuite, ClassicalSelection, ClientConfig, ClientOptions, Closure, Copies,
+    Entropy, Group, Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Profile, Resumption, ServerConfig,
+    ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
+#[path = "fixtures/suites.rs"]
+mod suites;
 use fixtures::{At, certificate};
 use fixtures::{clock, own_regions};
 
@@ -105,8 +107,17 @@ fn identity((chain, key): (&[u8], &[u8])) -> Identity {
 }
 
 fn server_config(client_roots: Option<&[u8]>, resumption: Resumption) -> ServerConfig {
+    profile_server(Profile::default(), client_roots, resumption).unwrap()
+}
+
+fn profile_server(
+    profile: Profile<'_>,
+    client_roots: Option<&[u8]>,
+    resumption: Resumption,
+) -> Result<ServerConfig, Error> {
     let client_roots = client_roots.map(|root| [certificate(root)]);
     ServerConfig::new(ServerOptions {
+        profile,
         identity: identity(SERVER),
         client_roots: client_roots.as_ref().map(|roots| &roots[..]),
         protocols: &[b"http/1.1"],
@@ -116,11 +127,11 @@ fn server_config(client_roots: Option<&[u8]>, resumption: Resumption) -> ServerC
         entropy: Entropy::System,
         diagnostics: Default::default(),
     })
-    .unwrap()
 }
 
 fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: Resumption) -> ClientConfig {
     ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[certificate(root)]),
         identity,
         protocols: &[b"h2", b"http/1.1"],
@@ -547,10 +558,11 @@ fn a_record_in_two_regions_reaches_an_engine_that_takes_one_region_at_a_time() {
 /// Public test certificates and CRLs supplied with rscrypto-rustls 0.2.0. Both leaf certificates use the same test key.
 #[test]
 fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_certificate() {
-    use rsnetwork::tls::{CertificateRevocationListDer, KeyExchangeProfile};
+    use rsnetwork::tls::CertificateRevocationListDer;
 
     let config = ClientConfig::with_crls(
         ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&[certificate(include_bytes!("tls/crl/crl-root.der"))]),
             identity: None,
             protocols: &[b"http/1.1"],
@@ -560,7 +572,6 @@ fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_cer
             entropy: Entropy::System,
             diagnostics: Default::default(),
         },
-        KeyExchangeProfile::Default,
         [
             CertificateRevocationListDer::from(&include_bytes!("tls/crl/crl-root.crl.der")[..]),
             CertificateRevocationListDer::from(&include_bytes!("tls/crl/crl-intermediate.crl.der")[..]),
@@ -579,6 +590,7 @@ fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_cer
             .chain
             .push(certificate(include_bytes!("tls/crl/crl-intermediate.der")));
         let server = ServerConfig::new(ServerOptions {
+            profile: Default::default(),
             identity: server_identity,
             client_roots: None,
             protocols: &[b"http/1.1"],
@@ -637,6 +649,7 @@ fn each_ml_dsa_certificate_of_the_server_names_its_own_parameter_set() {
         (MLDSA87, Authentication::MlDsa87),
     ] {
         let server = ServerConfig::new(ServerOptions {
+            profile: Default::default(),
             identity: Identity {
                 chain: vec![certificate(leaf), certificate(MLDSA_INTERMEDIATE)],
                 key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
@@ -854,6 +867,7 @@ fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts
     chain.extend((0..45).map(|_| certificate(CA)));
     assert!(chain.iter().map(|certificate| certificate.len()).sum::<usize>() > 1 << 14);
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain,
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
@@ -878,36 +892,104 @@ fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts
     assert_eq!(pair.body, BODY);
 }
 
-fn profile_client(profile: KeyExchangeProfile, entropy: Entropy, resumption: Resumption) -> ClientConfig {
-    ClientConfig::with_key_exchange(
-        ClientOptions {
-            trust: Trust::Roots(&[certificate(CA)]),
-            identity: None,
-            protocols: &[b"http/1.1"],
-            resumption,
-            budget: &budget(),
-            clock: Arc::new(At(VALID)),
-            entropy,
-            diagnostics: Default::default(),
-        },
+fn profile_client(profile: Profile<'_>, entropy: Entropy, resumption: Resumption) -> Result<ClientConfig, Error> {
+    ClientConfig::new(ClientOptions {
         profile,
-    )
-    .unwrap()
+        trust: Trust::Roots(&[certificate(CA)]),
+        identity: None,
+        protocols: &[b"http/1.1"],
+        resumption,
+        budget: &budget(),
+        clock: Arc::new(At(VALID)),
+        entropy,
+        diagnostics: Default::default(),
+    })
 }
 
 #[test]
-fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_order() {
+fn tls_negotiates_only_a_shared_cipher_suite_in_policy_order() {
+    for (client, server, expected) in suites::cases() {
+        let client = profile_client(client, Entropy::System, Resumption::Off).unwrap();
+        let server = profile_server(server, None, Resumption::Off).unwrap();
+        let mut pair = Pair::new(&client, "server.test", &server);
+        pair.request(&[]);
+        pair.run();
+        if expected.is_none() {
+            assert_eq!(pair.server_error().unwrap().kind(), Kind::Unsupported);
+            assert_eq!(pair.client_error().unwrap().kind(), Kind::Unsupported);
+            assert!(pair.body.is_empty());
+        } else {
+            assert_eq!(pair.body, BODY);
+        }
+        assert_eq!(
+            pair.client.parts().0.negotiated().map(|facts| facts.cipher_suite),
+            expected
+        );
+        assert_eq!(
+            pair.server.parts().0.negotiated().map(|facts| facts.cipher_suite),
+            expected
+        );
+    }
+}
+
+#[test]
+fn neither_end_accepts_an_empty_cipher_suite_list_or_a_repeated_suite() {
+    const AES: CipherSuite = CipherSuite::AES_128_GCM_SHA256;
+    for order in [&[][..], &[AES, CipherSuite::CHACHA20_POLY1305_SHA256, AES]] {
+        let profile = Profile {
+            cipher_suites: Some(order),
+            ..Profile::default()
+        };
+        assert_eq!(
+            profile_client(profile, Entropy::System, Resumption::Off)
+                .unwrap_err()
+                .kind(),
+            Kind::Misuse
+        );
+        assert_eq!(
+            profile_server(profile, None, Resumption::Off).unwrap_err().kind(),
+            Kind::Misuse
+        );
+    }
+}
+
+#[test]
+fn the_client_hello_advertises_only_the_groups_and_cipher_suites_of_its_profile_in_order() {
+    use rustls::crypto::CipherSuite as Id;
     use rustls::crypto::kx::NamedGroup;
     use rustls::server::ServerHandshake;
-    for (profile, expected) in [
+    let default = [
+        Id::TLS13_AES_256_GCM_SHA384,
+        Id::TLS13_AES_128_GCM_SHA256,
+        Id::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    let order = [CipherSuite::CHACHA20_POLY1305_SHA256, CipherSuite::AES_128_GCM_SHA256];
+    let restricted = [Id::TLS13_CHACHA20_POLY1305_SHA256, Id::TLS13_AES_128_GCM_SHA256];
+    for (key_exchange, cipher_suites, groups, suites) in [
         (
             KeyExchangeProfile::Default,
+            None,
             &[NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::secp256r1][..],
+            &default[..],
         ),
-        (KeyExchangeProfile::Strict, &[NamedGroup::X25519MLKEM768][..]),
-        (KeyExchangeProfile::Classical, &[NamedGroup::X25519][..]),
+        (
+            KeyExchangeProfile::Strict,
+            Some(&order[..]),
+            &[NamedGroup::X25519MLKEM768][..],
+            &restricted[..],
+        ),
+        (
+            KeyExchangeProfile::Classical,
+            None,
+            &[NamedGroup::X25519][..],
+            &default[..],
+        ),
     ] {
-        let config = profile_client(profile, Entropy::System, Resumption::Off);
+        let profile = Profile {
+            key_exchange,
+            cipher_suites,
+        };
+        let config = profile_client(profile, Entropy::System, Resumption::Off).unwrap();
         let mut connection = client(&config, "server.test", LIMITS);
         drive(&mut connection, |_, _| {});
         let mut input = VecInput::default();
@@ -922,34 +1004,38 @@ fn the_client_hello_advertises_only_the_groups_of_its_profile_in_preference_orde
         else {
             panic!("the server must receive a complete ClientHello");
         };
-        assert_eq!(hello.client_hello().named_groups(), Some(expected));
+        assert_eq!(hello.client_hello().named_groups(), Some(groups));
+        assert_eq!(hello.client_hello().cipher_suites(), suites);
     }
 }
 
 #[test]
 fn a_seeded_run_replays_each_byte_of_its_handshake_and_request() {
-    let run = |seed: u8, profile, expected| {
+    let run = |seed: u8, key_exchange, expected| {
         let root = ChaCha20Rng::from_seed([seed; ChaCha20Rng::SEED_SIZE]);
-        let client = profile_client(profile, Entropy::Seeded(root.child(b"client\0\0", 0)), Resumption::Off);
-        let server = ServerConfig::with_key_exchange(
-            ServerOptions {
-                identity: identity(SERVER),
-                client_roots: None,
-                protocols: &[b"http/1.1"],
-                resumption: Resumption::Off,
-                budget: &budget(),
-                clock: Arc::new(At(VALID)),
-                entropy: Entropy::Seeded(root.child(b"server\0\0", 0)),
-                diagnostics: Default::default(),
-            },
+        let profile = Profile {
+            key_exchange,
+            cipher_suites: Some(&[CipherSuite::AES_128_GCM_SHA256]),
+        };
+        let client = profile_client(profile, Entropy::Seeded(root.child(b"client\0\0", 0)), Resumption::Off).unwrap();
+        let server = ServerConfig::new(ServerOptions {
             profile,
-        )
+            identity: identity(SERVER),
+            client_roots: None,
+            protocols: &[b"http/1.1"],
+            resumption: Resumption::Off,
+            budget: &budget(),
+            clock: Arc::new(At(VALID)),
+            entropy: Entropy::Seeded(root.child(b"server\0\0", 0)),
+            diagnostics: Default::default(),
+        })
         .unwrap();
         let mut pair = Pair::new(&client, "server.test", &server);
         pair.request(&[]);
         pair.run();
         assert_eq!(pair.body, BODY);
         let facts = pair.client.parts().0.negotiated().unwrap();
+        assert_eq!(facts.cipher_suite, CipherSuite::AES_128_GCM_SHA256);
         assert_eq!((facts.group, facts.classical_selection), expected);
         pair.transcript
     };
@@ -1094,7 +1180,7 @@ fn a_p256_only_server_can_request_a_share_on_both_full_and_resumed_handshakes() 
         None,
     );
     let entropy = Entropy::Seeded(ChaCha20Rng::from_seed([1; ChaCha20Rng::SEED_SIZE]));
-    let config = profile_client(KeyExchangeProfile::Default, entropy, SESSIONS);
+    let config = profile_client(Profile::default(), entropy, SESSIONS).unwrap();
     for handshake in [Handshake::Retried, Handshake::ResumedWithRetry] {
         let mut peer = Peer::new(&server);
         let mut client = client(&config, "server.test", LIMITS);
@@ -1197,7 +1283,9 @@ fn a_session_ticket_in_several_records_joins_and_resumes_the_next_connection() {
         round(&mut client, &mut peer, &mut body);
         assert_eq!(body, BODY);
         let tls = client.parts().0;
-        kinds.push(tls.negotiated().unwrap().handshake);
+        let facts = tls.negotiated().unwrap();
+        assert_eq!(facts.cipher_suite.to_string(), "TLS_AES_128_GCM_SHA256");
+        kinds.push(facts.handshake);
         assert!(tls.copies().handshake > 0);
     }
     assert_eq!(kinds, [Handshake::Full, Handshake::Resumed]);

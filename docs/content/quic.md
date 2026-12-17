@@ -310,6 +310,7 @@ copy is the same datagram. A stateless reset of the peer ends the copies. The la
 `Connection::negotiated(|negotiated| ...)` gives the closure the [negotiated TLS facts](tls.md#negotiated-facts).
 The binding keeps exclusive access to the endpoint state during the call. Do not call the endpoint or its connections from the closure.
 
+Read `cipher_suite` for the [TLS 1.3 suite](tls.md#choose-cipher-suites) that protects application data.
 Read the [key-exchange group](pq-profiles.md#read-the-result) separately from the certificate algorithm.
 For example, a server with an ECDSA P-256 certificate can negotiate `Group::X25519_MLKEM768`.
 A server reads `peer: None` when the client sends no certificate.

@@ -570,6 +570,7 @@ fn serve(listener: TcpListener, signals: &Arc<Signals>) -> Result<(Server, Serve
     let (chain, key) = SERVER;
     let budget = budget()?;
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec())?,
@@ -690,6 +691,7 @@ async fn handle(mut exchange: Exchange, signals: Arc<Signals>) -> core::result::
 async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http2> {
     let budget = budget()?;
     let config = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[b"h2"],
@@ -869,6 +871,7 @@ mod http3 {
     ) -> Result<core::result::Result<Http3Client, Error>> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
             identity: None,
             protocols: &[b"h3"],

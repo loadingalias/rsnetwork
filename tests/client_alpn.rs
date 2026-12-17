@@ -83,6 +83,7 @@ const CLIENT: client::Limits = client::Limits {
 
 fn server(protocols: &[&[u8]]) -> Http {
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![certificate(SERVER.0)],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
@@ -116,6 +117,7 @@ fn server(protocols: &[&[u8]]) -> Http {
 /// lists no protocol: the connection offers its own.
 fn client(name: &str, versions: Versions, budget: &Budget) -> Result<client::Http, Error> {
     let config = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols: &[],

@@ -90,6 +90,7 @@ impl Anchors {
     /// fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
     ///     let anchors = Anchors::system()?;
     ///     ClientConfig::new(ClientOptions {
+    ///         profile: Default::default(),
     ///         trust: Trust::System(&anchors),
     ///         identity: None,
     ///         protocols: &[b"h2", b"http/1.1"],

@@ -98,6 +98,7 @@ fn main() -> Result<()> {
     let (socket, endpoint, side, expected, close) = match role.as_str() {
         "client" => {
             client = ClientConfig::new(ClientOptions {
+                profile: Default::default(),
                 trust: Trust::Roots(&[CertificateDer::from(&include_bytes!("../tls/ca.der")[..])]),
                 identity: None,
                 protocols: &[ALPN],
@@ -117,6 +118,7 @@ fn main() -> Result<()> {
         }
         "server" => {
             server = ServerConfig::new(ServerOptions {
+                profile: Default::default(),
                 identity: Identity {
                     chain: vec![CertificateDer::from(&include_bytes!("../tls/server.der")[..])],
                     key: PrivateKeyDer::try_from(&include_bytes!("../tls/server.key.der")[..])?,

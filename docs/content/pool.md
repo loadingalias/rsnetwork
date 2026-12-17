@@ -11,8 +11,7 @@ connections of several versions and a new connection, see
 
 ## Use the pool
 
-1. Make one pool for each TLS configuration: its trust roots, its client identity, and its
-   key-exchange profile.
+1. Make one pool for each TLS configuration. The trust roots, client identity, key exchange and [cipher suites](tls.md#choose-cipher-suites) apply to the whole pool.
 2. For each request, call `acquire` with the key of the request.
 3. If it gives `None`, make a connection, and give it to `insert`. The insert counts the exchange
    of the request on the connection.

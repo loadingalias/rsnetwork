@@ -172,6 +172,7 @@ async fn start() -> Result<()> {
 
 async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(read(directory, "server.der")?)],
             key: PrivateKeyDer::try_from(read(directory, "server.key.der")?)?,
@@ -503,6 +504,7 @@ const GOAWAY: &str = r#"<!doctype html><title>rsnetwork h2 goaway</title><script
 
 fn client_config(directory: &Path) -> Result<ClientConfig> {
     Ok(ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(read(directory, "ca.der")?)]),
         identity: None,
         protocols: &[b"h2"],

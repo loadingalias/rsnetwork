@@ -134,6 +134,7 @@ fn later() -> Deadline {
 #[cfg(feature = "os-entropy")]
 fn server_config(protocols: &[&[u8]]) -> ServerConfig {
     ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![certificate(SERVER.0)],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
@@ -152,6 +153,7 @@ fn server_config(protocols: &[&[u8]]) -> ServerConfig {
 #[cfg(feature = "os-entropy")]
 fn client_config(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols,

@@ -75,6 +75,7 @@ fn pools() -> Pools {
 /// An HTTP/3 server endpoint on loopback with the certificate and the key of `identity`.
 fn endpoint(identity: (&[u8], &[u8])) -> Endpoint {
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(identity.0.to_vec())],
             key: PrivateKeyDer::try_from(identity.1.to_vec()).unwrap(),

@@ -71,7 +71,7 @@ pub trait Dialer: Clone {
 /// The configuration of a [`Client`].
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The TLS configuration: the trust roots, the client identity, and the key-exchange profile.
+    /// The TLS configuration sets the trust roots, client identity, key exchange and cipher suites.
     /// List `h3` in its protocols for HTTP/3: QUIC offers them, and TCP offers `h2` and
     /// `http/1.1` as the policy allows.
     pub tls: ClientConfig,

@@ -54,6 +54,7 @@ const ENDPOINT: Endpoint = Endpoint {
 fn client(trust: Trust<'_>, now: u64) -> Connection<Tls<Client>> {
     let budget = budget();
     let config = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust,
         identity: None,
         protocols: &[b"http/1.1"],

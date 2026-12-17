@@ -267,6 +267,7 @@ mod run {
 
     fn client_config(protocol: &[u8], diagnostics: Sinks) -> Result<ClientConfig> {
         Ok(ClientConfig::new(ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&[CertificateDer::from(CA)]),
             identity: None,
             protocols: &[protocol],
@@ -281,6 +282,7 @@ mod run {
     fn server_config(protocol: &[u8]) -> Result<ServerConfig> {
         let (chain, key) = SERVER;
         Ok(ServerConfig::new(ServerOptions {
+            profile: Default::default(),
             identity: Identity {
                 chain: vec![CertificateDer::from(chain.to_vec())],
                 key: PrivateKeyDer::try_from(key.to_vec())?,

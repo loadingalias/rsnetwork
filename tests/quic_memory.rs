@@ -175,6 +175,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
     // charged, to their own budgets.
     let client_config = {
         ClientConfig::new(ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&[certificate(root)]),
             identity: None,
             protocols: &protocols,
@@ -190,6 +191,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
         let mut certificates = vec![certificate(leaf)];
         certificates.extend(chain.iter().map(|der| certificate(der)));
         ServerConfig::new(ServerOptions {
+            profile: Default::default(),
             identity: Identity {
                 chain: certificates,
                 key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
@@ -384,6 +386,7 @@ fn a_stream_limit_of_10_000_allocates_nothing_for_the_streams_that_are_not_in_us
 #[test]
 fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
     let config = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols: &[b"h3"],
@@ -412,6 +415,7 @@ fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
         .len;
     let header = Header::parse(&out[..len], 0).unwrap();
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![certificate(SERVER.0)],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
@@ -502,6 +506,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
     let (client_clock, server_clock) = (Taking::new(&client_budget), Taking::new(&server_budget));
     let sessions = Resumption::Process(NonZeroUsize::new(8).unwrap());
     let client_config = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
         protocols: &[b"h3"],
@@ -513,6 +518,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
     })
     .unwrap();
     let server_config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![certificate(SERVER.0)],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),

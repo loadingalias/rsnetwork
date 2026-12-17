@@ -72,6 +72,7 @@ fn pair(mutual: bool) -> (Stream, Stream) {
 fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
     let roots = [CertificateDer::from(CA.to_vec())];
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: identity(SERVER),
         client_roots: mutual.then_some(&roots[..]),
         protocols: &[b"postgresql"],
@@ -83,6 +84,7 @@ fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&roots),
         identity: mutual.then(|| identity(CLIENT)),
         protocols: &[b"postgresql"],

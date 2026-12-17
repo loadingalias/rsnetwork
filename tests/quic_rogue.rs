@@ -359,6 +359,7 @@ fn give_at(connection: &mut Connection, path: Path, datagram: &[u8], at: Instant
 
 fn server_config(budget: &Budget) -> ServerConfig {
     ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(SERVER.0.to_vec())],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),

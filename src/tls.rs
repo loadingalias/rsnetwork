@@ -13,7 +13,8 @@
 //!   validity of certificates. The default client offers X25519MLKEM768, X25519, then P-256.
 //!   The default server selects X25519MLKEM768 whenever the client offers it.
 //!   [`KeyExchangeProfile`] also permits a strict hybrid profile or an explicit classical profile.
-//!   Each configuration has its own provider.
+//!   [`Profile`] selects the key exchange and cipher suites for TLS and QUIC.
+//!   Each configuration has its own rscrypto-rustls provider.
 //! - **Receive.** A host receives into the region that
 //!   [`host::Io::region`](crate::host::Io::region) lends: the tail of the input
 //!   region, so a record that continues after a receive completes in place. A region that the host
@@ -68,7 +69,7 @@ use rstypes::capacity::{Budget, Credit};
 use rustls::client::{ClientSessionStore, verify_server_name};
 use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{Credentials, Identity as Chain, SelectedCredential, SingleCredential};
-use rustls::crypto::{CryptoProvider, KeyProvider, SecureRandom, TicketProducer, TicketerFactory};
+use rustls::crypto::{CryptoProvider, TicketProducer, TicketerFactory};
 use rustls::enums::ApplicationProtocol;
 use rustls::error::{AlertDescription, CertificateError, InvalidMessage, PeerMisbehaved};
 use rustls::kernel::KernelConnection;
@@ -86,7 +87,7 @@ use sent::Sent;
 
 pub use anchors::{ANCHOR_BYTES_MAX, Anchors, DIRECTORY_ENTRIES_MAX, Source};
 pub use export::{EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX, ExportError, RESERVED_LABEL_PREFIX};
-pub use profile::{ClassicalSelection, KeyExchangeProfile};
+pub use profile::{CipherSuite, ClassicalSelection, KeyExchangeProfile, Profile};
 pub use rscrypto::ChaCha20Rng;
 pub use rustls::pki_types::pem::PemObject;
 pub use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
@@ -146,6 +147,8 @@ pub enum Trust<'a> {
 /// The choices of a TLS client.
 #[derive(Debug)]
 pub struct ClientOptions<'a> {
+    /// The key exchange and cipher suites to offer.
+    pub profile: Profile<'a>,
     /// The anchors that the chain of the server must reach.
     pub trust: Trust<'a>,
     /// The identity of the client, for a server that asks for one (mTLS), or `None`.
@@ -169,6 +172,8 @@ pub struct ClientOptions<'a> {
 /// The choices of a TLS server.
 #[derive(Debug)]
 pub struct ServerOptions<'a> {
+    /// The key exchange and cipher suites to accept.
+    pub profile: Profile<'a>,
     /// The identity of the server.
     pub identity: Identity,
     /// The roots that the chain of each client must reach, or `None` when the server asks for no
@@ -262,36 +267,35 @@ impl Randomness {
         }
     }
 
-    /// The provider whose draws come from this source: the TLS 1.3 suites, the signature checks,
-    /// and the key-exchange groups of `profile`, from rscrypto.
-    fn provider(&self, profile: KeyExchangeProfile) -> CryptoProvider {
-        let (secure_random, key_provider, groups): (
-            &'static dyn SecureRandom,
-            &'static dyn KeyProvider,
-            &'static Groups,
-        ) = match self.entropy {
-            Entropy::Seeded(_) => (&SCOPED, &SCOPED_KEYS, &SCOPED_GROUPS),
-            #[cfg(feature = "os-entropy")]
-            Entropy::System => (
-                rscrypto_rustls::random::SECURE_RANDOM,
-                rscrypto_rustls::sign::KEY_PROVIDER,
-                &SYSTEM_GROUPS,
-            ),
-        };
-        CryptoProvider {
-            tls12_cipher_suites: Cow::Borrowed(&[]),
-            tls13_cipher_suites: Cow::Borrowed(rscrypto_rustls::cipher_suite::ALL_CIPHER_SUITES),
-            // The offer stays fixed even when another crate enables more provider groups.
-            kx_groups: Cow::Borrowed(match profile {
-                KeyExchangeProfile::Default => groups,
+    /// Both entropy sources use the same rscrypto suites. Keep the group list fixed even when
+    /// another crate enables more groups on the provider.
+    fn provider(&self, profile: Profile<'_>) -> Result<CryptoProvider, Error> {
+        let tls13_cipher_suites = profile.suites()?;
+        let select = |groups: &'static Groups| {
+            Cow::Borrowed(match profile.key_exchange {
+                KeyExchangeProfile::Default => groups.as_slice(),
                 KeyExchangeProfile::Strict => &groups[..1],
                 KeyExchangeProfile::Classical => &groups[1..2],
-            }),
-            signature_verification_algorithms: rscrypto_rustls::verify::SUPPORTED_ALGORITHMS,
-            secure_random,
-            key_provider,
-            ticketer_factory: &NoTickets,
-        }
+            })
+        };
+        Ok(match self.entropy {
+            Entropy::Seeded(_) => CryptoProvider {
+                tls12_cipher_suites: Cow::Borrowed(&[]),
+                tls13_cipher_suites,
+                kx_groups: select(&SCOPED_GROUPS),
+                signature_verification_algorithms: rscrypto_rustls::verify::SUPPORTED_ALGORITHMS,
+                secure_random: &SCOPED,
+                key_provider: &SCOPED_KEYS,
+                ticketer_factory: &NoTickets,
+            },
+            #[cfg(feature = "os-entropy")]
+            Entropy::System => CryptoProvider {
+                tls13_cipher_suites,
+                kx_groups: select(&SYSTEM_GROUPS),
+                ticketer_factory: &NoTickets,
+                ..rscrypto_rustls::DEFAULT_PROVIDER
+            },
+        })
     }
 
     /// The stream of the next owner that `label` names, or `None` for the system.
@@ -350,27 +354,20 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
-    /// Makes the configuration with the default key-exchange profile. Refuses with [`Kind::Misuse`] when
-    /// [`Trust::Roots`] has no root, a root or the identity is not valid, or a protocol name is empty or longer than 255 bytes,
-    /// and with [`Kind::Overload`] when `budget` cannot pay for the places of the session store.
+    /// Prepares a TLS and QUIC client. Invalid roots, identity, cipher suites or protocol names give [`Kind::Misuse`].
+    /// Insufficient memory or session budget gives [`Kind::Overload`].
     pub fn new(options: ClientOptions<'_>) -> Result<Self, Error> {
-        Self::with_key_exchange(options, KeyExchangeProfile::Default)
-    }
-
-    /// Makes a client configuration with the selected key-exchange profile for TLS and QUIC.
-    /// The trust roots, certificate checks, and configuration errors follow [`Self::new`].
-    pub fn with_key_exchange(options: ClientOptions<'_>, profile: KeyExchangeProfile) -> Result<Self, Error> {
-        Self::with_crls(options, profile, [])
+        Self::with_crls(options, [])
     }
 
     /// Prepares the trust anchors and the caller's certificate revocation lists once for TLS and QUIC.
     /// A malformed list refuses configuration. With lists present, the verifier checks each issuer in the chain.
     pub fn with_crls(
         options: ClientOptions<'_>,
-        profile: KeyExchangeProfile,
         crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
     ) -> Result<Self, Error> {
         let entropy = Randomness::new(options.entropy);
+        let provider = Arc::new(entropy.provider(options.profile)?);
         let identity = options.identity.is_some();
         // The ClientHello carries each ALPN name with its length.
         let own = options
@@ -390,7 +387,7 @@ impl ClientConfig {
             .with_crls(crls)
             .build()
             .map_err(|_| Error::new(Kind::Misuse, "the TLS verifier refused the revocation lists"))?;
-        let builder = rustls::ClientConfig::builder_with_details(Arc::new(entropy.provider(profile)), options.clock)
+        let builder = rustls::ClientConfig::builder_with_details(provider, options.clock)
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier));
         let mut config = match options.identity {
@@ -416,7 +413,10 @@ impl ClientConfig {
             resumption: options.resumption,
             entropy: Arc::new(entropy),
             report: Report {
-                if_classical: profile.if_classical(ClassicalSelection::PeerSelected),
+                if_classical: options
+                    .profile
+                    .key_exchange
+                    .if_classical(ClassicalSelection::PeerSelected),
                 anchors,
             },
             cost: Cost::client(options.protocols, identity),
@@ -459,25 +459,17 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Makes the configuration with the default key-exchange profile. Refuses with [`Kind::Misuse`] when the identity is
-    /// not valid, its key does not match its certificate, a client root is not valid, or a
-    /// protocol name is empty or longer than 255 bytes, and with [`Kind::Overload`] when `budget`
-    /// cannot pay for the places of the session store.
+    /// Prepares a TLS and QUIC server. Invalid identity, client roots, cipher suites or protocol names give [`Kind::Misuse`].
+    /// Insufficient memory or session budget gives [`Kind::Overload`].
     pub fn new(options: ServerOptions<'_>) -> Result<Self, Error> {
-        Self::with_key_exchange(options, KeyExchangeProfile::Default)
-    }
-
-    /// Makes a server configuration with the selected key-exchange profile for TLS and QUIC.
-    /// The identity, certificate checks, and configuration errors follow [`Self::new`].
-    pub fn with_key_exchange(options: ServerOptions<'_>, profile: KeyExchangeProfile) -> Result<Self, Error> {
         let entropy = Randomness::new(options.entropy);
+        let provider = Arc::new(entropy.provider(options.profile)?);
         let hints = Own::new(options.client_roots.unwrap_or_default());
         let own = Own::new(&options.identity.chain).plus(hints);
         let session_storage: Arc<dyn StoresServerSessions> = match options.resumption {
             Resumption::Off => Arc::new(NoServerSessionStorage {}),
             Resumption::Process(sessions) => Arc::new(ServerStore::new(options.budget, sessions.get())?),
         };
-        let provider = Arc::new(entropy.provider(profile));
         let identity = Arc::new(Rotation(RwLock::new(credential(
             options.identity,
             &provider,
@@ -498,6 +490,9 @@ impl ServerConfig {
         // The order of the server decides: X25519MLKEM768 whenever the client offers it, with a
         // HelloRetryRequest when the client sent no key share for it.
         config.kx_selector = &PreferServerOrder;
+        if options.profile.cipher_suites.is_some() {
+            config.cipher_suite_selector = &PreferServerOrder;
+        }
         config.alpn_protocols = protocols(options.protocols)?;
         config.enable_secret_extraction = true;
         let diagnostics = diagnostics(options.diagnostics, Side::Server, &mut config.key_log)?;
@@ -511,7 +506,10 @@ impl ServerConfig {
             resumption: options.resumption,
             entropy: Arc::new(entropy),
             report: Report {
-                if_classical: profile.if_classical(ClassicalSelection::NoHybridOffer),
+                if_classical: options
+                    .profile
+                    .key_exchange
+                    .if_classical(ClassicalSelection::NoHybridOffer),
                 anchors: None,
             },
             cost: Cost::server(options.client_roots),
@@ -695,6 +693,8 @@ pub enum Handshake {
 /// post-quantum `group` does not make the authentication post-quantum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Negotiated<'a> {
+    /// The cipher suite that both ends selected for this connection.
+    pub cipher_suite: CipherSuite,
     /// The key-exchange group.
     pub group: Group,
     /// Why this connection used a classical group. A hybrid exchange gives `None`.
@@ -1203,6 +1203,7 @@ impl Protocol {
 
 /// What the handshake negotiated. The connection keeps it after rustls gives its keys.
 pub(crate) struct Facts {
+    cipher_suite: CipherSuite,
     group: Group,
     classical_selection: Option<ClassicalSelection>,
     protocol: Option<Protocol>,
@@ -1222,6 +1223,7 @@ impl Facts {
     /// The evidence of the facts.
     pub(crate) fn negotiated(&self) -> Negotiated<'_> {
         Negotiated {
+            cipher_suite: self.cipher_suite,
             group: self.group,
             classical_selection: self.classical_selection,
             protocol: self.protocol.as_ref().map(Protocol::name),
@@ -1257,7 +1259,11 @@ impl Facts {
             }
             _ => None,
         };
-        let (Some(group), Some(kind)) = (common.negotiated_key_exchange_group(), common.handshake_kind()) else {
+        let (Some(suite), Some(group), Some(kind)) = (
+            common.negotiated_cipher_suite(),
+            common.negotiated_key_exchange_group(),
+            common.handshake_kind(),
+        ) else {
             return Ok(None);
         };
         let protocol = match common.alpn_protocol() {
@@ -1280,6 +1286,7 @@ impl Facts {
             }
         };
         Ok(Some(Self {
+            cipher_suite: CipherSuite(suite.suite()),
             group,
             classical_selection,
             protocol,

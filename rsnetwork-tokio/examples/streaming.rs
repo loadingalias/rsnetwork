@@ -370,6 +370,7 @@ fn serve(listener: TcpListener, signals: &Arc<Signals>) -> Result<Server> {
     let (chain, key) = SERVER;
     let budget = budget()?;
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec())?,
@@ -484,6 +485,7 @@ async fn write_until_refused(
 async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http1> {
     let budget = budget()?;
     let config = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[b"http/1.1"],

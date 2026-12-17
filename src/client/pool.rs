@@ -13,8 +13,8 @@
 //! 4. The host calls [`expire`](Pool::expire) at the [`deadline`](Pool::deadline) of the pool, and
 //!    closes each connection that it gives.
 //!
-//! One pool belongs to one TLS configuration: its trust roots, its client identity, and its
-//! key-exchange profile. When one of them changes, [`retire`](Pool::retire) ends the use of each
+//! One pool shares one TLS configuration with the same trust roots, client identity, key exchange
+//! and cipher suites. When one of them changes, [`retire`](Pool::retire) ends the use of each
 //! connection that the pool holds. The key of a request has no part for them.
 //!
 //! ```
@@ -531,8 +531,8 @@ impl<C> Pool<C> {
         self.slots[id.slot as usize].take().map(|entry| entry.connection)
     }
 
-    /// Ends the use of each connection in the pool: call it when the trust roots, the client
-    /// identity, or the key-exchange profile of the client change. No connection from before
+    /// Call this when the trust roots, client identity, key exchange or cipher suites change.
+    /// It ends the use of each connection in the pool. No connection from before
     /// takes a new exchange. Call [`expire`](Self::expire) after it: it gives each one with no
     /// exchange at once. [`release`](Self::release) gives each other one at the end of its last
     /// exchange, and `expire` gives the rest at `drain`, for a close that cuts their exchanges.

@@ -20,11 +20,13 @@ use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCo
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     Authentication, ClassicalSelection, ClientConfig, ClientOptions, Entropy, ExportError, Group, Handshake, Identity,
-    KeyExchangeProfile, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions, Trust,
+    KeyExchangeProfile, PrivateKeyDer, Profile, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions, Trust,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
+#[path = "fixtures/suites.rs"]
+mod suites;
 use fixtures::budget;
 use fixtures::{At, certificate};
 
@@ -65,55 +67,51 @@ const SERVER_PORT: u16 = 443;
 const CLIENT_PORT: u16 = 4301;
 
 fn client_config(root: &[u8], resumption: Resumption) -> ClientConfig {
-    client_profile(root, resumption, KeyExchangeProfile::Default)
+    client_profile(root, resumption, Profile::default())
 }
 
-fn client_profile(root: &[u8], resumption: Resumption, profile: KeyExchangeProfile) -> ClientConfig {
-    ClientConfig::with_key_exchange(
-        ClientOptions {
-            trust: Trust::Roots(&[certificate(root)]),
-            identity: None,
-            protocols: &[ALPN],
-            resumption,
-            budget: &budget(),
-            clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
-        },
+fn client_profile(root: &[u8], resumption: Resumption, profile: Profile<'_>) -> ClientConfig {
+    ClientConfig::new(ClientOptions {
         profile,
-    )
+        trust: Trust::Roots(&[certificate(root)]),
+        identity: None,
+        protocols: &[ALPN],
+        resumption,
+        budget: &budget(),
+        clock: Arc::new(At(VALID)),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
     .unwrap()
 }
 
 /// A server with the leaf `(leaf, key)`, and `chain` after it.
 fn server_config(leaf: (&[u8], &[u8]), chain: &[&[u8]], resumption: Resumption) -> ServerConfig {
-    server_profile(leaf, chain, resumption, KeyExchangeProfile::Default)
+    server_profile(leaf, chain, resumption, Profile::default())
 }
 
 fn server_profile(
     (leaf, key): (&[u8], &[u8]),
     chain: &[&[u8]],
     resumption: Resumption,
-    profile: KeyExchangeProfile,
+    profile: Profile<'_>,
 ) -> ServerConfig {
     let mut certificates = vec![certificate(leaf)];
     certificates.extend(chain.iter().map(|der| certificate(der)));
-    ServerConfig::with_key_exchange(
-        ServerOptions {
-            identity: Identity {
-                chain: certificates,
-                key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-            },
-            client_roots: None,
-            protocols: &[ALPN],
-            resumption,
-            budget: &budget(),
-            clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
-        },
+    ServerConfig::new(ServerOptions {
         profile,
-    )
+        identity: Identity {
+            chain: certificates,
+            key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
+        },
+        client_roots: None,
+        protocols: &[ALPN],
+        resumption,
+        budget: &budget(),
+        clock: Arc::new(At(VALID)),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
     .unwrap()
 }
 
@@ -284,13 +282,46 @@ fn terminal(progress: Progress) -> Option<Result<(), Error>> {
 }
 
 #[test]
+fn quic_negotiates_only_a_shared_cipher_suite_in_policy_order() {
+    for (client, server, expected) in suites::cases() {
+        let mut pair = Pair::new(
+            &client_profile(CA, Resumption::Off, client),
+            server_profile(SERVER, &[], Resumption::Off, server),
+            (Limits::DEFAULT, Limits::DEFAULT),
+        );
+        pair.run(at(0), Order::Sent);
+        if expected.is_none() {
+            assert_eq!(
+                terminal(pair.client_outcome(at(0))).unwrap().unwrap_err().kind(),
+                Kind::Unsupported
+            );
+            assert_eq!(
+                terminal(pair.server().drive(at(0)).1.progress)
+                    .unwrap()
+                    .unwrap_err()
+                    .kind(),
+                Kind::Unsupported
+            );
+        } else {
+            assert!(pair.client.is_confirmed() && pair.server().is_confirmed());
+        }
+        assert_eq!(pair.client.negotiated().map(|facts| facts.cipher_suite), expected);
+        assert_eq!(pair.server().negotiated().map(|facts| facts.cipher_suite), expected);
+    }
+}
+
+#[test]
 fn quic_reports_the_classical_choice_and_rejects_peers_outside_the_strict_profile() {
     use ClassicalSelection::{ExplicitProfile, NoHybridOffer, PeerSelected};
     use KeyExchangeProfile::{Classical, Default, Strict};
+    let profile = |key_exchange| Profile {
+        key_exchange,
+        ..Profile::default()
+    };
     let make = |client, server| {
         Pair::new(
-            &client_profile(CA, Resumption::Off, client),
-            server_profile(SERVER, &[], Resumption::Off, server),
+            &client_profile(CA, Resumption::Off, profile(client)),
+            server_profile(SERVER, &[], Resumption::Off, profile(server)),
             (Limits::DEFAULT, Limits::DEFAULT),
         )
     };

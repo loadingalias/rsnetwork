@@ -229,8 +229,7 @@ impl Stream {
         self.pump(now).map(drop)
     }
 
-    /// What the TLS handshake negotiated, or `None` before it completed: the group, the ALPN
-    /// name, the kind of handshake, and the authentication of the peer.
+    /// The [`Negotiated`] facts, including the cipher suite, or `None` before the handshake completes.
     pub fn negotiated(&self) -> Option<Negotiated<'_>> {
         self.connection.engine().negotiated()
     }

@@ -193,6 +193,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
     let root = ChaCha20Rng::from_seed([7; ChaCha20Rng::SEED_SIZE]);
     let roots = [CertificateDer::from(CA.to_vec())];
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(SERVER.0.to_vec())],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
@@ -207,6 +208,7 @@ fn configs() -> (ClientConfig, ServerConfig) {
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&roots),
         identity: None,
         protocols: &[b"postgresql"],

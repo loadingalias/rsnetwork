@@ -154,6 +154,7 @@ impl Profile {
 fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     let (client_budget, server_budget) = (budget(CLIENT_END, 1 << 24), budget(SERVER_END, 1 << 24));
     let client = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[certificate(profile.server.1)]),
         identity: profile.client_chain.clone().map(|chain| identity(CLIENT, chain)),
         protocols: &[b"h2", b"http/1.1"],
@@ -166,6 +167,7 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     .unwrap();
     let client_roots = profile.client_chain.as_ref().map(|_| [certificate(CA)]);
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: identity(profile.server.0, profile.server_chain.clone()),
         client_roots: client_roots.as_ref().map(|roots| &roots[..]),
         protocols: &[b"http/1.1"],

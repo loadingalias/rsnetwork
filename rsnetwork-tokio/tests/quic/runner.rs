@@ -262,6 +262,7 @@ mod run {
         let chain =
             CertificateDer::pem_file_iter(certs.join("cert.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
         let config = ServerConfig::new(ServerOptions {
+            profile: Default::default(),
             identity: Identity {
                 chain,
                 key: PrivateKeyDer::from_pem_file(certs.join("priv.key"))?,
@@ -394,6 +395,7 @@ mod run {
         let roots =
             CertificateDer::pem_file_iter(certs.join("ca.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
         let config = ClientConfig::new(ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&roots),
             identity: None,
             protocols: &[ALPN],

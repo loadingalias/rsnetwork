@@ -55,6 +55,7 @@ pub(crate) fn pools() -> Pools {
 pub(crate) fn server_config() -> ServerConfig {
     let (chain, key) = SERVER;
     ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
@@ -77,6 +78,7 @@ pub(crate) fn client_config() -> ClientConfig {
 
 fn client_with(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
         identity: None,
         protocols,

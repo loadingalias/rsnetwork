@@ -70,6 +70,7 @@ pub(crate) fn configs() -> (ClientConfig, ServerConfig) {
 
 pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerConfig) {
     let client = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[ALPN],
@@ -81,6 +82,7 @@ pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerCon
     })
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: [leaf.0]
                 .iter()

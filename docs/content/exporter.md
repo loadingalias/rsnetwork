@@ -84,9 +84,8 @@ the QUIC connection. A QUIC connection has no half-close: after its close, of ei
 refuses with `Closed`. An HTTP/3 engine takes the QUIC connection in each call, so derive on that
 connection.
 
-A proof binds to the connection, and `negotiated()` tells what that connection is: its
-key-exchange group, and the certificate and key algorithm of its peer. On a TLS stream of a
-binding, `handshake()` gives the same report. See [negotiated facts](tls.md#negotiated-facts).
+A proof binds to the connection. Use `negotiated()` to check its [cipher suite, key exchange and peer authentication](tls.md#negotiated-facts).
+On a TLS stream of a binding, `handshake()` gives the same report.
 
 | Input | Rule |
 | --- | --- |

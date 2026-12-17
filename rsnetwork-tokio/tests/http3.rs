@@ -66,6 +66,7 @@ fn pools() -> Pools {
 /// An HTTP/3 server endpoint on loopback.
 fn endpoint() -> Endpoint {
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(SERVER.0.to_vec())],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),

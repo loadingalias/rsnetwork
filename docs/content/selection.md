@@ -141,8 +141,8 @@ The selector keeps its learned state for each `Origin`, and shares none between 
 | `versions` | The versions that the request can use. `Versions::ALL` allows each one. `Versions::only(Version::Http3)` requires one. `Versions::ALL.without(Version::Http2)` forbids one |
 | `need` | The least key exchange that the request takes from a pooled connection, as in the [pool](pool.md#what-a-connection-must-have) |
 
-The trust roots, the client identity, and the key-exchange profile belong to the TLS
-configuration. So one selector and one pool belong to one configuration.
+The TLS configuration sets the trust roots, client identity, key exchange and [cipher suites](tls.md#choose-cipher-suites).
+Use one selector and one pool per configuration.
 
 ## The services
 

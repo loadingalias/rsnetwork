@@ -65,6 +65,7 @@ type Proof = [u8; 32];
 fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
     let roots = [CertificateDer::from(CA.to_vec())];
     let client = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&roots),
         identity: None,
         protocols: &[b"example"],
@@ -77,6 +78,7 @@ fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
     .unwrap();
     let (chain, key) = SERVER;
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),

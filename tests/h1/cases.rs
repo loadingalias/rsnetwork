@@ -145,6 +145,7 @@ pub(crate) fn budget() -> Budget {
 
 pub(crate) fn server_config(directory: &Path, protocols: &[&[u8]]) -> Result<ServerConfig> {
     Ok(ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(std::fs::read(directory.join("server.der"))?)],
             key: PrivateKeyDer::try_from(std::fs::read(directory.join("server.key.der"))?)?,
@@ -161,6 +162,7 @@ pub(crate) fn server_config(directory: &Path, protocols: &[&[u8]]) -> Result<Ser
 
 fn client_config(root: &Path) -> Result<ClientConfig> {
     Ok(ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(std::fs::read(root)?)]),
         identity: None,
         protocols: &[b"http/1.1"],

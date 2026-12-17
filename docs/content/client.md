@@ -208,8 +208,8 @@ response never carries a request.
 
 - The ClientHello is ready when you make the client. The handshake runs in the calls of the first
   exchange, under its deadline.
-- `negotiated()` gives the group, the ALPN name, the kind of handshake, and the certificate and key
-  algorithm of the server, after the handshake completed: see [negotiated facts](tls.md#negotiated-facts).
+- After the handshake, `negotiated()` gives the [negotiated facts](tls.md#negotiated-facts).
+  Read the cipher suite, key exchange and server authentication separately.
 - `export(label, context, &mut output)` derives keying material from the regular exporter of the
   connection: see [bind a proof to a TLS connection](exporter.md).
 - A body that the close delimits is complete only after the `close_notify` of the server. When the

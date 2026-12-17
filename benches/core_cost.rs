@@ -257,6 +257,7 @@ fn ends(transport: Transport) -> Result<(client::Http2, Http)> {
         Transport::Tls => {
             let root = ChaCha20Rng::from_seed([7; ChaCha20Rng::SEED_SIZE]);
             let client = ClientConfig::new(ClientOptions {
+                profile: Default::default(),
                 trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
                 identity: None,
                 protocols: &[b"h2"],
@@ -267,6 +268,7 @@ fn ends(transport: Transport) -> Result<(client::Http2, Http)> {
                 diagnostics: Default::default(),
             })?;
             let server = ServerConfig::new(ServerOptions {
+                profile: Default::default(),
                 identity: Identity {
                     chain: vec![CertificateDer::from(SERVER.0.to_vec())],
                     key: PrivateKeyDer::try_from(SERVER.1.to_vec())?,

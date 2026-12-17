@@ -40,22 +40,23 @@ pub(crate) fn server_config() -> ServerConfig {
 
 pub(crate) fn server_profile(profile: tls::KeyExchangeProfile) -> ServerConfig {
     let (chain, key) = SERVER;
-    ServerConfig::with_key_exchange(
-        ServerOptions {
-            identity: Identity {
-                chain: vec![CertificateDer::from(chain.to_vec())],
-                key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-            },
-            client_roots: None,
-            protocols: &[b"h2", b"http/1.1"],
-            resumption: Resumption::Off,
-            budget: &budget(),
-            clock: Arc::new(At),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+    ServerConfig::new(ServerOptions {
+        profile: tls::Profile {
+            key_exchange: profile,
+            ..Default::default()
         },
-        profile,
-    )
+        identity: Identity {
+            chain: vec![CertificateDer::from(chain.to_vec())],
+            key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
+        },
+        client_roots: None,
+        protocols: &[b"h2", b"http/1.1"],
+        resumption: Resumption::Off,
+        budget: &budget(),
+        clock: Arc::new(At),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
     .unwrap()
 }
 
@@ -65,19 +66,20 @@ pub(crate) fn client_config() -> ClientConfig {
 }
 
 pub(crate) fn client_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ClientConfig {
-    ClientConfig::with_key_exchange(
-        ClientOptions {
-            trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
-            identity: None,
-            protocols,
-            resumption: Resumption::Off,
-            budget: &budget(),
-            clock: Arc::new(At),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+    ClientConfig::new(ClientOptions {
+        profile: tls::Profile {
+            key_exchange: profile,
+            ..Default::default()
         },
-        profile,
-    )
+        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
+        identity: None,
+        protocols,
+        resumption: Resumption::Off,
+        budget: &budget(),
+        clock: Arc::new(At),
+        entropy: Entropy::System,
+        diagnostics: Default::default(),
+    })
     .unwrap()
 }
 

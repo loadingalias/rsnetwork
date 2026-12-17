@@ -17,19 +17,20 @@ This adds one round trip on the same connection, even when the session resumes.
 
 ## Require hybrid key exchange
 
-`ClientConfig::new` and `ServerConfig::new` use `Default`. Pass the profile when you create a configuration for another policy.
-Keep the same trust roots, identity, and certificate clock that you use for the endpoint.
+Set `profile.key_exchange` before you create the configuration.
+This preserves the [cipher suites](tls.md#choose-cipher-suites), trust roots, identity and certificate clock of the endpoint.
 
 ```rust
 use rsnetwork::drive::Error;
 use rsnetwork::tls::{ClientConfig, ClientOptions, KeyExchangeProfile};
 
-fn strict_client(options: ClientOptions<'_>) -> Result<ClientConfig, Error> {
-    ClientConfig::with_key_exchange(options, KeyExchangeProfile::Strict)
+fn strict_client(mut options: ClientOptions<'_>) -> Result<ClientConfig, Error> {
+    options.profile.key_exchange = KeyExchangeProfile::Strict;
+    ClientConfig::new(options)
 }
 ```
 
-For a server, use `ServerConfig::with_key_exchange(options, KeyExchangeProfile::Strict)`.
+For a server, set the same field on `ServerOptions` and call `ServerConfig::new(options)`.
 Give the configuration to the TLS stream, HTTP client or server, or QUIC connection.
 If the peers have no common group, the handshake fails with `Kind::Unsupported`. Keep the required profile and configure a common group on the peer.
 

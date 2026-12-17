@@ -121,6 +121,7 @@ mod probe {
     async fn server(address: SocketAddr, tls: &Path) -> Result<()> {
         let budget = budget()?;
         let config = ServerConfig::new(ServerOptions {
+            profile: Default::default(),
             identity: Identity {
                 chain: vec![CertificateDer::from(std::fs::read(tls.join("server.der"))?)],
                 key: PrivateKeyDer::try_from(std::fs::read(tls.join("server.key.der"))?)?,
@@ -183,6 +184,7 @@ mod probe {
     async fn client(server: SocketAddr, tls: &Path, bytes: u64) -> Result<()> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&[CertificateDer::from(std::fs::read(tls.join("ca.der"))?)]),
             identity: None,
             protocols: &[ALPN],

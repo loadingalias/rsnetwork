@@ -265,6 +265,7 @@ pub(crate) fn configs_with(
 ) -> (ClientConfig, ServerConfig) {
     let entropy = |label: &[u8; 8]| seed.map_or(Entropy::System, |seed| Entropy::Seeded(root(seed).child(label, 0)));
     let client = ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
         identity: None,
         protocols: &[protocol],
@@ -276,6 +277,7 @@ pub(crate) fn configs_with(
     })
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(SERVER.0.to_vec())],
             key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),

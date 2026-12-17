@@ -436,6 +436,7 @@ fn listener() -> Result<quic::Endpoint> {
 /// A client configuration that trusts only `root`.
 fn client_config(root: &[u8]) -> Result<ClientConfig> {
     Ok(ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[ALPN],
@@ -450,6 +451,7 @@ fn client_config(root: &[u8]) -> Result<ClientConfig> {
 fn server_config() -> Result<ServerConfig> {
     let (chain, key) = SERVER;
     Ok(ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec())?,

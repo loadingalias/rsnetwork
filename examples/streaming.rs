@@ -230,6 +230,7 @@ impl Host {
     fn connect(&self, root: &[u8]) -> Result<Client> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
+            profile: Default::default(),
             trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
             identity: None,
             protocols: &[b"http/1.1"],
@@ -790,6 +791,7 @@ fn queued(call: core::result::Result<(), Error>) -> core::result::Result<Option<
 fn server_config() -> Result<ServerConfig> {
     let (chain, key) = SERVER;
     Ok(ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec())?,

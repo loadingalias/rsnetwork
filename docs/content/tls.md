@@ -12,8 +12,7 @@ release of rustls, until rustls 0.24.0 is released.
 
 ## Prerequisites
 
-- The `tls` feature. It is on by default. A protocol-only build sets `default-features = false`:
-  it then has no TLS and no dependency other than `rstypes`.
+- The `tls` feature. It is on by default. A protocol-only build with `default-features = false` uses only `rstypes` and `rscrypto`.
 - For a server: its certificate chain, end-entity certificate first, and the private key of that
   certificate.
 - For a client: the anchors that it trusts. Read the anchors of the operating system with
@@ -37,7 +36,7 @@ fn identity(chain_pem: &[u8], key_pem: &[u8]) -> Result<(Vec<CertificateDer<'sta
 
 `CertificateDer::pem_file_iter` and `PrivateKeyDer::from_pem_file` read a file.
 
-To check certificate revocation, use `ClientConfig::with_crls(options, profile, crls)`.
+To check certificate revocation, use `ClientConfig::with_crls(options, crls)`.
 Supply the trust anchors in `options` and the signed DER lists from their issuers in `crls`.
 The client prepares the lists once. TLS and QUIC connections that share the configuration use the same verifier.
 A malformed list refuses configuration. A revoked certificate stops the handshake with a trust error.
@@ -59,6 +58,7 @@ use rsnetwork::tls::{Anchors, ClientConfig, ClientOptions, DefaultTimeProvider, 
 fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
     let anchors = Anchors::system()?;
     ClientConfig::new(ClientOptions {
+        profile: Default::default(),
         trust: Trust::System(&anchors),
         identity: None,
         protocols: &[b"h2", b"http/1.1"],
@@ -125,6 +125,7 @@ and rustls 0.24 has no default provider of the process.
 
 | `ClientOptions` field | Meaning |
 | --- | --- |
+| `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to offer |
 | `trust` | `Trust::System(&anchors)`: the anchors of the system. `Trust::Roots(&roots)`: only these roots, at least one |
 | `identity` | The certificate chain and key of the client, for a server that asks for one (mTLS), or `None` |
 | `protocols` | The ALPN names to offer, the most preferred first. Empty offers none |
@@ -136,6 +137,7 @@ and rustls 0.24 has no default provider of the process.
 
 | `ServerOptions` field | Meaning |
 | --- | --- |
+| `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to accept |
 | `identity` | The certificate chain and key of the server |
 | `client_roots` | `None`: the server asks for no client certificate. `Some(roots)`: each client must show a chain to one of these roots (mTLS) |
 | `protocols` | The ALPN names that the server accepts, the most preferred first |
@@ -151,10 +153,39 @@ certificate, or an ALPN name that is empty or longer than 255 bytes. With
 `Resumption::Process(n)`, they charge the `n` places of the session store to `budget` first, and
 refuse with `Kind::Overload` when it cannot pay.
 
-`ClientConfig::new` and `ServerConfig::new` prefer X25519MLKEM768, then X25519, then P-256.
-The client sends a P-256 share only on request. Use `with_key_exchange` to [require hybrid or X25519 alone](pq-profiles.md).
+`Profile::default()` prefers X25519MLKEM768, then X25519, then P-256.
+The client sends a P-256 share only on request. Set `profile.key_exchange` to [require hybrid or X25519 alone](pq-profiles.md).
+TLS 1.2 and 0-RTT are off.
 
-The TLS 1.3 cipher suites are AES-256-GCM, AES-128-GCM, and ChaCha20-Poly1305. TLS 1.2 and 0-RTT are off.
+## Choose cipher suites
+
+TLS over TCP and QUIC use the same `Profile`. With `cipher_suites: None`, the client offers all three
+suites in the order of the `rscrypto-rustls` provider. The default server selects the first shared suite in client order.
+
+| Default order | `CipherSuite` constant | Negotiated name |
+| --- | --- | --- |
+| 1 | `AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` |
+| 2 | `AES_128_GCM_SHA256` | `TLS_AES_128_GCM_SHA256` |
+| 3 | `CHACHA20_POLY1305_SHA256` | `TLS_CHACHA20_POLY1305_SHA256` |
+
+Supply a list to allow only those suites. Put the preferred suite first.
+An explicit server list takes priority over client order, even if the list contains all three suites.
+This client requires AES-128-GCM and keeps the caller's key exchange.
+
+```rust
+use rsnetwork::drive::Error;
+use rsnetwork::tls::{CipherSuite, ClientConfig, ClientOptions};
+
+fn aes128_client(mut options: ClientOptions<'_>) -> Result<ClientConfig, Error> {
+    options.profile.cipher_suites = Some(&[CipherSuite::AES_128_GCM_SHA256]);
+    ClientConfig::new(options)
+}
+```
+
+An empty list or a repeated suite gives `Kind::Misuse` when you create the configuration.
+If the two lists have no common suite, the handshake fails with `Kind::Unsupported`.
+Configure a common suite on the peers. Check [`Negotiated::cipher_suite`](#negotiated-facts) after the handshake.
+When you change the list, [retire connections that use the old configuration](pool.md#change-the-trust-roots-the-client-identity-or-the-profile).
 
 ## Run an engine over TLS
 
@@ -196,6 +227,7 @@ fn serve(
 
     // One configuration for each connection of the server.
     let config = ServerConfig::new(ServerOptions {
+        profile: Default::default(),
         identity: Identity { chain, key },
         client_roots: None,
         protocols: &[b"http/1.1"],
@@ -350,6 +382,7 @@ pool has each slot back, and the budget has each other byte back.
 
 | Field | Value |
 | --- | --- |
+| `cipher_suite` | The [selected suite](#choose-cipher-suites). Its `Display` implementation gives the negotiated name. |
 | `group` | `Group::X25519_MLKEM768`, `Group::X25519`, or `Group::SECP256R1` (P-256) |
 | `classical_selection` | [Why this end negotiated a classical group](pq-profiles.md#read-the-result), or `None` for hybrid key exchange |
 | `protocol` | The ALPN name that the server selected, or `None` |
