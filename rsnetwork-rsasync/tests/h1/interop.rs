@@ -45,7 +45,7 @@ mod linux {
     use rsnetwork::message::{RequestHead, ResponseHead};
     use rsnetwork::server::{self, Response};
     use rsnetwork::time::{ClockDomain, Deadline};
-    use rsnetwork::tls::RECORD_BYTES_MAX;
+    use rsnetwork::tls::{RECORD_BYTES_MAX, ServerConfig};
     use rsnetwork::value::Field;
     use rsnetwork_rsasync::local::{Accept, Placement};
     use rsnetwork_rsasync::{Clock, Tcp};
@@ -62,10 +62,27 @@ mod linux {
         };
         // Each worker has buffers that each hold a whole TLS record.
         let buffers = ReceiveBuffers::new(NonZeroU32::new(64).expect("not zero"), Layout::array::<u8>(17 * 1024)?);
-        let builder = Runtime::builder().receive_buffers(Some(buffers));
+        let mut builder = Runtime::builder().receive_buffers(Some(buffers));
         let workers = match std::env::var("WORKERS") {
             Ok(workers) => workers.parse()?,
             Err(_) => WORKERS,
+        };
+        let protocols: &[&[u8]] = if role == "server" && std::env::var("ALPN").as_deref() == Ok("h2") {
+            // The listener, each connection and each handler need a task. A full worker
+            // refuses the next connection before TLS. Movable workers share one pool.
+            const STREAMS: usize = cases::server_limits().h2.settings.max_concurrent_streams as usize;
+            const TASKS: usize = 1 + cases::CONNECTIONS.get() * (1 + STREAMS);
+            if workers == 0 {
+                return Err("the HTTP/2 server needs a worker".into());
+            }
+            builder = builder.task_slots(match mode.as_str() {
+                "movable" => u32::try_from(TASKS)?.div_ceil(workers),
+                "acceptor" => u32::try_from(TASKS + 1)?, // The first worker also runs the acceptor.
+                _ => u32::try_from(TASKS)?,
+            });
+            &[b"h2"]
+        } else {
+            &[b"http/1.1"]
         };
         let runtime = match mode.as_str() {
             "local" | "acceptor" => builder.local_workers(workers),
@@ -74,7 +91,10 @@ mod linux {
         }
         .build()?;
         match (role.as_str(), mode.as_str(), rest) {
-            ("server", mode, [address, directory]) => serve(&runtime, mode, address.parse()?, Path::new(directory)),
+            ("server", mode, [address, directory]) => {
+                let config = cases::server_config(Path::new(directory), protocols)?;
+                serve(&runtime, mode, address.parse()?, config)
+            }
             ("client", "local" | "acceptor", rest) => {
                 let rest = rest.to_vec();
                 runtime
@@ -114,13 +134,8 @@ mod linux {
         )
     }
 
-    fn serve(runtime: &Runtime, mode: &str, address: SocketAddr, directory: &Path) -> Result<()> {
-        let protocols: &[&[u8]] = if std::env::var("ALPN").as_deref() == Ok("h2") {
-            &[b"h2"]
-        } else {
-            &[b"http/1.1"]
-        };
-        let config = Arc::new(cases::server_config(directory, protocols)?);
+    fn serve(runtime: &Runtime, mode: &str, address: SocketAddr, config: ServerConfig) -> Result<()> {
+        let config = Arc::new(config);
         let make = move || {
             server::Http::tls(
                 &config,
