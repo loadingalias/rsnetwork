@@ -854,7 +854,7 @@ impl Http {
             .filter(|_| !matches!(status.code(), 204 | 304))
             .map(|length| line(b"content-length", h1::digits(length, 10, &mut length_digits)));
         let mut value = [0; 40];
-        let alt_svc = AltSvc::field(self.advertised, fields, &mut value).map(|field| line(field.name, field.value));
+        let alt_svc = AltSvc::field(&self.advertised, fields, &mut value).map(|field| line(field.name, field.value));
         let lines = core::iter::once(status_line)
             .chain(alt_svc)
             .chain(message::lines(fields))

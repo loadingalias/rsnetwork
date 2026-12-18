@@ -1,8 +1,8 @@
 # Run the engines on rsasync
 
-The package `rsnetwork-rsasync` runs the HTTP/1.1 and HTTP/2 clients, the server of both
-versions, and the TLS stream of rsnetwork on an rsasync runtime, in both of its modes. Its servers
-also mount an `http`-typed handler or a Tower service.
+Use `rsnetwork-rsasync` for HTTP/1.1, HTTP/2, HTTP/3, QUIC and TLS in either mode of an rsasync runtime.
+[Serve all three HTTP versions](#serve-all-three-http-versions) with one handler, or keep a TCP server with `Server::serve`.
+Both modes support an `http` handler or a Tower service.
 
 - **Local workers** (thread-per-core): each connection lives on the worker that accepted or
   connected it, for its whole life. Its calls and its handler futures stay on that worker, so a
@@ -140,6 +140,48 @@ task.
 The tests of `rsnetwork-rsasync/tests/send.rs` and `mount.rs` serve requests on two movable
 workers in this way.
 
+## Serve all three HTTP versions
+
+Use `serve_all` on Linux x86_64 or aarch64, or on macOS aarch64. It binds TCP and UDP on the same port.
+Use TLS with `h2` and `http/1.1` on TCP. Offer `h3` on QUIC.
+Give UDP separate [receive pools](quic.md#prerequisites) with 64 KiB slots.
+
+1. Keep the TCP factory, TCP pools and connection limit of `serve`.
+2. Make a [UDP listener](http3.md#serve-http3-on-rsasync) with `server::Http3Listener::new(settings, udp_pools, make_endpoint)`.
+3. Insert the listener before the handler. Change the handler input to `server::AnyExchange<S>`.
+   Use the TCP stream type of your mode for `S`. The exchange has the same request and response calls.
+4. Await the start and keep the returned server. Use `server.local_addr()` to get the port.
+
+| Mode | Start call |
+| --- | --- |
+| Local | `local::Server::serve_all(&mut handle, address, accept, pools, make, udp, handler).await?` |
+| Movable | `movable::Server::serve_all(listener, connections_max, pools, make, udp, handler).await?` |
+
+Local workers share endpoint keys. Each has a UDP socket and keeps the connections that it accepts.
+On Linux, the kernel distributes datagrams. On macOS, the last socket to bind receives them.
+Use `server.forwards(worker)` to read the forwarding and drop counts.
+The movable pool uses one UDP socket and worker number zero for its endpoint.
+
+The connection limit applies separately to TCP and QUIC, per local worker or across the movable pool.
+For each UDP socket, add one driver and one accept task to the [task table](#size-the-server-task-table).
+Allow one task per active QUIC connection and one per concurrent request.
+If a handler cannot get a task, its connection runs it before taking another request.
+
+A bind failure returns an error. Check that both ports are free. For `Kind::Overload`, check the pools, budget and task slots.
+Call `server.close(Clock.deadline(grace)).await` to stop both listeners and drain their connections.
+At the deadline the server cancels unfinished handlers. The report counts both transports.
+The call also joins the QUIC drivers after the [closing period](quic.md#run-quic-on-rsasync).
+
+For a client, follow [send HTTP/3 requests on rsasync](http3.md#send-http3-requests-on-rsasync).
+To check both modes on loopback, run the following command from the workspace root.
+
+```sh
+cargo xtask test -p rsnetwork-rsasync -E 'binary(=http3)'
+```
+
+The cases check all three versions on one port, streaming, trailers, resets, delivery and shutdown.
+The Linux cases require io_uring. The macOS aarch64 cases use kqueue.
+
 ## HTTP/2: streams in tasks of their own
 
 A server of the core that takes HTTP/2 serves it on this binding with no other call: over TLS when
@@ -234,7 +276,13 @@ Include any other tasks that share the worker or pool. The runtime also needs bu
 
 ## Mount an HTTP-typed handler or a Tower service
 
-Each server has the same two mounts, with the task and close rules of its `serve`:
+For [all three versions](#serve-all-three-http-versions), give `serve_all` one of these handlers.
+
+- With `http`, use `move |exchange| exchange.mount(&adapter, &handler)`. The body is `server::AnyIncoming<S>`.
+- With `tower`, use `move |exchange| exchange.mount_tower(&adapter, &service, server::TowerReader::from_body)`.
+  The service receives the native body. See [Tower on HTTP/3](tower.md#mount-on-http3).
+
+For TCP alone, each mode has two shorter calls.
 
 - With the `http` feature, `serve_http(..., make, adapter, handler)` runs `handler` for each request
   as an `http::Request<server::Incoming<S>>`. `Incoming` is the streaming request body.
@@ -252,8 +300,8 @@ must be `Send`: the handler future, the response body and the future of its `nex
 - A reset of the peer ends the request body with `Outcome::Reset`, as on each binding.
 - The loop lets the other tasks of the worker run after each 32 regions of a response body.
 
-The test `rsnetwork-rsasync/tests/mount.rs` echoes a request body and its trailer through each
-mount of each server, and ends a request body with a reset.
+The cases in `rsnetwork-rsasync/tests/mount.rs` and `http3.rs` stream bodies and trailers through both mounts.
+A client that cancels an HTTP/3 upload gives the handler `Outcome::Reset(Some(0x10c))`. Other streams can finish.
 
 ## The calls
 

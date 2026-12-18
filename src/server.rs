@@ -52,7 +52,9 @@ mod http2;
 mod http3;
 
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use std::sync::Arc;
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::Budget;
@@ -205,6 +207,33 @@ pub struct AltSvc {
     pub max_age: Duration,
 }
 
+/// The encoded `alt-svc` field of one HTTP/3 listener. All its TCP connections can share it.
+#[derive(Debug)]
+pub struct Advertisement {
+    value: [u8; 40],
+    len: AtomicUsize,
+}
+
+impl Advertisement {
+    /// Encode the field once when the listener starts.
+    pub fn new(service: AltSvc) -> Self {
+        let mut value = [0; 40];
+        let len = AtomicUsize::new(service.value(&mut value).len());
+        Self { value, len }
+    }
+
+    /// Stop advertising this listener, including on existing connections.
+    pub fn withdraw(&self) {
+        self.len.store(0, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+enum Advertised {
+    Fixed(Option<AltSvc>),
+    Shared(Arc<Advertisement>),
+}
+
 impl AltSvc {
     /// The value of the field, in `out`.
     fn value(self, out: &mut [u8; 40]) -> &[u8] {
@@ -226,9 +255,18 @@ impl AltSvc {
 
     /// The field of the advertisement for a response with `fields`, or `None` when the handler
     /// gave its own `alt-svc` field.
-    fn field<'a>(advertised: Option<Self>, fields: &[Field<'_>], out: &'a mut [u8; 40]) -> Option<Field<'a>> {
-        let own = fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"alt-svc"));
-        let value = advertised.filter(|_| !own)?.value(out);
+    fn field<'a>(advertised: &Advertised, fields: &[Field<'_>], out: &'a mut [u8; 40]) -> Option<Field<'a>> {
+        let value = match advertised {
+            Advertised::Fixed(service) => (*service)?.value(out),
+            Advertised::Shared(ad) => {
+                let len = NonZeroUsize::new(ad.len.load(Ordering::Relaxed))?;
+                *out = ad.value;
+                &out[..len.get()]
+            }
+        };
+        if fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"alt-svc")) {
+            return None;
+        }
         Some(Field {
             name: b"alt-svc",
             value,
@@ -335,7 +373,7 @@ pub struct Http {
     /// The transport failed.
     reset: bool,
     /// The HTTP/3 endpoint that each response advertises.
-    advertised: Option<AltSvc>,
+    advertised: Advertised,
     failure: Option<Error>,
     cleanup: Option<Error>,
     /// The connection can drop.
@@ -400,7 +438,7 @@ impl Http {
             lingering: None,
             input_ended: false,
             reset: false,
-            advertised: None,
+            advertised: Advertised::Fixed(None),
             failure: None,
             cleanup: None,
             closed: false,
@@ -679,7 +717,13 @@ impl Http {
     /// or no endpoint with `None`. A response whose fields have their own `alt-svc` field keeps it,
     /// and gets no second one. Give an endpoint only while it accepts connections.
     pub fn advertise(&mut self, alt_svc: Option<AltSvc>) {
-        self.advertised = alt_svc;
+        self.advertised = Advertised::Fixed(alt_svc);
+    }
+
+    /// Applies [`advertise`](Self::advertise) while the endpoint accepts connections.
+    /// Each response head checks the shared state once when the server builds it.
+    pub fn advertise_while(&mut self, advertisement: Arc<Advertisement>) {
+        self.advertised = Advertised::Shared(advertisement);
     }
 
     /// Gives each stream whose exchange changed since the last call: a part or the end of its

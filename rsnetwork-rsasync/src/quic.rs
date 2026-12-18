@@ -7,6 +7,11 @@
 //! other type is a handle that shares the state of the endpoint: the calls are those of
 //! [`rsnetwork::bind::quic`].
 //!
+//! For HTTP/3, start a client with [`Endpoint::client`] and call [`connect_http3`](bind::Endpoint::connect_http3).
+//! Start a server with [`Endpoint::http3_server`] and call [`accept_http3`](bind::Endpoint::accept_http3).
+//! To serve HTTP over TCP and QUIC together, use [`crate::local::Server::serve_all`] or
+//! [`crate::movable::Server::serve_all`].
+//!
 //! A [`Socket`] receives into the regions of the pools of its endpoint, and the transport opens
 //! each region in place, with no copy. Its receive keeps its region while it waits. Each batch goes
 //! from the output region of the socket in one operation: a segmented send on Linux (GSO), and
@@ -25,6 +30,7 @@ use rsasync::buffer::{Backing, Lease};
 use rsasync::driver::{Datagram, Datagrams, Reason, Refused, UdpOptions};
 use rsasync::task::{JoinHandle, Outcome as TaskOutcome};
 use rsasync::udp::{BATCH, Refused as Kernel};
+pub use rsnetwork::bind::quic::http3::Settings;
 use rsnetwork::bind::quic::{self as bind, Outgoing};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
@@ -35,6 +41,8 @@ use rsnetwork::time::{Deadline, Instant};
 use crate::Clock;
 use crate::socket::{Armed, expired};
 use crate::udp::{Udp, bind_error};
+
+pub(crate) mod group;
 
 // The kernel spreads the datagrams of a reuse-port group only on Linux.
 #[cfg(target_os = "linux")]
@@ -366,6 +374,21 @@ impl<S: Udp> Endpoint<S> {
         Self::start(inner, driver)
     }
 
+    /// Starts an HTTP/3 server on the worker of `socket` or on the movable pool.
+    /// Offer `h3` in the TLS configuration of `listener`.
+    /// Call [`accept_http3`](bind::Endpoint::accept_http3) for each connection.
+    ///
+    /// Returns the same errors as [`server`](Self::server).
+    pub fn http3_server(
+        socket: Socket<S>,
+        listener: quic::Endpoint,
+        settings: Settings,
+        pools: Pools,
+    ) -> Result<Self, Error> {
+        let (inner, driver) = bind::Endpoint::http3_server(socket, listener, settings, pools)?;
+        Self::start(inner, driver)
+    }
+
     /// A server endpoint on `socket` with `listener` in the group `workers`, as
     /// [`bind::Endpoint::server_in`] gives: the endpoints of the other worker numbers of its keys
     /// give it the datagrams of its connections, and it gives them theirs. Its driver runs in a
@@ -394,14 +417,14 @@ impl<S: Udp> Endpoint<S> {
     /// Closes each connection with the code `code` of the application, stops the accepts and
     /// the connects, and joins the driver task after each connection ended: after the closing
     /// period of three probe timeouts. Gives the outcome of the driver: `Ok`, or the error of the
-    /// socket. A second close waits for nothing.
+    /// socket. A second close waits for nothing. Dropping the first close during the join cancels the driver.
     ///
     /// Refuses with [`Kind::Misuse`] when `code` is above 2^62 - 1.
     pub async fn close(&self, code: u64) -> Result<(), Error> {
         self.inner.close(code)?;
         let task = S::with(&self.task, |task| task.0.take());
         match task {
-            Some(task) => match task.join().await {
+            Some(task) => match crate::server::join(task).await {
                 TaskOutcome::Completed(outcome) => outcome,
                 _ => Err(Error::new(
                     Kind::Cancelled,
@@ -416,6 +439,15 @@ impl<S: Udp> Endpoint<S> {
 /// One connection of an endpoint in the mode of `S`, with the calls of [`bind::Connection`].
 /// Clones share the connection.
 pub type Connection<S> = bind::Connection<Socket<S>>;
+
+/// One HTTP/3 server connection from [`accept_http3`](bind::Endpoint::accept_http3).
+pub type Http3<S> = bind::http3::Server<Socket<S>>;
+
+/// One HTTP/3 client connection from [`connect_http3`](bind::Endpoint::connect_http3).
+pub type Http3Client<S> = bind::http3::Client<Socket<S>>;
+
+/// A request and its response on one stream of an [`Http3Client`].
+pub type Http3Request<S> = bind::http3::Sent<Socket<S>>;
 
 /// The send direction of one stream, with the calls of [`bind::SendStream`].
 pub type SendStream<S> = bind::SendStream<Socket<S>>;

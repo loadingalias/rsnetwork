@@ -31,11 +31,36 @@ use rsnetwork::tls::{
 };
 use rsnetwork_rsasync::client::{Http1, Http2};
 use rsnetwork_rsasync::server::Http;
+#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+use rsnetwork_rsasync::server::{AnyExchange, Http3Listener};
 use rsnetwork_rsasync::{Clock, Tcp};
 
 #[path = "../../../tests/binding/mod.rs"]
 mod common;
 pub(crate) use common::*;
+
+#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod datagrams;
+
+/// The Tower service returns the native request body, with its trailers.
+#[cfg(feature = "tower")]
+#[derive(Clone, Debug)]
+pub(crate) struct Echo;
+
+#[cfg(feature = "tower")]
+impl<B> rsnetwork::tower::Service<rsnetwork::http::Request<B>> for Echo {
+    type Response = rsnetwork::http::Response<B>;
+    type Error = rsnetwork::drive::Error;
+    type Future = core::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _: &mut core::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: rsnetwork::http::Request<B>) -> Self::Future {
+        core::future::ready(Ok(Self::Response::new(request.into_body())))
+    }
+}
 
 /// The receive buffers of each worker: 64 buffers that each hold a whole TLS record, so a record
 /// is in at most two buffers.
@@ -53,6 +78,10 @@ pub(crate) fn pools() -> Pools {
 }
 
 pub(crate) fn server_config() -> ServerConfig {
+    server_with(&[b"h2", b"http/1.1"])
+}
+
+pub(crate) fn server_with(protocols: &[&[u8]]) -> ServerConfig {
     let (chain, key) = SERVER;
     ServerConfig::new(ServerOptions {
         profile: Default::default(),
@@ -61,7 +90,7 @@ pub(crate) fn server_config() -> ServerConfig {
             key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
         },
         client_roots: None,
-        protocols: &[b"h2", b"http/1.1"],
+        protocols,
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(At),
@@ -76,7 +105,7 @@ pub(crate) fn client_config() -> ClientConfig {
     client_with(&[b"http/1.1"])
 }
 
-fn client_with(protocols: &[&[u8]]) -> ClientConfig {
+pub(crate) fn client_with(protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
@@ -290,6 +319,8 @@ macro_rules! streams {
     ($mode:ident) => {
         /// The TCP stream of the mode.
         pub(crate) type Tcp = rsasync::$mode::TcpStream;
+        /// The UDP socket of the mode.
+        pub(crate) type Udp = rsasync::$mode::UdpSocket;
         /// The TCP listener of the mode.
         pub(crate) type Listener = rsasync::$mode::TcpListener;
 
@@ -415,6 +446,22 @@ pub(crate) mod local {
         runtime.block_on(serve).unwrap().unwrap()
     }
 
+    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn serve_all<M, H, F>(http3: Http3Listener<M>, handler: H) -> (Runtime, Server)
+    where
+        M: Fn(u64) -> Result<rsnetwork::quic::Endpoint, rsnetwork::drive::Error> + Clone + Send + 'static,
+        H: Fn(AnyExchange<Tcp>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), rsnetwork::drive::Error>> + 'static,
+    {
+        let runtime = builder().local_workers(2).build().unwrap();
+        let mut handle = runtime.handle().unwrap();
+        let accept = Accept::new(NonZeroUsize::new(4).unwrap());
+        let make = || Ok(core_server(Transport::Tls));
+        let serve = Server::serve_all(&mut handle, LOOPBACK, accept, pools(), make, http3, handler);
+        let server = on(&runtime, serve).unwrap();
+        (runtime, server)
+    }
+
     /// Runs `test` on `runtime`, in the root of its `block_on`.
     pub(crate) fn on<F: Future>(runtime: &Runtime, test: F) -> F::Output {
         runtime
@@ -494,6 +541,26 @@ pub(crate) mod movable {
                 Server::serve(listener, connections, pools(), make, handler).unwrap()
             })
             .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn serve_all<M, H, F>(http3: Http3Listener<M>, handler: H) -> (Runtime, Server)
+    where
+        M: Fn(u64) -> Result<rsnetwork::quic::Endpoint, rsnetwork::drive::Error>,
+        H: Fn(AnyExchange<Tcp>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), rsnetwork::drive::Error>> + Send + 'static,
+    {
+        let runtime = runtime();
+        let server = runtime
+            .block_on(async move {
+                let (listener, _) = listener().await;
+                let make = || Ok(core_server(Transport::Tls));
+                Server::serve_all(listener, NonZeroUsize::new(4).unwrap(), pools(), make, http3, handler)
+                    .await
+                    .unwrap()
+            })
+            .unwrap();
+        (runtime, server)
     }
 
     /// Runs `test` on `runtime`, in a movable task.

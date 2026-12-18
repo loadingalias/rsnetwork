@@ -214,7 +214,7 @@ impl Http {
         let base = self.link.accepted().payload;
         let framing = length.map_or(Framing::Chunked, Framing::Length);
         let mut value = [0; 40];
-        let alt_svc = AltSvc::field(self.advertised, fields, &mut value);
+        let alt_svc = AltSvc::field(&self.advertised, fields, &mut value);
         let (engine, outbound) = self.h1_parts();
         engine.respond_with(outbound, status, (alt_svc, fields), framing, head)?;
         let empty = length == Some(0);

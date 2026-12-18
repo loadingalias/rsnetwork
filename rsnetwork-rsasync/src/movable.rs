@@ -15,7 +15,7 @@ use std::io;
 use std::sync::Arc;
 
 use rsasync::movable::{TcpListener, TcpStream};
-use rsasync::task::{JoinHandle, Outcome as TaskOutcome, Reason, SpawnRefused, spawn_movable, spawn_movable_spread};
+use rsasync::task::{JoinHandle, Reason, SpawnRefused, spawn_movable, spawn_movable_spread};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
@@ -28,14 +28,12 @@ use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topolog
 /// worker of the pool can take a task, so the connections spread over the workers, and a
 /// connection and its handlers can move between them.
 ///
-/// On HTTP/1.1, the handler runs in the task of its connection, one request at a time. On HTTP/2,
-/// each request gets a movable handler task of its own, at most `SETTINGS_MAX_CONCURRENT_STREAMS`
-/// for each connection, so the requests of one connection run on several workers at one time.
-/// When the pool has no free task, the handler runs in the task of its connection, which takes
-/// its next request after it.
+/// On HTTP/1.1, the connection task runs one handler at a time.
+/// On HTTP/2 and HTTP/3, each stream gets a handler task in the pool.
+/// If no task slot is free, the connection task runs that handler before it takes another request.
 ///
-/// The server owns each task that it spawns: its accept task, one task for each connection, at
-/// most `connections_max` at a time, and the handler tasks of each connection.
+/// Use `serve` for TCP. Where QUIC is available, `serve_all` adds a UDP listener and its driver.
+/// The limit of `connections_max` applies to each transport.
 /// [`close`](Self::close) stops the accepts, drains each connection, and joins each task. A
 /// server that drops before its close cancels each task, and each connection resets.
 #[derive(Debug)]
@@ -43,6 +41,8 @@ pub struct Server {
     local_addr: SocketAddr,
     task: Option<JoinHandle<Counts>>,
     signal: Arc<Signal>,
+    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) http3: Option<server::all::Group>,
 }
 
 impl Server {
@@ -86,6 +86,8 @@ impl Server {
         Ok(Self {
             local_addr,
             task: Some(task),
+            #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+            http3: None,
             signal,
         })
     }
@@ -163,19 +165,19 @@ impl Server {
     /// returns, no task of the server holds its state. A close that drops before it returns
     /// cancels each task, as a drop of the server does. Gives what the server did.
     pub async fn close(mut self, deadline: Deadline) -> Report {
-        self.signal.close(deadline);
-        let task = self.task.take().expect("the accept task is there until the close");
-        // The drop of a join handle does not cancel its task.
-        let cancel = DropGuard::new(task.cancel_handle(), |cancel| cancel.cancel());
-        let counts = match task.join().await {
-            TaskOutcome::Completed(counts) => counts,
-            // A runtime that stopped first dropped the connections with their tasks.
-            _ => Counts {
-                failed: 1,
-                ..Counts::default()
-            },
-        };
-        drop(DropGuard::dismiss(cancel));
+        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(group) = &self.http3 {
+            group.stop(deadline);
+        }
+        self.signal.send(deadline);
+        let mut counts = Counts::default();
+        if let Some(task) = self.task.take() {
+            counts.join(task).await;
+        }
+        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(group) = &mut self.http3 {
+            group.join(&mut counts).await;
+        }
         counts.report(Topology::Pool)
     }
 }
@@ -202,6 +204,19 @@ impl Drop for Server {
             task.cancel_handle().cancel();
         }
     }
+}
+
+/// A refused spawn returns the handler to the connection task.
+pub(crate) fn spawn_handler<F>(
+    handler: F,
+    token: server::Token<TcpStream>,
+) -> Result<rsasync::task::CancelHandle, impl Future<Output = ()>>
+where
+    F: Future<Output = Result<(), Error>> + Send + 'static,
+{
+    spawn_movable(server::handle(handler, token))
+        .map(|task| task.cancel_handle())
+        .map_err(SpawnRefused::into_future)
 }
 
 /// What the accept task waits for.
@@ -264,21 +279,16 @@ where
                     continue;
                 };
                 let place = ending.place();
-                let Some(connection) = make()
+                let Some(mut connection) = make()
                     .ok()
                     .and_then(|server| Http::new(server, stream, pools.clone()).ok())
                 else {
                     continue;
                 };
-                // The handler of each HTTP/2 request is a movable task of its own.
-                let spawn = |handler, token| {
-                    spawn_movable(server::handle(handler, token))
-                        .map(|task| task.cancel_handle())
-                        .map_err(SpawnRefused::into_future)
-                };
-                // A connection starts on a parked worker when one is parked, and the spawn wakes it,
-                // so the connections spread while this task accepts the next one.
-                if let Ok(task) = spawn_movable_spread(server::run(connection, handler.clone(), spawn, ending)) {
+                connection.own_io();
+                // Start the connection on a parked worker when one is available.
+                if let Ok(task) = spawn_movable_spread(server::run(connection, handler.clone(), spawn_handler, ending))
+                {
                     tally.started(place, task.cancel_handle());
                 }
             }
@@ -289,15 +299,5 @@ where
     if let Ok(close) = listener.close() {
         let _closed = close.await;
     }
-    poll_fn(|cx| {
-        if let Some(deadline) = signal.poll(0, cx) {
-            tally.close(deadline);
-        }
-        if tally.drained(cx) {
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    })
-    .await;
-    tally.counts()
+    tally.drain(&signal, 0).await
 }

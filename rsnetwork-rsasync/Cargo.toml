@@ -1,7 +1,7 @@
 [package]
 name = "rsnetwork-rsasync"
 version = "0.1.0-alpha.1"
-description = "The rsasync binding of rsnetwork: HTTP/1.1 and HTTP/2 clients and servers and TLS streams on the local workers and the movable pool of rsasync."
+description = "HTTP/1.1, HTTP/2, HTTP/3, QUIC and TLS on the local workers and the movable pool of rsasync."
 repository = "https://github.com/loadingalias/rsnetwork"
 edition.workspace = true
 license.workspace = true
@@ -20,9 +20,9 @@ rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", de
 [features]
 # The stub resolver with HTTPS records on the sockets of rsasync (`dns`).
 dns = ["rsnetwork/dns"]
-# Mount an `http`-typed handler on the local server.
+# Mount an `http`-typed handler in either server mode.
 http = ["rsnetwork/http"]
-# Mount a Tower service on the local server.
+# Mount a Tower service in either server mode.
 tower = ["http", "rsnetwork/tower"]
 
 [dev-dependencies]

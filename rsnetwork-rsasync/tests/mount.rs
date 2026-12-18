@@ -25,7 +25,7 @@ mod support;
 #[path = "../../tests/h1/expect.rs"]
 mod expect;
 
-use core::future::{Ready, poll_fn, ready};
+use core::future::poll_fn;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
@@ -45,7 +45,7 @@ use rsnetwork::tower::{Body as _, BodyError, RequestBody, Service};
 use rsnetwork::value::{Field, Method, Target};
 use rsnetwork_rsasync::server::{Report, TowerReader};
 use rsnetwork_rsasync::{Clock, Tcp};
-use support::{Count, HEAD, PATIENCE, Transport, within};
+use support::{Count, Echo, HEAD, PATIENCE, Transport, within};
 
 /// The server of the core of each connection.
 fn make() -> Result<Core, Error> {
@@ -273,24 +273,6 @@ async fn read_to_end(mut body: impl Body, ends: Sender<Result<Outcome, Kind>>) {
 fn ended_as_reset(ended: &Receiver<Result<Outcome, Kind>>) {
     let end = ended.recv_timeout(PATIENCE).unwrap();
     assert!(matches!(end, Ok(Outcome::Reset(_))), "the body ended {end:?}");
-}
-
-/// A Tower service of no runtime, which gives the request body back as the response body.
-#[derive(Clone, Debug)]
-struct Echo;
-
-impl<S: Tcp> Service<Request<RequestBody<TowerReader<S>>>> for Echo {
-    type Response = Response<RequestBody<TowerReader<S>>>;
-    type Error = Error;
-    type Future = Ready<Result<Self::Response, Error>>;
-
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: Request<RequestBody<TowerReader<S>>>) -> Self::Future {
-        ready(Ok(Response::new(request.into_body())))
-    }
 }
 
 mod local {

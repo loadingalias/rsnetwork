@@ -31,30 +31,18 @@ mod quic_api;
 #[macro_use]
 mod support;
 
-use core::alloc::Layout;
 use core::net::SocketAddr;
-use core::num::NonZeroU32;
-use std::sync::Arc;
 
 use rsasync::driver::UdpOptions;
 use rsasync::local::UdpSocket;
 use rsnetwork::body::Collect;
 use rsnetwork::buffer::{Lease, WriteLoan};
-use rsnetwork::host::Pools;
-use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::quic::{self, Limits};
 use rsnetwork::tls::ClientConfig;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::quic::{Connection, Endpoint, Socket};
+use support::datagrams::{listeners, pools};
 use support::{budget, within};
-
-/// Receive regions of 64 KiB, which hold the largest coalesced receive.
-fn pools() -> Pools {
-    Pools::new(
-        &budget(),
-        NonZeroU32::new(8).unwrap(),
-        Layout::array::<u8>(64 * 1024).unwrap(),
-    )
-}
 
 /// A local socket at `address`, in a reuse-port group.
 async fn bound(address: SocketAddr) -> Socket<UdpSocket> {
@@ -98,24 +86,6 @@ async fn connect(client: &Endpoint<UdpSocket>, address: SocketAddr, config: &Cli
     let path = client.path(address).unwrap();
     let core = quic::Connection::client(config, quic_api::NAME, path, Limits::DEFAULT, &budget(), Clock.now()).unwrap();
     within(client.connect(core)).await.unwrap()
-}
-
-/// The keys of the workers of one server, and a listener of `config` for each worker number.
-fn listeners(
-    config: &rsnetwork::tls::ServerConfig,
-) -> impl Fn(u64) -> Result<quic::Endpoint, rsnetwork::drive::Error> + Clone + Send + 'static {
-    let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
-    let config = config.clone();
-    move |worker| {
-        quic::Endpoint::new(
-            &config,
-            Arc::clone(&keys),
-            worker,
-            EndpointLimits::default(),
-            Limits::DEFAULT,
-            &budget(),
-        )
-    }
 }
 
 #[cfg(target_os = "macos")]

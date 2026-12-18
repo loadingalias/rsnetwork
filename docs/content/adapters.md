@@ -30,8 +30,8 @@ complete example.
 | `rsnetwork` with the optional `os-resolver` feature | The host admits lookups and runs them on its blocking service. [Resolve a name](resolver.md). A binding with a blocking service of its own runs `host::addresses((host, port), addresses_max)` there, with no feature: it keeps the order of the resolver and refuses with `OutOfMemory` when the memory is not available | No new crate |
 | `rsnetwork` with the optional `http` feature | Convert native heads and bodies to ecosystem types. [HTTP conversions](http-conversions.md) | `http`, `bytes`, and `itoa` |
 | `rsnetwork` with the optional `tower` feature | Run a service in the host's existing event loop. [Tower services](tower.md) | The `http` feature plus `tower-service` and `http-body` |
-| `rsnetwork-tokio` | The [Tokio binding](tokio.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on Tokio, a `Server` that owns its tasks, and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
-| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md): the HTTP/1.1 and HTTP/2 clients, the server, and the TLS stream on the local workers and on the movable pool of rsasync, a local `Server` on the local workers, a movable `Server` with one listener, and blocking jobs on the blocking service of the runtime. Linux and macOS | `rsnetwork`, and rsasync with `movable`: no C |
+| `rsnetwork-tokio` | The [Tokio binding](tokio.md): HTTP/1.1, HTTP/2, [HTTP/3](http3.md#serve-http3-on-tokio), QUIC, TLS streams and bounded blocking jobs | `rsnetwork` with `tcp` and `os-resolver`, Tokio 1.54 with `rt`, `net`, `sync`, and `time`, and socket2: no C |
+| `rsnetwork-rsasync` | The [rsasync binding](rsasync.md) runs HTTP clients, TLS streams, QUIC and blocking jobs in both modes. [One server](rsasync.md#serve-all-three-http-versions) serves HTTP/1.1, HTTP/2 and HTTP/3 on one port | `rsnetwork`, and rsasync with `movable`: no C |
 
 A binding that needs a runtime is a package of its own, which depends on `rsnetwork` and on that
 runtime. `rsnetwork` never depends on a binding. Thus:

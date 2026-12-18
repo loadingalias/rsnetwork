@@ -259,8 +259,12 @@ each body byte and the end of the stream. See [HTTP/3](http3.md#serve-and-send-f
 `alt-svc: h3=":<port>"; ma=<seconds>` (RFC 7838; RFC 9114, section 3.1.1). A client then learns
 that the same host serves HTTP/3 on that UDP port. `advertise(None)` stops it. A response whose
 fields have their own `alt-svc` field keeps it, and gets no second one. Give an endpoint only
-while it accepts connections. On Tokio, `Server::serve_http3` does this for each connection:
-see [HTTP/3](http3.md#serve-http3-on-tokio).
+while it accepts connections. [rsasync](rsasync.md#serve-all-three-http-versions) and
+[Tokio](http3.md#serve-http3-on-tokio) manage the field for their combined servers.
+
+For a group of TCP connections, make one `Arc::new(Advertisement::new(alt_svc))`.
+Call `advertise_while(advertisement.clone())` on each connection.
+Call `advertisement.withdraw()` when the listener stops. Each later response omits the automatic field.
 
 ## Cancel
 

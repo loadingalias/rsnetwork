@@ -1289,10 +1289,14 @@ impl<S: Socket> core::fmt::Debug for Driver<S> {
     }
 }
 
-/// A driver that ends closes the queue of its worker, so the regions in it go back to their
-/// pools, and each later one drops.
+/// A cancelled driver must also wake pending calls and release the forward queue.
 impl<S: Socket> Drop for Driver<S> {
     fn drop(&mut self) {
+        locked::<S, _>(&self.shared, |state, wakes| {
+            if state.stopped.is_none() {
+                state.stop(Err(CLOSED), wakes);
+            }
+        });
         if let Some((workers, own)) = &self.group {
             workers.close(*own);
         }
@@ -1307,7 +1311,7 @@ impl<S: Socket> Driver<S> {
     pub async fn run(mut self) -> Result<(), Error> {
         let mut timer = pin!(S::Timer::default());
         let outcome = poll_fn(|cx| self.poll(cx, timer.as_mut())).await;
-        waking(|wakes| S::with(&self.shared, |state| state.stop(outcome, wakes)));
+        locked::<S, _>(&self.shared, |state, wakes| state.stop(outcome, wakes));
         outcome
     }
 
@@ -1601,11 +1605,22 @@ impl<S: Socket> Endpoint<S> {
         workers: &Workers,
         pools: Pools,
     ) -> Result<(Self, Driver<S>), Error> {
+        Self::grouped(socket, listener, workers, pools, None)
+    }
+
+    /// Join the worker group before the driver can receive a datagram.
+    fn grouped(
+        socket: S,
+        listener: quic::Endpoint,
+        workers: &Workers,
+        pools: Pools,
+        http: Option<http3::Settings>,
+    ) -> Result<(Self, Driver<S>), Error> {
         let (worker, keys) = listener.worker();
         let own = workers.join(worker, keys)?;
         let listener = Box::try_new(listener).map_err(|_| NO_ROOM);
         let started = listener
-            .and_then(|listener| Self::start(socket, End::Server(listener), pools, None, Some((workers.clone(), own))));
+            .and_then(|listener| Self::start(socket, End::Server(listener), pools, http, Some((workers.clone(), own))));
         if started.is_err() {
             workers.close(own);
         }

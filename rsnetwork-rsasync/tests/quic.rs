@@ -22,46 +22,28 @@ mod quic_api;
 #[macro_use]
 mod support;
 
-use core::alloc::Layout;
 use core::future::join;
 use core::marker::PhantomData;
 use core::net::SocketAddr;
-use core::num::NonZeroU32;
 use core::time::Duration;
 
-use rsasync::driver::UdpOptions;
 use rsnetwork::bind::quic::Socket as _;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::drive::Error;
-use rsnetwork::host::Pools;
 use rsnetwork::quic::{self, Limits};
 use rsnetwork::time::Instant;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::Udp;
 use rsnetwork_rsasync::quic::{Endpoint, Socket};
-use support::{budget, leave, within};
+use support::datagrams::{bound, pools};
+use support::{leave, within};
 
 /// The rsasync binding in the mode of the socket `S`, for the cases that each binding shares.
 struct Rsasync<S>(PhantomData<S>);
 
 type Local = Rsasync<rsasync::local::UdpSocket>;
 type Movable = Rsasync<rsasync::movable::UdpSocket>;
-
-/// Receive regions of 64 KiB, which hold the largest coalesced receive.
-fn pools() -> Pools {
-    Pools::new(
-        &budget(),
-        NonZeroU32::new(8).unwrap(),
-        Layout::array::<u8>(64 * 1024).unwrap(),
-    )
-}
-
-/// A socket of the mode of `S` on `127.0.0.1`.
-async fn bound<S: Udp>() -> Socket<S> {
-    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-    Socket::bind(loopback, UdpOptions::default()).await.unwrap()
-}
 
 impl<S: Udp> quic_api::Binding for Rsasync<S> {
     type Socket = Socket<S>;

@@ -446,7 +446,12 @@ read and write traits: send regions with `write`, and read views or copies with 
 
 The socket receives into the regions of `pools`, which the transport opens in place, with no
 copy. A receive that waits keeps its region, so give the pools one slot for each socket of the
-endpoint, more than the views that your streams keep. HTTP/3 does not run on rsasync yet.
+endpoint, more than the views that your streams keep.
+
+For [HTTP/3 on rsasync](http3.md#serve-http3-on-rsasync), use `Endpoint::http3_server` and `accept_http3`.
+Use `Endpoint::client` and [`connect_http3`](http3.md#send-http3-requests-on-rsasync) for a client.
+The endpoint owns its driver until `close(code).await` joins it. If you drop that wait, the driver stops.
+Pending connection calls wake with an error.
 
 ## Serve one address on several workers
 

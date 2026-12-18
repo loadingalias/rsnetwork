@@ -1,0 +1,344 @@
+//! One handler for TCP and QUIC. The transport selects the exchange and owns its I/O.
+
+use core::fmt;
+use core::future::poll_fn;
+use core::mem::DropGuard;
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::task::Poll;
+use core::time::Duration;
+use std::sync::Arc;
+
+use rsasync::driver::UdpOptions;
+use rsasync::runtime::Handle;
+use rsasync::task::{CancelHandle, JoinHandle, spawn_local, spawn_movable, spawn_movable_spread};
+use rsnetwork::bind::quic::{Forwards, Workers, http3};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::Pools;
+use rsnetwork::message::Version;
+use rsnetwork::quic;
+use rsnetwork::server::{Advertisement, AltSvc, Closed, Http as Core};
+use rsnetwork::time::Deadline;
+
+use super::{Counts, Ending, Serves, Signal, Tally, run};
+use crate::local::Accept;
+use crate::movable::spawn_refusal;
+use crate::quic::{Endpoint, Http3, Settings, Socket, group};
+use crate::tcp::sealed::Stream;
+use crate::{Clock, Tcp, Udp, local, movable};
+
+/// A request and its response on any HTTP version. `S` is the TCP stream of the runtime mode.
+pub type AnyExchange<S> = http3::Any<crate::Socket<S, Core>, Socket<<S as Stream>::Datagram>>;
+
+/// The native request body of a mounted handler on any HTTP version.
+#[cfg(feature = "http")]
+pub type AnyIncoming<S> = http3::AnyIncoming<crate::Socket<S, Core>, Socket<<S as Stream>::Datagram>>;
+
+/// The UDP listener for [`local::Server::serve_all`] or [`movable::Server::serve_all`].
+#[derive(Clone)]
+pub struct Http3Listener<M> {
+    /// The UDP socket options. The binding adds the QUIC options.
+    pub options: UdpOptions,
+    /// How long a client can use the HTTP/3 advertisement. The default is 24 hours.
+    pub max_age: Duration,
+    settings: Settings,
+    pools: Pools,
+    make: M,
+}
+
+impl<M> fmt::Debug for Http3Listener<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Http3Listener")
+            .field("settings", &self.settings)
+            .field("max_age", &self.max_age)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M: Fn(u64) -> Result<quic::Endpoint, Error>> Http3Listener<M> {
+    /// Give `make` the worker number for [`quic::Endpoint::new`]. The movable pool uses number zero.
+    /// Use one set of keys for the listener and offer `h3` in its TLS configuration.
+    /// Give `pools` slots of at least 65,536 bytes for UDP receives.
+    pub fn new(settings: Settings, pools: Pools, make: M) -> Self {
+        Self {
+            options: UdpOptions::default(),
+            max_age: Duration::from_hours(24),
+            settings,
+            pools,
+            make,
+        }
+    }
+}
+
+impl<U: Udp> Serves for Http3<U> {
+    type Exchange = http3::Exchange<Socket<U>>;
+
+    async fn next(&mut self) -> Result<Option<(Version, Self::Exchange)>, Error> {
+        Ok(self.request().await?.map(|exchange| (Version::Http3, exchange)))
+    }
+
+    fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
+        Self::shutdown(self, deadline)
+    }
+
+    async fn close(self) -> Result<Closed, Error> {
+        Self::close(self).await
+    }
+}
+
+/// Each UDP worker waits until the TCP server also starts.
+struct Shared {
+    start: Signal<Arc<Advertisement>>,
+    stop: Signal,
+}
+
+impl Shared {
+    fn new(workers: u32) -> Arc<Self> {
+        Arc::new(Self {
+            start: Signal::new(workers),
+            stop: Signal::new(workers),
+        })
+    }
+}
+
+/// The TCP server owns the UDP accept tasks and stops both transports at the same deadline.
+pub(crate) struct Group {
+    shared: Arc<Shared>,
+    advert: Arc<Advertisement>,
+    workers: Option<Workers>,
+    tasks: Vec<JoinHandle<Counts>>,
+}
+
+impl fmt::Debug for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Group")
+            .field("workers", &self.workers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Group {
+    /// A TCP failure stops the UDP workers before they can dispatch a request.
+    async fn start<T>(mut self, tcp: Result<T, Error>) -> Result<(T, Self), Error> {
+        if tcp.is_err() {
+            self.stop(Clock.deadline(Duration::ZERO));
+        }
+        self.shared.start.send(self.advert.clone());
+        match tcp {
+            Ok(server) => Ok((server, self)),
+            Err(error) => {
+                self.join(&mut Counts::default()).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn stop(&self, deadline: Deadline) {
+        self.advert.withdraw();
+        self.shared.stop.send(deadline);
+    }
+
+    pub(crate) async fn join(&mut self, counts: &mut Counts) {
+        while let Some(task) = self.tasks.pop() {
+            counts.join(task).await;
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.advert.withdraw();
+        for task in &self.tasks {
+            task.cancel_handle().cancel();
+        }
+    }
+}
+
+const NO_ROOM: Error = Error::new(Kind::Overload, "reduce the HTTP/3 connection limit");
+
+impl local::Server {
+    /// Serve HTTP/1.1, HTTP/2 and HTTP/3 on one port. Each worker has a UDP socket.
+    /// The connection limit applies separately to TCP and QUIC on each worker.
+    /// Use [`Self::close`] to drain both transports and join their tasks.
+    ///
+    /// Returns the error of a listener, a worker or a refused allocation.
+    pub async fn serve_all<M, Q, H, F>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        accept: Accept,
+        pools: Pools,
+        make: M,
+        http3: Http3Listener<Q>,
+        handler: H,
+    ) -> Result<Self, Error>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        Q: Fn(u64) -> Result<quic::Endpoint, Error> + Clone + Send + 'static,
+        H: Fn(AnyExchange<rsasync::local::TcpStream>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), Error>> + 'static,
+    {
+        let shared = Shared::new(handle.workers());
+        let prepare = {
+            let (shared, handler) = (shared.clone(), handler.clone());
+            move |index, endpoint| {
+                let tally = Tally::<rsasync::local::TcpStream>::new(accept.connections_max, None).ok_or(NO_ROOM)?;
+                let handler = handler.clone();
+                Ok(accept_quic(
+                    endpoint,
+                    tally,
+                    shared.clone(),
+                    index,
+                    move |conn, ending| {
+                        let handler = handler.clone();
+                        let task = run(
+                            conn,
+                            move |e| handler(AnyExchange::Quic(e)),
+                            local::spawn_handler,
+                            ending,
+                        );
+                        spawn_local(task).ok().map(|task| task.cancel_handle())
+                    },
+                ))
+            }
+        };
+        let (address, workers, tasks) = group::bind(
+            handle,
+            address,
+            http3.options,
+            http3.pools,
+            http3.make,
+            Some(http3.settings),
+            prepare,
+        )
+        .await?;
+        let udp = Group {
+            shared,
+            advert: Arc::new(Advertisement::new(AltSvc {
+                port: address.port(),
+                max_age: http3.max_age,
+            })),
+            workers: Some(workers),
+            tasks,
+        };
+        let advert = udp.advert.clone();
+        let make = move || make().map(|server| advertise(server, &advert));
+        let tcp = Self::serve(handle, address, accept, pools, make, move |e| {
+            handler(AnyExchange::Stream(e))
+        })
+        .await
+        .map_err(group::group_error);
+        let (mut server, udp) = udp.start(tcp).await?;
+        server.http3 = Some(udp);
+        Ok(server)
+    }
+
+    /// The datagrams that a local worker forwarded or dropped. TCP-only servers return `None`.
+    pub fn forwards(&self, worker: usize) -> Option<Forwards> {
+        self.http3.as_ref()?.workers.as_ref()?.report(worker)
+    }
+}
+
+impl movable::Server {
+    /// Serve HTTP/1.1, HTTP/2 and HTTP/3 on the port of `listener` in the movable pool.
+    /// The connection limit applies separately to TCP and QUIC.
+    /// Use [`Self::close`] to drain both transports and join their tasks.
+    ///
+    /// Returns the error of a listener, a worker or a refused allocation.
+    pub async fn serve_all<M, Q, H, F>(
+        listener: rsasync::movable::TcpListener,
+        connections_max: NonZeroUsize,
+        pools: Pools,
+        mut make: M,
+        http3: Http3Listener<Q>,
+        handler: H,
+    ) -> Result<Self, Error>
+    where
+        M: FnMut() -> Result<Core, Error> + Send + 'static,
+        Q: Fn(u64) -> Result<quic::Endpoint, Error>,
+        H: Fn(AnyExchange<rsasync::movable::TcpStream>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let address = listener.local_addr();
+        let shared = Shared::new(1);
+        let socket = Socket::bind(address, http3.options).await?;
+        let endpoint = Endpoint::http3_server(socket, (http3.make)(0)?, http3.settings, http3.pools)?;
+        let tally = Tally::<rsasync::movable::TcpStream>::new(connections_max, None).ok_or(NO_ROOM)?;
+        let serve = {
+            let handler = handler.clone();
+            move |conn, ending| {
+                let handler = handler.clone();
+                let task = run(
+                    conn,
+                    move |e| handler(AnyExchange::Quic(e)),
+                    movable::spawn_handler,
+                    ending,
+                );
+                spawn_movable_spread(task).ok().map(|task| task.cancel_handle())
+            }
+        };
+        let task = spawn_movable(accept_quic(endpoint, tally, shared.clone(), 0, serve))
+            .map_err(|refused| spawn_refusal(refused.reason()))?;
+        let udp = Group {
+            shared,
+            advert: Arc::new(Advertisement::new(AltSvc {
+                port: address.port(),
+                max_age: http3.max_age,
+            })),
+            workers: None,
+            tasks: vec![task],
+        };
+        let advert = udp.advert.clone();
+        let make = move || make().map(|server| advertise(server, &advert));
+        let tcp = Self::serve(listener, connections_max, pools, make, move |e| {
+            handler(AnyExchange::Stream(e))
+        });
+        let (mut server, udp) = udp.start(tcp).await?;
+        server.http3 = Some(udp);
+        Ok(server)
+    }
+}
+
+fn advertise(mut server: Core, advert: &Arc<Advertisement>) -> Core {
+    server.advertise_while(advert.clone());
+    server
+}
+
+/// Use the same places, close signal and handler tasks as the TCP accept loop.
+async fn accept_quic<S: Tcp>(
+    endpoint: Endpoint<S::Datagram>,
+    tally: Tally<S>,
+    shared: Arc<Shared>,
+    index: usize,
+    serve: impl Fn(Http3<S::Datagram>, Ending<S>) -> Option<CancelHandle>,
+) -> Counts {
+    let tally = DropGuard::new(S::rc(tally), |tally| tally.cancel());
+    let advert = poll_fn(|cx| shared.start.poll(index, cx).map_or(Poll::Pending, Poll::Ready)).await;
+    let accepting = DropGuard::new(advert, |advert| advert.withdraw());
+    loop {
+        let mut accepted = pin!(endpoint.accept_http3());
+        let next = poll_fn(|cx| {
+            if shared.stop.poll(index, cx).is_some() {
+                return Poll::Ready(None);
+            }
+            if tally.full(cx) {
+                return Poll::Pending;
+            }
+            accepted.as_mut().poll(cx).map(Result::ok)
+        })
+        .await;
+        let Some(connection) = next else { break };
+        if let Some(ending) = Tally::<S>::reserve(&tally) {
+            let place = ending.place();
+            if let Some(task) = serve(connection, ending) {
+                tally.started(place, task);
+            }
+        }
+    }
+    drop(accepting);
+    let mut counts = tally.drain(&shared.stop, index).await;
+    if endpoint.close(rsnetwork::h3::Code::NoError as u64).await.is_err() {
+        counts.failed = counts.failed.saturating_add(1);
+    }
+    counts
+}

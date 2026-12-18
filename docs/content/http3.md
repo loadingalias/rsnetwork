@@ -1,25 +1,113 @@
 # Serve and send HTTP/3 requests
 
-HTTP/3 carries the requests and responses of the [server](server.md) and the [client](client.md)
-over QUIC. The calls, the body rules, the deadline, and the delivery report are those of HTTP/1.1
-and HTTP/2. On Tokio, one `Server` serves the three versions with one handler, and advertises
-HTTP/3 on its HTTP/1.1 and HTTP/2 responses.
+HTTP/3 carries [requests](client.md) and [responses](server.md) over QUIC.
+On [rsasync](#serve-http3-on-rsasync) and [Tokio](#serve-http3-on-tokio), one handler can serve HTTP/1.1, HTTP/2 and HTTP/3.
+Both bindings advertise HTTP/3 in TCP responses while the QUIC listener accepts connections.
 
-rsnetwork is in development and has no release. HTTP/3 has run evidence on macOS aarch64 with the
-tests of `tests/http3.rs` (your own event loop) and `rsnetwork-tokio/tests/http3.rs` (Tokio), on
-the current-thread and the multi-thread runtime of Tokio.
+rsnetwork is in development. The loopback tests cover both rsasync modes, both Tokio runtimes and
+[your own event loop](#serve-and-send-from-your-own-event-loop) on macOS aarch64.
 
 ## Prerequisites
 
-- The prerequisites of [QUIC](quic.md#prerequisites): `rsnetwork-tokio`, a Tokio runtime, TLS
-  configurations, a listener, and `Pools` with slots of 64 KiB.
-- The ALPN name `h3` in the `protocols` of the client and server TLS configurations.
-  For one server configuration that serves all three versions, set
-  `protocols: &[b"h2", b"http/1.1", b"h3"]`.
-- `quic::Limits` with at least three unidirectional streams, for example `Limits::DEFAULT`.
-- `rsnetwork_tokio::quic::Settings` for each HTTP/3 connection: `limits`, the
-  [`h3::Limits`](#limits-and-shutdown) of the engine, and `body_bytes`, the most bytes of one
-  received body.
+- Use the [QUIC prerequisites](quic.md#prerequisites) of your runtime, including receive pools with 64 KiB slots.
+- Offer the ALPN name `h3` in the client and server TLS configurations for QUIC.
+- Allow at least three unidirectional streams in `quic::Limits`. `Limits::DEFAULT` permits them.
+- Give the binding's `quic::Settings` the [HTTP/3 limits](#limits-and-shutdown) and the maximum received body size in `body_bytes`.
+
+## Serve HTTP/3 on rsasync
+
+This function starts a local server for all three versions. Use a runtime with local workers and
+[TCP receive buffers](rsasync.md#prerequisites). Give `make` the same TLS setup as for `local::Server::serve`.
+The UDP factory shares one set of keys and gives each worker its own listener.
+
+```rust
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+use std::sync::Arc;
+
+use rsasync::runtime::Handle;
+use rsnetwork::buffer::Lease;
+use rsnetwork::capacity::Budget;
+use rsnetwork::drive::Error;
+use rsnetwork::host::Pools;
+use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+use rsnetwork::server::{Http, Response};
+use rsnetwork::tls::ServerConfig;
+use rsnetwork::value::Status;
+use rsnetwork_rsasync::local::{Accept, Server};
+use rsnetwork_rsasync::quic::Settings;
+use rsnetwork_rsasync::server::Http3Listener;
+
+async fn start(
+    handle: &mut Handle,
+    address: SocketAddr,
+    tcp: Pools,
+    make: impl Fn() -> Result<Http, Error> + Clone + Send + 'static,
+    config: ServerConfig,
+    udp: Pools,
+    budget: Budget,
+) -> Result<Server, Box<dyn std::error::Error>> {
+    let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT)?);
+    let settings = Settings { limits: Default::default(), body_bytes: 1 << 20 };
+    let listener = Http3Listener::new(settings, udp, move |worker| {
+        quic::Endpoint::new(&config, keys.clone(), worker, EndpointLimits::default(), Limits::DEFAULT, &budget)
+    });
+    let accept = Accept::new(NonZeroUsize::MIN);
+    let status = Status::new(200)?;
+    Ok(Server::serve_all(handle, address, accept, tcp, make, listener, move |mut exchange| async move {
+        exchange.respond(&Response { status, fields: &[], length: Some(5) }).await?;
+        exchange.write(&Lease::from(&b"hello"[..])).await?;
+        exchange.finish().await
+    }).await?)
+}
+```
+
+The example permits one TCP connection and one QUIC connection per worker. It limits each received HTTP/3 body to 1 MiB.
+Set `listener.options` for UDP and `listener.max_age` for the [advertisement](server.md#advertise-http3).
+The default is 24 hours. A handler can supply its own `alt-svc` field.
+
+Use the [movable start call](rsasync.md#serve-all-three-http-versions) with the same listener and handler for the movable pool.
+A GET on any version returns status 200 and the five bytes `hello`.
+Call `server.close(deadline).await` to drain both transports and join the tasks.
+
+For HTTP/3 alone, call `Endpoint::http3_server(socket, listener, settings, pools)?` with a core `quic::Endpoint`.
+Await `endpoint.accept_http3()` for each `quic::Http3` connection. Await `connection.request()` for each exchange.
+Finish or drop the exchanges before `connection.close().await`. Then call `endpoint.close(0).await`.
+
+## Send HTTP/3 requests on rsasync
+
+Use an [rsasync UDP socket](quic.md#run-quic-on-rsasync) of the selected mode.
+Keep the endpoint until all its clients close.
+
+```rust
+use core::net::SocketAddr;
+use rsnetwork::capacity::Budget;
+use rsnetwork::quic::{Connection, Limits};
+use rsnetwork::tls::ClientConfig;
+use rsnetwork_rsasync::quic::{Endpoint, Http3Client, Settings};
+use rsnetwork_rsasync::{Clock, Udp};
+
+async fn connect<S: Udp>(
+    endpoint: &Endpoint<S>,
+    address: SocketAddr,
+    name: &str,
+    config: &ClientConfig,
+    settings: Settings,
+    budget: &Budget,
+) -> Result<Http3Client<S>, Box<dyn std::error::Error>> {
+    let path = endpoint.path(address)?;
+    let core = Connection::client(config, name, path, Limits::DEFAULT, budget, Clock.now())?;
+    Ok(endpoint.connect_http3(core, settings).await?)
+}
+```
+
+1. Make the endpoint with `Endpoint::client(socket, pools)?`. Give `connect` the server name from its certificate.
+2. Await `client.send(&request, Clock.deadline(timeout))` to get a `quic::Http3Request`.
+3. Await `response()` for the head. Read the body with `next()`, `read_into()` or `collect()`.
+4. Drop the request when done. Await `client.close()`, then `endpoint.close(0)`.
+
+The deadline covers the response body. A deadline or a dropped request resets only that stream.
+Dropping the last endpoint cancels its driver and wakes pending calls.
 
 ## Serve HTTP/3 on Tokio
 
@@ -169,8 +257,8 @@ The differences from HTTP/1.1 and HTTP/2:
 | Priority | RFC 9218, as on HTTP/2: the `priority` field, `prioritize`, and PRIORITY_UPDATE. See [multiplexing](multiplexing.md#on-http3) |
 | 103 Early Hints | `informational` gives each head before the final head, as on the [client page](client.md#read-103-early-hints) |
 
-`server::Http3` has no mount call for your own loop. On Tokio, mount an `http` handler or a Tower
-service on a handler of `serve_http3`: see [mount on HTTP/3](tower.md#mount-on-http3).
+Use `server::Http3::mount` for an [HTTP handler](http-conversions.md#mount-the-handler)
+or `server::Http3::mount_tower` for a [Tower service](tower.md#use-your-own-event-loop).
 
 ## Drive the engine yourself
 

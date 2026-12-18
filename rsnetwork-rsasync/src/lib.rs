@@ -10,8 +10,10 @@
 //! - `local::Server` serves each connection on one local worker for its life. It takes them from
 //!   one listener on each worker, in one reuse-port group, or from one acceptor that gives each
 //!   connection to the worker with the fewest live connections (`local::Placement`).
-//!   `movable::Server` serves each connection of one listener in a movable task. The close of each one stops the accepts, drains each connection, and joins
-//!   each task.
+//!   `movable::Server` serves each connection in a movable task. Both servers join their tasks on close.
+//! - On Linux and macOS aarch64, `quic::Endpoint` drives raw QUIC or HTTP/3 on UDP.
+//!   Use `connect_http3` for a client. Use `Server::serve_all` in either mode to serve
+//!   HTTP/1.1, HTTP/2 and HTTP/3 with one handler on the same port.
 //! - `Clock` is the clock of each connection: the native clock of the timers of each worker.
 //! - `Blocking` runs blocking jobs, for example host lookups, on the blocking service of the
 //!   runtime.

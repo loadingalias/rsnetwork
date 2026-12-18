@@ -293,11 +293,25 @@ impl<S: Socket> Endpoint<S> {
         Self::start(socket, End::Server(listener), pools, Some(settings), None)
     }
 
+    /// Starts an HTTP/3 endpoint in a worker group. Each connection stays on its first worker.
+    /// Use the same keys for all workers, as for [`server_in`](Self::server_in).
+    ///
+    /// Returns the same errors as [`server_in`](Self::server_in).
+    pub fn http3_server_in(
+        socket: S,
+        listener: quic::Endpoint,
+        workers: &super::Workers,
+        settings: Settings,
+        pools: Pools,
+    ) -> Result<(Self, Driver<S>), Error> {
+        Self::grouped(socket, listener, workers, pools, Some(settings))
+    }
+
     /// Waits for the next HTTP/3 connection whose handshake completed, as
     /// [`accept`](Self::accept) does.
     ///
-    /// Refuses with [`Kind::Misuse`] on an endpoint that [`http3_server`](Self::http3_server) did
-    /// not make, and as `accept` does.
+    /// Returns [`Kind::Misuse`] unless the endpoint is an HTTP/3 server.
+    /// Other errors are the same as for [`accept`](Self::accept).
     pub async fn accept_http3(&self) -> Result<Server<S>, Error> {
         Ok(Server {
             connection: self.accepted(true).await?,

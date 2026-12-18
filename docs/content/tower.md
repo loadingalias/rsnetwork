@@ -48,9 +48,12 @@ Before the response head, the mount accepts a request body that the service stil
 
 ### Mount on HTTP/3
 
-On a server that also serves HTTP/3, give the mount to `server.serve_http3` as its handler. The
-exchange and the body are those of each version, so the same router serves the three versions.
-`TowerReader::new` makes the reader of the request body:
+On [rsasync](rsasync.md#serve-all-three-http-versions), enable `tower` and import `rsnetwork_rsasync::server::TowerReader`.
+Pass `move |exchange| exchange.mount_tower(&adapter, &service, TowerReader::from_body)` to `serve_all`.
+The service receives `RequestBody<TowerReader<S>>` on all three versions.
+The local body stays on its worker. Use the movable pool if the service requires a `Send` body.
+
+On Tokio, give the mount to `server.serve_http3` as its handler. Use `TowerReader::new` to read the request body.
 
 ```rust
 use core::time::Duration;

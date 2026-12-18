@@ -11,15 +11,22 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rsasync::task::CancelHandle;
+use rsasync::task::{CancelHandle, JoinHandle, Outcome};
 use rsnetwork::drive::Error;
 use rsnetwork::message::Version;
-use rsnetwork::server::Http as Core;
+use rsnetwork::server::{Closed, Http as Core};
 use rsnetwork::time::Deadline;
 
 use crate::hand::Hand;
 use crate::tcp::Tcp;
 use crate::{Socket, socket};
+
+#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) mod all;
+#[cfg(all(feature = "http", any(target_os = "linux", target_arch = "aarch64")))]
+pub use all::AnyIncoming;
+#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+pub use all::{AnyExchange, Http3Listener};
 
 #[cfg(feature = "tower")]
 mod tower;
@@ -104,8 +111,23 @@ pub(crate) struct Counts {
     pub(crate) aborted: u64,
 }
 
+/// A cancelled join must also cancel the task. Its handle alone would detach it.
+pub(crate) async fn join<T>(task: JoinHandle<T>) -> Outcome<T> {
+    let cancel = DropGuard::new(task.cancel_handle(), |cancel| cancel.cancel());
+    let outcome = task.join().await;
+    drop(DropGuard::dismiss(cancel));
+    outcome
+}
+
 impl Counts {
-    pub(crate) fn add(&mut self, other: Self) {
+    pub(crate) async fn join(&mut self, task: JoinHandle<Self>) {
+        match join(task).await {
+            Outcome::Completed(counts) => self.add(counts),
+            _ => self.failed = self.failed.saturating_add(1),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
         self.accepted = self.accepted.saturating_add(other.accepted);
         self.refused = self.refused.saturating_add(other.refused);
         self.failed = self.failed.saturating_add(other.failed);
@@ -123,24 +145,22 @@ impl Counts {
     }
 }
 
-/// The close of a server, which each of its accept tasks waits for: its value, once it is set, the
-/// deadline of a TCP server or the code of a QUIC server. Only the accept tasks wait on it, so it
-/// has one waker place for each one, and the connections wait on their own [`Close`].
+/// One value for all accept tasks. Each task has one waker slot.
 #[derive(Debug)]
 pub(crate) struct Signal<T = Deadline> {
     state: Mutex<(Option<T>, Vec<Option<Waker>>)>,
 }
 
-impl<T: Copy> Signal<T> {
-    /// The close of a server with `tasks` accept tasks, not set yet.
+impl<T: Clone> Signal<T> {
+    /// A signal with room for `tasks` waiters.
     pub(crate) fn new(tasks: u32) -> Self {
         Self {
             state: Mutex::new((None, (0..tasks).map(|_| None).collect())),
         }
     }
 
-    /// Sets the close to `value`, and wakes each wait.
-    pub(crate) fn close(&self, value: T) {
+    /// Set the value and wake each task.
+    pub(crate) fn send(&self, value: T) {
         let wakers = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.0 = Some(value);
@@ -149,15 +169,14 @@ impl<T: Copy> Signal<T> {
         wakers.into_iter().flatten().for_each(Waker::wake);
     }
 
-    /// The value of the close, or `None` before it: then `cx`, the accept task with the index
-    /// `task`, wakes at the close.
+    /// Give the value, or register the task for the send.
     pub(crate) fn poll(&self, task: usize, cx: &Context<'_>) -> Option<T> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (deadline, wakers) = &mut *state;
-        if deadline.is_none() {
+        let (value, wakers) = &mut *state;
+        if value.is_none() {
             wake_at(&mut wakers[task], cx);
         }
-        *deadline
+        value.clone()
     }
 }
 
@@ -314,20 +333,22 @@ impl<S: Tcp> Tally<S> {
         })
     }
 
-    /// Whether no connection runs: else `cx`, the accept task, wakes at the end of the next one.
-    pub(crate) fn drained(&self, cx: &Context<'_>) -> bool {
-        S::with(&self.state, |state| {
-            let drained = state.free.len() == state.places.len();
-            if !drained {
-                wake_at(&mut state.waiter, cx);
+    /// Wait for the last connection, also when the listener failed before the close.
+    pub(crate) async fn drain(&self, signal: &Signal, worker: usize) -> Counts {
+        poll_fn(|cx| {
+            if let Some(deadline) = signal.poll(worker, cx) {
+                self.close(deadline);
             }
-            drained
+            S::with(&self.state, |state| {
+                if state.free.len() == state.places.len() {
+                    Poll::Ready(state.counts)
+                } else {
+                    wake_at(&mut state.waiter, cx);
+                    Poll::Pending
+                }
+            })
         })
-    }
-
-    /// The counts of the connections.
-    pub(crate) fn counts(&self) -> Counts {
-        S::with(&self.state, |state| state.counts)
+        .await
     }
 
     /// Cancels the task of each connection that runs.
@@ -414,7 +435,7 @@ enum Ended {
     Aborted,
 }
 
-/// The HTTP/2 handlers of one connection that run, which the task of the connection and the task
+/// The concurrent handlers of one connection that run, which the task of the connection and the task
 /// of each handler reach.
 #[derive(Default)]
 pub(crate) struct Handlers {
@@ -472,7 +493,7 @@ impl<S: Tcp> Drop for Token<S> {
     }
 }
 
-/// Runs `handler`, the handler of one HTTP/2 request, and records its end with `token`: the
+/// Runs `handler`, the handler of one request, and records its end with `token`: the
 /// future of a handler task.
 pub(crate) async fn handle<S: Tcp>(handler: impl Future<Output = Result<(), Error>>, mut token: Token<S>) {
     token.failed = handler.await.is_err();
@@ -502,18 +523,46 @@ fn drained<S: Tcp>(handlers: &HandlersRc<S>, cx: &Context<'_>) -> Poll<()> {
     })
 }
 
-/// Serves `connection` until the deadline of the close of the server. On HTTP/1.1, `handler`
-/// runs in this task, one request at a time. On HTTP/2, `spawn` gives the handler of each request
-/// a task of its own in the mode of the stream, with its [`Token`], through [`handle`]: at most
-/// `SETTINGS_MAX_CONCURRENT_STREAMS` at a time, because a stream keeps its place until its
-/// exchange drops. At the deadline, the connection drops with its HTTP/1.1 handler, and each
-/// HTTP/2 handler is cancelled. The task ends after each handler ended, so no handler outlives
-/// the close. The end goes to the tally of `ending`, also when the task is cancelled: then each
-/// handler is cancelled too.
-pub(crate) async fn run<S, H, F, P, R>(connection: Http<S>, handler: H, spawn: P, mut ending: Ending<S>)
+/// The lifetime of a server connection. Only the TCP request loop owns socket progress.
+pub(crate) trait Serves {
+    type Exchange;
+
+    async fn next(&mut self) -> Result<Option<(Version, Self::Exchange)>, Error>;
+    fn yield_drive(&self) {}
+    fn shutdown(&self, deadline: Deadline) -> Result<(), Error>;
+    async fn close(self) -> Result<Closed, Error>;
+}
+
+impl<S: Tcp> Serves for Http<S> {
+    type Exchange = Exchange<S>;
+
+    async fn next(&mut self) -> Result<Option<(Version, Self::Exchange)>, Error> {
+        Ok(self
+            .request()
+            .await?
+            .map(|exchange| (exchange.head().version(), exchange)))
+    }
+
+    fn yield_drive(&self) {
+        Self::yield_drive(self);
+    }
+
+    fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
+        Self::shutdown(self, deadline)
+    }
+
+    async fn close(self) -> Result<Closed, Error> {
+        Self::close(self).await
+    }
+}
+
+/// Run HTTP/1 requests in order. Each concurrent stream keeps its place until its exchange drops.
+/// At the deadline, cancel each handler and wait until all handlers end.
+pub(crate) async fn run<S, C, H, F, P, R>(connection: C, handler: H, spawn: P, mut ending: Ending<S>)
 where
     S: Tcp,
-    H: Fn(Exchange<S>) -> F,
+    C: Serves,
+    H: Fn(C::Exchange) -> F,
     F: Future<Output = Result<(), Error>>,
     P: Fn(F, Token<S>) -> Result<CancelHandle, R>,
     R: Future<Output = ()>,
@@ -561,7 +610,7 @@ async fn until_close<T>(future: impl Future<Output = T>, close: &mut impl FnMut(
 /// Starts the shutdown of `connection` one time, at the close of the server that `close` gives.
 /// `closing` tells whether it started.
 fn shutdown<'a, S: Tcp>(
-    connection: &'a Http<S>,
+    connection: &'a impl Serves,
     close: &'a CloseRc<S>,
     closing: &'a mut bool,
 ) -> impl FnMut(&Context<'_>) + 'a {
@@ -577,25 +626,25 @@ fn shutdown<'a, S: Tcp>(
 /// Serves `connection`: it runs `handler` for each request, as [`run`] says, and then drives the
 /// rest of the connection. The close of the server, which `close` gives, starts its shutdown.
 /// Gives whether the connection and each handler ended with no error.
-async fn serve<S, H, F, P, R>(
-    mut connection: Http<S>,
+async fn serve<S, C, H, F, P, R>(
+    mut connection: C,
     (handler, spawn): (H, P),
     close: &CloseRc<S>,
     handlers: &HandlersRc<S>,
 ) -> bool
 where
     S: Tcp,
-    H: Fn(Exchange<S>) -> F,
+    C: Serves,
+    H: Fn(C::Exchange) -> F,
     F: Future<Output = Result<(), Error>>,
     P: Fn(F, Token<S>) -> Result<CancelHandle, R>,
     R: Future<Output = ()>,
 {
     let (mut failed, mut closing) = (false, false);
-    connection.own_io();
     loop {
         // The wait for a request ends at the close of the server, which starts the shutdown.
         let request = {
-            let mut request = pin!(connection.request());
+            let mut request = pin!(connection.next());
             poll_fn(|cx| {
                 if !closing && let Some(deadline) = poll_close::<S>(close, cx) {
                     return Poll::Ready(Err(deadline));
@@ -604,7 +653,7 @@ where
             })
             .await
         };
-        let exchange = match request {
+        let (version, exchange) = match request {
             Err(deadline) => {
                 closing = true;
                 // A connection that ended refuses the shutdown, and its next request gives the end.
@@ -618,15 +667,13 @@ where
                 break;
             }
         };
-        let token = (exchange.head().version() == Version::Http2)
-            .then(|| Token::new(handlers))
-            .flatten();
+        let concurrent = matches!(version, Version::Http2 | Version::Http3);
+        let token = concurrent.then(|| Token::<S>::new(handlers)).flatten();
         let Some(token) = token else {
-            // An HTTP/2 handler also runs here when the allocator refuses its place.
-            if exchange.head().version() == Version::Http2 {
+            if concurrent {
                 connection.yield_drive();
             }
-            let handled = until_close(handler(exchange), &mut shutdown(&connection, close, &mut closing)).await;
+            let handled = until_close(handler(exchange), &mut shutdown::<S>(&connection, close, &mut closing)).await;
             failed |= handled.is_err();
             continue;
         };
@@ -642,13 +689,13 @@ where
             // comes after it.
             Err(handling) => {
                 connection.yield_drive();
-                until_close(handling, &mut shutdown(&connection, close, &mut closing)).await;
+                until_close(handling, &mut shutdown::<S>(&connection, close, &mut closing)).await;
             }
         }
     }
     // The connection takes no more requests: each handler ends, and then the connection releases.
     let drained = poll_fn(|cx| drained::<S>(handlers, cx));
-    until_close(drained, &mut shutdown(&connection, close, &mut closing)).await;
+    until_close(drained, &mut shutdown::<S>(&connection, close, &mut closing)).await;
     failed |= S::with(handlers, |handlers| handlers.failed);
     let closed = connection.close().await;
     !failed && closed.is_ok_and(|closed| closed.result.is_ok())

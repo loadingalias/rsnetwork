@@ -7,8 +7,8 @@ byte of the body. Each read drives the connection, so the body is the only objec
 while it arrives. Each client gives explicit control of one version, with the same message, body,
 deadline, and trust rules. [HTTP/2](#http2) says where `Http2` differs. `client::Http` lets the
 server select HTTP/1.1 or HTTP/2: see [let the server select the version](#let-the-server-select-the-version).
-`client::Http3` sends the
-same requests over QUIC: see [HTTP/3](http3.md#send-http3-requests-on-tokio).
+`client::Http3` sends the same requests over QUIC.
+See the HTTP/3 examples for [rsasync](http3.md#send-http3-requests-on-rsasync) and [Tokio](http3.md#send-http3-requests-on-tokio).
 
 rsnetwork is in development and has no release. The clients do no I/O. A binding, or your own event
 loop, moves the bytes of the socket: see [drive a connection from your own event loop](caller-driven.md).
