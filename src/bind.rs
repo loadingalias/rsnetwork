@@ -355,7 +355,11 @@ impl<B: Share<Connection: Streams>> Handle<B> {
     ) -> Result<Option<T>, Error> {
         let mut state = B::Call::default();
         let mut timer = pin!(B::Timer::default());
-        poll_fn(|cx| self.poll(cx, owner, &mut state, &mut call, timer.as_mut())).await
+        // A cancelled request cannot wake again to move the bytes of a waiting handler.
+        let mut owner = DropGuard::new(owner, |owner| self.leave(owner));
+        let result = poll_fn(|cx| self.poll(cx, &mut owner, &mut state, &mut call, timer.as_mut())).await;
+        DropGuard::dismiss(owner);
+        result
     }
 
     /// The registration of the owner of the I/O of the connection.

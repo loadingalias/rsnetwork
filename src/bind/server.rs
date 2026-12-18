@@ -98,6 +98,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
 
     /// Gives the next request on its own exchange when it arrives. Gives `None` when the
     /// connection takes no more requests: the client closed, the connection closes, or it ended.
+    /// Dropping a pending request releases the drive so a waiting handler can finish.
     /// Refuses as [`server::Http::request`] does.
     pub async fn request(&mut self) -> Result<Option<Exchange<B>>, Error> {
         let call = |server: &mut server::Http, now| {

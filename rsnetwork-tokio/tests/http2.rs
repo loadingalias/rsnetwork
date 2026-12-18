@@ -634,6 +634,63 @@ fn a_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_partial() {
 }
 
 #[test]
+fn cancelling_the_request_loop_wakes_a_handler_blocked_on_stream_credit_during_drain() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let client = support::h2_client(Transport::Plain, address).await;
+        let mut server = support::h2_server(Transport::Plain, &listener).await;
+        server.own_io();
+        let mut response = within(client.send(&request(b"/", Some(0)), Clock.deadline(PATIENCE)))
+            .await
+            .unwrap();
+        let mut exchange = within(server.request()).await.unwrap().unwrap();
+        exchange.respond(&ok(Some(WINDOWS as u64 + 1))).await.unwrap();
+        exchange.write(&Lease::from(pattern())).await.unwrap();
+
+        // The client has not read the first chunk. The next write needs a WINDOW_UPDATE.
+        let mut owner = Box::pin(server.request());
+        assert!(
+            owner
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let last = Lease::from(&b"!"[..]);
+        let mut write = Box::pin(exchange.write(&last));
+        assert!(write.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+
+        // Shutdown won the race with the next request. Only the handler can read the credit now.
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        drop(owner);
+        server.shutdown(Clock.deadline(PATIENCE)).unwrap();
+        assert_ne!(
+            wakes.0.load(Ordering::Relaxed),
+            0,
+            "the handler still waits for the cancelled owner"
+        );
+        let reading = tokio::spawn(async move {
+            response.response().await.unwrap();
+            let mut body = WriteLoan::new(Vec::with_capacity(WINDOWS + 1));
+            assert!(matches!(
+                response.collect(&mut body).await.unwrap(),
+                Collect::Complete(None)
+            ));
+            assert!(body.filled().strip_suffix(b"!") == Some(pattern().as_slice()));
+            drop(response);
+            client.close().await.unwrap();
+        });
+        within(write).await.unwrap();
+        exchange.finish().await.unwrap();
+        drop(exchange);
+        let closed = within(server.close()).await.unwrap();
+        within(reading).await.unwrap();
+        assert_eq!(closed.result, Ok(()));
+    });
+}
+
+#[test]
 fn a_close_of_the_server_drains_accepted_streams_refuses_new_ones_and_joins_each_handler_task() {
     on_each_runtime(|| async {
         let before = tokio::runtime::Handle::current().metrics().num_alive_tasks();
