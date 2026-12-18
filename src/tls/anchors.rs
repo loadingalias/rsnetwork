@@ -14,10 +14,14 @@ use crate::drive::{Error, Kind};
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native;
+#[cfg(target_os = "windows")]
+mod windows;
 #[cfg(target_os = "macos")]
 use macos::system;
+#[cfg(target_os = "windows")]
+use windows::system;
 
 /// The most bytes that one read takes from the files or native stores: about twenty times the
 /// bundle of a Linux distribution.
@@ -64,6 +68,9 @@ pub enum Source {
     /// The macOS user, admin and system trust settings. A grant limited to one application,
     /// name or key use cannot supply a general TLS server anchor.
     MacOS,
+    /// The Windows `ROOT` and `Disallowed` stores. Windows can download roots on demand.
+    /// This reader uses only the certificates that are already present.
+    Windows,
     /// The bundle file of the Linux distribution at this path. The tools of the distribution
     /// remove each distrusted root from it, for example `update-ca-certificates` on Debian and
     /// `update-ca-trust` on Fedora.
@@ -83,6 +90,7 @@ impl Anchors {
     /// Reads the trust anchors of the operating system. With `SSL_CERT_FILE` or `SSL_CERT_DIR`
     /// set, it reads only what they name. On Linux, it reads the first bundle file of the
     /// distribution that exists. On macOS, it reads the user, admin and system trust settings.
+    /// On Windows, it reads the local contents of `ROOT` and `Disallowed`.
     ///
     /// It refuses with [`Kind::Unsupported`] when the target has no reader of its own anchors,
     /// or the system has no bundle, with [`Kind::Misuse`] when a file or a directory cannot be
@@ -211,7 +219,7 @@ fn system() -> Result<Anchors, Error> {
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn system() -> Result<Anchors, Error> {
     Err(Error::new(
         Kind::Unsupported,

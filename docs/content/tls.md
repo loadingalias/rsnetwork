@@ -86,7 +86,11 @@ fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
    over a grant. The reader excludes a denied certificate even when the denial has restrictions.
    It accepts grants for all uses or TLS servers. A grant restricted to a name, application or key
    use adds no anchor. These rules have run evidence on Apple silicon.
-4. On another target, it returns `Kind::Unsupported`. Supply `Trust::Roots` or set `SSL_CERT_FILE`.
+4. On Windows, it reads the current user's `Disallowed` and `ROOT` stores, including machine
+   certificates. It excludes denied certificates and roots whose key uses exclude TLS server
+   authentication. Windows can download roots on demand. The reader uses only local certificates,
+   so a root may be missing. The supported target is Windows Server 2025 x86_64.
+5. On another target, it returns `Kind::Unsupported`. Supply `Trust::Roots` or set `SSL_CERT_FILE`.
 
 `Trust::Roots(&roots)` trusts only `roots`. They replace the anchors of the system: a chain to a
 system root then refuses.
@@ -100,9 +104,11 @@ Know these limits of the anchors of the system:
 - Revocation uses only the lists that you give `ClientConfig::with_crls`.
 - A read takes at most `ANCHOR_BYTES_MAX` (4 MiB) of files or certificate data.
   It checks at most `DIRECTORY_ENTRIES_MAX` (4,096) entries per directory.
-  Native stores have a limit of 4,096 certificates and 4,096 rules per read.
+  Native stores have a limit of 4,096 certificates per read. The macOS reader checks at most
+  4,096 trust rules. On Windows the key uses of one certificate must fit in 4 KiB.
 
-`Anchors::source()` gives `Source::Bundle(path)`, `Source::MacOS` or `Source::Environment { file, directories }`.
+`Anchors::source()` gives `Source::Bundle(path)`, `Source::MacOS`, `Source::Windows` or
+`Source::Environment { file, directories }`.
 `Anchors::count()` gives the number of anchors, and `Anchors::ignored()` the number of
 certificates of the source that cannot be an anchor. Each connection also reports the source in
 [`Peer::trust`](#negotiated-facts).

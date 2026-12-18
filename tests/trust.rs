@@ -167,8 +167,9 @@ fn file(name: &str, pem: &[u8]) -> std::path::PathBuf {
     path
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
+#[cfg_attr(target_os = "windows", ignore = "the recorded root must be in the local ROOT store")]
 fn the_system_anchors_verify_a_recorded_public_chain() {
     environment(None, None);
     let anchors = Anchors::system().unwrap();
@@ -177,9 +178,11 @@ fn the_system_anchors_verify_a_recorded_public_chain() {
     std::assert_matches!(source, Some(Source::Bundle(_)));
     #[cfg(target_os = "macos")]
     assert_eq!(source, Some(Source::MacOS));
+    #[cfg(target_os = "windows")]
+    assert_eq!(source, Some(Source::Windows));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
 #[ignore = "needs a system trust store that distrusts the root of the recording"]
 fn a_distrusted_system_root_verifies_no_chain() {
