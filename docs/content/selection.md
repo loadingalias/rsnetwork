@@ -14,8 +14,10 @@ see [the automatic client](#the-automatic-client). To use one version only, see
 
 `rsnetwork::bind::auto::Client` is one request call over HTTP/1.1, HTTP/2, and HTTP/3. It holds a
 pool and a selector, resolves the name, races QUIC and TCP with TLS, and puts the winner in the
-pool. It starts no task. On Tokio its name is `rsnetwork_tokio::client::Client`. Its tests in
-`rsnetwork-tokio/tests/auto.rs` are its run evidence, on macOS (aarch64) over loopback.
+pool. Each HTTP/2 connection owns a driver task. The client joins it at close.
+
+On Tokio, use `rsnetwork_tokio::client::Client`. The tests in `rsnetwork-tokio/tests/auto.rs`
+run over loopback on macOS (aarch64).
 
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
 2. Make a `bind::auto::Config`: the TLS configuration with `h3` in its protocols, the limits, the

@@ -2,11 +2,8 @@
 //! application.
 //!
 //! - [`client::Http1`], [`client::Http2`], [`server::Http`], and [`tls::Stream`] are the
-//!   connections of the core on a Tokio TCP socket. Each call awaits the progress that it needs,
-//!   so a body read moves its own bytes: no task and no second object to poll.
-//! - On HTTP/2, each stream has its own handle, a [`client::Exchange`] or a [`server::Exchange`],
-//!   which can go to a task of its own. The handle that awaits drives the shared connection, and
-//!   wakes only the handles whose streams changed.
+//!   connections of the core on a Tokio TCP socket. Each HTTP/2 client starts one driver task
+//!   and joins it at close. Each stream has a handle that can move to another task.
 //! - [`server::Server`] accepts connections, drives each one in a task of its own, and runs the
 //!   handler once for each request: on HTTP/2 in a task for each stream. Its close stops the
 //!   accepts, drains each connection, and joins each task.

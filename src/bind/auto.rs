@@ -5,7 +5,7 @@
 //! candidates with the selection policy of the core, races QUIC and TCP with TLS, and puts the
 //! winner in the pool. Each step is a policy of the core: the [`Pool`], the [`Selector`], and the
 //! race of [`client::establish`]. This module adds the effects of the binding, through its
-//! [`Dialer`], and one [`Sent`] type for the request in flight. The client starts no task.
+//! [`Dialer`], and one [`Sent`] type for the request in flight. Each pooled HTTP/2 connection owns one driver task.
 
 use core::future::poll_fn;
 use core::mem::DropGuard;
@@ -45,7 +45,7 @@ pub trait Dialer: Clone {
     /// The UDP socket of the QUIC endpoint of the binding.
     type Udp: Udp;
     /// The transport of one TCP connection of the client.
-    type Tcp: Share<Connection = client::Http>;
+    type Tcp: super::client::Spawn<Connection = client::Http>;
 
     /// Connects a TCP stream to `peer`. A future that drops closes its socket.
     fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<<Self::Tcp as Transport>::Stream>>;
@@ -418,7 +418,7 @@ impl<D: Dialer> Client<D> {
                 Next::Take(id, mut conn, report) => {
                     let alive = match &mut conn {
                         Conn::Http1(client) => client.as_mut().is_some_and(Http1::alive),
-                        Conn::Http2(client) => client.alive(),
+                        Conn::Http2(client) => !client.ended(),
                         Conn::Http3(client) => !client.ended(),
                     };
                     if !alive {

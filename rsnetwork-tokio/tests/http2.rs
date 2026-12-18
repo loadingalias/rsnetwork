@@ -5,9 +5,13 @@
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
+#![feature(tcp_linger)]
 
+#[path = "../../tests/binding/h2.rs"]
+mod peer;
 #[expect(dead_code, reason = "the HTTP/2 cases use only the HTTP/2 helpers and the proxy")]
 mod support;
+use peer::{C31, frame, preface, raw};
 
 use core::future::poll_fn;
 use core::num::NonZeroUsize;
@@ -190,11 +194,6 @@ fn a_slow_body_meets_its_deadline_on_its_stream_while_another_task_drives_the_co
             };
             let server = serve(transport, listener, handler);
             let client = support::h2_client(transport, address).await;
-            // This task drives the connection while the exchanges of the test wait.
-            let driving = tokio::spawn({
-                let client = client.clone();
-                async move { client.drive().await }
-            });
             let started = Instant::now();
             let mut slow = client
                 .send(&request(b"/slow", Some(0)), Clock.deadline(DEADLINE))
@@ -229,7 +228,6 @@ fn a_slow_body_meets_its_deadline_on_its_stream_while_another_task_drives_the_co
             drop(quick);
             release.notify_one();
             within(client.close()).await.unwrap();
-            assert_eq!(within(driving).await.unwrap(), Ok(()), "{transport:?}");
             within(server.close(Clock.deadline(PATIENCE))).await;
         }
     });
@@ -244,63 +242,104 @@ impl Wake for Wakes {
     }
 }
 
-/// The call that drives the connection drops before its end, for example in a `select!` with a
-/// timeout. The handle of another task wakes, drives the connection, and gets its response. A
-/// call that keeps its place after its drop stalls each other handle.
+/// Until this task yields, a current-thread runtime cannot poll the driver.
 #[test]
-fn a_call_that_drops_while_it_drives_wakes_another_handle_to_drive() {
-    on_each_runtime(|| async {
+fn only_the_client_driver_sends_and_a_cancelled_close_returns_the_join() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
         let (listener, address) = support::listener().await;
-        // The server answers the second request at `answer`, and ends the first at `release`.
-        let (answer, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let handler = {
-            let (answer, release) = (Arc::clone(&answer), Arc::clone(&release));
-            move |mut exchange: Exchange| {
-                let (answer, release) = (Arc::clone(&answer), Arc::clone(&release));
-                async move {
-                    if exchange.head().target().as_bytes() == b"/first" {
-                        release.notified().await;
-                        return Ok(());
-                    }
-                    answer.notified().await;
-                    exchange.respond(&ok(Some(0))).await
-                }
-            }
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let mut peer = peer.into_std().unwrap();
+        stream.writable().await.unwrap();
+        let tasks = runtime.metrics().num_alive_tasks();
+        let client = rsnetwork_tokio::client::Http2::new(
+            support::core_h2_client(Transport::Plain),
+            stream,
+            support::pools(&support::budget()),
+        )
+        .unwrap();
+        let head = request(b"/", Some(0));
+        let cx = &mut Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(exchange)) = pin!(client.send(&head, Clock.deadline(PATIENCE))).poll(cx) else {
+            panic!("a free stream takes the request before the driver runs")
         };
-        let server = serve(Transport::Plain, listener, handler);
-        let client = support::h2_client(Transport::Plain, address).await;
-        let deadline = Clock.deadline(PATIENCE);
-        let mut first = within(client.send(&request(b"/first", Some(0)), deadline))
-            .await
-            .unwrap();
-        let mut second = within(client.send(&request(b"/second", Some(0)), deadline))
-            .await
-            .unwrap();
-        // The call of the first exchange waits for its response, and drives the connection.
-        let mut driving = Box::pin(first.response());
-        let noop = &mut Context::from_waker(Waker::noop());
-        assert!(
-            driving.as_mut().poll(noop).is_pending(),
-            "a response came before the server sent it"
-        );
-        // The call of the second exchange waits for its stream, with a waker of the test.
-        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut waiting = Box::pin(second.response());
-        assert!(waiting.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
-        drop(driving);
-        assert_eq!(
-            wakes.0.load(Ordering::Relaxed),
-            1,
-            "the drop of the driver woke no handle to drive"
-        );
-        answer.notify_one();
-        assert_eq!(within(waiting).await.unwrap().status().code(), 200);
-        drop((first, second));
-        release.notify_one();
+        assert_eq!(peer.read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(runtime.metrics().num_alive_tasks(), tasks + 1);
+        // No client call runs while the server waits for the request.
+        let mut server = rsnetwork_tokio::server::Http::new(
+            support::core_h2_server(Transport::Plain),
+            tokio::net::TcpStream::from_std(peer).unwrap(),
+            support::pools(&support::budget()),
+        )
+        .unwrap();
+        let request = within(server.request()).await.unwrap().unwrap();
+        assert_eq!(request.head().target().as_bytes(), b"/");
+        drop((request, exchange));
+        assert!(pin!(client.clone().close()).poll(cx).is_pending());
         within(client.close()).await.unwrap();
-        within(server.close(Clock.deadline(PATIENCE))).await;
+        assert_eq!(runtime.metrics().num_alive_tasks(), tasks);
     });
+}
+
+#[test]
+fn the_last_handle_cancels_an_idle_driver_while_the_peer_stays_open() {
+    on_each_runtime(|| async {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        let (listener, address) = support::listener().await;
+        let client = support::h2_client(Transport::Plain, address).await;
+        let (peer, _) = listener.accept().await.unwrap();
+        within(peer.readable()).await.unwrap();
+        assert_eq!(metrics.num_alive_tasks(), before + 1);
+        drop(client);
+        within(async {
+            while metrics.num_alive_tasks() != before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    });
+}
+
+#[test]
+fn runtime_shutdown_wakes_the_exchange_and_releases_the_socket_before_the_last_handle_drops() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut exchange, mut peer) = runtime.block_on(async {
+        let (listener, address) = support::listener().await;
+        let client = support::h2_client(Transport::Plain, address).await;
+        let (peer, _) = listener.accept().await.unwrap();
+        let exchange = client
+            .send(&request(b"/", Some(0)), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
+        (exchange, peer.into_std().unwrap())
+    });
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let cx = &mut Context::from_waker(&waker);
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut response = pin!(exchange.response());
+    assert!(response.as_mut().poll(cx).is_pending());
+    drop(runtime);
+    assert!(wakes.0.load(Ordering::Relaxed) > 0);
+    assert!(matches!(response.poll(cx), Poll::Ready(Err(error)) if error.kind() == Kind::Cancelled));
+    // The peer can have the preface and the request already. A live socket would time out.
+    let end = peer.read_exact(&mut [0; 4096]).unwrap_err();
+    assert!(
+        matches!(
+            end.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "{end:?}"
+    );
 }
 
 /// How the client ends the stream of an exchange with no call of that stream.
@@ -313,7 +352,7 @@ enum Ending {
 }
 
 #[test]
-fn a_stream_that_ends_with_no_call_resets_while_the_exchange_of_another_task_drives() {
+fn a_stream_that_ends_with_no_call_resets_while_another_stream_waits() {
     on_each_runtime(|| async {
         for transport in [Transport::Plain, Transport::Tls] {
             let (listener, address) = support::listener().await;
@@ -345,7 +384,7 @@ fn a_stream_that_ends_with_no_call_resets_while_the_exchange_of_another_task_dri
             };
             let server = serve(transport, listener, handler);
             let client = support::h2_client(transport, address).await;
-            // The wait of this task drives the connection. Its own deadline comes after the
+            // This request stays open. Its own deadline comes after the
             // patience of each wait of the test.
             let slow = tokio::spawn({
                 let client = client.clone();
@@ -524,26 +563,11 @@ fn a_reset_of_the_transport_ends_each_body_in_flight_as_reset_not_complete() {
             }
             server.close().await.unwrap()
         });
-        let client = support::h2_client(Transport::Plain, address).await;
-        let mut exchanges = Vec::new();
-        for target in [&b"/a"[..], b"/b"] {
-            let mut exchange = client
-                .send(&request(target, Some(10)), Clock.deadline(PATIENCE))
-                .await
-                .unwrap();
-            exchange.write(&Lease::from(&b"four"[..])).await.unwrap();
-            exchanges.push(exchange);
-        }
-        // The client drives the connection until the server read both parts.
-        let driving = tokio::spawn({
-            let client = client.clone();
-            async move { client.drive().await }
-        });
+        let peer = peer::partial_requests(address);
         for _ in 0..2 {
             within(reads.recv()).await.unwrap();
         }
-        driving.abort();
-        drop((client, exchanges, driving.await));
+        drop(peer);
         let closed = within(serving).await.unwrap();
         assert!(
             matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
@@ -610,14 +634,9 @@ fn a_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_partial() {
             let closed = server.close().await.unwrap();
             (closed, exchange.delivery())
         });
-        let client = support::h2_client(Transport::Plain, address).await;
-        let mut exchange = client
-            .send(&request(b"/", Some(0)), Clock.deadline(PATIENCE))
-            .await
-            .unwrap();
-        exchange.response().await.unwrap();
+        let peer = peer::reset_peer(address, &frame(1, 5, 1, C31));
         within(finish).await.unwrap();
-        drop((exchange, client));
+        drop(peer);
         let (closed, delivery) = within(serving).await.unwrap();
         assert!(
             matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
@@ -863,35 +882,6 @@ fn a_close_that_the_caller_drops_aborts_each_task_of_the_server_as_a_drop_of_the
     });
 }
 
-/// A raw HTTP/2 client: the connection preface with an empty SETTINGS frame, and then `frames`.
-/// A second thread reads each byte of the server until the end of its stream, and gives them.
-fn raw(address: core::net::SocketAddr, frames: Vec<u8>) -> thread::JoinHandle<Vec<u8>> {
-    let socket = TcpStream::connect(address).unwrap();
-    // The timeout is set before the first byte goes out: macOS refuses the call on a socket that
-    // the server closed.
-    socket.set_read_timeout(Some(PATIENCE)).unwrap();
-    let mut reader = socket.try_clone().unwrap();
-    let reading = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        drop(reader.read_to_end(&mut bytes));
-        bytes
-    });
-    thread::spawn(move || {
-        let mut socket = socket;
-        let preface = [&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], &frame(0x4, 0, 0, b"")].concat();
-        // The server can end the connection before the last frame, so a write can fail.
-        drop(socket.write_all(&[preface, frames].concat()));
-        drop(socket.shutdown(Shutdown::Write));
-        reading.join().unwrap()
-    })
-}
-
-/// A frame: its header and its payload (RFC 9113, section 4.1).
-fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
-    let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
-    [&length[1..], &[kind, flags], &stream.to_be_bytes(), payload].concat()
-}
-
 /// The frames of `bytes`: the type, the flags, and the payload of each.
 fn frames(mut bytes: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
     let mut frames = Vec::new();
@@ -905,9 +895,6 @@ fn frames(mut bytes: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
     }
     frames
 }
-
-/// The header block of RFC 7541, C.3.1: a GET of `/` at `www.example.com`.
-const C31: &[u8] = b"\x82\x86\x84\x41\x0fwww.example.com";
 
 #[test]
 fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
@@ -997,8 +984,7 @@ fn a_ping_and_settings_flood_from_a_peer_that_reads_late_gets_each_answer_in_its
             let socket = TcpStream::connect(address).unwrap();
             let mut writer = socket.try_clone().unwrap();
             let writing = thread::spawn(move || {
-                let preface = [&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], &frame(0x4, 0, 0, b"")].concat();
-                writer.write_all(&[preface, pings].concat()).unwrap();
+                writer.write_all(&[preface(), pings].concat()).unwrap();
                 writer.shutdown(Shutdown::Write).unwrap();
             });
             // The peer reads nothing for a while, so the output of the server fills.

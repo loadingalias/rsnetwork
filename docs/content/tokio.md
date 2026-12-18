@@ -1,11 +1,10 @@
 # Run the engines on Tokio
 
 The package `rsnetwork-tokio` runs the HTTP/1.1 and HTTP/2 clients, the server of both versions,
-and the TLS stream of rsnetwork on the Tokio runtime of your application. Each call awaits the
-progress that it needs, so a body read moves its own bytes. You poll no second object, and the
-client spawns no task. On HTTP/2, each stream has its own handle, which can go to a task of its
-own. A server spawns one task for each connection, and on HTTP/2 one task for each stream. It owns
-each task, and joins it at its close.
+and the TLS stream of rsnetwork on the Tokio runtime of your application. An HTTP/2 client starts one driver task
+per connection and joins it at close. Each stream has a handle that can move to another task.
+HTTP/1.1 clients and TLS streams move bytes in your calls. A server owns and joins each connection
+task and each HTTP/2 handler task.
 
 rsnetwork is in development and has no release. `rsnetwork-tokio` is a package of the rsnetwork
 repository. It has run evidence on macOS (aarch64), on the current-thread runtime and the
@@ -177,7 +176,7 @@ awaits what the core call says to wait for:
 | Type | Calls that await | Calls that do not wait |
 | --- | --- | --- |
 | `client::Http1` | `send`, `write`, `finish`, `finish_with_trailers`, `response`, `next`, `read_into`, `collect`, `close` | `delivered`, `cancel`, `negotiated`, `export` |
-| `client::Http2` | `send`, `drive`, `close` | `negotiated`, `export` |
+| `client::Http2` | `send`, `close` | `negotiated`, `export` |
 | `client::Exchange` | `write`, `finish`, `finish_with_trailers`, `response`, `next`, `read_into`, `collect`, `prioritize` | `delivered` |
 | `server::Http` | `request`, `close` | `shutdown` |
 | `server::Exchange` | `accept`, `respond`, `write`, `finish`, `finish_with_trailers`, `next`, `read_into`, `collect` | `head`, `cancel`, `prioritize`, `delivery`, `negotiated`, `export` |
@@ -191,10 +190,8 @@ awaits what the core call says to wait for:
 - `prioritize(priority)` sets the priority of a response (RFC 9218): on a client exchange it sends
   a PRIORITY_UPDATE, and waits while the output has no room. On a server exchange it does not
   wait. See [multiplexing](multiplexing.md#set-the-priority-of-a-response).
-- The bytes of a connection move only inside its calls. When you drive a `server::Http` yourself,
-  a call of the connection after the finish of an exchange, such as the next `request`, moves the
-  rest of the response. A `Server` makes that call in the task of each connection.
-- After a call gives its value, the binding writes its output at once, with no wait.
+- The HTTP/2 client driver and the server connection task move the bytes of all their streams.
+  When you drive a `server::Http` yourself, call `request` again to send any remaining response bytes.
 - `server::Http::request` gives each request on its own `server::Exchange`, or `None` when the
   connection takes no more requests: the client closed, the connection closes, or it ended. On
   HTTP/1.1, the next request comes after the exchange before it dropped and the transport accepted
@@ -260,24 +257,11 @@ while let Some(done) = tasks.join_next().await {
 client.close().await?;
 ```
 
-- **Drive.** The connection has no task of its own. The handle that awaits drives the connection
-  for each stream, under a short lock that no wait holds. After each turn, only the handles whose
-  streams changed wake. Thus a stalled body holds back only its own stream.
-- **Send.** A call returns when the connection took its output. The handle that drives writes the
-  output of each call before its turn together, so a burst of calls costs one write, and over TLS
-  one seal. With no other call that waits, a call writes its own output.
-- **Idle.** Only an awaited call drives the connection. While no exchange awaits, await
-  `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
-  of the server and reads a GOAWAY. `drive` gives the end of the connection.
-- **Places.** At the stream limit, `send` waits until a stream frees its place. The calls that
-  wait take the places in their order. A `send` that waits holds back no call of an open stream.
-- **Deadline.** The deadline of a request ends only its stream, with `RST_STREAM` and `CANCEL`,
-  also when no call of that stream runs. The calls of the stream then refuse with
-  `Kind::Deadline`, and `delivered()` gives the part of the body that arrived.
-- **Close.** `close()` ends each exchange in flight, sends GOAWAY, and over TLS `close_notify`.
-  Then it closes the socket. A connection whose last handle drops before its close resets.
+Create the client inside a Tokio runtime. `Http2::new` starts one driver task per connection.
+Outside a runtime, the constructor returns an `io::Error` that holds a `drive::Error` of `Kind::Misuse`.
+Call `client.close().await` to join the driver.
 
-The rules of each stream are those of the core [HTTP/2 client](client.md#http2). The
+See the [HTTP/2 client](client.md#http2) for stream deadlines and cancellation. The
 [multiplexed connection example](multiplexed-example.md) is a complete program with these rules
 over TLS: an idle body, a cancel, a deadline, backpressure, and the close of the server.
 

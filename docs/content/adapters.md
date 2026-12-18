@@ -7,10 +7,8 @@ connection: a `host::Connection`, a `client::Http1`, a `client::Http2`, a `serve
 Thus one binding takes any `C: Io` and moves the bytes of each. The binding calls the connection
 directly, and no dispatch layer is between the two.
 
-A binding for an async runtime also gives each connection its awaited calls, such as `send`,
-`response`, and `collect`. It does not write them. It implements two traits of `rsnetwork::bind`
-for its socket, which name only the effects of the runtime. Each awaited call comes from
-rsnetwork: see [write an async binding](#write-an-async-binding).
+An async binding supplies the runtime effects. `rsnetwork::bind` supplies the awaited calls,
+such as `send`, `response`, and `collect`. See [write an async binding](#write-an-async-binding).
 
 rsnetwork is in development and has no release.
 It has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
@@ -201,7 +199,7 @@ The calls of `rsnetwork::bind` keep these rules for each binding. A binding that
 ## Write an async binding
 
 `rsnetwork::bind` has each awaited call of the clients, the server, and the TLS stream, one time
-for each runtime. A binding implements two traits for its socket type, and gets each call. The
+for each runtime. The socket supplies the effects for each connection. The
 calls hold futures only: rsnetwork adds no executor, socket, or thread. Thus each fix of a call
 reaches each binding at once.
 
@@ -209,9 +207,12 @@ reaches each binding at once.
    `C: host::Io`. It holds the effects of the runtime on one connection that one task owns.
 2. Implement `bind::Share` for the same type. It holds the lock and the pointer of a connection
    that many handles share.
-3. Name the types of the binding as aliases of the types of `rsnetwork::bind`, on the socket of
+3. For HTTP/2 clients, implement `bind::client::Spawn`. Return a task handle from `spawn(driver)`.
+   Run `driver.run()` on the caller's runtime. Implement `cancel` for the last handle and `join` for close.
+   Cancelling the wait must leave the task available for another join.
+4. Name the types of the binding as aliases of the types of `rsnetwork::bind`, on the socket of
    each connection of the core.
-4. Mount a handler on an exchange of the server. Use `Exchange::mount(&adapter, &handler)` for an
+5. Mount a handler on an exchange of the server. Use `Exchange::mount(&adapter, &handler)` for an
    `http`-typed handler, and `Exchange::mount_tower(&adapter, &service, reader)` for a Tower
    service. A caller-driven host uses `server::Http::mount` and `mount_tower` instead: see
    [use your own event loop](tower.md#use-your-own-event-loop).
@@ -254,7 +255,7 @@ connection waits, so the turn moves it. A socket that sends with no call, as a s
 then keep the value in `state` until the socket took that output. With `Hold::Never`, another call
 waits. When `call` gives a value and queued output, give `Turn::Done(value, None)` at once, and do
 not move that output: the shared record wakes the call that waits, and its next turn moves the
-output of each call before it together. So a burst of calls costs one send, and over TLS one seal.
+output of several calls together. The HTTP/2 client driver can also combine writes across streams.
 A socket that drops before the release of its connection resets the connection.
 
 `bind::Share` has these items:
@@ -270,7 +271,7 @@ goes on in its next poll. The response loop of a mount lets the other tasks run 
 regions of a body. A runtime with a cooperative budget also takes one unit of it through
 `proceed`, at each turn that does not wait and at each region.
 
-The [Tokio binding](tokio.md) implements both traits for `rsnetwork_tokio::Socket`. It gives a
+The [Tokio binding](tokio.md) implements these traits for `rsnetwork_tokio::Socket`. It gives a
 mutex, the readiness of its socket, the slots of `host::Pools`, and its timer. The
 [rsasync binding](rsasync.md) implements them for `rsnetwork_rsasync::Socket`. It gives a cell or
 a mutex, the selected receive and the send queue of its stream, and the timers of its worker.

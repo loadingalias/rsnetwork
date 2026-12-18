@@ -65,8 +65,7 @@ that they use. Both clients have these calls with the same rules, so the cases a
 code.
 
 The client of `/idle` reads the head and the first part of the body. Then a task of its own
-awaits the rest. On HTTP/2, that wait drives the connection while the other cases run, so no task
-calls `client.drive()`. On HTTP/3, the task of the endpoint drives the connection. Before each
+awaits the rest. The client driver moves the HTTP/2 bytes. The endpoint task moves the HTTP/3 bytes. Before each
 later case, the example checks that the body of `/idle` still waits. The server sends the rest of
 `/idle` only after the timeout case.
 
@@ -79,7 +78,7 @@ later case, the example checks that the body of `/idle` still waits. The server 
 | Partial I/O | The client sends a buffered request body to `/echo`: `Body::Buffered`, one region that it could send again. The server sends each part of it back as the same view, with no copy. The client reads the echo with `read_into` into a region of 7 bytes, so each read gives a part of the body |
 | Backpressure | At first the client reads nothing of the body of `/large`, a one-shot body (`Body::OneShot`) of 64 views of one 16 KiB region. The window of the stream starts at 65,535 bytes on HTTP/2, and the client gives each QUIC stream 65,536 bytes, which also hold the frame headers of HTTP/3. So on both versions, the fourth chunk waits for its last bytes and the fifth write waits. Meanwhile `/quick` completes. Then the client reads each part with `next`, which gives the credit of its bytes back to the server. The client counts the bytes, drops each view at once, and collects none of the body |
 | Early cancellation | The client drops the exchange of `/cancel` after its first part. The stream resets, with `CANCEL` on HTTP/2 and `H3_REQUEST_CANCELLED` on HTTP/3, and the next write of the server refuses with `Kind::Partial`. `/quick` completes on the same connection after it |
-| Timeout | The client sends 4 bytes of the request body of `/late`, with a deadline of 200 ms, and then calls nothing on that stream. At the deadline, the connection resets the stream: on HTTP/2 the wait of `/idle` drives it, and on HTTP/3 the task of the endpoint, so the reset needs no call of `/late`. The server reads `Outcome::Reset` with the code of the cancel of the version, and the next call of `/late` refuses with `Kind::Deadline` |
+| Timeout | The client sends 4 bytes of the request body of `/late`, with a deadline of 200 ms, and then calls nothing on that stream. At the deadline the HTTP/2 driver or HTTP/3 endpoint resets the stream. The server reads `Outcome::Reset` with the code of the cancel of the version, and the next call of `/late` refuses with `Kind::Deadline` |
 | Idle | After the release, the rest of `/idle` arrives. The client kept each part as a view: 2 views, 8 bytes |
 | Shutdown | `server.close(deadline)` starts while `/drain` is in flight on each connection. The example polls the close one time, so the server knows of the close before the next request. That request is not processed on either connection: it refuses with `Kind::Misuse` or `Kind::Overload`, and the client can send it again on a new connection. Each `/drain` completes, the clients close, and the close joins each task of the server and closes its QUIC endpoint. The HTTP/3 client of the trust failure ended in its handshake, so the report does not count it |
 

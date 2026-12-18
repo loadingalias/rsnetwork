@@ -2,7 +2,35 @@
 //! of which awaits the progress that it needs. The calls are those of
 //! [`rsnetwork::bind::client`] on the rsasync [`Socket`].
 
+use rsasync::task::{CancelHandle, Join, Outcome};
+use rsnetwork::bind::client::{Carry, Driver, Spawn};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::shared::Streams;
+
 use crate::Socket;
+
+impl<S: crate::Tcp, C> Spawn for Socket<S, C>
+where
+    C: Carry<rsnetwork::client::Http2> + Streams + Send + 'static,
+{
+    type Task = (CancelHandle, Join<Result<(), Error>>);
+
+    fn spawn(driver: Driver<Self>) -> Result<Self::Task, Error> {
+        let task = S::spawn_client(driver)?;
+        Ok((task.cancel_handle(), task.join()))
+    }
+
+    fn cancel(task: &Self::Task) {
+        task.0.cancel();
+    }
+
+    async fn join(task: &mut Self::Task) -> Result<(), Error> {
+        match (&mut task.1).await {
+            Outcome::Completed(end) => end,
+            _ => Err(Error::new(Kind::Cancelled, "the HTTP/2 driver stopped")),
+        }
+    }
+}
 
 /// One HTTP/1.1 client connection on a TCP stream `S` of rsasync: a local stream, or a movable
 /// stream, with which the client is `Send` ([`Tcp`](crate::Tcp)).
@@ -23,13 +51,9 @@ pub type Http1<S> = rsnetwork::bind::client::Http1<Socket<S, rsnetwork::client::
 /// It has the calls of [`rsnetwork::client::Http2`], with its rules. Make it with
 /// `Http2::new(client, stream, pools)`, as [`Http1`]. A clone is one more handle of the same
 /// connection. `send` gives an [`Exchange`], the handle of one stream, which can go to a task of
-/// its own. The handle that awaits drives the connection for each stream, and wakes only the
-/// handles whose streams changed: no task, no channel, and no copy. Each handle puts its own
-/// output into the send queue of the stream. Thus a stalled body holds back only its own stream.
-///
-/// Only an awaited call drives the connection. While no exchange awaits, await `drive`, so the
-/// client answers the control frames of the server. A connection whose last handle drops before
-/// its close resets.
+/// its own. One driver on the caller's runtime moves the bytes of every stream, even while
+/// the client is idle. Call `close` to join the driver. If the last client or exchange drops
+/// first, it cancels the driver and resets the socket.
 pub type Http2<S> = rsnetwork::bind::client::Http2<Socket<S, rsnetwork::client::Http2>>;
 
 /// One exchange of an [`Http2`] connection: a request and its response on one stream.

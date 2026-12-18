@@ -200,26 +200,10 @@ client.close().await?;
 Here, `limits` is a `client::Limits`, `budget` a `capacity::Budget`, and `pools` a `host::Pools`,
 as for each connection of the binding.
 
-- **Drive.** The connection has no task of its own. The handle that awaits drives the connection
-  for each stream: it waits for the receive and the send queue of the stream. After each turn,
-  only the handles whose streams changed wake. Thus a stalled body holds back only its own stream.
-- **Send.** A call returns when the connection took its output. The handle that drives puts the
-  output of each call before its turn into the send queue together, so a burst of calls costs one
-  place of the queue, and over TLS one seal. A call does not wait for that turn. With no other
-  call that waits, a call puts its own output into the send queue.
-- **Idle.** Only an awaited call drives the connection. While no exchange awaits, await
-  `client.drive()`, for example in a task of your own, so the client answers the SETTINGS and PING
-  of the server and reads a GOAWAY. `drive` gives the end of the connection.
-- **Places.** At the stream limit, `send` waits until a stream frees its place, until the deadline
-  of its request. The calls that wait take the places in their order. A `send` that waits holds
-  back no call of an open stream.
-- **Deadline.** The deadline of a request ends only its stream, also when no call of that stream
-  runs. Over TLS, a `send` before the handshake completed holds the request until the handshake,
-  when no other call of the connection waits. When the deadline comes first, `send` gives
-  `Kind::Deadline`, and its stream leaves the connection. With another call that waits, `send`
-  gives the exchange at once, and `response` gives `Kind::Deadline`.
-- **Close.** `close()` ends each exchange in flight, sends GOAWAY, and over TLS `close_notify`.
-  Then it closes the stream. A connection whose last handle drops before its close resets.
+Allow one driver task per HTTP/2 client connection. A local stream uses its local worker.
+A movable stream uses the movable pool. If no slot is free, `Http2::new` returns an `io::Error`
+that holds a `drive::Error` of `Kind::Overload`. Free a slot before you start another connection.
+Call `client.close().await` to join the driver. See the [HTTP/2 client](client.md#http2) for deadlines and cancellation.
 
 On a server, each HTTP/2 request gets a handler task of its own in the mode of its connection: a
 task of the worker of a local connection, or a movable task. So the requests of one connection run
@@ -306,10 +290,13 @@ call, a completion waits while its home worker runs a long poll: keep each poll 
 
 ## Sends
 
-Each output of a connection goes into the send queue of its stream, in stream order. The driver
-sends the queue, also while no call of the connection runs: on the local workers, the driver of
-the worker; on the movable pool, one drain at a time, at the worker where an admission started it.
-So:
+Each stream has a send queue of 16 regions. The runtime drains it in order, even between calls.
+A local worker drains its own queues. In the movable pool, the worker that starts a drain finishes it.
+
+On HTTP/2, each stream can hold one body chunk. A write returns when the connection accepts that chunk.
+The next write waits for room. The client driver or server connection task sends chunks as the peer gives credit.
+
+For a TLS stream or an HTTP/1.1 connection, the following rules apply.
 
 - A write returns when the send queue took its bytes. It waits only while the queue has no room
   for them, and the next byte that the kernel takes gives that room.
@@ -319,23 +306,10 @@ So:
 - A TLS write before the handshake completed drives the handshake, and returns after it. A
   `client::Http1` that sends its request before the handshake meets the deadline of the request in
   `send`, also when the server never answers.
-- After the last write, the driver goes on to send each byte while the runtime runs, also when
-  your code makes no more call on the connection.
-- On a connection that several handles share, a call waits for the send queue only while no
-  other call of the connection waits: then no other call can move its output. With another call
-  that waits, the call returns when the connection took its output, and the call that drives
-  moves it into the send queue. So the handler of an HTTP/1.1 request has the rules above.
-- On HTTP/2, the connection holds one body chunk for each stream until the turn of that stream
-  and the window of the peer. A write returns when the connection took its chunk. The next write
-  of the stream waits for the chunk, and only its stream wakes it. The call that drives moves the
-  chunks that wait into the send queue, so a connection with a chunk that waits needs a call that
-  awaits.
 - The connection learns the exact prefix that the kernel took, with no system call. Over TLS, it
   counts the plaintext of complete records only.
 - A write after the transport failed refuses with `Kind::Partial`. A TLS close that meets a reset
   gives `Kind::Partial` too: the peer did not take each byte and `close_notify`.
-
-The send queue of each stream holds 16 regions.
 
 ## Close
 

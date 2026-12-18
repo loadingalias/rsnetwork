@@ -1,7 +1,7 @@
 //! The awaited calls of a runtime binding: one implementation of the clients, the server, and
 //! the TLS stream, for each runtime.
 //!
-//! A binding implements two traits for its socket, and nothing else:
+//! A binding implements the effects of its runtime on a socket.
 //!
 //! - [`Transport`] holds the effects of the binding on one connection that one task owns. Its
 //!   turn moves the bytes of the connection on the I/O path of the binding. Its wait makes the
@@ -10,13 +10,13 @@
 //! - [`Share`] holds the lock and the pointer of a connection that many handles share. An
 //!   example is an HTTP/2 connection whose streams run in tasks of their own. The record of the
 //!   handles that wait, and the wake rules, are those of [`host::shared`](crate::host::shared).
+//! - [`client::Spawn`] lets a shared HTTP/2 client start, cancel and join its driver task.
 //!
 //! Then [`client::Http1`], [`client::Http2`], [`server::Http`], and `tls::Stream` on that socket
 //! have each awaited call. QUIC has its own module, `quic`, with the `tls` and `udp` features: a
 //! driver for each UDP socket, which a binding runs in one task, and the handles of its
-//! connections and streams, on the effects of the trait `quic::Socket`. Each call awaits the progress that it needs, so a body read moves its
-//! own bytes. This module holds futures only: no executor, socket, or thread. A call adds no
-//! allocation, boxed future, or clone of its own to those of the binding.
+//! connections and streams, on the effects of the trait `quic::Socket`. The core holds futures
+//! only. It adds no executor, socket, thread or boxed future.
 //!
 //! A call does at most 32 turns in one poll. Then it lets the other tasks of its thread run, and
 //! goes on in its next poll. A runtime with a cooperative budget also takes one unit of it at each
@@ -235,38 +235,43 @@ pub async fn until<B: Transport, T>(
 /// connection, as [`Io::release`] says: a close that waits for its output, and a reset of the
 /// transport, end only in a drive.
 async fn release<B: Transport>(transport: &mut B) -> Result<<B::Connection as Io>::End, Error> {
-    let released = until(transport, |connection, now| {
-        if connection.release().is_none() {
-            connection.advance(now)?;
-        }
-        Ok(connection.release())
-    })
-    .await?;
+    let released = until(transport, releasing).await?;
     released.ok_or(Error::new(Kind::Misuse, "the connection released with no end"))
+}
+
+/// A release must drive pending output even after the last application call.
+fn releasing<C: Io>(connection: &mut C, now: Instant) -> Result<Option<C::End>, Error> {
+    if connection.release().is_none() {
+        connection.advance(now)?;
+    }
+    Ok(connection.release())
 }
 
 /// The transport of a shared connection, as the record of [`host::shared`] drives it.
 ///
 /// [`host::shared`]: crate::host::shared
-struct Link<B>(B);
+struct Link<B, A> {
+    socket: B,
+    task: A,
+}
 
-impl<B: Transport<Connection: Streams>> shared::Transport for Link<B> {
+impl<B: Transport<Connection: Streams>, A> shared::Transport for Link<B, A> {
     type Connection = B::Connection;
     type Interest = B::Interest;
 
     fn connection_mut(&mut self) -> &mut B::Connection {
-        self.0.connection_mut()
+        self.socket.connection_mut()
     }
 }
 
 /// The state that the handles of one connection share: the transport, and the record of the
 /// handles that wait.
-type State<B> = shared::Shared<Link<B>>;
+type State<B, A = ()> = shared::Shared<Link<B, A>>;
 
 /// One handle of a connection that many handles share.
-struct Handle<B: Share<Connection: Streams>>(B::Shared<State<B>>);
+struct Handle<B: Share<Connection: Streams>, A = ()>(B::Shared<State<B, A>>);
 
-impl<B: Share<Connection: Streams>> Clone for Handle<B> {
+impl<B: Share<Connection: Streams>, A> Clone for Handle<B, A> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -291,32 +296,19 @@ enum Next<T> {
 impl<B: Share<Connection: Streams>> Handle<B> {
     /// Binds `connection` to `stream`, as [`Transport::new`] does, for many handles.
     fn new(connection: B::Connection, stream: B::Stream, pools: Pools) -> io::Result<Self> {
-        B::new(connection, stream, pools).map(Self::from_transport)
+        let transport = B::new(connection, stream, pools)?;
+        Ok(Self(B::share(shared::Shared::new(Link {
+            socket: transport,
+            task: (),
+        }))))
     }
+}
 
-    /// Shares `transport`, a transport that one task owned so far.
-    fn from_transport(transport: B) -> Self {
-        Self(B::share(shared::Shared::new(Link(transport))))
-    }
-
+impl<B: Share<Connection: Streams>, A> Handle<B, A> {
     /// Runs `look`, a call that changes nothing that a wait depends on, such as a read of the
     /// negotiated protocol.
     fn look<R>(&self, look: impl FnOnce(&mut B::Connection) -> R) -> R {
-        B::with(&self.0, |state| look(state.transport_mut().0.connection_mut()))
-    }
-
-    /// Runs `f` with the transport, under the lock, for a turn with no wait of a connection that
-    /// no call waits for.
-    #[cfg(all(
-        feature = "tls",
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))]
-    fn with_transport<R>(&self, f: impl FnOnce(&mut B) -> R) -> R {
-        B::with(&self.0, |state| f(&mut state.transport_mut().0))
+        B::with(&self.0, |state| look(state.transport_mut().socket.connection_mut()))
     }
 
     /// Runs `change`, a call that does not wait, such as a cancel, the close of a stream, or a
@@ -404,7 +396,7 @@ impl<B: Share<Connection: Streams>> Handle<B> {
                         } else {
                             Hold::Never
                         };
-                        let turn = |link: &mut Link<B>| link.0.turn(call, state.get_or_insert_default(), hold);
+                        let turn = |link: &mut Link<B, A>| link.socket.turn(call, state.get_or_insert_default(), hold);
                         shared.turn(registration, cx.waker(), turn, wakes)
                     };
                     match step {
@@ -412,7 +404,7 @@ impl<B: Share<Connection: Streams>> Handle<B> {
                         Step::Now => Next::Now,
                         Step::Pending => Next::Pending,
                         Step::Drive(interest) => {
-                            match shared.transport_mut().0.ready(
+                            match shared.transport_mut().socket.ready(
                                 cx,
                                 interest,
                                 timer.as_mut(),
@@ -442,9 +434,11 @@ impl<B: Share<Connection: Streams>> Handle<B> {
 
     /// Closes the transport, as [`Transport::close`] does. A call after it gives what a call after
     /// the release gives.
-    async fn close(&self) {
-        let closed = B::with(&self.0, |state| state.transport_mut().0.close());
+    fn close(&self) -> impl Future<Output = ()> + use<B, A> {
+        let closed = B::with(&self.0, |state| state.transport_mut().socket.close());
         // The connection released, so the output that did not go makes the close reset.
-        let _unsent = closed.await;
+        async move {
+            let _unsent = closed.await;
+        }
     }
 }

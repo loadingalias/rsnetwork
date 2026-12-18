@@ -251,7 +251,7 @@ impl Http2 {
     /// Whether the connection takes a new request: it did not close, the server sent no GOAWAY,
     /// and it did not end.
     pub(crate) fn takes(&self) -> bool {
-        !self.closing && !self.goaway && !matches!(self.link.wait(), Wait::Ended(_))
+        self.end.is_none() && !self.closing && !self.goaway && !matches!(self.link.wait(), Wait::Ended(_))
     }
 
     /// Sends `request` on a new stream, with `deadline` for its exchange, at `now`, and gives the
@@ -571,6 +571,9 @@ impl Http2 {
     /// GOAWAY, and over TLS `close_notify`. Send the rest of the output, and then
     /// [`release`](Self::release) the client.
     pub fn close(&mut self, now: Instant) -> Result<(), Error> {
+        if self.closing {
+            return Ok(());
+        }
         self.closing = true;
         for exchange in &mut self.exchanges {
             exchange.left = true;
@@ -938,6 +941,14 @@ impl Http2 {
             Step::Request { .. } => {}
         }
         Ok(true)
+    }
+
+    /// A failed driver cannot move another byte. Wake every stream with the cause.
+    pub(crate) fn stopped(&mut self, error: Error) {
+        if self.end.is_none() && self.release().is_none() {
+            self.end = Some(error);
+            self.ended(Err(error));
+        }
     }
 
     /// The connection ended with `end`: each exchange in flight ends with it.

@@ -1,7 +1,6 @@
 //! HTTP/2 on the rsasync binding (N209): the streams of one connection in tasks of their own, on
-//! the local workers and on the movable pool. Each handle puts its output into the send queue of
-//! the stream in its own call, and the close of a server joins each handler task. The N103 and
-//! N104 cases whose result depends on the stream, the timer, or the tasks, and the N203 floods.
+//! the local workers and on the movable pool. The client owns its driver and joins it at close.
+//! The server joins each handler task. Includes stream deadlines, shutdown and the N203 floods.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -18,6 +17,9 @@
 )]
 #[macro_use]
 mod support;
+#[path = "../../tests/binding/h2.rs"]
+mod peer;
+use peer::{C31, frame, preface, raw};
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -60,10 +62,27 @@ async fn collect<S: Tcp>(exchange: &mut client::Exchange<S>) -> (bool, Vec<u8>) 
     (matches!(collected, Collect::Complete(None)), region.filled().to_vec())
 }
 
-/// One HTTP/2 frame.
-fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
-    let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
-    [&length[1..], &[kind, flags], &stream.to_be_bytes(), payload].concat()
+#[test]
+fn a_full_worker_refuses_a_second_client_and_close_returns_the_driver_slot() {
+    use support::local;
+
+    let runtime = local::builder().task_slots(1).build().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    local::on(&runtime, async {
+        let first = local::h2_client(Transport::Plain, address).await;
+        let second = client::Http2::new(
+            support::core_h2_client(Transport::Plain),
+            local::connect(address).await,
+            support::pools(),
+        );
+        let refused = second.unwrap_err().downcast::<Error>().unwrap();
+        assert_eq!(refused.kind(), Kind::Overload);
+        within(first.close()).await.unwrap();
+        let next = local::h2_client(Transport::Plain, address).await;
+        within(next.close()).await.unwrap();
+    });
+    assert!(!runtime.shutdown().expired());
 }
 
 /// The whole frames of `bytes`: the type, the flags, the stream, and the payload of each.
@@ -91,36 +110,6 @@ fn bodies(bytes: &[u8]) -> Vec<Vec<u8>> {
     }
     bodies.into_iter().map(|(_, body)| body).collect()
 }
-
-/// The connection preface of a client, with an empty SETTINGS frame.
-fn preface() -> Vec<u8> {
-    [&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], &frame(0x4, 0, 0, b"")].concat()
-}
-
-/// A raw HTTP/2 client: the connection preface, and then `frames`. A second thread reads each
-/// byte of the server until the end of its stream, and gives them.
-fn raw(address: core::net::SocketAddr, frames: Vec<u8>) -> thread::JoinHandle<Vec<u8>> {
-    let socket = TcpStream::connect(address).unwrap();
-    // The timeout is set before the first byte goes out: macOS refuses the call on a socket that
-    // the server closed.
-    socket.set_read_timeout(Some(PATIENCE)).unwrap();
-    let mut reader = socket.try_clone().unwrap();
-    let reading = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        drop(reader.read_to_end(&mut bytes));
-        bytes
-    });
-    thread::spawn(move || {
-        let mut socket = socket;
-        // The server can end the connection before the last frame, so a write can fail.
-        drop(socket.write_all(&[preface(), frames].concat()));
-        drop(socket.shutdown(Shutdown::Write));
-        reading.join().unwrap()
-    })
-}
-
-/// The header block of RFC 7541, C.3.1: a GET of `/` at `www.example.com`.
-const C31: &[u8] = b"\x82\x86\x84\x41\x0fwww.example.com";
 
 /// The stream limit of the servers of the cases.
 const STREAMS: usize = support::H2.settings.max_concurrent_streams as usize;
@@ -327,7 +316,7 @@ each_mode! {
     }
 
     #[test]
-    fn on_a_shared_connection_a_write_that_waits_for_its_chunk_returns_in_a_task_that_does_not_drive() {
+    fn a_blocked_writer_resumes_when_the_driver_has_room_and_the_peer_gets_each_byte() {
         // The regions of the body are more than the kernel and the connection take while the peer
         // reads nothing, so a write waits for the chunk before it. Each region is one small frame.
         // Linux takes up to 4 MiB in the send buffer of a socket (`tcp_wmem`), so the body has
@@ -375,8 +364,8 @@ each_mode! {
                 support::pools(),
             )
             .unwrap();
-            // This task waits for a response that does not come: it drives the connection.
-            let driving = mode::spawn({
+            // This task waits for a response that does not come.
+            let waiting = mode::spawn({
                 let client = client.clone();
                 async move {
                     let mut exchange = client.send(&get(), Clock.deadline(PATIENCE)).await?;
@@ -415,8 +404,7 @@ each_mode! {
                 0 < before && before < REGIONS,
                 "{before} writes returned while the peer read nothing"
             );
-            // The write that waits is in a task that does not drive the connection. The task that
-            // drives moves each chunk into the send queue, and then the write returns.
+            // As the peer reads, the driver makes room for the next chunk.
             stopped.send(()).unwrap();
             let _exchange = within(join(writing)).await;
             assert_eq!(written.count.load(Ordering::SeqCst), REGIONS);
@@ -428,7 +416,7 @@ each_mode! {
             assert!(body == Some(expected), "the stream carries its body");
             // The close ends the exchange with no response, and gives the end of the connection.
             let _end = within(client.close()).await;
-            assert!(within(join(driving)).await.is_err(), "the response did not come");
+            assert!(within(join(waiting)).await.is_err(), "the response did not come");
         });
         assert!(
             !runtime.shutdown().expired(),
@@ -592,11 +580,6 @@ each_mode! {
             let address = server.local_addr();
             mode::on(&runtime, async move {
                 let client = mode::h2_client(transport, address).await;
-                // This task drives the connection while the exchanges of the test wait.
-                let driving = mode::spawn({
-                    let client = client.clone();
-                    async move { client.drive().await }
-                });
                 let started = Instant::now();
                 let mut slow = client
                     .send(&request(b"/slow"), Clock.deadline(DEADLINE))
@@ -626,7 +609,6 @@ each_mode! {
                 drop(quick);
                 release.raise();
                 within(client.close()).await.unwrap();
-                assert_eq!(within(join(driving)).await, Ok(()), "{transport:?}");
                 within(server.close(Clock.deadline(PATIENCE))).await;
             });
             assert!(
@@ -702,7 +684,7 @@ each_mode! {
     }
 
     #[test]
-    fn over_tls_the_deadline_of_a_request_covers_the_handshake_and_its_send_gives_it() {
+    fn over_tls_the_deadline_covers_the_handshake() {
         // The server accepts the connection, and sends nothing.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -710,12 +692,8 @@ each_mode! {
         mode::run(move || async move {
             let client = mode::h2_client(Transport::Tls, address).await;
             let started = Instant::now();
-            // No other call of the connection waits, so the send holds the head until the send
-            // queue took its records, which wait for the handshake. So the send gives the
-            // deadline, and its stream leaves the connection.
-            let error = within(client.send(&request(b"/"), Clock.deadline(DEADLINE)))
-                .await
-                .unwrap_err();
+            let mut exchange = client.send(&request(b"/"), Clock.deadline(DEADLINE)).await.unwrap();
+            let error = within(exchange.response()).await.unwrap_err();
             assert_eq!(error.kind(), Kind::Deadline, "{error:?}");
             assert!(started.elapsed() >= DEADLINE, "{:?}", started.elapsed());
         });
@@ -833,27 +811,9 @@ each_mode! {
                     server.close().await.unwrap()
                 }
             });
-            let client = mode::h2_client(Transport::Plain, address).await;
-            let mut exchanges = Vec::new();
-            for target in [&b"/a"[..], b"/b"] {
-                let head = Request {
-                    method: Method::POST,
-                    length: Some(10),
-                    ..request(target)
-                };
-                let mut exchange = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
-                exchange.write(&Lease::from(&b"four"[..])).await.unwrap();
-                exchanges.push(exchange);
-            }
-            // The client drives the connection until the server read both parts.
-            let driving = mode::spawn({
-                let client = client.clone();
-                async move { client.drive().await }
-            });
+            let peer = peer::partial_requests(address);
             within(read.reach(2)).await;
-            driving.cancel_handle().cancel();
-            drop(driving.join().await);
-            drop((client, exchanges));
+            drop(peer);
             let closed = within(join(serving)).await;
             assert!(
                 matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
@@ -925,11 +885,9 @@ each_mode! {
                     (closed, exchange.delivery())
                 }
             });
-            let client = mode::h2_client(Transport::Plain, address).await;
-            let mut exchange = client.send(&request(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
-            exchange.response().await.unwrap();
+            let peer = peer::reset_peer(address, &frame(1, 5, 1, C31));
             within(finished.reach(1)).await;
-            drop((exchange, client));
+            drop(peer);
             let (closed, delivery) = within(join(serving)).await;
             assert!(
                 matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),

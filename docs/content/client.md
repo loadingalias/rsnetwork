@@ -265,6 +265,24 @@ The dedicated `Http1` and `Http2` stay: use them when you require one version.
 
 ## HTTP/2
 
+On [Tokio](tokio.md#http2-streams-in-tasks-of-their-own) and [rsasync](rsasync.md#http2-streams-in-tasks-of-their-own),
+the client owns one driver task per connection. Remove any separate task that called `client.drive()`.
+These rules also apply when ALPN selects HTTP/2.
+
+- `send` gives an exchange when the connection accepts the request head. Only the driver sends bytes.
+  It answers SETTINGS and PING and reads GOAWAY even when all streams are idle.
+- At the stream limit, requests wait in order for a free place until their deadlines.
+  The deadline covers the TLS handshake. If it expires after `send` returns, the exchange reports
+  `Kind::Deadline`. Other streams continue. `delivered()` gives the number of body bytes that arrived.
+- Call `client.close().await` to end open exchanges, send GOAWAY and join the driver.
+  Over TLS the driver also sends `close_notify`. A concurrent or repeated close gives `Kind::Misuse`.
+  If you cancel the wait, another handle can finish the close.
+  Dropping the last client or exchange before close cancels the driver and resets the socket.
+
+### Supply your own event loop
+
+The following calls belong to the core. If you supply the event loop, continue to call `drive(now)` while idle.
+
 `client::Http2` has the calls of `Http1`. It carries many exchanges at a time, so `send` gives the
 `Stream` of the request, and each call of the exchange names it:
 

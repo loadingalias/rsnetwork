@@ -11,7 +11,13 @@ use std::sync::{self, Arc, Mutex, PoisonError};
 
 use rsasync::buffer::{Backing, Lease};
 use rsasync::driver::{Accepted, Refused, SendLimits, TcpOptions};
+use rsasync::task::{JoinHandle, spawn_local, spawn_movable};
 use rsasync::{local, movable};
+use rsnetwork::bind::client::{Carry, Driver};
+use rsnetwork::drive::Error;
+use rsnetwork::host::shared::Streams;
+
+use crate::Socket;
 
 /// A TCP stream of rsasync that a connection of this crate takes: an
 /// [`rsasync::local::TcpStream`] of a local worker, or an [`rsasync::movable::TcpStream`] of the
@@ -29,7 +35,10 @@ impl Tcp for movable::TcpStream {}
 
 /// The calls of a stream that the binding uses, which the two modes give with the same meaning.
 pub(crate) mod sealed {
-    use super::{Accepted, Backing, Context, Deref, Lease, Poll, Refused, SendLimits, SocketAddr, TcpOptions, io};
+    use super::{
+        Accepted, Backing, Carry, Context, Deref, Driver, Error, JoinHandle, Lease, Poll, Refused, SendLimits, Socket,
+        SocketAddr, Streams, Tcp, TcpOptions, io,
+    };
 
     /// The stream of one mode, and the cells of the state that the handles of one connection
     /// share: with no lock on a local worker, and with a lock on the movable pool.
@@ -41,6 +50,10 @@ pub(crate) mod sealed {
         /// The pointer of a handle that does not keep the connection.
         type Weak<X>;
 
+        fn spawn_client<C>(driver: Driver<Socket<Self, C>>) -> Result<JoinHandle<Result<(), Error>>, Error>
+        where
+            Self: Tcp,
+            C: Carry<rsnetwork::client::Http2> + Streams + Send + 'static;
         fn set_options(&self, options: TcpOptions) -> io::Result<()>;
         fn peer_addr(&self) -> io::Result<SocketAddr>;
         fn local_addr(&self) -> io::Result<SocketAddr>;
@@ -71,7 +84,15 @@ pub(crate) mod sealed {
 
 /// The calls of the stream of `$mode`, which have the same names in both modes.
 macro_rules! calls {
-    ($mode:ident) => {
+    ($mode:ident, $spawn:ident) => {
+        fn spawn_client<C>(driver: Driver<Socket<Self, C>>) -> Result<JoinHandle<Result<(), Error>>, Error>
+        where
+            Self: Tcp,
+            C: Carry<rsnetwork::client::Http2> + Streams + Send + 'static,
+        {
+            $spawn(driver.run()).map_err(|refused| crate::movable::spawn_refusal(refused.reason()))
+        }
+
         fn set_options(&self, options: TcpOptions) -> io::Result<()> {
             $mode::TcpStream::set_options(self, options)
         }
@@ -130,7 +151,7 @@ impl sealed::Stream for local::TcpStream {
     type Rc<X> = Rc<X>;
     type Weak<X> = rc::Weak<X>;
 
-    calls!(local);
+    calls!(local, spawn_local);
 
     fn cell<X>(value: X) -> Self::Cell<X> {
         RefCell::new(value)
@@ -158,7 +179,7 @@ impl sealed::Stream for movable::TcpStream {
     type Rc<X> = Arc<X>;
     type Weak<X> = sync::Weak<X>;
 
-    calls!(movable);
+    calls!(movable, spawn_movable);
 
     fn cell<X>(value: X) -> Self::Cell<X> {
         Mutex::new(value)

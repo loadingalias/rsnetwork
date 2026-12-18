@@ -14,7 +14,7 @@ use crate::body::{Collect, Outcome, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
-use crate::host::shared::{BodyStep, Streams, Waits};
+use crate::host::shared::{BodyStep, Registration, Streams, Waits};
 use crate::host::{Io, Pools};
 use crate::message::{ResponseHead, Stream};
 use crate::priority::Priority;
@@ -75,14 +75,14 @@ impl Carry<client::Http2> for client::Http {
 /// the [`Http2`] of that version, on the same transport.
 #[cfg(feature = "tls")]
 #[derive(Debug)]
-pub struct Http<B: Share<Connection = client::Http>> {
+pub struct Http<B: Spawn<Connection = client::Http>> {
     transport: B,
 }
 
 /// The client of the version that the server selected.
 #[cfg(feature = "tls")]
 #[derive(Debug)]
-pub enum Selected<B: Share<Connection = client::Http>> {
+pub enum Selected<B: Spawn<Connection = client::Http>> {
     /// HTTP/1.1.
     Http1(Http1<B>),
     /// HTTP/2.
@@ -90,7 +90,7 @@ pub enum Selected<B: Share<Connection = client::Http>> {
 }
 
 #[cfg(feature = "tls")]
-impl<B: Share<Connection = client::Http>> Http<B> {
+impl<B: Spawn<Connection = client::Http>> Http<B> {
     /// Binds `client`, a client of the core on the clock of the binding, to `stream`, as
     /// [`Http1::new`] does.
     pub fn new(client: client::Http, stream: B::Stream, pools: Pools) -> io::Result<Self> {
@@ -101,12 +101,11 @@ impl<B: Share<Connection = client::Http>> Http<B> {
 
     /// Awaits the TLS handshake, as [`client::Http::version`] does, and gives the client of the
     /// version that the server selected. A handshake that fails sends its alert, and then closes
-    /// the transport.
+    /// the transport. If the server selects HTTP/2, the client starts its driver on the
+    /// current runtime. A failed start returns the error of [`Spawn::spawn`].
     pub async fn select(mut self) -> Result<Selected<B>, Error> {
         match super::until(&mut self.transport, client::Http::version).await {
-            Ok(Some(crate::message::Version::Http2)) => Ok(Selected::Http2(Http2 {
-                handle: Handle::from_transport(self.transport),
-            })),
+            Ok(Some(crate::message::Version::Http2)) => Http2::start(self.transport).map(Selected::Http2),
             Ok(Some(_)) => Ok(Selected::Http1(Http1 {
                 transport: self.transport,
             })),
@@ -302,40 +301,100 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
-    /// Whether the connection takes a request now: two turns with no wait read what the peer
-    /// sent, for example a GOAWAY.
-    pub(crate) fn alive(&self) -> bool {
-        let mut look = |connection: &mut B::Connection, now| connection.advance(now).map(|()| None::<()>);
-        self.handle.with_transport(|transport| {
-            let mut state = B::Call::default();
-            (0..2).all(|_| transport.turn(&mut look, &mut state, super::Hold::Never).is_ok())
-                && transport.connection_mut().carried().takes()
-        })
-    }
-
+impl<B: Spawn> Http2<B> {
     /// Whether the connection takes no new request.
     pub(crate) fn ended(&self) -> bool {
         self.handle.look(|client| !client.carried().takes())
     }
 }
 
-/// One HTTP/2 client connection on the transport of a binding, which many tasks share.
-///
-/// It has the calls of [`client::Http2`], with its rules. A clone is one more handle of the same
-/// connection. [`send`](Self::send) gives an [`Exchange`], the handle of one stream, which can go
-/// to a task of its own. The handle that awaits drives the connection for each stream, under a
-/// short lock. It wakes only the handles whose streams changed: no task, no channel, and no copy.
-/// Thus a stalled body holds back only its own stream.
-///
-/// Only an awaited call drives the connection. While no exchange awaits, await
-/// [`drive`](Self::drive), so the client answers the control frames of the server. A connection
-/// whose last handle drops before its close resets.
-pub struct Http2<B: Share<Connection: Carry<client::Http2> + Streams>> {
-    handle: Handle<B>,
+/// The task of a shared HTTP/2 connection on the runtime of the caller.
+pub trait Spawn: Share<Connection: Carry<client::Http2> + Streams> {
+    /// The handle that cancels the task or waits for its end.
+    type Task;
+
+    /// Starts [`Driver::run`] on the runtime of the caller. Refuses when it cannot take a task.
+    fn spawn(driver: Driver<Self>) -> Result<Self::Task, Error>;
+
+    /// Requests cancellation when the last handle drops before the close.
+    fn cancel(task: &Self::Task);
+
+    /// Waits for the task and gives its result. A cancelled wait must let another handle join.
+    fn join(task: &mut Self::Task) -> impl Future<Output = Result<(), Error>>;
 }
 
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> Clone for Http2<B> {
+/// The last handle cancels the task unless a close took it for the join.
+struct Task<B: Spawn> {
+    join: Option<B::Task>,
+}
+
+impl<B: Spawn> Drop for Task<B> {
+    fn drop(&mut self) {
+        if let Some(task) = &self.join {
+            B::cancel(task);
+        }
+    }
+}
+
+/// The I/O owner of one shared HTTP/2 connection. Only application handles keep it alive.
+pub struct Driver<B: Spawn> {
+    state: Option<B::Weak<super::State<B, Task<B>>>>,
+    owner: Registration,
+}
+
+impl<B: Spawn> fmt::Debug for Driver<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Driver").finish_non_exhaustive()
+    }
+}
+
+impl<B: Spawn> Drop for Driver<B> {
+    fn drop(&mut self) {
+        // A runtime can stop before the first poll. Start the close even then.
+        drop(self.finish(Err(Error::new(Kind::Cancelled, "the HTTP/2 driver stopped"))));
+    }
+}
+
+impl<B: Spawn> Driver<B> {
+    fn finish(&mut self, end: Result<(), Error>) -> Option<impl Future<Output = ()> + use<B>> {
+        let handle = Handle::<B, Task<B>>(B::upgrade(&self.state.take()?)?);
+        if let Err(error) = end {
+            handle.change(|client| client.carried().stopped(error));
+        }
+        let closed = handle.close();
+        handle.leave(&self.owner);
+        Some(closed)
+    }
+
+    /// Moves bytes until the connection ends and closes the transport before the join returns.
+    pub async fn run(mut self) -> Result<(), Error> {
+        let mut timer = pin!(B::Timer::default());
+        let mut call = Some(B::Call::default());
+        let result = poll_fn(|cx| {
+            let Some(state) = self.state.as_ref().and_then(B::upgrade) else {
+                return Poll::Ready(Err(ENDED));
+            };
+            Handle::<B, Task<B>>(state).poll(cx, &mut self.owner, &mut call, &mut super::releasing, timer.as_mut())
+        })
+        .await;
+        let end = result.and_then(|value| value.ok_or(ENDED)?);
+        if let Some(closed) = self.finish(end) {
+            closed.await;
+        }
+        end
+    }
+}
+
+/// One shared HTTP/2 client connection. A driver on the caller's runtime moves all bytes,
+/// even while the application is idle. Each [`Exchange`] waits only for its stream or for room.
+///
+/// Clones and exchanges keep the connection alive. Call [`close`](Self::close) on one handle
+/// to join the driver. If the last handle drops first, it cancels the driver and resets the socket.
+pub struct Http2<B: Spawn> {
+    handle: Handle<B, Task<B>>,
+}
+
+impl<B: Spawn> Clone for Http2<B> {
     fn clone(&self) -> Self {
         Self {
             handle: self.handle.clone(),
@@ -343,28 +402,43 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> Clone for Http2<B> {
     }
 }
 
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> fmt::Debug for Http2<B> {
+impl<B: Spawn> fmt::Debug for Http2<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Http2").finish_non_exhaustive()
     }
 }
 
-impl<B: Share<Connection = client::Http2>> Http2<B> {
+impl<B: Spawn<Connection = client::Http2>> Http2<B> {
     /// Binds `client`, a client of the core on the clock of the binding, to `stream`, a TCP
     /// stream connected to the server. `pools` give the receive regions, and the regions that TLS
-    /// seals its records into. Refuses with the error of the stream, as [`Transport::new`] does.
+    /// seals its records into. Starts the driver on the current runtime. Returns the socket
+    /// error or an [`io::Error`] that holds the [`Error`] from [`Spawn::spawn`].
     pub fn new(client: client::Http2, stream: B::Stream, pools: Pools) -> io::Result<Self> {
-        Ok(Self {
-            handle: Handle::new(client, stream, pools)?,
-        })
+        Self::start(B::new(client, stream, pools)?).map_err(io::Error::other)
     }
 }
 
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
+impl<B: Spawn> Http2<B> {
+    fn start(transport: B) -> Result<Self, Error> {
+        let mut state = super::State::new(super::Link {
+            socket: transport,
+            task: Task::<B> { join: None },
+        });
+        let owner = state.start();
+        let handle = Handle::<B, Task<B>>(B::share(state));
+        let task = B::spawn(Driver {
+            state: Some(B::downgrade(&handle.0)),
+            owner,
+        })?;
+        B::with(&handle.0, |state| state.transport_mut().task.join = Some(task));
+        Ok(Self { handle })
+    }
+
     /// Sends `request` on a new stream, with `deadline` for its exchange, as
     /// [`client::Http2::send`] does, and gives the handle of the stream. It waits while each
     /// stream is in use, in the order of the calls that wait, until the deadline. Send a body
-    /// with [`Exchange::write`], and end it with [`Exchange::finish`].
+    /// with [`Exchange::write`], and end it with [`Exchange::finish`]. The driver sends the
+    /// queued head. A deadline after this call can expire during the TLS handshake.
     pub async fn send(
         &self,
         request: &Request<'_>,
@@ -378,18 +452,9 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
                 "the deadline is not on the clock of the client",
             ));
         }
-        // A call that holds the stream of its request until the transport took the head, and ends
-        // before that, at the deadline or at its drop, leaves the stream.
-        let mut opened = DropGuard::new(None, |opened| {
-            if let Some(stream) = opened {
-                self.handle.change(|client| client.carried().cancel(stream));
-            }
-        });
         let sent = {
             let mut sent = pin!(self.handle.until(Waits::Place(None), |client, now| {
-                let stream = client.carried().send(request, deadline, now)?;
-                *opened = opened.or(stream);
-                Ok(stream)
+                client.carried().send(request, deadline, now)
             }));
             let mut timer = pin!(B::Timer::default());
             poll_fn(|cx| {
@@ -408,22 +473,11 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
             .await
         };
         let stream = sent?.ok_or(ENDED)?;
-        *opened = None;
         Ok(Exchange {
             handle: self.handle.clone(),
             stream,
             end: None,
         })
-    }
-
-    /// Drives the connection until it ends: it answers the control frames of the server, such as
-    /// SETTINGS and PING, and reads a GOAWAY. Await it while no exchange awaits, for example
-    /// beside the other work of the task. Refuses with the error that ended the client.
-    pub async fn drive(&self) -> Result<(), Error> {
-        let driven = self.handle.until(Waits::Connection, |client, now| {
-            client.carried().drive(now).map(|()| None::<()>)
-        });
-        driven.await.map(drop)
     }
 
     /// Gives `read` what the TLS handshake negotiated, or `None` before it completed and over
@@ -445,12 +499,22 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
     /// Ends the connection: each exchange in flight ends with it, the client sends GOAWAY, and
     /// over TLS `close_notify`. It waits until the transport accepted each output, and then closes
     /// the transport. Gives the end of the connection.
+    /// Joins the driver. If the wait drops, another handle can finish the close. A concurrent
+    /// or repeated close gives [`Kind::Misuse`].
     pub async fn close(self) -> Result<(), Error> {
-        self.handle.change(|client| client.carried().close(B::now()))?;
-        let released = self.handle.until(Waits::Connection, |client, _| Ok(client.release()));
-        let end = released.await?.ok_or(ENDED)?;
-        self.handle.close().await;
-        end
+        let task = B::with(&self.handle.0, |state| state.transport_mut().task.join.take())
+            .ok_or_else(|| Error::new(Kind::Misuse, "another handle already started the close"))?;
+        // A cancelled close returns the join to the other handles. The last one cancels it.
+        let mut task = DropGuard::new(task, |task| {
+            B::with(&self.handle.0, |state| state.transport_mut().task.join = Some(task));
+        });
+        let close = self.handle.change(|client| client.carried().close(B::now()));
+        if close.is_err() {
+            B::cancel(&task);
+        }
+        let joined = B::join(&mut task).await;
+        drop(DropGuard::dismiss(task));
+        close.and(joined)
     }
 }
 
@@ -460,14 +524,14 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> Http2<B> {
 /// future that you drop changes nothing. An exchange that drops leaves its stream, as
 /// [`client::Http2::cancel`] says. When its exchange did not end, the stream resets with
 /// `CANCEL`, and the connection goes on.
-pub struct Exchange<B: Share<Connection: Carry<client::Http2> + Streams>> {
-    handle: Handle<B>,
+pub struct Exchange<B: Spawn> {
+    handle: Handle<B, Task<B>>,
     stream: Stream,
     /// The outcome of the response body, after the read that gave it.
     end: Option<Outcome>,
 }
 
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> fmt::Debug for Exchange<B> {
+impl<B: Spawn> fmt::Debug for Exchange<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Exchange")
             .field("stream", &self.stream)
@@ -475,7 +539,7 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> fmt::Debug for Exchan
     }
 }
 
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> Exchange<B> {
+impl<B: Spawn> Exchange<B> {
     /// Queues `data` as the next bytes of the request body, with no copy. It waits while the chunk
     /// before waits for the output.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
@@ -590,7 +654,7 @@ impl<B: Share<Connection: Carry<client::Http2> + Streams>> Exchange<B> {
     }
 }
 
-impl<B: Share<Connection: Carry<client::Http2> + Streams>> Drop for Exchange<B> {
+impl<B: Spawn> Drop for Exchange<B> {
     fn drop(&mut self) {
         let stream = self.stream;
         self.handle.change(|client| client.carried().cancel(stream));

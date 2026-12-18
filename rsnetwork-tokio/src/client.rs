@@ -5,7 +5,33 @@
 mod establish;
 pub use establish::{connect, connect_addresses, connect_with};
 
+use rsnetwork::bind::client::{Carry, Driver, Spawn};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::host::shared::Streams;
+
 use crate::Socket;
+
+impl<C> Spawn for Socket<C>
+where
+    C: Carry<rsnetwork::client::Http2> + Streams + Send + 'static,
+{
+    type Task = tokio::task::JoinHandle<Result<(), Error>>;
+
+    fn spawn(driver: Driver<Self>) -> Result<Self::Task, Error> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::new(Kind::Misuse, "start the HTTP/2 client in a Tokio runtime"))?;
+        Ok(runtime.spawn(driver.run()))
+    }
+
+    fn cancel(task: &Self::Task) {
+        task.abort();
+    }
+
+    async fn join(task: &mut Self::Task) -> Result<(), Error> {
+        task.await
+            .map_err(|_| Error::new(Kind::Cancelled, "the HTTP/2 driver stopped"))?
+    }
+}
 
 /// One HTTP/1.1 client connection on a Tokio TCP socket.
 ///
@@ -23,13 +49,9 @@ pub type Http1 = rsnetwork::bind::client::Http1<Socket<rsnetwork::client::Http1>
 /// It has the calls of [`rsnetwork::client::Http2`], with its rules. Make it with
 /// `Http2::new(client, stream, pools)`, as [`Http1`]. A clone is one more handle of the same
 /// connection. `send` gives an [`Exchange`], the handle of one stream, which can go to a task of
-/// its own. The handle that awaits drives the connection for each stream, under a short lock. It
-/// wakes only the handles whose streams changed: no task, no channel, and no copy. Thus a stalled
-/// body holds back only its own stream.
-///
-/// Only an awaited call drives the connection. While no exchange awaits, await `drive`, so the
-/// client answers the control frames of the server. A connection whose last handle drops before
-/// its close resets.
+/// its own. One driver on the caller's runtime moves the bytes of every stream, even while
+/// the client is idle. Call `close` to join the driver. If the last client or exchange drops
+/// first, it cancels the driver and resets the socket.
 pub type Http2 = rsnetwork::bind::client::Http2<Socket<rsnetwork::client::Http2>>;
 
 /// One exchange of an [`Http2`] connection: a request and its response on one stream.
@@ -134,7 +156,7 @@ mod auto {
 
     /// The automatic client on Tokio: one request call over HTTP/1.1, HTTP/2, and HTTP/3, with
     /// its pool and its selection policy, as [`rsnetwork::bind::auto`] says. Make it with
-    /// `Client::new(dialer, config, pools)`. Clones share it. It starts no task.
+    /// `Client::new(dialer, config, pools)`. Clones share the pool and its HTTP/2 drivers.
     pub type Client = bind::auto::Client<Dialer>;
 
     /// One request of a [`Client`] in flight, with the calls of each version.

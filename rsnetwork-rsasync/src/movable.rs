@@ -180,17 +180,17 @@ impl Server {
     }
 }
 
-/// The error of the spawn of the accept task, refused for `reason`.
+/// The cause of a refused task on a local or movable worker.
 pub(crate) fn spawn_refusal(reason: Reason) -> Error {
     match reason {
         Reason::NoSlot | Reason::Budget(_) | Reason::Allocation => Error::new(
             Kind::Overload,
-            "the movable pool has no room for the accept task of the server: serve again after other tasks ended",
+            "the runtime has no room for the task. Try again after other tasks end",
         ),
         Reason::Closed => Error::new(Kind::Cancelled, "the runtime stops: it spawns no more tasks"),
         _ => Error::new(
             Kind::Misuse,
-            "this thread runs no runtime with movable workers: serve in a task of the runtime, or in the root of `block_on`",
+            "start the task on a runtime worker that supports its mode",
         ),
     }
 }

@@ -4,10 +4,9 @@
 //! [`Shared`] holds the transport of a binding with its connection, and a record of each handle
 //! that waits: for a change of its stream, for a place, or for a change of the connection. One of
 //! the handles that wait, the driver, also waits for the transport and the clock. After each turn,
-//! the connection gives the streams that changed, and only their handles wake: no task, no
-//! channel, and no copy. The call of another handle can give the connection an event that the
-//! driver does not wait for, such as an earlier deadline or output for the transport. Then the
-//! driver wakes, and waits again for each event of the connection. A connection can have an owner
+//! only handles of streams that changed wake. Another handle can give the connection an earlier
+//! deadline or output for the transport. Then the driver wakes and checks which events to wait for.
+//! A connection can have an owner
 //! of its I/O ([`Shared::own`]), such as the request loop of a server: it keeps the drive while it
 //! runs, so the calls of the other handles move no bytes. A handle that waits for a
 //! place of the connection waits in its order: one order for a new stream, and one for the calls
@@ -186,7 +185,7 @@ impl<T: Transport> Shared<T> {
     /// Records the owner of the I/O of the connection: one task whose calls wait for a change of
     /// the connection and turn again after each value, such as the request loop of a server. It
     /// keeps the drive between its calls, so each other call gives its value at once and leaves
-    /// its bytes to the owner. The HTTP/2 server registers a blocked handler with the owner.
+    /// its bytes to the owner. A blocked handle waits for the owner.
     /// A binding that calls [`turn`](Self::turn) directly can take the drive while the owner runs.
     /// Give the registration to each call of the owner. Call [`leave`](Self::leave) before the
     /// owner stops or runs a handler in its task.
@@ -195,6 +194,19 @@ impl<T: Transport> Shared<T> {
             owner: true,
             ..self.register(Waits::Connection)
         }
+    }
+
+    /// Reserves the drive before a new client returns its first handle. The runtime schedules
+    /// the first poll. Only that poll can arm a wait that needs a waker.
+    pub(crate) fn start(&mut self) -> Registration {
+        let owner = self.own();
+        self.driver = Some(Driver {
+            key: owner.key,
+            waker: Waker::noop().clone(),
+            armed: None,
+            owner: true,
+        });
+        owner
     }
 
     /// Whether no call other than that of `registration` waits, and no owner keeps the drive. Then
