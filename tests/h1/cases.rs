@@ -84,8 +84,7 @@ pub(crate) const TLS: tls::Limits = tls::Limits {
     key_records_max: u64::MAX,
     turn: TURN,
 };
-/// The HTTP/2 limits, which the limits of each connection hold. No connection of these runs uses
-/// HTTP/2.
+/// The HTTP/2 limits of each connection. The rsasync probe also uses them to size its task table.
 const H2: h2::Limits = h2::Limits {
     // The budget pays for the stream table and each header list, so both are finite.
     settings: h2::Settings {

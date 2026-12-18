@@ -232,6 +232,22 @@ The tests of `rsnetwork-rsasync/tests/http2.rs` run each of these rules in both 
 of `movable.rs` moves the task that drives a connection to another worker, and each stream
 completes.
 
+### Size the server task table
+
+Connections and handlers use the same task slots. If the runtime cannot start a connection task,
+the server drops the accepted stream and increments `Report::refused`. The peer can see a reset
+before TLS starts, even below `connections_max`.
+
+For a dedicated HTTP/2 server, allow one slot for the listener, one per connection and one per concurrent stream.
+With 256 connections and 128 streams per connection, this gives `1 + 256 * (1 + 128) = 33,025` slots.
+Set `Runtime::builder().task_slots(...)` for each worker.
+
+- With `Placement::ListenerGroup`, use the connection limit of one worker.
+- With `Placement::Acceptor`, also allow one slot for the acceptor on the first worker.
+- With movable workers, calculate the total for the pool. Divide by the worker count and round up.
+
+Include any other tasks that share the worker or pool. The runtime also needs budget for the task table and live tasks.
+
 ## Mount an HTTP-typed handler or a Tower service
 
 Each server has the same two mounts, with the task and close rules of its `serve`:
