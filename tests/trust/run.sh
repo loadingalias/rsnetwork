@@ -58,6 +58,6 @@ grep -qx "$ROOT_FILE" /etc/ca-certificates.conf || { echo "no $ROOT_FILE in /etc
 sudo sed -i "s|^$ROOT_FILE\$|!$ROOT_FILE|" /etc/ca-certificates.conf
 sudo update-ca-certificates --fresh > /dev/null
 echo "root in the bundle after the distrust: $(grep -c -F "$(sed -n 2p tests/trust/root.pem)" /etc/ssl/certs/ca-certificates.crt)"
-case_ "$BIN" a_root_that_the_distribution_distrusts_verifies_no_chain pass --ignored
-case_ "$BIN" the_bundle_of_the_distribution_verifies_a_recorded_public_chain fail
+case_ "$BIN" a_distrusted_system_root_verifies_no_chain pass --ignored
+case_ "$BIN" the_system_anchors_verify_a_recorded_public_chain fail
 exit $STATUS

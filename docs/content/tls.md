@@ -81,8 +81,12 @@ fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
    `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL 6), `/etc/ssl/ca-bundle.pem` (openSUSE),
    `/etc/pki/tls/cacert.pem` (OpenELEC), `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`
    (CentOS, RHEL 7), or `/etc/ssl/cert.pem` (Alpine).
-3. On another target, it refuses with `Kind::Unsupported`. This release reads the anchors of
-   Linux only. Give your own roots with `Trust::Roots`, or set `SSL_CERT_FILE`.
+3. On macOS, it reads the user, admin and system trust settings in that order. The first domain
+   with a decision for the certificate takes precedence. Within a domain, a denial takes precedence
+   over a grant. The reader excludes a denied certificate even when the denial has restrictions.
+   It accepts grants for all uses or TLS servers. A grant restricted to a name, application or key
+   use adds no anchor. These rules have run evidence on Apple silicon.
+4. On another target, it returns `Kind::Unsupported`. Supply `Trust::Roots` or set `SSL_CERT_FILE`.
 
 `Trust::Roots(&roots)` trusts only `roots`. They replace the anchors of the system: a chain to a
 system root then refuses.
@@ -94,10 +98,11 @@ Know these limits of the anchors of the system:
 - The policy that a platform applies only in its own verifier does not apply. Examples are
   certificate transparency and a distrust after a date.
 - Revocation uses only the lists that you give `ClientConfig::with_crls`.
-- A read takes at most `ANCHOR_BYTES_MAX` (4 MiB) from its files, and at most
-  `DIRECTORY_ENTRIES_MAX` (4,096) entries from each directory.
+- A read takes at most `ANCHOR_BYTES_MAX` (4 MiB) of files or certificate data.
+  It checks at most `DIRECTORY_ENTRIES_MAX` (4,096) entries per directory.
+  Native stores have a limit of 4,096 certificates and 4,096 rules per read.
 
-`Anchors::source()` gives `Source::Bundle(path)` or `Source::Environment { file, directories }`.
+`Anchors::source()` gives `Source::Bundle(path)`, `Source::MacOS` or `Source::Environment { file, directories }`.
 `Anchors::count()` gives the number of anchors, and `Anchors::ignored()` the number of
 certificates of the source that cannot be an anchor. Each connection also reports the source in
 [`Peer::trust`](#negotiated-facts).
@@ -113,7 +118,9 @@ one](pool.md#change-the-trust-roots-the-client-identity-or-the-profile).
 | A file or a directory that a variable names cannot be read | `Misuse` | `` a trust file or directory of `SSL_CERT_FILE` or `SSL_CERT_DIR` cannot be read `` |
 | A bundle is not valid PEM | `Misuse` | `a trust bundle of the system is not valid PEM` |
 | The sources hold no anchor | `Misuse` | `the trust bundles of the system hold no anchor` |
-| The files hold more than `ANCHOR_BYTES_MAX` bytes | `Overload` | `` the trust bundles of the system hold more than `ANCHOR_BYTES_MAX` bytes `` |
+| A native trust store cannot be read | `Misuse` | `a system trust store cannot be read` |
+| The native stores exceed the certificate or rule limit | `Overload` | `the system trust stores hold too many certificates or rules` |
+| The sources hold more than `ANCHOR_BYTES_MAX` bytes | `Overload` | `` the trust bundles of the system hold more than `ANCHOR_BYTES_MAX` bytes `` |
 | A directory holds more than `DIRECTORY_ENTRIES_MAX` entries | `Overload` | `` a directory of `SSL_CERT_DIR` holds more than `DIRECTORY_ENTRIES_MAX` entries `` |
 | The memory for the files is not available | `Overload` | `the memory for the trust bundles is not available` |
 

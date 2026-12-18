@@ -12,7 +12,14 @@ use rustls::pki_types::pem::PemObject as _;
 
 use crate::drive::{Error, Kind};
 
-/// The most bytes that one read of the anchors takes from all its files: about twenty times the
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+mod native;
+#[cfg(target_os = "macos")]
+use macos::system;
+
+/// The most bytes that one read takes from the files or native stores: about twenty times the
 /// bundle of a Linux distribution.
 pub const ANCHOR_BYTES_MAX: u64 = 4 << 20;
 
@@ -54,6 +61,9 @@ pub struct Anchors {
 /// Where the anchors of the system came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
+    /// The macOS user, admin and system trust settings. A grant limited to one application,
+    /// name or key use cannot supply a general TLS server anchor.
+    MacOS,
     /// The bundle file of the Linux distribution at this path. The tools of the distribution
     /// remove each distrusted root from it, for example `update-ca-certificates` on Debian and
     /// `update-ca-trust` on Fedora.
@@ -72,13 +82,13 @@ pub enum Source {
 impl Anchors {
     /// Reads the trust anchors of the operating system. With `SSL_CERT_FILE` or `SSL_CERT_DIR`
     /// set, it reads only what they name. On Linux, it reads the first bundle file of the
-    /// distribution that exists.
+    /// distribution that exists. On macOS, it reads the user, admin and system trust settings.
     ///
     /// It refuses with [`Kind::Unsupported`] when the target has no reader of its own anchors,
     /// or the system has no bundle, with [`Kind::Misuse`] when a file or a directory cannot be
-    /// read, a bundle is not valid PEM, or it holds no anchor, and with [`Kind::Overload`] when
-    /// the files hold more than [`ANCHOR_BYTES_MAX`] bytes or a directory more than
-    /// [`DIRECTORY_ENTRIES_MAX`] entries.
+    /// read, the native store is unreadable, a bundle is invalid, or no anchor remains.
+    /// [`Kind::Overload`] means the source exceeds [`ANCHOR_BYTES_MAX`], a directory exceeds
+    /// [`DIRECTORY_ENTRIES_MAX`], or the native stores exceed 4,096 certificates or rules.
     ///
     /// ```no_run
     /// use std::sync::Arc;
@@ -145,6 +155,13 @@ impl Anchors {
         let certificates = CertificateDer::pem_slice_iter(pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Error::new(Kind::Misuse, "a trust bundle of the system is not valid PEM"))?;
+        Self::from_der(certificates, source)
+    }
+
+    fn from_der(
+        certificates: impl IntoIterator<Item = CertificateDer<'static>>,
+        source: Source,
+    ) -> Result<Self, Error> {
         let mut roots = RootCertStore::empty();
         let (_, ignored) = roots.add_parsable_certificates(certificates);
         if roots.is_empty() {
@@ -194,7 +211,7 @@ fn system() -> Result<Anchors, Error> {
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn system() -> Result<Anchors, Error> {
     Err(Error::new(
         Kind::Unsupported,
