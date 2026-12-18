@@ -1,7 +1,7 @@
 //! The rsnetwork endpoint of the HTTP/2 interop runs with independent peers (N206). Each peer and
 //! each check are in `run.sh`, next to this file.
 //!
-//! `server <address> <tls-dir>` serves HTTP/2 over TLS 1.3, ALPN `h2`, with the certificate of
+//! `server <address> <tls-dir>` serves HTTP/2 and HTTP/1.1 over TLS 1.3 with the certificate of
 //! `server.test` in `<tls-dir>` (`server.der` and `server.key.der`). Where QUIC has a binding, it
 //! also serves HTTP/3 on the UDP port of the same number, with the same handler (N409). It prints `LISTEN <address>`,
 //! one `TLS` line for the first exchange of each connection, and one line for each exchange:
@@ -178,7 +178,7 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
             key: PrivateKeyDer::try_from(read(directory, "server.key.der")?)?,
         },
         client_roots: None,
-        protocols: &[b"h2", b"h3"],
+        protocols: &[b"h2", b"http/1.1", b"h3"],
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),

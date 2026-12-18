@@ -13,7 +13,9 @@ the current-thread and the multi-thread runtime of Tokio.
 
 - The prerequisites of [QUIC](quic.md#prerequisites): `rsnetwork-tokio`, a Tokio runtime, TLS
   configurations, a listener, and `Pools` with slots of 64 KiB.
-- The ALPN name `h3` in the `protocols` of the client and the server TLS configurations.
+- The ALPN name `h3` in the `protocols` of the client and server TLS configurations.
+  For one server configuration that serves all three versions, set
+  `protocols: &[b"h2", b"http/1.1", b"h3"]`.
 - `quic::Limits` with at least three unidirectional streams, for example `Limits::DEFAULT`.
 - `rsnetwork_tokio::quic::Settings` for each HTTP/3 connection: `limits`, the
   [`h3::Limits`](#limits-and-shutdown) of the engine, and `body_bytes`, the most bytes of one

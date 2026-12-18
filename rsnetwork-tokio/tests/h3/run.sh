@@ -6,9 +6,9 @@
 set -uo pipefail
 CURL=${CURL:-curl}
 ROOT=$(git rev-parse --show-toplevel)
-OUT=$(mktemp -d)
+OUT=$(mktemp -d) || exit 1
 trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$OUT"' EXIT
-if ! "$CURL" --version | grep -q HTTP3; then
+if ! "$CURL" -q --version | grep -q HTTP3; then
 	echo "CELL curl http3 FAIL $CURL has no HTTP/3"
 	exit 1
 fi
@@ -20,11 +20,37 @@ for _ in $(seq 50); do
 	sleep 0.1
 done
 PORT=$(sed -n 's/^LISTEN 127.0.0.1:\([0-9]*\)$/\1/p' "$OUT/log")
+[ -n "$PORT" ] || { cat "$OUT/log"; exit 1; }
 URL() { echo "https://server.test:$PORT$1"; }
-P=(-o /dev/null -w '%{url} %{num_connects} %{http_version}\n' --http3-only --cacert "$OUT/ca.pem"
-	--resolve "server.test:$PORT:127.0.0.1")
-"$CURL" -sS -Z "${P[@]}" -H 'priority: u=7' "$(URL /urgency/low)" --next "${P[@]}" -H 'priority: u=0' \
-	"$(URL /urgency/high)" > "$OUT/urgency"
+peer=(--cacert "$OUT/ca.pem" --resolve "server.test:$PORT:127.0.0.1" --noproxy '*' --max-time 30)
+
+# A fresh curl process must learn the UDP port from the previous response alone.
+check_version() {
+	local version=$1 alt="h3=\":$PORT\"; ma=60" result
+	shift
+	[ "$version" = 3 ] && alt=
+	if ! result=$("$@" "${peer[@]}" -sS -o /dev/null -w '%{response_code} %{http_version} %{size_download}|%header{alt-svc}' "$(URL /1k)") ||
+		[ "$result" != "200 $version 1024|$alt" ]; then
+		echo "CELL curl selection FAIL expected HTTP/$version, got $result"
+		exit 1
+	fi
+	echo "CELL curl selection PASS $result"
+}
+check_version 1.1 "$CURL" -q --http1.1
+check_version 2 "$CURL" -q --alt-svc "$OUT/alt"
+check_version 3 "$CURL" -q --alt-svc "$OUT/alt"
+if [ "$(uname -s)" = Darwin ]; then
+	blocked=(sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote udp "*:*"))' "$CURL" -q)
+	if "${blocked[@]}" "${peer[@]}" --http3-only -s -o /dev/null "$(URL /1k)"; then
+		echo "CELL curl fallback FAIL UDP is available"
+		exit 1
+	fi
+	check_version 2 "${blocked[@]}" --http3
+fi
+
+P=("${peer[@]}" -o /dev/null -w '%{url} %{num_connects} %{http_version}\n' --http3-only --fail)
+"$CURL" -q -sS -Z "${P[@]}" -H 'priority: u=7' "$(URL /urgency/low)" --next "${P[@]}" -H 'priority: u=0' \
+	"$(URL /urgency/high)" > "$OUT/urgency" || exit 1
 if [ "$(awk '{ print $1 }' "$OUT/urgency" | tr '\n' ' ')" = "$(URL /urgency/high) $(URL /urgency/low) " ] &&
 	[ "$(awk '{ connects += $2 } END { print connects }' "$OUT/urgency")" = 1 ] &&
 	[ "$(awk '{ print $3 }' "$OUT/urgency" | sort -u)" = 3 ]; then
