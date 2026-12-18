@@ -26,9 +26,9 @@
 # 2. Five windows at 70% of the saturation with X25519, with 15 and then with 60 connections.
 # 3. One window at that rate with X25519MLKEM768 and 15 connections.
 # 4. One window at that rate with X25519 and 15 connections that counts the events of the server
-#    with `perf stat` over its CPU interval: the send and receive system calls, the calls of
+#    with `perf stat` for 10 seconds. It counts the send and receive system calls, the calls of
 #    `io_uring_enter` and the requests that they submit, the futex calls, and the context switches
-#    (N235). It prints each count for each response.
+#    (N235). It estimates responses from the achieved rate and the elapsed time that perf reports.
 # 5. One window at the saturation with 60 connections: its server CPUs show the CPUs that stay idle.
 # 6. For an rsnetwork server, an inclusive profile at 70% with 15 connections: `perf record` of
 #    20 s with call graphs, and the functions above 3% with their children, with no inlined frame
@@ -50,7 +50,7 @@ servers="${PROBE_SERVERS:-tokio rsasync hyper}"
 rates="${PROBE_RATES:-20000 40000 60000 80000 100000 130000 160000 200000 240000 280000 320000 360000}"
 # The events of the counted window of N235: the sends and the receives of each I/O path, the
 # submissions of io_uring, the futex calls of the locks, and the context switches.
-events=syscalls:sys_enter_sendto,syscalls:sys_enter_sendmsg,syscalls:sys_enter_writev,syscalls:sys_enter_write,syscalls:sys_enter_recvfrom,syscalls:sys_enter_read,syscalls:sys_enter_io_uring_enter,io_uring:io_uring_submit_req,syscalls:sys_enter_futex,context-switches
+events=duration_time,syscalls:sys_enter_sendto,syscalls:sys_enter_sendmsg,syscalls:sys_enter_writev,syscalls:sys_enter_write,syscalls:sys_enter_recvfrom,syscalls:sys_enter_read,syscalls:sys_enter_io_uring_enter,io_uring:io_uring_submit_req,syscalls:sys_enter_futex,context-switches
 image=envoyproxy/nighthawk-dev@sha256:49354226f58b00d5a4c7b3fe8eef63dc9f725fa48ce3686b31043f88f0802dad
 
 hosts="$(~/dev-machines/dev-machine nodes rsnetwork "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
@@ -112,14 +112,14 @@ print("WINDOW connections=%s group=%s handshake=%s offered=%s achieved=%.0f p50=
 if failed:
     print("COUNTERS " + " ".join("%s=%d" % item for item in sorted(counters.items())))
 if counts:
-    # perf stat -x, lines: value,unit,event,... over the same interval as the server CPUs.
-    responses = achieved * (u1 - u0)
-    each = []
+    # The CPU interval includes SSH calls outside the perf interval.
+    events = {}
     for line in counts.splitlines():
-        fields = line.split(",")
-        if len(fields) > 2 and fields[0].replace(".", "").isdigit():
-            each.append("%s=%.3f" % (fields[2].split(":")[-1], float(fields[0]) / responses))
-    print("COUNTS for each response: " + " ".join(each))
+        if line.count(",") >= 2:
+            value, unit, event, *_ = line.split(",")
+            events[event.split(":")[-1]] = float(value)
+    responses = achieved * events.pop("duration_time") / 1e9
+    print("COUNTS for each response: " + " ".join("%s=%.3f" % (k, v / responses) for k, v in events.items()))
 '
 
 # Runs one window at the total offered rate `$1` with the group `$2` and `$3` connections, and
