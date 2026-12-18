@@ -275,7 +275,7 @@ impl<B: Share<Connection: Streams>> Clone for Handle<B> {
 /// One call of a handle: its place in the record, and its state between its polls.
 struct Wait<B: Transport, T> {
     registration: shared::Registration,
-    state: B::Call<T>,
+    state: Option<B::Call<T>>,
 }
 
 /// What a handle does after one turn of its call.
@@ -353,7 +353,7 @@ impl<B: Share<Connection: Streams>> Handle<B> {
         owner: &mut shared::Registration,
         mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
-        let mut state = B::Call::default();
+        let mut state = Some(B::Call::default());
         let mut timer = pin!(B::Timer::default());
         // A cancelled request cannot wake again to move the bytes of a waiting handler.
         let mut owner = DropGuard::new(owner, |owner| self.leave(owner));
@@ -371,7 +371,7 @@ impl<B: Share<Connection: Streams>> Handle<B> {
     fn wait<T>(&self, waits: Waits) -> Wait<B, T> {
         Wait {
             registration: B::with(&self.0, |state| state.register(waits)),
-            state: B::Call::default(),
+            state: None,
         }
     }
 
@@ -386,25 +386,38 @@ impl<B: Share<Connection: Streams>> Handle<B> {
         &self,
         cx: &mut Context<'_>,
         registration: &mut shared::Registration,
-        state: &mut B::Call<T>,
+        state: &mut Option<B::Call<T>>,
         call: &mut impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
         mut timer: Pin<&mut B::Timer>,
     ) -> Poll<Result<Option<T>, Error>> {
         for _ in 0..TURNS_PER_POLL {
             let next = waking(|wakes| {
                 B::with(&self.0, |shared| {
-                    let hold = if shared.alone(registration) {
-                        Hold::Output
+                    // A transport that started a call can hold its value. Never call the core twice.
+                    let step = if state.is_none()
+                        && let Some(step) = shared.follow(registration, cx.waker(), |core| call(core, B::now()), wakes)
+                    {
+                        step
                     } else {
-                        Hold::Never
+                        let hold = if shared.alone(registration) {
+                            Hold::Output
+                        } else {
+                            Hold::Never
+                        };
+                        let turn = |link: &mut Link<B>| link.0.turn(call, state.get_or_insert_default(), hold);
+                        shared.turn(registration, cx.waker(), turn, wakes)
                     };
-                    let turn = |link: &mut Link<B>| link.0.turn(call, state, hold);
-                    match shared.turn(registration, cx.waker(), turn, wakes) {
+                    match step {
                         Step::Ready(result) => Next::Ready(result),
                         Step::Now => Next::Now,
                         Step::Pending => Next::Pending,
                         Step::Drive(interest) => {
-                            match shared.transport_mut().0.ready(cx, interest, timer.as_mut(), state) {
+                            match shared.transport_mut().0.ready(
+                                cx,
+                                interest,
+                                timer.as_mut(),
+                                state.get_or_insert_default(),
+                            ) {
                                 Ok(true) => Next::Again,
                                 Ok(false) => Next::Pending,
                                 Err(error) => {

@@ -535,6 +535,25 @@ fn a_call_of_a_stream_that_cannot_take_its_place_wakes_the_next_one() {
     assert_eq!(held.wakes(), 1, "the wake goes on in the order, never back");
 }
 
+#[test]
+fn a_full_response_head_pool_does_not_wake_the_whole_queue() {
+    let mut shared = Shared::new(Memory::new(8));
+    let (first, second) = (send(&mut shared, later()), send(&mut shared, later()));
+    let mut driver = Handle::new(&mut shared, Waits::Connection);
+    assert_eq!(poll(&mut shared, &mut driver, stalled), Polled::Drives);
+    let mut head = Handle::new(&mut shared, Waits::Head(first));
+    let mut next = Handle::new(&mut shared, Waits::Head(second));
+    assert_eq!(poll(&mut shared, &mut head, stalled), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut next, stalled), Polled::Waits);
+    waking(|wakes| shared.change(|_| (), wakes));
+    assert_eq!(poll(&mut shared, &mut head, stalled), Polled::Waits);
+    assert_eq!((head.wakes(), next.wakes()), (1, 0), "no region returned");
+    waking(|wakes| shared.change(|_| (), wakes));
+    assert_eq!((head.wakes(), next.wakes()), (2, 0), "the first head keeps its place");
+    assert_eq!(poll(&mut shared, &mut head, placed), Polled::Ready(Some(())));
+    assert_eq!(next.wakes(), 1, "the next head can now make progress");
+}
+
 /// At the stream limit, a call for a new stream waits first. A call of an open stream waits for a
 /// place behind it, such as a head region. One move of the connection wakes both: the stream
 /// limit does not hold back a call of an open stream.

@@ -622,7 +622,10 @@ where
             .then(|| Token::new(handlers))
             .flatten();
         let Some(token) = token else {
-            // An HTTP/1.1 handler runs in this task, and the close of the server reaches it.
+            // An HTTP/2 handler also runs here when the allocator refuses its place.
+            if exchange.head().version() == Version::Http2 {
+                connection.yield_drive();
+            }
             let handled = until_close(handler(exchange), &mut shutdown(&connection, close, &mut closing)).await;
             failed |= handled.is_err();
             continue;

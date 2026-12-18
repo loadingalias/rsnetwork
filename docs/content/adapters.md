@@ -176,11 +176,12 @@ new driver when the driver ends. A wake of each handle at each event costs work 
 each turn. A wake of only the driver stalls the others.
 
 Call `own_io` if your server loop takes the next request immediately and starts a task for each HTTP/2 handler.
-The Tokio and rsasync servers use this mode. A handler that queues output can return immediately.
+The Tokio and rsasync servers use this mode. The loop moves the bytes of all streams.
+A handler that needs room waits for the loop. It does no socket I/O.
 The next `request` call can send output from several streams together.
 
 Call `yield_drive` before you run an HTTP/2 handler in the loop itself.
-A handler that must wait can take the drive while the owner runs.
+Otherwise, the handler can wait for the task that runs it.
 Dropping a pending `request` releases the drive so a waiting handler can finish during shutdown.
 The loop also releases the drive before an HTTP/1.1 handler and when `request` returns `None`.
 
@@ -189,10 +190,10 @@ first handle of each one:
 
 - `Waits::Place(None)` is a call for a new stream. The first call that cannot take a stream holds
   back each later one, so no other call of this order wakes.
-- `Waits::Place(Some(stream))` is a call of an open stream that needs a place, such as a head
-  region. Its stream can hold it back while the place is free: trailers wait for the chunk
-  before them, and that chunk waits for the window of the peer. So a call that woke and waits
-  again gives the wake to the next call of this order.
+- Open streams share the second order. A response head (`Waits::Head(stream)`) needs a free
+  head region. If the pool is full, the first call waits again without waking the rest.
+  Trailers (`Waits::Place(Some(stream))`) can also wait for stream credit on the last chunk.
+  Then the call passes its wake to the next stream.
 
 The calls of `rsnetwork::bind` keep these rules for each binding. A binding that implements
 `bind::Share` writes none of them.

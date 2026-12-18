@@ -70,6 +70,9 @@ pub enum Waits {
     /// a call of that stream, such as a head region or room in the output, or a change of the
     /// stream.
     Place(Option<Stream>),
+    /// A response head needs connection capacity. Only a change of the connection or its
+    /// stream can help. A failed attempt does not wake the next stream.
+    Head(Stream),
     /// A change of the connection: a new request, a release, or its end.
     Connection,
 }
@@ -183,9 +186,10 @@ impl<T: Transport> Shared<T> {
     /// Records the owner of the I/O of the connection: one task whose calls wait for a change of
     /// the connection and turn again after each value, such as the request loop of a server. It
     /// keeps the drive between its calls, so each other call gives its value at once and leaves
-    /// its bytes to the owner. A call that must wait while the owner runs takes the drive. Give the
-    /// registration to each call of the owner, and to [`leave`](Self::leave) when the owner stops
-    /// turning, for example before a handler runs in its task.
+    /// its bytes to the owner. The HTTP/2 server registers a blocked handler with the owner.
+    /// A binding that calls [`turn`](Self::turn) directly can take the drive while the owner runs.
+    /// Give the registration to each call of the owner. Call [`leave`](Self::leave) before the
+    /// owner stops or runs a handler in its task.
     pub fn own(&mut self) -> Registration {
         Registration {
             owner: true,
@@ -216,6 +220,36 @@ impl<T: Transport> Shared<T> {
         self.vacate(wakes);
         self.rearm(None, wakes);
         result
+    }
+
+    /// Calls the core alone while another handle owns the I/O. Even a call that needs room
+    /// leaves the socket to the owner. Without an owner the binding must turn the transport.
+    pub(crate) fn follow<V>(
+        &mut self,
+        registration: &mut Registration,
+        waker: &Waker,
+        call: impl FnOnce(&mut T::Connection) -> Result<Option<V>, Error>,
+        wakes: &mut Vec<Waker>,
+    ) -> Option<Step<V, T::Interest>> {
+        let driver = self.driver.as_ref()?;
+        if !driver.owner || driver.key == registration.key {
+            return None;
+        }
+        let result = call(self.transport.connection_mut());
+        if matches!(result, Ok(None)) {
+            if self.changes(registration.key, wakes) {
+                self.moved(Some(registration.key), wakes);
+            }
+            self.enter(registration, waker, wakes);
+            self.rearm(None, wakes);
+            return Some(Step::Pending);
+        }
+        Some(self.turn(
+            registration,
+            waker,
+            |_| result.map(|value| Turn::Done(value, None)),
+            wakes,
+        ))
     }
 
     /// One turn of the call of `registration`: `turn` calls the connection and moves its bytes.
@@ -371,28 +405,8 @@ impl<T: Transport> Shared<T> {
     fn enter(&mut self, registration: &mut Registration, waker: &Waker, wakes: &mut Vec<Waker>) {
         let key = registration.key;
         let stream = match registration.waits {
-            Waits::Stream(stream) => Some(stream),
-            Waits::Place(stream) => {
-                let order = &mut self.places[usize::from(stream.is_some())];
-                // The keys grow with the calls, so the order of the keys is the order of the calls.
-                let index = order.partition_point(|&(waiter, _)| waiter < key);
-                match order.get_mut(index) {
-                    Some((waiter, known)) if *waiter == key => known.clone_from(waker),
-                    _ => {
-                        order.insert(index, (key, waker.clone()));
-                        // A call of a stream that woke for a place and waits again could not take
-                        // it, and its stream can be the cause. So the next call tries: the wake
-                        // goes on in the order, and never back.
-                        if core::mem::replace(&mut registration.queued, true)
-                            && stream.is_some()
-                            && let Some((_, next)) = order.remove(index + 1)
-                        {
-                            wakes.push(next);
-                        }
-                    }
-                }
-                stream
-            }
+            Waits::Stream(stream) | Waits::Head(stream) => Some(stream),
+            Waits::Place(stream) => stream,
             Waits::Connection => {
                 match self.watchers.iter_mut().find(|(waiter, _)| *waiter == key) {
                     Some((_, known)) => known.clone_from(waker),
@@ -401,6 +415,25 @@ impl<T: Transport> Shared<T> {
                 None
             }
         };
+        if matches!(registration.waits, Waits::Place(_) | Waits::Head(_)) {
+            let order = &mut self.places[usize::from(stream.is_some())];
+            // The keys grow with the calls, so the order of the keys is the order of the calls.
+            let index = order.partition_point(|&(waiter, _)| waiter < key);
+            match order.get_mut(index) {
+                Some((waiter, known)) if *waiter == key => known.clone_from(waker),
+                _ => {
+                    order.insert(index, (key, waker.clone()));
+                    // Trailers can wait on one stream. A full head pool blocks every response,
+                    // so passing that wake would run the entire queue without progress.
+                    if matches!(registration.waits, Waits::Place(Some(_)))
+                        && core::mem::replace(&mut registration.queued, true)
+                        && let Some((_, next)) = order.remove(index + 1)
+                    {
+                        wakes.push(next);
+                    }
+                }
+            }
+        }
         if let Some(stream) = stream {
             match self.streams.iter_mut().find(|(waiting, ..)| *waiting == stream) {
                 Some((_, waiter, known)) => {

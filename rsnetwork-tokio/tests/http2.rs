@@ -648,6 +648,20 @@ fn cancelling_the_request_loop_wakes_a_handler_blocked_on_stream_credit_during_d
         exchange.write(&Lease::from(pattern())).await.unwrap();
 
         // The client has not read the first chunk. The next write needs a WINDOW_UPDATE.
+        // Even a blocked write must leave every byte to the request loop.
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let last = Lease::from(&b"!"[..]);
+        assert!(
+            pin!(exchange.write(&last))
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(matches!(
+            exchange.delivery(),
+            Some(Delivery::Sending { accepted: 0, .. })
+        ));
+
         let mut owner = Box::pin(server.request());
         assert!(
             owner
@@ -655,9 +669,6 @@ fn cancelling_the_request_loop_wakes_a_handler_blocked_on_stream_credit_during_d
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&wakes));
-        let last = Lease::from(&b"!"[..]);
         let mut write = Box::pin(exchange.write(&last));
         assert!(write.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
 

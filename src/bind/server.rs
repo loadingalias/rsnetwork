@@ -88,10 +88,9 @@ impl<B: Share<Connection = server::Http>> Http<B> {
 
     /// Makes the calls of [`request`](Self::request) the owner of the I/O of the connection, for
     /// a loop that calls `request` again soon after each request and runs each handler of HTTP/2
-    /// in a task of its own, as the server of a binding does. Then the loop moves the bytes of
-    /// each exchange, and the calls of the exchanges move none: no system call, and one send for
-    /// the output of many streams. Call [`yield_drive`](Self::yield_drive) before a handler of
-    /// HTTP/2 runs in the task of the loop.
+    /// in a task of its own, as the server of a binding does. Only the loop moves the bytes.
+    /// A handler that needs room waits for the loop. Call [`yield_drive`](Self::yield_drive)
+    /// before you run an HTTP/2 handler in the task of the loop.
     pub fn own_io(&mut self) {
         self.owner.get_or_insert_with(|| self.handle.own());
     }
@@ -231,7 +230,7 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// any bytes with [`write`](Self::write), then call [`finish`](Self::finish).
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
-        let responded = self.handle.until(Waits::Place(Some(stream)), |server, now| {
+        let responded = self.handle.until(Waits::Head(stream), |server, now| {
             Ok(server.respond(stream, response, now)?.then_some(()))
         });
         responded.await?.ok_or(ENDED)
@@ -241,7 +240,7 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// chunked framing carries trailers.
     pub async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
-        let responded = self.handle.until(Waits::Place(Some(stream)), |server, now| {
+        let responded = self.handle.until(Waits::Head(stream), |server, now| {
             Ok(server.respond_streaming(stream, response, now)?.then_some(()))
         });
         responded.await?.ok_or(ENDED)
