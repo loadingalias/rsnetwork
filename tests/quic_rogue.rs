@@ -21,6 +21,7 @@ use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Kind, Progress, TurnLimits};
 use rsnetwork::quic::frame::{Direction, Frame};
+use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Keys, Kind as PacketKind, Outgoing, Side};
 use rsnetwork::quic::params::Parameters;
 use rsnetwork::quic::{
@@ -116,7 +117,7 @@ impl Rogue {
         let mut rogue = Self {
             tls: Some(ClientHandshake::NeedsInput(needs)),
             events,
-            keys: [Some(packet::initial_keys(&original, Side::Client)), None, None],
+            keys: [Some(packet::initial_keys(V1, &original, Side::Client)), None, None],
             next: None,
             input: [VecInput::default(), VecInput::default(), VecInput::default()],
             received: [0; 3],
@@ -190,7 +191,7 @@ impl Rogue {
                 key_phase: phase.is_some(),
             },
         };
-        let mut builder = Builder::new(&mut out, header, number, 4).unwrap();
+        let mut builder = Builder::new(V1, &mut out, header, number, 4).unwrap();
         for frame in frames {
             builder.frame(frame).unwrap();
         }
@@ -229,7 +230,7 @@ impl Rogue {
     /// Opens the packets of `datagram` of the server, and runs rustls on their CRYPTO data.
     fn receive(&mut self, datagram: &[u8]) {
         let mut datagrams = Datagrams::new(Backing::from(datagram.to_vec()), None, self.cid.as_bytes().len());
-        while let Some(Ok(packet)) = datagrams.next_packet() {
+        while let Some(Ok(packet)) = datagrams.next_packet(V1) {
             let Header::Protected { kind, scid, .. } = *packet.header() else {
                 continue;
             };
@@ -385,7 +386,7 @@ fn pair(limits: Limits, complete: bool) -> (Connection, Rogue) {
         ..Parameters::default()
     });
     let hello = rogue.crypto(0);
-    let header = Header::parse(&hello[0], 0).unwrap();
+    let header = Header::parse(V1, &hello[0], 0).unwrap();
     let mut server = Connection::server(&config, &header, path(4301), limits, &budget, now()).unwrap();
     for datagram in &hello {
         assert!(give(&mut server, datagram).is_empty());
@@ -652,7 +653,7 @@ fn a_part_of_a_client_hello_waits_for_input_also_with_one_frame_for_each_turn() 
     let mut rogue = Rogue::new(Parameters::default());
     let hello = rogue.crypto(0);
     assert_eq!(hello.len(), 2, "the ClientHello takes two datagrams");
-    let header = Header::parse(&hello[0], 0).unwrap();
+    let header = Header::parse(V1, &hello[0], 0).unwrap();
     let mut server = Connection::server(&config, &header, path(4301), limits, &budget, now()).unwrap();
     // rustls cannot take a part of a message: the server waits for the rest, and reports no work.
     assert!(give(&mut server, &hello[0]).is_empty());
@@ -1058,7 +1059,7 @@ fn the_first_datagram_from_a_preferred_address_asks_its_path_and_the_server_move
 
 /// The destination connection ID of each datagram of `datagrams`. The IDs of the client have 8 bytes.
 fn destinations(datagrams: &[Vec<u8>]) -> Vec<ConnectionId> {
-    let destination = |datagram: &Vec<u8>| match Header::parse(datagram, 8) {
+    let destination = |datagram: &Vec<u8>| match Header::parse(V1, datagram, 8) {
         Ok(Header::Protected { dcid, .. }) => dcid,
         _ => panic!("a 1-RTT packet"),
     };

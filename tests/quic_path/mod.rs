@@ -27,6 +27,7 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::diagnostic::Sinks;
 use rsnetwork::drive::{Ecn, Progress};
 use rsnetwork::quic::frame::Direction;
+use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{Datagrams, Header};
 use rsnetwork::quic::{Connection, Event, Limits, Path, STREAM_REGIONS_MAX, StreamId};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -558,7 +559,7 @@ impl Pair {
         )
         .unwrap();
         let first = sent(&mut client_end);
-        let header = Header::parse(&first[0], 0).unwrap();
+        let header = Header::parse(V1, &first[0], 0).unwrap();
         let route = from_server(client_address(4301));
         let mut server_end =
             Connection::server(&server_config, &header, route, setup.server, &budget(), now()).unwrap();

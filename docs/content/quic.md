@@ -540,7 +540,24 @@ worker.
 
 ## Version-specific packet protection
 
-The raw packet API selects Initial keys and Retry integrity with `packet::ProtectionVersion::V1` or `V2`.
-Pass the same version to `initial_keys_for`, `retry_for`, and `retry_is_valid_for` in `rsnetwork::quic::packet`.
-The unqualified helpers use version 1. The connection and endpoint still select version 1.
-[RFC 9369 packet vectors](https://www.rfc-editor.org/rfc/rfc9369.html#appendix-A)
+The raw packet API reads and writes v1 and v2 packets. `Connection` and `Endpoint` still use v1.
+A v1 listener can answer a v2 Initial with Version Negotiation. It cannot establish a v2 connection.
+
+In `rsnetwork::quic::packet`, select `ProtectionVersion::V1` or `ProtectionVersion::V2`.
+Use the same version for each operation on a packet.
+
+| Operation | Call |
+| --- | --- |
+| Read a header | `Header::parse(version, bytes, short_dcid_len)` |
+| Read the next packet in a receive region | `datagrams.next_packet(version)` |
+| Start a packet | `Builder::new(version, out, header, number, number_len)` |
+| Derive the Initial keys | `initial_keys(version, dcid, side)` |
+| Send a Retry | `retry(version, out, (dcid, scid, original), token, random)` |
+| Check a Retry tag | `retry_is_valid(version, packet, original)` |
+
+A long header with a different nonzero version gives `Header::Unsupported`. A short header has no
+version field. Use the keys of the connection to open it.
+
+The packet tests reproduce the Initial, Retry and short packets from
+[RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html#appendix-A) and
+[RFC 9369](https://www.rfc-editor.org/rfc/rfc9369.html#appendix-A).

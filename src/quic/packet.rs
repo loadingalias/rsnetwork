@@ -1,5 +1,5 @@
-//! The packet layer of version 1 (RFC 9000, section 17, and RFC 9001, section 5): the headers,
-//! the packet numbers, the opening of received packets in place, and the sealing of packets.
+//! QUIC v1 and v2 packets (RFC 9000, RFC 9001 and RFC 9369).
+//! Use one [`ProtectionVersion`] for the header, the packet keys and Retry integrity.
 //!
 //! A received region goes to [`Datagrams`], which gives each packet in its order. A packet opens
 //! in two steps, in its place in the region: [`Protected::unmask`] removes the header protection
@@ -23,7 +23,7 @@ use crate::drive::Ecn;
 
 /// The first bit of a long header.
 const LONG: u8 = 0x80;
-/// The fixed bit: the second bit of the first byte of each packet of version 1.
+/// The fixed bit: the second bit of the first byte of v1 and v2 packets.
 const FIXED: u8 = 0x40;
 /// The reserved bits after the removal of header protection: of a long header, and of a short
 /// header (RFC 9000, sections 17.2 and 17.3.1).
@@ -36,7 +36,7 @@ const SPIN: u8 = 0x20;
 const SAMPLE: usize = 16;
 /// The longest packet number: 4 bytes.
 const NUMBER_MAX: usize = 4;
-/// The bytes of the tag of each AEAD of version 1.
+/// The length of the authentication tag in both versions.
 pub const TAG: usize = 16;
 
 /// The kind of a packet that carries frames.
@@ -56,7 +56,7 @@ pub enum Kind {
 /// Each offset and range counts from the first byte of the packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Header {
-    /// A packet of version 1 that carries frames.
+    /// A packet that carries frames.
     Protected {
         /// The kind of the packet.
         kind: Kind,
@@ -71,7 +71,7 @@ pub enum Header {
         /// The bytes of the packet.
         len: usize,
     },
-    /// A Retry packet of version 1. Check its tag with [`retry_is_valid`].
+    /// A Retry packet. Check its tag with [`retry_is_valid`].
     Retry {
         /// The destination connection ID: the source of the client.
         dcid: ConnectionId,
@@ -83,7 +83,7 @@ pub enum Header {
         len: usize,
     },
     /// A Version Negotiation packet: the versions of the server, 4 bytes each, at `versions`.
-    /// Its connection IDs can be longer than those of version 1.
+    /// Its connection IDs can exceed 20 bytes.
     Negotiation {
         /// The destination connection ID: the source of the client.
         dcid: Range<usize>,
@@ -119,16 +119,24 @@ impl fmt::Display for Malformed {
 
 impl core::error::Error for Malformed {}
 
+/// The wire version and the offset of the long header type modulo four (RFC 9369, section 3.2).
+fn long_format(version: ProtectionVersion) -> Option<(Version, u8)> {
+    match version {
+        ProtectionVersion::V1 => Some((Version::V1, 0)),
+        ProtectionVersion::V2 => Some((Version::V2, 1)),
+        _ => None,
+    }
+}
+
 impl Header {
-    /// Parses the header of the packet at the start of `bytes`, the rest of a datagram. A short
-    /// header has a destination connection ID of `short_dcid_len` bytes: the length of the
-    /// connection IDs that this end issues. Refuses when the header is not valid: then discard the
-    /// rest of the datagram.
-    pub fn parse(bytes: &[u8], short_dcid_len: usize) -> Result<Self, Malformed> {
-        Self::read(bytes, short_dcid_len).ok_or(Malformed)
+    /// Parses the first header in `bytes`. A different nonzero version gives [`Header::Unsupported`].
+    /// A short header uses the length of the destination connection ID that this end issues.
+    /// Discard the rest of the datagram if the header is invalid.
+    pub fn parse(selected: ProtectionVersion, bytes: &[u8], short_dcid_len: usize) -> Result<Self, Malformed> {
+        Self::read(selected, bytes, short_dcid_len).ok_or(Malformed)
     }
 
-    fn read(bytes: &[u8], short_dcid_len: usize) -> Option<Self> {
+    fn read(selected: ProtectionVersion, bytes: &[u8], short_dcid_len: usize) -> Option<Self> {
         let mut reader = Reader::new(bytes);
         let first = reader.u8()?;
         if first & LONG == 0 {
@@ -156,20 +164,20 @@ impl Header {
                 len: bytes.len(),
             });
         }
-        if version != Version::V1 {
+        let Some((_, offset)) = long_format(selected).filter(|(wire, _)| *wire == version) else {
             return Some(Self::Unsupported {
                 version,
                 dcid,
                 scid,
                 len: bytes.len(),
             });
-        }
+        };
         if first & FIXED == 0 {
             return None;
         }
-        // Version 1 drops a connection ID longer than 20 bytes (RFC 9000, section 17.2).
+        // Both versions drop a connection ID longer than 20 bytes (RFC 9000, section 17.2).
         let (dcid, scid) = (ConnectionId::new(&bytes[dcid])?, ConnectionId::new(&bytes[scid])?);
-        let kind = match (first >> 4) & 0x3 {
+        let kind = match (first >> 4).wrapping_sub(offset) & 0x3 {
             0 => Kind::Initial,
             1 => Kind::ZeroRtt,
             2 => Kind::Handshake,
@@ -252,12 +260,7 @@ pub fn number_len(number: u64, largest_acked: Option<u64>) -> Option<usize> {
 
 /// The keys of the Initial packets of a connection whose client chose `dcid` as the destination
 /// of its first Initial packet, for `side` (RFC 9001, section 5.2).
-pub fn initial_keys(dcid: &ConnectionId, side: Side) -> Keys {
-    initial_keys_for(ProtectionVersion::V1, dcid, side)
-}
-
-/// Derives the Initial packet keys for the selected QUIC version and endpoint.
-pub fn initial_keys_for(version: ProtectionVersion, dcid: &ConnectionId, side: Side) -> Keys {
+pub fn initial_keys(version: ProtectionVersion, dcid: &ConnectionId, side: Side) -> Keys {
     provider::initial_keys(version, dcid.as_bytes(), side)
 }
 
@@ -270,7 +273,7 @@ pub enum OpenError {
     /// The packet key refused the packet: discard it (RFC 9001, section 5.5). The peer, or anyone
     /// on the path, can send such a packet, so it does not end the connection.
     Authentication,
-    /// The packet opened, and breaks a rule of version 1: its reserved bits are not zero, or it
+    /// The packet opened, and breaks a packet protection rule: its reserved bits are not zero, or it
     /// has no frame. End the connection with `PROTOCOL_VIOLATION`.
     Violation,
 }
@@ -280,7 +283,7 @@ impl fmt::Display for OpenError {
         f.write_str(match self {
             Self::Short => "the QUIC packet is too short to open",
             Self::Authentication => "the QUIC packet did not open with its key",
-            Self::Violation => "the QUIC packet breaks a rule of version 1",
+            Self::Violation => "the QUIC packet breaks a packet protection rule",
         })
     }
 }
@@ -370,7 +373,7 @@ impl Datagrams {
 
     /// Gives the next packet, still protected, or `None` at the end of the region. A header that
     /// is not valid discards the rest of its datagram, and gives [`Malformed`].
-    pub fn next_packet(&mut self) -> Option<Result<Protected<'_>, Malformed>> {
+    pub fn next_packet(&mut self, version: ProtectionVersion) -> Option<Result<Protected<'_>, Malformed>> {
         if self.held {
             return None;
         }
@@ -384,7 +387,7 @@ impl Datagrams {
             self.datagram = self.segment.map_or(all, |segment| segment.get().min(all));
             self.datagram_bytes = self.datagram;
         }
-        match Header::parse(&rest.bytes()[..self.datagram], self.short_dcid_len) {
+        match Header::parse(version, &rest.bytes()[..self.datagram], self.short_dcid_len) {
             Ok(header) => Some(Ok(Protected {
                 inner: Some((self, header)),
             })),
@@ -718,38 +721,57 @@ impl fmt::Debug for Builder<'_> {
     }
 }
 
+/// The first byte, version and connection IDs of every long header except Version Negotiation.
+fn long_header(
+    writer: &mut Writer<'_>,
+    version: ProtectionVersion,
+    kind: u8,
+    low: u8,
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+) -> Result<(), BuildError> {
+    let (wire, offset) = long_format(version).ok_or(BuildError::Value)?;
+    let bits = ((kind + offset) & 3) << 4;
+    writer.u8(LONG | FIXED | bits | low).ok_or(BuildError::Full)?;
+    writer.u32(wire.0).ok_or(BuildError::Full)?;
+    for id in [dcid, scid] {
+        writer.prefixed(id.as_bytes()).ok_or(BuildError::Full)?;
+    }
+    Ok(())
+}
+
 impl<'a> Builder<'a> {
     /// Starts a packet with `header` and the packet number `number` in `number_len` bytes, at the
     /// start of `out`. Give `number_len` from [`number_len`]. Refuses when `out` has no room for the
     /// header and the tag, or a value does not fit.
-    pub fn new(out: &'a mut [u8], header: Outgoing<'_>, number: u64, number_len: usize) -> Result<Self, BuildError> {
+    pub fn new(
+        version: ProtectionVersion,
+        out: &'a mut [u8],
+        header: Outgoing<'_>,
+        number: u64,
+        number_len: usize,
+    ) -> Result<Self, BuildError> {
         if !(1..=NUMBER_MAX).contains(&number_len) || number > VARINT_MAX {
             return Err(BuildError::Value);
         }
         let size = out.len();
         let mut writer = Writer::new(out);
         let low = u8::try_from(number_len - 1).expect("1 to 4 bytes");
-        let long = |kind: u8, writer: &mut Writer<'_>, dcid: &ConnectionId, scid: &ConnectionId| {
-            writer.u8(LONG | FIXED | (kind << 4) | low)?;
-            writer.u32(Version::V1.0)?;
-            for id in [dcid, scid] {
-                writer.prefixed(id.as_bytes())?;
-            }
-            Some(())
-        };
         let length = match header {
             Outgoing::Initial { dcid, scid, token } => {
-                long(0, &mut writer, dcid, scid).ok_or(BuildError::Full)?;
+                long_header(&mut writer, version, 0, low, dcid, scid)?;
                 writer.varint(token.len() as u64).ok_or(BuildError::Full)?;
                 writer.bytes(token).ok_or(BuildError::Full)?;
                 true
             }
-            Outgoing::ZeroRtt { dcid, scid } => long(1, &mut writer, dcid, scid)
-                .ok_or(BuildError::Full)
-                .map(|()| true)?,
-            Outgoing::Handshake { dcid, scid } => long(2, &mut writer, dcid, scid)
-                .ok_or(BuildError::Full)
-                .map(|()| true)?,
+            Outgoing::ZeroRtt { dcid, scid } => {
+                long_header(&mut writer, version, 1, low, dcid, scid)?;
+                true
+            }
+            Outgoing::Handshake { dcid, scid } => {
+                long_header(&mut writer, version, 2, low, dcid, scid)?;
+                true
+            }
             Outgoing::OneRtt { dcid, spin, key_phase } => {
                 let bits = (if spin { SPIN } else { 0 }) | (if key_phase { KEY_PHASE } else { 0 });
                 writer.u8(FIXED | bits | low).ok_or(BuildError::Full)?;
@@ -871,44 +893,22 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Builds a Retry packet of version 1 at the start of `out`, to the client whose Initial packet
+/// Builds a Retry packet at the start of `out`, to the client whose Initial packet
 /// had the source connection ID `dcid` and the destination connection ID `original`: `scid` is the
 /// connection ID of this server, and `token` its address token (RFC 9000, section 17.2.5). The
 /// unused bits of the first byte come from `random`. Gives the bytes of the packet.
 pub fn retry(
-    out: &mut [u8],
-    (dcid, scid, original): (&ConnectionId, &ConnectionId, &ConnectionId),
-    token: &[u8],
-    random: &dyn SecureRandom,
-) -> Result<usize, BuildError> {
-    retry_for(ProtectionVersion::V1, out, (dcid, scid, original), token, random)
-}
-
-/// Writes a Retry packet with the selected version's wire header and integrity tag.
-pub fn retry_for(
     version: ProtectionVersion,
     out: &mut [u8],
     (dcid, scid, original): (&ConnectionId, &ConnectionId, &ConnectionId),
     token: &[u8],
     random: &dyn SecureRandom,
 ) -> Result<usize, BuildError> {
-    let (wire, packet_type) = match version {
-        ProtectionVersion::V1 => (Version::V1, 3 << 4),
-        ProtectionVersion::V2 => (Version::V2, 0),
-        _ => return Err(BuildError::Value),
-    };
     let mut unused = [0];
     random.fill(&mut unused).map_err(|_| BuildError::Seal)?;
     let mut writer = Writer::new(out);
-    let written = (|| {
-        writer.u8(LONG | FIXED | packet_type | (unused[0] & 0x0f))?;
-        writer.u32(wire.0)?;
-        for id in [dcid, scid] {
-            writer.prefixed(id.as_bytes())?;
-        }
-        writer.bytes(token)
-    })();
-    written.ok_or(BuildError::Full)?;
+    long_header(&mut writer, version, 3, unused[0] & 0x0f, dcid, scid)?;
+    writer.bytes(token).ok_or(BuildError::Full)?;
     let len = writer.len();
     let tag = provider::retry_integrity_tag(version, original.as_bytes(), &out[..len]).ok_or(BuildError::Value)?;
     let end = len + tag.len();
@@ -919,12 +919,7 @@ pub fn retry_for(
 /// Whether `packet`, a Retry packet, has the integrity tag of a server that answered an Initial
 /// packet to `original`, its destination connection ID (RFC 9001, section 5.8). A client
 /// discards a Retry packet whose tag is not valid.
-pub fn retry_is_valid(packet: &[u8], original: &ConnectionId) -> bool {
-    retry_is_valid_for(ProtectionVersion::V1, packet, original)
-}
-
-/// Checks a Retry tag with the version of the client's outstanding Initial.
-pub fn retry_is_valid_for(version: ProtectionVersion, packet: &[u8], original: &ConnectionId) -> bool {
+pub fn retry_is_valid(version: ProtectionVersion, packet: &[u8], original: &ConnectionId) -> bool {
     provider::is_valid_retry(version, original.as_bytes(), packet)
 }
 

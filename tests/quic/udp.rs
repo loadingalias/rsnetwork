@@ -10,6 +10,7 @@ use std::time::Instant as HostInstant;
 use rsnetwork::buffer::Backing;
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Progress, Turn};
+use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{Datagrams, Header};
 use rsnetwork::quic::{Connection, Event, Limits, Path};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -73,7 +74,7 @@ pub(super) fn run(
                 return Err("the server waited too long for the first datagram".into());
             }
             if let Some((len, peer)) = ready(socket.recv_from(&mut input))? {
-                let header = Header::parse(&input[..len], 0).map_err(|_| "invalid first packet header")?;
+                let header = Header::parse(V1, &input[..len], 0).map_err(|_| "invalid first packet header")?;
                 socket.connect(peer)?;
                 let path = Path {
                     local: socket.local_addr()?,

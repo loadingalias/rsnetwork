@@ -26,6 +26,7 @@ use rustls::crypto::SecureRandom;
 use table::Table;
 
 use super::connection::RESET_ROUTES;
+use super::packet::ProtectionVersion::V1;
 use super::packet::{self, Header, Kind as PacketKind};
 use super::{Connection, ConnectionId, Limits, Path};
 use crate::diagnostic::capture::Datagram;
@@ -266,7 +267,7 @@ impl Endpoint {
     /// route names another worker. The route does not authenticate the sender: the connection of
     /// that worker checks each packet.
     pub fn worker_of(&self, datagram: &[u8]) -> Option<u64> {
-        let Ok(Header::Protected { kind, dcid, .. }) = Header::parse(datagram, keys::CID_BYTES) else {
+        let Ok(Header::Protected { kind, dcid, .. }) = Header::parse(V1, datagram, keys::CID_BYTES) else {
             return None;
         };
         if self.routes.get(&Key::Local(dcid)).is_some() {
@@ -334,7 +335,7 @@ impl Endpoint {
                 return Ok(Route::Reset(h))
             }
         }
-        let Ok(header) = Header::parse(bytes, keys::CID_BYTES) else {
+        let Ok(header) = Header::parse(V1, bytes, keys::CID_BYTES) else {
             return Ok(Route::Dropped);
         };
         let rng = self.config.config.provider().secure_random;
@@ -401,7 +402,7 @@ impl Endpoint {
                 let token = self
                     .keys
                     .seal(Proof::Retry { original: dcid, retry }, peer, clock, rng, &self.budget)?;
-                packet::retry(reply, (&scid, &retry, &dcid), token.bytes(), rng).map_err(build)
+                packet::retry(V1, reply, (&scid, &retry, &dcid), token.bytes(), rng).map_err(build)
             })?;
             return Ok(Route::Reply(len));
         }

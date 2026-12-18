@@ -441,7 +441,7 @@ impl Connection {
             key_phase: self.one_rtt.as_ref().is_some_and(|keys| keys.phase),
         };
         let size = if out.len() < DATAGRAM_MIN { 0 } else { out.len() };
-        let Ok(builder) = Builder::new(out, header, number, number_len) else {
+        let Ok(builder) = Builder::new(V1, out, header, number, number_len) else {
             return Ok(None);
         };
         let mut output = Output::new(builder, &self.budget);
@@ -634,7 +634,7 @@ impl Connection {
         // them (RFC 9000, sections 8.2.1 and 8.2.2).
         let full = out.len() >= DATAGRAM_MIN;
         let full_pad = full.then_some((DATAGRAM_MIN, level));
-        let Ok(builder) = Builder::new(out, header, number, number_len) else {
+        let Ok(builder) = Builder::new(V1, out, header, number, number_len) else {
             return Ok(None);
         };
         let overflow = |_: packet::BuildError| {

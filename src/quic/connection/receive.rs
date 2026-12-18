@@ -52,7 +52,7 @@ impl Connection {
                 }
             }
             let suffix = datagram.and_then(endpoint::reset_suffix).copied();
-            let Some(next) = datagrams.next_packet() else {
+            let Some(next) = datagrams.next_packet(V1) else {
                 if self.reopen(&mut work, now) {
                     continue;
                 }
@@ -468,7 +468,7 @@ impl Connection {
             self.ahead = Vec::new();
         }
         let mut region = Datagrams::new(Backing::from(ahead.bytes), None, self.local_cid.as_bytes().len());
-        if let Some(Ok(packet)) = region.next_packet()
+        if let Some(Ok(packet)) = region.next_packet(V1)
             && let Err(failure) = self.packet(packet, ahead.path, work, now, ahead.ecn)
         {
             self.fail(failure, now);
@@ -614,13 +614,13 @@ impl Connection {
                 && *scid != self.original_cid
                 && !token.is_empty()
                 && token.len() <= CLIENT_TOKEN_MAX
-                && packet::retry_is_valid(packet.bytes(), &self.original_cid)
+                && packet::retry_is_valid(V1, packet.bytes(), &self.original_cid)
             {
                 let token = self.copy_token(&packet.bytes()[token.clone()])?;
                 let space = &mut self.spaces[0];
                 space.history.discard(&mut self.paths);
                 space.retry.clear();
-                space.install(packet::initial_keys(scid, Side::Client));
+                space.install(packet::initial_keys(V1, scid, Side::Client));
                 space.send.rewind();
                 space.probe = false;
                 // The connection starts again, with the connection ID of the Retry packet.

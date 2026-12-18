@@ -14,6 +14,7 @@ mod endpoint;
 use rsnetwork::buffer::Backing;
 use rsnetwork::drive::{Error, Kind, Progress};
 use rsnetwork::quic::frame::Frame;
+use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, Outgoing, Side};
 use rsnetwork::quic::params::{Migration, ParameterError, Parameters, PreferredAddress, Sender};
 use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCode, Limits, Path, PeerClose};
@@ -200,7 +201,7 @@ impl Pair {
 
     fn deliver(&mut self, datagram: Vec<u8>, now: Instant) -> Progress {
         if self.server.is_none() {
-            let header = Header::parse(&datagram, 0).unwrap();
+            let header = Header::parse(V1, &datagram, 0).unwrap();
             let route = path(SERVER_PORT, CLIENT_PORT);
             self.server = Some(Connection::server(&self.config, &header, route, self.limits, &budget(), now).unwrap());
         }
@@ -236,7 +237,7 @@ impl Pair {
 /// Whether `datagram` starts with an Initial packet.
 fn is_initial(datagram: &[u8]) -> bool {
     matches!(
-        Header::parse(datagram, 0),
+        Header::parse(V1, datagram, 0),
         Ok(Header::Protected {
             kind: PacketKind::Initial,
             ..
@@ -248,7 +249,7 @@ fn is_initial(datagram: &[u8]) -> bool {
 fn packets(datagram: &[u8]) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     let mut rest = datagram;
-    while let Ok(header) = Header::parse(rest, 0)
+    while let Ok(header) = Header::parse(V1, rest, 0)
         && !rest.is_empty()
     {
         let (packet, after) = rest.split_at(header.end());
@@ -263,7 +264,7 @@ fn kinds(datagram: &[u8], cid_bytes: usize) -> Vec<PacketKind> {
     let mut kinds = Vec::new();
     let mut rest = datagram;
     while !rest.is_empty() {
-        let Ok(header) = Header::parse(rest, cid_bytes) else {
+        let Ok(header) = Header::parse(V1, rest, cid_bytes) else {
             break;
         };
         if let Header::Protected { kind, .. } = header {
@@ -449,17 +450,17 @@ fn a_handshake_message_in_two_datagrams_waits_for_its_rest_with_no_work() {
     assert!(flight.len() >= 2, "the ClientHello spans {} datagrams", flight.len());
     let mut flight = flight.into_iter();
     let first_packet = flight.next().unwrap();
-    let Header::Protected { dcid, .. } = Header::parse(&first_packet, 0).unwrap() else {
+    let Header::Protected { dcid, .. } = Header::parse(V1, &first_packet, 0).unwrap() else {
         panic!("an Initial packet")
     };
     let first = pair.deliver(first_packet, at(0));
     assert_eq!(first, Progress::Blocked(rsnetwork::drive::Blocked::Input));
     let acks = Pair::send(pair.server(), at(0));
     assert_eq!(acks.len(), 1, "the server acknowledges the first packet");
-    let keys = packet::initial_keys(&dcid, Side::Client);
+    let keys = packet::initial_keys(V1, &dcid, Side::Client);
     let mut region = Datagrams::new(Backing::from(acks.into_iter().next().unwrap()), None, 0);
     let opened = region
-        .next_packet()
+        .next_packet(V1)
         .unwrap()
         .unwrap()
         .unmask(&*keys.remote.header, 0)
@@ -832,12 +833,13 @@ fn zero_rtt_is_refused_with_no_replay_contract() {
             .all(|datagram| !kinds(datagram, cid_bytes).contains(&PacketKind::ZeroRtt))
     );
     // A server discards a 0-RTT packet: no key opens it, and the handshake goes on.
-    let Ok(Header::Protected { dcid, scid, .. }) = Header::parse(&flight[0], 0) else {
+    let Ok(Header::Protected { dcid, scid, .. }) = Header::parse(V1, &flight[0], 0) else {
         panic!("the first datagram has an Initial packet");
     };
-    let keys = packet::initial_keys(&dcid, Side::Client);
+    let keys = packet::initial_keys(V1, &dcid, Side::Client);
     let mut zero_rtt = vec![0; 1200];
     let mut builder = Builder::new(
+        V1,
         &mut zero_rtt,
         Outgoing::ZeroRtt {
             dcid: &dcid,

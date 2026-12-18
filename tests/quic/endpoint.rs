@@ -13,6 +13,7 @@ use super::{
 use rsnetwork::buffer::Backing;
 use rsnetwork::drive::{Kind, Progress};
 use rsnetwork::quic::frame::Frame;
+use rsnetwork::quic::packet::ProtectionVersion::{V1, V2};
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Outgoing, Side};
 use rsnetwork::quic::params::{Parameters, PreferredAddress};
 use rsnetwork::quic::{
@@ -87,7 +88,7 @@ fn handshake(endpoint: &mut Endpoint, client: &mut Connection, addr: Path) -> Ad
                 }
                 Route::Existing(h) => h,
                 Route::Reply(n) => {
-                    assert!(matches!(Header::parse(&reply[..n], 0), Ok(Header::Retry { .. })));
+                    assert!(matches!(Header::parse(V1, &reply[..n], 0), Ok(Header::Retry { .. })));
                     retries += 1;
                     Pair::give(client, reply[..n].to_vec(), at(0));
                     continue;
@@ -264,7 +265,36 @@ fn each_address_token_validates_one_handshake_and_a_copy_gets_normal_validation(
     let Route::Reply(len) = route else {
         panic!("a copy of a token gets a Retry, not {route:?}");
     };
-    assert_matches!(Header::parse(&reply[..len], 0), Ok(Header::Retry { .. }));
+    assert_matches!(Header::parse(V1, &reply[..len], 0), Ok(Header::Retry { .. }));
+}
+
+#[test]
+fn the_v1_listener_answers_a_v2_initial_with_version_negotiation() {
+    let (_, server, keys) = configs();
+    let mut endpoint = listener(&server, &keys, 1);
+    let dcid = ConnectionId::new(b"eight-id").unwrap();
+    let mut initial = [0; 1200];
+    let header = Outgoing::Initial {
+        dcid: &dcid,
+        scid: &ConnectionId::EMPTY,
+        token: &[],
+    };
+    let mut builder = Builder::new(V2, &mut initial, header, 0, 2).unwrap();
+    builder.frame(&Frame::Ping).unwrap();
+    builder.pad_to(1200).unwrap();
+    let n = builder
+        .seal(&packet::initial_keys(V2, &dcid, Side::Client).local)
+        .unwrap();
+    let mut reply = [0; 1200];
+    let Route::Reply(len) = endpoint.route(address(4301), &initial[..n], &mut reply, at(0)).unwrap() else {
+        panic!("the v1 listener must send Version Negotiation")
+    };
+    let Header::Negotiation { versions, .. } = Header::parse(V2, &reply[..len], 0).unwrap() else {
+        panic!("the reply must list the supported versions")
+    };
+    let versions = &reply[versions];
+    assert_eq!(&versions[..4], &1_u32.to_be_bytes());
+    assert!(rsnetwork::quic::Version(u32::from_be_bytes(versions[4..].try_into().unwrap())).is_reserved());
 }
 
 #[test]
@@ -273,7 +303,7 @@ fn the_retry_threshold_keeps_the_last_handshake_slot_for_a_validated_address() {
     let mut endpoint = listener(&server, &keys, 1);
     let packet = Pair::send(&mut client(&config), at(0)).remove(0);
     let mut reply = [0; 1200];
-    let Header::Protected { dcid, scid, .. } = Header::parse(&packet, 0).unwrap() else {
+    let Header::Protected { dcid, scid, .. } = Header::parse(V1, &packet, 0).unwrap() else {
         panic!("client Initial")
     };
     let mut short = [0; 1199];
@@ -282,10 +312,12 @@ fn the_retry_threshold_keeps_the_last_handshake_slot_for_a_validated_address() {
         scid: &scid,
         token: &[],
     };
-    let mut builder = Builder::new(&mut short, hdr, 0, 2).unwrap();
+    let mut builder = Builder::new(V1, &mut short, hdr, 0, 2).unwrap();
     builder.frame(&Frame::Ping).unwrap();
     builder.pad_to(1199).unwrap();
-    let n = builder.seal(&packet::initial_keys(&dcid, Side::Client).local).unwrap();
+    let n = builder
+        .seal(&packet::initial_keys(V1, &dcid, Side::Client).local)
+        .unwrap();
     assert_eq!(
         endpoint.route(address(4301), &short[..n], &mut reply, at(0)).unwrap(),
         Route::Dropped
@@ -319,7 +351,7 @@ fn packet_and_parameter_diagnostics_keep_address_and_reset_tokens_private() {
         token: &secret,
     };
     let mut buffer = [0; 1200];
-    let mut builder = Builder::new(&mut buffer, outgoing, 0, 2).unwrap();
+    let mut builder = Builder::new(V1, &mut buffer, outgoing, 0, 2).unwrap();
     builder.frame(&Frame::NewToken { token: &secret }).unwrap();
     let marker = format!("{secret:?}");
     assert!(marker.contains("191"));
@@ -626,7 +658,7 @@ fn shuttle(endpoint: &mut Endpoint, handle: Handle, client: &mut Connection) -> 
 
 /// The destination connection ID of a 1-RTT datagram whose IDs have `len` bytes.
 fn destination(datagram: &[u8], len: usize) -> ConnectionId {
-    match Header::parse(datagram, len) {
+    match Header::parse(V1, datagram, len) {
         Ok(Header::Protected { dcid, .. }) => dcid,
         _ => panic!("a 1-RTT packet"),
     }

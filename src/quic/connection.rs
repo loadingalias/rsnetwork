@@ -37,7 +37,6 @@ use rustls::error::AlertDescription;
 use rustls::pki_types::ServerName;
 use rustls::quic::{
     ClientHandshake, DirectionalKeys, KeyChange, PacketKey, PacketKeySet, QuicEvent, Secrets, ServerHandshake,
-    Version as TlsVersion,
 };
 use rustls::{ClientSide, ServerSide};
 
@@ -45,6 +44,7 @@ use super::cid::{CONNECTION_IDS_MAX, Id, Ids};
 use super::crypto;
 use super::endpoint::{self, Issuer};
 use super::frame::{Ack, Direction, Frame, STREAMS_MAX};
+use super::packet::ProtectionVersion::V1;
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
 use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, PreferredAddress, Sender};
 use super::path::{Path, Probe, Validation, Wait};
@@ -1074,7 +1074,7 @@ impl Connection {
             budget,
             now,
         )?;
-        connection.spaces[Level::Initial as usize].install(packet::initial_keys(&original_cid, Side::Client));
+        connection.spaces[Level::Initial as usize].install(packet::initial_keys(V1, &original_cid, Side::Client));
         let parameters = encode(&connection.parameters(), &mut connection.kept)?;
         // The connection keeps the name after the charges, and the ClientHello carries it.
         let name = name.to_owned();
@@ -1082,7 +1082,7 @@ impl Connection {
             config
                 .config
                 .connect(name)
-                .start_quic_handshake(TlsVersion::V1, parameters, events)
+                .start_quic_handshake(V1, parameters, events)
                 .map(|needs| Tls::Client(ClientHandshake::NeedsInput(needs)))
         });
         connection.tls = started.map_err(|failure| failure.error)?;
@@ -1150,7 +1150,7 @@ impl Connection {
                     preferred: [None; 2],
                     left: None,
                 },
-                Tls::Server(ServerHandshake::NeedsInput(ServerHandshake::start(TlsVersion::V1))),
+                Tls::Server(ServerHandshake::NeedsInput(ServerHandshake::start(V1))),
                 config.report.clone(),
             ),
             (stream, random, held, config.cost, Arc::clone(&config.own)),
@@ -1173,7 +1173,7 @@ impl Connection {
             offered = connection.offer(preferred)?;
         }
         connection.initial_peer = Some(scid);
-        connection.spaces[Level::Initial as usize].install(packet::initial_keys(&dcid, Side::Server));
+        connection.spaces[Level::Initial as usize].install(packet::initial_keys(V1, &dcid, Side::Server));
         let parameters = Parameters {
             preferred_address: offered,
             ..connection.parameters()

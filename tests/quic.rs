@@ -1,5 +1,5 @@
 //! The QUIC packet layer and frame codec (N301, N302). The packet and header protection and the
-//! Retry tag give the bytes of RFC 9001, appendix A, through the provider. Received packets open in
+//! Retry tag give the bytes of RFC 9001 and RFC 9369, appendix A, through the provider. Received packets open in
 //! the region that they arrived in, with no copy before decryption, across coalesced packets and
 //! the datagrams of a segmented receive. Version negotiation follows RFC 9000, section 6, and each
 //! built packet is the same bytes for the same random source.
@@ -11,8 +11,10 @@ use std::assert_matches;
 use rscrypto_rustls::quic::CHACHA20_POLY1305;
 use rsnetwork::buffer::{Backing, Buffer as _};
 use rsnetwork::quic::frame::{Direction, EcnCounts, Frame};
+use rsnetwork::quic::packet::ProtectionVersion::{V1, V2};
 use rsnetwork::quic::packet::{
-    self, Builder, Datagrams, DirectionalKeys, Header, Kind, Malformed, Negotiation, OpenError, Outgoing, Side,
+    self, Builder, Datagrams, DirectionalKeys, Header, Kind, Malformed, Negotiation, OpenError, Outgoing,
+    ProtectionVersion, Side,
 };
 use rsnetwork::quic::{ConnectionId, ErrorCode, Version};
 use rustls::crypto::tls13::OkmBlock;
@@ -81,6 +83,7 @@ fn frames(payload: &[u8]) -> Vec<Frame<'_>> {
 
 /// Seals one packet with `header`, `number` in `number_len` bytes, `frames`, padded to `pad`.
 fn seal(
+    version: ProtectionVersion,
     header: Outgoing<'_>,
     (number, number_len): (u64, usize),
     frames: &[Frame<'_>],
@@ -88,7 +91,7 @@ fn seal(
     keys: &DirectionalKeys,
 ) -> Vec<u8> {
     let mut out = vec![0; 1500];
-    let mut builder = Builder::new(&mut out, header, number, number_len).unwrap();
+    let mut builder = Builder::new(version, &mut out, header, number, number_len).unwrap();
     for frame in frames {
         builder.frame(frame).unwrap();
     }
@@ -98,153 +101,155 @@ fn seal(
     out
 }
 
-/// RFC 9369 Appendix A.3 and A.4 fix all bytes independently of the provider.
 #[test]
-fn quic_v2_initial_keys_and_retry_match_rfc_9369() {
-    use packet::ProtectionVersion::{V1, V2};
+fn the_initial_packets_of_rfc_9001_and_rfc_9369_seal_and_open_in_place() {
+    for (version, client_vector, server_vector) in [
+        (
+            V1,
+            include_str!("quic/rfc9001-client.txt"),
+            include_str!("quic/rfc9001-server.txt"),
+        ),
+        (
+            V2,
+            include_str!("quic/rfc9369-client.txt"),
+            include_str!("quic/rfc9369-server.txt"),
+        ),
+    ] {
+        let original = client_dcid();
+        let issued = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
+        let client = packet::initial_keys(version, &original, Side::Client);
+        let server = packet::initial_keys(version, &original, Side::Server);
+        let empty = ConnectionId::EMPTY;
+        let directions = [
+            (
+                client_vector,
+                original,
+                empty,
+                (2, 4),
+                1200,
+                client.local,
+                server.remote,
+            ),
+            (server_vector, empty, issued, (1, 2), 0, server.local, client.remote),
+        ];
+        for (text, dcid, scid, number, pad, send, receive) in directions {
+            let (mut frame, header, expected) = vector(text);
+            let initial = Outgoing::Initial {
+                dcid: &dcid,
+                scid: &scid,
+                token: &[],
+            };
+            let sealed = seal(version, initial, number, &frames(&frame), pad, &send);
+            assert_eq!(sealed, expected);
 
-    let dcid = client_dcid();
-    let keys = packet::initial_keys_for(V2, &dcid, Side::Server);
-    let (mut payload, mut header, expected) = vector(include_str!("quic/rfc9369-server.txt"));
-    let tag = keys
-        .local
-        .packet
-        .encrypt_in_place(1, &header, &mut payload, None)
-        .unwrap();
-    payload.extend_from_slice(tag.as_ref());
-    let (first, rest) = header.split_first_mut().unwrap();
-    keys.local
-        .header
-        .encrypt_in_place(&payload[2..18], first, &mut rest[17..19])
-        .unwrap();
-    header.extend_from_slice(&payload);
-    assert_eq!(header, expected);
-
-    let scid = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
-    let expected = hex("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6");
-    let mut out = [0; 64];
-    let size = packet::retry_for(V2, &mut out, (&ConnectionId::EMPTY, &scid, &dcid), b"token", &Ones).unwrap();
-    assert_eq!(&out[..size], expected);
-    assert!(packet::retry_is_valid_for(V2, &out[..size], &dcid));
-    assert!(!packet::retry_is_valid_for(V1, &out[..size], &dcid));
-}
-
-#[test]
-fn the_initial_packets_of_rfc_9001_seal_and_open_to_their_bytes() {
-    let dcid = client_dcid();
-    let client = packet::initial_keys(&dcid, Side::Client);
-    let server = packet::initial_keys(&dcid, Side::Server);
-
-    // A.2: the first Initial packet of the client, with packet number 2 in 4 bytes, padded to
-    // 1,200 bytes.
-    let (frame, header, expected) = vector(include_str!("quic/rfc9001-client.txt"));
-    let crypto = frames(&frame);
-    let initial = Outgoing::Initial {
-        dcid: &dcid,
-        scid: &ConnectionId::EMPTY,
-        token: &[],
-    };
-    let sealed = seal(initial, (2, 4), &crypto, 1200, &client.local);
-    assert_eq!(sealed, expected);
-
-    // The server opens it in the region that it arrived in.
-    let mut region = Backing::from(Vec::with_capacity(1500));
-    let start = region.as_ptr().addr();
-    let mut loan = rsnetwork::buffer::WriteLoan::new(region);
-    loan.fill_from(&expected);
-    region = loan.into_inner();
-    let mut datagrams = Datagrams::new(region, None, 8);
-    let protected = datagrams.next_packet().unwrap().unwrap();
-    assert_matches!(protected.header(), Header::Protected { kind: Kind::Initial, dcid: id, .. } if *id == dcid);
-    let unmasked = protected.unmask(&*server.remote.header, 0).unwrap();
-    assert_eq!(unmasked.number(), 2);
-    let packet = unmasked.open(&*server.remote.packet).unwrap();
-    let payload = packet.payload();
-    // The plaintext is in place: after the 22 bytes of the header, in the received region.
-    assert_eq!(payload.as_ptr().addr(), start + header.len());
-    assert_eq!(&payload.bytes()[..frame.len()], frame);
-    assert!(
-        payload.bytes()[frame.len()..].iter().all(|&byte| byte == 0),
-        "the rest is PADDING"
-    );
-    assert!(datagrams.next_packet().is_none());
-
-    // A.3: the first Initial packet of the server, with an ACK and a CRYPTO frame.
-    let (frame, _, expected) = vector(include_str!("quic/rfc9001-server.txt"));
-    let scid = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
-    let initial = Outgoing::Initial {
-        dcid: &ConnectionId::EMPTY,
-        scid: &scid,
-        token: &[],
-    };
-    let sealed = seal(initial, (1, 2), &frames(&frame), 0, &server.local);
-    assert_eq!(sealed, expected);
-    let mut datagrams = Datagrams::new(Backing::from(expected), None, 0);
-    let packet = datagrams
-        .next_packet()
-        .unwrap()
-        .unwrap()
-        .unmask(&*client.remote.header, 0)
-        .unwrap()
-        .open(&*client.remote.packet)
-        .unwrap();
-    assert_eq!(packet.number(), 1);
-    assert_eq!(packet.payload().bytes(), frame);
-}
-
-#[test]
-fn a_retry_of_rfc_9001_has_its_tag_and_a_changed_byte_fails_it() {
-    // A.4: a Retry packet with the token `token`, to the Initial packet of A.2.
-    let expected = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba");
-    let scid = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
-    let original = client_dcid();
-    let mut out = [0; 64];
-    let len = packet::retry(&mut out, (&ConnectionId::EMPTY, &scid, &original), b"token", &Ones).unwrap();
-    assert_eq!(out[..len], expected);
-    assert!(packet::retry_is_valid(&expected, &original));
-    assert_matches!(
-        Header::parse(&expected, 8),
-        Ok(Header::Retry { scid: id, ref token, .. }) if id == scid && expected[token.clone()] == *b"token"
-    );
-    for index in 0..expected.len() {
-        let mut changed = expected.clone();
-        changed[index] ^= 1;
-        assert!(!packet::retry_is_valid(&changed, &original), "byte {index}");
+            // The plaintext must start directly after the published header in the receive region.
+            let region = Backing::from(expected);
+            let start = region.as_ptr().addr();
+            let mut datagrams = Datagrams::new(region, None, dcid.as_bytes().len());
+            let protected = datagrams.next_packet(version).unwrap().unwrap();
+            assert_matches!(protected.header(), Header::Protected { kind: Kind::Initial, dcid: dest, scid: src, .. } if (*dest, *src) == (dcid, scid));
+            let unmasked = protected.unmask(&*receive.header, 0).unwrap();
+            assert_eq!(unmasked.number(), number.0);
+            let payload = unmasked.open(&*receive.packet).unwrap().payload();
+            assert_eq!(payload.as_ptr().addr(), start + header.len());
+            if pad != 0 {
+                frame.resize(1162, 0); // Appendix A.2 includes PADDING.
+            }
+            assert_eq!(payload.bytes(), frame);
+            assert!(datagrams.next_packet(version).is_none());
+        }
     }
-    assert!(!packet::retry_is_valid(&expected, &ConnectionId::EMPTY));
 }
 
 #[test]
-fn a_short_header_with_chacha20_seals_and_opens_to_the_bytes_of_rfc_9001() {
-    // A.5: a 1-RTT packet with one PING frame and packet number 654,360,564 in 3 bytes.
-    let secret = OkmBlock::new(&hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"));
-    let builder = KeyBuilder::new(
-        &secret,
-        rustls::quic::Version::V1,
-        CHACHA20_POLY1305,
-        rscrypto_rustls::hash::HKDF_SHA256,
-    );
-    let keys = DirectionalKeys {
-        header: builder.header_protection_key(),
-        packet: builder.packet_key(),
-    };
-    let short = Outgoing::OneRtt {
-        dcid: &ConnectionId::EMPTY,
-        spin: false,
-        key_phase: false,
-    };
-    let sealed = seal(short, (654_360_564, 3), &[Frame::Ping], 0, &keys);
-    assert_eq!(sealed, hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb"));
-    let mut datagrams = Datagrams::new(Backing::from(sealed), None, 0);
-    let unmasked = datagrams
-        .next_packet()
-        .unwrap()
-        .unwrap()
-        .unmask(&*keys.header, 654_360_564)
+fn the_retry_packets_of_rfc_9001_and_rfc_9369_reject_a_changed_byte_or_version() {
+    for (version, other, expected) in [
+        (
+            V1,
+            V2,
+            "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba",
+        ),
+        (
+            V2,
+            V1,
+            "cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6",
+        ),
+    ] {
+        let expected = hex(expected);
+        let scid = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
+        let original = client_dcid();
+        let mut out = [0; 64];
+        let len = packet::retry(
+            version,
+            &mut out,
+            (&ConnectionId::EMPTY, &scid, &original),
+            b"token",
+            &Ones,
+        )
         .unwrap();
-    assert_eq!(unmasked.number(), 654_360_564);
-    assert!(!unmasked.key_phase());
-    assert_eq!(unmasked.open(&*keys.packet).unwrap().payload().bytes(), [0x01]);
+        assert_eq!(out[..len], expected);
+        assert!(packet::retry_is_valid(version, &expected, &original));
+        assert_matches!(
+            Header::parse(version, &expected, 8),
+            Ok(Header::Retry { scid: id, ref token, .. }) if id == scid && expected[token.clone()] == *b"token"
+        );
+        for index in 0..expected.len() {
+            let mut changed = expected.clone();
+            changed[index] ^= 1;
+            assert!(!packet::retry_is_valid(version, &changed, &original), "byte {index}");
+        }
+        assert!(!packet::retry_is_valid(version, &expected, &ConnectionId::EMPTY));
+        assert!(!packet::retry_is_valid(other, &expected, &original));
+    }
+}
+
+#[test]
+fn the_chacha20_short_packets_of_rfc_9001_and_rfc_9369_seal_and_open() {
+    let secret = OkmBlock::new(&hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"));
+    for (version, expected) in [
+        (V1, "4cfe4189655e5cd55c41f69080575d7999c25a5bfb"),
+        (V2, "5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba"),
+    ] {
+        let builder = KeyBuilder::new(&secret, version, CHACHA20_POLY1305, rscrypto_rustls::hash::HKDF_SHA256);
+        let keys = DirectionalKeys {
+            header: builder.header_protection_key(),
+            packet: builder.packet_key(),
+        };
+        let short = Outgoing::OneRtt {
+            dcid: &ConnectionId::EMPTY,
+            spin: false,
+            key_phase: false,
+        };
+        let sealed = seal(version, short, (654_360_564, 3), &[Frame::Ping], 0, &keys);
+        assert_eq!(sealed, hex(expected));
+        let mut datagrams = Datagrams::new(Backing::from(sealed), None, 0);
+        let unmasked = datagrams
+            .next_packet(version)
+            .unwrap()
+            .unwrap()
+            .unmask(&*keys.header, 654_360_564)
+            .unwrap();
+        assert_eq!(unmasked.number(), 654_360_564);
+        assert!(!unmasked.key_phase());
+        assert_eq!(unmasked.open(&*keys.packet).unwrap().payload().bytes(), [0x01]);
+    }
+}
+
+#[test]
+fn zero_rtt_and_handshake_use_the_long_packet_types_of_the_selected_version() {
+    let dcid = &client_dcid();
+    let scid = &ConnectionId::EMPTY;
+    for (version, zero, handshake) in [(V1, 0xd0, 0xe0), (V2, 0xe0, 0xf0)] {
+        let keys = packet::initial_keys(version, dcid, Side::Client);
+        for (header, high, expected) in [
+            (Outgoing::ZeroRtt { dcid, scid }, zero, Kind::ZeroRtt),
+            (Outgoing::Handshake { dcid, scid }, handshake, Kind::Handshake),
+        ] {
+            let bytes = seal(version, header, (0, 1), &[Frame::Ping], 0, &keys.local);
+            assert_eq!(bytes[0] & 0xf0, high);
+            assert_matches!(Header::parse(version, &bytes, 0), Ok(Header::Protected { kind, .. }) if kind == expected);
+        }
+    }
 }
 
 /// A Handshake packet that a peer seals with `keys` itself: the first byte `first`, which gives
@@ -297,11 +302,11 @@ fn coalesced_packets_and_segmented_datagrams_open_in_place_one_after_another() {
     let later_id = ConnectionId::new(b"handshake").unwrap();
     // Keys that the Initial packet gives in a connection: here, the keys of another ID.
     let (initial, later) = (
-        packet::initial_keys(&dcid, Side::Client),
-        packet::initial_keys(&later_id, Side::Client),
+        packet::initial_keys(V1, &dcid, Side::Client),
+        packet::initial_keys(V1, &later_id, Side::Client),
     );
     let scid = ConnectionId::new(&[7; 8]).unwrap();
-    let ping = |header, keys: &DirectionalKeys| seal(header, (0, 1), &[Frame::Ping], 0, keys);
+    let ping = |header, keys: &DirectionalKeys| seal(V1, header, (0, 1), &[Frame::Ping], 0, keys);
     let first = ping(
         Outgoing::Initial {
             dcid: &dcid,
@@ -333,13 +338,13 @@ fn coalesced_packets_and_segmented_datagrams_open_in_place_one_after_another() {
     let region = region(&[one, third.clone()], segment);
     let start = region.as_ptr().addr();
     let (server, later_server) = (
-        packet::initial_keys(&dcid, Side::Server),
-        packet::initial_keys(&later_id, Side::Server),
+        packet::initial_keys(V1, &dcid, Side::Server),
+        packet::initial_keys(V1, &later_id, Side::Server),
     );
     let mut datagrams = Datagrams::new(region, NonZeroUsize::new(segment), dcid.as_bytes().len());
     let opened = |datagrams: &mut Datagrams, keys: &DirectionalKeys| {
         datagrams
-            .next_packet()
+            .next_packet(V1)
             .unwrap()
             .unwrap()
             .unmask(&*keys.header, 0)
@@ -358,10 +363,10 @@ fn coalesced_packets_and_segmented_datagrams_open_in_place_one_after_another() {
         }
     );
     // The bytes of zero after the two packets are not a packet: the rest of the datagram goes.
-    assert_matches!(datagrams.next_packet(), Some(Err(Malformed)));
+    assert_matches!(datagrams.next_packet(V1), Some(Err(Malformed)));
     let one_rtt = opened(&mut datagrams, &later_server.remote);
     assert!(one_rtt.key_phase());
-    assert!(datagrams.next_packet().is_none());
+    assert!(datagrams.next_packet(V1).is_none());
     // Each plaintext payload is in the received region, before the tag of its packet: no packet
     // was copied before its decryption.
     for (packet, end) in [
@@ -382,17 +387,17 @@ fn coalesced_packets_and_segmented_datagrams_open_in_place_one_after_another() {
 fn a_packet_that_breaks_a_rule_refuses_with_its_reason() {
     let dcid = client_dcid();
     let (client, server) = (
-        packet::initial_keys(&dcid, Side::Client),
-        packet::initial_keys(&dcid, Side::Server),
+        packet::initial_keys(V1, &dcid, Side::Client),
+        packet::initial_keys(V1, &dcid, Side::Server),
     );
     let header = Outgoing::Handshake {
         dcid: &dcid,
         scid: &ConnectionId::EMPTY,
     };
-    let sealed = seal(header, (5, 1), &[Frame::Ping], 0, &client.local);
+    let sealed = seal(V1, header, (5, 1), &[Frame::Ping], 0, &client.local);
     let open = |bytes: Vec<u8>, keys: &DirectionalKeys| {
         let mut datagrams = Datagrams::new(Backing::from(bytes), None, 8);
-        let protected = datagrams.next_packet().unwrap().unwrap();
+        let protected = datagrams.next_packet(V1).unwrap().unwrap();
         protected
             .unmask(&*keys.header, 0)?
             .open(&*keys.packet)
@@ -422,12 +427,12 @@ fn a_packet_that_breaks_a_rule_refuses_with_its_reason() {
         // A Length past the datagram.
         [&[0xe0, 0, 0, 0, 1, 0, 0][..], &[0x44, 0x00]].concat(),
     ] {
-        assert_eq!(Header::parse(&bytes, 8), Err(Malformed), "{bytes:02x?}");
+        assert_eq!(Header::parse(V1, &bytes, 8), Err(Malformed), "{bytes:02x?}");
     }
     // A packet too short for the sample of its header protection.
     let short = [&[0xe0, 0, 0, 0, 1, 0, 0, 5][..], &[0; 5]].concat();
     let mut datagrams = Datagrams::new(Backing::from(short), None, 8);
-    let protected = datagrams.next_packet().unwrap().unwrap();
+    let protected = datagrams.next_packet(V1).unwrap().unwrap();
     assert_matches!(protected.unmask(&*server.remote.header, 0), Err(OpenError::Short));
 }
 
@@ -454,7 +459,7 @@ fn version_negotiation_follows_rfc_9000_section_6() {
         first.extend_from_slice(id.as_bytes());
     }
     first.resize(1200, 0);
-    let header = Header::parse(&first, 8).unwrap();
+    let header = Header::parse(V1, &first, 8).unwrap();
     assert_matches!(header, Header::Unsupported { version, .. } if version == probe);
     let mut out = [0; 64];
     let random = Counter(std::sync::Mutex::new(0x3f));
@@ -468,7 +473,7 @@ fn version_negotiation_follows_rfc_9000_section_6() {
         .unwrap();
     assert_eq!(out[..len_again], answer);
 
-    let header = Header::parse(&answer, 8).unwrap();
+    let header = Header::parse(V1, &answer, 8).unwrap();
     let Header::Negotiation {
         dcid: to,
         scid: from,
@@ -504,7 +509,7 @@ fn version_negotiation_follows_rfc_9000_section_6() {
     assert_eq!(of(probe, true, (&dcid, &scid)), Negotiation::Discard);
     assert_eq!(of(probe, false, (&scid, &dcid)), Negotiation::Discard);
     // Only a packet of another version gets an answer.
-    let v1 = Header::parse(&answer, 8).unwrap();
+    let v1 = Header::parse(V1, &answer, 8).unwrap();
     assert_eq!(packet::negotiation(&mut out, (&answer, &v1), &random), Ok(None));
 }
 

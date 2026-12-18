@@ -22,6 +22,7 @@ use rsnetwork::buffer::{Backing, Lease};
 use rsnetwork::capacity::{Budget, Permit};
 use rsnetwork::drive::{Blocked, Kind, Progress};
 use rsnetwork::quic::frame::Direction;
+use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{Datagrams, Header, Kind as PacketKind};
 use rsnetwork::quic::{Connection, Event, Limits, Path};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -137,7 +138,7 @@ fn reversed(datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     for datagram in &datagrams {
         let mut rest = &datagram[..];
-        while let Ok(header) = Header::parse(rest, 0)
+        while let Ok(header) = Header::parse(V1, rest, 0)
             && !rest.is_empty()
         {
             let (packet, after) = rest.split_at(header.end());
@@ -148,7 +149,7 @@ fn reversed(datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     // The Initial packets go first, in order: their ServerHello gives the Handshake keys.
     let initial = |packet: &Vec<u8>| {
         matches!(
-            Header::parse(packet, 0),
+            Header::parse(V1, packet, 0),
             Ok(Header::Protected {
                 kind: PacketKind::Initial,
                 ..
@@ -244,7 +245,7 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
             }
             for datagram in to_server {
                 let server = server.get_or_insert_with(|| {
-                    let header = Header::parse(&datagram, 0).unwrap();
+                    let header = Header::parse(V1, &datagram, 0).unwrap();
                     owned(SERVER_END, || {
                         let route = path(443, 4301);
                         Connection::server(&server_config, &header, route, server_limits, &server_budget, now())
@@ -413,7 +414,7 @@ fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
         .unwrap()
         .unwrap()
         .len;
-    let header = Header::parse(&out[..len], 0).unwrap();
+    let header = Header::parse(V1, &out[..len], 0).unwrap();
     let server = ServerConfig::new(ServerOptions {
         profile: Default::default(),
         identity: Identity {
@@ -558,7 +559,7 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
             }
             for datagram in to_server {
                 let server = server.get_or_insert_with(|| {
-                    let header = Header::parse(&datagram, 0).unwrap();
+                    let header = Header::parse(V1, &datagram, 0).unwrap();
                     let route = path(443, 4301);
                     Connection::server(&server_config, &header, route, Limits::DEFAULT, &server_budget, now()).unwrap()
                 });

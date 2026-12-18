@@ -41,6 +41,7 @@ use crate::host::shared::{BodyStep, waking};
 use crate::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received};
 use crate::host::{Pools, SlotWait};
 use crate::quic::frame::Direction;
+use crate::quic::packet::ProtectionVersion::V1;
 use crate::quic::packet::{Header, Side};
 use crate::quic::{
     self, AddressToken, ConnectionId, Event, Path, PeerClose, Priority, RecoveryStats, Route, STREAM_REGIONS_MAX,
@@ -1117,7 +1118,7 @@ impl<S: Socket> State<S> {
     /// The client connection of a datagram: the connection of its destination ID, or else the
     /// first connection to its peer, which reads a stateless reset.
     fn client_route(&mut self, bytes: &[u8], path: Path, cid_bytes: usize) -> Option<Key> {
-        let dcid = match Header::parse(bytes, cid_bytes) {
+        let dcid = match Header::parse(V1, bytes, cid_bytes) {
             Ok(Header::Protected { dcid, .. } | Header::Retry { dcid, .. }) => Some(dcid),
             Ok(Header::Negotiation { dcid, .. }) => bytes.get(dcid).and_then(ConnectionId::new),
             _ => None,

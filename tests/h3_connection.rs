@@ -516,7 +516,7 @@ fn h3_checks_stream_credit_before_either_handshake_consumes_a_budget() {
     let mut usable =
         quic::Connection::client(&client, "server.test", path, quic::Limits::DEFAULT, &budget(), now()).unwrap();
     let datagram = sent(&mut usable);
-    let initial = quic::packet::Header::parse(&datagram[0], 0).unwrap();
+    let initial = quic::packet::Header::parse(quic::packet::ProtectionVersion::V1, &datagram[0], 0).unwrap();
     let small = Budget::new(NonZeroU64::MIN);
     for limits in [
         quic::Limits {
