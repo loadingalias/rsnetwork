@@ -200,7 +200,7 @@ the mode of its QUIC endpoint and of its TCP connections.
 A local client and its connections stay on the worker of its task. A movable client is `Send`.
 The tests in `rsnetwork-rsasync/tests/auto.rs` run the reuse, HTTP/3 after `alt-svc`, a late QUIC
 connection, a QUIC trust failure, the stream limit, an idle close, and the close of the client in
-each mode, on macOS aarch64 with kqueue. Linux has no run evidence for the automatic client yet.
+each mode, on macOS aarch64 with kqueue and on Linux x86_64 with io_uring.
 
 ## HTTP/2: streams in tasks of their own
 
