@@ -9,6 +9,8 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 
+#[path = "auto/environment.rs"]
+mod environment;
 #[path = "auto/proxy.rs"]
 mod proxy;
 #[path = "auto/socks.rs"]
@@ -186,6 +188,26 @@ async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
         port: address.port(),
         hold,
     }
+}
+
+/// A server over plain TCP on loopback for HTTP/1.1, and its port. Each response has `ok`.
+fn serve_plain(listener: tokio::net::TcpListener) -> Server {
+    let ok = |mut exchange: Exchange| async move {
+        assert!(
+            exchange.head().fields().get(b"proxy-authorization").is_none(),
+            "the origin received proxy credentials"
+        );
+        let response = Response {
+            status: Status::new(200).unwrap(),
+            fields: &[],
+            length: Some(2),
+        };
+        exchange.respond(&response).await?;
+        exchange.write(&Lease::from(&b"ok"[..])).await?;
+        exchange.finish().await
+    };
+    let make = || Ok(support::core_server(Transport::Plain));
+    Server::serve(listener, NonZeroUsize::new(4).unwrap(), pools(), make, ok)
 }
 
 /// The configuration of a client that takes `versions`, and whose idle connections stay for

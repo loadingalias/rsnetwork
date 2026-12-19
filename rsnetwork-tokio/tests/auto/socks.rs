@@ -8,22 +8,19 @@ use std::sync::{Arc, Mutex};
 
 use rsnetwork::bind::auto;
 use rsnetwork::bind::quic::Endpoint;
-use rsnetwork::buffer::Lease;
 use rsnetwork::client::establish::{ConnectError, Dial, Operation};
 use rsnetwork::client::proxy::socks::Login;
 use rsnetwork::client::proxy::{Proxy, Resolution, SETUP_DEADLINE};
 use rsnetwork::client::select::{Reason, Versions};
 use rsnetwork::message::Version;
-use rsnetwork::server::Response;
-use rsnetwork::value::{Authority, Scheme, Status};
+use rsnetwork::value::{Authority, Scheme};
 use rsnetwork_tokio::client::Dialer;
-use rsnetwork_tokio::server::{Exchange, Server};
 use rsnetwork_tokio::udp::Udp;
 use rsnetwork_tokio::{Blocking, Clock, Socket};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{LONG, PATIENCE, accepted, budget, config, get, on_each_runtime, pools, serve, support};
+use super::{LONG, PATIENCE, accepted, budget, config, get, on_each_runtime, pools, serve, serve_plain, support};
 
 /// Answers each lookup with loopback, from no resolver, and records the name.
 #[derive(Clone)]
@@ -155,18 +152,7 @@ fn the_resolution_mode_decides_which_names_the_client_looks_up() {
 fn plain_http_crosses_the_tunnel_and_a_silent_proxy_ends_at_the_operation_deadline() {
     on_each_runtime(|| async {
         let (listener, address) = support::listener().await;
-        let ok = |mut exchange: Exchange| async move {
-            let response = Response {
-                status: Status::new(200).unwrap(),
-                fields: &[],
-                length: Some(2),
-            };
-            exchange.respond(&response).await?;
-            exchange.write(&Lease::from(&b"ok"[..])).await?;
-            exchange.finish().await
-        };
-        let make = || Ok(support::core_server(support::Transport::Plain));
-        let origin = Server::serve(listener, NonZeroUsize::new(4).unwrap(), pools(), make, ok);
+        let origin = serve_plain(listener);
         let (gateway, _) = support::listener().await;
         let names = Arc::new(Mutex::new(Vec::new()));
         let client = routed(socks5(&gateway, Resolution::Proxy), &names);

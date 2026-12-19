@@ -1,7 +1,8 @@
 # Use a proxy
 
 The client connects directly by default. Supply a policy to choose an HTTP proxy or a SOCKS5 proxy for each request.
-The client reads no proxy environment variables. HTTP/3 cannot use a proxy route, because no route carries UDP.
+The client reads no proxy environment variables by itself. To use them, [build the policy from the environment](#read-the-proxy-environment-variables).
+HTTP/3 cannot use a proxy route, because no route carries UDP.
 
 | Destination | What an HTTP proxy receives | What a SOCKS5 proxy receives | What the origin receives |
 | --- | --- | --- | --- |
@@ -75,6 +76,49 @@ The client asks the policy before each pool lookup for a new request. A clone of
 Make a new proxy when its endpoint, credentials, trust rules or resolution change. The new route cannot reuse the old connections.
 The Tokio client looks up the origin name only for `Resolution::Local`.
 
+## Read the proxy environment variables
+
+`from_env` builds a policy from the variables that curl reads, under curl's rules. Pass the variables of the process explicitly:
+
+```rust,ignore
+use rsnetwork::client::proxy::{Plaintext, from_env};
+
+let policy = from_env(std::env::vars_os(), Plaintext::Refuse, Some(&proxy_tls), &budget)?;
+let client = client.with_proxy_policy(policy);
+```
+
+`proxy_tls` is the [TLS client configuration](tls.md#configure-each-end) for `https://` proxies. It is separate from the origin trust. Give `None` if no variable names an `https://` proxy.
+The function parses each variable one time. Each request then reuses the same proxy and its pooled connections.
+
+| Origin | Variables, in order |
+| --- | --- |
+| `http` | `http_proxy`, then `all_proxy`, then `ALL_PROXY`. `HTTP_PROXY` never counts. |
+| `https` | `https_proxy`, then `HTTPS_PROXY`, then `all_proxy`, then `ALL_PROXY` |
+
+An empty variable counts as unset. Names match exactly on each operating system, so set `http_proxy` in lowercase, also on Windows.
+A CGI server sets `HTTP_PROXY` from a request field, so the uppercase name could let a request choose the proxy.
+
+Each value has the form `[scheme://][user[:password]@]host[:port]`:
+
+| Scheme | Route | Default port |
+| --- | --- | --- |
+| None, or `http` | HTTP proxy | 1080 |
+| `https` | HTTP proxy over TLS, checked with `proxy_tls` | 443 |
+| `socks5` | SOCKS5 with `Resolution::Local` | 1080 |
+| `socks5h` | SOCKS5 with `Resolution::Proxy` | 1080 |
+
+Encode `@` in a user name or password as `%40`, and `:` as `%3a`.
+An `http`, `socks5` or `socks5h` URL with credentials needs `Plaintext::Allow`, because the credentials then cross the link in plaintext.
+SOCKS4 and a SOCKS Unix socket path fail with `Kind::Unsupported`. Another scheme fails with `Kind::Misuse`. Each error names the variable, never its value.
+
+`no_proxy`, then `NO_PROXY`, lists the hosts that connect directly, separated by commas:
+
+- `*` as the whole value sends each host directly. Inside a list, `*` matches nothing.
+- A name matches itself and each name below it. `example.com` and `.example.com` both match `example.com` and `www.example.com`, but not `nonexample.com`.
+- Names match in any case. A trailing dot does not count. The port of the request does not count.
+- An IP address matches exactly. Write IPv6 without brackets. With `/bits`, an address matches a network, such as `192.168.0.0/16`.
+- Blanks around a comma do not count. The list ends at a blank that no comma follows. An entry with a port or with brackets matches nothing.
+
 ## Supply credentials
 
 Give credentials to the proxy constructor. Remove any `proxy-authorization` field from application requests and trailers.
@@ -134,6 +178,7 @@ Compare the error with the constants in `rsnetwork::client::proxy` and `rsnetwor
 | `SETUP_DEADLINE` | The proxy setup exceeded its deadline. End the operation. |
 | `Kind::Malformed` | The proxy broke the protocol, for example with bytes before the next client message. |
 | `Kind::Partial` | The proxy closed during its handshake. |
+| `Kind::Misuse` or `Kind::Unsupported` that names a proxy variable | Correct that variable, or give `Plaintext::Allow` or `proxy_tls` as the error says. |
 | `Kind::Misuse` | Check the endpoint, credentials, origin address, target, authority and application fields. |
 | `Kind::Overload` | Check the head limit and the budget for the proxy messages and each TLS layer. |
 
@@ -143,9 +188,11 @@ From the repository root on macOS (aarch64), run the caller-driven and Tokio pro
 The tests start their own peers. They need no external proxy or credentials.
 
 ```sh
-cargo xtask test -E '(test(proxy::) | test(socks::)) & (binary(client_alpn) | binary(=auto))'
+cargo xtask test -E '(test(proxy::) | test(socks::) | test(environment::)) & (binary(client_alpn) | binary(=auto))'
 ```
 
 The origin capture checks that the proxy credentials stay out of the tunnel and the redirected request.
 The SOCKS5 tests check the bytes of each handshake form, each reply code, and the names that the client looks up.
+The environment tests check each variable, URL form and `no_proxy` rule in the tables above.
+`rsnetwork-tokio/tests/proxy/run.sh` runs the same client through Squid and Dante on an ephemeral Ubuntu 26.04 host. It changes `/etc/hosts`, so never run it on a workstation.
 The Tokio tests use both the current-thread and multi-thread runtimes.

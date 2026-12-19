@@ -26,6 +26,8 @@ use rsnetwork::tls::{
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
+#[path = "client_alpn/environment.rs"]
+mod environment;
 mod fixtures;
 #[path = "client_alpn/proxy.rs"]
 mod proxy;

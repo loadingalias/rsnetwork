@@ -1,5 +1,6 @@
 //! Proxy routes for HTTP and TLS clients. A direct route has no proxy identity.
 
+mod environment;
 pub mod socks;
 
 use core::mem::DropGuard;
@@ -19,6 +20,8 @@ use crate::drive::{Error, Kind, Outbound, misuse, storage};
 use crate::h1::{self, Framing};
 use crate::link::Link;
 use crate::value::{Authority, Field, Method, Scheme, Target};
+
+pub use environment::{Plaintext, from_env};
 
 /// The proxy needs different credentials (HTTP 407). Do not retry with the same credentials.
 pub const AUTHENTICATION_REQUIRED: Error = Error::new(Kind::Trust, "the HTTP proxy requires authentication (407)");
