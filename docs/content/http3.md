@@ -305,10 +305,15 @@ Otherwise, it can send the field as a literal. Split large outgoing bodies into 
 
 | Limit | Default | What it bounds |
 | --- | --- | --- |
-| `h3::Limits::control_bytes` | 4 KiB | The incoming SETTINGS payload and each outgoing critical-stream buffer. Each critical stream also has one funded send region of this size. |
+| `h3::Limits::control_bytes` | 4 KiB | Each incoming SETTINGS, GOAWAY, MAX_PUSH_ID or CANCEL_PUSH payload. Each outgoing critical stream has a buffer and a reserved send region of this size. |
 | `h3::Limits::blocked_bytes` | 256 KiB | The combined capacity of blocked field sections and bytes held behind them. Both buffers count while a buffer grows. |
 | `decoder.blocked_streams` | 16 | The advertised count also fits the request limit, the QUIC visit limit, and one two-byte section prefix per slot. |
 | `quic::Limits::turn` | 1 MiB, 4096 frames, 16,384 visits | Each drive call reads a bounded input slice. It handles one control-frame part or up to `frames` QPACK instructions. A feedback scan visits at most `visits` sections. |
+
+The connection checks the declared control frame length before it checks the width of a single identifier.
+For SETTINGS identifiers above 63, the connection can reserve temporary space to detect duplicates.
+Allow up to `8 × floor(control_bytes / 3)` additional bytes per connection, or 10,920 bytes at the default limit.
+The connection releases this space when SETTINGS completes.
 
 A byte-limit refusal for blocked data resets that request with `H3_EXCESSIVE_LOAD`. Other requests can continue.
 Exceeding the advertised blocked-stream count closes the connection with `QPACK_DECOMPRESSION_FAILED`.
@@ -360,12 +365,14 @@ Either refusal preserves the output buffer.
 | --- | --- |
 | First frame on a control stream differs from SETTINGS | `H3_MISSING_SETTINGS` |
 | A second SETTINGS arrives, or a frame appears on a forbidden stream | `H3_FRAME_UNEXPECTED` |
-| A SETTINGS identifier is reserved for HTTP/2 | `H3_SETTINGS_ERROR` |
+| A SETTINGS identifier is reserved for HTTP/2 or the connection receives the same identifier twice | `H3_SETTINGS_ERROR` |
+| The connection receives a SETTINGS, GOAWAY, MAX_PUSH_ID or CANCEL_PUSH length above [`control_bytes`](#limits-and-shutdown) | `H3_EXCESSIVE_LOAD` |
 | A server GOAWAY names a stream other than a client request | `H3_ID_ERROR` |
 | A frame contains an incomplete integer, extra identifier bytes, or a truncated payload | `H3_FRAME_ERROR` |
 | A control stream ends at a frame boundary | `H3_CLOSED_CRITICAL_STREAM` |
 
 The frame decoder returns the first framing error on later reads. The connection owner applies it as a connection error.
+If you use the frame decoder alone, check the size limits and duplicate setting identifiers in your connection code.
 A push stream starts with a push ID. The connection checks authorization before it passes the response frames to a `Stream::Push` decoder.
 An unknown unidirectional stream can be stopped or drained. Its contents have no HTTP/3 frame format.
 The RFC gives the stream and frame rules. [RFC 9114, sections 6 and 7](https://www.rfc-editor.org/rfc/rfc9114.html#section-6)

@@ -28,7 +28,7 @@ pub struct Limits {
     pub field_section_bytes: usize,
     /// Aggregate capacity of blocked field sections and the stream bytes held behind them.
     pub blocked_bytes: usize,
-    /// Bytes available for a SETTINGS frame and for each outgoing critical stream buffer.
+    /// Bytes for SETTINGS, each control frame with one identifier, and each outgoing critical stream buffer.
     pub control_bytes: usize,
     /// Local QPACK decoder limits, including the maximum decoded field size.
     pub decoder: qpack::Limits,
@@ -418,8 +418,9 @@ pub struct Connection {
     peer_streams: [Option<StreamId>; 3],
     control: frame::Decoder,
     settings: Settings,
-    settings_seen: u8,
-    settings_left: u64,
+    settings_seen: u64,
+    /// Identifiers above 63 need storage only until the end of SETTINGS.
+    large_settings: Option<(Vec<u64>, Permit)>,
     pub(super) peer: Option<Settings>,
     pub(super) peer_goaway: Option<u64>,
     pub(super) local_goaway: Option<u64>,
@@ -515,7 +516,7 @@ impl Connection {
             }),
             settings: Settings::default(),
             settings_seen: 0,
-            settings_left: 0,
+            large_settings: None,
             peer: None,
             peer_goaway: None,
             local_goaway: None,
@@ -553,12 +554,12 @@ impl Connection {
         let mut payload = [0; 48];
         let mut len = 0;
         let settings = &self.settings;
-        for (bit, id, value) in [
-            (1, 1, Some(settings.qpack.table_bytes)),
-            (2, 6, settings.field_section_bytes),
-            (4, 7, Some(settings.qpack.blocked_streams)),
+        for (id, value) in [
+            (1, Some(settings.qpack.table_bytes)),
+            (6, settings.field_section_bytes),
+            (7, Some(settings.qpack.blocked_streams)),
         ] {
-            if let Some(value) = value.filter(|_| self.settings_seen & bit != 0) {
+            if let Some(value) = value.filter(|_| self.settings_seen & (1 << id) != 0) {
                 len += integer(&mut payload[len..], id);
                 len += integer(&mut payload[len..], value);
             }
@@ -1102,6 +1103,38 @@ impl Connection {
         Ok(Some(Event::Body(id, BodyPart::End(Outcome::Reset(Some(code))))))
     }
 
+    fn setting(&mut self, id: u64, value: u64) -> Result<(), Error> {
+        if id < 64 {
+            let bit = 1 << id;
+            if self.settings_seen & bit != 0 {
+                return Err(Code::Settings.into());
+            }
+            self.settings_seen |= bit;
+            match id {
+                1 => self.settings.qpack.table_bytes = value,
+                6 => self.settings.field_section_bytes = Some(value),
+                7 => self.settings.qpack.blocked_streams = value,
+                _ => {}
+            }
+        } else {
+            // A further large identifier needs at least two bytes and its value needs one.
+            let left = usize::try_from(self.control.left()).map_err(|_| Code::ExcessiveLoad)?;
+            let (ids, _) = match &mut self.large_settings {
+                Some(seen) => seen,
+                None if left < 3 => return Ok(()),
+                None => self
+                    .large_settings
+                    .insert(storage(1 + left / 3, &self.budget).ok_or(ROOM)?),
+            };
+            let Err(at) = ids.binary_search(&id) else {
+                return Err(Code::Settings.into());
+            };
+            assert!(ids.len() < ids.capacity());
+            ids.insert(at, id);
+        }
+        Ok(())
+    }
+
     fn read_uni(&mut self, q: &mut quic::Connection, r: &mut Input) -> Result<Option<Event>, Error> {
         let i = match self.uni.binary_search_by_key(&r.id, |e| e.0) {
             Ok(i) => i,
@@ -1174,10 +1207,12 @@ impl Connection {
                 bytes = &bytes[n..];
             }
             Uni::Control => {
-                let before = bytes.len();
-                let part = self.control.next(&mut bytes).map_err(Code::from)?;
-                if self.settings_left != 0 {
-                    self.settings_left -= (before - bytes.len()) as u64;
+                let part = self.control.step(&mut bytes).map_err(Code::from)?;
+                if let Some(Part::Header(h)) = part {
+                    if (h.kind == Frame::SETTINGS || h.id_only()) && h.len > self.limits.control_bytes as u64 {
+                        return Err(Code::ExcessiveLoad.into());
+                    }
+                    h.check_length().map_err(Code::from)?;
                 }
                 // A SETTINGS frame goes to the qlog when its last setting arrives, and a frame with
                 // an identifier with its identifier.
@@ -1220,33 +1255,7 @@ impl Connection {
                     _ => {}
                 }
                 match part {
-                    Some(Part::Header(h)) if h.kind == Frame::SETTINGS => {
-                        if h.len > self.limits.control_bytes as u64 {
-                            return Err(Code::ExcessiveLoad.into());
-                        }
-                        self.settings_left = h.len;
-                    }
-                    Some(Part::Setting { id, value }) => {
-                        let bit = match id {
-                            1 => {
-                                self.settings.qpack.table_bytes = value;
-                                1
-                            }
-                            6 => {
-                                self.settings.field_section_bytes = Some(value);
-                                2
-                            }
-                            7 => {
-                                self.settings.qpack.blocked_streams = value;
-                                4
-                            }
-                            _ => 0,
-                        };
-                        if self.settings_seen & bit != 0 {
-                            return Err(Code::Settings.into());
-                        }
-                        self.settings_seen |= bit;
-                    }
+                    Some(Part::Setting { id, value }) => self.setting(id, value)?,
                     Some(Part::Id {
                         kind: Frame::MAX_PUSH_ID,
                         id,
@@ -1326,7 +1335,7 @@ impl Connection {
                     _ => {}
                 }
                 if self.peer.is_none()
-                    && self.settings_left == 0
+                    && self.control.left() == 0
                     && matches!(
                         part,
                         Some(
@@ -1337,6 +1346,7 @@ impl Connection {
                         )
                     )
                 {
+                    self.large_settings = None;
                     self.encoder.set_peer(self.settings.qpack).map_err(|_| Code::Settings)?;
                     self.peer = Some(self.settings);
                     event = Some(Event::Settings(self.settings));

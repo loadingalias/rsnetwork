@@ -120,6 +120,18 @@ pub struct Header {
 }
 
 impl Header {
+    /// A frame with one identifier has exactly the width of a QUIC integer.
+    pub(super) const fn id_only(self) -> bool {
+        matches!(self.kind, Kind::GOAWAY | Kind::CANCEL_PUSH | Kind::MAX_PUSH_ID)
+    }
+
+    pub(super) fn check_length(self) -> Result<(), Error> {
+        if self.id_only() && !matches!(self.len, 1 | 2 | 4 | 8) {
+            return Err(Error::Frame);
+        }
+        Ok(())
+    }
+
     /// Writes the shortest header and returns its byte count. A refusal leaves the output intact.
     pub fn write(self, output: &mut [u8]) -> Result<usize, WriteError> {
         let a = varint::len(self.kind.id()).expect("a frame kind fits a QUIC integer");
@@ -317,14 +329,20 @@ impl Decoder {
     /// Consumes input through one part. An incomplete field consumes the available prefix and returns `None`.
     /// Limit the input slice to the byte budget of this turn. An error ends decoding on this stream.
     pub fn next<'a>(&mut self, input: &mut &'a [u8]) -> Result<Option<Part<'a>>, Error> {
-        let result = self.step(input);
+        let result = self.step(input).and_then(|part| {
+            if let Some(Part::Header(h)) = part {
+                h.check_length()?;
+            }
+            Ok(part)
+        });
         if let Err(e) = result {
             self.state = State::Failed(e);
         }
         result
     }
 
-    fn step<'a>(&mut self, input: &mut &'a [u8]) -> Result<Option<Part<'a>>, Error> {
+    /// The connection checks its control limit before the identifier width.
+    pub(super) fn step<'a>(&mut self, input: &mut &'a [u8]) -> Result<Option<Part<'a>>, Error> {
         loop {
             match self.state {
                 State::Failed(e) => return Err(e),
@@ -346,12 +364,7 @@ impl Decoder {
                         return Ok(None);
                     };
                     let field = match kind {
-                        Kind::GOAWAY | Kind::CANCEL_PUSH | Kind::MAX_PUSH_ID => {
-                            if !matches!(len, 1 | 2 | 4 | 8) {
-                                return Err(Error::Frame);
-                            }
-                            Some(Field::Id)
-                        }
+                        Kind::GOAWAY | Kind::CANCEL_PUSH | Kind::MAX_PUSH_ID => Some(Field::Id),
                         Kind::PUSH_PROMISE | Kind::PRIORITY_UPDATE | Kind::PRIORITY_UPDATE_PUSH => {
                             if len == 0 {
                                 return Err(Error::Frame);
