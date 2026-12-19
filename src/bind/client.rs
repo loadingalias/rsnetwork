@@ -76,7 +76,7 @@ impl Carry<client::Http2> for client::Http {
 #[cfg(feature = "tls")]
 #[derive(Debug)]
 pub struct Http<B: Spawn<Connection = client::Http>> {
-    transport: B,
+    transport: Box<B>,
 }
 
 /// The client of the version that the server selected.
@@ -95,7 +95,7 @@ impl<B: Spawn<Connection = client::Http>> Http<B> {
     /// [`Http1::new`] does.
     pub fn new(client: client::Http, stream: B::Stream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
-            transport: B::new(client, stream, pools)?,
+            transport: Box::new(B::new(client, stream, pools)?),
         })
     }
 
@@ -104,13 +104,13 @@ impl<B: Spawn<Connection = client::Http>> Http<B> {
     /// the transport. If the server selects HTTP/2, the client starts its driver on the
     /// current runtime. A failed start returns the error of [`Spawn::spawn`].
     pub async fn select(mut self) -> Result<Selected<B>, Error> {
-        match super::until(&mut self.transport, client::Http::version).await {
-            Ok(Some(crate::message::Version::Http2)) => Http2::start(self.transport).map(Selected::Http2),
+        match super::until(&mut *self.transport, client::Http::version).await {
+            Ok(Some(crate::message::Version::Http2)) => Http2::start(*self.transport).map(Selected::Http2),
             Ok(Some(_)) => Ok(Selected::Http1(Http1 {
                 transport: self.transport,
             })),
             Ok(None) | Err(_) => {
-                let end = release(&mut self.transport).await.and_then(|end| end);
+                let end = release(&mut *self.transport).await.and_then(|end| end);
                 let _unsent = self.transport.close().await;
                 Err(end.err().unwrap_or(ENDED))
             }
@@ -127,7 +127,7 @@ impl<B: Spawn<Connection = client::Http>> Http<B> {
 /// connection. A client that drops before its close resets the connection.
 #[derive(Debug)]
 pub struct Http1<B: Transport<Connection: Carry<client::Http1>>> {
-    transport: B,
+    transport: Box<B>,
 }
 
 impl<B: Transport<Connection = client::Http1>> Http1<B> {
@@ -136,7 +136,7 @@ impl<B: Transport<Connection = client::Http1>> Http1<B> {
     /// seals its records into. Refuses with the error of the stream, as [`Transport::new`] does.
     pub fn new(client: client::Http1, stream: B::Stream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
-            transport: B::new(client, stream, pools)?,
+            transport: Box::new(B::new(client, stream, pools)?),
         })
     }
 }
@@ -147,7 +147,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// head. Send a body with [`write`](Self::write), and end it with [`finish`](Self::finish).
     pub async fn send(&mut self, request: &Request<'_>, deadline: impl Into<ResponseDeadline>) -> Result<(), Error> {
         let deadline = deadline.into();
-        let sent = super::until(&mut self.transport, |client, now| {
+        let sent = super::until(&mut *self.transport, |client, now| {
             Ok(client.carried().send(request, deadline, now)?.then_some(()))
         });
         sent.await?.ok_or(ENDED)
@@ -156,7 +156,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Queues `data` as the next bytes of the request body, with no copy. It waits while the
     /// output queue is full.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        let written = super::until(&mut self.transport, |client, now| {
+        let written = super::until(&mut *self.transport, |client, now| {
             queued(client.carried().write(data, now))
         });
         written.await?.ok_or(ENDED)
@@ -164,14 +164,14 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
 
     /// Ends the request body. It waits while the output queue is full.
     pub async fn finish(&mut self) -> Result<(), Error> {
-        let finished = super::until(&mut self.transport, |client, now| queued(client.carried().finish(now)));
+        let finished = super::until(&mut *self.transport, |client, now| queued(client.carried().finish(now)));
         finished.await?.ok_or(ENDED)
     }
 
     /// Ends the chunked request body with `trailers`, as [`finish`](Self::finish) does. Refuses
     /// as [`client::Http1::finish_with_trailers`] does.
     pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
-        let finished = super::until(&mut self.transport, |client, now| {
+        let finished = super::until(&mut *self.transport, |client, now| {
             Ok(client.carried().finish_with_trailers(trailers, now)?.then_some(()))
         });
         finished.await?.ok_or(ENDED)
@@ -181,7 +181,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// example a `103 Early Hints`, as [`client::Http1::informational`] does. Gives `None` after
     /// the final head and each informational head before it.
     pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
-        let next = super::until(&mut self.transport, |client, now| {
+        let next = super::until(&mut *self.transport, |client, now| {
             let client = client.carried();
             Ok(match client.informational(now)? {
                 Some(next) => Some(Some(next)),
@@ -194,14 +194,14 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Gives the response head of the request in flight, when it arrives. Refuses as
     /// [`client::Http1::response`] does, for example with [`Kind::Deadline`] at the deadline.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
-        let response = super::until(&mut self.transport, |client, now| client.carried().response(now));
+        let response = super::until(&mut *self.transport, |client, now| client.carried().response(now));
         response.await?.ok_or(ENDED)
     }
 
     /// Gives the next part of the response body as a view of its received region, with no copy,
     /// or its end with its outcome. Only `Outcome::Complete` makes the body complete.
     pub async fn next(&mut self) -> Result<Part, Error> {
-        let part = super::until(&mut self.transport, |client, now| client.carried().next(now));
+        let part = super::until(&mut *self.transport, |client, now| client.carried().next(now));
         part.await?.ok_or(ENDED)
     }
 
@@ -209,7 +209,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let step = super::until(&mut self.transport, |client, now| {
+        let step = super::until(&mut *self.transport, |client, now| {
             Ok(BodyStep::of(&client.carried().read_into(now, region)?))
         });
         match step.await?.ok_or(ENDED)? {
@@ -224,7 +224,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// the body ends or no longer fits, so it never gives [`Collect::More`]. Only
     /// [`Collect::Complete`] holds a complete body.
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
-        let collected = super::until(&mut self.transport, |client, now| {
+        let collected = super::until(&mut *self.transport, |client, now| {
             Ok(client.carried().collect(now, region)?.ended())
         });
         collected.await?.ok_or(ENDED)
@@ -261,7 +261,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// end of the connection, for example [`Kind::Deadline`] after an exchange that expired.
     pub async fn close(mut self) -> Result<(), Error> {
         self.transport.connection_mut().carried().close(B::now())?;
-        let end = release(&mut self.transport).await?;
+        let end = release(&mut *self.transport).await?;
         // Output that did not go, for example after a deadline, makes the close reset the
         // connection, and the end of the connection says why.
         let _unsent = self.transport.close().await;
