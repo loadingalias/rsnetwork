@@ -65,12 +65,26 @@ impl Blocking {
         port: u16,
         addresses_max: NonZeroUsize,
     ) -> Result<io::Result<Vec<SocketAddr>>, Error> {
+        let looked = self.lookup_with(host, port, addresses_max, || Ok(())).await?;
+        Ok(looked.map(|(addresses, ())| addresses))
+    }
+
+    /// Looks up `host` as [`lookup`](Self::lookup) does. The job holds the output of `admit` until
+    /// it returns, also after its caller dropped the future.
+    pub(crate) async fn lookup_with<T: Send + 'static>(
+        &self,
+        host: &str,
+        port: u16,
+        addresses_max: NonZeroUsize,
+        admit: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<io::Result<(Vec<SocketAddr>, T)>, Error> {
         let mut name = String::new();
         if name.try_reserve_exact(host.len()).is_err() {
             return Ok(Err(io::ErrorKind::OutOfMemory.into()));
         }
         name.push_str(host);
-        self.run(move || rsnetwork::host::addresses((name.as_str(), port), addresses_max))
+        let held = admit()?;
+        self.run(move || rsnetwork::host::addresses((name.as_str(), port), addresses_max).map(|found| (found, held)))
             .await
     }
 }

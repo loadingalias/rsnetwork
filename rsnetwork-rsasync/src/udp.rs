@@ -50,7 +50,6 @@ pub(crate) mod sealed {
         /// with a lock on the movable pool.
         type Shared<X>: Clone;
         /// The TCP stream of the mode.
-        #[cfg(feature = "dns")]
         type Stream: crate::Tcp;
 
         /// Binds a socket: refuses when the worker cannot start the bind, and gives the result of
@@ -58,7 +57,6 @@ pub(crate) mod sealed {
         fn bind(address: SocketAddr, options: UdpOptions)
         -> impl Future<Output = Result<std::io::Result<Self>, Error>>;
         /// A TCP stream of the mode connected to `peer`.
-        #[cfg(feature = "dns")]
         fn connect(peer: SocketAddr) -> impl Future<Output = std::io::Result<Self::Stream>>;
         fn local_addr(&self) -> SocketAddr;
         /// Polls the receive that the socket keeps between two polls, into the region of `buffer`.
@@ -91,8 +89,6 @@ macro_rules! calls {
             let bound = $mode::UdpSocket::bind(address, options).map_err(|refused| refusal(refused.reason()))?;
             bound.await.map_err(|_| ENDED)
         }
-
-        #[cfg(feature = "dns")]
         async fn connect(peer: SocketAddr) -> io::Result<$mode::TcpStream> {
             let connecting = $mode::TcpStream::connect(peer, rsasync::driver::TcpOptions::default())
                 .map_err(|_| io::Error::other("the worker refused the TCP connect"))?;
@@ -136,7 +132,6 @@ pub(crate) fn bind_error(_: io::Error) -> Error {
 
 impl sealed::Mode for local::UdpSocket {
     type Shared<X> = Rc<RefCell<X>>;
-    #[cfg(feature = "dns")]
     type Stream = local::TcpStream;
 
     calls!(local);
@@ -156,7 +151,6 @@ impl sealed::Mode for local::UdpSocket {
 
 impl sealed::Mode for movable::UdpSocket {
     type Shared<X> = Arc<Mutex<X>>;
-    #[cfg(feature = "dns")]
     type Stream = movable::TcpStream;
 
     calls!(movable);

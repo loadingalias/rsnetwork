@@ -84,12 +84,12 @@ pub use auto::{Client, Dialer, Sent};
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod auto {
-    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use core::net::SocketAddr;
     use std::io;
 
     use rsnetwork::bind;
     use rsnetwork::client::establish::{ConnectError, Dial, Operation};
-    use rsnetwork::drive::{Error, Kind};
+    use rsnetwork::drive::Error;
     use tokio::net::TcpStream;
 
     use crate::udp::Udp;
@@ -144,26 +144,11 @@ mod auto {
             dial: &Dial,
             operation: &mut Operation,
         ) -> Result<Vec<SocketAddr>, ConnectError> {
-            let deadline = operation.deadline();
             let lookup = self
                 .blocking
                 .lookup_with(host, port, dial.addresses_max, || operation.attempt(Clock.now()));
-            let looked = tokio::time::timeout_at(Clock.tokio(deadline), lookup)
-                .await
-                .map_err(|_| Error::new(Kind::Deadline, "the deadline came during address lookup"))?;
-            let (addresses, _place) = looked?.map_err(|error| ConnectError::Io(error.kind()))?;
+            let (addresses, _place) = lookup.await?.map_err(|error| ConnectError::Io(error.kind()))?;
             Ok(addresses)
-        }
-
-        fn network(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
-            let local = if peer.is_ipv4() {
-                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-            } else {
-                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-            };
-            let socket = std::net::UdpSocket::bind(local)?;
-            socket.connect(peer)?;
-            socket.local_addr()
         }
 
         fn endpoint(&self) -> Option<&bind::quic::Endpoint<Udp>> {

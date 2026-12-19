@@ -11,7 +11,7 @@
 
 use core::future::poll_fn;
 use core::mem::DropGuard;
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -81,7 +81,8 @@ pub trait Dialer: Clone {
     fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<<Self::Tcp as Transport>::Stream>>;
 
     /// The addresses of `host` at `port`, from the resolver of the host, at most `dial`
-    /// allows. The lookup spends one work unit of `operation`.
+    /// allows. The lookup spends one work unit of `operation`. The client ends the wait at the
+    /// deadline of `operation`.
     fn lookup(
         &self,
         host: &str,
@@ -91,8 +92,18 @@ pub trait Dialer: Clone {
     ) -> impl Future<Output = Result<Vec<SocketAddr>, ConnectError>>;
 
     /// The local address that the host selects for `peer`, with no packet: the key of the
-    /// network. A new key starts with no learned state.
-    fn network(&self, peer: SocketAddr) -> io::Result<SocketAddr>;
+    /// network. A new key starts with no learned state. By default, the local address of a UDP
+    /// socket of the system that connects to `peer`, which sends nothing.
+    fn network(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
+        let any = if peer.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+        let socket = std::net::UdpSocket::bind((any, 0))?;
+        socket.connect(peer)?;
+        socket.local_addr()
+    }
 
     /// The QUIC endpoint of the client, or `None` for a client with no HTTP/3.
     fn endpoint(&self) -> Option<&Endpoint<Self::Udp>>;
@@ -356,9 +367,10 @@ impl<D: Dialer> Inner<D> {
     }
 
     /// Ends the exchange of `id`: `conn` goes back to its place, or leaves the pool when it ended.
-    fn give_back(&mut self, id: Id, conn: Option<Conn<D>>, now: Instant) {
-        let ended = match (&conn, self.pool.get(id)) {
-            (Some(Conn::Http1(Some(client))), _) => client.ended(),
+    fn give_back(&mut self, id: Id, mut conn: Option<Conn<D>>, now: Instant) {
+        let ended = match (&mut conn, self.pool.get(id)) {
+            // The check leaves a receive on the idle connection, which sees its end.
+            (Some(Conn::Http1(Some(client))), _) => !client.alive(),
             (_, Some(Conn::Http2(client))) => client.ended(),
             (_, Some(Conn::Http3(client))) => client.ended(),
             _ => false,
@@ -635,7 +647,18 @@ impl<D: Dialer> Client<D> {
         #[cfg(not(feature = "dns"))]
         let _unused = https;
         let name = core::str::from_utf8(name).map_err(|_| misuse("a host name is ASCII"))?;
-        match self.dialer.lookup(name, port, &dial, operation).await {
+        let deadline = operation.deadline();
+        let mut lookup = pin!(self.dialer.lookup(name, port, &dial, operation));
+        let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
+        let looked = poll_fn(|cx| match lookup.as_mut().poll(cx) {
+            Poll::Ready(looked) => Poll::Ready(Ok(looked)),
+            Poll::Pending => match D::Tcp::expired(cx, deadline, timer.as_mut()) {
+                Ok(false) => Poll::Pending,
+                Ok(true) => Poll::Ready(Err(EXPIRED)),
+                Err(error) => Poll::Ready(Err(error)),
+            },
+        });
+        match looked.await? {
             Ok(addresses) => Ok((addresses, Vec::new())),
             Err(ConnectError::Operation(error)) => Err(error),
             Err(ConnectError::Io(_)) => Err(Error::new(

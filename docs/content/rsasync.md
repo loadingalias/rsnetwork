@@ -182,6 +182,26 @@ cargo xtask test -p rsnetwork-rsasync -E 'binary(=http3)'
 The cases check all three versions on one port, streaming, trailers, resets, delivery and shutdown.
 The Linux cases require io_uring. The macOS aarch64 cases use kqueue.
 
+## The automatic client
+
+`rsnetwork_rsasync::client::Client<S>` is the [automatic client](selection.md#the-automatic-client)
+on rsasync: one request call over HTTP/1.1, HTTP/2, and HTTP/3, with a pool and the selection
+policy. The UDP socket `S`, `rsasync::local::UdpSocket` or `rsasync::movable::UdpSocket`, selects
+the mode of its QUIC endpoint and of its TCP connections.
+
+1. In a task of the mode, make a `Dialer::new(blocking, endpoint)`. `blocking` runs the host
+   lookups, for example `Blocking::new(handle.blocking()?.clone())`. `endpoint` is a client
+   `quic::Endpoint<S>` for HTTP/3, or `None` for TCP only.
+2. With the `dns` feature, add a stub resolver with `Dialer::with_resolver(resolver)`, for the
+   HTTPS records of each origin.
+3. Make the client with `Client::new(dialer, config, pools)`, and send each request with
+   `send(follow, &mut operation)`, as on Tokio.
+
+A local client and its connections stay on the worker of its task. A movable client is `Send`.
+The tests in `rsnetwork-rsasync/tests/auto.rs` run the reuse, HTTP/3 after `alt-svc`, a late QUIC
+connection, a QUIC trust failure, the stream limit, an idle close, and the close of the client in
+each mode, on macOS aarch64 with kqueue. Linux has no run evidence for the automatic client yet.
+
 ## HTTP/2: streams in tasks of their own
 
 A server of the core that takes HTTP/2 serves it on this binding with no other call: over TLS when

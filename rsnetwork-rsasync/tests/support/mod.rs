@@ -82,7 +82,11 @@ pub(crate) fn server_config() -> ServerConfig {
 }
 
 pub(crate) fn server_with(protocols: &[&[u8]]) -> ServerConfig {
-    let (chain, key) = SERVER;
+    server_as(SERVER, protocols)
+}
+
+/// A server configuration with the certificate and the key of `identity`.
+pub(crate) fn server_as((chain, key): (&[u8], &[u8]), protocols: &[&[u8]]) -> ServerConfig {
     ServerConfig::new(ServerOptions {
         profile: Default::default(),
         identity: Identity {

@@ -280,11 +280,29 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
 ))]
 impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Whether the connection takes a request now: two turns with no wait read what the peer
-    /// sent, so a connection that the peer closed while it waited ends.
+    /// sent, so a connection that the peer closed while it waited ends. Between them, the
+    /// transport polls its input with no waker: a transport that completes its receives keeps
+    /// that receive, so call this also when the connection goes idle.
     pub(crate) fn alive(&mut self) -> bool {
-        let mut state = B::Call::default();
+        let (mut state, mut timer) = (B::Call::default(), pin!(B::Timer::default()));
         let mut look = |connection: &mut B::Connection, now| connection.advance(now).map(|()| None::<()>);
-        (0..2).all(|_| self.transport.turn(&mut look, &mut state, super::Hold::Never).is_ok()) && !self.ended()
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        for _ in 0..2 {
+            match self.transport.turn(&mut look, &mut state, super::Hold::Never) {
+                Ok(crate::host::shared::Turn::Wait(interest)) => {
+                    if self
+                        .transport
+                        .ready(&mut cx, interest, timer.as_mut(), &mut state)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        !self.ended()
     }
 
     /// Whether the connection ended.

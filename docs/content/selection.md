@@ -16,8 +16,10 @@ see [the automatic client](#the-automatic-client). To use one version only, see
 pool and a selector, resolves the name, races QUIC and TCP with TLS, and puts the winner in the
 pool. Each HTTP/2 connection owns a driver task. The client joins it at close.
 
-On Tokio, use `rsnetwork_tokio::client::Client`. The tests in `rsnetwork-tokio/tests/auto.rs`
-run over loopback on macOS (aarch64).
+On Tokio, use `rsnetwork_tokio::client::Client`. On rsasync, use
+`rsnetwork_rsasync::client::Client<S>`, where the UDP socket `S` selects the mode: see
+[the automatic client on rsasync](rsasync.md#the-automatic-client). The tests in
+`rsnetwork-tokio/tests/auto.rs` and `rsnetwork-rsasync/tests/auto.rs` run over loopback.
 
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
    With the `dns` feature, add a [stub resolver](dns.md) with `Dialer::with_resolver(resolver)`:
