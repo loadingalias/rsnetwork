@@ -412,8 +412,8 @@ struct Conn {
     reading: Wakers,
     sparing: Wakers,
     watchers: Wakers,
-    /// The handshake completed.
-    established: bool,
+    /// The time at which the handshake completed.
+    established: Option<Instant>,
     /// The end of the connection for the application: the event of its close, or its terminal
     /// outcome.
     end: Option<Result<(), Error>>,
@@ -582,7 +582,7 @@ impl Conn {
             reading: Wakers::default(),
             sparing: Wakers::default(),
             watchers: Wakers::default(),
-            established: false,
+            established: None,
             end: None,
             terminal: false,
             peer_close: None,
@@ -917,9 +917,9 @@ impl<S: Socket> State<S> {
             if let Some(event) = event {
                 conn.event(event, connection, now, wakes);
             }
-            let established = !conn.established && connection.negotiated().is_some();
+            let established = conn.established.is_none() && connection.negotiated().is_some();
             if established {
-                conn.established = true;
+                conn.established = Some(now);
                 conn.watchers.wake(wakes);
             }
             conn.peer_close = conn.peer_close.or_else(|| connection.peer_close());
@@ -2071,13 +2071,14 @@ impl<S: Socket> Connection<S> {
         })
     }
 
-    pub(crate) fn poll_established(&self, cx: &Context<'_>) -> Poll<Result<(), Error>> {
+    /// Gives the time at which the handshake completed, or the end of the connection before it.
+    pub(crate) fn poll_established(&self, cx: &Context<'_>) -> Poll<Result<Instant, Error>> {
         self.locked(|state, _| {
             let Some(conn) = state.conn(self.key) else {
                 return Poll::Ready(Err(CLOSED));
             };
-            if conn.established {
-                return Poll::Ready(Ok(()));
+            if let Some(at) = conn.established {
+                return Poll::Ready(Ok(at));
             }
             if let Some(end) = conn.end {
                 return Poll::Ready(Err(ended(end)));

@@ -722,3 +722,32 @@ fn a_https_record_set_with_a_record_that_is_not_valid_gives_no_binding() {
     assert_eq!(resolution.services().count(), 0);
     assert_eq!(resolution.addresses().len(), 1);
 }
+
+#[test]
+fn the_https_answer_has_50_ms_after_the_addresses_and_then_the_lookup_ends_without_it() {
+    let budget = budget();
+    let mut resolver = resolver(&[FIRST], Limits::DEFAULT, &budget);
+    let deadline = Deadline::at(at(60_000));
+    resolver
+        .lookup(&name("example.com"), Records::AddressesAndHttps, deadline, at(0))
+        .unwrap();
+    let sent = run(&mut resolver, at(0));
+    let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();
+    for (kind, data) in [(Type::A, &[192, 0, 2, 1][..]), (Type::AAAA, &v6[..])] {
+        let (socket, peer, query) = send_of(&sent, kind);
+        resolver.receive(
+            *socket,
+            *peer,
+            &respond(query, 0, false, &[rr(kind.0, 60, data)], &[]),
+            at(10),
+        );
+    }
+    assert!(run(&mut resolver, at(10)).done.is_empty());
+    assert!(run(&mut resolver, at(59)).done.is_empty(), "the HTTPS answer has 50 ms");
+    let end = run(&mut resolver, at(60));
+    let [(_, Ok(resolution))] = &end.done[..] else {
+        panic!("the lookup ends with its addresses");
+    };
+    assert_eq!(resolution.addresses().len(), 2);
+    assert_eq!(resolution.services().count(), 0);
+}

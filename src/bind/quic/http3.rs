@@ -743,8 +743,8 @@ impl<S: Socket> Client<S> {
         })
     }
 
-    /// The end of the handshake, or `Pending` before it.
-    pub(crate) fn established(&self, cx: &Context<'_>) -> Poll<Result<(), Error>> {
+    /// The time at which the handshake completed, or `Pending` before it.
+    pub(crate) fn established(&self, cx: &Context<'_>) -> Poll<Result<Instant, Error>> {
         self.connection.poll_established(cx)
     }
 
@@ -918,6 +918,13 @@ impl<S: Socket> Sent<S> {
         self.connection
             .look(|core| core.client().map_or(0, |client| client.delivered(stream)))
             .unwrap_or(0)
+    }
+
+    /// The smoothed round-trip time of the connection, with the datagrams that it sent and the
+    /// packets that it lost, or `None` before its first round-trip sample.
+    pub(crate) fn path(&self) -> Option<(core::time::Duration, (u64, u64))> {
+        let (traffic, recovery) = self.connection.statistics().ok()?;
+        Some((recovery.smoothed_rtt?, (traffic.sent_datagrams, recovery.packets_lost)))
     }
 }
 

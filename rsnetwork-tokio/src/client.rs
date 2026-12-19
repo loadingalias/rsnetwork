@@ -96,11 +96,14 @@ mod auto {
     use crate::{Blocking, Clock, Socket};
 
     /// The effects of Tokio for the automatic [`Client`]: TCP connects, host lookups on the
-    /// admitted blocking service, the network key, and the QUIC endpoint of the client.
+    /// admitted blocking service or on a stub resolver, the network key, and the QUIC endpoint of
+    /// the client.
     #[derive(Clone, Debug)]
     pub struct Dialer {
         blocking: Blocking,
         endpoint: Option<crate::quic::Endpoint>,
+        #[cfg(feature = "dns")]
+        resolver: Option<crate::dns::Resolver>,
     }
 
     impl Dialer {
@@ -108,7 +111,21 @@ mod auto {
         /// endpoint of [`quic::Endpoint::client`](crate::quic::Endpoint::client), carries its
         /// HTTP/3 connections. With no endpoint, the client uses TCP only.
         pub fn new(blocking: Blocking, endpoint: Option<crate::quic::Endpoint>) -> Self {
-            Self { blocking, endpoint }
+            Self {
+                blocking,
+                endpoint,
+                #[cfg(feature = "dns")]
+                resolver: None,
+            }
+        }
+
+        /// Sends each lookup of the client to `resolver`, which also gives the HTTPS records of
+        /// each origin: its first connection can then use HTTP/3.
+        #[cfg(feature = "dns")]
+        #[must_use]
+        pub fn with_resolver(mut self, resolver: crate::dns::Resolver) -> Self {
+            self.resolver = Some(resolver);
+            self
         }
     }
 
@@ -151,6 +168,16 @@ mod auto {
 
         fn endpoint(&self) -> Option<&bind::quic::Endpoint<Udp>> {
             self.endpoint.as_deref()
+        }
+
+        #[cfg(feature = "dns")]
+        fn resolve(
+            &self,
+            name: &rsnetwork::dns::wire::NameBuf,
+            records: rsnetwork::dns::Records,
+            deadline: rsnetwork::time::Deadline,
+        ) -> Option<impl Future<Output = Result<rsnetwork::dns::Resolution, Error>>> {
+            Some(self.resolver.as_ref()?.lookup(name, records, deadline))
         }
     }
 

@@ -13,6 +13,9 @@
 mod environment;
 #[path = "auto/proxy.rs"]
 mod proxy;
+#[cfg(feature = "dns")]
+#[path = "auto/records.rs"]
+mod records;
 #[path = "auto/socks.rs"]
 mod socks;
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
@@ -261,13 +264,21 @@ async fn get<D: rsnetwork::bind::auto::Dialer>(
     port: u16,
     target: &[u8],
 ) -> Result<(Version, Reason, bool), Error> {
-    let authority = format!("server.test:{port}");
+    fetch(client, &format!("server.test:{port}"), target).await
+}
+
+/// A GET of `target` to `authority`, as [`get`] gives it.
+async fn fetch<D: rsnetwork::bind::auto::Dialer>(
+    client: &rsnetwork::bind::auto::Client<D>,
+    authority: &str,
+    target: &[u8],
+) -> Result<(Version, Reason, bool), Error> {
     let request = Request {
         authority: Authority::new(authority.as_bytes()).unwrap(),
         target: rsnetwork::value::Target::new(target).unwrap(),
         ..support::get()
     };
-    let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
+    let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(16).unwrap());
     let mut sent = client.send(Scheme::HTTPS, &request, &mut operation).await?;
     let report = sent.report();
     let found = (
@@ -454,6 +465,24 @@ fn a_connection_that_the_peer_closed_while_idle_serves_no_request() {
             get(&client, origin.port, b"/").await,
             Ok((Version::Http11, Reason::Only, false))
         );
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        assert_eq!(accepted(origin).await.accepted, 2);
+    });
+}
+
+#[test]
+fn a_connection_serves_another_name_of_its_address_only_when_its_certificate_covers_that_name() {
+    on_each_runtime(|| async {
+        let origin = serve(None, None).await;
+        let mut config = config(Versions::TCP, LONG, PATIENCE);
+        let loopback = config.resolve[0].1.clone();
+        config.resolve.push((b"rotated.test".to_vec(), loopback));
+        let client = start(config, false);
+        get(&client, origin.port, b"/").await.unwrap();
+        // The certificate of `server.test` does not cover `rotated.test`: a new connection fails
+        // its trust check.
+        let other = fetch(&client, &format!("rotated.test:{}", origin.port), b"/").await;
+        assert_eq!(other.map_err(|error| error.kind()), Err(Kind::Trust));
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(accepted(origin).await.accepted, 2);
     });

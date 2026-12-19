@@ -35,6 +35,10 @@ const BIND_TRIES_MAX: u8 = 4;
 /// The doublings of the wait of a retransmission.
 const BACKOFF_MAX: u8 = 16;
 
+/// The longest wait for the HTTPS answer after the addresses came (Happy Eyeballs version 3,
+/// section 4.2): a connection needs the addresses, and the records only improve it.
+const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
+
 /// The questions of a lookup, in the order of their queries.
 const QUESTIONS: [Type; 3] = [Type::AAAA, Type::A, Type::HTTPS];
 
@@ -86,7 +90,8 @@ impl Limits {
 pub enum Records {
     /// The IPv6 and the IPv4 addresses.
     Addresses,
-    /// The addresses and the HTTPS records (RFC 9460).
+    /// The addresses and the HTTPS records (RFC 9460). After the addresses came, the HTTPS answer
+    /// has at most 50 ms, as in Happy Eyeballs version 3: then the lookup ends without it.
     AddressesAndHttps,
 }
 
@@ -657,6 +662,12 @@ impl Resolver {
                 slot: u32::try_from(slot).expect("the slots fit in u32 at lookup"),
                 generation: lookup.generation,
             };
+            let addressed = !lookup.addresses.is_empty()
+                && (lookup.questions.iter().flatten())
+                    .all(|question| question.kind == Type::HTTPS || question.finished());
+            if addressed && let Ok(soon) = now.checked_add(RESOLUTION_DELAY) {
+                lookup.deadline = Deadline::at(earlier(Some(lookup.deadline.instant()), soon));
+            }
             if reached(lookup.deadline.instant(), now) {
                 for question in lookup.questions.iter_mut().flatten() {
                     if !question.finished() {

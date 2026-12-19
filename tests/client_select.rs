@@ -860,3 +860,31 @@ mod https_records {
         assert_eq!(endpoints.iter().flatten().count(), 8);
     }
 }
+
+#[test]
+fn a_plan_keeps_the_most_preferred_addresses_of_each_transport_up_to_its_limit() {
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut selector = Selector::new(Limits::default(), &budget).unwrap();
+    let address = |last: u8| SocketAddr::from(([192, 0, 2, last], 443));
+    // The HTTPS record and the origin share the first address.
+    let (record, own) = ([address(1), address(2)], [address(1), address(3), address(4)]);
+    let services = [
+        Service {
+            versions: Versions::TCP,
+            addresses: &record,
+        },
+        Service {
+            versions: Versions::TCP,
+            addresses: &own,
+        },
+    ];
+    let dial = Dial {
+        addresses_max: NonZeroUsize::new(3).unwrap(),
+        ..Dial::default()
+    };
+    let plan = selector
+        .plan(&origin("example.com", b"n1"), ANY, &services, &dial, at(0), &budget)
+        .unwrap();
+    let started: Vec<_> = plan.candidates().map(|candidate| candidate.address).collect();
+    assert_eq!(started, [address(1), address(2), address(3)]);
+}

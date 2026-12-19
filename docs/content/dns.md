@@ -134,7 +134,8 @@ with the tests of `rsnetwork-tokio/tests/dns.rs` and `rsnetwork-rsasync/tests/dn
 1. Call `resolver.lookup(&name, records, deadline, now)`. `name` is a `dns::wire::NameBuf`, for
    example `NameBuf::from_ascii(b"example.com")?`. `records` is `Records::Addresses` or
    `Records::AddressesAndHttps`. The cache answers each question that it holds, and the others go
-   to the servers.
+   to the servers. After the addresses come, the HTTPS answer has at most 50 ms, as Happy Eyeballs
+   version 3 (section 4.2) recommends. Then the lookup ends with the addresses and no HTTPS record.
 2. Call `resolver.poll(now)` and do the action that it gives. Repeat until it gives `Wait`.
 3. Give each datagram that a query socket receives to `resolver.receive(socket, peer, bytes, now)`,
    and poll again. At the deadline of `Wait`, poll again.

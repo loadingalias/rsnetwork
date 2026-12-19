@@ -106,7 +106,6 @@ const NONE: Error = Error::new(
     Kind::Unsupported,
     "no address of the origin offers a version that the policy allows",
 );
-const LIST: Error = Error::new(Kind::Overload, "the address list exceeds its limit");
 
 /// A set of HTTP versions: the versions that a policy allows, or that an endpoint offers.
 /// HTTP/1.0 counts as HTTP/1.1.
@@ -610,7 +609,8 @@ impl Selector {
 
     /// Plans the new connection of a request: the candidates of `services` that `policy` allows,
     /// in the order of their starts. `services` are the endpoints of the origin, the most
-    /// preferred first. `dial` gives the most addresses of one transport, and the delay of a
+    /// preferred first. `dial` gives the most addresses of one transport: the addresses of the
+    /// least preferred services after them have no candidate. It also gives the delay of a
     /// candidate with no learned handshake time. `memory` pays for the candidates.
     ///
     /// - A proxy route permits TCP only. An HTTP or SOCKS5 proxy carries `http` with HTTP/1.1.
@@ -621,13 +621,13 @@ impl Selector {
     /// - When the learned handshake time of QUIC is longer than that of TCP, TCP is first. Else
     ///   QUIC is first, as in Happy Eyeballs version 3.
     /// - The addresses of one transport start in turns of their families, as in [`Dial::race`].
+    ///   An address of two services has one candidate.
     /// - The delay after a candidate is the learned handshake time of its transport and four
     ///   times its deviation, from 10 ms to 2 s.
     ///
     /// Refuses with [`Kind::Unsupported`] when no address offers a version that the policy
-    /// allows, with [`Kind::Overload`] when one transport has more addresses than
-    /// [`Dial::addresses_max`] or the budget refuses, and with [`Kind::Misuse`] for a delay
-    /// below 10 ms.
+    /// allows, with [`Kind::Overload`] when the budget refuses, and with [`Kind::Misuse`] for a
+    /// delay below 10 ms.
     pub fn plan(
         &mut self,
         origin: &Origin<'_>,
@@ -650,9 +650,6 @@ impl Selector {
             offering.map(|service| service.addresses.len()).sum::<usize>()
         };
         let (quic, tcp) = (count(Transport::Quic), count(Transport::Tcp));
-        if quic.max(tcp) > dial.addresses_max.get() {
-            return Err(LIST);
-        }
         let paths = self.learned(origin, now).map(|entry| entry.paths).unwrap_or_default();
         let estimate = |transport: Transport| paths[transport as usize].handshake;
         let blocked = paths[Transport::Quic as usize]
@@ -683,10 +680,14 @@ impl Selector {
         let room = order.iter().flatten().map(|transport| count(*transport)).sum();
         let (mut candidates, charge) = storage(room, memory).ok_or(ROOM)?;
         for transport in order.into_iter().flatten() {
-            let delay = estimate(transport).map_or(dial.delay, Estimate::delay);
+            let (delay, start) = (
+                estimate(transport).map_or(dial.delay, Estimate::delay),
+                candidates.len(),
+            );
             for service in services.iter().filter(|service| offers(service, transport)) {
                 interleave(service.addresses, transport, delay, &mut candidates);
             }
+            candidates.truncate(start + dial.addresses_max.get());
         }
         Ok(Plan {
             candidates,

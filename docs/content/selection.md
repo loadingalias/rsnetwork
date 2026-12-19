@@ -20,6 +20,8 @@ On Tokio, use `rsnetwork_tokio::client::Client`. The tests in `rsnetwork-tokio/t
 run over loopback on macOS (aarch64).
 
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
+   With the `dns` feature, add a [stub resolver](dns.md) with `Dialer::with_resolver(resolver)`:
+   then the HTTPS records of a name can give HTTP/3 on its first connection.
 2. Make a `bind::auto::Config`: the TLS configuration with `h3` in its protocols, the limits, the
    policy, and the partition of the requests.
 3. Make the client with `Client::new(dialer, config, pools)`. Clones share it.
@@ -51,17 +53,31 @@ println!("{:?} because {:?}", sent.report().version, sent.report().reason);
 - At most one race runs for an origin. A request of the same origin waits for its end, inside its
   deadline. A request waits for a stream of an HTTP/2 or HTTP/3 connection of its origin, and opens
   no second one. HTTP/1.1 opens a connection for each request in flight, up to the pool.
+- With a stub resolver, each lookup of the client goes to it. On a direct `https` route, the
+  HTTPS records of the name give the endpoints of the origin, as [HTTPS records](#https-records)
+  says. The client follows at most 8 aliases in AliasMode (RFC 9460, section 10.2). A longer
+  chain refuses with `Kind::Malformed`. An alias to `.` gives no endpoint.
 - The client learns HTTP/3 endpoints from `alt-svc` on direct HTTPS connections.
+- The candidates come from the endpoints of the HTTPS records, the alternative of `alt-svc`, and
+  then the addresses of the origin name over TCP, in this order of preference.
+- After the lookup, an HTTP/2 or HTTP/3 connection of another name to one of the addresses serves
+  the request when its certificate covers the name of the origin (`Pool::coalesce`). After a 421
+  answer, that connection serves only its own name. The client gives the 421 to you.
+- The client learns the path of each connection. It gives the QUIC statistics of an HTTP/3
+  connection to `Selector::measured` at each release, and the time of each TCP connect one time.
+  These learned times decide the order of the next plan: TCP is first while QUIC handshakes are
+  slower, and the report gives `Reason::Measured`. A new network key starts with no learned state.
 - When a TCP candidate wins, the QUIC attempt that started first goes on. Each later call of the
   client takes its end: a connection that completed joins the pool, and a failure keeps QUIC out.
-- `Config::resolve` gives fixed addresses for names, as `curl --resolve` does. A name with no fixed
-  addresses goes to the resolver of the host.
+  The handshake time that the client learns ends when the handshake completed, not at that call.
+- `Config::resolve` gives fixed addresses for names, as `curl --resolve` does. A name with fixed
+  addresses gets no HTTPS records. A name with no fixed addresses goes to the resolver of the host.
 - The client is on Linux (x86_64 and aarch64) and macOS (aarch64), the targets of the QUIC
   endpoint.
 
-Not yet: HTTPS records through the stub resolver, the path measurement of each connection, and a
-second name on one connection. Redirects and retries are on [their own page](redirects.md): the
-client does not apply them yet.
+Not yet: the loss counts of TCP, which the bindings do not read, and a request that goes again
+after a 421 answer. Redirects and retries are on [their own page](redirects.md): the client does
+not apply them yet.
 
 ## Use the selector
 
@@ -307,7 +323,7 @@ addresses come from the lookup of the target.
 | --- | --- | --- |
 | `Limits::origins` | 256 by default | The origins with learned state. One more origin replaces the one with the oldest use. The replacement looks at each origin one time |
 | `Limits::idle` | 1 day by default | The time that the state of an origin stays after its last use |
-| `Dial::addresses_max` | 16 by default | The addresses of one transport in one plan |
+| `Dial::addresses_max` | 16 by default | The candidates of one transport in one plan. The addresses of the least preferred services after them have no candidate |
 | `Dial::delay` | 250 ms by default | The delay after a candidate with no learned handshake time (RFC 8305). Provisional |
 | Delay floor and ceiling | 10 ms and 2 s | From Happy Eyeballs version 3 |
 | Network key | 32 bytes | A longer key learns nothing |
@@ -338,7 +354,7 @@ server selects with ALPN: see [let the server select the version](client.md#let-
 | Call | Refusal |
 | --- | --- |
 | `Selector::new` | `Kind::Overload`: the budget refused the table |
-| `plan` | `Kind::Unsupported`: no address offers a version that the policy allows. `Kind::Overload`: one transport has more addresses than `Dial::addresses_max`, or the budget refused. `Kind::Misuse`: `Dial::delay` is below 10 ms |
+| `plan` | `Kind::Unsupported`: no address offers a version that the policy allows. `Kind::Overload`: the budget refused. `Kind::Misuse`: `Dial::delay` is below 10 ms |
 | `Plan::race`, `Race::advance` | As the [address race](establishment.md#long-lived-responses-and-failures) refuses. A handshake failure is `ConnectError::Operation`, and a `Kind::Trust` failure ends the race |
 | `finish` | `Kind::Misuse`: the race has no winner |
 | `advertise`, `measured`, `late` | None. With no room in the budget, the selector learns nothing |
