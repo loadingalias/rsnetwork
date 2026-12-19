@@ -16,6 +16,8 @@ mod proxy;
 #[cfg(feature = "dns")]
 #[path = "auto/records.rs"]
 mod records;
+#[path = "auto/redirects.rs"]
+mod redirects;
 #[path = "auto/socks.rs"]
 mod socks;
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
@@ -32,6 +34,7 @@ use rsnetwork::body::Collect;
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::client::Request;
 use rsnetwork::client::establish::{Dial, Operation};
+use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::client::pool::{self, KeyExchange};
 use rsnetwork::client::select::{self, Policy, Reason, Selected, Versions};
 use rsnetwork::drive::{Error, Kind};
@@ -279,7 +282,7 @@ async fn fetch<D: rsnetwork::bind::auto::Dialer>(
         ..support::get()
     };
     let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(16).unwrap());
-    let mut sent = client.send(Scheme::HTTPS, &request, &mut operation).await?;
+    let mut sent = client.send(follow(Scheme::HTTPS, &request), &mut operation).await?;
     let report = sent.report();
     let found = (
         report.version,
@@ -291,6 +294,19 @@ async fn fetch<D: rsnetwork::bind::auto::Dialer>(
     assert!(matches!(sent.collect(&mut region).await?, Collect::Complete(None)));
     assert_eq!(region.filled(), b"ok");
     Ok(found)
+}
+
+/// The rules of a request to the origin of `scheme`, with the default limits, whose body goes
+/// again and which no failure sends again with an unknown outcome.
+fn follow<'a>(scheme: Scheme<'_>, request: &Request<'a>) -> Follow<'a> {
+    Follow::new(
+        Rules::default(),
+        scheme,
+        request,
+        (Body::Retained, Replay::Never),
+        &budget(),
+    )
+    .unwrap()
 }
 
 /// The connections that the server accepted, after its close.

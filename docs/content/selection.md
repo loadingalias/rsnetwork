@@ -25,14 +25,17 @@ run over loopback on macOS (aarch64).
 2. Make a `bind::auto::Config`: the TLS configuration with `h3` in its protocols, the limits, the
    policy, and the partition of the requests.
 3. Make the client with `Client::new(dialer, config, pools)`. Clones share it.
-4. For each request, call `send(scheme, &request, &mut operation)`. It gives a `Sent` with the
-   calls of each client: `write`, `finish`, `response`, `next`, `read_into`, `collect`, and the
-   others. `report()` gives the report of the selection.
+4. For each request, make a [`Follow`](redirects.md) with its rules and marks, and call
+   `send(follow, &mut operation)`. It gives a `Sent` with the calls of each client: `write`,
+   `finish`, `response`, `next`, `read_into`, `collect`, and the others. `response` follows each
+   redirect, and a failure before the head sends the request again when the rules allow it.
+   `report()` gives the report of the selection of the last attempt.
 5. Call `close(drain)` at the end.
 
 ```rust,ignore
 use rsnetwork::bind::auto::Config;
 use rsnetwork::client::Operation;
+use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::value::Scheme;
 use rsnetwork_tokio::client::{Client, Dialer};
 use rsnetwork_tokio::quic::Endpoint;
@@ -42,7 +45,8 @@ let endpoint = Endpoint::client(std::net::UdpSocket::bind("0.0.0.0:0")?, pools.c
 let dialer = Dialer::new(Blocking::new(jobs_max), Some(endpoint));
 let client = Client::new(dialer, config, pools)?;
 let mut operation = Operation::new(Clock.deadline(Duration::from_secs(10)), work);
-let mut sent = client.send(Scheme::HTTPS, &request, &mut operation).await?;
+let follow = Follow::new(Rules::default(), Scheme::HTTPS, &request, (Body::Retained, Replay::Never), &budget)?;
+let mut sent = client.send(follow, &mut operation).await?;
 let head = sent.response().await?;
 println!("{:?} because {:?}", sent.report().version, sent.report().reason);
 ```
@@ -76,8 +80,8 @@ println!("{:?} because {:?}", sent.report().version, sent.report().reason);
   endpoint.
 
 Not yet: the loss counts of TCP, which the bindings do not read, and a request that goes again
-after a 421 answer. Redirects and retries are on [their own page](redirects.md): the client does
-not apply them yet.
+after a 421 answer. The client follows redirects and sends requests again as
+[their page](redirects.md#on-the-automatic-client) says.
 
 ## Use the selector
 

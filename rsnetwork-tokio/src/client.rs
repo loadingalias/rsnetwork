@@ -186,6 +186,7 @@ mod auto {
     /// `Client::new(dialer, config, pools)`. Clones share the pool and its HTTP/2 drivers.
     pub type Client = bind::auto::Client<Dialer>;
 
-    /// One request of a [`Client`] in flight, with the calls of each version.
-    pub type Sent = bind::auto::Sent<Dialer>;
+    /// One request of a [`Client`] in flight, across its redirects and its attempts, with the
+    /// calls of each version.
+    pub type Sent<'a> = bind::auto::Sent<'a, Dialer>;
 }

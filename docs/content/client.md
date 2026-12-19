@@ -21,7 +21,7 @@ To include DNS and TCP connection time, create one `client::Operation` before lo
 To keep a connection for the next request, give it to a `client::pool::Pool`. [Reuse connections with a pool](pool.md)
 To send requests through an HTTP or SOCKS5 proxy, [configure a proxy](proxies.md).
 To let the origin and the network decide between HTTP/1.1, HTTP/2, and HTTP/3, use a `client::select::Selector`. [Select the connection for a request](selection.md)
-To follow redirects and send a failed request again, use a `client::follow::Follow`. [Follow redirects and send a request again](redirects.md)
+To follow redirects and send a failed request again, use a `client::follow::Follow`. The automatic client of a binding applies it for you. [Follow redirects and send a request again](redirects.md)
 
 - A host that moves bytes between the socket and the client, and reads a monotonic clock.
 - `client::Limits`: the limits of the HTTP/1.1 response head (see [HTTP/1.1](http1.md#limits)),

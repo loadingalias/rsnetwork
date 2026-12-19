@@ -6,7 +6,8 @@ again. It has no I/O: your host, or a binding, sends each request with the HTTP/
 HTTP/3 client, under one `client::Operation`.
 
 rsnetwork is in development and has no release. The rules are a policy of the core, with their
-tests in `tests/client_follow.rs`. No binding follows redirects by itself yet.
+tests in `tests/client_follow.rs`. The [automatic client](#on-the-automatic-client) applies them
+for you.
 
 ## Use the rules
 
@@ -54,6 +55,27 @@ assert!(next.fields.is_empty());
 ```
 
 The doctest of `client::follow` runs this example.
+
+## On the automatic client
+
+Give the `Follow` of each request to `bind::auto::Client::send(follow, &mut operation)`, for
+example `rsnetwork_tokio::client::Client`. The client then does steps 2 to 5 for you:
+
+- Before each new connection, it asks `admits` with each address that the connection can go to.
+  On a proxy route, it gives the address of the origin only for local resolution.
+- `Sent::response` follows each redirect, and gives the final head. The client asks the proxy
+  policy again for the new origin.
+- A failure before the response head, in `write`, `finish`, `informational`, or `response`,
+  sends the request again on a connection of the pool or a new one, when `again` gives `Ok`.
+- With `Body::Retained`, `Sent` keeps a clone of each region of the body that you write, at most
+  64 regions, and writes them again for the next attempt. A clone of a `Lease` copies no byte.
+  One more region refuses with `Kind::Overload`. `Sent` drops them at the final head.
+- A body that ended with `finish_with_trailers` does not go again: the client keeps no copy of
+  the trailers. A redirect that needs it refuses with `Kind::Unsupported`.
+
+The tests in `rsnetwork-tokio/tests/auto/redirects.rs` run each rule over loopback on Tokio:
+the credentials that a redirect drops on the wire, a stream that a server refused at its
+shutdown, and a POST after a close, with and without `Replay::Safe`.
 
 ## Redirects
 
@@ -103,7 +125,8 @@ Migration from reqwest and Go: both follow a redirect from `https` to `http` by 
 
 ## The egress policy
 
-`Rules::egress` is a function of your application: `Fn(Scheme, Authority, &[SocketAddr]) -> bool`.
+`Rules::egress` is a function of your application: `Fn(Scheme, Authority, &[SocketAddr]) -> bool + Sync`,
+so a request can move between threads.
 It gives `false` for a destination that a request must not reach, for example an internal host
 (server-side request forgery).
 

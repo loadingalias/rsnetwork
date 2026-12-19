@@ -75,7 +75,7 @@ const EGRESS: Error = Error::new(
 /// The application policy for each destination of a request: whether it can go to the
 /// authority of the scheme, at the addresses of the authority. A redirect asks with no address,
 /// before the lookup. The host asks again with the addresses before each connection.
-pub type Egress<'a> = &'a dyn Fn(Scheme<'_>, Authority<'_>, &[SocketAddr]) -> bool;
+pub type Egress<'a> = &'a (dyn Fn(Scheme<'_>, Authority<'_>, &[SocketAddr]) -> bool + Sync);
 
 /// Whether a redirect from `https` to `http` is followed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -282,6 +282,11 @@ impl<'a> Follow<'a> {
             fields: &self.fields,
             length: self.length,
         }
+    }
+
+    /// Whether the caller keeps the body for another attempt: [`Body::Retained`].
+    pub fn retains(&self) -> bool {
+        self.body == Body::Retained
     }
 
     /// Whether the request now has the body of the first request.

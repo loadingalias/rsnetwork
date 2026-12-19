@@ -20,7 +20,9 @@ use rsnetwork_tokio::{Blocking, Clock, Socket};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{LONG, PATIENCE, accepted, budget, config, get, on_each_runtime, pools, serve, serve_plain, support};
+use super::{
+    LONG, PATIENCE, accepted, budget, config, follow, get, on_each_runtime, pools, serve, serve_plain, support,
+};
 
 /// Answers each lookup with loopback, from no resolver, and records the name.
 #[derive(Clone)]
@@ -163,7 +165,10 @@ fn plain_http_crosses_the_tunnel_and_a_silent_proxy_ends_at_the_operation_deadli
             ..support::get()
         };
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
-        let mut sent = client.send(Scheme::HTTP, &request, &mut operation).await.unwrap();
+        let mut sent = client
+            .send(follow(Scheme::HTTP, &request), &mut operation)
+            .await
+            .unwrap();
         assert_eq!(
             (sent.report().version, sent.report().reason),
             (Version::Http11, Reason::Proxy)
@@ -189,7 +194,10 @@ fn plain_http_crosses_the_tunnel_and_a_silent_proxy_ends_at_the_operation_deadli
             Clock.deadline(Duration::from_millis(500)),
             NonZeroUsize::new(2).unwrap(),
         );
-        let error = client.send(Scheme::HTTP, &request, &mut operation).await.unwrap_err();
+        let error = client
+            .send(follow(Scheme::HTTP, &request), &mut operation)
+            .await
+            .unwrap_err();
         assert_eq!(error, SETUP_DEADLINE);
         assert_eq!(operation.occupied(), 0);
         tokio::time::timeout(PATIENCE, peer).await.unwrap().unwrap();

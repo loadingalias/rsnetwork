@@ -67,9 +67,9 @@ let proxy = Proxy::socks5(
 ```
 
 1. Return `Ok(Some(proxy.clone()))` for a proxy route or `Ok(None)` for a direct route. Return an error to refuse the request.
-2. Start one [operation](establishment.md) before lookup. Call `client.send(scheme, &request, &mut operation).await`.
+2. Start one [operation](establishment.md) before lookup. Call `client.send(follow, &mut operation).await` with the [`Follow`](redirects.md) of the request.
 3. Check `sent.report().reason`. A proxy route gives `Reason::Proxy`, including on reuse.
-4. Read the response. For each [redirect](redirects.md), call `send` again with the new target and the same operation.
+4. Read the response. The client follows each [redirect](redirects.md#on-the-automatic-client), and asks the policy again for the new origin.
 5. Drop the exchange after use. Call `client.close(drain).await` when the client and its clones finish.
 
 The client asks the policy before each pool lookup for a new request. A clone of a proxy keeps its [pool identity](pool.md#the-key).

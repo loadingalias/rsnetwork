@@ -26,6 +26,7 @@ use crate::body::{Collect, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::client::establish::{ConnectError, Dial, Operation, Step, Transport as Way};
+use crate::client::follow::{Follow, Next as Follows};
 use crate::client::pool::{self, Id, KeyExchange, Pool};
 use crate::client::select::{self, Origin, Policy, Report, Selected, Selector, Service, Versions};
 use crate::client::{self, Informational, Request, proxy};
@@ -45,6 +46,18 @@ const WAITERS: Error = Error::new(Kind::Overload, "too many requests wait for a 
 const EXPIRED: Error = Error::new(Kind::Deadline, "the deadline came before a connection was ready");
 const NO_ADDRESS: Error = Error::new(Kind::Unsupported, "the name has no address");
 const NO_QUIC: Error = Error::new(Kind::Unsupported, "the client has no QUIC endpoint");
+const TRAILERS: Error = Error::new(
+    Kind::Unsupported,
+    "a request body that ended with trailers does not go again",
+);
+const RETAINED: Error = Error::new(
+    Kind::Overload,
+    "the retained request body has more regions than its limit",
+);
+
+/// The regions of a [`Body::Retained`](crate::client::follow::Body::Retained) request body that a
+/// request keeps for its next attempt. Give larger regions for a body with more.
+const RETAINED_MAX: usize = 64;
 
 /// The most AliasMode records that one lookup follows. RFC 9460, section 10.2, recommends no zone
 /// that needs more than 8 aliases.
@@ -440,26 +453,45 @@ impl<D: Dialer> Client<D> {
         D::Tcp::with(&self.shared, f)
     }
 
-    /// Sends `request` to the origin of `scheme` and its authority, under `operation`: its
-    /// deadline covers the lookup, the race, the response head, and each byte of the body, and
-    /// each lookup and connection attempt spends one of its work units.
+    /// Sends the request of `follow` to its origin, under `operation`: its deadline covers each
+    /// lookup, race, response head, and byte of the body, and each lookup, connection attempt,
+    /// redirect, and new attempt spends one of its work units.
     ///
     /// A connection of the pool that takes the request comes first, with no handshake. Else the
     /// request waits for the race of another request of its origin, or for a stream of an
     /// HTTP/2 or HTTP/3 connection of its origin, or races a new connection, as the selection
-    /// page says. Gives the request in flight: send its body with [`Sent::write`], and read the
-    /// response with its other calls. [`Sent::report`] says which connection it took, and why.
+    /// page says. Before each new connection, the egress policy of `follow` sees its addresses.
+    /// Gives the request in flight: send its body with [`Sent::write`], and read the response
+    /// with its other calls. [`Sent::report`] says which connection it took, and why.
+    ///
+    /// The request follows the rules of `follow`: [`Sent::response`] follows each redirect, and
+    /// a failure before the response head sends the request again when
+    /// [`Follow::again`] allows it.
     ///
     /// Refuses with [`Kind::Misuse`] for a scheme other than `http` and `https` and after the
     /// close, with [`Kind::Deadline`] at the deadline of `operation`, with [`Kind::Trust`] when a
-    /// trust check of a candidate fails, and as the race and the client of the connection
-    /// refuse.
-    pub async fn send(
-        &self,
-        scheme: Scheme<'_>,
-        request: &Request<'_>,
-        operation: &mut Operation,
-    ) -> Result<Sent<D>, Error> {
+    /// trust check of a candidate fails or the egress policy refuses, and as the race and the
+    /// client of the connection refuse.
+    pub async fn send<'a>(&self, follow: Follow<'a>, operation: &'a mut Operation) -> Result<Sent<'a, D>, Error> {
+        let (leased, report) = loop {
+            match self.attempt(&follow, operation).await {
+                Ok(attempt) => break attempt,
+                Err(error) => follow.again(error, operation, D::Tcp::now())?,
+            }
+        };
+        Ok(Sent {
+            leased,
+            report,
+            follow,
+            operation,
+            body: None,
+            ended: Ended::Open,
+        })
+    }
+
+    /// Sends the request of `follow` now on a connection of the pool, or on a new one.
+    async fn attempt(&self, follow: &Follow<'_>, operation: &mut Operation) -> Result<(Leased<D>, Report), Error> {
+        let (scheme, request) = (follow.scheme(), follow.request());
         let https = scheme == Scheme::HTTPS;
         if !https && scheme != Scheme::HTTP {
             return Err(misuse("the client sends only http and https requests"));
@@ -504,7 +536,7 @@ impl<D: Dialer> Client<D> {
                         });
                     });
                     let raced = self
-                        .race(https, authority, route.as_ref(), operation)
+                        .race(https, authority, route.as_ref(), follow, operation)
                         .await
                         .map_err(|error| {
                             if route.is_some() && error.kind() == Kind::Deadline {
@@ -528,7 +560,7 @@ impl<D: Dialer> Client<D> {
             }
             // A request that drops before its start gives its place back.
             let placed = DropGuard::new(id, |id| self.with(|inner| inner.give_back(id, None, D::Tcp::now())));
-            let leg = self.start(conn, request, operation).await;
+            let leg = self.start(conn, &request, operation).await;
             let id = DropGuard::dismiss(placed);
             let leg = match leg {
                 Ok(leg) => leg,
@@ -537,13 +569,13 @@ impl<D: Dialer> Client<D> {
                     return Err(error);
                 }
             };
-            return Ok(Sent {
+            let leased = Leased {
                 leg,
                 id,
                 client: self.clone(),
                 advertise,
-                report,
-            });
+            };
+            return Ok((leased, report));
         }
     }
 
@@ -688,6 +720,7 @@ impl<D: Dialer> Client<D> {
         https: bool,
         authority: Authority<'_>,
         route: Option<&proxy::Proxy>,
+        follow: &Follow<'_>,
         operation: &mut Operation,
     ) -> Result<(Id, Conn<D>, Report), Error> {
         let proxy_id = route.map(proxy::Proxy::id);
@@ -699,10 +732,6 @@ impl<D: Dialer> Client<D> {
             .iter()
             .chain(endpoints.iter().flat_map(|(_, addresses)| addresses));
         let first = *each.next().ok_or(NO_ADDRESS)?;
-        // An HTTP/2 or HTTP/3 connection of another name of the same server can serve the request.
-        if let Some(taken) = self.with(|inner| inner.pooled(https, authority, proxy_id, &addresses, D::Tcp::now())) {
-            return Ok(taken);
-        }
         // Only local resolution looks up the origin name on a proxy route. The proxy receives the
         // first address.
         let address = match (route.map(proxy::Proxy::resolution), authority.host()) {
@@ -746,6 +775,17 @@ impl<D: Dialer> Client<D> {
             ])
             .map(|(versions, addresses)| Service { versions, addresses })
             .collect::<Vec<_>>();
+        // The egress policy of the request sees each address that a connection can go to.
+        let destinations: Vec<_> = match (address, route) {
+            (Some(address), _) => vec![SocketAddr::new(address, port(authority))],
+            (None, Some(_)) => Vec::new(),
+            (None, None) => services.iter().flat_map(|service| service.addresses).copied().collect(),
+        };
+        follow.admits(&destinations)?;
+        // An HTTP/2 or HTTP/3 connection of another name of the same server can serve the request.
+        if let Some(taken) = self.with(|inner| inner.pooled(https, authority, proxy_id, &addresses, D::Tcp::now())) {
+            return Ok(taken);
+        }
         let now = D::Tcp::now();
         let (plan, budget, config) = self.with(|inner| {
             let origin = origin(https, authority, proxy_id, &inner.config.partition, &inner.network);
@@ -968,113 +1008,17 @@ enum Leg<D: Dialer> {
     Http3(Http3Sent<D::Udp>),
 }
 
-/// One request of a [`Client`] in flight: the calls of the clients of each version. When it
-/// drops, its connection goes back to the pool: an HTTP/1.1 body that it left unread drains
-/// before the next request, and an HTTP/2 or HTTP/3 stream that did not end resets.
-pub struct Sent<D: Dialer> {
+/// One attempt of a request: its connection, which goes back to the pool when it drops.
+struct Leased<D: Dialer> {
     leg: Leg<D>,
     id: Id,
     client: Client<D>,
     /// The authority of an `https` origin on a direct route: its `alt-svc` field and its HTTP/3
     /// path teach the selector.
     advertise: Option<(Vec<u8>, Permit)>,
-    report: Report,
 }
 
-impl<D: Dialer> core::fmt::Debug for Sent<D> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Sent")
-            .field("report", &self.report)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Runs `$body` with `$client` bound to the client of each version of `$leg`.
-macro_rules! each {
-    ($leg:expr, $client:ident => $body:expr) => {
-        match $leg {
-            Leg::Http1(client) => {
-                let $client = client.as_mut().expect("the request holds its connection");
-                $body
-            }
-            Leg::Http2($client) => $body,
-            Leg::Http3($client) => $body,
-        }
-    };
-}
-
-impl<D: Dialer> Sent<D> {
-    /// The connection that the request took, its version, the candidates tried, and the reason.
-    pub fn report(&self) -> &Report {
-        &self.report
-    }
-
-    /// Queues `data` as the next bytes of the request body, with no copy.
-    pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        each!(&mut self.leg, client => client.write(data).await)
-    }
-
-    /// Ends the request body.
-    pub async fn finish(&mut self) -> Result<(), Error> {
-        each!(&mut self.leg, client => client.finish().await)
-    }
-
-    /// Ends the request body with `trailers`.
-    pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
-        each!(&mut self.leg, client => client.finish_with_trailers(trailers).await)
-    }
-
-    /// Gives the next informational (1xx) head, and `None` after the final head.
-    pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
-        each!(&mut self.leg, client => client.informational().await)
-    }
-
-    /// Gives the response head. Its `alt-svc` field teaches the client the HTTP/3 endpoint of the
-    /// origin. After a 421 answer, the connection serves no other name.
-    pub async fn response(&mut self) -> Result<ResponseHead, Error> {
-        let head = each!(&mut self.leg, client => client.response().await)?;
-        // A 421 answer ends the use of the connection for other names (RFC 9110, section 15.5.20).
-        if head.status().code() == 421 {
-            self.client.with(|inner| inner.pool.alone(self.id));
-        }
-        if let Some((authority, _charge)) = &self.advertise {
-            let values = head.fields().named(b"alt-svc").map(|field| field.value());
-            self.client.with(|inner| {
-                let origin = origin(
-                    true,
-                    Authority(authority),
-                    None,
-                    &inner.config.partition,
-                    &inner.network,
-                );
-                inner.selector.advertise(&origin, values, D::Tcp::now());
-            });
-        }
-        Ok(head)
-    }
-
-    /// Gives the next part of the response body, with no copy, or its end.
-    pub async fn next(&mut self) -> Result<Part, Error> {
-        each!(&mut self.leg, client => client.next().await)
-    }
-
-    /// Copies the next bytes of the response body into `region`, or gives its outcome.
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        each!(&mut self.leg, client => client.read_into(region).await)
-    }
-
-    /// Collects the response body into `region`.
-    pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
-        each!(&mut self.leg, client => client.collect(region).await)
-    }
-
-    /// The bytes of the response body that the request gave so far.
-    pub fn delivered(&mut self) -> u64 {
-        each!(&mut self.leg, client => client.delivered())
-    }
-}
-
-impl<D: Dialer> Drop for Sent<D> {
+impl<D: Dialer> Drop for Leased<D> {
     fn drop(&mut self) {
         let (conn, path) = match &mut self.leg {
             Leg::Http1(client) => (Some(Conn::Http1(client.take())), None),
@@ -1096,5 +1040,198 @@ impl<D: Dialer> Drop for Sent<D> {
             }
             inner.give_back(id, conn, now);
         });
+    }
+}
+
+/// How the request body ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Open,
+    Finished,
+    /// With trailers, which the request does not keep: the body does not go again.
+    Trailers,
+}
+
+/// One request of a [`Client`] in flight, across its redirects and its attempts: the calls of the
+/// clients of each version. When it drops, its connection goes back to the pool: an HTTP/1.1 body
+/// that it left unread drains before the next request, and an HTTP/2 or HTTP/3 stream that did not
+/// end resets.
+pub struct Sent<'a, D: Dialer> {
+    leased: Leased<D>,
+    report: Report,
+    follow: Follow<'a>,
+    operation: &'a mut Operation,
+    /// The regions of a retained body, for the next attempt, until the final response head.
+    body: Option<(Vec<Lease>, Permit)>,
+    ended: Ended,
+}
+
+impl<D: Dialer> core::fmt::Debug for Sent<'_, D> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Sent")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs `$body` with `$client` bound to the client of each version of `$leg`.
+macro_rules! each {
+    ($leg:expr, $client:ident => $body:expr) => {
+        match $leg {
+            Leg::Http1(client) => {
+                let $client = client.as_mut().expect("the request holds its connection");
+                $body
+            }
+            Leg::Http2($client) => $body,
+            Leg::Http3($client) => $body,
+        }
+    };
+}
+
+impl<D: Dialer> Sent<'_, D> {
+    /// The connection that the last attempt took, its version, the candidates tried, and the
+    /// reason.
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// Queues `data` as the next bytes of the request body, with no copy. A
+    /// [`Body::Retained`](crate::client::follow::Body::Retained) body keeps at most 64 regions
+    /// for its next attempt, and refuses one more with [`Kind::Overload`].
+    pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
+        if self.follow.retains() {
+            let budget = self.leased.client.with(|inner| inner.config.budget.clone());
+            let (body, _) = match &mut self.body {
+                Some(body) => body,
+                body => body.insert(storage(RETAINED_MAX, &budget).ok_or(ROOM)?),
+            };
+            if body.len() == RETAINED_MAX {
+                return Err(RETAINED);
+            }
+            body.push(data.clone());
+        }
+        let written = each!(&mut self.leased.leg, client => client.write(data).await);
+        self.recover(written).await
+    }
+
+    /// Ends the request body.
+    pub async fn finish(&mut self) -> Result<(), Error> {
+        self.ended = Ended::Finished;
+        let finished = each!(&mut self.leased.leg, client => client.finish().await);
+        self.recover(finished).await
+    }
+
+    /// Ends the request body with `trailers`. Then the body does not go again.
+    pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
+        self.ended = Ended::Trailers;
+        let finished = each!(&mut self.leased.leg, client => client.finish_with_trailers(trailers).await);
+        self.recover(finished).await
+    }
+
+    /// Gives the next informational (1xx) head, and `None` after the final head.
+    pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
+        loop {
+            let read = each!(&mut self.leased.leg, client => client.informational().await);
+            if let Ok(informational) = read {
+                return Ok(informational);
+            }
+            self.recover(read.map(drop)).await?;
+        }
+    }
+
+    /// Gives the final response head, after the redirects that the rules of the request follow.
+    /// Its `alt-svc` field teaches the client the HTTP/3 endpoint of the origin. After a 421
+    /// answer, the connection serves no other name.
+    pub async fn response(&mut self) -> Result<ResponseHead, Error> {
+        loop {
+            let read = each!(&mut self.leased.leg, client => client.response().await);
+            let head = match read {
+                Ok(head) => head,
+                Err(error) => {
+                    self.recover(Err(error)).await?;
+                    continue;
+                }
+            };
+            self.leased.client.with(|inner| {
+                // A 421 answer ends the use of the connection for other names (RFC 9110,
+                // section 15.5.20).
+                if head.status().code() == 421 {
+                    inner.pool.alone(self.leased.id);
+                }
+                if let Some((authority, _)) = &self.leased.advertise {
+                    let values = head.fields().named(b"alt-svc").map(|field| field.value());
+                    let origin = origin(
+                        true,
+                        Authority(authority),
+                        None,
+                        &inner.config.partition,
+                        &inner.network,
+                    );
+                    inner.selector.advertise(&origin, values, D::Tcp::now());
+                }
+            });
+            match (self.follow).response(head.status(), head.fields(), self.operation, D::Tcp::now())? {
+                Follows::Done => {
+                    self.body = None;
+                    return Ok(head);
+                }
+                Follows::Redirect => {
+                    let sent = self.resend().await;
+                    self.recover(sent).await?;
+                }
+            }
+        }
+    }
+
+    /// Gives `Ok` for a call that succeeded, or after its failure before the response head, sends
+    /// the request again on another connection, as often as the rules of the request allow it.
+    async fn recover(&mut self, mut result: Result<(), Error>) -> Result<(), Error> {
+        while let Err(error) = result {
+            if self.ended == Ended::Trailers && self.follow.sends_body() {
+                return Err(error);
+            }
+            self.follow.again(error, self.operation, D::Tcp::now())?;
+            result = self.resend().await;
+        }
+        Ok(())
+    }
+
+    /// Sends the request of the rules now on a connection of the pool or a new one, with the
+    /// retained body when it goes. The last attempt goes back to the pool.
+    async fn resend(&mut self) -> Result<(), Error> {
+        if self.ended == Ended::Trailers && self.follow.sends_body() {
+            return Err(TRAILERS);
+        }
+        let (leased, report) = self.leased.client.attempt(&self.follow, self.operation).await?;
+        (self.leased, self.report) = (leased, report);
+        if self.follow.sends_body() {
+            for data in self.body.iter().flat_map(|(body, _)| body) {
+                each!(&mut self.leased.leg, client => client.write(data).await)?;
+            }
+            if self.ended == Ended::Finished {
+                each!(&mut self.leased.leg, client => client.finish().await)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the next part of the response body, with no copy, or its end.
+    pub async fn next(&mut self) -> Result<Part, Error> {
+        each!(&mut self.leased.leg, client => client.next().await)
+    }
+
+    /// Copies the next bytes of the response body into `region`, or gives its outcome.
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
+        each!(&mut self.leased.leg, client => client.read_into(region).await)
+    }
+
+    /// Collects the response body into `region`.
+    pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
+        each!(&mut self.leased.leg, client => client.collect(region).await)
+    }
+
+    /// The bytes of the response body that the request gave so far.
+    pub fn delivered(&mut self) -> u64 {
+        each!(&mut self.leased.leg, client => client.delivered())
     }
 }

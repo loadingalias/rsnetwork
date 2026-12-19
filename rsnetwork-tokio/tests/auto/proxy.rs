@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease};
-use rsnetwork::client::follow::{Body, Follow, Next, Replay, Rules};
 use rsnetwork::client::proxy::{AUTHENTICATION_REQUIRED, Basic, Proxy, SETUP_DEADLINE, Transport};
 use rsnetwork::client::select::{Reason, Versions};
 use rsnetwork::client::{Operation, Request};
@@ -18,7 +17,7 @@ use rsnetwork_tokio::Clock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{LONG, PATIENCE, accepted, budget, client, get, on_each_runtime, pools, serve, support};
+use super::{LONG, PATIENCE, accepted, budget, client, follow, get, on_each_runtime, pools, serve, support};
 
 const BASIC: Basic<'_> = Basic::new(b"u", b"pq");
 
@@ -220,29 +219,16 @@ fn a_redirect_from_a_tls_forward_proxy_rechecks_the_route_and_sends_no_proxy_cre
             authority: Authority::new(b"unresolved.invalid").unwrap(),
             ..support::get()
         };
-        let mut follow = Follow::new(
-            Rules::default(),
-            Scheme::HTTP,
-            &request,
-            (Body::Retained, Replay::Safe),
-            &budget(),
-        )
-        .unwrap();
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
-        for (reason, next) in [(Reason::Proxy, Next::Redirect), (Reason::Only, Next::Done)] {
-            let mut sent = client
-                .send(follow.scheme(), &follow.request(), &mut operation)
-                .await
-                .unwrap();
-            assert_eq!(sent.report().reason, reason);
-            let head = sent.response().await.unwrap();
-            assert_eq!(
-                follow
-                    .response(head.status(), head.fields(), &mut operation, Clock.now())
-                    .unwrap(),
-                next
-            );
-        }
+        let mut sent = client
+            .send(follow(Scheme::HTTP, &request), &mut operation)
+            .await
+            .unwrap();
+        assert_eq!(sent.report().reason, Reason::Proxy);
+        // The client follows the redirect, and asks the policy again: the new origin is direct.
+        assert_eq!(sent.response().await.unwrap().status().code(), 200);
+        assert_eq!(sent.report().reason, Reason::Only);
+        drop(sent);
         peer.await.unwrap();
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(accepted(origin).await.accepted, 1);
@@ -279,7 +265,7 @@ fn tunnel_setup_honors_the_original_deadline_and_releases_the_attempt_on_refusal
             };
             let mut operation = Operation::new(Clock.deadline(duration), NonZeroUsize::new(2).unwrap());
             let error = client
-                .send(Scheme::HTTPS, &support::get(), &mut operation)
+                .send(follow(Scheme::HTTPS, &support::get()), &mut operation)
                 .await
                 .unwrap_err();
             assert_eq!(error, status.unwrap_or(SETUP_DEADLINE));
@@ -306,7 +292,10 @@ fn an_application_cannot_send_proxy_authorization_in_tunneled_trailers() {
             ..support::get()
         };
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
-        let mut sent = client.send(Scheme::HTTPS, &request, &mut operation).await.unwrap();
+        let mut sent = client
+            .send(follow(Scheme::HTTPS, &request), &mut operation)
+            .await
+            .unwrap();
         let fields = [Field::new(b"proxy-authorization", b"Basic forbidden").unwrap()];
         assert_eq!(
             sent.finish_with_trailers(&fields).await.unwrap_err().kind(),

@@ -1,0 +1,194 @@
+//! Redirects and new attempts of the automatic client (N526), on the wire of loopback servers.
+
+use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use rsnetwork::body::Collect;
+use rsnetwork::buffer::{Lease, WriteLoan};
+use rsnetwork::client::Request;
+use rsnetwork::client::establish::Operation;
+use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
+use rsnetwork::client::select::Versions;
+use rsnetwork::drive::Kind;
+use rsnetwork::message::Version;
+use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
+use rsnetwork_tokio::Clock;
+use rsnetwork_tokio::server::{Exchange, Server};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use super::{LONG, PATIENCE, budget, client, fetch, follow, on_each_runtime, pools, support};
+
+/// A server over TLS on loopback whose handler records whether each request has `authorization`,
+/// and answers each one with `location`, or with `ok`.
+async fn origin(location: Option<String>, seen: Arc<Mutex<Vec<bool>>>) -> (Server, u16) {
+    let (listener, address) = support::listener().await;
+    let handler = move |mut exchange: Exchange| {
+        let (location, seen) = (location.clone(), Arc::clone(&seen));
+        async move {
+            seen.lock()
+                .unwrap()
+                .push(exchange.head().fields().get(b"authorization").is_some());
+            let field = location
+                .as_ref()
+                .map(|to| Field::new(b"location", to.as_bytes()).unwrap());
+            let status = Status::new(if field.is_some() { 302 } else { 200 }).unwrap();
+            let response = rsnetwork::server::Response {
+                status,
+                fields: field.as_slice(),
+                length: Some(2),
+            };
+            exchange.respond(&response).await?;
+            exchange.write(&Lease::from(&b"ok"[..])).await?;
+            exchange.finish().await
+        }
+    };
+    let make = || Ok(support::core_server(support::Transport::Tls));
+    let server = Server::serve(listener, NonZeroUsize::new(4).unwrap(), pools(), make, handler);
+    (server, address.port())
+}
+
+#[test]
+fn a_redirect_to_another_origin_drops_authorization_on_the_wire() {
+    on_each_runtime(|| async {
+        let (to, from) = (Arc::default(), Arc::default());
+        let (target, port) = origin(None, Arc::clone(&to)).await;
+        let (source, start) = origin(Some(format!("https://server.test:{port}/to")), Arc::clone(&from)).await;
+        let client = client(Versions::ALL, false, LONG, PATIENCE);
+        let (authority, fields) = (
+            format!("server.test:{start}"),
+            [Field::new(b"authorization", b"Bearer secret").unwrap()],
+        );
+        let request = Request {
+            authority: Authority::new(authority.as_bytes()).unwrap(),
+            fields: &fields,
+            ..support::get()
+        };
+        let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
+        let mut sent = client
+            .send(follow(Scheme::HTTPS, &request), &mut operation)
+            .await
+            .unwrap();
+        assert_eq!(sent.response().await.unwrap().status().code(), 200);
+        let mut region = WriteLoan::new(Vec::with_capacity(16));
+        assert!(matches!(
+            sent.collect(&mut region).await.unwrap(),
+            Collect::Complete(None)
+        ));
+        assert_eq!(region.filled(), b"ok");
+        drop(sent);
+        assert_eq!(
+            (from.lock().unwrap().clone(), to.lock().unwrap().clone()),
+            (vec![true], vec![false])
+        );
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        for server in [source, target] {
+            server.close(Clock.deadline(PATIENCE)).await;
+        }
+    });
+}
+
+#[test]
+fn a_request_whose_stream_the_server_refused_goes_again_on_its_own() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let client = client(Versions::TCP, false, LONG, PATIENCE);
+        let serving = tokio::spawn(async move {
+            let mut first = support::h2_server(support::Transport::Tls, &listener).await;
+            let mut held = first.request().await.unwrap().unwrap();
+            assert_eq!(held.head().target().as_bytes(), b"/a");
+            // The second request arrives meanwhile. The shutdown refuses its stream.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            first.shutdown(Clock.deadline(PATIENCE)).unwrap();
+            held.respond(&support::ok(Some(2))).await.unwrap();
+            held.write(&Lease::from(&b"ok"[..])).await.unwrap();
+            held.finish().await.unwrap();
+            assert!(
+                first.request().await.unwrap().is_none(),
+                "the application saw the refused request"
+            );
+            let mut second = support::h2_server(support::Transport::Tls, &listener).await;
+            let mut again = second.request().await.unwrap().unwrap();
+            assert_eq!(again.head().target().as_bytes(), b"/b");
+            again.respond(&support::ok(Some(2))).await.unwrap();
+            again.write(&Lease::from(&b"ok"[..])).await.unwrap();
+            again.finish().await.unwrap();
+            drop(again);
+            first.close().await.unwrap();
+            second.close().await.unwrap();
+        });
+        let authority = format!("server.test:{}", address.port());
+        let first = tokio::spawn({
+            let (client, authority) = (client.clone(), authority.clone());
+            async move { fetch(&client, &authority, b"/a").await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (version, ..) = fetch(&client, &authority, b"/b").await.unwrap();
+        assert_eq!(version, Version::Http2);
+        first.await.unwrap().unwrap();
+        tokio::time::timeout(PATIENCE, serving).await.unwrap().unwrap();
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+    });
+}
+
+#[test]
+fn a_post_after_the_server_closed_gives_uncertain_and_goes_again_only_with_the_mark() {
+    on_each_runtime(|| async {
+        for (replay, attempts) in [(Replay::Never, 1), (Replay::Safe, 2)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(AtomicUsize::new(0));
+            // The first connection closes after the whole request. The next one answers.
+            let peer = tokio::spawn({
+                let seen = Arc::clone(&seen);
+                async move {
+                    while let Ok((mut socket, _)) = listener.accept().await {
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"order") {
+                            let mut bytes = [0; 512];
+                            let read = socket.read(&mut bytes).await.unwrap();
+                            assert_ne!(read, 0, "the request ended early");
+                            request.extend_from_slice(&bytes[..read]);
+                        }
+                        if seen.fetch_add(1, Ordering::Relaxed) > 0 {
+                            socket
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            });
+            let client = client(Versions::TCP, false, LONG, PATIENCE);
+            let authority = format!("server.test:{port}");
+            let request = Request {
+                method: Method::POST,
+                target: Target::new(b"/").unwrap(),
+                authority: Authority::new(authority.as_bytes()).unwrap(),
+                fields: &[],
+                length: Some(5),
+            };
+            let follow = Follow::new(
+                Rules::default(),
+                Scheme::HTTP,
+                &request,
+                (Body::Retained, replay),
+                &budget(),
+            );
+            let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
+            let mut sent = client.send(follow.unwrap(), &mut operation).await.unwrap();
+            sent.write(&Lease::from(&b"order"[..])).await.unwrap();
+            sent.finish().await.unwrap();
+            let head = sent.response().await.map(|head| head.status().code());
+            match replay {
+                Replay::Never => assert_eq!(head.map_err(|error| error.kind()), Err(Kind::Uncertain)),
+                Replay::Safe => assert_eq!(head, Ok(200)),
+            }
+            drop(sent);
+            assert_eq!(seen.load(Ordering::Relaxed), attempts, "{replay:?}");
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            peer.abort();
+        }
+    });
+}

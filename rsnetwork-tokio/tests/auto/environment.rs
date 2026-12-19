@@ -12,7 +12,8 @@ use rsnetwork::value::{Authority, Scheme};
 use rsnetwork_tokio::Clock;
 
 use super::{
-    LONG, PATIENCE, SERVER, accepted, budget, client, endpoint, get, on_each_runtime, serve, serve_plain, support,
+    LONG, PATIENCE, SERVER, accepted, budget, client, endpoint, follow, get, on_each_runtime, serve, serve_plain,
+    support,
 };
 
 /// Sets each proxy variable that curl reads, and `HTTP_PROXY`, for this test process.
@@ -93,7 +94,10 @@ fn independent_proxies_carry_each_origin_with_no_credentials_or_http3_at_the_ori
                 ..support::get()
             };
             let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
-            let mut sent = client.send(Scheme::HTTP, &request, &mut operation).await.unwrap();
+            let mut sent = client
+                .send(follow(Scheme::HTTP, &request), &mut operation)
+                .await
+                .unwrap();
             assert_eq!(
                 (sent.report().version, sent.report().reason),
                 (Version::Http11, Reason::Proxy)
