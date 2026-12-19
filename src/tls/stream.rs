@@ -71,11 +71,12 @@ pub struct Stream {
 }
 
 impl crate::client::proxy::Proxy {
-    /// Opens a TLS byte stream through CONNECT. The host connects to [`Self::endpoint`].
-    /// Use the operation deadline from before the proxy lookup. The origin uses `config`.
+    /// Opens a TLS byte stream through CONNECT or SOCKS5. The host connects to
+    /// [`Self::endpoint`]. Use the operation deadline from before the proxy lookup. The origin
+    /// uses `config`. Give `address` only to a SOCKS5 proxy with local resolution of a name.
     pub fn stream(
         &self,
-        authority: crate::value::Authority<'_>,
+        (authority, address): (crate::value::Authority<'_>, Option<core::net::IpAddr>),
         config: &ClientConfig,
         (http, limits): (crate::client::Limits, StreamLimits),
         deadline: Deadline,
@@ -83,7 +84,7 @@ impl crate::client::proxy::Proxy {
     ) -> Result<Stream, Error> {
         let name = crate::client::proxy::server_name(authority)?;
         let mut stream = Stream::connect(config, &name, limits, deadline.instant().domain(), budget)?;
-        stream.connection.tunnel(self, authority, http, budget)?;
+        stream.connection.tunnel(self, (authority, address), http, budget)?;
         stream.handshake = Some(deadline);
         Ok(stream)
     }

@@ -137,7 +137,7 @@ fn a_tls_stream_through_a_tls_proxy_closes_both_layers_after_the_reply() {
         let name = format!("server.test:{}", address.port());
         let core = proxy
             .stream(
-                Authority::new(name.as_bytes()).unwrap(),
+                (Authority::new(name.as_bytes()).unwrap(), None),
                 &support::client_config(),
                 (support::CLIENT, STREAM),
                 Clock.deadline(PATIENCE),

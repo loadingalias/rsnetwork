@@ -613,7 +613,7 @@ impl Selector {
     /// preferred first. `dial` gives the most addresses of one transport, and the delay of a
     /// candidate with no learned handshake time. `memory` pays for the candidates.
     ///
-    /// - A proxy route permits TCP only. An HTTP forward proxy uses HTTP/1.1 for `http`.
+    /// - A proxy route permits TCP only. An HTTP or SOCKS5 proxy carries `http` with HTTP/1.1.
     /// - A QUIC candidate needs a direct `https` route, HTTP/3 in the policy, and a service
     ///   that offers HTTP/3. An HTTP/3 requirement makes each direct `https` service a QUIC candidate.
     /// - When QUIC failed on the network of the origin a short time before, and the policy

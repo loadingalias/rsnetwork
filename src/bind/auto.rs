@@ -38,6 +38,7 @@ const ENDED: Error = Error::new(Kind::Misuse, "the client is closed");
 const ROOM: Error = Error::new(Kind::Overload, "the budget refused the state of the client");
 const WAITERS: Error = Error::new(Kind::Overload, "too many requests wait for a connection");
 const EXPIRED: Error = Error::new(Kind::Deadline, "the deadline came before a connection was ready");
+const NO_ADDRESS: Error = Error::new(Kind::Unsupported, "the name has no address");
 const NO_QUIC: Error = Error::new(Kind::Unsupported, "the client has no QUIC endpoint");
 
 /// The effects of a binding that the automatic client needs, beside the transport of its TCP
@@ -561,11 +562,18 @@ impl<D: Dialer> Client<D> {
     ) -> Result<(Id, Conn<D>, Report), Error> {
         let proxy_id = route.map(proxy::Proxy::id);
         let endpoint = route.map_or(authority, proxy::Proxy::endpoint);
-        let port = endpoint.port().unwrap_or(if https { 443 } else { 80 });
-        let addresses = self.lookup(endpoint.host(), port, operation).await?;
-        let first = *addresses
-            .first()
-            .ok_or(Error::new(Kind::Unsupported, "the name has no address"))?;
+        let port = |authority: Authority<'_>| authority.port().unwrap_or(if https { 443 } else { 80 });
+        let addresses = self.lookup(endpoint.host(), port(endpoint), operation).await?;
+        let first = *addresses.first().ok_or(NO_ADDRESS)?;
+        // Only local resolution looks up the origin name on a proxy route. The proxy receives the
+        // first address.
+        let address = match (route.map(proxy::Proxy::resolution), authority.host()) {
+            (Some(proxy::Resolution::Local), host @ Host::Name(_)) => {
+                let origin = self.lookup(host, port(authority), operation).await?;
+                Some(origin.first().ok_or(NO_ADDRESS)?.ip())
+            }
+            _ => None,
+        };
         let network = self
             .dialer
             .network(first)
@@ -631,7 +639,7 @@ impl<D: Dialer> Client<D> {
                 let core = if let Some(proxy) = route {
                     let scheme = if https { Scheme::HTTPS } else { Scheme::HTTP };
                     proxy.http(
-                        (scheme, authority),
+                        (scheme, authority, address),
                         &config.tls,
                         config.policy.versions,
                         limits,

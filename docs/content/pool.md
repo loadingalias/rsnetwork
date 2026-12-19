@@ -71,9 +71,9 @@ One pool belongs to one origin TLS configuration.
 For existing direct clients, add `proxy: None` to each `Key` and `select::Origin` literal.
 With the [selector](selection.md#the-origin-and-the-policy), call `origin.key(version)` to keep the route when you insert a connection.
 
-For an [HTTP proxy](proxies.md), use `Some(proxy.id())`. Each clone keeps this ID.
+For a [proxy route](proxies.md), use `Some(proxy.id())`. Each clone keeps this ID.
 If you supply your own proxy implementation, call `rsnetwork::client::proxy::Id::new()?` once per configuration.
-Make a new ID if the proxy, its credentials or its trust rules change.
+Make a new ID if the proxy, its credentials, its trust rules or its resolution change.
 The pool stores only the ID. Never put credentials in the partition.
 `Id::new` returns `Kind::Overload` if the process runs out of IDs.
 

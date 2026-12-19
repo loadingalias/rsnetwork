@@ -10,7 +10,8 @@ use rstypes::capacity::Budget;
 use rstypes::time::{Deadline, Instant};
 
 use crate::drive::{
-    Accepted, AckError, ActionId, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received, misuse,
+    Accepted, AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received,
+    misuse,
 };
 use crate::host::{Connection, Engine, Io, Wait};
 #[cfg(feature = "tls")]
@@ -85,6 +86,15 @@ impl<E: Engine> Link<E> {
 
     pub(crate) fn wait(&self) -> Wait {
         each!(self, connection => connection.wait())
+    }
+
+    /// Runs an exchange before the engine on the queues of the transport, as
+    /// [`Connection::open`] does.
+    pub(crate) fn open(
+        &mut self,
+        exchange: impl FnOnce(&mut Inbound, &mut Outbound) -> Result<Option<Blocked>, Error>,
+    ) -> Result<bool, Error> {
+        each!(self, connection => connection.open(exchange))
     }
 
     // `Received` holds pointers, so it is above the threshold of the lint only on 64-bit targets.

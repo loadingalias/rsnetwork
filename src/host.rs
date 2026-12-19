@@ -174,17 +174,7 @@ pub trait Engine: sealed::Sealed {
         endpoint: Endpoint,
         capacity: u64,
     ) -> Result<(), Backing> {
-        if inbound.free() == 0 {
-            return Err(region);
-        }
-        let received = Received {
-            region: Lease::from(region),
-            endpoint,
-            capacity,
-        };
-        let pushed = inbound.push(received);
-        assert!(pushed.is_ok(), "a queue with a free place takes each region");
-        Ok(())
+        queue(inbound, region, endpoint, capacity)
     }
 
     /// Seals the output that waits for the transport into a slot of `pool`, the pool of the host,
@@ -202,6 +192,22 @@ pub trait Engine: sealed::Sealed {
     fn unqueued_bytes(&self) -> u64 {
         0
     }
+}
+
+/// Freezes a received region of the host and queues it in `inbound`, with no copy. Gives it back
+/// when the queue is full.
+pub(crate) fn queue(inbound: &mut Inbound, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
+    if inbound.free() == 0 {
+        return Err(region);
+    }
+    let received = Received {
+        region: Lease::from(region),
+        endpoint,
+        capacity,
+    };
+    let pushed = inbound.push(received);
+    assert!(pushed.is_ok(), "a queue with a free place takes each region");
+    Ok(())
 }
 
 /// The engines and the connections of this crate are the only ones: a binding drives them, and
@@ -460,6 +466,24 @@ impl<E: Engine> Connection<E> {
     /// The engine, for a look at its state.
     pub(crate) fn engine(&self) -> &E {
         &self.engine
+    }
+
+    /// Runs an exchange that comes before the engine, such as a SOCKS5 handshake, on the queues.
+    /// Gives whether it completed. Its wait is the wait of the connection.
+    pub(crate) fn open(
+        &mut self,
+        exchange: impl FnOnce(&mut Inbound, &mut Outbound) -> Result<Option<Blocked>, Error>,
+    ) -> Result<bool, Error> {
+        let step = exchange(&mut self.inbound, &mut self.outbound);
+        self.wait = match step {
+            Ok(None) => Wait::Now,
+            Ok(Some(blocked)) => Wait::Until {
+                blocked,
+                deadline: None,
+            },
+            Err(error) => Wait::Ended(Err(error)),
+        };
+        step.map(|blocked| blocked.is_none())
     }
 
     /// The connection with the engine that `map` makes of its engine, and the same queues and

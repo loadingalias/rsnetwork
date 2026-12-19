@@ -36,7 +36,7 @@ fn plain() -> Proxy {
 fn tunnel(proxy: &Proxy, name: &[u8]) -> client::Http {
     proxy
         .http(
-            (Scheme::HTTPS, Authority::new(name).unwrap()),
+            (Scheme::HTTPS, Authority::new(name).unwrap(), None),
             &client_config(&budget()),
             Versions::ALL,
             (CLIENT, TLS),
@@ -71,12 +71,13 @@ fn forwarding_requires_explicit_plaintext_basic_and_keeps_the_origin_and_query()
         Kind::Misuse
     );
     let proxy = plain();
-    let mut client = proxy.forward(CLIENT, clock(), &budget()).unwrap();
+    let authority = Authority::new(b"example.test:81").unwrap();
     let deadline = Deadline::at(at(100));
+    let mut client = proxy.http1((authority, None), CLIENT, deadline, &budget()).unwrap();
     let request = Request {
         method: Method::GET,
         target: Target::new(b"/a%20b?x=1").unwrap(),
-        authority: Authority::new(b"example.test:81").unwrap(),
+        authority,
         fields: &[],
         length: Some(0),
     };
@@ -106,15 +107,16 @@ fn a_forward_proxy_gets_an_empty_path_only_for_server_wide_options() {
         &budget(),
     )
     .unwrap();
-    let mut client = proxy.forward(CLIENT, clock(), &budget()).unwrap();
+    let authority = Authority::new(b"example.test").unwrap();
+    let deadline = Deadline::at(at(100));
+    let mut client = proxy.http1((authority, None), CLIENT, deadline, &budget()).unwrap();
     let request = Request {
         method: Method::OPTIONS,
         target: Target::new(b"*").unwrap(),
-        authority: Authority::new(b"example.test").unwrap(),
+        authority,
         fields: &[],
         length: Some(0),
     };
-    let deadline = Deadline::at(at(100));
     let bad = Request {
         method: Method::GET,
         ..request
@@ -228,7 +230,7 @@ fn a_tls_stream_counts_only_complete_records_that_cross_both_tls_layers() {
     .unwrap();
     let mut client = proxy
         .stream(
-            Authority::new(b"server.test").unwrap(),
+            (Authority::new(b"server.test").unwrap(), None),
             &config,
             (CLIENT, STREAM),
             Deadline::at(at(500)),

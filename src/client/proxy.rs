@@ -1,6 +1,9 @@
 //! Proxy routes for HTTP and TLS clients. A direct route has no proxy identity.
 
+pub mod socks;
+
 use core::mem::DropGuard;
+use core::net::IpAddr;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,11 +12,12 @@ use rscodec::base64::Profile;
 use rscrypto::ct::zeroize;
 use rstypes::buffer::{Backing, BufferMut as _};
 use rstypes::capacity::{Budget, Permit};
-use rstypes::time::ClockDomain;
+use rstypes::time::{Deadline, Instant};
 
 use super::{Http1, Limits, Request};
 use crate::drive::{Error, Kind, Outbound, misuse, storage};
 use crate::h1::{self, Framing};
+use crate::link::Link;
 use crate::value::{Authority, Field, Method, Scheme, Target};
 
 /// The proxy needs different credentials (HTTP 407). Do not retry with the same credentials.
@@ -58,41 +62,94 @@ fn origin_path<'a>(method: Method<'_>, target: Target<'a>) -> Result<&'a [u8], E
     }
 }
 
-/// A caller can use the selected HTTP client without a pool. Bind it to the CONNECT destination.
+/// A caller can use the selected HTTP client without a pool. Bind it to the tunnel destination.
 #[derive(Debug)]
 pub(super) enum Route {
     Direct,
     Forward(Proxy),
-    #[cfg(feature = "tls")]
     Tunnel(Destination),
+    /// The SOCKS5 handshake of a plaintext connection, before its tunnel opens.
+    Socks(Box<Opening>),
 }
 
-#[cfg(feature = "tls")]
-pub(crate) struct Destination {
-    bytes: Vec<u8>,
+#[derive(Debug)]
+pub(super) struct Opening {
+    handshake: socks::Handshake,
+    destination: Destination,
+    deadline: Deadline,
     _charge: Permit,
 }
 
-#[cfg(feature = "tls")]
+impl Route {
+    pub(super) fn destination(&self) -> Option<&Destination> {
+        match self {
+            Self::Tunnel(destination) => Some(destination),
+            Self::Socks(opening) => Some(&opening.destination),
+            Self::Direct | Self::Forward(_) => None,
+        }
+    }
+
+    /// The operation deadline, while the SOCKS5 handshake runs.
+    pub(super) fn setup(&self) -> Option<Deadline> {
+        match self {
+            Self::Socks(opening) => Some(opening.deadline),
+            _ => None,
+        }
+    }
+
+    /// Runs the SOCKS5 handshake of a plaintext route. Gives whether requests can go.
+    pub(super) fn open(&mut self, link: &mut Link<h1::Client>, now: Instant) -> Result<bool, Error> {
+        let Self::Socks(opening) = self else {
+            return Ok(true);
+        };
+        if opening.deadline.is_reached(now) != Ok(false) {
+            return Err(SETUP_DEADLINE);
+        }
+        if !link.open(|inbound, outbound| opening.handshake.drive(inbound, outbound))? {
+            return Ok(false);
+        }
+        if let Self::Socks(opening) = core::mem::replace(self, Self::Direct) {
+            *self = Self::Tunnel(opening.destination);
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) struct Destination {
+    bytes: Vec<u8>,
+    scheme: Scheme<'static>,
+    _charge: Permit,
+}
+
 impl core::fmt::Debug for Destination {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.authority().fmt(f)
     }
 }
 
-#[cfg(feature = "tls")]
 impl Destination {
-    pub(crate) fn new(authority: Authority<'_>, limit: usize, budget: &Budget) -> Result<Self, Error> {
+    /// The authority with an explicit port: the default port of `scheme` if it has none.
+    pub(crate) fn new(
+        scheme: Scheme<'static>,
+        authority: Authority<'_>,
+        limit: usize,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        let default: &[u8] = if scheme == Scheme::HTTP { b":80" } else { b":443" };
         let (host, port) = match authority.port() {
-            Some(0) => return Err(misuse("CONNECT needs a nonzero port")),
+            Some(0) => return Err(misuse("a tunnel needs a nonzero port")),
             Some(_) => (authority.as_bytes(), &[][..]),
-            None => (authority.as_bytes().trim_suffix(b":"), &b":443"[..]),
+            None => (authority.as_bytes().trim_suffix(b":"), default),
         };
         let len = host.len().checked_add(port.len()).filter(|n| *n <= limit).ok_or(ROOM)?;
         let (mut bytes, charge) = storage(len, budget).ok_or(ROOM)?;
         bytes.extend_from_slice(host);
         bytes.extend_from_slice(port);
-        Ok(Self { bytes, _charge: charge })
+        Ok(Self {
+            bytes,
+            scheme,
+            _charge: charge,
+        })
     }
 
     pub(crate) fn authority(&self) -> Authority<'_> {
@@ -100,13 +157,13 @@ impl Destination {
     }
 
     pub(super) fn check(&self, request: &Request<'_>) -> Result<(), Error> {
-        let key = |authority| super::pool::origin_bytes(Scheme::HTTPS, authority, b"", None).map(|(bytes, _)| bytes);
+        let key = |authority| super::pool::origin_bytes(self.scheme, authority, b"", None).map(|(bytes, _)| bytes);
         origin_path(request.method, request.target)?;
         if !key(request.authority)
             .zip(key(self.authority()))
             .is_some_and(|(a, b)| a.eq(b))
         {
-            return Err(misuse("a CONNECT tunnel serves only its original authority"));
+            return Err(misuse("a tunnel serves only its original authority"));
         }
         Ok(())
     }
@@ -164,21 +221,37 @@ impl<'a> Basic<'a> {
     }
 }
 
+/// Where the origin name is resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// The host resolves the origin name, and the proxy receives an address.
+    Local,
+    /// The proxy resolves the origin name. The host resolves only the proxy name.
+    Proxy,
+}
+
 /// The route for an origin. A policy returns `None` for a direct connection.
 /// Keep a proxy and return its clone for each request that can share its connections.
 pub type Policy = dyn Fn(Scheme<'_>, Authority<'_>) -> Result<Option<Proxy>, Error> + Send + Sync;
 
-/// One HTTP proxy configuration. Clones share the identity and the credentials.
+/// One HTTP or SOCKS5 proxy configuration. Clones share the identity and the credentials.
 #[derive(Clone)]
 pub struct Proxy(Arc<Config>);
 
 struct Config {
     id: Id,
     endpoint: Vec<u8>,
-    #[cfg(feature = "tls")]
-    tls: Option<crate::tls::ClientConfig>,
+    protocol: Protocol,
     credentials: Option<Credentials>,
     _charge: Permit,
+}
+
+enum Protocol {
+    Http {
+        #[cfg(feature = "tls")]
+        tls: Option<crate::tls::ClientConfig>,
+    },
+    Socks5(Resolution),
 }
 
 struct Credentials {
@@ -200,40 +273,77 @@ impl core::fmt::Debug for Proxy {
 }
 
 impl Proxy {
-    /// Makes a route to `endpoint`, including its port. Refuses invalid credentials and
-    /// plaintext Basic without explicit permission. A refusal contains no credential.
+    /// Makes an HTTP proxy route to `endpoint`, including its port. Refuses invalid credentials
+    /// and plaintext Basic without explicit permission. A refusal contains no credential.
     pub fn new(
         endpoint: Authority<'_>,
         transport: Transport,
         basic: Option<Basic<'_>>,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        if endpoint.port().is_none_or(|port| port == 0) {
-            return Err(misuse("an HTTP proxy needs an explicit nonzero port"));
+        let credentials = match basic {
+            Some(Basic {
+                user,
+                password,
+                plaintext,
+            }) => {
+                if !plaintext && matches!(transport, Transport::Plain) {
+                    return Err(misuse("Basic authentication requires TLS to the proxy"));
+                }
+                if user.contains(&b':') || user.iter().chain(password).any(u8::is_ascii_control) {
+                    return Err(misuse("the Basic proxy credentials contain a forbidden byte"));
+                }
+                Some((user, password))
+            }
+            None => None,
+        };
+        let protocol = Protocol::Http {
+            #[cfg(feature = "tls")]
+            tls: match transport {
+                Transport::Plain => None,
+                Transport::Tls(config) => Some(config),
+            },
+        };
+        Self::make(endpoint, protocol, credentials, budget)
+    }
+
+    /// Makes a SOCKS5 route to `endpoint`, including its port. `resolution` selects where the
+    /// origin name is resolved. Refuses a login part that is empty or longer than 255 bytes.
+    pub fn socks5(
+        endpoint: Authority<'_>,
+        resolution: Resolution,
+        login: Option<socks::Login<'_>>,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        if let Some(login) = &login {
+            login.check()?;
         }
-        let credentials = if let Some(Basic {
-            user,
-            password,
-            plaintext,
-        }) = basic
-        {
-            if !plaintext && matches!(transport, Transport::Plain) {
-                return Err(misuse("Basic authentication requires TLS to the proxy"));
+        let credentials = login.map(|login| (login.user, login.password));
+        Self::make(endpoint, Protocol::Socks5(resolution), credentials, budget)
+    }
+
+    fn make(
+        endpoint: Authority<'_>,
+        protocol: Protocol,
+        credentials: Option<(&[u8], &[u8])>,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        if endpoint.port().is_none_or(|port| port == 0) {
+            return Err(misuse("a proxy needs an explicit nonzero port"));
+        }
+        let credentials = match credentials {
+            Some((user, password)) => {
+                let (mut bytes, charge) =
+                    storage(user.len().checked_add(password.len()).ok_or(ROOM)?, budget).ok_or(ROOM)?;
+                bytes.extend_from_slice(user);
+                bytes.extend_from_slice(password);
+                Some(Credentials {
+                    bytes,
+                    user_len: user.len(),
+                    _charge: charge,
+                })
             }
-            if user.contains(&b':') || user.iter().chain(password).any(u8::is_ascii_control) {
-                return Err(misuse("the Basic proxy credentials contain a forbidden byte"));
-            }
-            let (mut bytes, charge) =
-                storage(user.len().checked_add(password.len()).ok_or(ROOM)?, budget).ok_or(ROOM)?;
-            bytes.extend_from_slice(user);
-            bytes.extend_from_slice(password);
-            Some(Credentials {
-                bytes,
-                user_len: user.len(),
-                _charge: charge,
-            })
-        } else {
-            None
+            None => None,
         };
         let bytes = endpoint.as_bytes();
         let size = core::alloc::Layout::new::<Config>()
@@ -248,11 +358,7 @@ impl Proxy {
         Arc::try_new(Config {
             id: Id::new()?,
             endpoint,
-            #[cfg(feature = "tls")]
-            tls: match transport {
-                Transport::Plain => None,
-                Transport::Tls(config) => Some(config),
-            },
+            protocol,
             credentials,
             _charge: charge,
         })
@@ -260,7 +366,7 @@ impl Proxy {
         .map_err(|_| ROOM)
     }
 
-    /// The endpoint to resolve and connect to. The proxy resolves the origin.
+    /// The endpoint to resolve and connect to.
     pub fn endpoint(&self) -> Authority<'_> {
         Authority(&self.0.endpoint)
     }
@@ -270,20 +376,73 @@ impl Proxy {
         self.0.id
     }
 
-    #[cfg(feature = "tls")]
-    pub(crate) fn tls(&self) -> Option<&crate::tls::ClientConfig> {
-        self.0.tls.as_ref()
+    /// Where the origin name is resolved. An HTTP proxy always resolves it.
+    pub fn resolution(&self) -> Resolution {
+        match self.0.protocol {
+            Protocol::Http { .. } => Resolution::Proxy,
+            Protocol::Socks5(resolution) => resolution,
+        }
     }
 
-    /// Makes an HTTP/1.1 client for an `http` origin over a plaintext proxy connection.
-    /// Give the client only requests for that origin, with origin-form targets.
-    pub fn forward(&self, limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Http1, Error> {
+    #[cfg(feature = "tls")]
+    pub(crate) fn tls(&self) -> Option<&crate::tls::ClientConfig> {
+        match &self.0.protocol {
+            Protocol::Http { tls } => tls.as_ref(),
+            Protocol::Socks5(_) => None,
+        }
+    }
+
+    /// The resolution of a SOCKS5 proxy, or `None` for an HTTP proxy, which takes no address.
+    pub(crate) fn socks(&self, address: Option<IpAddr>) -> Result<Option<Resolution>, Error> {
+        match self.0.protocol {
+            Protocol::Socks5(resolution) => Ok(Some(resolution)),
+            Protocol::Http { .. } if address.is_some() => {
+                Err(misuse("an HTTP proxy resolves the origin: give no origin address"))
+            }
+            Protocol::Http { .. } => Ok(None),
+        }
+    }
+
+    fn credentials(&self) -> Option<(&[u8], &[u8])> {
+        let credentials = self.0.credentials.as_ref()?;
+        Some(credentials.bytes.split_at(credentials.user_len))
+    }
+
+    /// Makes an HTTP/1.1 client for the `http` origin `authority` over a plaintext connection to
+    /// this proxy. An HTTP proxy receives each request with its absolute target. A SOCKS5 proxy
+    /// opens a tunnel that serves only `authority`. Give `address`, the first origin address of
+    /// the host's lookup, only to a SOCKS5 proxy with [`Resolution::Local`] for a name.
+    ///
+    /// Use the operation deadline from before the proxy lookup: it bounds the SOCKS5 handshake.
+    /// Send with origin-form targets.
+    pub fn http1(
+        &self,
+        (authority, address): (Authority<'_>, Option<IpAddr>),
+        limits: Limits,
+        deadline: Deadline,
+        budget: &Budget,
+    ) -> Result<Http1, Error> {
         #[cfg(feature = "tls")]
         if self.tls().is_some() {
             return Err(misuse("use Proxy::http for a TLS proxy"));
         }
-        let mut client = Http1::plain(limits, clock, budget)?;
-        client.route = Route::Forward(self.clone());
+        let mut client = Http1::plain(limits, deadline.instant().domain(), budget)?;
+        client.route = match self.socks(address)? {
+            None => Route::Forward(self.clone()),
+            Some(resolution) => {
+                let destination = Destination::new(Scheme::HTTP, authority, limits.head.head_bytes, budget)?;
+                let (_, outbound) = client.link.engine();
+                let handshake = socks::Handshake::new(self, resolution, &destination, address, outbound, budget)?;
+                let charge = budget.reserve(size_of::<Opening>() as u64).map_err(|_| ROOM)?;
+                let opening = Opening {
+                    handshake,
+                    destination,
+                    deadline,
+                    _charge: charge,
+                };
+                Route::Socks(Box::try_new(opening).map_err(|_| ROOM)?)
+            }
+        };
         Ok(client)
     }
 

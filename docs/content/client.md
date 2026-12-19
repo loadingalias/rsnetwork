@@ -19,7 +19,7 @@ you drive the queues yourself.
 
 To include DNS and TCP connection time, create one `client::Operation` before lookup and pass it to `send`. [Connect within one deadline](establishment.md)
 To keep a connection for the next request, give it to a `client::pool::Pool`. [Reuse connections with a pool](pool.md)
-To forward HTTP requests or open a CONNECT tunnel, [configure an HTTP proxy](proxies.md).
+To send requests through an HTTP or SOCKS5 proxy, [configure a proxy](proxies.md).
 To let the origin and the network decide between HTTP/1.1, HTTP/2, and HTTP/3, use a `client::select::Selector`. [Select the connection for a request](selection.md)
 To follow redirects and send a failed request again, use a `client::follow::Follow`. [Follow redirects and send a request again](redirects.md)
 

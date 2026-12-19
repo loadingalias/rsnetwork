@@ -29,6 +29,8 @@ use rsnetwork::value::{Authority, Method, Status, Target};
 mod fixtures;
 #[path = "client_alpn/proxy.rs"]
 mod proxy;
+#[path = "client_alpn/socks.rs"]
+mod socks;
 use fixtures::{At, at, budget, certificate, clock, own_regions};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");

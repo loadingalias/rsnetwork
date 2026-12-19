@@ -1,5 +1,6 @@
 //! One client connection over TLS whose version the server selects with ALPN.
 
+use core::net::IpAddr;
 use core::num::NonZeroU32;
 
 use rstypes::buffer::{Backing, Pool};
@@ -109,12 +110,15 @@ impl Proxy {
     /// Makes a connection to this proxy for one origin. Use the operation deadline from before
     /// the proxy lookup. Drive [`Http::version`] before sending a request.
     ///
-    /// For `http`, the proxy receives the absolute request target. For `https`, the proxy
-    /// receives CONNECT and the origin negotiates TLS under `config` inside the tunnel.
-    /// The tunnel accepts only requests for its origin. Use an origin-form target or OPTIONS *.
+    /// For `http`, an HTTP proxy receives the absolute request target, and a SOCKS5 proxy opens
+    /// a tunnel. For `https`, the proxy opens a tunnel with CONNECT or SOCKS5, and the origin
+    /// negotiates TLS under `config` inside it. A tunnel accepts only requests for its origin.
+    /// Use an origin-form target or OPTIONS *. Give `address`, the first origin address of the
+    /// host's lookup, only to a SOCKS5 proxy with [`Resolution::Local`](proxy::Resolution) for a
+    /// name.
     pub fn http(
         &self,
-        (scheme, authority): (Scheme<'_>, Authority<'_>),
+        (scheme, authority, address): (Scheme<'_>, Authority<'_>, Option<IpAddr>),
         config: &ClientConfig,
         versions: Versions,
         limits: (Limits, tls::Limits),
@@ -122,15 +126,17 @@ impl Proxy {
         budget: &Budget,
     ) -> Result<Http, Error> {
         let clock = deadline.instant().domain();
-        let forward = scheme == Scheme::HTTP;
-        let mut handshake = if forward {
+        let mut handshake = if scheme == Scheme::HTTP {
             if !versions.has(Version::Http11) {
-                return Err(Error::new(Kind::Unsupported, "HTTP forwarding requires HTTP/1.1"));
+                return Err(Error::new(Kind::Unsupported, "a proxy carries HTTP only with HTTP/1.1"));
             }
             let Some(tls) = self.tls() else {
-                return self.forward(limits.0, clock, budget).map(Http::from);
+                return self
+                    .http1((authority, address), limits.0, deadline, budget)
+                    .map(Http::from);
             };
-            Handshake::new(
+            self.socks(address)?;
+            let mut handshake = Handshake::new(
                 tls,
                 &proxy::server_name(self.endpoint())?,
                 Versions::only(Version::Http11),
@@ -138,10 +144,12 @@ impl Proxy {
                 deadline,
                 clock,
                 budget,
-            )?
+            )?;
+            handshake.route = Route::Forward(self.clone());
+            handshake
         } else if scheme == Scheme::HTTPS {
             if !versions.has(Version::Http11) && !versions.has(Version::Http2) {
-                return Err(Error::new(Kind::Unsupported, "an HTTP proxy cannot carry QUIC"));
+                return Err(Error::new(Kind::Unsupported, "a proxy cannot carry QUIC"));
             }
             Handshake::new(
                 config,
@@ -153,13 +161,14 @@ impl Proxy {
                 budget,
             )?
         } else {
-            return Err(misuse("an HTTP proxy needs an http or https origin"));
+            return Err(misuse("a proxy needs an http or https origin"));
         };
-        handshake.route = if forward {
-            Route::Forward(self.clone())
-        } else {
-            Route::Tunnel(handshake.connection.tunnel(self, authority, limits.0, budget)?)
-        };
+        if scheme == Scheme::HTTPS {
+            let destination = handshake
+                .connection
+                .tunnel(self, (authority, address), limits.0, budget)?;
+            handshake.route = Route::Tunnel(destination);
+        }
         Ok(Http(State::Handshake(Some(handshake))))
     }
 }
@@ -185,10 +194,10 @@ impl Http {
         Ok(Self(State::Handshake(Some(handshake))))
     }
 
-    /// Drives the TLS handshake one time at `now`, and gives the version when the server selected
-    /// it: [`Version::Http11`] or [`Version::Http2`]. Gives `None` before that: wait as
-    /// [`wait`](Io::wait) says, and call again. After the selection, it gives the version and
-    /// drives nothing.
+    /// Drives the TLS handshake, or the SOCKS5 handshake of a plaintext proxy route, one time at
+    /// `now`. Gives the version when the server selected it: [`Version::Http11`] or
+    /// [`Version::Http2`]. Gives `None` before that: wait as [`wait`](Io::wait) says, and call
+    /// again. After the selection, it gives the version and drives nothing.
     ///
     /// Refuses with [`Kind::Deadline`] at the deadline of the handshake, with [`Kind::Trust`]
     /// and each other failure of the handshake, with [`Kind::Unsupported`] when the server
@@ -198,7 +207,7 @@ impl Http {
     pub fn version(&mut self, now: Instant) -> Result<Option<Version>, Error> {
         let slot = match &mut self.0 {
             State::Handshake(slot) => slot,
-            State::Http1(_) => return Ok(Some(Version::Http11)),
+            State::Http1(client) => return Ok(client.opened(now)?.then_some(Version::Http11)),
             State::Http2(_) => return Ok(Some(Version::Http2)),
         };
         let handshake = slot.as_mut().expect(HELD);

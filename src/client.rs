@@ -277,8 +277,7 @@ impl Http1 {
         now: Instant,
     ) -> Result<bool, Error> {
         proxy::check(request.fields)?;
-        #[cfg(feature = "tls")]
-        if let proxy::Route::Tunnel(destination) = &self.route {
+        if let Some(destination) = self.route.destination() {
             destination.check(request)?;
         }
         let deadline = deadline.into();
@@ -293,6 +292,9 @@ impl Http1 {
         }
         self.deadline = Some(deadline);
         self.expire(now)?;
+        if !self.opened(now)? {
+            return Ok(false);
+        }
         while self.state == State::Draining && !self.link.engine().0.ready() {
             if !self.pump(now)? {
                 break;
@@ -595,6 +597,9 @@ impl Http1 {
     /// Drives the connection one time, and takes its event. Gives whether it took one. The
     /// engine holds the body while a part waits for a read, so each part that comes has a place.
     fn pump(&mut self, now: Instant) -> Result<bool, Error> {
+        if !self.opened(now)? {
+            return Ok(false);
+        }
         let hold = !self.body.wants_data();
         self.link.engine().0.hold_body(hold);
         let event = self.link_drive(now)?;
@@ -645,6 +650,17 @@ impl Http1 {
                 .map(|time| time.lifetime().into());
         }
         Ok(progressed)
+    }
+
+    /// Runs the SOCKS5 handshake of a proxy route. Gives whether requests can go.
+    fn opened(&mut self, now: Instant) -> Result<bool, Error> {
+        if self.route.setup().is_none() {
+            return Ok(true);
+        }
+        self.live(now)?;
+        self.route
+            .open(&mut self.link, now)
+            .inspect_err(|error| self.end = Some(*error))
     }
 
     /// Drives the connection one time. Over TLS, a server that selected a protocol other than
@@ -701,7 +717,10 @@ impl Io for Http1 {
         match self.link.wait() {
             Wait::Until { blocked, deadline } => Wait::Until {
                 blocked,
-                deadline: earliest(deadline, self.deadline.map(ResponseDeadline::next)),
+                deadline: earliest(
+                    earliest(deadline, self.deadline.map(ResponseDeadline::next)),
+                    self.route.setup(),
+                ),
             },
             wait => wait,
         }

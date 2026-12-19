@@ -163,7 +163,7 @@ On a direct `https` route, QUIC needs HTTP/3 in the policy and a service that of
 A policy that requires HTTP/3 makes each direct `https` service a QUIC candidate.
 The handshake must authenticate the origin even when a record points to a different server.
 
-### Select a connection through an HTTP proxy
+### Select a connection through a proxy
 
 The automatic client uses a direct route by default. To change it, [set a proxy policy](proxies.md#choose-the-route-on-tokio).
 

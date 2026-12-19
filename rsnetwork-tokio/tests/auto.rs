@@ -11,6 +11,8 @@
 
 #[path = "auto/proxy.rs"]
 mod proxy;
+#[path = "auto/socks.rs"]
+mod socks;
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
 mod support;
 
@@ -232,7 +234,11 @@ fn client(versions: Versions, quic: bool, idle: Duration, patience: Duration) ->
 
 /// A GET of `target` to `server.test` at `port`: the version, the reason, and whether a pooled
 /// connection took it.
-async fn get(client: &Client, port: u16, target: &[u8]) -> Result<(Version, Reason, bool), Error> {
+async fn get<D: rsnetwork::bind::auto::Dialer>(
+    client: &rsnetwork::bind::auto::Client<D>,
+    port: u16,
+    target: &[u8],
+) -> Result<(Version, Reason, bool), Error> {
     let authority = format!("server.test:{port}");
     let request = Request {
         authority: Authority::new(authority.as_bytes()).unwrap(),

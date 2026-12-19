@@ -2615,8 +2615,8 @@ impl<E: Engine> Engine for Tls<E> {
             if let Some(outer) = &mut tunnel.outer {
                 return outer.received(inbound, region, endpoint, capacity);
             }
-            if let Some(connect) = &mut tunnel.connect {
-                return connect.received(inbound, region, endpoint, capacity);
+            if tunnel.connect.is_some() {
+                return crate::host::queue(inbound, region, endpoint, capacity);
             }
         }
         match self.lent.take() {
