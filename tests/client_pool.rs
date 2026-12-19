@@ -38,6 +38,7 @@ fn key<'a>(authority: &'a str, partition: &'a [u8]) -> Key<'a> {
         scheme: Scheme::HTTPS,
         authority: Authority::new(authority.as_bytes()).unwrap(),
         version: Version::Http2,
+        proxy: None,
         partition,
     }
 }
@@ -65,8 +66,13 @@ fn two_requests_share_a_connection_only_with_the_same_origin_protocol_and_partit
         |_| true,
     );
     assert_eq!(coalesced, None);
+    let proxy = Key {
+        proxy: Some(rsnetwork::client::proxy::Id::new().unwrap()),
+        ..alice
+    };
     // Each other part of the key separates too: the port, the scheme, the protocol, and the host.
     let others = [
+        proxy,
         key("server.test:8443", b"alice"),
         Key {
             scheme: Scheme::HTTP,
@@ -121,6 +127,26 @@ fn a_connection_carries_its_capacity_of_exchanges_and_the_newest_connection_goes
         (pool.get(first).copied(), pool.remove(first), pool.len()),
         (None, None, 1)
     );
+}
+
+#[test]
+fn a_shared_proxy_address_and_certificate_do_not_authorize_another_origin_on_a_tunnel() {
+    let mut pool = pool(8, None);
+    let tunnel = Key {
+        proxy: Some(rsnetwork::client::proxy::Id::new().unwrap()),
+        ..key("a.test", b"p")
+    };
+    pool.insert(&tunnel, PEER, KeyExchange::Hybrid, MANY, 1, at(0)).unwrap();
+    for proxy in [tunnel.proxy, None] {
+        let other = Key {
+            proxy,
+            ..key("b.test", b"p")
+        };
+        assert_eq!(
+            pool.coalesce(&other, &[PEER], KeyExchange::Classical, at(1), |_| true),
+            None
+        );
+    }
 }
 
 #[test]

@@ -358,7 +358,8 @@ impl<'a> Follow<'a> {
             return Err(EGRESS);
         }
         drop(operation.attempt(now)?);
-        let origin = |scheme, authority| super::pool::origin_bytes(scheme, authority, b"").map(|(bytes, _)| bytes);
+        let origin =
+            |scheme, authority| super::pool::origin_bytes(scheme, authority, b"", None).map(|(bytes, _)| bytes);
         let same = origin(scheme, authority)
             .zip(origin(self.scheme(), self.request().authority))
             .is_some_and(|(new, old)| new.eq(old));

@@ -40,6 +40,7 @@
 //!     scheme: Scheme::HTTPS,
 //!     authority: Authority::new(b"example.com")?,
 //!     partition: b"user-17",
+//!     proxy: None,
 //!     network: b"192.0.2.7",
 //! };
 //! let policy = Policy { versions: Versions::ALL, need: KeyExchange::Classical };
@@ -156,8 +157,7 @@ impl Versions {
     }
 }
 
-/// What a request selects for: the origin, the privacy partition, and the network. The selector
-/// keeps its learned state for each one, and shares none between two of them.
+/// The selector keeps separate state for each origin, proxy route, privacy partition and network.
 #[derive(Clone, Copy, Debug)]
 pub struct Origin<'a> {
     /// The scheme of the origin. Only `https` has TLS, and thus HTTP/3.
@@ -166,10 +166,36 @@ pub struct Origin<'a> {
     pub authority: Authority<'a>,
     /// The privacy partition of the application, as in [`Key::partition`].
     pub partition: &'a [u8],
+    /// A proxy route excludes HTTP/3. Use `None` for a direct connection.
+    pub proxy: Option<super::proxy::Id>,
     /// The key of the network, at most [`NETWORK_BYTES_MAX`] bytes, which the binding gives: for
     /// example the local address and the interface. The selector compares it byte for byte. A new
     /// key starts with no learned state.
     pub network: &'a [u8],
+}
+
+impl<'a> Origin<'a> {
+    /// The pool key for this route and version.
+    pub fn key(&self, version: Version) -> Key<'a> {
+        Key {
+            scheme: self.scheme,
+            authority: self.authority,
+            version,
+            partition: self.partition,
+            proxy: self.proxy,
+        }
+    }
+
+    fn versions(&self, policy: Policy) -> Versions {
+        let mut versions = policy.versions;
+        if self.proxy.is_some() {
+            versions = versions.without(Version::Http3);
+            if self.scheme == Scheme::HTTP {
+                versions = versions.without(Version::Http2);
+            }
+        }
+        versions
+    }
 }
 
 /// The rules of the caller for one request.
@@ -182,8 +208,8 @@ pub struct Policy {
     pub need: KeyExchange,
 }
 
-/// One endpoint that serves an origin: the origin itself, an HTTPS record of its name, or its
-/// alternative from [`Selector::alternative`].
+/// One endpoint that serves an origin. On a direct route, use the origin, its HTTPS record or
+/// its alternative from [`Selector::alternative`]. On a proxy route, give only the proxy addresses.
 #[derive(Clone, Copy, Debug)]
 pub struct Service<'a> {
     /// The versions that the endpoint offers. The origin itself offers [`Versions::TCP`].
@@ -195,6 +221,8 @@ pub struct Service<'a> {
 /// Why a selection gave its connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
+    /// The proxy carries TCP only. HTTP/3 was never a candidate, including on reuse.
+    Proxy,
     /// A connection of the pool took the request, with no handshake.
     Pooled,
     /// The policy and the origin allowed one transport only.
@@ -449,7 +477,7 @@ fn key<'a>(origin: &Origin<'a>) -> Option<impl Iterator<Item = u8> + Clone + 'a>
     let len = u8::try_from(network.len())
         .ok()
         .filter(|_| network.len() <= NETWORK_BYTES_MAX)?;
-    let (rest, _) = origin_bytes(origin.scheme, origin.authority, origin.partition)?;
+    let (rest, _) = origin_bytes(origin.scheme, origin.authority, origin.partition, origin.proxy)?;
     Some([len].into_iter().chain(network.iter().copied()).chain(rest))
 }
 
@@ -557,25 +585,24 @@ impl Selector {
         } else {
             [Version::Http3, Version::Http2, Version::Http11]
         };
-        let allowed = order.into_iter().filter(|version| policy.versions.has(*version));
-        let key = |version| Key {
-            scheme: origin.scheme,
-            authority: origin.authority,
-            version,
-            partition: origin.partition,
-        };
-        let own = |pool: &mut Pool<C>, version| pool.acquire(&key(version), policy.need, now);
+        let versions = origin.versions(policy);
+        let allowed = order.into_iter().filter(|version| versions.has(*version));
+        let own = |pool: &mut Pool<C>, version| pool.acquire(&origin.key(version), policy.need, now);
         let found = allowed.clone().find_map(|version| Some((version, own(pool, version)?)));
         // Then a connection of another name of the same server.
         let shared = allowed.filter(|version| *version != Version::Http11 && !addresses.is_empty());
         let (version, id) = found.or_else(|| {
-            let mut other = |version| pool.coalesce(&key(version), addresses, policy.need, now, &mut covers);
+            let mut other = |version| pool.coalesce(&origin.key(version), addresses, policy.need, now, &mut covers);
             shared.into_iter().find_map(|version| Some((version, other(version)?)))
         })?;
         Some(Report {
             version,
             selected: Selected::Pooled(id),
-            reason: Reason::Pooled,
+            reason: if origin.proxy.is_some() {
+                Reason::Proxy
+            } else {
+                Reason::Pooled
+            },
             tried: Vec::new(),
             _charge: None,
         })
@@ -586,8 +613,9 @@ impl Selector {
     /// preferred first. `dial` gives the most addresses of one transport, and the delay of a
     /// candidate with no learned handshake time. `memory` pays for the candidates.
     ///
-    /// - A QUIC candidate needs the `https` scheme, HTTP/3 in the policy, and a service that
-    ///   offers HTTP/3. A policy that allows only HTTP/3 makes each service a QUIC candidate.
+    /// - A proxy route permits TCP only. An HTTP forward proxy uses HTTP/1.1 for `http`.
+    /// - A QUIC candidate needs a direct `https` route, HTTP/3 in the policy, and a service
+    ///   that offers HTTP/3. An HTTP/3 requirement makes each direct `https` service a QUIC candidate.
     /// - When QUIC failed on the network of the origin a short time before, and the policy
     ///   allows TCP, no QUIC candidate starts.
     /// - When the learned handshake time of QUIC is longer than that of TCP, TCP is first. Else
@@ -610,11 +638,12 @@ impl Selector {
         memory: &Budget,
     ) -> Result<Plan, Error> {
         dial.stagger()?;
-        let quic_only = policy.versions == Versions::only(Version::Http3);
-        let quic_allowed = origin.scheme == Scheme::HTTPS && policy.versions.has(Version::Http3);
+        let versions = origin.versions(policy);
+        let quic_only = versions == Versions::only(Version::Http3);
+        let quic_allowed = origin.scheme == Scheme::HTTPS && versions.has(Version::Http3);
         let offers = |service: &Service<'_>, transport| match transport {
             Transport::Quic => quic_allowed && (quic_only || service.versions.has(Version::Http3)),
-            Transport::Tcp => policy.versions.share_tcp(service.versions),
+            Transport::Tcp => versions.share_tcp(service.versions),
         };
         let count = |transport| {
             let offering = services.iter().filter(|service| offers(service, transport));
@@ -632,6 +661,7 @@ impl Selector {
         let (order, reason) = match (quic > 0, tcp > 0, blocked) {
             (false, false, _) => return Err(NONE),
             (true, false, _) => ([Some(Transport::Quic), None], Reason::Only),
+            (false, true, _) if origin.proxy.is_some() => ([Some(Transport::Tcp), None], Reason::Proxy),
             (false, true, _) => ([Some(Transport::Tcp), None], Reason::Only),
             (true, true, Some(until)) => ([Some(Transport::Tcp), None], Reason::Blocked { until }),
             (true, true, None) => match (estimate(Transport::Quic), estimate(Transport::Tcp)) {
@@ -768,10 +798,10 @@ impl Selector {
     ///
     /// The selector keeps the first alternative for `h3`, for the time of its `ma` parameter, at
     /// most [`Limits::idle`]. It replaces the alternative from before. `clear`, or a field with
-    /// no `h3` alternative, removes that alternative. Another scheme changes nothing.
+    /// no `h3` alternative, removes that alternative. Another scheme or a proxy route changes nothing.
     pub fn advertise<'v>(&mut self, origin: &Origin<'_>, values: impl IntoIterator<Item = &'v [u8]>, now: Instant) {
         let mut values = values.into_iter().peekable();
-        if origin.scheme != Scheme::HTTPS || values.peek().is_none() {
+        if origin.proxy.is_some() || origin.scheme != Scheme::HTTPS || values.peek().is_none() {
             return;
         }
         let Some((authority, port, age)) = values.find_map(h3) else {

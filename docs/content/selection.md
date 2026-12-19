@@ -68,8 +68,8 @@ client does not apply them yet.
 1. Make one `Selector` and one [pool](pool.md) for each TLS configuration.
 2. For each request, call `pooled` with no address. A report means that a pooled connection takes
    the request, with no handshake.
-3. With `None`, resolve the name, and call `pooled` again with the addresses. An HTTP/2 or HTTP/3
-   connection of another name of the same server can then take the request.
+3. With `None`, resolve the endpoint. On a direct route, call `pooled` again with the addresses.
+   An HTTP/2 or HTTP/3 connection of another name of the same server can then take the request.
 4. With `None` again, call `plan` with the [services](#the-services) of the origin. Keep
    `plan.reason()`, and call `plan.race`.
 5. Drive the race with `advance`, as in the [address race](establishment.md#drive-the-race-from-your-event-loop).
@@ -101,6 +101,7 @@ let origin = Origin {
     scheme: Scheme::HTTPS,
     authority: Authority::new(b"example.com")?,
     partition: b"user-17",
+    proxy: None,
     network: b"192.0.2.7",
 };
 let policy = Policy { versions: Versions::ALL, need: KeyExchange::Classical };
@@ -131,8 +132,9 @@ The selector keeps its learned state for each `Origin`, and shares none between 
 
 | Field of `Origin` | Rule |
 | --- | --- |
-| `scheme` | Only `https` has TLS, and thus QUIC and HTTP/3 |
+| `scheme` | Only direct `https` routes can use QUIC and HTTP/3 |
 | `authority` | The host and the port of the origin |
+| `proxy` | `None` for a direct route or `Some(id)` for the proxy in the [pool key](pool.md#the-key) |
 | `partition` | The privacy partition of your application, as in the [pool key](pool.md#the-key) |
 | `network` | At most 32 bytes that name the network, for example the local address and the interface. The selector compares them byte for byte. A new key starts with no learned state |
 
@@ -148,8 +150,8 @@ Use one selector and one pool per configuration.
 
 ## The services
 
-A `Service` is one endpoint that serves the origin: the versions that it offers, and its addresses
-with its port. Give the services in the order of your preference.
+A `Service` gives the versions and addresses of one endpoint, including its port.
+On a direct route, give the services in the order of your preference.
 
 | Source | Service |
 | --- | --- |
@@ -157,15 +159,27 @@ with its port. Give the services in the order of your preference.
 | An HTTPS record of the name (RFC 9460) | The versions, the port, and the target that `select::records` reads, with the addresses of the target |
 | The alternative from `Selector::alternative` | `Versions::only(Version::Http3)`, with the addresses of its host and its port |
 
-A QUIC candidate needs each of these items: the `https` scheme, HTTP/3 in the policy, and a
-service that offers HTTP/3. A policy that allows only HTTP/3 makes each service a QUIC candidate.
-A connection is used only after its handshake authenticated the origin, so a wrong record cannot
-select a peer that the trust roots refuse.
+On a direct `https` route, QUIC needs HTTP/3 in the policy and a service that offers HTTP/3.
+A policy that requires HTTP/3 makes each direct `https` service a QUIC candidate.
+The handshake must authenticate the origin even when a record points to a different server.
+
+### Select a connection through an HTTP proxy
+
+The automatic client connects directly. Use the selector with a host that makes the proxy connection and handles the proxy protocol.
+
+1. Set `Origin::proxy` to the [proxy ID](pool.md#the-key) before the first pool lookup. Keep the origin authority.
+2. Give `plan` only the addresses of the proxy. For `http`, offer `Versions::only(Version::Http11)`.
+   For `https`, offer the versions that the host can use inside the tunnel, such as `Versions::TCP`.
+3. After the connection succeeds, use `origin.key(report.version)` to insert it in the pool.
+
+The selector ignores `alt-svc` on this route. It never starts QUIC.
+If the policy requires HTTP/3, `plan` returns `Kind::Unsupported` before any attempt.
 
 ## The order of the candidates
 
 | Learned state of the origin on its network | Order | Reason in the report |
 | --- | --- | --- |
+| Proxy route | TCP only | `Proxy` |
 | The policy and the services allow one transport | That transport | `Only` |
 | None | QUIC, then TCP, as in Happy Eyeballs version 3 | `Unmeasured` |
 | The QUIC handshake time is not above the TCP time | QUIC, then TCP | `Measured` |
@@ -185,7 +199,7 @@ select a peer that the trust roots refuse.
 
 ## The report
 
-`pooled` and `finish` give a `Report`.
+`pooled` and `finish` give a `Report`. Add `Reason::Proxy` to exhaustive matches on `reason`.
 
 | Part | Meaning |
 | --- | --- |
@@ -196,7 +210,8 @@ select a peer that the trust roots refuse.
 
 | `Reason` | Meaning |
 | --- | --- |
-| `Pooled` | A pooled connection took the request, with no handshake |
+| `Proxy` | The proxy excludes HTTP/3. Check `selected` for a new or pooled connection |
+| `Pooled` | A direct pooled connection took the request, with no handshake |
 | `Only` | One transport was possible |
 | `Unmeasured` | No learned state decided. QUIC was first, and it completed first |
 | `Measured { quic, tcp }` | The learned handshake times put the transport of the connection first, and it completed first |
@@ -208,8 +223,8 @@ its outcome.
 
 ## Pooled connections
 
-`pooled` looks for a connection of the request in each version that the policy allows. With
-addresses, it then looks for an HTTP/2 or HTTP/3 connection of another name of the same server.
+`pooled` looks for a connection of the request in each version that the route and policy allow.
+With direct addresses, it then looks for an HTTP/2 or HTTP/3 connection of another name of the same server.
 Your `covers` check gets each such connection: check its certificate against the name of the
 request, as in [one connection for several names](pool.md#one-connection-for-several-names).
 

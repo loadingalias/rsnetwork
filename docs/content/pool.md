@@ -34,6 +34,7 @@ let key = Key {
     scheme: Scheme::HTTPS,
     authority: Authority::new(b"example.com")?,
     version: Version::Http11,
+    proxy: None,
     partition: b"user-17",
 };
 // The pool has no connection of this key: make one, and insert it with its first exchange.
@@ -59,12 +60,21 @@ A request uses a connection only when each part of its `Key` is equal.
 | `scheme` | The scheme of the origin, with no regard to case. It gives the port when the authority has none: 443 for `https`, and 80 for `http` |
 | `authority` | The host and the port of the origin. The case of a name has no meaning |
 | `version` | The protocol of the connection: `Version::Http11`, `Http2`, or `Http3` |
+| `proxy` | `None` for a direct route or `Some(id)` for one proxy configuration |
 | `partition` | At most 32 bytes that your application selects, for example the principal or the site that the request acts for. The pool compares them byte for byte and gives them no meaning |
 
 Two requests with different partitions never share a connection. So a connection that
 authenticated one principal never serves another principal, when each principal has its partition.
 
-The TLS configuration is not a part of the key, because one pool belongs to one configuration.
+One pool belongs to one origin TLS configuration.
+
+For existing direct clients, add `proxy: None` to each `Key` and `select::Origin` literal.
+With the [selector](selection.md#the-origin-and-the-policy), call `origin.key(version)` to keep the route when you insert a connection.
+
+For a proxy, call `rsnetwork::client::proxy::Id::new()?` once per configuration. Keep that ID with the configuration and its clones.
+Make a new ID if the proxy, its credentials or its trust rules change.
+The pool stores only the ID. Never put credentials in the partition.
+`Id::new` returns `Kind::Overload` if the process runs out of IDs.
 
 ## What a connection must have
 
@@ -83,8 +93,10 @@ place: a request can wait for its place, as the automatic client does for HTTP/2
 
 ## One connection for several names
 
-An HTTP/2 or HTTP/3 connection can serve another name of the same server (RFC 9113, section
-9.1.1). After `acquire` gives `None`, call `coalesce`:
+A direct HTTP/2 or HTTP/3 connection can serve another name of the same server (RFC 9113, section 9.1.1).
+For a proxy route, `coalesce` always returns `None`. The proxy address gives no evidence about the origin address.
+
+On a direct route, call `coalesce` after `acquire` gives `None`.
 
 ```rust,ignore
 let id = pool.coalesce(&key, &addresses, KeyExchange::Hybrid, now, |connection| {

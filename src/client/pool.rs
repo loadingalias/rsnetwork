@@ -33,6 +33,7 @@
 //!     scheme: Scheme::HTTPS,
 //!     authority: Authority::new(b"example.com")?,
 //!     version: Version::Http11,
+//!     proxy: None,
 //!     partition: b"user-17",
 //! };
 //! // The pool has no connection of this key: make one, and insert it with its first exchange.
@@ -99,7 +100,7 @@ impl Default for Limits {
 
 /// The identity of a connection for its reuse. A request uses a connection only when each part of
 /// its key is equal: the scheme, the host, and the port of the origin, the protocol, and the
-/// privacy partition.
+/// proxy route and privacy partition.
 #[derive(Clone, Copy, Debug)]
 pub struct Key<'a> {
     /// The scheme of the origin. It gives the port when the authority has none: 443 for `https`,
@@ -109,6 +110,8 @@ pub struct Key<'a> {
     pub authority: Authority<'a>,
     /// The protocol of the connection.
     pub version: Version,
+    /// The proxy identity, or `None` for a direct connection.
+    pub proxy: Option<super::proxy::Id>,
     /// The privacy partition of the application, at most [`PARTITION_BYTES_MAX`] bytes: for
     /// example the principal or the site that the request acts for. The pool compares it byte for
     /// byte and gives it no meaning. Two requests with different partitions never share a
@@ -120,18 +123,19 @@ impl Key<'_> {
     /// The key as bytes, and the count of them before the host: the protocol, then the bytes of
     /// [`origin_bytes`]. So the keys of the names of one server differ only in the host.
     fn bytes(&self) -> Option<(impl Iterator<Item = u8> + Clone + '_, usize)> {
-        let (origin, host) = origin_bytes(self.scheme, self.authority, self.partition)?;
+        let (origin, host) = origin_bytes(self.scheme, self.authority, self.partition, self.proxy)?;
         Some(([self.version as u8].into_iter().chain(origin), host + 1))
     }
 }
 
-/// An origin and a partition as bytes, and the count of them before the host: each part but the
-/// host, with its length, and then the host. Gives `None` with no port, with a scheme above 255
-/// bytes, or with a partition above [`PARTITION_BYTES_MAX`].
+/// The bytes of an origin, partition and route, and the count before the host.
+/// Gives `None` with no port, with a scheme above 255 bytes, or with a partition
+/// above [`PARTITION_BYTES_MAX`].
 pub(crate) fn origin_bytes<'a>(
     scheme: Scheme<'a>,
     authority: Authority<'a>,
     partition: &'a [u8],
+    proxy: Option<super::proxy::Id>,
 ) -> Option<(impl Iterator<Item = u8> + Clone + 'a, usize)> {
     let scheme = scheme.as_bytes();
     let port = authority.port().or_else(|| {
@@ -150,19 +154,26 @@ pub(crate) fn origin_bytes<'a>(
         Host::Ip(IpAddr::V4(address)) => (&[][..], Some(address.to_ipv6_mapped())),
         Host::Ip(IpAddr::V6(address)) => (&[][..], Some(address)),
     };
+    // The high bit of the partition length announces a proxy identity.
+    const { assert!(PARTITION_BYTES_MAX < 0x80) }
+    let route = proxy.map(super::proxy::Id::bytes);
     let bytes = [lens[0]]
         .into_iter()
         .chain(scheme.iter().map(u8::to_ascii_lowercase))
         .chain(port.to_be_bytes())
-        .chain([lens[1]])
+        .chain([lens[1] | if route.is_some() { 0x80 } else { 0 }])
         .chain(partition.iter().copied())
+        .chain(route.into_iter().flatten())
         .chain(name.iter().map(u8::to_ascii_lowercase))
         .chain(
             address
                 .into_iter()
                 .flat_map(|address| [0].into_iter().chain(address.octets())),
         );
-    Some((bytes, 4 + scheme.len() + partition.len()))
+    Some((
+        bytes,
+        4 + scheme.len() + partition.len() + route.map_or(0, |id| id.len()),
+    ))
 }
 
 /// The key exchange of a connection, from the group that its handshake reports, and the least
@@ -374,6 +385,8 @@ impl<C> Pool<C> {
     /// for it: check there that the certificate of the connection is valid for the name of `key`,
     /// with `Peer::covers` of the `tls` module. This is the rule of RFC 9113, section 9.1.1, so
     /// call it only for HTTP/2 and HTTP/3. It looks at 64 connections at most.
+    /// A proxy address gives no evidence about the origin address. Each tunnel serves only
+    /// its original authority.
     pub fn coalesce(
         &mut self,
         key: &Key<'_>,
@@ -382,6 +395,9 @@ impl<C> Pool<C> {
         now: Instant,
         mut covers: impl FnMut(&C) -> bool,
     ) -> Option<Id> {
+        if key.proxy.is_some() {
+            return None;
+        }
         let (key, host) = key.bytes()?;
         let slot = self.run(key.take(host)).take(SWEEP_SLOTS_MAX as usize).find(|slot| {
             self.takes(*slot, need, now)

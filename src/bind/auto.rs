@@ -22,7 +22,7 @@ use crate::body::{Collect, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::client::establish::{ConnectError, Dial, Operation, Step, Transport as Way};
-use crate::client::pool::{self, Id, Key, KeyExchange, Pool};
+use crate::client::pool::{self, Id, KeyExchange, Pool};
 use crate::client::select::{self, Origin, Policy, Report, Selected, Selector, Service, Versions};
 use crate::client::{self, Informational, Request};
 use crate::drive::{Error, Kind, misuse, storage};
@@ -178,6 +178,7 @@ fn origin<'a>(https: bool, authority: Authority<'a>, partition: &'a [u8], networ
         scheme: if https { Scheme::HTTPS } else { Scheme::HTTP },
         authority,
         partition,
+        proxy: None,
         network,
     }
 }
@@ -206,7 +207,7 @@ impl<D: Dialer> Inner<D> {
             self.selector
                 .late(&origin, late.started, end.map_err(ConnectError::Operation), now);
             if end.is_ok() {
-                let key = key(&origin, Protocol::Http3);
+                let key = origin.key(Protocol::Http3);
                 let exchange = late.client.negotiated(exchange);
                 let capacity = capacity(&self.config, Protocol::Http3);
                 if let Ok(id) = self
@@ -253,8 +254,8 @@ impl<D: Dialer> Inner<D> {
         }
         let multiplexed = [Protocol::Http2, Protocol::Http3]
             .into_iter()
-            .any(|version| self.pool.holds(&key(&origin, version), policy.need, now));
-        let racing = pool::origin_bytes(origin.scheme, authority, partition)
+            .any(|version| self.pool.holds(&origin.key(version), policy.need, now));
+        let racing = pool::origin_bytes(origin.scheme, authority, partition, origin.proxy)
             .map(|(bytes, _)| bytes.collect::<Vec<u8>>())
             .ok_or(misuse("a request needs an authority with a port or a known scheme"))?;
         if !multiplexed && !self.racing.contains(&racing) {
@@ -290,16 +291,6 @@ impl<D: Dialer> Inner<D> {
             let _close = self.pool.release(id, now);
         }
         self.wake();
-    }
-}
-
-/// The key of `origin` in the pool for `version`.
-fn key<'a>(origin: &Origin<'a>, version: Protocol) -> Key<'a> {
-    Key {
-        scheme: origin.scheme,
-        authority: origin.authority,
-        version,
-        partition: origin.partition,
     }
 }
 
@@ -722,7 +713,7 @@ impl<D: Dialer> Client<D> {
             let capacity = capacity(&inner.config, version);
             let id = inner
                 .pool
-                .insert(&key(&origin, version), peer, exchange, capacity, held, now)
+                .insert(&origin.key(version), peer, exchange, capacity, held, now)
                 .map_err(|(error, _)| error)?;
             inner.wake();
             Ok((id, conn, report))

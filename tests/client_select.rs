@@ -15,7 +15,7 @@ use std::io;
 use rsnetwork::capacity::{Budget, Permit};
 use rsnetwork::client::Operation;
 use rsnetwork::client::establish::{Candidate, ConnectError, Dial, Outcome, Step, Transport};
-use rsnetwork::client::pool::{self, Key, KeyExchange, Pool};
+use rsnetwork::client::pool::{self, KeyExchange, Pool};
 use rsnetwork::client::select::{Late, Limits, Origin, Policy, Reason, Report, Selected, Selector, Service, Versions};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::message::Version;
@@ -53,6 +53,7 @@ fn origin<'a>(authority: &'a str, network: &'a [u8]) -> Origin<'a> {
         scheme: Scheme::HTTPS,
         authority: Authority::new(authority.as_bytes()).unwrap(),
         partition: b"alice",
+        proxy: None,
         network,
     }
 }
@@ -213,12 +214,7 @@ impl Host {
 
     /// Puts a new connection of `version` in the pool, with one exchange.
     fn insert(&mut self, origin: &Origin<'_>, version: Version, peer: SocketAddr, now: u64) -> pool::Id {
-        let key = Key {
-            scheme: origin.scheme,
-            authority: origin.authority,
-            version,
-            partition: origin.partition,
-        };
+        let key = origin.key(version);
         self.pool
             .insert(&key, peer, KeyExchange::Hybrid, MANY, Connection(version), at(now))
             .map_err(|(error, _)| error)
@@ -292,6 +288,65 @@ fn a_request_uses_a_warm_pooled_connection_and_starts_no_handshake() {
     assert_eq!(
         (done.report.version, done.report.reason),
         (Version::Http3, Reason::Unmeasured)
+    );
+}
+
+#[test]
+fn a_proxy_never_uses_a_direct_connection_another_proxy_or_a_quic_alternative() {
+    let network = [
+        (Transport::Quic, v6(), Answer::After(1)),
+        (Transport::Tcp, v6(), Answer::After(5)),
+    ];
+    let mut host = Host::new(8, &network);
+    let direct = origin("server.test", b"wifi");
+    let proxy = |origin| Origin {
+        proxy: Some(rsnetwork::client::proxy::Id::new().unwrap()),
+        ..origin
+    };
+    let (one, two) = (proxy(direct), proxy(direct));
+    let services = [Service {
+        versions: Versions::ALL,
+        addresses: &[v6()],
+    }];
+    host.selector.advertise(&direct, [&b"h3=\":444\""[..]], at(0));
+    host.selector.advertise(&one, [&b"h3=\":445\""[..]], at(0));
+    assert!(host.selector.alternative(&one, at(1)).is_none());
+    assert_eq!(host.selector.alternative(&direct, at(1)).unwrap().port, 444);
+    let initial = host.request(&direct, ANY, &services, 1).unwrap();
+    assert_eq!(initial.report.version, Version::Http3);
+    for (route, start) in [(&one, 10), (&two, 20)] {
+        let sent = host.request(route, ANY, &services, start).unwrap();
+        assert_eq!(host.started, [(start, Transport::Tcp, v6())]);
+        assert_eq!(
+            (sent.report.version, sent.report.reason),
+            (Version::Http2, Reason::Proxy)
+        );
+        let reused = host.request(route, ANY, &services, start + 6).unwrap();
+        assert_eq!(reused.report.selected, Selected::Pooled(sent.id));
+        assert_eq!(reused.report.reason, Reason::Proxy);
+    }
+    let forward = Origin {
+        scheme: Scheme::HTTP,
+        ..one
+    };
+    for (route, version) in [(&one, Version::Http3), (&forward, Version::Http2)] {
+        let required = Policy {
+            versions: Versions::only(version),
+            ..ANY
+        };
+        let error = host.request(route, required, &services, 30).err();
+        assert_matches!(error, Some(ConnectError::Operation(e)) if e.kind() == Kind::Unsupported);
+        assert!(host.started.is_empty());
+    }
+    let plan = host
+        .selector
+        .plan(&forward, ANY, &services, &Dial::default(), at(30), &host.budget)
+        .unwrap();
+    assert_eq!(plan.reason(), Reason::Proxy);
+    assert!(
+        plan.candidates()
+            .map(|candidate| candidate.transport)
+            .eq([Transport::Tcp])
     );
 }
 
