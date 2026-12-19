@@ -51,7 +51,7 @@ println!("{:?} because {:?}", sent.report().version, sent.report().reason);
 - At most one race runs for an origin. A request of the same origin waits for its end, inside its
   deadline. A request waits for a stream of an HTTP/2 or HTTP/3 connection of its origin, and opens
   no second one. HTTP/1.1 opens a connection for each request in flight, up to the pool.
-- The client learns an HTTP/3 endpoint from the `alt-svc` field of each response head.
+- The client learns HTTP/3 endpoints from `alt-svc` on direct HTTPS connections.
 - When a TCP candidate wins, the QUIC attempt that started first goes on. Each later call of the
   client takes its end: a connection that completed joins the pool, and a failure keeps QUIC out.
 - `Config::resolve` gives fixed addresses for names, as `curl --resolve` does. A name with no fixed
@@ -165,9 +165,11 @@ The handshake must authenticate the origin even when a record points to a differ
 
 ### Select a connection through an HTTP proxy
 
-The automatic client connects directly. Use the selector with a host that makes the proxy connection and handles the proxy protocol.
+The automatic client uses a direct route by default. To change it, [set a proxy policy](proxies.md#choose-the-route-on-tokio).
 
-1. Set `Origin::proxy` to the [proxy ID](pool.md#the-key) before the first pool lookup. Keep the origin authority.
+If you drive the selector yourself, use the same route for lookup, connection setup and reuse.
+
+1. Set `Origin::proxy` to `Some(proxy.id())` in the [pool key](pool.md#the-key) before the first pool lookup. Keep the origin authority.
 2. Give `plan` only the addresses of the proxy. For `http`, offer `Versions::only(Version::Http11)`.
    For `https`, offer the versions that the host can use inside the tunnel, such as `Versions::TCP`.
 3. After the connection succeeds, use `origin.key(report.version)` to insert it in the pool.

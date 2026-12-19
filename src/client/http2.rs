@@ -152,6 +152,8 @@ impl Exchange {
 #[derive(Debug)]
 pub struct Http2 {
     link: Link<Session>,
+    #[cfg(feature = "tls")]
+    pub(super) tunnel: Option<super::proxy::Destination>,
     /// The regions of request heads: two slots of `head_bytes`.
     heads: Pool,
     clock: ClockDomain,
@@ -236,6 +238,8 @@ impl Http2 {
         ))?;
         Ok(Self {
             link: link(),
+            #[cfg(feature = "tls")]
+            tunnel: None,
             heads,
             clock,
             limits,
@@ -270,6 +274,11 @@ impl Http2 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
+        super::proxy::check(request.fields)?;
+        #[cfg(feature = "tls")]
+        if let Some(destination) = &self.tunnel {
+            destination.check(request)?;
+        }
         let deadline = deadline.into();
         self.live(now)?;
         if deadline.lifetime().instant().domain() != self.clock {
@@ -399,6 +408,7 @@ impl Http2 {
         if out.short() {
             return Err(SHORT);
         }
+        super::proxy::check(trailers)?;
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
         let Some(index) = self.chunk_sent(stream, index, now)? else {

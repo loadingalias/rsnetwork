@@ -12,7 +12,7 @@ release of rustls, until rustls 0.24.0 is released.
 
 ## Prerequisites
 
-- The `tls` feature. It is on by default. A protocol-only build with `default-features = false` uses only `rstypes` and `rscrypto`.
+- The `tls` feature. It is on by default. A [protocol-only build](adapters.md#packages) omits TLS.
 - For a server: its certificate chain, end-entity certificate first, and the private key of that
   certificate.
 - For a client: the anchors that it trusts. Read the anchors of the operating system with

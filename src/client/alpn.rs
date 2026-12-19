@@ -6,6 +6,7 @@ use rstypes::buffer::{Backing, Pool};
 use rstypes::capacity::Budget;
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
+use super::proxy::{self, Proxy, Route};
 use super::select::Versions;
 use super::{Http1, Http2, Limits};
 use crate::drive::{
@@ -18,7 +19,7 @@ use crate::host::{Connection, Engine, Io, Wait};
 use crate::link::{Link, TWO, earliest, heads, queues};
 use crate::message::Version;
 use crate::tls::{self, ClientConfig, Tls};
-use crate::value::Scheme;
+use crate::value::{Authority, Scheme};
 
 /// The handshake leaves its place only inside the selection, which puts the client there.
 const HELD: &str = "the selection puts the client in the place of the handshake";
@@ -53,6 +54,7 @@ const NAMES: [(Version, &[u8]); 2] = [(Version::Http2, b"h2"), (Version::Http11,
 struct Handshake {
     connection: Connection<Tls<Idle>>,
     versions: Versions,
+    route: Route,
     limits: Limits,
     clock: ClockDomain,
     budget: Budget,
@@ -103,6 +105,65 @@ impl From<Http2> for Http {
     }
 }
 
+impl Proxy {
+    /// Makes a connection to this proxy for one origin. Use the operation deadline from before
+    /// the proxy lookup. Drive [`Http::version`] before sending a request.
+    ///
+    /// For `http`, the proxy receives the absolute request target. For `https`, the proxy
+    /// receives CONNECT and the origin negotiates TLS under `config` inside the tunnel.
+    /// The tunnel accepts only requests for its origin. Use an origin-form target or OPTIONS *.
+    pub fn http(
+        &self,
+        (scheme, authority): (Scheme<'_>, Authority<'_>),
+        config: &ClientConfig,
+        versions: Versions,
+        limits: (Limits, tls::Limits),
+        deadline: Deadline,
+        budget: &Budget,
+    ) -> Result<Http, Error> {
+        let clock = deadline.instant().domain();
+        let forward = scheme == Scheme::HTTP;
+        let mut handshake = if forward {
+            if !versions.has(Version::Http11) {
+                return Err(Error::new(Kind::Unsupported, "HTTP forwarding requires HTTP/1.1"));
+            }
+            let Some(tls) = self.tls() else {
+                return self.forward(limits.0, clock, budget).map(Http::from);
+            };
+            Handshake::new(
+                tls,
+                &proxy::server_name(self.endpoint())?,
+                Versions::only(Version::Http11),
+                limits,
+                deadline,
+                clock,
+                budget,
+            )?
+        } else if scheme == Scheme::HTTPS {
+            if !versions.has(Version::Http11) && !versions.has(Version::Http2) {
+                return Err(Error::new(Kind::Unsupported, "an HTTP proxy cannot carry QUIC"));
+            }
+            Handshake::new(
+                config,
+                &proxy::server_name(authority)?,
+                versions,
+                limits,
+                deadline,
+                clock,
+                budget,
+            )?
+        } else {
+            return Err(misuse("an HTTP proxy needs an http or https origin"));
+        };
+        handshake.route = if forward {
+            Route::Forward(self.clone())
+        } else {
+            Route::Tunnel(handshake.connection.tunnel(self, authority, limits.0, budget)?)
+        };
+        Ok(Http(State::Handshake(Some(handshake))))
+    }
+}
+
 impl Http {
     /// Makes a client connection over TLS to the server `name`, a DNS name or an IP address, for
     /// a host whose clock is `clock`. The ClientHello is ready at once. It offers `h2` when
@@ -115,29 +176,13 @@ impl Http {
         config: &ClientConfig,
         name: &str,
         versions: Versions,
-        (limits, tls): (Limits, tls::Limits),
+        limits: (Limits, tls::Limits),
         deadline: Deadline,
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let mut offer = NAMES.into_iter().filter(|(version, _)| versions.has(*version));
-        let offer = [offer.next(), offer.next()].map(|name| name.map_or(&[][..], |(_, name)| name));
-        let offer = &offer[..offer.iter().filter(|name| !name.is_empty()).count()];
-        if offer.is_empty() {
-            return Err(misuse("a connection over TCP needs HTTP/1.1 or HTTP/2 in its versions"));
-        }
-        let plaintext = queues(limits.queue, budget)?;
-        let tls = Tls::offering(config, name, Some(offer), Idle, plaintext, tls, budget)?;
-        let (inbound, outbound) = queues(limits.queue, budget)?;
-        Ok(Self(State::Handshake(Some(Handshake {
-            connection: Connection::new(tls, inbound, outbound, Some(clock))?,
-            versions,
-            limits,
-            clock,
-            budget: budget.clone(),
-            deadline,
-            end: None,
-        }))))
+        let handshake = Handshake::new(config, name, versions, limits, deadline, clock, budget)?;
+        Ok(Self(State::Handshake(Some(handshake))))
     }
 
     /// Drives the TLS handshake one time at `now`, and gives the version when the server selected
@@ -212,10 +257,43 @@ impl Http {
 }
 
 impl Handshake {
+    fn new(
+        config: &ClientConfig,
+        name: &str,
+        versions: Versions,
+        (limits, tls): (Limits, tls::Limits),
+        deadline: Deadline,
+        clock: ClockDomain,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        let mut offer = NAMES.into_iter().filter(|(version, _)| versions.has(*version));
+        let offer = [offer.next(), offer.next()].map(|name| name.map_or(&[][..], |(_, name)| name));
+        let offer = &offer[..offer.iter().filter(|name| !name.is_empty()).count()];
+        if offer.is_empty() {
+            return Err(misuse("a connection over TCP needs HTTP/1.1 or HTTP/2 in its versions"));
+        }
+        let plaintext = queues(limits.queue, budget)?;
+        let tls = Tls::offering(config, name, Some(offer), Idle, plaintext, tls, budget)?;
+        let (inbound, outbound) = queues(limits.queue, budget)?;
+        Ok(Self {
+            connection: Connection::new(tls, inbound, outbound, Some(clock))?,
+            versions,
+            route: Route::Direct,
+            limits,
+            clock,
+            budget: budget.clone(),
+            deadline,
+            end: None,
+        })
+    }
+
     /// Drives the handshake one time. Gives whether the server selected HTTP/2, after the
     /// handshake completed.
     fn selected(&mut self, now: Instant) -> Result<Option<bool>, Error> {
         if self.deadline.is_reached(now) != Ok(false) {
+            if matches!(self.route, Route::Forward(_)) || self.connection.engine().opening_tunnel() {
+                return Err(proxy::SETUP_DEADLINE);
+            }
             return Err(Error::new(
                 Kind::Deadline,
                 "the deadline came before the TLS handshake completed",
@@ -223,6 +301,9 @@ impl Handshake {
         }
         self.connection.drive(Some(now))?;
         if let Wait::Ended(end) = self.connection.wait() {
+            if matches!(self.route, Route::Forward(_)) && end.is_err_and(|e| e.kind() == Kind::Trust) {
+                return Err(proxy::PROXY_TRUST);
+            }
             return Err(end.err().unwrap_or(Error::new(
                 Kind::Partial,
                 "the connection ended before the TLS handshake completed",
@@ -250,14 +331,21 @@ fn client(slot: &mut Option<Handshake>, h2: bool) -> Result<State, Error> {
     if h2 {
         let heads = heads(limits.head.head_bytes, &budget, TWO)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, plaintext, &budget)?;
+        let route = core::mem::replace(&mut handshake.route, Route::Direct);
         let link = || Link::Tls(slot.take().expect(HELD).connection.map(|tls| tls.with_engine(session)));
-        Http2::new(link, heads, (clock, limits, &budget), Scheme::HTTPS).map(State::Http2)
+        let mut client = Http2::new(link, heads, (clock, limits, &budget), Scheme::HTTPS)?;
+        if let Route::Tunnel(destination) = route {
+            client.tunnel = Some(destination);
+        }
+        Ok(State::Http2(client))
     } else {
         let heads = heads(limits.head.head_bytes, &budget, NonZeroU32::MIN)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, plaintext, &budget)?;
-        let connection = slot.take().expect(HELD).connection;
+        let Handshake { connection, route, .. } = slot.take().expect(HELD);
         let link = Link::Tls(connection.map(|tls| tls.with_engine(engine)));
-        Ok(State::Http1(Http1::new(link, heads, clock, &budget)))
+        let mut client = Http1::new(link, heads, clock, &budget);
+        client.route = route;
+        Ok(State::Http1(client))
     }
 }
 

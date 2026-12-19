@@ -243,6 +243,7 @@ impl Http3 {
         if method == Method::CONNECT {
             return Err(Error::new(Kind::Unsupported, "the client opens no tunnel"));
         }
+        super::proxy::check(fields)?;
         message::sendable(fields)?;
         // The input that waits can hold a GOAWAY, which ends the reuse of the connection.
         self.pump(q, now)?;
@@ -336,6 +337,7 @@ impl Http3 {
         if out.length.is_some_and(|length| out.written < length) {
             return Err(SHORT);
         }
+        super::proxy::check(trailers)?;
         message::sendable(trailers)?;
         let Some(index) = self.room(q, stream, now)? else {
             return Ok(false);

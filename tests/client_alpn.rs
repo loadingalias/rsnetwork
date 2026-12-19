@@ -27,6 +27,8 @@ use rsnetwork::tls::{
 use rsnetwork::value::{Authority, Method, Status, Target};
 
 mod fixtures;
+#[path = "client_alpn/proxy.rs"]
+mod proxy;
 use fixtures::{At, at, budget, certificate, clock, own_regions};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -81,8 +83,8 @@ const CLIENT: client::Limits = client::Limits {
     queue: QUEUE,
 };
 
-fn server(protocols: &[&[u8]]) -> Http {
-    let config = ServerConfig::new(ServerOptions {
+fn server_config(protocols: &[&[u8]]) -> ServerConfig {
+    ServerConfig::new(ServerOptions {
         profile: Default::default(),
         identity: Identity {
             chain: vec![certificate(SERVER.0)],
@@ -96,7 +98,11 @@ fn server(protocols: &[&[u8]]) -> Http {
         entropy: Entropy::System,
         diagnostics: Default::default(),
     })
-    .unwrap();
+    .unwrap()
+}
+
+fn server(protocols: &[&[u8]]) -> Http {
+    let config = server_config(protocols);
     let limits = Limits {
         head: HEAD,
         h2: H2,
@@ -116,7 +122,13 @@ fn server(protocols: &[&[u8]]) -> Http {
 /// A client connection to `name` that takes `versions`, charged to `budget`. Its configuration
 /// lists no protocol: the connection offers its own.
 fn client(name: &str, versions: Versions, budget: &Budget) -> Result<client::Http, Error> {
-    let config = ClientConfig::new(ClientOptions {
+    let config = client_config(budget);
+    let deadline = Deadline::at(at(60_000));
+    client::Http::tls(&config, name, versions, (CLIENT, TLS), deadline, clock(), budget)
+}
+
+fn client_config(budget: &Budget) -> ClientConfig {
+    ClientConfig::new(ClientOptions {
         profile: Default::default(),
         trust: Trust::Roots(&[certificate(CA)]),
         identity: None,
@@ -127,9 +139,7 @@ fn client(name: &str, versions: Versions, budget: &Budget) -> Result<client::Htt
         entropy: Entropy::System,
         diagnostics: Default::default(),
     })
-    .unwrap();
-    let deadline = Deadline::at(at(60_000));
-    client::Http::tls(&config, name, versions, (CLIENT, TLS), deadline, clock(), budget)
+    .unwrap()
 }
 
 /// Moves each output of `from` to `to`, and gives the count of its bytes.
@@ -187,7 +197,11 @@ fn exchange(client: &mut client::Http, server: &mut Http) -> Vec<u8> {
     let mut region = WriteLoan::new(Vec::with_capacity(16));
     for _ in 0..32 {
         carry(client, server);
-        if let Some((at_server, _)) = server.request(at(0)).unwrap() {
+        if let Some((at_server, head)) = server.request(at(0)).unwrap() {
+            assert!(
+                head.fields().get(b"proxy-authorization").is_none(),
+                "the origin received proxy credentials"
+            );
             assert!(server.respond_streaming(at_server, &ok, at(0)).unwrap());
             server.write(at_server, &Lease::from(&b"ok"[..]), at(0)).unwrap();
             server.finish(at_server, at(0)).unwrap();

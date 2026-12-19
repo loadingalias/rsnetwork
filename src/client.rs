@@ -190,6 +190,7 @@ enum State {
 #[derive(Debug)]
 pub struct Http1 {
     link: Link<h1::Client>,
+    route: proxy::Route,
     /// The region of each request head: one slot, which comes back when the transport takes the
     /// head.
     heads: Pool,
@@ -245,6 +246,7 @@ impl Http1 {
     fn new(link: Link<h1::Client>, heads: Pool, clock: ClockDomain, budget: &Budget) -> Self {
         Self {
             link,
+            route: proxy::Route::Direct,
             heads,
             clock,
             state: State::Idle,
@@ -274,6 +276,11 @@ impl Http1 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<bool, Error> {
+        proxy::check(request.fields)?;
+        #[cfg(feature = "tls")]
+        if let proxy::Route::Tunnel(destination) = &self.route {
+            destination.check(request)?;
+        }
         let deadline = deadline.into();
         self.live(now)?;
         if deadline.lifetime().instant().domain() != self.clock {
@@ -303,16 +310,23 @@ impl Http1 {
             return Ok(false);
         };
         let (engine, outbound) = self.link.engine();
-        let Request {
-            method,
-            target,
-            authority,
-            fields,
-            length,
-        } = *request;
-        let body = length.map_or(Framing::Chunked, Framing::Length);
-        engine.request(outbound, method, target, authority, fields, body, head)?;
-        if length == Some(0) {
+        if let proxy::Route::Forward(proxy) = &self.route {
+            if request.method == Method::CONNECT {
+                return Err(misuse("use a tunnel for CONNECT"));
+            }
+            proxy.request(engine, outbound, request, head, &self.budget)?;
+        } else {
+            let Request {
+                method,
+                target,
+                authority,
+                fields,
+                length,
+            } = *request;
+            let body = length.map_or(Framing::Chunked, Framing::Length);
+            engine.request(outbound, method, target, authority, fields, body, head)?;
+        }
+        if request.length == Some(0) {
             engine.finish(outbound)?;
         }
         self.state = State::Head;
@@ -356,6 +370,7 @@ impl Http1 {
     /// chunks carry trailers, and with [`Kind::Overload`] when the trailer section is larger than
     /// the head region.
     pub fn finish_with_trailers(&mut self, trailers: &[Field<'_>], now: Instant) -> Result<bool, Error> {
+        proxy::check(trailers)?;
         self.live(now)?;
         self.writable()?;
         self.expire(now)?;
@@ -588,6 +603,10 @@ impl Http1 {
             None => {}
             Some(ClientEvent::Informational(head)) => self.hints.push(ResponseHead::h1_form(head), &self.budget),
             Some(ClientEvent::Response(head)) => {
+                if matches!(self.route, proxy::Route::Forward(_)) && head.head().status().code() == 407 {
+                    self.end = Some(proxy::AUTHENTICATION_REQUIRED);
+                    return Err(proxy::AUTHENTICATION_REQUIRED);
+                }
                 self.framing = head.head().framing();
                 self.head = Some(ResponseHead::h1_form(head));
                 self.state = State::Body;

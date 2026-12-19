@@ -84,11 +84,9 @@ const TLC_KEYWORDS: &[&str] = &[
 /// property can have it.
 const DEADLOCK: &str = "(deadlock)";
 
-/// The crates that a protocol-only build of `rsnetwork` can hold: the core, the shared types of the
-/// runtime family, which have no scheduler and no driver, and rscrypto with only the hash of the
-/// HPACK and QPACK encoder indexes (N221). A binding adds its runtime in its own package
-/// (`rsnetwork-tokio`, `rsnetwork-rsasync`), never in this closure.
-const PROTOCOL_CLOSURE: &[&str] = &["rsnetwork", "rstypes", "rscrypto"];
+/// The protocol core uses the shared types, the hashes of the header indexes, and Base64 for
+/// Basic proxy authentication. Only the bindings add a runtime.
+const PROTOCOL_CLOSURE: &[&str] = &["rsnetwork", "rstypes", "rscrypto", "rscodec"];
 
 /// The WebAssembly target of the core (N318). Its tests run in Wasmtime:
 /// `cargo xtask test -p rsnetwork --target wasm32-wasip1`.
@@ -117,10 +115,6 @@ const TOWER_CLOSURE: &[&str] = &["tower-service", "http-body"];
 /// The driver-free datagram I/O of the runtime family that the `udp` feature adds (N311, N503). It
 /// is owned and has no dependency of its own.
 const UDP_CLOSURE: &[&str] = &["rssocket"];
-
-/// The codecs of HTTP content coding that the `coding` feature adds (N611). rscodec is owned, and
-/// its only dependency is rscrypto.
-const CODING_CLOSURE: &[&str] = &["rscodec"];
 
 /// The read and write traits that the `futures-io` feature of the Tokio binding adds to its QUIC
 /// streams (N313). It has no dependency of its own.
@@ -440,7 +434,7 @@ impl Repo {
                 "rsnetwork",
                 "content coding",
                 &["--no-default-features", "--features", "coding"][..],
-                &[CODING_CLOSURE][..],
+                &[][..],
             ),
             (
                 "rsnetwork-tokio",
@@ -452,7 +446,7 @@ impl Repo {
                 "rsnetwork",
                 "a build with all features",
                 &["--all-features"][..],
-                &[TLS_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE, UDP_CLOSURE, CODING_CLOSURE][..],
+                &[TLS_CLOSURE, HTTP_CLOSURE, TOWER_CLOSURE, UDP_CLOSURE][..],
             ),
             (
                 "rsnetwork-tokio",
@@ -465,7 +459,6 @@ impl Repo {
                     TOKIO_CLOSURE,
                     UDP_CLOSURE,
                     FUTURES_IO_CLOSURE,
-                    CODING_CLOSURE,
                 ][..],
             ),
             (

@@ -78,6 +78,9 @@ the Fetch standard, which RFC 9110, section 15.4, permits:
 
 ## Credentials across origins
 
+Give proxy credentials to the [proxy configuration](proxies.md). HTTP clients refuse `proxy-authorization` in application fields and trailers.
+On each redirect, send the new request through the same automatic client. It asks the policy for the new route.
+
 A redirect to another origin drops `authorization`, `cookie`, `proxy-authorization`, and each
 field of `Rules::sensitive`. A change to the scheme, host, or port changes the origin.
 The client keeps these fields out of later requests, even after a redirect back to the first origin.

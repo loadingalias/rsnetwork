@@ -46,7 +46,14 @@ pub(super) fn write_response<B: BufferMut>(
     let mut status_digits = [0; 20];
     let status = digits(u64::from(code), 10, &mut status_digits);
     let start = [b"HTTP/1.1 ", status, b" \r\n"];
-    write_message(out, start, first, fields, connection, (!no_body).then_some(framing))
+    write_message(
+        out,
+        start,
+        first.as_slice(),
+        fields,
+        connection,
+        (!no_body).then_some(framing),
+    )
 }
 
 /// Writes a request head into the free capacity of `out`, after the bytes that it holds.
@@ -67,16 +74,15 @@ pub fn write_request<B: BufferMut>(
     fields: &[Field<'_>],
     framing: Framing,
 ) -> Result<(), WriteError> {
-    write_request_head(out, method, target, None, fields, framing)
+    write_request_head(out, method, [b"", b"", target.as_bytes()], &[], fields, framing)
 }
 
-/// Writes a request head as [`write_request`] does, with `host` as its first field line when it
-/// is `Some`, as RFC 9112, section 3.2, advises.
+/// A split target lets a proxy add the scheme and authority without copying the path first.
 pub(super) fn write_request_head<B: BufferMut>(
     out: &mut WriteLoan<B>,
     method: Method<'_>,
-    target: Target<'_>,
-    host: Option<Field<'_>>,
+    target: [&[u8]; 3],
+    first: &[Field<'_>],
     fields: &[Field<'_>],
     framing: Framing,
 ) -> Result<(), WriteError> {
@@ -93,17 +99,18 @@ pub(super) fn write_request_head<B: BufferMut>(
             Method::CONNECT,
         ]
         .contains(&method);
-    let start = [method.as_bytes(), b" ", target.as_bytes(), b" HTTP/1.1\r\n"];
-    write_message(out, start, host, fields, None, (!no_content).then_some(framing))
+    let [scheme, authority, path] = target;
+    let start = [method.as_bytes(), b" ", scheme, authority, path, b" HTTP/1.1\r\n"];
+    write_message(out, start, first, fields, None, (!no_content).then_some(framing))
 }
 
-/// Writes a head: the pieces of `start`, the field line of `first`, the field lines of `fields`,
+/// Writes a head: the pieces of `start`, the field lines of `first`, the field lines of `fields`,
 /// the `connection` field of `connection`, the framing field of `framing`, and the empty line.
 /// Refuses a field that is a framing field.
 fn write_message<B: BufferMut, const N: usize>(
     out: &mut WriteLoan<B>,
     start: [&[u8]; N],
-    first: Option<Field<'_>>,
+    first: &[Field<'_>],
     fields: &[Field<'_>],
     connection: Option<&[u8]>,
     framing: Option<Framing>,
@@ -167,7 +174,7 @@ pub fn end_chunk<B: BufferMut>(out: &mut WriteLoan<B>) -> Result<(), WriteError>
 /// Refuses, and writes nothing, if a trailer is a framing field, or if `out` has too little free
 /// capacity.
 pub fn last_chunk<B: BufferMut>(out: &mut WriteLoan<B>, trailers: &[Field<'_>]) -> Result<(), WriteError> {
-    write_message(out, [b"0\r\n"], None, trailers, None, None)
+    write_message(out, [b"0\r\n"], &[], trailers, None, None)
 }
 
 /// Writes the pieces that `pieces` gives into `out`, or refuses and writes nothing if they do not

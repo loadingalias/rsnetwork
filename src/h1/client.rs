@@ -183,6 +183,26 @@ impl Client {
         framing: Framing,
         head: Backing,
     ) -> Result<(), Error> {
+        self.request_on(
+            outbound,
+            (method, authority),
+            [b"", b"", target.as_bytes()],
+            fields,
+            framing,
+            (head, None),
+        )
+    }
+
+    /// The proxy field goes into this head only. It never enters the caller's list of fields.
+    pub(crate) fn request_on(
+        &mut self,
+        outbound: &mut Outbound,
+        (method, authority): (Method<'_>, Authority<'_>),
+        target: [&[u8]; 3],
+        fields: &[Field<'_>],
+        framing: Framing,
+        (head, authorization): (Backing, Option<Field<'_>>),
+    ) -> Result<(), Error> {
         if self.end.is_some() || self.write != Write::Idle || !matches!(self.read, ReadState::Idle) {
             return Err(misuse("a request needs an idle connection"));
         }
@@ -197,8 +217,16 @@ impl Client {
             value: authority.as_bytes(),
         };
         let mut out = WriteLoan::new(head);
-        write_request_head(&mut out, method, target, Some(host), fields, framing).map_err(write_error)?;
-        outbound.push(Lease::from(out.into_inner())).map_err(|_| full())?;
+        let first = [host, authorization.unwrap_or(host)];
+        let count = 1 + usize::from(authorization.is_some());
+        write_request_head(&mut out, method, target, &first[..count], fields, framing).map_err(write_error)?;
+        let head = out.into_inner();
+        let lease = if authorization.is_some() {
+            crate::message::sensitive(head, &self.budget)?
+        } else {
+            Lease::from(head)
+        };
+        outbound.push(lease).map_err(|_| full())?;
         self.method = if method == Method::HEAD {
             Method::HEAD
         } else if method == Method::CONNECT {

@@ -13,6 +13,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use std::io;
+use std::sync::Arc;
 
 use super::client::{Http as Tls, Http1, Http2, Selected as Version};
 use super::quic::http3::{self, Client as Http3, Sent as Http3Sent};
@@ -24,7 +25,7 @@ use crate::capacity::{Budget, Permit};
 use crate::client::establish::{ConnectError, Dial, Operation, Step, Transport as Way};
 use crate::client::pool::{self, Id, KeyExchange, Pool};
 use crate::client::select::{self, Origin, Policy, Report, Selected, Selector, Service, Versions};
-use crate::client::{self, Informational, Request};
+use crate::client::{self, Informational, Request, proxy};
 use crate::drive::{Error, Kind, misuse, storage};
 use crate::host::Pools;
 use crate::message::{ResponseHead, Version as Protocol};
@@ -138,6 +139,7 @@ struct Inner<D: Dialer> {
 /// [module](self).
 pub struct Client<D: Dialer> {
     dialer: D,
+    proxy: Option<Arc<proxy::Policy>>,
     pools: Pools,
     shared: <D::Tcp as Share>::Shared<Inner<D>>,
 }
@@ -146,6 +148,7 @@ impl<D: Dialer> Clone for Client<D> {
     fn clone(&self) -> Self {
         Self {
             dialer: self.dialer.clone(),
+            proxy: self.proxy.clone(),
             pools: self.pools.clone(),
             shared: self.shared.clone(),
         }
@@ -173,12 +176,18 @@ fn network_key(local: IpAddr) -> [u8; 16] {
 }
 
 /// The origin of a request of `authority`, in `partition` on `network`.
-fn origin<'a>(https: bool, authority: Authority<'a>, partition: &'a [u8], network: &'a [u8; 16]) -> Origin<'a> {
+fn origin<'a>(
+    https: bool,
+    authority: Authority<'a>,
+    proxy: Option<proxy::Id>,
+    partition: &'a [u8],
+    network: &'a [u8; 16],
+) -> Origin<'a> {
     Origin {
         scheme: if https { Scheme::HTTPS } else { Scheme::HTTP },
         authority,
         partition,
-        proxy: None,
+        proxy,
         network,
     }
 }
@@ -201,6 +210,7 @@ impl<D: Dialer> Inner<D> {
             let origin = origin(
                 late.https,
                 Authority(&late.authority),
+                None,
                 &self.config.partition,
                 &late.network,
             );
@@ -226,6 +236,7 @@ impl<D: Dialer> Inner<D> {
         &mut self,
         https: bool,
         authority: Authority<'_>,
+        proxy: Option<proxy::Id>,
         cx: &Context<'_>,
         now: Instant,
     ) -> Result<Option<Next<D>>, Error> {
@@ -235,7 +246,7 @@ impl<D: Dialer> Inner<D> {
         self.take_late(cx, now);
         while self.pool.expire(now).is_some() {}
         let (policy, partition) = (self.config.policy, self.config.partition.as_slice());
-        let origin = origin(https, authority, partition, &self.network);
+        let origin = origin(https, authority, proxy, partition, &self.network);
         if let Some(report) = self
             .selector
             .pooled(&mut self.pool, &origin, policy, &[], now, |_| false)
@@ -354,9 +365,18 @@ impl<D: Dialer> Client<D> {
         };
         Ok(Self {
             dialer,
+            proxy: None,
             pools,
             shared: D::Tcp::share(inner),
         })
+    }
+
+    /// Ask `policy` for each request, including each new request from a redirect.
+    /// The default route is direct. The client never reads environment variables.
+    #[must_use]
+    pub fn with_proxy_policy(mut self, policy: Arc<proxy::Policy>) -> Self {
+        self.proxy = Some(policy);
+        self
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Inner<D>) -> R) -> R {
@@ -387,15 +407,27 @@ impl<D: Dialer> Client<D> {
         if !https && scheme != Scheme::HTTP {
             return Err(misuse("the client sends only http and https requests"));
         }
+        operation.check(D::Tcp::now())?;
+        proxy::check(request.fields)?;
         let authority = request.authority;
-        let budget = self.with(|inner| inner.config.budget.clone());
-        let (mut owned, _charge) = storage(authority.as_bytes().len(), &budget).ok_or(ROOM)?;
-        owned.extend_from_slice(authority.as_bytes());
+        let route = self
+            .proxy
+            .as_ref()
+            .map_or(Ok(None), |policy| policy(scheme, authority))?;
+        let id = route.as_ref().map(proxy::Proxy::id);
+        let advertise = if https && route.is_none() {
+            let budget = self.with(|inner| inner.config.budget.clone());
+            let (mut owned, charge) = storage(authority.as_bytes().len(), &budget).ok_or(ROOM)?;
+            owned.extend_from_slice(authority.as_bytes());
+            Some((owned, charge))
+        } else {
+            None
+        };
         let deadline = operation.deadline();
         loop {
             let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
             let next = poll_fn(|cx| {
-                if let Some(next) = self.with(|inner| inner.next(https, authority, cx, D::Tcp::now()))? {
+                if let Some(next) = self.with(|inner| inner.next(https, authority, id, cx, D::Tcp::now()))? {
                     return Poll::Ready(Ok(next));
                 }
                 match D::Tcp::expired(cx, deadline, timer.as_mut()) {
@@ -425,7 +457,16 @@ impl<D: Dialer> Client<D> {
                             inner.wake();
                         });
                     });
-                    let raced = self.race(https, authority, operation).await;
+                    let raced = self
+                        .race(https, authority, route.as_ref(), operation)
+                        .await
+                        .map_err(|error| {
+                            if route.is_some() && error.kind() == Kind::Deadline {
+                                proxy::SETUP_DEADLINE
+                            } else {
+                                error
+                            }
+                        });
                     drop(done);
                     raced?
                 }
@@ -445,10 +486,8 @@ impl<D: Dialer> Client<D> {
                 leg,
                 id,
                 client: self.clone(),
-                https,
-                authority: owned,
+                advertise,
                 report,
-                head: false,
             });
         }
     }
@@ -517,10 +556,13 @@ impl<D: Dialer> Client<D> {
         &self,
         https: bool,
         authority: Authority<'_>,
+        route: Option<&proxy::Proxy>,
         operation: &mut Operation,
     ) -> Result<(Id, Conn<D>, Report), Error> {
-        let port = authority.port().unwrap_or(if https { 443 } else { 80 });
-        let addresses = self.lookup(authority.host(), port, operation).await?;
+        let proxy_id = route.map(proxy::Proxy::id);
+        let endpoint = route.map_or(authority, proxy::Proxy::endpoint);
+        let port = endpoint.port().unwrap_or(if https { 443 } else { 80 });
+        let addresses = self.lookup(endpoint.host(), port, operation).await?;
         let first = *addresses
             .first()
             .ok_or(Error::new(Kind::Unsupported, "the name has no address"))?;
@@ -530,7 +572,7 @@ impl<D: Dialer> Client<D> {
             .map_or([0; 16], |local| network_key(local.ip()));
         let alternative = self.with(|inner| {
             inner.network = network;
-            let origin = origin(https, authority, &inner.config.partition, &inner.network);
+            let origin = origin(https, authority, proxy_id, &inner.config.partition, &inner.network);
             let alternative = inner.selector.alternative(&origin, D::Tcp::now())?;
             Some((
                 alternative.host.map(|host| match host {
@@ -562,7 +604,7 @@ impl<D: Dialer> Client<D> {
         ];
         let now = D::Tcp::now();
         let (plan, budget, config) = self.with(|inner| {
-            let origin = origin(https, authority, &inner.config.partition, &inner.network);
+            let origin = origin(https, authority, proxy_id, &inner.config.partition, &inner.network);
             let budget = inner.config.budget.clone();
             let plan = inner.selector.plan(
                 &origin,
@@ -576,13 +618,8 @@ impl<D: Dialer> Client<D> {
         });
         let plan = plan?;
         let reason = plan.reason();
-        let name = match authority.host() {
-            Host::Name(name) => core::str::from_utf8(name)
-                .map_err(|_| misuse("a host name is ASCII"))?
-                .to_owned(),
-            Host::Ip(address) => address.to_string(),
-        };
-        let name = name.as_str();
+        let name = proxy::server_name(authority)?;
+        let name = name.as_ref();
         let deadline = operation.deadline();
         let mut race = plan.race(operation, now, &budget).map_err(plain)?;
         let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
@@ -590,8 +627,18 @@ impl<D: Dialer> Client<D> {
             let dialer = self.dialer.clone();
             let (config, pools, budget) = (&config, self.pools.clone(), budget.clone());
             async move {
-                let core = if https {
-                    let limits = (config.limits, config.tls_limits);
+                let limits = (config.limits, config.tls_limits);
+                let core = if let Some(proxy) = route {
+                    let scheme = if https { Scheme::HTTPS } else { Scheme::HTTP };
+                    proxy.http(
+                        (scheme, authority),
+                        &config.tls,
+                        config.policy.versions,
+                        limits,
+                        deadline,
+                        &budget,
+                    )?
+                } else if https {
                     client::Http::tls(
                         &config.tls,
                         name,
@@ -678,7 +725,7 @@ impl<D: Dialer> Client<D> {
         };
         let now = D::Tcp::now();
         self.with(|inner| {
-            let origin = origin(https, authority, &inner.config.partition, &inner.network);
+            let origin = origin(https, authority, proxy_id, &inner.config.partition, &inner.network);
             let (report, late) = inner.selector.finish(&origin, reason, race, version, now)?;
             if let Some(late) = late
                 && let Attempt::Quic(client) = late.attempt.0
@@ -777,10 +824,8 @@ pub struct Sent<D: Dialer> {
     leg: Leg<D>,
     id: Id,
     client: Client<D>,
-    https: bool,
-    authority: Vec<u8>,
+    advertise: Option<(Vec<u8>, Permit)>,
     report: Report,
-    head: bool,
 }
 
 impl<D: Dialer> core::fmt::Debug for Sent<D> {
@@ -835,13 +880,13 @@ impl<D: Dialer> Sent<D> {
     /// origin.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
         let head = each!(&mut self.leg, client => client.response().await)?;
-        if !self.head {
-            self.head = true;
+        if let Some((authority, _charge)) = self.advertise.take() {
             let values = head.fields().named(b"alt-svc").map(|field| field.value());
             self.client.with(|inner| {
                 let origin = origin(
-                    self.https,
-                    Authority(&self.authority),
+                    true,
+                    Authority(&authority),
+                    None,
                     &inner.config.partition,
                     &inner.network,
                 );

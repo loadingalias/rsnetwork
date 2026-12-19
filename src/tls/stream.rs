@@ -70,6 +70,25 @@ pub struct Stream {
     end: Option<Error>,
 }
 
+impl crate::client::proxy::Proxy {
+    /// Opens a TLS byte stream through CONNECT. The host connects to [`Self::endpoint`].
+    /// Use the operation deadline from before the proxy lookup. The origin uses `config`.
+    pub fn stream(
+        &self,
+        authority: crate::value::Authority<'_>,
+        config: &ClientConfig,
+        (http, limits): (crate::client::Limits, StreamLimits),
+        deadline: Deadline,
+        budget: &Budget,
+    ) -> Result<Stream, Error> {
+        let name = crate::client::proxy::server_name(authority)?;
+        let mut stream = Stream::connect(config, &name, limits, deadline.instant().domain(), budget)?;
+        stream.connection.tunnel(self, authority, http, budget)?;
+        stream.handshake = Some(deadline);
+        Ok(stream)
+    }
+}
+
 impl Stream {
     /// Makes the client end of a stream to the server `name`, a DNS name or an IP address, for a
     /// host whose clock is `clock`. The ClientHello is ready at once.
@@ -253,15 +272,16 @@ impl Stream {
         if self.negotiated().is_some() {
             self.handshake = None;
         } else {
-            self.handshake = self.handshake.or_else(|| {
-                self.timeout
-                    .and_then(|timeout| now.checked_add(timeout).ok())
-                    .map(Deadline::at)
-            });
+            if let Some(timeout) = self.timeout.take() {
+                self.handshake = earliest(self.handshake, now.checked_add(timeout).ok().map(Deadline::at));
+            }
             if self
                 .handshake
                 .is_some_and(|deadline| deadline.is_reached(now) == Ok(true))
             {
+                if self.connection.engine().opening_tunnel() {
+                    self.end.get_or_insert(crate::client::proxy::SETUP_DEADLINE);
+                }
                 self.end.get_or_insert(Error::new(
                     Kind::Deadline,
                     "the TLS handshake did not complete before its deadline",

@@ -46,7 +46,8 @@ Socket code that needs no new dependency goes in `rsnetwork` behind a feature th
 default: `tcp`. Thus a protocol-only build also has no socket code.
 
 `cargo xtask check` checks the dependency list across all targets.
-The protocol-only build contains `rsnetwork`, `rstypes`, and `rscrypto`.
+The protocol-only build contains `rsnetwork`, `rstypes`, `rscrypto`, and `rscodec`.
+The [HTTP proxy client](proxies.md) uses Base64 from `rscodec`. The `coding` feature adds gzip and zlib support.
 The default, HTTP, Tower, and all-feature builds each have an approved dependency list.
 The default and all-feature builds of each binding package also have one.
 

@@ -50,9 +50,10 @@
 // The TCP binding reads into uninitialized memory with no zeroing, and aborts a connection with a
 // reset. Each feature leaves when std makes it stable.
 #![cfg_attr(feature = "tcp", feature(read_buf, core_io_borrowed_buf, tcp_linger))]
-// The QUIC listener can refuse the allocation of a connection. A client connection keeps its TLS
-// state when the version that ALPN selected replaces the engine of its handshake.
-#![cfg_attr(feature = "tls", feature(allocator_ext, type_changing_struct_update))]
+// The proxy configuration and QUIC listener must return an error if allocation fails.
+#![feature(allocator_ext)]
+// A client keeps its TLS state when the version that ALPN selected replaces the handshake engine.
+#![cfg_attr(feature = "tls", feature(type_changing_struct_update))]
 // The HPACK and QPACK encoders zero the free bytes of a block, and then write it in place.
 #![feature(maybe_uninit_fill)]
 // Read unsigned decimal fields from the wire bytes.

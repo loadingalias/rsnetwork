@@ -17,7 +17,7 @@
 
 use core::fmt;
 
-use rstypes::buffer::Lease;
+use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 
 use crate::drive::{Error, Kind};
@@ -374,6 +374,33 @@ pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
 pub(crate) fn charged(bytes: Vec<u8>, charge: Permit) -> Option<Lease> {
     let capacity = bytes.capacity();
     Lease::from_owner(Owned { bytes, _charge: charge }, capacity).ok()
+}
+
+/// Clear a head that contains credentials before its slot returns to the pool.
+pub(crate) fn sensitive(mut head: Backing, budget: &Budget) -> Result<Lease, Error> {
+    struct Sensitive {
+        head: Backing,
+        _charge: Permit,
+    }
+
+    impl AsRef<[u8]> for Sensitive {
+        fn as_ref(&self) -> &[u8] {
+            self.head.as_ref()
+        }
+    }
+
+    impl Drop for Sensitive {
+        fn drop(&mut self) {
+            rscrypto::ct::zeroize(self.head.bytes_mut());
+        }
+    }
+
+    let Ok(charge) = budget.reserve(Lease::owner_layout::<Sensitive>().size() as u64) else {
+        rscrypto::ct::zeroize(head.bytes_mut());
+        return Err(LEASE_REFUSED);
+    };
+    let size = head.allocation_size();
+    Lease::from_owner(Sensitive { head, _charge: charge }, size).map_err(|_| LEASE_REFUSED)
 }
 
 /// The end of a connection whose allocator refused the lease of bytes that it had taken or sealed.

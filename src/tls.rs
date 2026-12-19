@@ -49,6 +49,7 @@ mod profile;
 mod record;
 mod sent;
 pub(crate) mod stream;
+mod tunnel;
 
 use core::alloc::Layout;
 use core::fmt;
@@ -1544,6 +1545,7 @@ impl From<Violation> for Fault {
 /// plaintext in its own queues, which [`parts`](Self::parts) lends to the application.
 pub struct Tls<E> {
     engine: E,
+    tunnel: Option<Box<tunnel::Tunnel>>,
     /// The plaintext queues of the inner engine.
     inbound: Inbound,
     outbound: Outbound,
@@ -1719,6 +1721,7 @@ impl<E: Engine> Tls<E> {
             inbound,
             outbound,
             phase: Phase::Handshake(session),
+            tunnel: None,
             facts: None,
             report,
             stream,
@@ -1796,16 +1799,18 @@ impl<E: Engine> Tls<E> {
     /// the ciphertext of this connection: each byte, and the body bytes of them. A record counts
     /// when each of its bytes went.
     pub(crate) fn sent(&self, accepted: u64) -> Accepted {
-        self.sent.sent(accepted)
+        let outer = self.tunnel.as_ref().and_then(|tunnel| tunnel.outer.as_ref());
+        self.sent
+            .sent(outer.map_or(accepted, |tls| tls.sent.sent(accepted).bytes))
     }
 
     /// One turn, up to the progress of the inner engine.
-    fn turn(
+    fn turn<T>(
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
-        now: Option<Instant>,
-    ) -> Result<(Option<E::Event>, Turn), Fault> {
+        drive: impl FnOnce(&mut E, &mut Inbound, &mut Outbound) -> (Option<T>, Turn),
+    ) -> Result<(Option<T>, Turn), Fault> {
         let mut work = Work::default();
         self.wait = None;
         self.take_queued(inbound)?;
@@ -1864,7 +1869,7 @@ impl<E: Engine> Tls<E> {
         let (event, inner) = if handshaking {
             (None, None)
         } else {
-            let (event, turn) = self.engine.drive(&mut self.inbound, &mut self.outbound, now);
+            let (event, turn) = drive(&mut self.engine, &mut self.inbound, &mut self.outbound);
             (event, Some(turn))
         };
         // The plaintext of the engine waits for the transport: `Io::output` seals it.
@@ -1892,8 +1897,6 @@ impl<E: Engine> Tls<E> {
             match inner.map(|turn| turn.progress) {
                 // The handshake waits for the peer.
                 None => Progress::Blocked(Blocked::Input),
-                // The encryption acknowledged the plaintext output that the engine waited for.
-                Some(Progress::Blocked(Blocked::Output)) if self.outbound.outstanding().is_empty() => Progress::Pending,
                 Some(progress) => progress,
             }
         };
@@ -2259,7 +2262,6 @@ impl<E: Engine> Tls<E> {
             let host = out.host.as_ref().map_or(0, |host| host.loan.filled().len());
             outbound.pushed().strict_add((host + out.own.bytes.len()) as u64)
         };
-        self.sent.settle(outbound.accepted().bytes);
         // A region of the host can end inside a plaintext region, which then has two marks.
         while !work.reached(&self.limits.turn) && self.sent.free() >= 2 {
             if outbound.free() < waiting(out.host, out.own) {
@@ -2423,18 +2425,34 @@ fn record_end(first: &[u8], second: &[u8]) -> usize {
     }
 }
 
-impl<E: Engine> Engine for Tls<E> {
-    type Event = E::Event;
-
-    fn drive(
+impl<E: Engine> Tls<E> {
+    fn run_engine(
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<E::Event>, Turn) {
+        self.run(inbound, outbound, |engine, input, output| {
+            let (event, mut turn) = engine.drive(input, output, now);
+            // Sealing can acknowledge the application's last output. An inner TLS layer can
+            // still need Io::output for close_notify even when its output queue is empty.
+            if turn.progress == Progress::Blocked(Blocked::Output) && output.outstanding().is_empty() {
+                turn.progress = Progress::Pending;
+            }
+            (event, turn)
+        })
+    }
+
+    /// Run the protocol inside one TLS layer. A TLS proxy runs CONNECT and then origin TLS here.
+    fn run<T>(
+        &mut self,
+        inbound: &mut Inbound,
+        outbound: &mut Outbound,
+        drive: impl FnOnce(&mut E, &mut Inbound, &mut Outbound) -> (Option<T>, Turn),
+    ) -> (Option<T>, Turn) {
         let end = match self.end {
             Some(end) => end,
-            None => match self.turn(inbound, outbound, now) {
+            None => match self.turn(inbound, outbound, drive) {
                 Ok(result) => return result,
                 Err(fault) => {
                     let error = self.fail(fault);
@@ -2462,11 +2480,57 @@ impl<E: Engine> Engine for Tls<E> {
         )
     }
 
+    /// For nested TLS, only bytes in complete outer records count as accepted.
+    fn seal_records(&mut self, outbound: &mut Outbound, pool: &mut Pool, accepted: u64) -> Option<Progress> {
+        self.sent.settle(accepted);
+        let encrypted = self.copies.encrypted;
+        // After a fault, only its alert goes.
+        if (self.end.is_none() || self.notify)
+            && let Err(error) = self.seal_waiting(outbound, pool)
+        {
+            self.notify = false;
+            self.end = Some(Err(error));
+        }
+        self.flush(outbound);
+        // A slot that holds no record goes back to its pool at once.
+        drop(self.host.take_if(|host| host.loan.filled().is_empty()));
+        match self.end {
+            Some(end) => Some(self.ending(end)).filter(|progress| matches!(progress, Progress::Terminal(_))),
+            None => (self.copies.encrypted > encrypted).then_some(Progress::Pending),
+        }
+    }
+}
+
+impl<E: Engine> Engine for Tls<E> {
+    type Event = E::Event;
+
+    fn drive(
+        &mut self,
+        inbound: &mut Inbound,
+        outbound: &mut Outbound,
+        now: Option<Instant>,
+    ) -> (Option<E::Event>, Turn) {
+        let Some(mut tunnel) = self.tunnel.take() else {
+            return self.run_engine(inbound, outbound, now);
+        };
+        let result = tunnel.drive(self, inbound, outbound, now);
+        if tunnel.outer.is_some() || tunnel.connect.is_some() {
+            self.tunnel = Some(tunnel);
+        }
+        result
+    }
+
     fn timed(&self) -> bool {
         self.engine.timed()
     }
 
     fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
+        if let Some(tunnel) = &mut self.tunnel {
+            return match &mut tunnel.outer {
+                Some(outer) => outer.region(pool),
+                None => Ok(None),
+            };
+        }
         if self.lent.is_some() {
             return Err(Error::new(Kind::Misuse, "the lent TLS input region has not come back"));
         }
@@ -2511,34 +2575,50 @@ impl<E: Engine> Engine for Tls<E> {
     /// The plaintext that waits for its seal, while the connection has no end, and the records
     /// that wait for a place in the queue.
     fn unqueued_bytes(&self) -> u64 {
+        let outer = self
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.outer.as_ref())
+            .map_or(0, |tls| tls.unqueued_bytes());
+        if self.tunnel.as_ref().is_some_and(|t| t.connect.is_some()) {
+            return outer;
+        }
         let plaintext = if self.end.is_none() {
             self.outbound.outstanding().bytes
         } else {
             0
         };
         let host = self.host.as_ref().map_or(0, |host| host.loan.filled().len());
-        plaintext.strict_add((host + self.written.bytes.len()) as u64)
+        outer
+            .strict_add(plaintext)
+            .strict_add((host + self.written.bytes.len()) as u64)
     }
 
     fn seal(&mut self, outbound: &mut Outbound, pool: &mut Pool) -> Option<Progress> {
-        let encrypted = self.copies.encrypted;
-        // After a fault, only its alert goes.
-        if (self.end.is_none() || self.notify)
-            && let Err(error) = self.seal_waiting(outbound, pool)
-        {
-            self.notify = false;
-            self.end = Some(Err(error));
-        }
-        self.flush(outbound);
-        // A slot that holds no record goes back to its pool at once.
-        drop(self.host.take_if(|host| host.loan.filled().is_empty()));
-        match self.end {
-            Some(end) => Some(self.ending(end)).filter(|progress| matches!(progress, Progress::Terminal(_))),
-            None => (self.copies.encrypted > encrypted).then_some(Progress::Pending),
-        }
+        let accepted = outbound.accepted().bytes;
+        let Some(mut tunnel) = self.tunnel.take() else {
+            return self.seal_records(outbound, pool, accepted);
+        };
+        let progress = tunnel.seal(self, outbound, pool, accepted);
+        self.tunnel = Some(tunnel);
+        progress
     }
 
-    fn received(&mut self, _: &mut Inbound, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
+    fn received(
+        &mut self,
+        inbound: &mut Inbound,
+        region: Backing,
+        endpoint: Endpoint,
+        capacity: u64,
+    ) -> Result<(), Backing> {
+        if let Some(tunnel) = &mut self.tunnel {
+            if let Some(outer) = &mut tunnel.outer {
+                return outer.received(inbound, region, endpoint, capacity);
+            }
+            if let Some(connect) = &mut tunnel.connect {
+                return connect.received(inbound, region, endpoint, capacity);
+            }
+        }
         match self.lent.take() {
             Some(lent) if lent.address == region.as_ptr().addr() => {
                 let region = Region {

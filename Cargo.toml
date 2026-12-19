@@ -27,9 +27,8 @@ rscrypto-rustls = { version = "0.3.0", default-features = false, features = ["sh
 # the seeded generator of a replayable run (`tls::Entropy::Seeded`), and the ciphers of the record
 # layer of the core: the three suites of the provider.
 rscrypto = { version = "0.15.0", default-features = false, features = ["rapidhash"] }
-# HTTP content coding (the `coding` feature, N611): gzip and the zlib format of HTTP `deflate`, with
-# the CRC-32 and Adler-32 of rscrypto. `std` lets rscrypto select the checksum kernel of the CPU.
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["gzip", "zlib", "std"], optional = true }
+# Basic proxy authentication uses secret Base64. The std feature enables detection of DIT on Arm.
+rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["base64", "std"] }
 # The rustls that the provider builds against. Move it to 0.24.0 when the provider does.
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"], optional = true }
 
@@ -65,7 +64,7 @@ os-resolver = []
 # Its query IDs, source ports and cache key come from the generator of rscrypto.
 dns = ["rscrypto/chacha20-rng", "rscrypto/siphash"]
 # HTTP content coding, gzip and `deflate`, from rscodec (`coding`). Off by default.
-coding = ["dep:rscodec"]
+coding = ["rscodec/gzip", "rscodec/zlib"]
 # Datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`). With
 # `tls`, its QUIC calls too.
 udp = ["dep:rssocket"]

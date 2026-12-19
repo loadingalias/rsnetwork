@@ -9,6 +9,8 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 
+#[path = "auto/proxy.rs"]
+mod proxy;
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
 mod support;
 
@@ -147,6 +149,10 @@ async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
         move |mut exchange: Exchange| {
             let hold = Arc::clone(&hold);
             async move {
+                assert!(
+                    exchange.head().fields().get(b"proxy-authorization").is_none(),
+                    "the origin received proxy credentials"
+                );
                 if exchange.head().target().as_bytes() == b"/hold" {
                     hold.notified().await;
                 }
