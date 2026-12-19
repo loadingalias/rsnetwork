@@ -1,26 +1,59 @@
 #!/usr/bin/env bash
 # Runs the HTTP/3 cells of an independent client against the endpoint of the interop runs
 # (`tests/h2/interop.rs`), which serves HTTP/3 on the UDP port of its TCP port (N409). CURL names
-# a curl with HTTP/3, for example `CURL=/opt/homebrew/opt/curl/bin/curl` on macOS. Each cell
-# prints `CELL <peer> <case> PASS|FAIL <detail>`, and the run exits with 1 after a failed cell.
+# a curl with HTTP/3, for example `CURL=/opt/homebrew/opt/curl/bin/curl` on macOS.
+# Use `run.sh qpack` for the independent QPACK client or `run.sh h3spec` for the full suite.
+# The two N405 checks download their peers into the temporary directory of this run.
 set -uo pipefail
 CURL=${CURL:-curl}
 ROOT=$(git rev-parse --show-toplevel)
 OUT=$(mktemp -d) || exit 1
-trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$OUT"' EXIT
-if ! "$CURL" -q --version | grep -q HTTP3; then
-	echo "CELL curl http3 FAIL $CURL has no HTTP/3"
-	exit 1
-fi
-openssl x509 -inform der -in "$ROOT/tests/tls/ca.der" -out "$OUT/ca.pem"
+cleanup() {
+	if [ -n "${server:-}" ]; then
+		kill "$server" 2>/dev/null
+		wait "$server" 2>/dev/null
+	fi
+	rm -r -- "$OUT"
+}
+server=
+trap cleanup EXIT
+openssl x509 -inform der -in "$ROOT/tests/tls/ca.der" -out "$OUT/ca.pem" || exit 1
 (cd "$ROOT" && cargo build --locked --quiet -p rsnetwork-tokio --example h2_interop) || exit 1
 "$ROOT/target/debug/examples/h2_interop" server 127.0.0.1:0 "$ROOT/tests/tls" > "$OUT/log" 2>&1 &
+server=$!
 for _ in $(seq 50); do
 	grep -q LISTEN "$OUT/log" && break
 	sleep 0.1
 done
 PORT=$(sed -n 's/^LISTEN 127.0.0.1:\([0-9]*\)$/\1/p' "$OUT/log")
 [ -n "$PORT" ] || { cat "$OUT/log"; exit 1; }
+case ${1:-curl} in
+	qpack)
+		python3 -I -m venv "$OUT/peer" || exit 1
+		"$OUT/peer/bin/pip" install --disable-pip-version-check --only-binary=:all: -q aioquic==1.9.3 pylsqpack==1.1.3 || exit 1
+		"$OUT/peer/bin/python" -I "$ROOT/rsnetwork-tokio/tests/h3/qpack.py" "$PORT" "$OUT/ca.pem"
+		exit $? ;;
+	h3spec)
+		case $(uname -sm) in
+			"Linux x86_64") target=linux-x86_64; sha=c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830 ;;
+			"Darwin arm64") target=mac-arm64; sha=a8ca5692abd82ffe09c9f8595b91b87a1700acd6900617b81d8434558006ac32 ;;
+			*) echo "No h3spec binary for this host" >&2; exit 1 ;;
+		esac
+		curl -qfsSL "https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-$target" -o "$OUT/h3spec" || exit 1
+		[ "$(openssl dgst -sha256 -r "$OUT/h3spec" | cut -d' ' -f1)" = "$sha" ] || exit 1
+		chmod 700 "$OUT/h3spec" || exit 1
+		# The test certificate names server.test. Only this loopback probe omits validation.
+		"$OUT/h3spec" -n 127.0.0.1 "$PORT" | tee "$OUT/result" || exit 1
+		# Hspec returns success even when a case stays pending.
+		grep -qx '86 examples, 0 failures' "$OUT/result" || exit 1
+		exit 0 ;;
+	curl) ;;
+	*) echo "Usage: $0 [curl|qpack|h3spec]" >&2; exit 1 ;;
+esac
+if ! "$CURL" -q --version | grep -q HTTP3; then
+	echo "CELL curl http3 FAIL $CURL has no HTTP/3"
+	exit 1
+fi
 URL() { echo "https://server.test:$PORT$1"; }
 peer=(--cacert "$OUT/ca.pem" --resolve "server.test:$PORT:127.0.0.1" --noproxy '*' --max-time 30)
 

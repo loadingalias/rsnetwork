@@ -1,10 +1,9 @@
-//! The rsnetwork endpoint of the QUIC interop runner (N315), on the raw QUIC API of this binding.
+//! The rsnetwork endpoint of the QUIC interop runner (N315 and N405).
 //! `run.sh`, next to this file, builds its image and runs the runner with it.
 //!
 //! The runner gives the role in `ROLE` (`client` or `server`), the case in `TESTCASE`, and for a
-//! client the URLs in `REQUESTS`. Each transfer is HTTP/0.9 over QUIC with the ALPN `hq-interop`:
-//! the client sends `GET <path>` and CR LF on a bidirectional stream and ends its side, and the
-//! server sends the bytes of the file and ends the stream.
+//! client the URLs in `REQUESTS`. The `http3` case uses HTTP/3 with the ALPN `h3`.
+//! The transport cases use HTTP/0.9 over QUIC with the ALPN `hq-interop`.
 //!
 //! - The server serves the files of `/www` on port 443 of each address family from one endpoint,
 //!   with the chain `cert.pem` and the key `priv.key` of `/certs`. In the case `retry` it asks each
@@ -19,7 +18,7 @@
 //!   `keyupdate` it updates its keys each 400 packets. A client moves to the preferred address
 //!   of a server that gives one of its address family.
 //! - A case that this endpoint does not run exits with 127, as the runner asks: `chacha20` (the
-//!   TLS configuration selects no cipher suite), `zerortt` (N323), `http3` (N405), and `v2` (N309).
+//!   TLS configuration selects no cipher suite), `zerortt` (N323), and `v2` (N309).
 //!
 //! `SSLKEYLOGFILE` names the key log file, and `QLOGDIR` the directory of the qlog. `WWW`,
 //! `DOWNLOADS`, `CERTS`, and `PORT` replace the paths and the port of the runner for a local run.
@@ -38,29 +37,43 @@ mod run {
     use core::time::Duration;
     use std::env;
     use std::fs::{self, File};
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::net::{ToSocketAddrs as _, UdpSocket};
     use std::path::{Component, Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::Arc;
 
+    use rsnetwork::bind::quic::http3::Exchange;
     use rsnetwork::body::{Collect, Outcome, Part};
     use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
     use rsnetwork::capacity::Budget;
+    use rsnetwork::client::Request;
     use rsnetwork::diagnostic::{Format, KeyLog, Qlog, Sink, Sinks};
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
+    use rsnetwork::server::Response;
     use rsnetwork::tls::{
         CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Handshake, Identity, PemObject as _,
         PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
     };
-    use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream};
+    use rsnetwork::value::{Authority, Method, Status, Target};
+    use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream, Settings};
+    use rsnetwork_tokio::udp::Udp;
     use rsnetwork_tokio::{Clock, Pools};
     use tokio::task::JoinSet;
 
     type Result<T> = core::result::Result<T, Box<dyn StdError + Send + Sync>>;
 
-    /// The application protocol of the runner: HTTP/0.9 over QUIC.
-    const ALPN: &[u8] = b"hq-interop";
+    fn protocols(case: &str) -> &'static [&'static [u8]] {
+        if case == "http3" { &[b"h3"] } else { &[b"hq-interop"] }
+    }
+
+    fn http3() -> Settings {
+        Settings {
+            limits: rsnetwork::h3::Limits::default(),
+            body_bytes: 1 << 20,
+        }
+    }
+
     /// The exit code of a case that this endpoint does not run.
     const UNSUPPORTED: u8 = 127;
     /// The sessions that an end keeps for resumption.
@@ -98,11 +111,18 @@ mod run {
         let supported = match role.as_str() {
             "server" => matches!(
                 case.as_str(),
-                "handshake" | "transfer" | "retry" | "resumption" | "multiconnect" | "ecn" | "connectionmigration"
+                "handshake"
+                    | "transfer"
+                    | "retry"
+                    | "resumption"
+                    | "multiconnect"
+                    | "ecn"
+                    | "connectionmigration"
+                    | "http3"
             ),
             "client" => matches!(
                 case.as_str(),
-                "handshake" | "transfer" | "retry" | "resumption" | "multiconnect" | "ecn" | "keyupdate"
+                "handshake" | "transfer" | "retry" | "resumption" | "multiconnect" | "ecn" | "keyupdate" | "http3"
             ),
             _ => {
                 log("set ROLE to client or server");
@@ -198,15 +218,10 @@ mod run {
         Ok(socket.into())
     }
 
-    /// The path of `request` under `root`, or `None` for a request that is not `GET /<path>` or
-    /// that names a directory above `root`.
-    fn file_of(root: &Path, request: &[u8]) -> Option<PathBuf> {
-        let line = request.strip_prefix(b"GET /")?;
-        let name = str::from_utf8(line.trim_ascii_end()).ok()?;
-        let inside = Path::new(name)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
-        inside.then(|| root.join(name))
+    /// The runner gives one file name per request.
+    fn file_name(name: &str) -> bool {
+        let mut parts = Path::new(name).components();
+        matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
     }
 
     /// Answers the request of one stream with the bytes of its file.
@@ -215,12 +230,15 @@ mod run {
         let Collect::Complete(_) = recv.collect(&mut request).await? else {
             return Err("a request did not complete inside its limit".into());
         };
-        let request = request.into_inner();
-        let Some(path) = file_of(&root, &request) else {
+        let name = request
+            .filled()
+            .strip_prefix(b"GET /")
+            .and_then(|line| str::from_utf8(line.trim_ascii_end()).ok());
+        let Some(name) = name.filter(|name| file_name(name)) else {
             send.reset(1)?;
-            return Err(format!("no file for the request {:?}", String::from_utf8_lossy(&request)).into());
+            return Err("invalid file request".into());
         };
-        let bytes = fs::read(&path)?;
+        let bytes = fs::read(root.join(name))?;
         for chunk in bytes.chunks(CHUNK_BYTES) {
             send.write(&Lease::from(chunk.to_vec())).await?;
         }
@@ -253,6 +271,65 @@ mod run {
         }
     }
 
+    /// Read the GET through FIN. Stream the file in bounded regions.
+    async fn serve_http3(root: &Path, mut exchange: Exchange<Udp>) -> Result<()> {
+        if exchange.head().method() != Method::GET || !matches!(exchange.next().await?, Part::End(Outcome::Complete(_)))
+        {
+            return Err("expected a complete GET without a body".into());
+        }
+        let target = exchange.head().target();
+        let name = str::from_utf8(target.as_bytes().strip_prefix(b"/").ok_or("invalid target")?)?;
+        let name = if name.is_empty() { "index.html" } else { name };
+        if !file_name(name) {
+            return Err("invalid file name".into());
+        }
+        let mut file = File::open(root.join(name))?;
+        let length = file.metadata()?.len();
+        exchange
+            .respond_streaming(&Response {
+                status: Status::new(200)?,
+                fields: &[],
+                length: Some(length),
+            })
+            .await?;
+        let mut left = usize::try_from(length)?;
+        while left != 0 {
+            let mut chunk = vec![0; left.min(CHUNK_BYTES)];
+            file.read_exact(&mut chunk)?;
+            left -= chunk.len();
+            exchange.write(&Lease::from(chunk)).await?;
+        }
+        exchange.finish().await?;
+        Ok(())
+    }
+
+    async fn accept_http3(endpoint: Endpoint, root: Arc<PathBuf>) -> Result<()> {
+        let mut connections = JoinSet::new();
+        loop {
+            let mut connection = endpoint.accept_http3().await?;
+            while let Some(done) = connections.try_join_next() {
+                done?;
+            }
+            let root = root.clone();
+            connections.spawn(async move {
+                let mut requests = JoinSet::new();
+                while let Ok(Some(exchange)) = connection.request().await {
+                    while let Some(done) = requests.try_join_next() {
+                        if let Err(error) = done {
+                            log(&format!("request task failed: {error}"));
+                        }
+                    }
+                    let root = root.clone();
+                    requests.spawn(async move {
+                        if let Err(error) = serve_http3(&root, exchange).await {
+                            log(&format!("HTTP/3 request failed: {error}"));
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     async fn server(case: &str) -> Result<()> {
         let budget = budget()?;
         let certs = PathBuf::from(setting("CERTS", "/certs"));
@@ -268,7 +345,7 @@ mod run {
                 key: PrivateKeyDer::from_pem_file(certs.join("priv.key"))?,
             },
             client_roots: None,
-            protocols: &[ALPN],
+            protocols: protocols(case),
             resumption: Resumption::Process(SESSIONS),
             budget: &budget,
             clock: Arc::new(DefaultTimeProvider),
@@ -298,7 +375,13 @@ mod run {
                 Ok(port)
             })
             .transpose()?;
-        let endpoint = Endpoint::server(socket(false, port)?, listener, pools(&budget))?;
+        let socket4 = socket(false, port)?;
+        let endpoint = if case == "http3" {
+            Endpoint::http3_server(socket4, listener, http3(), pools(&budget))?
+        } else {
+            Endpoint::server(socket4, listener, pools(&budget))?
+        };
+        let port = endpoint.local_addr().port();
         endpoint.add_socket(socket(true, port)?)?;
         if let Some(port) = preferred {
             endpoint.add_socket(socket(false, port)?)?;
@@ -306,7 +389,11 @@ mod run {
         }
         log(&format!("LISTEN port {port}, preferred port {preferred:?}"));
         // The runner stops the container. An endpoint that ends before that is a failure.
-        accept(endpoint, root).await
+        if case == "http3" {
+            accept_http3(endpoint, root).await
+        } else {
+            accept(endpoint, root).await
+        }
     }
 
     /// The host, the port, and the path of an `https` URL of the runner.
@@ -317,6 +404,9 @@ mod run {
             Some((host, port)) => (host, port.parse()?),
             None => (authority, 443),
         };
+        if !file_name(path) {
+            return Err("invalid download name".into());
+        }
         Ok((host, port, path))
     }
 
@@ -350,13 +440,62 @@ mod run {
     }
 
     impl Client {
+        fn connection(&self) -> Result<quic::Connection> {
+            let path = self.endpoint.path(self.server)?;
+            Ok(quic::Connection::client(
+                &self.config,
+                &self.name,
+                path,
+                self.limits,
+                &self.budget,
+                Clock.now(),
+            )?)
+        }
+
+        /// Send all GETs on one HTTP/3 connection. Read each stream to its own end.
+        async fn fetch_http3(&self, names: &[&str]) -> Result<()> {
+            let connection = self.endpoint.connect_http3(self.connection()?, http3()).await?;
+            let authority = format!("{}:{}", self.name, self.server.port());
+            let authority = Authority::new(authority.as_bytes())?;
+            let mut transfers = JoinSet::<Result<()>>::new();
+            for name in names {
+                let path = format!("/{name}");
+                let request = Request {
+                    method: Method::GET,
+                    target: Target::new(path.as_bytes())?,
+                    authority,
+                    fields: &[],
+                    length: Some(0),
+                };
+                let mut stream = connection
+                    .send(&request, Clock.deadline(Duration::from_secs(30)))
+                    .await?;
+                let output = self.directory.join(name);
+                transfers.spawn(async move {
+                    if stream.response().await?.status().code() != 200 {
+                        return Err("HTTP/3 GET did not return 200".into());
+                    }
+                    let mut file = File::create(output)?;
+                    loop {
+                        match stream.next().await? {
+                            Part::Data(data) => file.write_all(data.bytes())?,
+                            Part::End(Outcome::Complete(_)) => return Ok(()),
+                            Part::End(_) => return Err("incomplete HTTP/3 response".into()),
+                        }
+                    }
+                });
+            }
+            while let Some(transfer) = transfers.join_next().await {
+                transfer??;
+            }
+            connection.close().await?;
+            Ok(())
+        }
+
         /// Gets each file of `names` on one new connection, each on a stream of its own, and
         /// closes the connection. Gives the handshake of the connection.
         async fn fetch(&self, names: &[&str]) -> Result<Handshake> {
-            let path = self.endpoint.path(self.server)?;
-            let core =
-                quic::Connection::client(&self.config, &self.name, path, self.limits, &self.budget, Clock.now())?;
-            let connection = self.endpoint.connect(core).await?;
+            let connection = self.endpoint.connect(self.connection()?).await?;
             let handshake = connection
                 .negotiated(|negotiated| negotiated.map(|negotiated| negotiated.handshake))?
                 .ok_or("the connection has no negotiated evidence")?;
@@ -386,6 +525,9 @@ mod run {
         let requests = setting("REQUESTS", "");
         let urls: Vec<_> = requests.split_ascii_whitespace().map(parts).collect::<Result<_>>()?;
         let &(host, port, _) = urls.first().ok_or("REQUESTS names no URL")?;
+        if urls.iter().any(|&(h, p, _)| (h, p) != (host, port)) {
+            return Err("REQUESTS names more than one origin".into());
+        }
         let names: Vec<_> = urls.iter().map(|&(_, _, path)| path).collect();
         let server = (host, port)
             .to_socket_addrs()?
@@ -398,7 +540,7 @@ mod run {
             profile: Default::default(),
             trust: Trust::Roots(&roots),
             identity: None,
-            protocols: &[ALPN],
+            protocols: protocols(case),
             resumption: Resumption::Process(SESSIONS),
             budget: &budget,
             clock: Arc::new(DefaultTimeProvider),
@@ -425,6 +567,7 @@ mod run {
             directory: Arc::new(PathBuf::from(setting("DOWNLOADS", "/downloads"))),
         };
         match case {
+            "http3" => client.fetch_http3(&names).await?,
             "multiconnect" => {
                 for name in &names {
                     client.fetch(&[name]).await?;

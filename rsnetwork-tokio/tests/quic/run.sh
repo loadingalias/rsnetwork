@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Runs the QUIC interop runner (N315) with the rsnetwork endpoint on an E1 host: Ubuntu 26.04 on
 # x86_64, with sudo. It installs Docker, tshark, and the Python modules of the runner, builds
-# `quic_runner` as a static binary and its image, and runs the transport cases of the runner in
+# `quic_runner` as a static binary and its image, and runs the QUIC and HTTP/3 cases in
 # three steps: rsnetwork against itself, each peer as the client of the rsnetwork server, and the
 # rsnetwork client against each peer as the server. It prints the digest of each image, one `CELL`
 # line for each cell, and for each failed cell the end of the output of the runner and the endpoints.
 #
 #   PEERS  the peers, default "quinn,quic-go,ngtcp2"
-#   CASES  the cases of the runner, default each transport case
+#   CASES  the cases of the runner. Use CASES=http3 STEPS="server client" for N405.
 #   STEPS  the steps, default "self server client"
 #   WORK   the work directory, default ~/quic-interop
 #   KEEP   a directory: each failed cell copies its logs, traces, keys, and qlogs to
@@ -17,7 +17,7 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 WORK=${WORK:-$HOME/quic-interop}
 PEERS=${PEERS:-quinn,quic-go,ngtcp2}
 STEPS=${STEPS:-self server client}
-# The cases of TESTCASES_QUIC at the pin. The endpoint leaves chacha20, zerortt, http3, and v2 to
+# The cases of TESTCASES_QUIC at the pin. The endpoint leaves chacha20, zerortt, and v2 to
 # the runner as unsupported.
 CASES=${CASES:-handshake,transfer,longrtt,chacha20,multiplexing,retry,resumption,zerortt,http3,blackhole,keyupdate,ecn,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,ipv6,v2,rebind-port,rebind-addr,connectionmigration}
 # The runner has no release: this is its `master` of 2026-12-10.
@@ -74,15 +74,23 @@ step() {
 	(cd runner && sudo ../venv/bin/python -u run.py -s "$2" -c "$3" -t "$CASES" -l "$WORK/logs-$1" -j "$WORK/$1.json" \
 		--no-auto-unsupported rsnetwork) || failed=1
 	sudo chown -R "$(id -u)" "$WORK/logs-$1" "$WORK/$1.json" 2> /dev/null
-	venv/bin/python - "$WORK/$1.json" "$WORK/logs-$1" "${KEEP:-}" "$1" << 'PY'
+	venv/bin/python - "$WORK/$1.json" "$WORK/logs-$1" "${KEEP:-}" "$1" "$2" "$3" "$CASES" << 'PY' || failed=1
 import json, pathlib, shutil, sys
 out = json.load(open(sys.argv[1]))
 pairs = [(server, client) for client in out["clients"] for server in out["servers"]]
-for (server, client), cells in zip(pairs, out["results"]):
+expected = {(s, c) for s in sys.argv[5].split(",") for c in sys.argv[6].split(",")}
+if set(pairs) != expected or not pairs:
+    sys.exit("the runner omitted a requested pair")
+failed = False
+for (server, client), cells in zip(pairs, out["results"], strict=True):
+    if "http3" in sys.argv[7].split(",") and [c["result"] for c in cells if c["name"] == "http3"] != ["succeeded"]:
+        print("HTTP/3 did not pass for", server, client)
+        failed = True
     for cell in cells:
         print("CELL", server, client, cell["name"], cell["result"])
         if cell["result"] != "failed":
             continue
+        failed = True
         logs = pathlib.Path(sys.argv[2]) / f"{server}_{client}" / cell["name"]
         if sys.argv[3]:
             shutil.copytree(logs, pathlib.Path(sys.argv[3]) / sys.argv[4] / f"{server}_{client}" / cell["name"])
@@ -91,6 +99,7 @@ for (server, client), cells in zip(pairs, out["results"]):
             if log.is_file():
                 print(f"--- {server}_{client}/{cell['name']}/{name}")
                 print("\n".join(log.read_text(errors="replace").splitlines()[-lines:]))
+sys.exit(int(failed))
 PY
 }
 for name in $STEPS; do
@@ -98,6 +107,7 @@ for name in $STEPS; do
 		self) step self rsnetwork rsnetwork ;;
 		server) step server rsnetwork "$PEERS" ;;
 		client) step client "$PEERS" rsnetwork ;;
+		*) echo "Unknown step: $name" >&2; exit 1 ;;
 	esac
 done
 exit $failed
