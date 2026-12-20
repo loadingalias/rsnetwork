@@ -20,6 +20,8 @@ On Tokio, use `rsnetwork_tokio::client::Client`. On rsasync, use
 `rsnetwork_rsasync::client::Client<S>`, where the UDP socket `S` selects the mode: see
 [the automatic client on rsasync](rsasync.md#the-automatic-client). The tests in
 `rsnetwork-tokio/tests/auto.rs` and `rsnetwork-rsasync/tests/auto.rs` run over loopback.
+[Protocol selection](selection-example.md) is a complete program on each binding: it prints the
+connection, the protocol, and the reason of each case.
 
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
    With the `dns` feature, add a [stub resolver](dns.md) with `Dialer::with_resolver(resolver)`:
