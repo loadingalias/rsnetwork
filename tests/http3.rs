@@ -22,7 +22,7 @@ use rsnetwork::client::{self, Request};
 use rsnetwork::drive::Kind;
 use rsnetwork::h3::{self, Code};
 use rsnetwork::message::{RequestHead, ResponseHead, Stream, Version};
-use rsnetwork::quic;
+use rsnetwork::quic::{self, frame::Direction};
 use rsnetwork::server::{Closed, Delivery, Http3, Response};
 use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
@@ -166,6 +166,16 @@ impl Duo {
             }
         }
         panic!("the request body did not end after 64 calls");
+    }
+
+    /// One whole exchange: a GET of `target`, whose response the client reads to its end.
+    fn exchange(&mut self, target: &'static [u8], now: Instant) {
+        let sent = self.send(&get(target), later(), now);
+        let (stream, head) = self.request(now);
+        assert_eq!(head.target().as_bytes(), target);
+        self.answer(stream, b"done", now);
+        self.response(sent, now).unwrap();
+        assert_matches!(self.collect(sent, now), (body, Collect::Complete(None)) if body == b"done");
     }
 
     /// Sends a whole response of `body` to `stream`.
@@ -528,6 +538,115 @@ fn the_cancel_of_one_stream_resets_it_and_the_connection_carries_the_others() {
     duo.answer(stream, b"three", ms(0));
     duo.response(c, ms(0)).unwrap();
     assert_matches!(duo.collect(c, ms(0)), (body, Collect::Complete(None)) if body == b"three");
+}
+
+/// RFC 9114, section 4.1.1: a client can reset a request at any time. The server here holds the
+/// events of a datagram, the reset and the stop of a stream whose request it never read, and gives
+/// them one after the other. The connection carries the next request.
+#[test]
+fn a_request_that_the_client_cancels_before_the_server_reads_it_leaves_the_connection_open() {
+    let mut duo = Duo::new();
+    let a = duo.send(&get(b"/a"), later(), ms(0));
+    duo.client.cancel(a);
+    duo.transport(ms(0));
+    assert_matches!(duo.server.request(&mut duo.sq, ms(0)), Ok(None));
+    duo.exchange(b"/b", ms(0));
+}
+
+/// A host can hold the events of a datagram. The application leaves a request while the host
+/// holds the response of that request: the held event changes nothing, and the client goes on.
+#[test]
+fn a_held_event_of_a_request_that_the_client_left_changes_nothing() {
+    let mut duo = Duo::new();
+    let a = duo.send(&get(b"/a"), later(), ms(0));
+    let b = duo.send(&get(b"/b"), later(), ms(0));
+    let first = duo.request(ms(0)).0;
+    let second = duo.request(ms(0)).0;
+    duo.answer(first, b"one", ms(0));
+    duo.answer(second, b"two", ms(0));
+    let mut held = Vec::new();
+    for datagram in sent_at(&mut duo.sq, ms(0)) {
+        held.extend(give_at(&mut duo.cq, &datagram, ms(0)));
+    }
+    let response = held
+        .iter()
+        .position(|event| matches!(event, quic::Event::Stream { stream, .. } if stream.get() == b.id()))
+        .expect("the datagram carries the response of /b");
+    let late = held.split_off(response);
+    for event in held {
+        duo.client.event(&mut duo.cq, event, ms(0)).unwrap();
+    }
+    duo.client.cancel(b);
+    duo.client.drive(&mut duo.cq, ms(0)).unwrap();
+    for event in late {
+        duo.client.event(&mut duo.cq, event, ms(0)).unwrap();
+    }
+    duo.response(a, ms(0)).unwrap();
+    assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"one");
+    duo.exchange(b"/c", ms(0));
+}
+
+/// The client stops the response of `stream`, as a peer that sends STOP_SENDING with no
+/// RESET_STREAM does.
+fn stop(duo: &mut Duo, stream: Stream) {
+    let id = quic::StreamId::new(stream.id()).unwrap();
+    duo.cq.stop(id, Code::RequestCancelled as u64).unwrap();
+}
+
+/// RFC 9114, section 4.1.1: the server did no work for a request that the application did not
+/// take, so a stop of its response rejects the request. The application does not see it, and the
+/// connection carries the next request.
+#[test]
+fn a_stop_of_the_response_before_the_application_takes_the_request_rejects_the_request() {
+    let mut duo = Duo::new();
+    // The stop arrives before the first byte of the request: a wire peer sends it in a datagram
+    // of its own, and its request after it.
+    let raw = duo.cq.open(Direction::Bidirectional).unwrap().unwrap();
+    duo.cq.stop(raw, Code::RequestCancelled as u64).unwrap();
+    for datagram in sent_at(&mut duo.cq, ms(0)) {
+        for event in give_at(&mut duo.sq, &datagram, ms(0)) {
+            duo.server.event(&mut duo.sq, event, ms(0)).unwrap();
+        }
+    }
+    duo.cq
+        .send(raw, Lease::from(&b"\x01\x0a\x00\x00\xd1\xd7\xc1\x50\x03foo"[..]), true)
+        .unwrap();
+    duo.cq.close_stream(raw).unwrap();
+    duo.transport(ms(0));
+    assert_matches!(duo.server.request(&mut duo.sq, ms(0)), Ok(None));
+    // The stop arrives after the head, which waits for the application.
+    let b = duo.send(&get(b"/b"), later(), ms(0));
+    duo.transport(ms(0));
+    stop(&mut duo, b);
+    duo.transport(ms(0));
+    assert_matches!(duo.server.request(&mut duo.sq, ms(0)), Ok(None));
+    duo.exchange(b"/c", ms(0));
+}
+
+/// After the application took the request, a stop of its response is the act of the client: each
+/// call of the response refuses with `Kind::Partial`, the `100` that the request waits for does
+/// not go out, and the connection carries the next request.
+#[test]
+fn a_stop_of_the_response_after_the_application_took_the_request_refuses_the_response_as_partial() {
+    let mut duo = Duo::new();
+    let fields = [Field::new(b"expect", b"100-continue").unwrap()];
+    let post = Request {
+        method: Method::POST,
+        fields: &fields,
+        length: None,
+        ..get(b"/upload")
+    };
+    let a = duo.send(&post, later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    stop(&mut duo, a);
+    duo.transport(ms(0));
+    duo.server.accept(&mut duo.sq, stream, ms(0)).unwrap();
+    assert_matches!(
+        duo.server.respond(&mut duo.sq, stream, &ok(Some(0)), ms(0)),
+        Err(error) if error.kind() == Kind::Partial
+    );
+    duo.server.close(stream);
+    duo.exchange(b"/b", ms(0));
 }
 
 #[test]

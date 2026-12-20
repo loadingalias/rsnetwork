@@ -201,7 +201,9 @@ pub enum Event {
     Response(StreamId, ResponseHead),
     /// Body data or its terminal outcome, including trailers.
     Body(StreamId, BodyPart),
-    /// The peer stopped reading this direction with its application code.
+    /// The peer stopped reading this direction with its application code. A server gives it only
+    /// after the request of the stream: a stop before it rejects the request with
+    /// [`Code::RequestRejected`], which ends its body as a reset.
     Stopped(StreamId, u64),
     /// The peer began or narrowed graceful shutdown. This is the first excluded identifier.
     GoAway(u64),
@@ -602,8 +604,9 @@ impl Connection {
         self.failed.map_or(Ok(()), Err)
     }
 
-    /// Drives one HTTP turn. Pass each event from QUIC receive or drive in `input`.
+    /// Drives one HTTP turn. Pass each event from QUIC receive or drive in `input`, in the order of QUIC.
     /// Keep the same input until consumed. With `None`, this also starts the critical streams and resumes queued work.
+    /// An event of a stream that the engine closed before changes nothing, so a host can hold events.
     pub fn drive(
         &mut self,
         q: &mut quic::Connection,
@@ -742,11 +745,17 @@ impl Connection {
                 let Some(i) = self.request_slot(q, stream)? else {
                     return Ok(Step::Again);
                 };
-                self.out.wake();
-                let r = &mut self.requests[i];
-                r.settled = true;
-                r.send = Phase::End;
-                Some(Event::Stopped(stream, code))
+                // The peer reads no response, and no request went up: the server did no work for
+                // it, so the request is rejected (RFC 9114, section 4.1.1).
+                if self.side == Side::Server && self.requests[i].recv == Phase::Head {
+                    self.refuse(q, i, Code::RequestRejected)?
+                } else {
+                    self.out.wake();
+                    let r = &mut self.requests[i];
+                    r.settled = true;
+                    r.send = Phase::End;
+                    Some(Event::Stopped(stream, code))
+                }
             }
             quic::Event::Acknowledged { stream, offset, end } => {
                 self.out.ack(stream, offset);
@@ -771,6 +780,9 @@ impl Connection {
         }
         match self.at(id) {
             Ok(i) => Ok(Some(i)),
+            // A host can give an event after the engine closed its stream: the event changes
+            // nothing.
+            Err(_) if !q.holds(id) => Ok(None),
             Err(i)
                 if self.side == Side::Server
                     && self.local_goaway.is_none()
@@ -1089,9 +1101,13 @@ impl Connection {
             return Err(Code::StreamCreation.into());
         }
         let Ok(i) = self.at(id) else {
-            self.cancel_section(id)?;
-            q.abort_stream(id, Code::RequestCancelled as u64)?;
-            q.close_stream(id)?;
+            // The peer reset a stream that the engine never read. When QUIC no longer holds the
+            // stream, the engine closed it before, and a host held this event.
+            if q.holds(id) {
+                self.cancel_section(id)?;
+                q.abort_stream(id, Code::RequestCancelled as u64)?;
+                q.close_stream(id)?;
+            }
             return Ok(None);
         };
         if self.requests[i].recv == Phase::End {

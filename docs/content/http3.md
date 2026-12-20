@@ -236,7 +236,8 @@ streams to drain, and closes QUIC with `H3_NO_ERROR`.
 server owns its connections. Make each one with `new(&quic, limits, body_bytes, clock, &budget)`,
 where `limits` is an `h3::Limits`. Then, in each turn of your loop:
 
-1. Give each event of `quic.receive` and `quic.drive` to `event(&mut quic, event, now)`.
+1. Give each event of `quic.receive` and `quic.drive` to `event(&mut quic, event, now)`, in the
+   order of QUIC. You can give each event at once, or collect the events of a datagram first.
 2. Call `drive(&mut quic, now)` after each turn of QUIC, which can grant credit with no event, and
    at `deadline()`.
 3. Make the calls of the exchange, for example `request`, `respond`, `write`, and `next` at the
@@ -250,6 +251,7 @@ The differences from HTTP/1.1 and HTTP/2:
 | --- | --- |
 | Delivery | `Delivery::Complete` means that the peer acknowledged each body byte and the end of the stream. `accepted` counts the body bytes in the acknowledged prefix of the stream. While frames are in flight, it can be low by their frame headers, at most 9 bytes each. A client that stops the response makes the delivery `Partial` with `Kind::Partial` |
 | Cancel | `cancel` resets the stream with `H3_REQUEST_CANCELLED`, and the connection goes on |
+| Stop by the client | A client can stop the response at any time. Before `request` gives the request, the server rejects it with `H3_REQUEST_REJECTED`, and the application does not see it. After that, each call of the response refuses with `Kind::Partial`, and a `100` that the request waits for does not go out. The connection goes on |
 | Request body limit | A request whose length passes `body_bytes` resets with `H3_EXCESSIVE_LOAD`, and the application does not see it. A body that passes it later ends `Outcome::Malformed`, and its stream resets |
 | Shutdown | `shutdown` sends GOAWAY. A request that the application did not see resets with `H3_REQUEST_REJECTED`, and the client can send it again. After the drain, the server closes QUIC with `H3_NO_ERROR` |
 | End | `release()` gives the end after the server closed QUIC, or after QUIC ended. Keep driving QUIC through its closing period |
@@ -270,7 +272,7 @@ message order, the control streams, and both QPACK tables.
 1. Offer the ALPN name `h3` in the client and server TLS configurations.
 2. Set `quic::Limits` before creating the QUIC connection. Allow at least three unidirectional streams and positive stream, connection, and send byte limits.
 3. Create the engine with `h3::Connection::new(&quic, limits, &budget)`. Use this QUIC connection for every operation on the engine.
-4. Call `drive(&mut quic, &mut input, now)` with each event from QUIC. Drive with `None` after transport progress or an application write. A credit grant can arrive without a QUIC event.
+4. Call `drive(&mut quic, &mut input, now)` with each event from QUIC, in the order of QUIC. Drive with `None` after transport progress or an application write. A credit grant can arrive without a QUIC event.
 5. On `Step::Again`, drive again. On `Step::Event`, handle the event and resume. On `Step::Wait`, resume at the next transport or application event.
 6. Continue to service QUIC transmission and its deadlines. On `Event::Closed`, finish pending exchanges with the transport outcome.
 7. When `deadline()` gives a time, drive with `None` at that time, also if nothing arrives. It is the rest of the QPACK encoder: while the peer gives no table capacity, the encoder keeps the bytes of its literal lines, and the engine frees them when no request was open for `hpack::REST_DELAY`, 1 second. A request that opens ends the delay. The next request keeps lines again, and its bytes are the same. See [QPACK](qpack.md#limits).
@@ -293,6 +295,10 @@ The client grants no push IDs. The server continues to serve requests when a pee
 A DATA event carries a view of the received bytes. Call `release` with the consumed byte count to restore flow credit.
 A clean FIN yields `Outcome::Complete` with any trailers. A reset carries its stream code and releases that stream’s blocked QPACK section.
 Call `cancel` to abandon a request. Call `retire` when both directions end. A pending send acknowledgement gives `Ok(false)`.
+
+A peer can stop a response before the server engine gave `Event::Request` for its stream. The server did no work for that request, so the engine rejects it with `H3_REQUEST_REJECTED`.
+It gives that reset as the end of the body, and no `Event::Request`. After `Event::Request`, a stop gives `Event::Stopped`.
+An event of a stream that the engine closed before changes nothing, so a host can hold events. [RFC 9114, section 4.1.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1)
 
 ## Limits and shutdown
 

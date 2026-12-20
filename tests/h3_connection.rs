@@ -707,22 +707,44 @@ fn a_request_crossing_goaway_is_rejected_while_a_malformed_message_is_stream_loc
     assert_eq!(n.client.wire.streams[&accepted.get()], (vec![1, 3, 0, 0, 0xd9], true));
 }
 
+/// RFC 9114, section 4.1.1: a peer can stop the response before the server read its request. The
+/// server did no work for that request, so it rejects it with `H3_REQUEST_REJECTED`: no request
+/// goes up, also when its bytes arrive, and the connection serves the next request.
 #[test]
-fn a_peer_can_stop_the_response_before_its_request_headers_arrive() {
+fn a_stop_before_the_request_headers_rejects_the_request_and_the_connection_serves_the_next() {
+    const REQUEST: &[u8] = b"\x01\x0a\x00\x00\xd1\xd7\xc1\x50\x03foo";
     let mut n = Network::new(false, true);
     let id = n.client.quic.open(Direction::Bidirectional).unwrap().unwrap();
     n.client.quic.stop(id, Code::RequestCancelled as u64).unwrap();
+    // The stop goes in a datagram of its own, and the request after it.
+    let at = ms(n.ticks);
+    for packet in sent_at(&mut n.client.quic, at) {
+        let events = give_at(&mut n.server.quic, &packet, at);
+        n.server.drive(events, at).unwrap();
+    }
+    n.client.raw(id, REQUEST, true);
     n.pump().unwrap();
-    assert_matches!(n.server.events.as_slice(),[Event::Stopped(stream,0x10c)] if *stream==id);
-    n.client.raw(id, b"\x01\x0a\x00\x00\xd1\xd7\xc1\x50\x03foo", true);
+    assert_matches!(
+        n.server.events.as_slice(),
+        [Event::Body(stream, Part::End(Outcome::Reset(Some(0x10b))))] if *stream == id
+    );
+    assert!(
+        n.client
+            .wire
+            .other
+            .iter()
+            .any(|e| matches!(e, quic::Event::Stopped { stream, code: 0x10b } if *stream == id))
+    );
+    assert!(n.server.http.as_mut().unwrap().retire(&mut n.server.quic, id).unwrap());
+    let next = n.client.stream(Direction::Bidirectional, REQUEST, true);
     n.pump().unwrap();
+    assert_matches!(n.server.events.last(), Some(Event::Body(stream, Part::End(Outcome::Complete(None)))) if *stream == next);
     assert!(
         n.server
             .events
             .iter()
-            .any(|e| matches!(e,Event::Request(stream,_) if *stream==id))
+            .any(|e| matches!(e, Event::Request(stream, _) if *stream == next))
     );
-    assert!(n.server.http.as_mut().unwrap().retire(&mut n.server.quic, id).unwrap());
 }
 
 #[test]

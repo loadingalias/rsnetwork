@@ -2137,6 +2137,12 @@ impl Connection {
         self.streams.abort(stream, code)
     }
 
+    /// Whether the application holds `stream`: the stream is open, and
+    /// [`close_stream`](Self::close_stream) did not end its use.
+    pub(crate) fn holds(&self, stream: StreamId) -> bool {
+        self.streams.holds(stream)
+    }
+
     /// Whether the stream limit that the peer knows permits `stream`, a stream of the peer.
     pub(crate) fn permits(&self, stream: StreamId) -> bool {
         self.streams.permitted(stream)

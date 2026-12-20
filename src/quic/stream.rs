@@ -617,6 +617,12 @@ impl Streams {
             .ok_or(NOT_OPEN)
     }
 
+    /// Whether the application holds stream `id`: the stream is open, and the application did not
+    /// close it. A closed stream gives no event, so an event of it is one that the host held.
+    pub(super) fn holds(&self, id: StreamId) -> bool {
+        self.open_slot(id).is_ok()
+    }
+
     /// Makes the entry of stream `id`. A refusal changes nothing.
     fn create(&mut self, id: StreamId) -> Result<u32, Refused> {
         let local = id.initiator() == self.side;

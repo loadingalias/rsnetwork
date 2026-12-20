@@ -182,6 +182,7 @@ impl Http3 {
     }
 
     /// Takes `event`, an event of the QUIC connection, and drives the exchanges with it at `now`.
+    /// Give the events in the order of QUIC, each at once or after the other events of its datagram.
     /// Refuses with the error that ended the client, and with [`Kind::Misuse`] when the time is not
     /// on the clock of the client.
     pub fn event(&mut self, q: &mut quic::Connection, event: quic::Event, now: Instant) -> Result<(), Error> {

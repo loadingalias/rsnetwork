@@ -74,6 +74,8 @@ struct Exchange {
     cancel: Option<Code>,
     /// The handler closed the stream.
     closed: bool,
+    /// The client stopped the response before it began.
+    stopped: bool,
     /// The stream changed since the last [`Http3::changed`].
     changed: bool,
 }
@@ -94,6 +96,7 @@ impl Exchange {
             chunk: false,
             cancel: None,
             closed: false,
+            stopped: false,
             changed: true,
         }
     }
@@ -125,6 +128,11 @@ impl Exchange {
 ///   each.
 /// - **Cancel.** [`cancel`](Self::cancel) resets the stream with `H3_REQUEST_CANCELLED`, and the
 ///   connection goes on.
+/// - **Stop by the client.** A client can stop the response at any time. Before
+///   [`request`](Self::request) gives the request, the server rejects it with
+///   `H3_REQUEST_REJECTED`, and the application does not see it. After that, each call of the
+///   response refuses with [`Kind::Partial`], and a `100` that the request waits for does not go
+///   out.
 /// - **Close.** [`shutdown`](Self::shutdown) sends GOAWAY. A request that the application did not
 ///   see gets `H3_REQUEST_REJECTED`, so the client can send it again. After the drain, the server
 ///   closes QUIC with `H3_NO_ERROR`. The QUIC connection ends after its closing period, and then
@@ -182,7 +190,8 @@ impl Http3 {
         })
     }
 
-    /// Takes `event`, an event of the QUIC connection, and drives the streams with it at `now`.
+    /// Takes `event`, an event of the QUIC connection, and drives the streams with it at `now`. Give
+    /// the events in the order of QUIC, each at once or after the other events of its datagram.
     /// Refuses with the error that ended the connection, and with [`Kind::Misuse`] when the time is
     /// not on the clock of the server.
     pub fn event(&mut self, q: &mut quic::Connection, event: quic::Event, now: Instant) -> Result<(), Error> {
@@ -608,6 +617,7 @@ impl Http3 {
         }
         match exchange.out {
             Some(Out { error: Some(error), .. }) => Err(error),
+            None if exchange.stopped => Err(STOPPED),
             _ => Ok(index),
         }
     }
@@ -809,11 +819,21 @@ impl Http3 {
         let exchange = &mut self.exchanges[index];
         exchange.changed = true;
         match part {
+            // The application did not take the request, so the server did no work for it: the
+            // request is rejected (RFC 9114, section 4.1.1).
+            None if matches!(exchange.stage, Stage::Fresh(_)) => {
+                exchange.stage = Stage::Refused;
+                exchange.cancel = Some(Code::RequestRejected);
+            }
             None => {
-                if let Some(out) = &mut exchange.out
-                    && !exchange.complete
-                {
-                    out.error.get_or_insert(STOPPED);
+                // The client reads no `100`.
+                exchange.expect = Expect::None;
+                match &mut exchange.out {
+                    Some(out) if !exchange.complete => {
+                        out.error.get_or_insert(STOPPED);
+                    }
+                    Some(_) => {}
+                    None => exchange.stopped = true,
                 }
             }
             Some(Part::End(outcome)) => {
