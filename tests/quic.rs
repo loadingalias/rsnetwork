@@ -10,6 +10,7 @@ use std::assert_matches;
 
 use rscrypto_rustls::quic::CHACHA20_POLY1305;
 use rsnetwork::buffer::{Backing, Buffer as _};
+use rsnetwork::quic::attached::Outcome;
 use rsnetwork::quic::frame::{Direction, EcnCounts, Frame};
 use rsnetwork::quic::packet::ProtectionVersion::{V1, V2};
 use rsnetwork::quic::packet::{
@@ -591,11 +592,40 @@ fn each_frame_writes_and_parses_back_to_itself() {
         },
         Frame::HandshakeDone,
         Frame::Datagram { data: b"unreliable" },
+        Frame::ChannelFinalSize {
+            channel: 5,
+            final_size: 1 << 40,
+        },
+        Frame::ChannelReadPoint {
+            channel: 5,
+            offset: 1 << 40,
+        },
     ];
+    let resets = [
+        Outcome::Reset(7),
+        Outcome::Integrity,
+        Outcome::ParentEnd,
+        Outcome::Refused,
+    ]
+    .map(|outcome| Frame::ChannelReset { channel: 4, outcome });
     let mut out = [0; 128];
-    for frame in all {
+    for frame in all.into_iter().chain(resets) {
         let len = frame.write(&mut out).unwrap();
         assert_eq!(Frame::parse(&out[..len]), Ok((frame, len)), "{frame:?}");
+    }
+    // The provisional type in four bytes, then the varints of RFC 9000: channel 5, and 2^40.
+    let final_size = Frame::ChannelFinalSize {
+        channel: 5,
+        final_size: 1 << 40,
+    };
+    let len = final_size.write(&mut out).unwrap();
+    assert_eq!(out[..len], [0x9b, 0x9e, 0xa9, 0xc8, 5, 0xc0, 0, 1, 0, 0, 0, 0, 0]);
+    // A completion and a partial delivery have no reset frame.
+    for outcome in [Outcome::Complete, Outcome::Partial] {
+        assert_eq!(
+            Frame::ChannelReset { channel: 4, outcome }.write(&mut out),
+            Err(rsnetwork::quic::frame::WriteError::Value)
+        );
     }
     // A frame that has no room writes nothing.
     Frame::Datagram { data: b"unreliable" }
@@ -611,7 +641,7 @@ fn a_frame_that_breaks_a_rule_refuses_with_its_code() {
             frame_type,
         })
     };
-    let cases: [(&[u8], u64); 9] = [
+    let cases: [(&[u8], u64); 10] = [
         // A type that version 1 does not define.
         (&[0x1f], 0x1f),
         // An ACK whose first range passes packet number 0, and one whose second range does.
@@ -631,6 +661,8 @@ fn a_frame_that_breaks_a_rule_refuses_with_its_code() {
         (&[0x0e, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 0], 0x0e),
         // A CRYPTO frame cut inside its data.
         (&[0x06, 0, 5, b'a'], 0x06),
+        // A channel reset with an outcome that the format does not define.
+        (&[0x9b, 0x9e, 0xa9, 0xc9, 4, 9], 0x1b9e_a9c9),
     ];
     for (bytes, frame_type) in cases {
         assert_eq!(Frame::parse(bytes), encoding(frame_type), "{bytes:02x?}");

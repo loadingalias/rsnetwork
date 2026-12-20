@@ -9,7 +9,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
 use super::{Qlog, Record, Side, Sink};
-use crate::quic::frame::{Direction, Frame};
+use crate::quic::frame::{self, Direction, Frame};
 use crate::quic::{ConnectionId, Path};
 use crate::time::Instant;
 
@@ -706,8 +706,17 @@ fn quic_frame(f: &mut Object<'_, '_>, frame: &Frame<'_>, len: usize, exponent: u
             f.raw(len, Some(data.len()));
             return;
         }
+        // qlog has no name for a frame of the attached-channel extension: it gets its type.
+        Frame::ChannelFinalSize { .. } => unknown_frame(f, frame::CHANNEL_FINAL_SIZE),
+        Frame::ChannelReset { .. } => unknown_frame(f, frame::CHANNEL_RESET),
+        Frame::ChannelReadPoint { .. } => unknown_frame(f, frame::CHANNEL_READ_POINT),
     }
     f.raw(len, None);
+}
+
+fn unknown_frame(f: &mut Object<'_, '_>, kind: u64) {
+    f.text("frame_type", "unknown");
+    f.number("frame_type_bytes", kind);
 }
 
 /// A transport error code under the member `name`: its qlog name, or `unknown` and the code.

@@ -402,7 +402,7 @@ impl Connection {
                     again(
                         record,
                         &mut self.ids,
-                        &mut self.streams,
+                        (&mut self.streams, &mut self.channels),
                         &mut self.handshake_done,
                         waiting,
                     )?;
@@ -540,6 +540,7 @@ impl Connection {
                     assert!(refunded.is_ok(), "the output charge holds each CRYPTO message");
                 }
                 record @ (Record::RetireId(_) | Record::NewToken) => self.ids.acknowledged(record),
+                Record::Channel(channel, frame) => self.channels.acknowledged(channel, frame),
                 other => self.streams.acknowledged(other),
             })?
         else {
@@ -568,12 +569,19 @@ impl Connection {
                 trace.lost(now, level.packet_type(), number, reordered);
             }
         };
-        let (ids, streams, done) = (&mut self.ids, &mut self.streams, &mut self.handshake_done);
+        let (ids, done) = (&mut self.ids, &mut self.handshake_done);
+        let (streams, channels) = (&mut self.streams, &mut self.channels);
         let waiting = (&mut space.retry, &mut space.credit);
         space
             .history
             .detect(&mut self.paths, now, (work, &self.limits.turn), gone, |record| {
-                again(record, ids, streams, done, (&mut *waiting.0, &mut *waiting.1))
+                again(
+                    record,
+                    ids,
+                    (&mut *streams, &mut *channels),
+                    done,
+                    (&mut *waiting.0, &mut *waiting.1),
+                )
             })
     }
 
@@ -1081,6 +1089,9 @@ impl Connection {
                 // The credit of the peer follows the consumer of this end: these frames change
                 // nothing.
                 Frame::DataBlocked { .. } | Frame::StreamsBlocked { .. } => Ok(None),
+                Frame::ChannelFinalSize { channel, final_size } => self.channels.final_in(channel, final_size),
+                Frame::ChannelReset { channel, outcome } => self.channels.reset_in(channel, outcome),
+                Frame::ChannelReadPoint { channel, offset } => self.channels.read_in(channel, offset),
             };
             match taken {
                 Ok(None) => {}
@@ -1174,7 +1185,7 @@ const PROBE_PACKETS: usize = 2;
 fn again(
     record: Record,
     ids: &mut Ids,
-    streams: &mut Streams,
+    (streams, channels): (&mut Streams, &mut Channels),
     handshake_done: &mut bool,
     (retry, credit): (&mut VecDeque<DataRange>, &mut Credit),
 ) -> Result<(), Error> {
@@ -1184,6 +1195,7 @@ fn again(
         Record::Mtu(_) | Record::Challenge => {}
         Record::HandshakeDone => *handshake_done = true,
         Record::Limit(_) | Record::Control(_, _) => streams.lost_control(record),
+        Record::Channel(channel, frame) => channels.lost(channel, frame),
         Record::Range(range) => {
             super::super::reassembly::grow((retry.len(), retry.capacity(), size_of::<DataRange>()), credit, |n| {
                 retry.try_reserve_exact(n).is_ok()

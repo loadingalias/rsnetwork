@@ -724,7 +724,8 @@ impl Conn {
                 self.reading.wake(wakes);
             }
             Event::SpareId => self.sparing.wake(wakes),
-            Event::SideProbe(_) => {}
+            // A binding has no attached channel yet: its application has none to update.
+            Event::SideProbe(_) | Event::Channel { .. } => {}
         }
     }
 

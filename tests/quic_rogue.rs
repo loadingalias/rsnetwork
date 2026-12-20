@@ -20,6 +20,7 @@ use std::sync::Arc;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Kind, Progress, TurnLimits};
+use rsnetwork::quic::attached::{Channel, ChannelId, Form, Outcome, PayloadsSealed, Update};
 use rsnetwork::quic::frame::{Direction, Frame};
 use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Keys, Kind as PacketKind, Outgoing, Side};
@@ -379,10 +380,16 @@ fn server_config(budget: &Budget) -> ServerConfig {
 /// A server with `limits`, and the hostile client. With `complete`, the client sends its
 /// Finished message, so the handshake completes at both ends.
 fn pair(limits: Limits, complete: bool) -> (Connection, Rogue) {
+    pair_offering(limits, complete, None)
+}
+
+/// As [`pair`], with a client that offers to take `channels` attached channels.
+fn pair_offering(limits: Limits, complete: bool, channels: Option<u64>) -> (Connection, Rogue) {
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
     let config = server_config(&budget);
     let mut rogue = Rogue::new(Parameters {
         data_bytes_initial: 1 << 20,
+        attached_channels_max: channels,
         ..Parameters::default()
     });
     let hello = rogue.crypto(0);
@@ -548,6 +555,98 @@ fn a_frame_that_changes_a_final_size_closes_with_final_size_error() {
         final_size: 9,
     };
     refused(&mut server, &mut rogue, &[reset], ErrorCode::FINAL_SIZE_ERROR, 0x04);
+}
+
+/// A server that takes `offer` attached channels, and a client that offers attached channels too.
+fn channels(offer: u32) -> (Connection, Rogue) {
+    let limits = Limits {
+        attached_channels_max: Some(offer),
+        ..Limits::DEFAULT
+    };
+    pair_offering(limits, true, Some(8))
+}
+
+fn final_size(channel: u64, final_size: u64) -> Frame<'static> {
+    Frame::ChannelFinalSize { channel, final_size }
+}
+
+/// RFC 9000, section 19.21: a frame of an extension needs the transport parameter of both ends.
+/// A final size of an attached channel does not change (RFC 9000, section 4.5), and the peer
+/// cannot name a channel of this end that this end did not open.
+#[test]
+fn a_channel_frame_that_breaks_a_rule_closes_the_connection_with_its_code() {
+    const FINAL_SIZE: u64 = 0x1b9e_a9c8;
+    // A server that offered no attached channels, and one whose client offered none.
+    let offering = Limits {
+        attached_channels_max: Some(1),
+        ..Limits::DEFAULT
+    };
+    for limits in [Limits::DEFAULT, offering] {
+        let (mut server, mut rogue) = pair(limits, true);
+        let frame = [final_size(0, 5)];
+        refused(
+            &mut server,
+            &mut rogue,
+            &frame,
+            ErrorCode::PROTOCOL_VIOLATION,
+            FINAL_SIZE,
+        );
+    }
+    // A final size that changes, after the same one two times.
+    let (mut server, mut rogue) = channels(1);
+    assert!(attack(&mut server, &mut rogue, &[final_size(0, 5), final_size(0, 5)]).is_empty());
+    let frame = [final_size(0, 6)];
+    refused(&mut server, &mut rogue, &frame, ErrorCode::FINAL_SIZE_ERROR, FINAL_SIZE);
+    // A channel of the server, which the server did not open.
+    let (mut server, mut rogue) = channels(1);
+    let frame = [final_size(1, 5)];
+    refused(
+        &mut server,
+        &mut rogue,
+        &frame,
+        ErrorCode::PROTOCOL_VIOLATION,
+        FINAL_SIZE,
+    );
+}
+
+/// [NET Resource and Progress Bounds]: the frames of a peer make state for no more channels than
+/// this end offered. A packet past the offer is not received, so it leaves no state, and the
+/// channel gets its place when another one ends. A read point above the bytes that this end sent
+/// comes from a faulty peer, and ends the channel with the integrity outcome.
+#[test]
+fn the_frames_of_a_peer_make_state_for_no_more_channels_than_this_end_offered() {
+    let (mut server, mut rogue) = channels(1);
+    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let accept = |server: &mut Connection, id: u64| {
+        let (id, queue) = (ChannelId::new(id).unwrap(), NonZeroUsize::new(4).unwrap());
+        Channel::accept(server, id, PayloadsSealed, Form::Tcp, queue, &budget)
+    };
+    assert!(attack(&mut server, &mut rogue, &[final_size(0, 5)]).is_empty());
+    assert!(attack(&mut server, &mut rogue, &[final_size(2, 9)]).is_empty());
+    assert_matches!(accept(&mut server, 2), Err(error) if error.kind() == Kind::Overload);
+    // The first channel ends, and gives its place back.
+    let reset = Frame::ChannelReset {
+        channel: 0,
+        outcome: Outcome::Reset(1),
+    };
+    assert!(attack(&mut server, &mut rogue, &[reset]).is_empty());
+    let mut second = accept(&mut server, 2).unwrap();
+    // The packet that was not received told nothing: its frame comes again.
+    let events = attack(&mut server, &mut rogue, &[final_size(2, 9)]);
+    assert_matches!(
+        &events[..],
+        [Event::Channel {
+            update: Update::FinalSize(9),
+            ..
+        }]
+    );
+    let read_point = Frame::ChannelReadPoint { channel: 2, offset: 5 };
+    let events = attack(&mut server, &mut rogue, &[read_point]);
+    let [Event::Channel { update, .. }] = &events[..] else {
+        panic!("{events:?}")
+    };
+    second.update(*update);
+    assert_eq!(second.delivery(), Some(Outcome::Integrity));
 }
 
 /// The bytes of each [`Event::Stream`] in `events`, in order.

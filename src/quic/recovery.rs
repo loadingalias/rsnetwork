@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use rstypes::capacity::{Budget, Credit};
 use rstypes::time::Instant;
 
+use super::attached::ChannelId;
 use super::congestion::{CongestionControl, Controller, initial_window};
 use super::connection::DATAGRAM_MIN;
 use super::frame::{Ack, EcnCounts, Frame};
@@ -478,6 +479,8 @@ pub(super) enum Record {
     Range(DataRange),
     Limit(u8),
     Control(StreamId, u8),
+    /// A frame of an attached channel.
+    Channel(ChannelId, u8),
     HandshakeDone,
     /// A probe of the datagram size, which is alone in its packet. The recovery layer takes it.
     Mtu(usize),

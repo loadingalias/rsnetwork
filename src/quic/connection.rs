@@ -40,6 +40,7 @@ use rustls::quic::{
 };
 use rustls::{ClientSide, ServerSide};
 
+use super::attached::Channels;
 use super::cid::{CONNECTION_IDS_MAX, Id, Ids};
 use super::crypto;
 use super::endpoint::{self, Issuer};
@@ -71,6 +72,10 @@ pub struct Limits {
     pub congestion_control: CongestionControl,
     /// The maximum number of separate side-flow packet number spaces. Zero disables side-flow admission.
     pub side_flows_max: u16,
+    /// The most [attached channels](super::attached) that the peer has open at one time on this
+    /// connection, or `None` when the connection takes none and opens none: both ends must offer
+    /// the extension. Zero opens channels and takes none.
+    pub attached_channels_max: Option<u32>,
     /// The time with no activity after which the connection ends, or `None` for no limit of this
     /// end. The connection uses the smaller of this time and the time of the peer, and at least
     /// three probe timeouts (RFC 9000, section 10.1).
@@ -161,6 +166,7 @@ impl Limits {
     pub const DEFAULT: Self = Self {
         congestion_control: CongestionControl::Cubic,
         side_flows_max: 0,
+        attached_channels_max: None,
         idle_timeout: Some(Duration::from_secs(30)),
         handshake_timeout: Duration::from_secs(10),
         datagram_bytes_max: DATAGRAM_MIN,
@@ -859,6 +865,7 @@ pub struct Connection {
     /// chooses a configuration or checks an identity.
     message: usize,
     streams: Streams,
+    channels: Channels,
     /// The opened packet whose frames the engine reads, after a frame that gave an event.
     reading: Option<Reading>,
     /// The packets that the engine did not take: it had no room for their stream data.
@@ -1298,6 +1305,7 @@ impl Connection {
                 },
                 budget,
             ),
+            channels: Channels::new(side, limits.attached_channels_max, budget),
             reading: None,
             refused: 0,
             capture: None,
@@ -1345,6 +1353,7 @@ impl Connection {
                 .limits
                 .unreliable_bytes_max
                 .map(|_| stream::UNRELIABLE_FRAME_BYTES_MAX),
+            attached_channels_max: self.channels.offered(),
             ..Parameters::default()
         }
     }
@@ -1995,6 +2004,7 @@ impl Connection {
                     || self.handshake_done
                     || self.path_frames()
                     || self.streams.control_pending()
+                    || self.channels.pending()
                     || self.spaces.iter().any(|space| space.send.pending())));
         self.sides.admit(flow, &mut self.paths, bytes as u64, now, control)
     }
@@ -2070,6 +2080,30 @@ impl Connection {
         } else {
             Err(CLOCK)
         }
+    }
+
+    /// The channels of the connection, and whether the connection takes a call of the application.
+    pub(super) fn channels(&mut self) -> (&mut Channels, Result<(), Error>) {
+        let live = self.live();
+        (&mut self.channels, live)
+    }
+
+    /// The identity of this connection as the parent of its attached channels.
+    pub(super) const fn channel_key(&self) -> Option<u64> {
+        self.channels.identity()
+    }
+
+    /// Retires the connection as a parent of [attached channels](super::attached): each channel
+    /// ends with [`Outcome::ParentEnd`](super::attached::Outcome::ParentEnd) at both ends, and the
+    /// connection takes no channel after it. The streams of the connection go on. The owner of
+    /// the connection calls it when it retires the connection, reloads its trust, or changes an
+    /// identity: a channel must not outlive the configuration that authenticated its parent.
+    ///
+    /// Refuses with the error of a connection that ended.
+    pub fn retire(&mut self) -> Result<(), Error> {
+        self.live()?;
+        self.channels.retire();
+        Ok(())
     }
 
     /// Refuses a call of the application after the connection ended.

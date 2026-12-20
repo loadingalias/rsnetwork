@@ -1,12 +1,19 @@
-//! The frame codec of version 1 (RFC 9000, section 19) and the DATAGRAM frame (RFC 9221): a parser
-//! that gives each frame as views of the payload of its packet, the permitted frames of each kind
-//! of packet, and a writer.
+//! The frame codec of version 1 (RFC 9000, section 19), the DATAGRAM frame (RFC 9221), and the
+//! provisional frames of attached channels: a parser that gives each frame as views of the payload
+//! of its packet, the permitted frames of each kind of packet, and a writer.
 
 use core::fmt;
 use core::ops::RangeInclusive;
 
+use super::attached::Outcome;
 use super::packet::Kind;
 use super::{ConnectionId, ErrorCode, Reader, VARINT_MAX, Writer};
+
+/// The types of the frames of attached channels. They are provisional: random values with no
+/// registration (RFC 9000, section 22.1.2), which can change before the format is published.
+pub(crate) const CHANNEL_FINAL_SIZE: u64 = 0x1b9e_a9c8;
+pub(crate) const CHANNEL_RESET: u64 = 0x1b9e_a9c9;
+pub(crate) const CHANNEL_READ_POINT: u64 = 0x1b9e_a9ca;
 
 /// The largest stream count of MAX_STREAMS and STREAMS_BLOCKED: 2^60 (RFC 9000, section 19.11).
 pub const STREAMS_MAX: u64 = 1 << 60;
@@ -218,6 +225,31 @@ pub enum Frame<'a> {
         /// The data.
         data: &'a [u8],
     },
+    /// The final size of a direction of an attached channel: the bytes that the end that sends
+    /// the frame gives to the channel.
+    ChannelFinalSize {
+        /// The channel.
+        channel: u64,
+        /// The final size of the direction.
+        final_size: u64,
+    },
+    /// The early end of an attached channel.
+    ChannelReset {
+        /// The channel.
+        channel: u64,
+        /// The outcome of the end that sends the frame. `Complete` and `Partial` have no frame: a
+        /// direction completes at its read point, and only the end that sent the bytes knows that
+        /// its delivery is partial.
+        outcome: Outcome,
+    },
+    /// The read point of an attached channel: the bytes of the channel that the consumer of the
+    /// end that sends the frame read.
+    ChannelReadPoint {
+        /// The channel.
+        channel: u64,
+        /// The bytes that the consumer read.
+        offset: u64,
+    },
 }
 
 /// A frame that is not valid: close the connection with `code`, and name `frame_type`, the type of
@@ -373,6 +405,25 @@ impl<'a> Frame<'a> {
                 data: reader.take(reader.rest().len())?,
             },
             0x31 => Self::Datagram { data: sized(reader)? },
+            CHANNEL_FINAL_SIZE => Self::ChannelFinalSize {
+                channel: reader.varint()?,
+                final_size: reader.varint()?,
+            },
+            CHANNEL_RESET => {
+                let channel = reader.varint()?;
+                let outcome = match reader.varint()? {
+                    0 => Outcome::Reset(reader.varint()?),
+                    1 => Outcome::Integrity,
+                    2 => Outcome::ParentEnd,
+                    3 => Outcome::Refused,
+                    _ => return None,
+                };
+                Self::ChannelReset { channel, outcome }
+            }
+            CHANNEL_READ_POINT => Self::ChannelReadPoint {
+                channel: reader.varint()?,
+                offset: reader.varint()?,
+            },
             _ => return None,
         };
         Some(frame)
@@ -394,7 +445,10 @@ impl<'a> Frame<'a> {
             Self::NewToken { .. }
             | Self::RetireConnectionId { .. }
             | Self::PathResponse { .. }
-            | Self::HandshakeDone => {
+            | Self::HandshakeDone
+            | Self::ChannelFinalSize { .. }
+            | Self::ChannelReset { .. }
+            | Self::ChannelReadPoint { .. } => {
                 matches!(kind, Kind::OneRtt)
             }
             Self::ResetStream { .. }
@@ -442,6 +496,7 @@ impl<'a> Frame<'a> {
             } => retire_prior_to <= sequence && !id.as_bytes().is_empty(),
             Self::NewToken { token } => !token.is_empty(),
             Self::Padding { len } => len > 0,
+            Self::ChannelReset { outcome, .. } => !matches!(outcome, Outcome::Complete | Outcome::Partial),
             _ => true,
         };
         if fits { Ok(()) } else { Err(WriteError::Value) }
@@ -480,7 +535,19 @@ impl<'a> Frame<'a> {
                 sequence: first,
                 retire_prior_to: second,
                 ..
+            }
+            | Self::ChannelFinalSize {
+                channel: first,
+                final_size: second,
+            }
+            | Self::ChannelReadPoint {
+                channel: first,
+                offset: second,
             } => first.max(second),
+            Self::ChannelReset { channel, outcome } => match outcome {
+                Outcome::Reset(code) => channel.max(code),
+                _ => channel,
+            },
             Self::Crypto { offset: value, .. }
             | Self::MaxData { max: value }
             | Self::MaxStreams { max: value, .. }
@@ -589,6 +656,37 @@ impl<'a> Frame<'a> {
                 writer.u8(0x31)?;
                 sized_out(writer, data)
             }
+            Self::ChannelFinalSize {
+                channel: first,
+                final_size: second,
+            }
+            | Self::ChannelReadPoint {
+                channel: first,
+                offset: second,
+            } => {
+                writer.varint(if matches!(self, Self::ChannelFinalSize { .. }) {
+                    CHANNEL_FINAL_SIZE
+                } else {
+                    CHANNEL_READ_POINT
+                })?;
+                writer.varint(first)?;
+                writer.varint(second)
+            }
+            Self::ChannelReset { channel, outcome } => {
+                writer.varint(CHANNEL_RESET)?;
+                writer.varint(channel)?;
+                match outcome {
+                    Outcome::Reset(code) => {
+                        writer.varint(0)?;
+                        writer.varint(code)
+                    }
+                    Outcome::Integrity => writer.varint(1),
+                    Outcome::ParentEnd => writer.varint(2),
+                    Outcome::Refused => writer.varint(3),
+                    // `check` refuses these outcomes before.
+                    Outcome::Complete | Outcome::Partial => None,
+                }
+            }
         }
     }
 }
@@ -684,6 +782,21 @@ impl fmt::Debug for Frame<'_> {
             Self::PathChallenge { .. } => f.write_str("PathChallenge"),
             Self::PathResponse { .. } => f.write_str("PathResponse"),
             Self::HandshakeDone => f.write_str("HandshakeDone"),
+            Self::ChannelFinalSize { channel, final_size } => f
+                .debug_struct("ChannelFinalSize")
+                .field("channel", channel)
+                .field("final_size", final_size)
+                .finish(),
+            Self::ChannelReset { channel, outcome } => f
+                .debug_struct("ChannelReset")
+                .field("channel", channel)
+                .field("outcome", outcome)
+                .finish(),
+            Self::ChannelReadPoint { channel, offset } => f
+                .debug_struct("ChannelReadPoint")
+                .field("channel", channel)
+                .field("offset", offset)
+                .finish(),
         }
     }
 }

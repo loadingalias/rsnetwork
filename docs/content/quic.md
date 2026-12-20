@@ -287,6 +287,14 @@ sends it again. It refuses with `Kind::Unsupported` when the peer takes none, an
 64 datagrams and `unreliable_bytes_max` bytes for your reads, and the oldest one drops first. At
 most 4 of them are views of their received regions at one time, and the others are copies.
 
+## Send sealed bytes on an attached channel
+
+A QUIC connection of the core can be the parent of attached channels: byte streams for payloads
+that your application sealed before, with no second encryption pass and no transport
+confidentiality. Both ends set `Limits::attached_channels_max`. See
+[send sealed bytes on an attached channel](attached-channels.md). The bindings have no channel
+type yet.
+
 ## Close a connection
 
 `Connection::close(code)` ends the connection with a code of your protocol. Each stream ends,

@@ -84,6 +84,10 @@ pub struct Parameters {
     /// The largest DATAGRAM frame that this end receives, or `None` when it receives none
     /// (RFC 9221).
     pub datagram_bytes_max: Option<u64>,
+    /// The most attached channels that the peer can have open at one time, or `None` when this
+    /// end takes no frame of attached channels. The parameter is provisional: its identifier is a
+    /// random value with no registration (RFC 9000, section 22.1.2).
+    pub attached_channels_max: Option<u64>,
 }
 
 impl fmt::Debug for Parameters {
@@ -135,6 +139,7 @@ impl Default for Parameters {
             initial_source_cid: None,
             retry_source_cid: None,
             datagram_bytes_max: None,
+            attached_channels_max: None,
         }
     }
 }
@@ -166,6 +171,7 @@ mod id {
     pub(super) const INITIAL_SOURCE_CID: u64 = 0x0f;
     pub(super) const RETRY_SOURCE_CID: u64 = 0x10;
     pub(super) const DATAGRAM_MAX: u64 = 0x20;
+    pub(super) const ATTACHED_CHANNELS_MAX: u64 = 0x17a7_390f;
 }
 
 /// The end that sent a set of parameters.
@@ -203,7 +209,8 @@ impl Parameters {
     /// client. A parameter that this end does not know is ignored (RFC 9000, section 7.4.2).
     pub fn parse(bytes: &[u8], sender: Sender) -> Result<Self, ParameterError> {
         let mut parameters = Self::default();
-        // A bit for each known identifier: 0x00 to 0x10, and 0x20 as bit 17.
+        // A bit for each known identifier: 0x00 to 0x10, 0x20 as bit 17, and attached channels
+        // as bit 18.
         let mut seen = 0_u32;
         let mut reader = Reader::new(bytes);
         while !reader.rest().is_empty() {
@@ -216,6 +223,7 @@ impl Parameters {
             let bit = match id {
                 0x00..=0x10 => Some(id),
                 id::DATAGRAM_MAX => Some(17),
+                id::ATTACHED_CHANNELS_MAX => Some(18),
                 _ => None,
             };
             let Some(bit) = bit else {
@@ -263,6 +271,7 @@ impl Parameters {
             id::INITIAL_SOURCE_CID => self.initial_source_cid = Some(cid()?),
             id::RETRY_SOURCE_CID if server => self.retry_source_cid = Some(cid()?),
             id::DATAGRAM_MAX => self.datagram_bytes_max = Some(integer()?),
+            id::ATTACHED_CHANNELS_MAX => self.attached_channels_max = Some(integer()?),
             _ => return None,
         }
         Some(())
@@ -360,7 +369,12 @@ impl Parameters {
             Some(size) => Some(Value::integer(size)?),
             None => None,
         };
-        parameter(id::DATAGRAM_MAX, datagram)
+        parameter(id::DATAGRAM_MAX, datagram)?;
+        let channels = match self.attached_channels_max {
+            Some(max) => Some(Value::integer(max)?),
+            None => None,
+        };
+        parameter(id::ATTACHED_CHANNELS_MAX, channels)
     }
 }
 

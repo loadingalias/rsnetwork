@@ -888,6 +888,7 @@ fn transport_parameters_write_and_parse_back_and_the_defaults_take_no_bytes() {
         initial_source_cid: ConnectionId::new(&[2; 8]),
         retry_source_cid: ConnectionId::new(&[5; 8]),
         datagram_bytes_max: Some(1_200),
+        attached_channels_max: Some(8),
     };
     let mut bytes = vec![0; parameters.encoded_len().unwrap()];
     assert_eq!(parameters.write(&mut bytes), Some(bytes.len()));

@@ -176,6 +176,14 @@ pub enum Event {
     /// one arrived. Thus [`Connection::migrate`](super::Connection::migrate), which gave false,
     /// can move the client now.
     SpareId,
+    /// A frame of the peer changed an attached channel that the application of this end has.
+    /// Give the update to [`Channel::update`](super::attached::Channel::update).
+    Channel {
+        /// The channel.
+        channel: super::attached::ChannelId,
+        /// What changed.
+        update: super::attached::Update,
+    },
 }
 
 impl fmt::Debug for Event {
@@ -210,6 +218,11 @@ impl fmt::Debug for Event {
             Self::Openable(direction) => f.debug_tuple("Openable").field(direction).finish(),
             Self::Unreliable(data) => f.debug_tuple("Unreliable").field(&data.initialized()).finish(),
             Self::SpareId => f.write_str("SpareId"),
+            Self::Channel { channel, update } => f
+                .debug_struct("Channel")
+                .field("channel", channel)
+                .field("update", update)
+                .finish(),
         }
     }
 }

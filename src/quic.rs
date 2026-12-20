@@ -56,6 +56,7 @@
 //!   [`SecureRandom`](rustls::crypto::SecureRandom), so a seeded source replays each packet byte
 //!   for byte.
 
+pub mod attached;
 mod cid;
 mod congestion;
 mod connection;

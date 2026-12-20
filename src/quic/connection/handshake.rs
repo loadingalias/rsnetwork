@@ -261,6 +261,7 @@ impl Connection {
         }
         self.peer = Some(parameters);
         self.streams.peer(&parameters);
+        self.channels.peer(&parameters);
         self.paths.active.ack_delay_max = parameters.ack_delay_max;
         self.paths.active.mtu.limit(parameters.udp_payload_bytes_max);
         self.idle = match (self.limits.idle_timeout, parameters.idle_timeout) {

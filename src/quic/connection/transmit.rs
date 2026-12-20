@@ -208,6 +208,7 @@ impl Connection {
                     || self.ping
                     || self.path_frames()
                     || self.ids.pending()
+                    || self.channels.pending()
                     || self.streams.pending()))
     }
 
@@ -697,6 +698,7 @@ impl Connection {
                 }
                 if level == Level::Data {
                     self.ids.write(&mut output);
+                    self.channels.write(&mut output);
                     self.streams.write(&mut output);
                 }
                 if space.probe && output.room() == after_ack {
