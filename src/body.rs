@@ -33,6 +33,7 @@ use rstypes::capacity::{Budget, Permit};
 use crate::drive::{Error, Kind};
 
 use crate::message::{Fields, Marks};
+use crate::watch::Ends;
 
 /// The terminal outcome of a body. Only `Complete` makes the bytes a complete value.
 #[derive(Clone, Debug)]
@@ -329,9 +330,16 @@ pub(crate) struct Inflow {
     discarded: u64,
     /// The bytes whose credit went back to the peer.
     credited: u64,
+    ends: Ends,
 }
 
 impl Inflow {
+    /// Gives the end of the body to the hook through `ends`: now, when the consumer has it, or
+    /// when it comes.
+    pub(crate) fn watch(&mut self, ends: Ends) {
+        self.ends.arm(ends, self.consumer.outcome());
+    }
+
     /// Takes `data`, the next bytes of the body. Refuses with [`Kind::Overload`] when the budget
     /// cannot pay for the copy of a part that has no view: reset the stream.
     pub(crate) fn data(&mut self, data: Lease, budget: &Budget) -> Result<(), Error> {
@@ -425,6 +433,7 @@ impl Inflow {
             }
             None => {
                 if let Some(outcome) = self.outcome.take() {
+                    self.ends.ended(&outcome);
                     self.consumer.end(outcome);
                 }
             }

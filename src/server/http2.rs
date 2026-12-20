@@ -25,6 +25,7 @@ use crate::link::Link;
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 use crate::value::{Field, Method, Status};
+use crate::watch::Waits;
 
 /// Where the request of a stream is.
 #[derive(Debug)]
@@ -81,6 +82,7 @@ const SHORT: Error = misuse("the body is shorter than the length of the response
 #[derive(Debug)]
 struct Exchange {
     id: u32,
+    waits: Waits,
     stage: Stage,
     inflow: Inflow,
     /// The `content-length` of the request.
@@ -106,6 +108,7 @@ impl Exchange {
     fn new(id: u32, stage: Stage) -> Self {
         Self {
             id,
+            waits: Waits::new(),
             stage,
             inflow: Inflow::default(),
             declared: None,
@@ -399,7 +402,7 @@ impl Http {
     /// with `REFUSED_STREAM`, so the client can send it again.
     pub(super) fn h2_next(&mut self) -> Option<(Stream, RequestHead)> {
         let shutdown = self.shutdown.is_some();
-        let h2 = self.h2();
+        let (_, h2, _) = h2_of(&mut self.link);
         let mut at = 0;
         while h2.fresh > 0 && at < h2.order.len() {
             let index = h2.order[at].1;
@@ -418,7 +421,12 @@ impl Http {
             let Stage::Fresh(head) = core::mem::replace(&mut exchange.stage, Stage::Given) else {
                 continue;
             };
-            return Some((Stream(u64::from(exchange.id)), head));
+            let stream = Stream(u64::from(exchange.id));
+            self.watch.opened(stream);
+            self.watch.request_received(stream, &head);
+            // The end of the request body goes to the hook after its head.
+            exchange.inflow.watch(self.watch.ends(stream));
+            return Some((stream, head));
         }
         None
     }
@@ -521,12 +529,16 @@ impl Http {
             return Ok(Settled::Full);
         }
         // A handler that closed a stream before its response ended cancels it.
-        let exchange = &mut self.h2().exchanges[index];
+        let (_, h2, _) = h2_of(&mut self.link);
+        let exchange = &mut h2.exchanges[index];
         if exchange.closed
             && matches!(exchange.stage, Stage::Given)
             && !exchange.ended
             && exchange.out.is_none_or(|out| !(out.flow.finished || out.flow.last))
         {
+            if exchange.reset.is_none() {
+                self.watch.reset(Stream(u64::from(exchange.id)));
+            }
             exchange.refuse(ErrorCode::CANCEL, Outcome::Cancelled);
         }
         // A finished response of a closed stream ends the request too (RFC 9113, section 8.1).
@@ -925,10 +937,14 @@ impl Http {
         }
         // The DATA frame of the last declared byte ends the stream.
         let last = out.end == BodyEnd::Length && out.flow.length == Some(out.flow.written + len);
-        let index = self.h2_chunk_sent(stream, now)?.ok_or(CHUNK_WAITS)?;
+        let Some(index) = self.h2_chunk_sent(stream, now)? else {
+            self.h2_blocked(stream);
+            return Err(CHUNK_WAITS);
+        };
         // No drive moves this exchange.
-        let (session, h2, outbound) = self.h2_parts();
+        let (session, h2, outbound) = h2_of(&mut self.link);
         let exchange = &mut h2.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         if let Some(out) = &mut exchange.out {
             out.flow
                 .write(session.connection(), outbound, exchange.id, data, last)?;
@@ -982,8 +998,10 @@ impl Http {
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
         let Some(index) = self.h2_chunk_sent(stream, now)? else {
+            self.h2_blocked(stream);
             return Ok(false);
         };
+        h2_of(&mut self.link).1.exchanges[index].waits.went(&self.watch, stream);
         let heads = (&mut self.heads, self.limits.head.head_bytes);
         let (session, h2, outbound) = h2_of(&mut self.link);
         let exchange = &mut h2.exchanges[index];
@@ -1000,13 +1018,25 @@ impl Http {
         Ok(true)
     }
 
+    /// A write of `stream` waits for the chunk before.
+    fn h2_blocked(&mut self, stream: Stream) {
+        let (_, h2, _) = h2_of(&mut self.link);
+        if let Some(index) = h2.find(stream) {
+            h2.exchanges[index].waits.refused(&self.watch, stream);
+        }
+    }
+
     pub(super) fn h2_cancel(&mut self, stream: Stream) {
-        let h2 = self.h2();
+        let (_, h2, _) = h2_of(&mut self.link);
         let Some(index) = h2.find(stream) else { return };
         let exchange = &mut h2.exchanges[index];
         if !matches!(exchange.stage, Stage::Given) || exchange.out.is_some_and(|out| out.flow.finished && out.complete)
         {
             return;
+        }
+        // The reset goes before the end of the request body, which the refusal gives.
+        if exchange.reset.is_none() && !exchange.ended {
+            self.watch.reset(stream);
         }
         exchange.refuse(ErrorCode::CANCEL, Outcome::Cancelled);
         if let Some(out) = &mut exchange.out {

@@ -34,6 +34,10 @@ use {
     std::sync::Arc,
 };
 
+#[cfg(feature = "hook")]
+mod counting;
+#[cfg(feature = "hook")]
+mod events;
 #[cfg_attr(
     feature = "os-entropy",
     expect(dead_code, reason = "each test file uses some of the fixtures")
@@ -981,6 +985,178 @@ fn a_marked_field_goes_never_indexed_each_time_and_a_server_sends_the_received_m
         assert!(pair.server.respond(stream, &response, at(0)).unwrap());
         assert_eq!(marks(pair.response(sent, at(0)).unwrap().fields()), expected);
     }
+}
+
+/// NET Instrumentation Hook: each event of HTTP/2 comes once, at its code point, with the stream
+/// of its exchange. No event shows a field value, a target, or the text of an extension method.
+#[cfg(feature = "hook")]
+#[test]
+fn each_hook_event_of_http2_comes_once_at_its_code_point_and_shows_no_field_value() {
+    use rsnetwork::hook::{Direction, End, Event, Head};
+    events::record();
+    let mut pair = Pair::plain();
+    let secret = [Field::new(b"x-secret", b"s3cr3t-v4lue").unwrap()];
+    let purge = Request {
+        method: Method::new(b"PURGE").unwrap(),
+        fields: &secret,
+        ..get(b"/private-target")
+    };
+    let a = pair.send(&purge, later(), at(0));
+    let (first, _) = pair.request(at(0));
+    pair.answer(first, b"one", at(0));
+    pair.response(a, at(0)).unwrap();
+    assert_matches!(pair.collect(a, at(0)), (_, Collect::Complete(None)));
+    // The first chunk of the response of `b` is one byte larger than the window of its stream,
+    // so the next write waits until the client reads.
+    let b = pair.send(&get(b"/b"), later(), at(0));
+    let (second, _) = pair.request(at(0));
+    let chunk = vec![7; 4 * FRAME];
+    assert!(
+        pair.server
+            .respond(second, &ok(Some(chunk.len() as u64 + 1)), at(0))
+            .unwrap()
+    );
+    pair.server.write(second, &Lease::from(chunk.clone()), at(0)).unwrap();
+    let last = Lease::from(&b"!"[..]);
+    assert_matches!(pair.server.write(second, &last, at(0)), Err(error) if error.kind() == Kind::Overload);
+    pair.response(b, at(0)).unwrap();
+    let mut region = WriteLoan::new(Vec::with_capacity(chunk.len() + 1));
+    for _ in 0..16 {
+        pair.client.collect(b, at(0), &mut region).unwrap();
+        if pair.server.write(second, &last, at(0)).is_ok() {
+            break;
+        }
+        pair.transport(at(0));
+    }
+    pair.server.finish(second, at(0)).unwrap();
+    pair.transport(at(0));
+    assert_matches!(
+        pair.client.collect(b, at(0), &mut region).unwrap(),
+        Collect::Complete(None)
+    );
+    // The client cancels `c` before its response, and closes.
+    let c = pair.send(&get(b"/c"), later(), at(0));
+    pair.client.cancel(c);
+    pair.client.close(at(0)).unwrap();
+
+    let all = events::all();
+    let side = |sent| {
+        all.iter()
+            .find_map(|event| match *event {
+                Event::Head {
+                    connection,
+                    head: Head::Request { direction, .. },
+                    ..
+                } if direction == sent => Some(connection),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (client, server) = (side(Direction::Sent), side(Direction::Received));
+    let request = |direction, method, fields| Head::Request {
+        direction,
+        method,
+        fields,
+    };
+    let response = |direction, fields| Head::Response {
+        direction,
+        status: Status::new(200).unwrap(),
+        fields,
+    };
+    let head = |connection, stream, head| Event::Head {
+        connection,
+        stream,
+        head,
+    };
+    let opened = |connection, stream| Event::Opened { connection, stream };
+    let ended = |connection, stream, end| Event::Ended {
+        connection,
+        stream,
+        end,
+    };
+    let get = Some(Method::GET);
+    // A received head counts its `content-length` field, which the length of the sender gives.
+    assert_eq!(
+        events::of(client),
+        [
+            Event::Established { connection: client },
+            Event::Selected {
+                connection: client,
+                version: Version::Http2,
+            },
+            opened(client, a),
+            head(client, a, request(Direction::Sent, None, 1)),
+            head(client, a, response(Direction::Received, 1)),
+            ended(client, a, End::Complete),
+            opened(client, b),
+            head(client, b, request(Direction::Sent, get, 0)),
+            head(client, b, response(Direction::Received, 1)),
+            ended(client, b, End::Complete),
+            opened(client, c),
+            head(client, c, request(Direction::Sent, get, 0)),
+            Event::Reset {
+                connection: client,
+                stream: c,
+            },
+            ended(client, c, End::Cancelled),
+            Event::Closed { connection: client },
+        ]
+    );
+    assert_eq!(
+        events::of(server),
+        [
+            Event::Established { connection: server },
+            Event::Selected {
+                connection: server,
+                version: Version::Http2,
+            },
+            opened(server, first),
+            head(server, first, request(Direction::Received, None, 1)),
+            ended(server, first, End::Complete),
+            head(server, first, response(Direction::Sent, 0)),
+            opened(server, second),
+            head(server, second, request(Direction::Received, get, 0)),
+            ended(server, second, End::Complete),
+            head(server, second, response(Direction::Sent, 0)),
+            Event::Blocked {
+                connection: server,
+                stream: second,
+            },
+            Event::Unblocked {
+                connection: server,
+                stream: second,
+            },
+        ]
+    );
+    for event in all {
+        let text = format!("{event:?}");
+        assert!(
+            !["s3cr3t", "private-target", "PURGE"]
+                .iter()
+                .any(|secret| text.contains(secret)),
+            "{text}"
+        );
+    }
+}
+
+/// NET Instrumentation Hook: a selected hook adds no allocation to an exchange.
+#[cfg(feature = "hook")]
+#[test]
+fn a_selected_hook_adds_no_allocation_to_an_exchange() {
+    let exchange = || {
+        let mut pair = Pair::plain();
+        let a = pair.send(&get(b"/"), later(), at(0));
+        let (stream, _) = pair.request(at(0));
+        pair.answer(stream, b"one", at(0));
+        pair.response(a, at(0)).unwrap();
+        pair.collect(a, at(0));
+    };
+    // The first exchange makes each allocation that a process makes one time.
+    exchange();
+    let ((), before) = counting::allocations(exchange);
+    events::record();
+    let ((), after) = counting::allocations(exchange);
+    assert_eq!(after, before);
 }
 
 /// A raw HTTP/2 client: the engine of the core, which sends any field lines.

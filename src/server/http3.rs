@@ -14,10 +14,11 @@ use crate::h1;
 use crate::h2::message::{self, CHUNK_WAITS, line};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX};
 use crate::link::earliest;
-use crate::message::{RequestHead, Stream};
+use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
 use crate::quic::{self, StreamId};
 use crate::value::{Field, Method};
+use crate::watch::{Waits, Watch};
 
 const SHORT: Error = misuse("the body is shorter than the length of the response");
 const STOPPED: Error = Error::new(Kind::Partial, "the client stopped the response");
@@ -56,6 +57,7 @@ struct Out {
 #[derive(Debug)]
 struct Exchange {
     id: StreamId,
+    waits: Waits,
     stage: Stage,
     inflow: Inflow,
     expect: Expect,
@@ -80,6 +82,7 @@ impl Exchange {
     fn new(id: StreamId, stage: Stage) -> Self {
         Self {
             id,
+            waits: Waits::new(),
             stage,
             inflow: Inflow::default(),
             expect: Expect::None,
@@ -143,6 +146,7 @@ pub struct Http3 {
     cleanup: Option<Error>,
     /// The QUIC connection ended, the server closed it, or the engine failed.
     ended: bool,
+    watch: Watch,
 }
 
 impl Http3 {
@@ -174,6 +178,7 @@ impl Http3 {
             failure: None,
             cleanup: None,
             ended: false,
+            watch: Watch::new(),
         })
     }
 
@@ -226,7 +231,11 @@ impl Http3 {
             if let Stage::Fresh(_) = exchange.stage
                 && let Stage::Fresh(head) = mem::replace(&mut exchange.stage, Stage::Given)
             {
-                return Ok(Some((Stream(exchange.id.get()), head)));
+                let stream = Stream(exchange.id.get());
+                self.watch.opened(stream);
+                self.watch.request_received(stream, &head);
+                exchange.inflow.watch(self.watch.ends(stream));
+                return Ok(Some((stream, head)));
             }
         }
         Ok(None)
@@ -364,6 +373,7 @@ impl Http3 {
             framing: 0,
             error: None,
         });
+        self.watch.response_sent(stream, status, fields);
         self.pump(q, now)?;
         Ok(true)
     }
@@ -385,8 +395,12 @@ impl Http3 {
         {
             return Err(misuse("the body passes the length of the response"));
         }
-        let index = self.room(q, stream, now)?.ok_or(CHUNK_WAITS)?;
+        let Some(index) = self.room(q, stream, now)? else {
+            self.blocked(stream);
+            return Err(CHUNK_WAITS);
+        };
         let exchange = &mut self.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         let (before, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
         self.h3.data(exchange.id, data, false)?;
         let (after, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
@@ -429,9 +443,11 @@ impl Http3 {
         }
         message::sendable(trailers)?;
         let Some(index) = self.room(q, stream, now)? else {
+            self.blocked(stream);
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         self.h3.lines(exchange.id, || message::lines(trailers), true)?;
         exchange.chunk = true;
         if let Some(out) = &mut exchange.out {
@@ -450,8 +466,19 @@ impl Http3 {
         if !matches!(exchange.stage, Stage::Given) || exchange.complete {
             return;
         }
+        // The reset goes before the end of the request body.
+        if exchange.cancel.is_none() {
+            self.watch.reset(stream);
+        }
         exchange.cancel = Some(Code::RequestCancelled);
         exchange.end(Outcome::Cancelled, CANCELLED);
+    }
+
+    /// A write of `stream` waits for the frame before.
+    fn blocked(&mut self, stream: Stream) {
+        if let Some(index) = self.find(stream) {
+            self.exchanges[index].waits.refused(&self.watch, stream);
+        }
     }
 
     /// Gives the response of `stream` the priority `priority` (RFC 9218), as
@@ -635,6 +662,9 @@ impl Http3 {
                     return Err(error);
                 }
             };
+            if q.negotiated().is_some() {
+                self.watch.ready(Version::Http3);
+            }
             match step {
                 Step::Wait => {
                     if self.shutdown.is_some() && self.h3.drained() {
@@ -818,6 +848,7 @@ impl Http3 {
         if mem::replace(&mut self.ended, true) {
             return;
         }
+        self.watch.closed();
         if let Err(error) = result {
             self.failure.get_or_insert(error);
         }

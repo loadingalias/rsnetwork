@@ -30,6 +30,8 @@ coding = ["rsnetwork/coding"]
 # The stub resolver with HTTPS records on the sockets of Tokio (`dns`).
 dns = ["rsnetwork/dns"]
 futures-io = ["dep:futures-io"]
+# The instrumentation hook of `rsnetwork::hook`.
+hook = ["rsnetwork/hook"]
 http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]
 

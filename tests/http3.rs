@@ -5,6 +5,8 @@
 //! accepted streams and refuses new ones, and the cancel of one stream ends only that stream.
 #![cfg(feature = "os-entropy")]
 
+#[cfg(feature = "hook")]
+mod events;
 #[expect(dead_code, reason = "the QUIC suites share the path and its impairment profiles")]
 mod quic_path;
 
@@ -241,6 +243,92 @@ fn ok(length: Option<u64>) -> Response<'static> {
 
 /// The wrong implementation that this test catches: a server that reports a complete delivery
 /// when the handler finished, before the peer acknowledged the bytes.
+/// NET Instrumentation Hook: each event of HTTP/3 comes once, at its code point: the end of the
+/// QUIC handshake establishes each connection, and the close of the client ends both.
+#[cfg(feature = "hook")]
+#[test]
+fn each_hook_event_of_http3_comes_once_at_its_code_point() {
+    use rsnetwork::hook::{Direction, End, Event, Head};
+    events::record();
+    let mut duo = Duo::new();
+    let a = duo.send(&get(b"/a"), later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    duo.answer(stream, b"one", ms(0));
+    duo.response(a, ms(0)).unwrap();
+    assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"one");
+    duo.client.close(&mut duo.cq, ms(0)).unwrap();
+    duo.transport(ms(0));
+
+    let all = events::all();
+    let first = |wanted| {
+        all.iter()
+            .find_map(|event| match *event {
+                Event::Head {
+                    connection,
+                    head: Head::Request { direction, .. },
+                    ..
+                } if direction == wanted => Some(connection),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (client, server) = (first(Direction::Sent), first(Direction::Received));
+    let head = |connection, stream, head| Event::Head {
+        connection,
+        stream,
+        head,
+    };
+    let request = |direction| Head::Request {
+        direction,
+        method: Some(Method::GET),
+        fields: 0,
+    };
+    let response = |direction, fields| Head::Response {
+        direction,
+        status: Status::new(200).unwrap(),
+        fields,
+    };
+    let ready = |connection| {
+        [
+            Event::Established { connection },
+            Event::Selected {
+                connection,
+                version: Version::Http3,
+            },
+        ]
+    };
+    let ended = |connection, stream, end| Event::Ended {
+        connection,
+        stream,
+        end,
+    };
+    // The client receives the `content-length` field, which the length of the server gives.
+    let mut expected = ready(client).to_vec();
+    expected.extend([
+        Event::Opened {
+            connection: client,
+            stream: a,
+        },
+        head(client, a, request(Direction::Sent)),
+        head(client, a, response(Direction::Received, 1)),
+        ended(client, a, End::Complete),
+        Event::Closed { connection: client },
+    ]);
+    assert_eq!(events::of(client), expected);
+    let mut expected = ready(server).to_vec();
+    expected.extend([
+        Event::Opened {
+            connection: server,
+            stream,
+        },
+        head(server, stream, request(Direction::Received)),
+        ended(server, stream, End::Complete),
+        head(server, stream, response(Direction::Sent, 0)),
+        Event::Closed { connection: server },
+    ]);
+    assert_eq!(events::of(server), expected);
+}
+
 #[test]
 fn a_complete_delivery_needs_the_acknowledgement_of_each_byte_and_a_stop_after_the_finish_makes_it_partial() {
     let mut duo = Duo::new();

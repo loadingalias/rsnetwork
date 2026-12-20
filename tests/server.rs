@@ -6,6 +6,8 @@
 
 #[cfg(feature = "http")]
 mod counting;
+#[cfg(all(feature = "hook", feature = "os-entropy"))]
+mod events;
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
@@ -274,6 +276,132 @@ fn records(mut bytes: &[u8]) -> Vec<&[u8]> {
 #[cfg(feature = "os-entropy")]
 fn full_record(record: &[u8]) -> bool {
     record.len() == 5 + RECORD + 1 + 16
+}
+
+/// NET Instrumentation Hook: each event of HTTP/1.1 over TLS comes once, at its code point. The
+/// client queues its first request before the end of the TLS handshake, so its exchange opens
+/// before its connection is established.
+#[cfg(all(feature = "hook", feature = "os-entropy"))]
+#[test]
+fn each_hook_event_of_http1_over_tls_comes_once_at_its_code_point() {
+    use rsnetwork::hook::{Direction, End, Event, Head};
+    use rsnetwork::message::Version;
+    events::record();
+    let (mut client, mut server) = (tls_client(&[b"http/1.1"]), tls(&[b"http/1.1"]));
+    let (stream, _) = handshake(&mut client, &mut server);
+    assert!(server.respond(stream, &ok(Some(3)), at(0)).unwrap());
+    server.write(stream, &Lease::from(&b"one"[..]), at(0)).unwrap();
+    server.finish(stream, at(0)).unwrap();
+    let bytes = take(&mut server);
+    give_client(&mut client, &bytes);
+    assert!(client.response(at(0)).unwrap().is_some());
+    let mut region = WriteLoan::new(Vec::with_capacity(16));
+    assert_matches!(
+        client.collect(at(0), &mut region).unwrap(),
+        rsnetwork::body::Collect::Complete(None)
+    );
+    // The client cancels the next exchange before its response, and closes.
+    assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
+    client.cancel();
+    client.close(at(0)).unwrap();
+
+    let all = events::all();
+    let first = |wanted| {
+        all.iter()
+            .find_map(|event| match *event {
+                Event::Head {
+                    connection,
+                    head: Head::Request { direction, .. },
+                    ..
+                } if direction == wanted => Some(connection),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (near, far) = (first(Direction::Sent), first(Direction::Received));
+    let streams: Vec<Stream> = events::of(near)
+        .iter()
+        .filter_map(|event| match *event {
+            Event::Opened { stream, .. } => Some(stream),
+            _ => None,
+        })
+        .collect();
+    let [one, two] = streams[..] else {
+        panic!("the client opened two exchanges: {streams:?}")
+    };
+    assert_eq!((one.id(), two.id(), stream.id()), (1, 2, 1));
+    let head = |connection, stream, head| Event::Head {
+        connection,
+        stream,
+        head,
+    };
+    let request = |direction, fields| Head::Request {
+        direction,
+        method: Some(Method::GET),
+        fields,
+    };
+    let response = |direction, fields| Head::Response {
+        direction,
+        status: Status::new(200).unwrap(),
+        fields,
+    };
+    let selected = |connection| Event::Selected {
+        connection,
+        version: Version::Http11,
+    };
+    // The server receives the `host` field and the client the `content-length` field, which the
+    // other end writes from the authority and from the length.
+    assert_eq!(
+        events::of(near),
+        [
+            Event::Opened {
+                connection: near,
+                stream: one
+            },
+            head(near, one, request(Direction::Sent, 0)),
+            Event::Established { connection: near },
+            selected(near),
+            head(near, one, response(Direction::Received, 1)),
+            Event::Ended {
+                connection: near,
+                stream: one,
+                end: End::Complete,
+            },
+            Event::Opened {
+                connection: near,
+                stream: two
+            },
+            head(near, two, request(Direction::Sent, 0)),
+            Event::Reset {
+                connection: near,
+                stream: two
+            },
+            Event::Ended {
+                connection: near,
+                stream: two,
+                end: End::Cancelled,
+            },
+            Event::Closed { connection: near },
+        ]
+    );
+    assert_eq!(
+        events::of(far),
+        [
+            Event::Established { connection: far },
+            selected(far),
+            Event::Opened {
+                connection: far,
+                stream
+            },
+            head(far, stream, request(Direction::Received, 1)),
+            Event::Ended {
+                connection: far,
+                stream,
+                end: End::Complete,
+            },
+            head(far, stream, response(Direction::Sent, 0)),
+        ]
+    );
 }
 
 #[test]

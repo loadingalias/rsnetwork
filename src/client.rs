@@ -61,10 +61,11 @@ use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
 use crate::host::{Connection, Io, Wait};
 use crate::link::{Link, earliest, heads, queues};
-use crate::message::ResponseHead;
+use crate::message::{ResponseHead, Version};
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Closure, Negotiated, Tls};
 use crate::value::{Authority, Field, Method, Target};
+use crate::watch::{Waits, Watch};
 
 #[cfg(feature = "tls")]
 pub use alpn::Http;
@@ -242,6 +243,8 @@ pub struct Http1 {
     body: Consumer,
     /// The failure that ended the client before its connection did, for example a deadline.
     end: Option<Error>,
+    watch: Watch,
+    waits: Waits,
 }
 
 impl Http1 {
@@ -292,6 +295,8 @@ impl Http1 {
             framing: Framing::Length(0),
             body: Consumer::new(),
             end: None,
+            watch: Watch::new(),
+            waits: Waits::new(),
         }
     }
 
@@ -320,6 +325,8 @@ impl Http1 {
         if deadline.lifetime().instant().domain() != self.clock {
             return Err(misuse("the deadline is not on the clock of the client"));
         }
+        // A connection with no TLS is established before its first exchange.
+        self.watch.link(&mut self.link, Version::Http11);
         match self.state {
             State::Head => return Err(misuse("the response of the request before has no head yet")),
             State::Body | State::Arrived => self.cancel(),
@@ -366,6 +373,10 @@ impl Http1 {
         if request.length == Some(0) {
             engine.finish(outbound)?;
         }
+        self.watch.next_exchange();
+        self.watch.opened(self.watch.exchange());
+        self.watch
+            .request_sent(self.watch.exchange(), request.method, request.fields);
         self.state = State::Head;
         self.head = None;
         self.hints = Hints::default();
@@ -384,6 +395,7 @@ impl Http1 {
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
         let sent = engine.send(outbound, data);
+        self.waited(&sent);
         // A refusal of a full queue is a wait, so the call drives also after it.
         self.waits(now)?;
         sent
@@ -396,6 +408,7 @@ impl Http1 {
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
         let finished = engine.finish(outbound);
+        self.waited(&finished);
         // A refusal of a full queue is a wait, so the call drives also after it.
         self.waits(now)?;
         finished
@@ -415,8 +428,10 @@ impl Http1 {
             .then(|| self.heads.acquire().ok())
             .flatten();
         let Some(region) = region else {
+            self.waits.refused(&self.watch, self.watch.exchange());
             return self.waits(now).map(|()| false);
         };
+        self.waits.went(&self.watch, self.watch.exchange());
         let (engine, outbound) = self.link.engine();
         // The queue has a place, so a refusal is final: the section is larger than the region.
         engine.finish_with_trailers(outbound, trailers, region)?;
@@ -516,6 +531,8 @@ impl Http1 {
     pub fn cancel(&mut self) {
         match self.state {
             State::Head | State::Body => {
+                self.watch.reset(self.watch.exchange());
+                self.watch.ended(self.watch.exchange(), &Outcome::Cancelled);
                 self.link.engine().0.cancel_response();
                 self.state = State::Draining;
             }
@@ -530,6 +547,10 @@ impl Http1 {
     /// connection sends `close_notify`. Send the rest of the output, and then
     /// [`release`](Self::release) the client.
     pub fn close(&mut self, now: Instant) -> Result<(), Error> {
+        if matches!(self.state, State::Head | State::Body) {
+            self.watch.ended(self.watch.exchange(), &Outcome::Cancelled);
+        }
+        self.watch.closed();
         self.link.engine().0.close();
         self.state = State::Idle;
         self.deadline = None;
@@ -648,7 +669,9 @@ impl Http1 {
                     return Err(proxy::AUTHENTICATION_REQUIRED);
                 }
                 self.framing = head.head().framing();
-                self.head = Some(ResponseHead::h1_form(head));
+                let head = ResponseHead::h1_form(head);
+                self.watch.response_received(self.watch.exchange(), &head);
+                self.head = Some(head);
                 self.state = State::Body;
                 if let Some(deadline) = &mut self.deadline {
                     deadline.progress(now);
@@ -668,6 +691,7 @@ impl Http1 {
             Some(ClientEvent::End(_)) if self.state == State::Draining => {}
             Some(ClientEvent::End(outcome)) => {
                 let outcome = self.unnotified(outcome);
+                self.watch.ended(self.watch.exchange(), &outcome);
                 self.body.end(outcome);
                 self.state = State::Arrived;
             }
@@ -704,9 +728,21 @@ impl Http1 {
         let event = self.link.drive(now)?;
         if let Some(error) = self.link.refused() {
             self.end = Some(error);
+            self.watch.closed();
             return Err(error);
         }
+        self.watch.link(&mut self.link, Version::Http11);
         Ok(event)
+    }
+
+    /// A write that waits for room in the output gives `Blocked`, and the next write that goes
+    /// gives `Unblocked`.
+    fn waited(&mut self, sent: &Result<(), Error>) {
+        match sent {
+            Ok(()) => self.waits.went(&self.watch, self.watch.exchange()),
+            Err(error) if error.kind() == Kind::Overload => self.waits.refused(&self.watch, self.watch.exchange()),
+            Err(_) => {}
+        }
     }
 
     /// The outcome of a body over TLS that the close delimits: when the transport ended with no

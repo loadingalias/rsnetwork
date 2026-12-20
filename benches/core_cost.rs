@@ -6,6 +6,9 @@
 //! handler call, and the send. It gives the instructions and the cycles of the process for each
 //! response, less the cost of the counter reads. The load of other processes does not change the
 //! instruction count. Run `cargo bench --locked --bench core_cost` on macOS.
+//!
+//! With the feature `hook`, a consumer of the instrumentation hook counts each event of both
+//! ends (N703), so the cells give the cost of a selected hook.
 
 use core::alloc::Layout;
 use core::error::Error;
@@ -427,8 +430,24 @@ fn cell(transport: Transport, batch: usize, responses: u64) -> Result<Cost> {
     Ok(cost)
 }
 
+/// The consumer of the hook: it counts the events, with no allocation and no lock.
+#[cfg(feature = "hook")]
+struct Events(core::sync::atomic::AtomicU64);
+
+#[cfg(feature = "hook")]
+impl rsnetwork::hook::Hook for Events {
+    fn event(&self, _event: rsnetwork::hook::Event) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "hook")]
+static EVENTS: Events = Events(core::sync::atomic::AtomicU64::new(0));
+
 fn main() -> Result<()> {
     counters()?;
+    #[cfg(feature = "hook")]
+    rsnetwork::hook::install(&EVENTS)?;
     let mut out = io::stdout().lock();
     writeln!(
         out,
@@ -445,6 +464,16 @@ fn main() -> Result<()> {
             each(cost.allocations),
             each(cost.outputs),
             each(cost.wire_bytes),
+        )?;
+    }
+    #[cfg(feature = "hook")]
+    {
+        let responses: u64 = CELLS.iter().map(|&(_, _, responses)| responses).sum();
+        let events = EVENTS.0.load(core::sync::atomic::Ordering::Relaxed);
+        writeln!(
+            out,
+            "hook events of both ends | {:.2} for each response",
+            events as f64 / responses as f64
         )?;
     }
     Ok(())

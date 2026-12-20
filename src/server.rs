@@ -75,6 +75,7 @@ use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, Negotiated, ServerConfig, Tls};
 use crate::value::{Field, Status};
+use crate::watch::{Waits, Watch};
 
 use http1::H1;
 use http2::H2;
@@ -421,6 +422,9 @@ pub struct Http {
     cleanup: Option<Error>,
     /// The connection can drop.
     closed: bool,
+    watch: Watch,
+    /// The wait of the response body of the HTTP/1.1 exchange.
+    waits: Waits,
 }
 
 impl Http {
@@ -485,6 +489,8 @@ impl Http {
             failure: None,
             cleanup: None,
             closed: false,
+            watch: Watch::new(),
+            waits: Waits::new(),
         }
     }
 
@@ -512,6 +518,7 @@ impl Http {
             }
         }
         self.settle(now);
+        self.watch.server(&self.link, self.secure, self.closed);
         Ok(None)
     }
 
@@ -632,11 +639,15 @@ impl Http {
         now: Instant,
     ) -> Result<bool, Error> {
         self.writable(now)?;
-        match self.link.engine_ref() {
+        let sent = match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_respond(stream, response, now),
             Protocol::H2(..) => self.h2_respond(stream, response, end, now),
             Protocol::Pending => Err(NOT_OPEN),
+        };
+        if let Ok(true) = sent {
+            self.watch.response_sent(stream, response.status, response.fields);
         }
+        sent
     }
 
     /// Queues `data` as the next bytes of the response body of `stream`, with no copy. Refuses
@@ -918,6 +929,7 @@ impl Http {
             self.fail(error);
         }
         let selected = self.select(now)?;
+        self.watch.server(&self.link, self.secure, self.closed);
         let Some(event) = event else {
             if matches!(self.link.wait(), Wait::Ended(_)) {
                 self.engine_ended();
@@ -978,6 +990,7 @@ impl Http {
         } else if let Protocol::H2(..) = self.link.engine_ref() {
             self.h2_idle(now);
         }
+        self.watch.server(&self.link, self.secure, self.closed);
     }
 
     /// Starts the linger when the engine ended and the transport accepted each output, or ends

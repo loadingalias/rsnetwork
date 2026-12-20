@@ -183,7 +183,10 @@ impl Http {
         h1.response = None;
         h1.count = h1.count.strict_add(1);
         h1.open = true;
-        Ok(Some((Stream(h1.count), RequestHead::h1_form(head))))
+        let (stream, head) = (Stream(h1.count), RequestHead::h1_form(head));
+        self.watch.opened(stream);
+        self.watch.request_received(stream, &head);
+        Ok(Some((stream, head)))
     }
 
     /// Accepts the body of `stream` at its first read: a request that waits for `100 Continue`
@@ -236,7 +239,14 @@ impl Http {
     pub(super) fn h1_write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.h1_responding(stream)?;
         let (engine, outbound) = self.h1_parts();
-        engine.send(outbound, data)?;
+        let sent = engine.send(outbound, data);
+        match &sent {
+            Ok(()) => self.waits.went(&self.watch, stream),
+            // A full output queue is a wait.
+            Err(error) if error.kind() == Kind::Overload => self.waits.refused(&self.watch, stream),
+            Err(_) => {}
+        }
+        sent?;
         self.pump(now).map(drop)
     }
 
@@ -296,9 +306,18 @@ impl Http {
         let error = Error::new(Kind::Cancelled, "the application cancelled the response");
         self.h1_parts().0.cancel();
         self.fail(error);
-        let h1 = self.h1();
-        h1.body.end(Outcome::Cancelled);
-        h1.state = State::Delivering;
+        self.watch.reset(stream);
+        self.h1_cancelled();
+        self.h1().state = State::Delivering;
+    }
+
+    /// Ends the request body that did not end with `Outcome::Cancelled`.
+    fn h1_cancelled(&mut self) {
+        let stream = Stream(self.h1().count);
+        if self.h1().body.outcome().is_none() {
+            self.watch.ended(stream, &Outcome::Cancelled);
+            self.h1().body.end(Outcome::Cancelled);
+        }
     }
 
     pub(super) fn h1_close(&mut self, stream: Stream) {
@@ -349,7 +368,11 @@ impl Http {
                 let taken = self.h1().body.data(data);
                 assert!(taken.is_ok(), "the server drives the body only when it takes a part");
             }
-            ServerEvent::End(outcome) => self.h1().body.end(outcome),
+            ServerEvent::End(outcome) => {
+                let stream = Stream(self.h1().count);
+                self.watch.ended(stream, &outcome);
+                self.h1().body.end(outcome);
+            }
             // `respond` refuses each response that changes the protocol.
             ServerEvent::Handoff => {
                 self.fail(Error::new(Kind::Unsupported, "the server does not change the protocol"));
@@ -365,7 +388,7 @@ impl Http {
         h1.changed = true;
         h1.fail(error, sent);
         if h1.state == State::Exchange {
-            h1.body.end(Outcome::Cancelled);
+            self.h1_cancelled();
         }
         self.h1_parts().0.cancel();
     }

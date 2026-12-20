@@ -13,10 +13,11 @@ use crate::h1;
 use crate::h2::message::{self, CHUNK_WAITS, line};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX};
 use crate::link::earliest;
-use crate::message::{ResponseHead, Stream};
+use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
 use crate::quic::{self, StreamId};
 use crate::value::{Field, Method, Scheme};
+use crate::watch::{Ends, Waits, Watch};
 
 const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
 const SHORT: Error = misuse("the body is shorter than the length of the request");
@@ -39,6 +40,7 @@ struct Out {
 #[derive(Debug)]
 struct Exchange {
     id: StreamId,
+    waits: Waits,
     deadline: ResponseDeadline,
     out: Out,
     head: Option<ResponseHead>,
@@ -145,6 +147,7 @@ pub struct Http3 {
     goaway: bool,
     /// The end of the QUIC connection, or the failure of the engine.
     end: Option<Result<(), Error>>,
+    watch: Watch,
 }
 
 impl Http3 {
@@ -174,6 +177,7 @@ impl Http3 {
             closing: false,
             goaway: false,
             end: None,
+            watch: Watch::new(),
         })
     }
 
@@ -273,7 +277,8 @@ impl Http3 {
             .chain(length_line)
         };
         let end = length == Some(0);
-        let mut new = exchange(id, deadline, length, method);
+        let stream = Stream(id.get());
+        let mut new = exchange(id, deadline, length, method, self.watch.ends(stream));
         if let Err(error) = self.h3.lines(id, lines, end) {
             // The stream resets at the next drive, and its place frees.
             new.left = true;
@@ -284,8 +289,10 @@ impl Http3 {
         new.out.ended = end;
         new.out.finished = end;
         self.exchanges.push(new);
+        self.watch.opened(stream);
+        self.watch.request_sent(stream, method, fields);
         self.pump(q, now)?;
-        Ok(Some(Stream(id.get())))
+        Ok(Some(stream))
     }
 
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. Refuses with
@@ -304,8 +311,12 @@ impl Http3 {
         {
             return Err(misuse("the body passes the length of the request"));
         }
-        let index = self.room(q, stream, now)?.ok_or(CHUNK_WAITS)?;
+        let Some(index) = self.room(q, stream, now)? else {
+            self.blocked(stream);
+            return Err(CHUNK_WAITS);
+        };
         let exchange = &mut self.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         self.h3.data(exchange.id, data, false)?;
         exchange.chunk = true;
         exchange.out.written += len;
@@ -340,9 +351,11 @@ impl Http3 {
         super::proxy::check(trailers)?;
         message::sendable(trailers)?;
         let Some(index) = self.room(q, stream, now)? else {
+            self.blocked(stream);
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         self.h3.lines(exchange.id, || message::lines(trailers), true)?;
         exchange.chunk = true;
         exchange.out.finished = true;
@@ -468,7 +481,18 @@ impl Http3 {
         let Some(index) = self.find(stream) else { return };
         let exchange = &mut self.exchanges[index];
         exchange.left = true;
+        // A stream resets only when its exchange did not end, as `refuse` says.
+        if !(exchange.out.ended && exchange.inflow.ended()) {
+            self.watch.reset(stream);
+        }
         exchange.refuse(CANCELLED, Outcome::Cancelled);
+    }
+
+    /// A write of `stream` waits for the frame before.
+    fn blocked(&mut self, stream: Stream) {
+        if let Some(index) = self.find(stream) {
+            self.exchanges[index].waits.refused(&self.watch, stream);
+        }
     }
 
     /// Closes the client at `now`: each exchange in flight ends with it, and the client sends
@@ -476,6 +500,7 @@ impl Http3 {
     pub fn close(&mut self, q: &mut quic::Connection, now: Instant) -> Result<(), Error> {
         self.check(now)?;
         self.closing = true;
+        self.watch.closed();
         for exchange in &mut self.exchanges {
             exchange.left = true;
             exchange.refuse(
@@ -608,6 +633,9 @@ impl Http3 {
                     return Err(error);
                 }
             };
+            if q.negotiated().is_some() {
+                self.watch.ready(Version::Http3);
+            }
             match step {
                 Step::Wait => {
                     // QUIC gives this end no event of its own close: the client ends here.
@@ -705,6 +733,7 @@ impl Http3 {
         match (response, part) {
             (Some(head), _) => {
                 let head = if exchange.bodiless { head.bodiless() } else { head };
+                self.watch.response_received(Stream(id.get()), &head);
                 if head.length().is_some_and(|length| length > body_bytes) {
                     exchange.refuse(TOO_LARGE, Outcome::Malformed);
                 } else {
@@ -748,6 +777,7 @@ impl Http3 {
             return;
         }
         self.end = Some(end);
+        self.watch.closed();
         let error = match end {
             Err(error) => error,
             Ok(()) => Error::new(Kind::Partial, "the connection ended before the response"),
@@ -763,10 +793,11 @@ impl Http3 {
     }
 }
 
-/// A new exchange on stream `id`.
-fn exchange(id: StreamId, deadline: ResponseDeadline, length: Option<u64>, method: Method<'_>) -> Exchange {
-    Exchange {
+/// A new exchange on stream `id`, whose received body ends through `ends`.
+fn exchange(id: StreamId, deadline: ResponseDeadline, length: Option<u64>, method: Method<'_>, ends: Ends) -> Exchange {
+    let mut exchange = Exchange {
         id,
+        waits: Waits::new(),
         deadline,
         out: Out {
             length,
@@ -783,5 +814,7 @@ fn exchange(id: StreamId, deadline: ResponseDeadline, length: Option<u64>, metho
         cancel: false,
         left: false,
         changed: false,
-    }
+    };
+    exchange.inflow.watch(ends);
+    exchange
 }

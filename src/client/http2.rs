@@ -19,11 +19,12 @@ use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
 use crate::h2::session::{Breach, Outflow, Session, Step};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::link::{Link, TWO, earliest, heads, queues};
-use crate::message::{ResponseHead, Stream};
+use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Negotiated, Tls};
 use crate::value::{Field, Method, Scheme};
+use crate::watch::{Waits, Watch};
 
 const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
 
@@ -51,6 +52,7 @@ impl Engine for Session {
 #[derive(Debug)]
 struct Exchange {
     id: u32,
+    waits: Waits,
     deadline: ResponseDeadline,
     /// The request body, which the application sends.
     out: Outflow,
@@ -167,6 +169,7 @@ pub struct Http2 {
     closing: bool,
     /// The server sent GOAWAY.
     goaway: bool,
+    watch: Watch,
 }
 
 impl Http2 {
@@ -249,6 +252,7 @@ impl Http2 {
             end: None,
             closing: false,
             goaway: false,
+            watch: Watch::new(),
         })
     }
 
@@ -338,8 +342,10 @@ impl Http2 {
         let Some(id) = queued(session.connection().open(outbound, lines, end_stream, region))? else {
             return Ok(None);
         };
+        let stream = Stream(u64::from(id));
         self.exchanges.push(Exchange {
             id,
+            waits: Waits::new(),
             deadline,
             out: Outflow::new(length, end_stream),
             head: None,
@@ -353,8 +359,13 @@ impl Http2 {
             left: false,
             changed: false,
         });
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange.inflow.watch(self.watch.ends(stream));
+        }
+        self.watch.opened(stream);
+        self.watch.request_sent(stream, method, fields);
         self.pump(now)?;
-        Ok(Some(Stream(u64::from(id))))
+        Ok(Some(stream))
     }
 
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. Refuses
@@ -370,8 +381,12 @@ impl Http2 {
         if out.passes(len) {
             return Err(misuse("the body passes the length of the request"));
         }
-        let index = self.chunk_sent(stream, index, now)?.ok_or(CHUNK_WAITS)?;
+        let Some(index) = self.chunk_sent(stream, index, now)? else {
+            self.blocked(stream);
+            return Err(CHUNK_WAITS);
+        };
         let exchange = &mut self.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         let (session, outbound) = self.link.engine();
         exchange
             .out
@@ -412,9 +427,11 @@ impl Http2 {
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
         let Some(index) = self.chunk_sent(stream, index, now)? else {
+            self.blocked(stream);
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
+        exchange.waits.went(&self.watch, stream);
         let (session, outbound) = self.link.engine();
         let heads = (&mut self.heads, self.limits.head.head_bytes);
         if !exchange
@@ -569,6 +586,7 @@ impl Http2 {
         let exchange = &mut self.exchanges[index];
         exchange.left = true;
         if !exchange.ended && !(exchange.out.ended && exchange.inflow.ended()) {
+            self.watch.reset(stream);
             exchange.refuse(
                 ErrorCode::CANCEL,
                 Error::new(Kind::Cancelled, "the application cancelled the request"),
@@ -585,6 +603,7 @@ impl Http2 {
             return Ok(());
         }
         self.closing = true;
+        self.watch.closed();
         for exchange in &mut self.exchanges {
             exchange.left = true;
             exchange.refuse(
@@ -797,9 +816,18 @@ impl Http2 {
         {
             let error = Error::new(Kind::Unsupported, "the server did not select HTTP/2");
             self.end = Some(error);
+            self.watch.closed();
             return Err(error);
         }
+        self.watch.link(&mut self.link, Version::Http2);
         Ok(step)
+    }
+
+    /// A write of `stream` waits for the chunk before.
+    fn blocked(&mut self, stream: Stream) {
+        if let Some(index) = self.find(stream) {
+            self.exchanges[index].waits.refused(&self.watch, stream);
+        }
     }
 
     /// Drives the connection one time, and takes its event. Gives whether it made progress: an
@@ -849,6 +877,7 @@ impl Http2 {
                         } else {
                             response
                         };
+                        self.watch.response_received(Stream(u64::from(stream)), &response);
                         let declared = response.length();
                         exchange.declared = declared;
                         exchange.head = Some(response);

@@ -77,6 +77,8 @@ pub mod drive;
 pub mod h1;
 pub mod h2;
 pub mod h3;
+#[cfg(feature = "hook")]
+pub mod hook;
 pub mod host;
 pub mod hpack;
 #[cfg(feature = "http")]
@@ -95,3 +97,4 @@ mod structured;
 pub mod tls;
 pub mod value;
 mod varint;
+mod watch;

@@ -207,6 +207,7 @@ The server can also save up to 256 bytes of [selected request fields](http1.md#r
 The HTTP/2 head copies the decoded lines into a charged region of their exact size.
 Use [field lookup](values.md#find-a-field) to read one or all values by name.
 To send a secret in a field, give the field the [never-indexed mark](values.md#mark-a-secret-field).
+The [instrumentation hook](hook.md) gives the events of each connection and exchange to a consumer, such as a tracing library.
 `message::ResponseHead` is the head of a response at the [client](client.md).
 
 ## Delivery
