@@ -28,7 +28,7 @@ rscrypto-rustls = { version = "0.3.0", default-features = false, features = ["sh
 # layer of the core: the three suites of the provider.
 rscrypto = { version = "0.15.0", default-features = false, features = ["rapidhash"] }
 # Basic proxy authentication uses secret Base64. The std feature enables detection of DIT on Arm.
-rscodec = { version = "=0.2.0", default-features = false, features = ["base64", "std"] }
+rscodec = { version = "=0.2.1", default-features = false, features = ["base64", "std"] }
 # The rustls that the provider builds against. Move it to 0.24.0 when the provider does.
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"], optional = true }
 
