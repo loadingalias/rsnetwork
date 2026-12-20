@@ -242,7 +242,7 @@ that the decoder checked, so a short instruction that breaks RFC 9204 refuses wi
 A string or an integer that goes past the end of its bytes refuses before the decoder copies it.
 
 RFC 9204, section 2.2.1, lets a decoder accept a Required Insert Count that is larger than the
-largest reference needs. The decoder refuses it as `Malformed`, selected on 2026-11-18: a
+largest reference needs. The decoder refuses it as `Malformed`, because a
 conformant encoder never sends one.
 
 ## Sensitive field lines
