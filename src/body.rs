@@ -32,7 +32,7 @@ use rstypes::capacity::{Budget, Permit};
 
 use crate::drive::{Error, Kind};
 
-use crate::message::Fields;
+use crate::message::{Fields, Marks};
 
 /// The terminal outcome of a body. Only `Complete` makes the bytes a complete value.
 #[derive(Clone, Debug)]
@@ -65,6 +65,7 @@ pub enum Part {
 pub struct Trailers {
     /// The field lines, each with its CR LF. The decoder checked each of them.
     pub(crate) lines: Lease,
+    pub(crate) marks: Marks,
 }
 
 impl Trailers {
@@ -73,6 +74,7 @@ impl Trailers {
         Fields {
             block: self.lines.bytes(),
             known_remaining: 0,
+            marks: self.marks,
         }
     }
 }

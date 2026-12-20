@@ -9,7 +9,7 @@ use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
 use crate::drive::{Error as HostError, Kind, storage};
 use crate::h2::message::{self, Discard, Refusal, Section};
-use crate::message::{RequestHead, ResponseHead, Version, charged, region};
+use crate::message::{Marks, RequestHead, ResponseHead, Version, charged, region};
 use crate::priority::Priority;
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
@@ -984,6 +984,7 @@ impl Connection {
                 self.predicted[1] = head.len();
                 r.trailers = Some(Trailers {
                     lines: head.trailers()?,
+                    marks: Marks::Tab,
                 });
                 r.recv = Phase::Trailers;
                 return Ok(None);

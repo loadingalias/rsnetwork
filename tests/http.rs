@@ -78,6 +78,37 @@ fn http_conversion_charges_descriptors_and_borrows_the_original_field_bytes() {
     Uri::try_from(Target::new(b"HTTP://Example.test").unwrap()).unwrap_err();
 }
 
+/// A sensitive value is a field with the never-indexed mark, and the reverse (RFC 7541, section
+/// 6.2.3). A credential is sensitive with no mark, also in the case of an HTTP/1.1 name.
+#[test]
+fn http_conversion_keeps_the_never_indexed_mark_in_both_directions() {
+    let memory = budget();
+    let adapter = Adapter::new(LIMITS, &memory);
+    let fields = [
+        Field::new(b"x-api-key", b"k-7f3a").unwrap().never_indexed(),
+        Field::new(b"Authorization", b"Bearer abc").unwrap(),
+        Field::new(b"x-trace", b"t-1").unwrap(),
+    ];
+    let headers = adapter.headers(&fields).unwrap();
+    let sensitive = |name| headers[name].is_sensitive();
+    assert_eq!(
+        (sensitive("x-api-key"), sensitive("authorization"), sensitive("x-trace")),
+        (true, true, false)
+    );
+    let mut headers = HeaderMap::new();
+    let mut secret = header::HeaderValue::from_static("k-7f3a");
+    secret.set_sensitive(true);
+    headers.insert("x-api-key", secret);
+    headers.insert("x-trace", header::HeaderValue::from_static("t-1"));
+    let view = adapter.fields(&headers).unwrap();
+    let marks: Vec<_> = view
+        .as_slice()
+        .iter()
+        .map(|field| (field.name(), field.is_never_indexed()))
+        .collect();
+    assert_eq!(marks, [(&b"x-api-key"[..], true), (&b"x-trace"[..], false)]);
+}
+
 #[test]
 fn http_conversion_refuses_ambiguous_framing_and_unrepresentable_values_before_send() {
     let memory = budget();
@@ -116,7 +147,7 @@ fn http_conversion_refuses_ambiguous_framing_and_unrepresentable_values_before_s
     *request.uri_mut() = Uri::from_static("https://other.test/resource");
     assert_eq!(adapter.native_request(&request, None).unwrap_err().kind(), Kind::Misuse);
 
-    let mut response = Response::builder()
+    let response = Response::builder()
         .status(201)
         .header("set-cookie", "a=1")
         .header("set-cookie", "b=2")
@@ -130,14 +161,6 @@ fn http_conversion_refuses_ambiguous_framing_and_unrepresentable_values_before_s
         [b"a=1", b"b=2"]
     );
     drop(view);
-    response
-        .headers_mut()
-        .insert("x-secret", header::HeaderValue::from_static("private"));
-    response.headers_mut().get_mut("x-secret").unwrap().set_sensitive(true);
-    assert_eq!(
-        adapter.native_response(&response, None).unwrap_err().kind(),
-        Kind::Unsupported
-    );
     let mut headers = HeaderMap::new();
     headers.insert("x-header", header::HeaderValue::from_static(" leading"));
     assert_eq!(adapter.fields(&headers).unwrap_err().kind(), Kind::Misuse);

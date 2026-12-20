@@ -10,7 +10,8 @@
 //!   has, such as persistence and `100 Continue`.
 //! - **HTTP/2 and HTTP/3.** The connection decodes field sections with HPACK or QPACK.
 //!   The head copies the decoded lines into a charged region of their exact size, so its memory
-//!   follows the size of the head. The field names are lowercase.
+//!   follows the size of the head. The field names are lowercase. Each field keeps the
+//!   never-indexed mark of its line.
 //!
 //! [`length`](RequestHead::length) is the length of the body when the sender declared it, and
 //! `None` when the body ends with its stream or with its last chunk.
@@ -53,6 +54,17 @@ impl Stream {
     }
 }
 
+/// How the lines of a block of fields show the never-indexed mark.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Marks {
+    /// HTTP/1.1 bytes as they came: no line has a mark, and the whitespace after a colon has no
+    /// meaning.
+    Absent,
+    /// Lines that a decoder or an adapter wrote with one byte after each colon: a space, or an
+    /// HTAB for a field with the mark.
+    Tab,
+}
+
 /// An iterator over the field lines of a head or a trailer section, in their received order.
 /// Repeated names stay as separate fields.
 #[derive(Clone)]
@@ -62,6 +74,18 @@ pub struct Fields<'a> {
     pub(crate) block: &'a [u8],
     /// The checked count. Zero with a nonempty block means the decoder did not supply a count.
     pub(crate) known_remaining: usize,
+    pub(crate) marks: Marks,
+}
+
+/// Takes the first field of `block`, with its mark.
+fn take<'a>(block: &mut &'a [u8], marks: Marks) -> Option<Field<'a>> {
+    let line = *block;
+    let field = h1::next_field(block)?;
+    let marked = marks == Marks::Tab && line.get(field.name.len() + 1) == Some(&b'\t');
+    Some(Field {
+        never_indexed: marked,
+        ..field
+    })
 }
 
 impl<'a> Fields<'a> {
@@ -72,12 +96,12 @@ impl<'a> Fields<'a> {
 
     /// All remaining fields with this name in wire order, ignoring ASCII case.
     pub fn named<'n>(&self, name: &'n [u8]) -> impl Iterator<Item = Field<'a>> + use<'a, 'n> {
-        let mut block = self.block;
+        let (mut block, marks) = (self.block, self.marks);
         core::iter::from_fn(move || {
             while let Some(&byte) = block.get(name.len()) {
                 // A match needs a colon at this offset. Only the first colon ends the name.
                 if byte == b':' {
-                    let field = h1::next_field(&mut block)?;
+                    let field = take(&mut block, marks)?;
                     if field.name().eq_ignore_ascii_case(name) {
                         return Some(field);
                     }
@@ -95,7 +119,7 @@ impl<'a> Iterator for Fields<'a> {
     type Item = Field<'a>;
 
     fn next(&mut self) -> Option<Field<'a>> {
-        let field = h1::next_field(&mut self.block)?;
+        let field = take(&mut self.block, self.marks)?;
         self.known_remaining = self.known_remaining.saturating_sub(1);
         Some(field)
     }

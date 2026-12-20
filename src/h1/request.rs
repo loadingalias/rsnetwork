@@ -7,7 +7,7 @@ use rstypes::buffer::{Buffer as _, Lease};
 
 use super::Framing;
 use super::head::{Coding, Facts, Limits, ParseError, Search, offset, parse_version, scan, view_of};
-use crate::message::{Fields, Version};
+use crate::message::{Fields, Marks, Version};
 use crate::value::{Authority, Field, Method, Target, TargetParts, path_query_tail};
 
 /// Parses HTTP/1.1 and HTTP/1.0 request heads in place without allocation.
@@ -130,7 +130,7 @@ impl Prefix {
             count: 0,
             keep_alive: false,
         };
-        for (slot, Field { name, value }) in prefix.lines.iter_mut().zip(fields.iter().flatten().copied()) {
+        for (slot, Field { name, value, .. }) in prefix.lines.iter_mut().zip(fields.iter().flatten().copied()) {
             let end = offset(block, value) + value.len();
             if end > PREFIX_BYTES - 2 || !block[end..].starts_with(b"\r\n") {
                 break;
@@ -230,6 +230,7 @@ impl Prefix {
             fields.extend(self.lines[..field_count].iter().map(|&line| Field {
                 name: part(line.start, line.name_len),
                 value: value(line),
+                never_indexed: false,
             }));
         }
         Some((
@@ -447,6 +448,7 @@ impl<'a> RequestHead<'a> {
         Fields {
             block: &self.bytes[self.layout.fields..self.bytes.len() - 2],
             known_remaining: self.layout.field_count,
+            marks: Marks::Absent,
         }
     }
 

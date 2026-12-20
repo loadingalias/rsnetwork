@@ -4,6 +4,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use rsnetwork::h1::{Limits, RequestParser};
 use rsnetwork::value::{Authority, Field, Host, InvalidValue, Method, Scheme, Status, Target, TargetForm};
 
 mod counting;
@@ -391,6 +392,23 @@ fn a_field_refuses_bytes_that_change_its_line() {
         }
     });
     assert_eq!(count, 0);
+}
+
+/// HTTP/1.1 has no never-indexed mark: the HTAB of optional whitespace after a colon (RFC 9112,
+/// section 5) gives no field the mark, so a proxy that sends it on over HTTP/2 lets the table keep
+/// it.
+#[test]
+fn an_http1_field_has_no_never_indexed_mark_whatever_its_whitespace() {
+    let limits = Limits {
+        head_bytes: 256,
+        fields: 4,
+        name_bytes: 16,
+        value_bytes: 16,
+    };
+    let input = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Key:\tk-7f3a\r\n\r\n";
+    let head = RequestParser::new(limits).parse(input).unwrap().unwrap();
+    let field = head.fields().get(b"x-key").unwrap();
+    assert_eq!((field.value(), field.is_never_indexed()), (&b"k-7f3a"[..], false));
 }
 
 /// RFC 9110 section 5.5 permits HTAB, SP, visible ASCII, and obs-text inside a value.

@@ -208,7 +208,7 @@ pub(super) fn scan<'a>(
         if facts.field_count > limits.fields {
             return Err(ParseError::TooManyFields);
         }
-        let field @ Field { name, value } = field_line(&mut rest, limits)?;
+        let field @ Field { name, value, .. } = field_line(&mut rest, limits)?;
         keep(field);
         if keyword(name, b"host") {
             if facts.host.replace(value).is_some() {
@@ -287,6 +287,7 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
     Some(Field {
         name,
         value: trim_whitespace(value),
+        never_indexed: false,
     })
 }
 
@@ -356,7 +357,11 @@ fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<Field<'a>, Par
         return Err(ParseError::Malformed);
     }
     *rest = next;
-    Ok(Field { name, value })
+    Ok(Field {
+        name,
+        value,
+        never_indexed: false,
+    })
 }
 
 /// A complete oversized line takes precedence over a syntax error.

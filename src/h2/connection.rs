@@ -1652,7 +1652,10 @@ impl Connection {
                     if let Ok(head) = &head {
                         self.predicted[1] = head.len();
                     }
-                    let trailers = head.and_then(message::Head::trailers).map(|lines| Trailers { lines });
+                    let trailers = head.and_then(message::Head::trailers).map(|lines| Trailers {
+                        lines,
+                        marks: crate::message::Marks::Tab,
+                    });
                     Next::Event(Event::Trailers { stream, trailers })
                 }
                 Section::Discard => Next::Limit,

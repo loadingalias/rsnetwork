@@ -312,6 +312,7 @@ impl AltSvc {
         Some(Field {
             name: b"alt-svc",
             value,
+            never_indexed: false,
         })
     }
 }

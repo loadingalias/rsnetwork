@@ -153,8 +153,14 @@ impl Adapter {
                 None => header::HeaderValue::from_bytes(field.value()),
             }
             .map_err(|_| FIELD)?;
-            value.set_sensitive(crate::hpack::sensitive(field.name(), field.value()));
-            match headers.try_entry(name).map_err(|_| FIELD)? {
+            let entry = headers.try_entry(name).map_err(|_| FIELD)?;
+            // The key is in lowercase, as the rule needs: an HTTP/1.1 name keeps its case.
+            let key = match &entry {
+                header::Entry::Occupied(entry) => entry.key(),
+                header::Entry::Vacant(entry) => entry.key(),
+            };
+            value.set_sensitive(field.is_never_indexed() || crate::hpack::sensitive(key.as_ref(), field.value()));
+            match entry {
                 header::Entry::Occupied(mut entry) => entry.append(value),
                 header::Entry::Vacant(entry) => {
                     entry.try_insert(value).map_err(|_| ROOM)?;

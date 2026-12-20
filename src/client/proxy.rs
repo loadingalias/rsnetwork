@@ -511,6 +511,7 @@ impl Proxy {
         write(Some(Field {
             name: AUTHORIZATION,
             value,
+            never_indexed: false,
         }))
     }
 }

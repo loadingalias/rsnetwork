@@ -293,27 +293,78 @@ impl Status {
     }
 }
 
-/// One checked field line: a name and a value, as bytes.
+/// One checked field line: a name and a value, as bytes, and the never-indexed mark.
 ///
 /// The name is a token (RFC 9110, section 5.1), in the case that it was given or received. The
 /// value has no CR, LF, NUL, or other control byte except HTAB, and no whitespace at its start or
 /// end (RFC 9110, section 5.5). Bytes above 0x7F stay as they are.
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// HPACK and QPACK send a field with the [mark](Self::never_indexed) as a literal that no table
+/// keeps, also after each intermediary (RFC 7541, section 6.2.3, and RFC 9204, section 4.5.4).
+/// Mark each field that holds a secret, such as an API key or a long session cookie.
+/// `authorization`, `proxy-authorization`, and a `cookie` or `set-cookie` value of fewer than 20
+/// bytes go this way with no mark. A field of a received HTTP/2 or HTTP/3 head has the mark of
+/// its representation on the wire, so a proxy that sends the field on keeps the mark. HTTP/1.1 has
+/// no mark.
+///
+/// Two fields are equal when their names and values are equal. The mark has no effect on
+/// equality.
+#[derive(Clone, Copy)]
 pub struct Field<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) value: &'a [u8],
+    pub(crate) never_indexed: bool,
 }
 
+impl PartialEq for Field<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.name, self.value) == (other.name, other.value)
+    }
+}
+
+impl Eq for Field<'_> {}
+
 impl<'a> Field<'a> {
-    /// Checks a field line, or refuses it.
+    /// Checks a field line, or refuses it. The field has no mark.
     pub fn new(name: &'a [u8], value: &'a [u8]) -> Result<Self, InvalidValue> {
         let edge = |byte: Option<&u8>| matches!(byte, Some(b' ' | b'\t'));
         let value_ok = !edge(value.first()) && !edge(value.last()) && field_text_len(value) == value.len();
         if is_token(name) && value_ok {
-            Ok(Self { name, value })
+            Ok(Self {
+                name,
+                value,
+                never_indexed: false,
+            })
         } else {
             Err(InvalidValue::Field)
         }
+    }
+
+    /// The same field with the never-indexed mark: HPACK and QPACK send it as a literal that no
+    /// table keeps.
+    ///
+    /// ```
+    /// use rsnetwork::value::Field;
+    ///
+    /// # fn main() -> Result<(), rsnetwork::value::InvalidValue> {
+    /// let key = Field::new(b"x-api-key", b"k-7f3a")?.never_indexed();
+    /// assert!(key.is_never_indexed());
+    /// // The mark has no effect on equality.
+    /// assert_eq!(key, Field::new(b"x-api-key", b"k-7f3a")?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn never_indexed(self) -> Self {
+        Self {
+            never_indexed: true,
+            ..self
+        }
+    }
+
+    /// Whether the field has the never-indexed mark.
+    pub const fn is_never_indexed(&self) -> bool {
+        self.never_indexed
     }
 
     /// The name, in the case that it was given or received. Compare names with

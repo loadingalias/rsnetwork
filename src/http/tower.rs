@@ -15,7 +15,7 @@ use super::{Adapter, HeaderMap, Request, Respond, Response};
 use crate::body::{Outcome, Part, Trailers};
 use crate::buffer::Lease;
 use crate::drive::{Error, Kind};
-use crate::message::{LEASE_REFUSED, RequestHead, charged, lease_charge, region};
+use crate::message::{LEASE_REFUSED, Marks, RequestHead, charged, lease_charge, region};
 
 /// The native input of a Tower request. A pending read registers the task's waker with the host.
 pub trait ReadBody {
@@ -245,12 +245,14 @@ impl Adapter {
             .ok_or(ROOM)?;
         let (mut bytes, charge) = region(len, &self.budget).ok_or(ROOM)?;
         for field in fields.as_slice() {
-            for part in [field.name(), b": ", field.value(), b"\r\n"] {
+            let colon: &[u8] = if field.is_never_indexed() { b":\t" } else { b": " };
+            for part in [field.name(), colon, field.value(), b"\r\n"] {
                 bytes.extend_from_slice(part);
             }
         }
         Ok(Trailers {
             lines: charged(bytes, charge).ok_or(LEASE_REFUSED)?,
+            marks: Marks::Tab,
         })
     }
 

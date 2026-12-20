@@ -73,13 +73,15 @@ Select a native connection that serves the URI's authority and scheme. [URI comp
 Header values keep their bytes, including non-UTF-8 values. Repeated values keep their order within each name.
 The map lowercases field names and groups their values. HTTP/1 name case and the interleaving of different names are lost.
 The ecosystem message also omits the HTTP/1 reason phrase. Keep the native head when those details matter.
-An ecosystem message's `Debug` output can contain the request target and header values.
+An ecosystem message's `Debug` output can contain the request target and header values. It shows a sensitive value as `Sensitive`.
 
 Native conversion takes the authority from the URI or Host field. Conflicting authorities, conflicting lengths, and unsupported transfer encodings give an error.
 Content-Length supplies the native length. HTTP/1.1 chunked framing gives an unknown length. With neither field, the caller supplies the length.
 The Tokio server validates response framing against the negotiated protocol.
-Native field validation rejects leading or trailing whitespace. A caller-set sensitive marker that native compression cannot preserve gives `Kind::Unsupported`.
-The direct HTTP/3 response writer passes that marker to QPACK.
+Native field validation rejects leading or trailing whitespace.
+A sensitive `HeaderValue` becomes a field with the [never-indexed mark](values.md#mark-a-secret-field), and a field with the mark becomes a sensitive `HeaderValue`.
+A credential is sensitive also with no mark: `authorization`, `proxy-authorization`, and a `cookie` or `set-cookie` value of fewer than 20 bytes, in any name case.
+The direct HTTP/3 response writer passes the sensitive marker to QPACK.
 
 ## Allocation and copy costs
 

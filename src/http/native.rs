@@ -244,13 +244,11 @@ impl Adapter {
             let name = name.as_str().as_bytes();
             self.check_field(&mut size, i, name, value.as_bytes())?;
             let field = Field::new(name, value.as_bytes()).map_err(|_| FIELD)?;
-            // Native encoders have a fixed never-index policy. A stricter marker must survive conversion.
-            if value.is_sensitive() && !crate::hpack::sensitive(name, value.as_bytes()) {
-                return Err(Error::new(
-                    Kind::Unsupported,
-                    "the native field cannot retain this sensitive marker",
-                ));
-            }
+            let field = if value.is_sensitive() {
+                field.never_indexed()
+            } else {
+                field
+            };
             if !take(field)? {
                 fields.lines.push(field);
             }

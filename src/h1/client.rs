@@ -215,6 +215,7 @@ impl Client {
         let host = Field {
             name: b"host",
             value: authority.as_bytes(),
+            never_indexed: false,
         };
         let mut out = WriteLoan::new(head);
         let first = [host, authorization.unwrap_or(host)];

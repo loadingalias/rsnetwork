@@ -940,6 +940,49 @@ fn a_connection_with_no_stream_for_the_head_timeout_closes_with_goaway() {
     assert_matches!(pair.client.send(&get(b"/"), later(), at(5_000)), Err(error) if error.kind() == Kind::Misuse);
 }
 
+/// RFC 7541, section 6.2.3: a field that the caller marks goes as a literal that no table keeps,
+/// also when its value comes again on the connection. A received field keeps the mark of its
+/// line, so a server that sends the field on keeps the mark.
+#[test]
+fn a_marked_field_goes_never_indexed_each_time_and_a_server_sends_the_received_mark_on() {
+    let mut pair = Pair::plain();
+    // Without a mark, the rule indexes a cookie of 20 bytes or more. This one has 30.
+    let fields = [
+        Field::new(b"cookie", b"session=0123456789abcdefghijkl")
+            .unwrap()
+            .never_indexed(),
+        Field::new(b"x-api-key", b"k-7f3a").unwrap().never_indexed(),
+        Field::new(b"x-trace", b"t-1").unwrap(),
+    ];
+    let request = Request {
+        fields: &fields,
+        ..get(b"/")
+    };
+    let marks = |fields: rsnetwork::message::Fields<'_>| {
+        fields
+            .map(|field| (field.name().to_vec(), field.is_never_indexed()))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        (b"cookie".to_vec(), true),
+        (b"x-api-key".to_vec(), true),
+        (b"x-trace".to_vec(), false),
+    ];
+    for _ in 0..2 {
+        let sent = pair.send(&request, later(), at(0));
+        let (stream, head) = pair.request(at(0));
+        assert_eq!(marks(head.fields()), expected);
+        let received: Vec<Field<'_>> = head.fields().collect();
+        let response = Response {
+            status: Status::new(204).unwrap(),
+            fields: &received,
+            length: None,
+        };
+        assert!(pair.server.respond(stream, &response, at(0)).unwrap());
+        assert_eq!(marks(pair.response(sent, at(0)).unwrap().fields()), expected);
+    }
+}
+
 /// A raw HTTP/2 client: the engine of the core, which sends any field lines.
 struct Raw {
     connection: Connection,

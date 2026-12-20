@@ -13,6 +13,7 @@ use super::write::{begin_chunk, last_chunk};
 use super::{ChunkDecoder, ChunkStep, Framing, WriteError};
 use crate::body::{Outcome, Trailers};
 use crate::drive::{Error, Inbound, Kind, Outbound, Work, misuse};
+use crate::message::Marks;
 use crate::value::Field;
 
 /// The size of a slot of the chunk-size line pool: 14 hexadecimal digits and CR LF.
@@ -174,7 +175,10 @@ impl BodyReader {
                     let lines = (!trailers.is_empty())
                         .then(|| region.view(trailers))
                         .flatten()
-                        .map(|lines| Trailers { lines });
+                        .map(|lines| Trailers {
+                            lines,
+                            marks: Marks::Absent,
+                        });
                     work.add(len, 0);
                     inbound.consume(len).map_err(|_| ParseError::Framing)?;
                     self.state = State::Done;
@@ -200,7 +204,10 @@ impl BodyReader {
         Ok(match step {
             Step::Complete(region, lines) => {
                 self.state = State::Done;
-                Read::End(region.view(lines).map(|lines| Trailers { lines }))
+                Read::End(region.view(lines).map(|lines| Trailers {
+                    lines,
+                    marks: Marks::Absent,
+                }))
             }
             Step::Wait if inbound.ended() => Read::Truncated,
             Step::Wait => Read::Wait,

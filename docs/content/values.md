@@ -49,7 +49,7 @@ assert!(Status::new(600).is_err());
 | `Method` | `Method::new(bytes)` | A token (RFC 9110, section 9.1) | `as_bytes()`. Compare with `Method::GET` and the other RFC 9110 methods |
 | `Target` | `Target::new(bytes)` | One of the four forms below | `as_bytes()` for the exact bytes, `form()` for the parts |
 | `Status` | `Status::new(code)` | A number from 100 to 599 | `code()` |
-| `Field` | `Field::new(name, value)` | A token name, and a value with no control byte except HTAB and no edge whitespace | `name()`, `value()` |
+| `Field` | `Field::new(name, value)` | A token name, and a value with no control byte except HTAB and no edge whitespace | `name()`, `value()`, `is_never_indexed()` |
 | `Authority` | `Authority::new(bytes)` | A host and an optional port, as in a Host field value | `as_bytes()`, `host()`, `port()` |
 | `Scheme` | `Scheme::new(bytes)` | A letter, then letters, digits, `+`, `-`, and `.` | `as_bytes()`. Compare with `Scheme::HTTP` and `Scheme::HTTPS` |
 
@@ -65,6 +65,28 @@ Use `fields.named(b"set-cookie")` for all matches in received order. Each repeat
 
 Both calls search the remaining lines without advancing `fields`. They ignore ASCII case in the name.
 The returned fields borrow the original bytes. Neither call allocates.
+
+## Mark a secret field
+
+Call `never_indexed` on each field that holds a secret, for example an API key or a long session cookie.
+HTTP/2 and HTTP/3 then send the field as a literal that no compression table keeps, also when its value repeats.
+Thus a peer that adds lines to the same connection cannot find the value by the size of the blocks (RFC 7541, section 7.1.3).
+`authorization`, `proxy-authorization`, and a `cookie` or `set-cookie` value of fewer than 20 bytes go this way with no mark.
+
+```rust
+use rsnetwork::value::Field;
+
+let key = Field::new(b"x-api-key", b"k-7f3a")?.never_indexed();
+assert!(key.is_never_indexed());
+// The mark has no effect on equality.
+assert_eq!(key, Field::new(b"x-api-key", b"k-7f3a")?);
+```
+
+Give the marked field in the `fields` of a request, a response, or a trailer section.
+A field of a received HTTP/2 or HTTP/3 head or trailer section has the mark of its line on the wire.
+If you send a received field on, it keeps its mark, as RFC 7541 and RFC 9204 require of an intermediary.
+HTTP/1.1 has no compression and no mark: its received fields have no mark, and it sends a marked field as an ordinary line.
+The mark applies only to fields. The method, the target, and the authority have no mark, so do not put a secret in a target.
 
 ## Methods
 

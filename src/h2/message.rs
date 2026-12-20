@@ -9,7 +9,8 @@
 //!
 //! A received head is the [`Sink`] of its decode (N219): it checks each line one time and writes
 //! it one time into one charged region, the values of its pseudo-header fields and then each field
-//! as `name: value` and CR LF, which [`Fields`] reads. The region starts at the size of the last
+//! as `name: value` and CR LF, which [`Fields`] reads. A field that came never indexed has an HTAB
+//! in place of the space. The region starts at the size of the last
 //! section of its connection, grows in quarter steps, and keeps the size of its bytes at the end.
 
 use rstypes::buffer::{Buffer as _, Lease};
@@ -19,7 +20,7 @@ use crate::drive::{Error, Kind};
 use crate::hpack::huffman::put;
 use crate::hpack::table::quarter;
 use crate::hpack::{FieldLine, Flow, Sink, Text};
-use crate::message::{Fields, charged, lease_charge, lease_size};
+use crate::message::{Fields, Marks, charged, lease_charge, lease_size};
 use crate::priority::Priority;
 use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm, decimal};
 
@@ -99,6 +100,7 @@ impl Request {
         Fields {
             block: self.part(self.fields),
             known_remaining: 0,
+            marks: Marks::Tab,
         }
     }
 
@@ -124,6 +126,7 @@ impl Response {
         Fields {
             block: self.bytes.bytes(),
             known_remaining: 0,
+            marks: Marks::Tab,
         }
     }
 
@@ -438,6 +441,7 @@ impl Head {
                 let fields = Fields {
                     block: &self.bytes[self.fields.unwrap_or(self.len)..self.len],
                     known_remaining: 0,
+                    marks: Marks::Tab,
                 };
                 Priority::of_lines(fields.named(b"priority").map(|field| field.value()))
             }
@@ -616,7 +620,7 @@ impl Sink for Head {
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+    fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
         if self.refusal.is_some() {
             return Flow::Stop;
         }
@@ -641,7 +645,13 @@ impl Sink for Head {
                 None => Ok(()),
                 Some(_) => Err(Refusal::Malformed),
             },
-            None => self.field(span),
+            None => {
+                // The byte after the colon of a field with the mark is an HTAB, which `Fields` reads.
+                if never_indexed {
+                    self.bytes[self.name.end + 1] = b'\t';
+                }
+                self.field(span)
+            }
         };
         match checked {
             Ok(()) => Flow::Next,
@@ -692,7 +702,6 @@ pub(crate) fn sendable(fields: &[Field<'_>]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The lines of `fields`, which [`sendable`] passed.
 /// The field line `name: value`, which the encoder can index.
 pub(crate) const fn line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<'a> {
     FieldLine {
@@ -702,11 +711,12 @@ pub(crate) const fn line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<'a> {
     }
 }
 
+/// The lines of `fields`, which [`sendable`] passed, each with its mark.
 pub(crate) fn lines<'a>(fields: &'a [Field<'a>]) -> impl Iterator<Item = FieldLine<'a>> + Clone {
     fields.iter().map(|field| FieldLine {
         name: field.name,
         value: field.value,
-        never_indexed: false,
+        never_indexed: field.never_indexed,
     })
 }
 

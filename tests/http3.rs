@@ -443,7 +443,7 @@ fn the_cancel_of_one_stream_resets_it_and_the_connection_carries_the_others() {
 }
 
 #[test]
-fn an_upload_and_a_streamed_response_end_with_their_trailers() {
+fn an_upload_and_a_streamed_response_end_with_their_trailers_and_each_trailer_keeps_its_mark() {
     let mut duo = Duo::new();
     let fields = [Field::new(b"expect", b"100-continue").unwrap()];
     let post = Request {
@@ -457,7 +457,7 @@ fn an_upload_and_a_streamed_response_end_with_their_trailers() {
     duo.client
         .write(&mut duo.cq, a, &Lease::from(&b"ping"[..]), ms(0))
         .unwrap();
-    let trailer = [Field::new(b"checksum", b"1").unwrap()];
+    let trailer = [Field::new(b"checksum", b"1").unwrap().never_indexed()];
     for _ in 0..8 {
         if duo
             .client
@@ -470,7 +470,7 @@ fn an_upload_and_a_streamed_response_end_with_their_trailers() {
     }
     let (body, outcome) = duo.read(stream, ms(0));
     assert_eq!(body, b"ping");
-    assert_matches!(outcome, Outcome::Complete(Some(trailers)) if trailers.fields().next().is_some_and(|f| f.value() == b"1"));
+    assert_matches!(outcome, Outcome::Complete(Some(trailers)) if trailers.fields().next().is_some_and(|f| f.value() == b"1" && f.is_never_indexed()));
     assert!(
         duo.server
             .respond_streaming(&mut duo.sq, stream, &ok(None), ms(0))
@@ -492,7 +492,7 @@ fn an_upload_and_a_streamed_response_end_with_their_trailers() {
     duo.response(a, ms(0)).unwrap();
     assert_matches!(
         duo.collect(a, ms(0)),
-        (body, Collect::Complete(Some(trailers))) if body == b"pong" && trailers.fields().next().is_some_and(|f| f.name() == b"checksum")
+        (body, Collect::Complete(Some(trailers))) if body == b"pong" && trailers.fields().next().is_some_and(|f| f.name() == b"checksum" && f.is_never_indexed())
     );
     assert_matches!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 4 }));
 }

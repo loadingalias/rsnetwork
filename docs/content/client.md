@@ -115,6 +115,7 @@ its trailers. Each other outcome leaves a part, for example `Outcome::Truncated`
 `message::ResponseHead`: `status()`, `fields()`, `length()`, `version()`, and `h1()` for the facts
 that only HTTP/1.1 has. Its fields are views of the received bytes on HTTP/1.1, and a copy of the
 decoded lines of their exact size on HTTP/2. Use [field lookup](values.md#find-a-field) to read one or all values by name.
+To send a secret in a field, give the field the [never-indexed mark](values.md#mark-a-secret-field).
 
 ## The calls
 

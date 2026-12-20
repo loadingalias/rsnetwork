@@ -6,7 +6,7 @@ use rstypes::buffer::{Buffer as _, Lease};
 
 use super::Framing;
 use super::head::{Coding, Facts, Limits, ParseError, Search, offset, parse_version, raw_line, scan, view_of};
-use crate::message::{Fields, Version};
+use crate::message::{Fields, Marks, Version};
 use crate::value::{Method, Status, field_text_len};
 
 /// Parses HTTP/1.1 and HTTP/1.0 response heads in received bytes, with no copy and no
@@ -149,6 +149,7 @@ impl<'a> ResponseHead<'a> {
         Fields {
             block: &self.bytes[self.layout.fields..self.bytes.len() - 2],
             known_remaining: self.layout.field_count,
+            marks: Marks::Absent,
         }
     }
 

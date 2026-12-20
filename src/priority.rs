@@ -113,6 +113,7 @@ impl Priority {
         Field {
             name: b"priority",
             value: FIELDS[usize::from(self.urgency.0)][usize::from(self.incremental)],
+            never_indexed: false,
         }
     }
 }

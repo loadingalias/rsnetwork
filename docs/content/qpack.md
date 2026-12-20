@@ -251,10 +251,12 @@ A sensitive line is sent as a literal that is never indexed (RFC 9204, section 7
 into a dynamic table, so a peer that can add lines to the same connection cannot find the value by
 the size of the sections. The encoder keeps no copy of it. The encoder uses the rule of
 [HPACK](hpack.md#sensitive-field-lines): your `FieldLine::never_indexed` mark, `authorization` and
-`proxy-authorization`, and a `cookie` or `set-cookie` value shorter than 20 bytes.
+`proxy-authorization`, and a `cookie` or `set-cookie` value shorter than 20 bytes. The HTTP/3 client
+and server set the mark for each field that has the [never-indexed mark](values.md#mark-a-secret-field).
 
 The decoder keeps the `never_indexed` mark of each line that it receives. If you forward the line,
-give it to the encoder with the mark, so it goes in the same form, as RFC 9204 requires.
+give it to the encoder with the mark, so it goes in the same form, as RFC 9204 requires. A field of
+a received HTTP/3 head keeps the mark, so the client and server send it on in the same form.
 
 ## Compression contexts
 

@@ -220,7 +220,8 @@ same connection cannot find the value by the size of the blocks (RFC 7541, secti
 The encoder sends a line as never indexed when one of these is true:
 
 - You set `FieldLine::never_indexed`. Set it on each line that holds a secret, for example an API
-  key.
+  key. The HTTP/2 client and server set it for each field that has the
+  [never-indexed mark](values.md#mark-a-secret-field).
 - The name is `authorization` or `proxy-authorization`, in any case.
 - The name is `cookie` or `set-cookie`, and the value is shorter than 20 bytes. A short value has
   little entropy, so a peer can guess it. A longer value is indexed.
@@ -231,7 +232,8 @@ one line for each crumb (RFC 9113, section 8.2.3), and the encoder does not spli
 each crumb as its own line.
 
 The decoder keeps the `never_indexed` mark of each line that it receives. If you forward the line,
-give it to the encoder with the mark, so it goes in the same form, as RFC 7541 requires.
+give it to the encoder with the mark, so it goes in the same form, as RFC 7541 requires. A field of
+a received HTTP/2 head keeps the mark, so the client and server send it on in the same form.
 
 ## Compression contexts
 
