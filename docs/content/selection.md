@@ -24,8 +24,9 @@ On Tokio, use `rsnetwork_tokio::client::Client`. On rsasync, use
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
    With the `dns` feature, add a [stub resolver](dns.md) with `Dialer::with_resolver(resolver)`:
    then the HTTPS records of a name can give HTTP/3 on its first connection.
-2. Make a `bind::auto::Config`: the TLS configuration with `h3` in its protocols, the limits, the
-   policy, and the partition of the requests.
+2. Make a `bind::auto::Config` with `Config::new(tls, budget)`: the TLS configuration with `h3` in
+   its protocols, and the [default limits](limits.md#default-limits). To change the policy, the
+   partition, or a limit, write it and take the rest with `..Config::new(tls, budget)`.
 3. Make the client with `Client::new(dialer, config, pools)`. Clones share it.
 4. For each request, make a [`Follow`](redirects.md) with its rules and marks, and call
    `send(follow, &mut operation)`. It gives a `Sent` with the calls of each client: `write`,
@@ -45,7 +46,7 @@ use rsnetwork_tokio::{Blocking, Clock};
 
 let endpoint = Endpoint::client(std::net::UdpSocket::bind("0.0.0.0:0")?, pools.clone())?;
 let dialer = Dialer::new(Blocking::new(jobs_max), Some(endpoint));
-let client = Client::new(dialer, config, pools)?;
+let client = Client::new(dialer, Config::new(tls, budget.clone()), pools)?;
 let mut operation = Operation::new(Clock.deadline(Duration::from_secs(10)), work);
 let follow = Follow::new(Rules::default(), Scheme::HTTPS, &request, (Body::Retained, Replay::Never), &budget)?;
 let mut sent = client.send(follow, &mut operation).await?;

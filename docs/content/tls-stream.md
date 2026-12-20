@@ -35,7 +35,6 @@ use core::time::Duration;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::TurnLimits;
 use rsnetwork::host::Io as _;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{ClientConfig, Limits, Stream, StreamLimits};
@@ -48,9 +47,8 @@ fn ask(
     query: &[u8],
     mut host: impl FnMut(&mut Stream) -> Instant,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
     let limits = StreamLimits {
-        tls: Limits { input_bytes: 32 * 1024, key_records_max: u64::MAX, turn },
+        tls: Limits::DEFAULT,
         queue: NonZeroUsize::new(16).expect("not zero"),
         handshake_timeout: Some(Duration::from_secs(10)),
     };

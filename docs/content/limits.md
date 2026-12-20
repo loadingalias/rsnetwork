@@ -140,6 +140,30 @@ binding adds these charges:
 | Connection IDs | `Limits::connection_ids_max` IDs in each direction, in the state of the connection | `quic::Connection::client`, and each connection of a listener |
 | Receive regions of an endpoint | Nothing: you charge its `Pools` to the budget that you give `Pools::new` | The pool of the thread of the driver |
 
+## Default limits
+
+Each connection type has a default, so a client or a server needs no limit of its own. Each
+value comes from the source in the table, and stays provisional until N806 measures it. To change
+one limit, write it and take the rest of the default: `client::Limits { queue, ..client::Limits::DEFAULT }`.
+
+| Default | Values | Source |
+| --- | --- | --- |
+| `client::Limits::DEFAULT` | A head of 64 KiB and 100 fields. HTTP/2: 100 streams, a window of 2 MiB for each stream and 5 MiB for the connection, 16 KiB frames, and an HPACK table of 4,096 bytes | The client of hyper 1.13, with one head limit in each version |
+| `server::Limits::DEFAULT` | A head of 16 KiB and 100 fields. HTTP/2: 200 streams, and a window of 1 MiB for each stream and for the connection. A head timeout of 30 seconds, a linger of 30 seconds and 256 KiB, and HTTP/1.1 over TCP | The server of hyper 1.13, and the `lingering_time` of nginx |
+| `quic::Settings::CLIENT`, `quic::Settings::SERVER` of a binding | `h3::Limits::DEFAULT` with the head of the client (64 KiB), or with 200 requests and the head of the server (16 KiB), and no body limit | The same head limit as HTTP/1.1 and HTTP/2 |
+| `h1::BodyLimits::DEFAULT` | No body limit, a drain of 256 KiB, chunk extensions and trailers of 16 KiB, and 100 trailer fields | Go `net/http` reads 256 KiB of an unread body. hyper 1.13 bounds extensions and trailers to 16 KiB |
+| `tls::Limits::DEFAULT` | Input regions of 5 records (83,225 bytes), and the key limit of the suite | The largest handshake message that rustls joins: 4 + 0xffff bytes |
+| `drive::TurnLimits::DEFAULT` | 256 KiB, 1,024 frames, and 4,096 visits | The examples of this repository |
+| `bind::auto::Config::new(tls, budget)` | Each default above, `quic::Limits::DEFAULT`, and the defaults of the pool, the selector, and the dial | |
+
+A body has no size limit by default, because it streams and its consumer bounds the bytes that
+wait. Give `body_bytes` when your application needs a limit, for example for a request body that
+the server collects.
+
+One head limit holds in each version, so the version of a connection does not change the outcome
+of a message. Over HTTP/3, a server does not send a field section over the limit of the client
+(RFC 9114, section 4.2.2). It resets the stream, and the client gets `Kind::Uncertain`.
+
 ## Each limit
 
 | Limits | Bounds | Reference |

@@ -12,7 +12,7 @@
 use core::alloc::Layout;
 use core::error::Error as StdError;
 use core::net::SocketAddr;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
@@ -22,12 +22,11 @@ use rsnetwork::body::{Body, Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Error, Kind, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits};
-use rsnetwork::h2;
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::h1::BodyLimits;
 use rsnetwork::host::{Io as _, Next, Tcp};
 use rsnetwork::message::{RequestHead, Stream};
-use rsnetwork::server::{self, Cleartext, Linger, Response};
+use rsnetwork::server::{self, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
@@ -47,43 +46,11 @@ const SERVER: (&[u8], &[u8]) = (
 );
 const NAME: &str = "server.test";
 
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 8 * 1024,
-    fields: 64,
-    name_bytes: 64,
-    value_bytes: 4 * 1024,
-};
-
 /// The rest of a body that a client leaves unread drains up to 64 KiB. A longer rest closes the
 /// connection.
 const BODY: BodyLimits = BodyLimits {
-    body_bytes: 64 << 20,
     drain_bytes: 64 * 1024,
-    extension_bytes: 256,
-    trailer_bytes: 4 * 1024,
-    trailer_fields: 16,
-};
-
-/// The HTTP/2 limits, which an HTTP/1.1 connection does not use.
-const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings::INITIAL,
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 256 * 1024,
-    frames: 1024,
-    visits: 4096,
-};
-
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
-
-const TLS: tls::Limits = tls::Limits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
+    ..BodyLimits::DEFAULT
 };
 
 /// The receive regions of the loop, which each of its sockets uses: each one holds a whole TLS
@@ -241,15 +208,12 @@ impl Host {
             diagnostics: Default::default(),
         })?;
         let limits = client::Limits {
-            head: HEAD,
-            h2: H2,
             body: BODY,
-            turn: TURN,
-            queue: QUEUE,
+            ..client::Limits::DEFAULT
         };
         Ok(Client {
             tcp: Tcp::new(TcpStream::connect(self.address)?)?,
-            http: client::Http1::tls(&config, NAME, (limits, TLS), self.clock, &budget)?,
+            http: client::Http1::tls(&config, NAME, (limits, tls::Limits::DEFAULT), self.clock, &budget)?,
         })
     }
 
@@ -555,7 +519,12 @@ impl Host {
         while let Some(listener) = &self.listener {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let http = server::Http::tls(&self.config, (server_limits(), TLS), self.clock, &budget()?)?;
+                    let http = server::Http::tls(
+                        &self.config,
+                        (server_limits(), tls::Limits::DEFAULT),
+                        self.clock,
+                        &budget()?,
+                    )?;
                     self.peers.push(Peer {
                         tcp: Tcp::new(stream)?,
                         http,
@@ -808,17 +777,13 @@ fn server_config() -> Result<ServerConfig> {
 
 fn server_limits() -> server::Limits {
     server::Limits {
-        head: HEAD,
-        h2: H2,
         body: BODY,
-        turn: TURN,
-        queue: QUEUE,
         head_timeout: Some(PATIENCE),
         linger: Linger {
             time: Duration::from_secs(1),
             bytes: 64 * 1024,
         },
-        cleartext: Cleartext::Http1,
+        ..server::Limits::DEFAULT
     }
 }
 

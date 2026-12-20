@@ -12,7 +12,7 @@ rsnetwork is in development. The loopback tests cover both rsasync modes, both T
 - Use the [QUIC prerequisites](quic.md#prerequisites) of your runtime, including receive pools with 64 KiB slots.
 - Offer the ALPN name `h3` in the client and server TLS configurations for QUIC.
 - Allow at least three unidirectional streams in `quic::Limits`. `Limits::DEFAULT` permits them.
-- Give the binding's `quic::Settings` the [HTTP/3 limits](#limits-and-shutdown) and the maximum received body size in `body_bytes`.
+- Give the binding's `quic::Settings` the [HTTP/3 limits](#limits-and-shutdown) and the maximum received body size in `body_bytes`. `Settings::CLIENT` and `Settings::SERVER` give the [default limits](limits.md#default-limits) of each side.
 
 ## Serve HTTP/3 on rsasync
 
@@ -48,8 +48,7 @@ async fn start(
     budget: Budget,
 ) -> Result<Server, Box<dyn std::error::Error>> {
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT)?);
-    let settings = Settings { limits: Default::default(), body_bytes: 1 << 20 };
-    let listener = Http3Listener::new(settings, udp, move |worker| {
+    let listener = Http3Listener::new(Settings::SERVER, udp, move |worker| {
         quic::Endpoint::new(&config, keys.clone(), worker, EndpointLimits::default(), Limits::DEFAULT, &budget)
     });
     let accept = Accept::new(NonZeroUsize::MIN);

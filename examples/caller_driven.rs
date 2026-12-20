@@ -16,7 +16,7 @@ use rsnetwork::body::{Body, Outcome};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
+use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
@@ -26,25 +26,10 @@ type Result<T> = core::result::Result<T, Box<dyn StdError>>;
 /// The clock domain of this host: one monotonic clock.
 const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
 
-const LIMITS: Limits = Limits {
-    head_bytes: 8 * 1024,
-    fields: 64,
-    name_bytes: 64,
-    value_bytes: 4 * 1024,
-};
-
 const BODY: BodyLimits = BodyLimits {
     body_bytes: 64 << 20,
     drain_bytes: 64 * 1024,
-    extension_bytes: 256,
-    trailer_bytes: 4 * 1024,
-    trailer_fields: 16,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 256 * 1024,
-    frames: 1024,
-    visits: 4096,
+    ..BodyLimits::DEFAULT
 };
 
 /// The bytes of one part of a large body. Each send queues a view of one part, with no copy.
@@ -505,7 +490,13 @@ impl Peer<Client> {
     fn client(socket: TcpStream, read_size: usize) -> Result<Self> {
         let budget = budget()?;
         let (inbound, outbound) = queues(4, &budget)?;
-        let engine = Client::new(LIMITS, BODY, TURN, &outbound, &budget)?;
+        let engine = Client::new(
+            rsnetwork::client::Limits::DEFAULT.head,
+            BODY,
+            TurnLimits::DEFAULT,
+            &outbound,
+            &budget,
+        )?;
         Peer::new(socket, engine, inbound, outbound, read_size)
     }
 }
@@ -514,7 +505,14 @@ impl Peer<Server> {
     fn server(socket: TcpStream, outputs: usize, read_size: usize, timeout: Option<Duration>) -> Result<Self> {
         let budget = budget()?;
         let (inbound, outbound) = queues(outputs, &budget)?;
-        let engine = Server::new(LIMITS, BODY, TURN, &outbound, &budget)?.head_timeout(timeout);
+        let engine = Server::new(
+            rsnetwork::server::Limits::DEFAULT.head,
+            BODY,
+            TurnLimits::DEFAULT,
+            &outbound,
+            &budget,
+        )?
+        .head_timeout(timeout);
         Peer::new(socket, engine, inbound, outbound, read_size)
     }
 }

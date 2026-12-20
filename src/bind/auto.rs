@@ -154,6 +154,33 @@ pub struct Config {
     pub budget: Budget,
 }
 
+impl Config {
+    /// A client with `tls` and `budget`, and the default of each limit: [`client::Limits`],
+    /// [`tls::Limits`], [`quic::Limits`], and [`http3::Settings::CLIENT`]. Each version can
+    /// serve a request, a classical key exchange is enough, and the requests have no partition.
+    /// Change a field with `..Config::new(tls, budget)`.
+    #[must_use]
+    pub fn new(tls: ClientConfig, budget: Budget) -> Self {
+        Self {
+            tls,
+            limits: client::Limits::DEFAULT,
+            tls_limits: tls::Limits::DEFAULT,
+            quic_limits: quic::Limits::DEFAULT,
+            http3: http3::Settings::CLIENT,
+            pool: pool::Limits::default(),
+            select: select::Limits::default(),
+            dial: Dial::default(),
+            policy: Policy {
+                versions: Versions::ALL,
+                need: KeyExchange::Classical,
+            },
+            partition: Vec::new(),
+            resolve: Vec::new(),
+            budget,
+        }
+    }
+}
+
 /// A connection in the pool.
 enum Conn<D: Dialer> {
     /// `None` while a request holds it.

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use rsnetwork::body::{Outcome, Part, Read};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Error, Kind, TurnLimits};
+use rsnetwork::drive::{Error, Kind};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Closure, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
     Resumption, ServerConfig, ServerOptions, StreamLimits, Trust,
@@ -44,19 +44,9 @@ const NAME: &str = "server.test";
 /// The ALPN name of the protocol.
 const PROTOCOL: &[u8] = b"frames/1";
 
-const TURN: TurnLimits = TurnLimits {
-    bytes: 256 * 1024,
-    frames: 1024,
-    visits: 4096,
-};
-
 /// The limits of each end of a stream.
 const LIMITS: StreamLimits = StreamLimits {
-    tls: tls::Limits {
-        input_bytes: 32 * 1024,
-        key_records_max: u64::MAX,
-        turn: TURN,
-    },
+    tls: tls::Limits::DEFAULT,
     queue: NonZeroUsize::new(16).expect("not zero"),
     handshake_timeout: Some(PATIENCE),
 };

@@ -37,39 +37,24 @@ To follow redirects and send a failed request again, use a `client::follow::Foll
 ## Make the client
 
 ```rust
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroU64;
 
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{Http1, Limits};
-use rsnetwork::drive::TurnLimits;
-use rsnetwork::h1::{self, BodyLimits};
-use rsnetwork::h2;
 use rsnetwork::time::{ClockDomain, Suspend};
-use rsnetwork::tls::{ClientConfig, Limits as TlsLimits};
+use rsnetwork::tls::{self, ClientConfig};
 
 fn client(config: &ClientConfig) -> Result<Http1, Box<dyn std::error::Error>> {
-    let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
-    let settings = h2::Settings { max_concurrent_streams: 100, max_header_list_size: 16 * 1024, ..h2::Settings::INITIAL };
-    let limits = Limits {
-        head: h1::Limits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 },
-        h2: h2::Limits { settings, work: 64 * 1024, encoder_table_bytes: 4096, connection_window: 1 << 20 },
-        body: BodyLimits {
-            body_bytes: 1 << 20,
-            drain_bytes: 64 * 1024,
-            extension_bytes: 256,
-            trailer_bytes: 4 * 1024,
-            trailer_fields: 16,
-        },
-        turn,
-        queue: NonZeroUsize::new(16).expect("not zero"),
-    };
-    let tls = TlsLimits { input_bytes: 32 * 1024, key_records_max: u64::MAX, turn };
     let budget = Budget::new(NonZeroU64::new(1 << 22).expect("not zero"));
     // The clock of the host: each deadline and each `now` is on it.
     let clock = ClockDomain::new(1, Suspend::Pauses);
-    Ok(Http1::tls(config, "example.com", (limits, tls), clock, &budget)?)
+    Ok(Http1::tls(config, "example.com", (Limits::DEFAULT, tls::Limits::DEFAULT), clock, &budget)?)
 }
 ```
+
+`Limits::DEFAULT` and `tls::Limits::DEFAULT` give the [default limits](limits.md#default-limits).
+To change one limit, write it and take the rest of the default:
+`Limits { queue, ..Limits::DEFAULT }`.
 
 `Http1::plain(limits, clock, &budget)` makes a client over TCP. `Http2::plain` and `Http2::tls`
 take the same arguments. Each constructor refuses with `Kind::Overload`, and allocates nothing,

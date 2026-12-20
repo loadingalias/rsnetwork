@@ -40,6 +40,19 @@ pub struct BodyLimits {
     pub trailer_fields: usize,
 }
 
+impl BodyLimits {
+    /// No size limit, because a body streams and its consumer bounds the bytes that wait. A drain
+    /// of 256 KiB, as the server of Go `net/http` reads. Chunk extensions and trailer sections of
+    /// 16 KiB, as hyper 1.13 bounds them, and 100 trailer fields. Provisional until N806.
+    pub const DEFAULT: Self = Self {
+        body_bytes: u64::MAX,
+        drain_bytes: 256 * 1024,
+        extension_bytes: 16 * 1024,
+        trailer_bytes: 16 * 1024,
+        trailer_fields: 100,
+    };
+}
+
 /// Reads `HTTP/1.0` or `HTTP/1.1`. Another version in the same syntax refuses as
 /// [`ParseError::Version`], and other bytes as [`ParseError::Malformed`].
 pub(super) fn parse_version(bytes: &[u8]) -> Result<Version, ParseError> {

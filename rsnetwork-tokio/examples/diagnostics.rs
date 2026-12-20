@@ -28,7 +28,7 @@ mod run {
     use rsnetwork::capacity::Budget;
     use rsnetwork::client::Request;
     use rsnetwork::diagnostic::{Capture, Format, KeyLog, Qlog, Sink, Sinks};
-    use rsnetwork::drive::TurnLimits;
+
     use rsnetwork::h3;
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork::server::Response;
@@ -83,15 +83,7 @@ mod run {
 
     /// Each end of the TLS stream.
     const STREAM: StreamLimits = StreamLimits {
-        tls: tls::Limits {
-            input_bytes: 32 * 1024,
-            key_records_max: u64::MAX,
-            turn: TurnLimits {
-                bytes: 256 * 1024,
-                frames: 1024,
-                visits: 4096,
-            },
-        },
+        tls: tls::Limits::DEFAULT,
         queue: NonZeroUsize::new(16).expect("not zero"),
         handshake_timeout: Some(PATIENCE),
     };

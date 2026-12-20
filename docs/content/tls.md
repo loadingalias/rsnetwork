@@ -218,9 +218,10 @@ use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Framing, Limits as HeadLimits, Server, ServerEvent};
+use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound};
+use rsnetwork::h1::{Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Io as _};
+use rsnetwork::server;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, DefaultTimeProvider, Entropy, Identity, Limits, PrivateKeyDer, RECORD_BYTES_MAX, Resumption,
@@ -254,19 +255,10 @@ fn serve(
     // One connection: the HTTP/1.1 engine with its plaintext queues, inside `Tls`, inside the
     // host connection with its ciphertext queues.
     let queue = NonZeroUsize::new(16).expect("not zero");
-    let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
-    let head = HeadLimits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 };
-    let body = BodyLimits {
-        body_bytes: 1 << 20,
-        drain_bytes: 64 * 1024,
-        extension_bytes: 256,
-        trailer_bytes: 4 * 1024,
-        trailer_fields: 16,
-    };
+    let server::Limits { head, body, turn, .. } = server::Limits::DEFAULT;
     let (inbound, outbound) = (Inbound::new(queue, &budget)?, Outbound::new(queue, &budget)?);
     let server = Server::new(head, body, turn, &outbound, &budget)?;
-    let limits = Limits { input_bytes: 32 * 1024, key_records_max: u64::MAX, turn };
-    let tls = Tls::server(&config, server, (inbound, outbound), limits, &budget)?;
+    let tls = Tls::server(&config, server, (inbound, outbound), Limits::DEFAULT, &budget)?;
     let (inbound, outbound) = (Inbound::new(queue, &budget)?, Outbound::new(queue, &budget)?);
     let clock = ClockDomain::new(1, Suspend::Pauses);
     let mut connection = Connection::new(tls, inbound, outbound, Some(clock))?;

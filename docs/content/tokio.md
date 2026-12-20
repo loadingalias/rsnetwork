@@ -57,31 +57,11 @@ use rsnetwork::body::Collect;
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::TurnLimits;
-use rsnetwork::h1::{self, BodyLimits};
-use rsnetwork::h2;
-use rsnetwork::server::{self, Cleartext, Linger, Response};
+use rsnetwork::server::{self, Response};
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rsnetwork_tokio::server::Server;
 use rsnetwork_tokio::{Clock, Pools};
 
-let head = h1::Limits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 };
-let body = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64 * 1024,
-    extension_bytes: 256,
-    trailer_bytes: 4 * 1024,
-    trailer_fields: 16,
-};
-let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
-let queue = NonZeroUsize::new(16).expect("not zero");
-let linger = Linger { time: Duration::from_secs(5), bytes: 64 * 1024 };
-let head_timeout = Some(Duration::from_secs(30));
-// The HTTP/2 connection, which a server over TLS can select with ALPN `h2`.
-let h2_settings = h2::Settings { max_concurrent_streams: 100, max_header_list_size: 16 * 1024, ..h2::Settings::INITIAL };
-let h2 = h2::Limits { settings: h2_settings, work: 64 * 1024, encoder_table_bytes: 4096, connection_window: 1 << 20 };
-let cleartext = Cleartext::Http1;
-let server_limits = server::Limits { head, h2, body, turn, queue, head_timeout, linger, cleartext };
 let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
 // Each thread has 16 receive regions of 16 KiB, charged to the budget at its first use.
 let slot = Layout::array::<u8>(16 * 1024)?;
@@ -95,7 +75,7 @@ runtime.block_on(async {
     // Each accepted connection gets a server of the core.
     let make = {
         let budget = budget.clone();
-        move || server::Http::plain(server_limits, Clock.domain(), &budget)
+        move || server::Http::plain(server::Limits::DEFAULT, Clock.domain(), &budget)
     };
     let connections = NonZeroUsize::new(1024).expect("not zero");
     // The handler runs once for each request, with its exchange.
@@ -106,7 +86,7 @@ runtime.block_on(async {
         exchange.finish().await
     });
 
-    let core = client::Http1::plain(client::Limits { head, h2, body, turn, queue }, Clock.domain(), &budget)?;
+    let core = client::Http1::plain(client::Limits::DEFAULT, Clock.domain(), &budget)?;
     let stream = tokio::net::TcpStream::connect(address).await?;
     let mut client = rsnetwork_tokio::client::Http1::new(core, stream, pools.clone())?;
     let request = Request {
@@ -227,7 +207,7 @@ HTTP/2 over TCP with prior knowledge (`Cleartext::Http2`):
 ```rust
 use rsnetwork::message::ResponseHead;
 
-let core = client::Http2::plain(client::Limits { head, h2, body, turn, queue }, Clock.domain(), &budget)?;
+let core = client::Http2::plain(client::Limits::DEFAULT, Clock.domain(), &budget)?;
 let stream = tokio::net::TcpStream::connect(address).await?;
 let client = rsnetwork_tokio::client::Http2::new(core, stream, pools)?;
 let mut tasks = tokio::task::JoinSet::new();

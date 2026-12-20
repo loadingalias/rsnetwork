@@ -88,6 +88,41 @@ pub struct Limits {
     pub queue: NonZeroUsize,
 }
 
+impl Limits {
+    /// The limits of a client, as the client of hyper 1.13 has them. Provisional until N806.
+    ///
+    /// - A head of 64 KiB in each version: the HTTP/1.1 head, the HTTP/2 header list, and the
+    ///   HTTP/3 field section of `bind::quic::http3::Settings::CLIENT`. So the version of a
+    ///   connection does not change the outcome of a response. At most 100 fields.
+    /// - HTTP/2: 100 streams, a window of 2 MiB for each stream and of 5 MiB for the connection,
+    ///   frames of 16 KiB, an HPACK table of 4,096 bytes, and a header block work of twice the
+    ///   header list.
+    /// - [`BodyLimits::DEFAULT`], [`TurnLimits::DEFAULT`], and queues of 16 regions.
+    pub const DEFAULT: Self = Self {
+        head: h1::Limits {
+            head_bytes: 64 * 1024,
+            fields: 100,
+            name_bytes: 256,
+            value_bytes: 64 * 1024,
+        },
+        h2: h2::Limits {
+            settings: h2::Settings {
+                header_table_size: 4096,
+                max_concurrent_streams: 100,
+                initial_window_size: 2 << 20,
+                max_frame_size: 16 * 1024,
+                max_header_list_size: 64 * 1024,
+            },
+            work: 128 * 1024,
+            encoder_table_bytes: 4096,
+            connection_window: 5 << 20,
+        },
+        body: BodyLimits::DEFAULT,
+        turn: TurnLimits::DEFAULT,
+        queue: NonZeroUsize::new(16).expect("not zero"),
+    };
+}
+
 /// A request: its method, target, authority, fields, and the length of its body.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {

@@ -36,24 +36,29 @@ pub struct Limits {
     pub encoder: qpack::EncoderLimits,
 }
 
+impl Limits {
+    /// 100 requests, field sections of 64 KiB, QPACK tables of 4,096 bytes, and 16 blocked streams.
+    pub const DEFAULT: Self = Self {
+        requests: 100,
+        field_section_bytes: 64 << 10,
+        control_bytes: 4096,
+        blocked_bytes: 256 << 10,
+        decoder: qpack::Limits {
+            table_bytes: 4096,
+            blocked_streams: 16,
+            list_bytes: 64 << 10,
+            work: 64 << 10,
+        },
+        encoder: qpack::EncoderLimits {
+            table_bytes: 4096,
+            sections: 100,
+        },
+    };
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            requests: 100,
-            field_section_bytes: 64 << 10,
-            control_bytes: 4096,
-            blocked_bytes: 256 << 10,
-            decoder: qpack::Limits {
-                table_bytes: 4096,
-                blocked_streams: 16,
-                list_bytes: 64 << 10,
-                work: 64 << 10,
-            },
-            encoder: qpack::EncoderLimits {
-                table_bytes: 4096,
-                sections: 100,
-            },
-        }
+        Self::DEFAULT
     }
 }
 

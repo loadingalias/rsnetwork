@@ -645,6 +645,17 @@ pub struct Limits {
     pub turn: TurnLimits,
 }
 
+impl Limits {
+    /// Input regions of 5 records, which hold the largest handshake message that rustls joins
+    /// (4 + 0xffff bytes), for example a chain of post-quantum certificates. The key limit of the
+    /// suite, and [`TurnLimits::DEFAULT`].
+    pub const DEFAULT: Self = Self {
+        input_bytes: 5 * RECORD_BYTES_MAX,
+        key_records_max: u64::MAX,
+        turn: TurnLimits::DEFAULT,
+    };
+}
+
 /// The bytes that a connection copied, by cause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Copies {

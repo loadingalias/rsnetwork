@@ -33,10 +33,10 @@ use crate::http::tower::{self, ReadBody, RequestBody, Service};
 use crate::http::{self, Adapter, Respond};
 use crate::message::{RequestHead, ResponseHead, Stream};
 use crate::priority::Priority;
-use crate::quic;
 use crate::server::{self, Closed, Delivery, Response};
 use crate::tls::{ExportError, Negotiated};
 use crate::value::Field;
+use crate::{qpack, quic};
 
 const NOT_HTTP: Error = Error::new(Kind::Misuse, "the QUIC connection carries no HTTP/3");
 const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused the HTTP/3 state of a connection");
@@ -53,6 +53,30 @@ pub struct Settings {
     pub limits: h3::Limits,
     /// The most bytes of a body that the connection receives.
     pub body_bytes: u64,
+}
+
+impl Settings {
+    /// The settings of a client: [`h3::Limits::DEFAULT`], with the head of 64 KiB of
+    /// [`client::Limits::DEFAULT`], and no body limit. Provisional until N806.
+    pub const CLIENT: Self = Self {
+        limits: h3::Limits::DEFAULT,
+        body_bytes: u64::MAX,
+    };
+
+    /// The settings of a server: 200 requests and the head of 16 KiB of
+    /// [`server::Limits::DEFAULT`], and no body limit. Provisional until N806.
+    pub const SERVER: Self = Self {
+        limits: h3::Limits {
+            requests: 200,
+            field_section_bytes: 16 << 10,
+            decoder: qpack::Limits {
+                list_bytes: 16 << 10,
+                ..h3::Limits::DEFAULT.decoder
+            },
+            ..h3::Limits::DEFAULT
+        },
+        body_bytes: u64::MAX,
+    };
 }
 
 /// The server or the client of the core of one connection.

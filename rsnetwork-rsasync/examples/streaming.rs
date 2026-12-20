@@ -49,11 +49,11 @@ mod example {
     use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
     use rsnetwork::capacity::Budget;
     use rsnetwork::client::{self, Request};
-    use rsnetwork::drive::{Error, Kind, TurnLimits};
-    use rsnetwork::h1::{self, BodyLimits};
-    use rsnetwork::h2;
+    use rsnetwork::drive::{Error, Kind};
+    use rsnetwork::h1::BodyLimits;
+
     use rsnetwork::host::Pools;
-    use rsnetwork::server::{self, Cleartext, Linger, Response};
+    use rsnetwork::server::{self, Linger, Response};
     use rsnetwork::time::Deadline;
     use rsnetwork::tls::{
         self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
@@ -92,43 +92,11 @@ mod example {
     /// The connections of each server: on each local worker, and on the movable pool.
     const CONNECTIONS: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
 
-    const HEAD: h1::Limits = h1::Limits {
-        head_bytes: 8 * 1024,
-        fields: 64,
-        name_bytes: 64,
-        value_bytes: 4 * 1024,
-    };
-
     /// The rest of a body that a client leaves unread drains up to 64 KiB. A longer rest closes
     /// the connection.
     const BODY: BodyLimits = BodyLimits {
-        body_bytes: 64 << 20,
         drain_bytes: 64 * 1024,
-        extension_bytes: 256,
-        trailer_bytes: 4 * 1024,
-        trailer_fields: 16,
-    };
-
-    /// The HTTP/2 limits, which an HTTP/1.1 connection does not use.
-    const H2: h2::Limits = h2::Limits {
-        settings: h2::Settings::INITIAL,
-        work: 64 * 1024,
-        encoder_table_bytes: 4096,
-        connection_window: 1 << 20,
-    };
-
-    const TURN: TurnLimits = TurnLimits {
-        bytes: 256 * 1024,
-        frames: 1024,
-        visits: 4096,
-    };
-
-    const QUEUE: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
-
-    const TLS: tls::Limits = tls::Limits {
-        input_bytes: 32 * 1024,
-        key_records_max: u64::MAX,
-        turn: TURN,
+        ..BodyLimits::DEFAULT
     };
 
     /// The receive buffer of each client socket. It keeps the window of the connection small, so
@@ -188,7 +156,14 @@ mod example {
     async fn run(handle: &mut Handle) -> Result<()> {
         let budget = budget()?;
         let config = server_config(&budget)?;
-        let make = move || server::Http::tls(&config, (server_limits(), TLS), Clock.domain(), &budget);
+        let make = move || {
+            server::Http::tls(
+                &config,
+                (server_limits(), tls::Limits::DEFAULT),
+                Clock.domain(),
+                &budget,
+            )
+        };
 
         let local_signals = Arc::new(Signals::new());
         let local = {
@@ -607,13 +582,10 @@ mod example {
             diagnostics: Default::default(),
         })?;
         let limits = client::Limits {
-            head: HEAD,
-            h2: H2,
             body: BODY,
-            turn: TURN,
-            queue: QUEUE,
+            ..client::Limits::DEFAULT
         };
-        let core = client::Http1::tls(&config, NAME, (limits, TLS), Clock.domain(), &budget)?;
+        let core = client::Http1::tls(&config, NAME, (limits, tls::Limits::DEFAULT), Clock.domain(), &budget)?;
         Ok(Client::new(core, S::dial(address).await?, pools()?)?)
     }
 
@@ -637,17 +609,13 @@ mod example {
 
     fn server_limits() -> server::Limits {
         server::Limits {
-            head: HEAD,
-            h2: H2,
             body: BODY,
-            turn: TURN,
-            queue: QUEUE,
             head_timeout: Some(PATIENCE),
             linger: Linger {
                 time: Duration::from_secs(1),
                 bytes: 64 * 1024,
             },
-            cleartext: Cleartext::Http1,
+            ..server::Limits::DEFAULT
         }
     }
 

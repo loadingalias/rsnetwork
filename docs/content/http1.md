@@ -39,22 +39,16 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Framing, Limits, Server, ServerEvent};
+use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received};
+use rsnetwork::h1::{Framing, Server, ServerEvent};
+use rsnetwork::server;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Field, Status};
 
-let limits = Limits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 };
-let body = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64 * 1024,
-    extension_bytes: 256,
-    trailer_bytes: 4 * 1024,
-    trailer_fields: 16,
-};
+// The default limits of a server: a head of 16 KiB, and a body that streams.
+let server::Limits { head: limits, body, turn, .. } = server::Limits::DEFAULT;
 let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 let queue = NonZeroUsize::new(16).expect("not zero");
-let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
 let (mut inbound, mut outbound) = (Inbound::new(queue, &budget)?, Outbound::new(queue, &budget)?);
 let mut server = Server::new(limits, body, turn, &outbound, &budget)?;
 // The time of the host, on its monotonic clock. The engine waits 30 seconds for a head.

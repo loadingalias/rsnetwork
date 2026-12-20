@@ -34,19 +34,18 @@
 //!
 //! use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 //! use rsnetwork::capacity::Budget;
-//! use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
-//! use rsnetwork::h2::{Connection, Event, Limits, Message, Role, Settings};
+//! use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received};
+//! use rsnetwork::h2::{Connection, Event, Message, Role, Settings};
 //! use rsnetwork::hpack::FieldLine;
+//! use rsnetwork::server;
 //! use rsnetwork::time::{ClockDomain, Instant, Suspend};
 //!
 //! let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 //! let queue = NonZeroUsize::new(16).expect("not zero");
 //! let (mut inbound, mut outbound) = (Inbound::new(queue, &budget)?, Outbound::new(queue, &budget)?);
-//! // Local settings choose each bound that the budget pays for. RFC 9113, section 6.5.2,
-//! // recommends at least 100 concurrent streams. A header list of 16 KiB bounds each head.
-//! let settings = Settings { max_concurrent_streams: 100, max_header_list_size: 16 * 1024, ..Settings::INITIAL };
-//! let limits = Limits { settings, work: 64 * 1024, encoder_table_bytes: 4096, connection_window: 1 << 20 };
-//! let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
+//! // The default limits of a server: 200 streams, and a header list of 16 KiB that bounds each
+//! // head. The budget pays for each bound of the local settings.
+//! let server::Limits { h2: limits, turn, .. } = server::Limits::DEFAULT;
 //! // The server sends its SETTINGS frame, and a WINDOW_UPDATE that raises the connection window.
 //! let mut server = Connection::new(Role::Server, limits, turn, &mut outbound, &budget)?;
 //! let now = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));

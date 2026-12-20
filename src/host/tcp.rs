@@ -96,35 +96,18 @@ impl Socket for TcpStream {
 ///
 /// ```
 /// use core::alloc::Layout;
-/// use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-/// use core::time::Duration;
+/// use core::num::{NonZeroU32, NonZeroU64};
 /// use std::net::{TcpListener, TcpStream};
 ///
 /// use rsnetwork::body::Part;
 /// use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 /// use rsnetwork::capacity::Budget;
 /// use rsnetwork::client::{self, Request};
-/// use rsnetwork::drive::TurnLimits;
-/// use rsnetwork::h1::{self, BodyLimits};
-/// use rsnetwork::h2;
 /// use rsnetwork::host::{Io as _, Next, Tcp};
-/// use rsnetwork::server::{self, Cleartext, Linger, Response};
+/// use rsnetwork::server::{self, Response};
 /// use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 /// use rsnetwork::value::{Authority, Method, Status, Target};
 ///
-/// let head = h1::Limits { head_bytes: 8 * 1024, fields: 64, name_bytes: 64, value_bytes: 4 * 1024 };
-/// let body = BodyLimits {
-///     body_bytes: 1 << 20,
-///     drain_bytes: 64 * 1024,
-///     extension_bytes: 256,
-///     trailer_bytes: 4 * 1024,
-///     trailer_fields: 16,
-/// };
-/// let settings = h2::Settings { max_concurrent_streams: 100, max_header_list_size: 16 * 1024, ..h2::Settings::INITIAL };
-/// let h2 = h2::Limits { settings, work: 64 * 1024, encoder_table_bytes: 4096, connection_window: 1 << 20 };
-/// let turn = TurnLimits { bytes: 256 * 1024, frames: 1024, visits: 4096 };
-/// let queue = NonZeroUsize::new(16).expect("not zero");
-/// let linger = Linger { time: Duration::from_secs(5), bytes: 64 * 1024 };
 /// let budget = Budget::new(NonZeroU64::new(1 << 22).expect("not zero"));
 ///
 /// // The monotonic clock of the host.
@@ -139,11 +122,8 @@ impl Socket for TcpStream {
 /// let mut near = Tcp::new(TcpStream::connect(listener.local_addr()?)?)?;
 /// let mut far = Tcp::new(listener.accept()?.0)?;
 ///
-/// let mut client = client::Http1::plain(client::Limits { head, h2, body, turn, queue }, clock, &budget)?;
-/// let head_timeout = Some(Duration::from_secs(30));
-/// let cleartext = Cleartext::Http1;
-/// let limits = server::Limits { head, h2, body, turn, queue, head_timeout, linger, cleartext };
-/// let mut server = server::Http::plain(limits, clock, &budget)?;
+/// let mut client = client::Http1::plain(client::Limits::DEFAULT, clock, &budget)?;
+/// let mut server = server::Http::plain(server::Limits::DEFAULT, clock, &budget)?;
 ///
 /// let request = Request {
 ///     method: Method::GET,

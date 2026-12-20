@@ -38,9 +38,10 @@ use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::client::pool::{self, KeyExchange};
 use rsnetwork::client::select::{self, Policy, Reason, Selected, Versions};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::h1;
 use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
-use rsnetwork::server::Response;
+use rsnetwork::server::{self, Response};
 use rsnetwork::tls::{self, CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
 use rsnetwork::value::{Authority, Field, Scheme, Status};
 use rsnetwork_tokio::client::{Client, Dialer};
@@ -150,7 +151,7 @@ struct Origin {
 
 /// A server over TLS on loopback for HTTP/1.1 and HTTP/2, and for HTTP/3 on `h3`. Each response
 /// has `ok`, and advertises `alt_svc`, a UDP port, when it has one. A request for `/hold` waits
-/// for a notice of `hold`.
+/// for a notice of `hold`, and a response to `/pad/<n>` has a field of `n` bytes.
 async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
     let (listener, address) = support::listener().await;
     let hold = Arc::new(Notify::new());
@@ -172,10 +173,16 @@ async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
                 } else {
                     b"alt-svc"
                 };
-                let field = value.as_ref().map(|value| Field::new(name, value.as_bytes()).unwrap());
+                let pad = (exchange.head().target().as_bytes().strip_prefix(b"/pad/"))
+                    .map(|bytes| vec![b'a'; core::str::from_utf8(bytes).unwrap().parse().unwrap()]);
+                let mut fields: Vec<Field<'_>> = value
+                    .iter()
+                    .map(|value| Field::new(name, value.as_bytes()).unwrap())
+                    .collect();
+                fields.extend(pad.iter().map(|pad| Field::new(b"x-pad", pad).unwrap()));
                 let response = Response {
                     status: Status::new(200).unwrap(),
-                    fields: field.as_slice(),
+                    fields: &fields,
                     length: Some(2),
                 };
                 exchange.respond(&response).await?;
@@ -184,7 +191,22 @@ async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
             }
         }
     };
-    let make = || Ok(support::core_server(Transport::Tls));
+    // Response heads up to 128 KiB, past the head limit of a default client.
+    let make = || {
+        let head = h1::Limits {
+            head_bytes: 128 << 10,
+            value_bytes: 128 << 10,
+            ..support::HEAD
+        };
+        let limits = (
+            server::Limits {
+                head,
+                ..support::server_limits()
+            },
+            support::TLS,
+        );
+        server::Http::tls(&support::server_config(), limits, Clock.domain(), &budget())
+    };
     let mut server = Server::serve(listener, NonZeroUsize::new(16).unwrap(), pools(), make, handler.clone());
     if let Some(h3) = h3 {
         server.serve_http3(h3, Duration::from_secs(60), handler);
@@ -517,5 +539,62 @@ fn the_close_ends_each_connection_and_refuses_later_requests() {
         assert_eq!(refused, Err(Kind::Misuse));
         let report = accepted(origin).await;
         assert_eq!((report.accepted, report.failed, report.aborted), (1, 0, 0));
+    });
+}
+
+#[test]
+fn the_default_client_takes_the_same_response_heads_in_each_version() {
+    on_each_runtime(|| async {
+        let h3 = endpoint(SERVER);
+        let port = h3.local_addr().port();
+        let origin = serve(Some(h3), Some(port)).await;
+        // The default client takes a head of 64 KiB in each version.
+        for (pad, takes) in [(60 << 10, true), (70 << 10, false)] {
+            let target = format!("/pad/{pad}");
+            for version in [Version::Http11, Version::Http2, Version::Http3] {
+                let tls = support::client_with(&[b"h3"], tls::KeyExchangeProfile::Default);
+                let config = Config {
+                    policy: Policy {
+                        versions: if version == Version::Http3 {
+                            Versions::ALL
+                        } else {
+                            Versions::only(version)
+                        },
+                        need: KeyExchange::Classical,
+                    },
+                    pool: pool::Limits {
+                        idle: IDLE,
+                        ..pool::Limits::default()
+                    },
+                    resolve: vec![(
+                        b"server.test".to_vec(),
+                        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+                    )],
+                    ..Config::new(tls, budget())
+                };
+                let client = start(config, version == Version::Http3);
+                if version == Version::Http3 {
+                    // HTTP/2 learns HTTP/3 from `alt-svc`, and the next new connection takes it.
+                    get(&client, origin.port, b"/").await.unwrap();
+                    tokio::time::sleep(2 * IDLE).await;
+                }
+                // Over HTTP/3, the server does not send a field section over the limit that the
+                // client sent in its SETTINGS (RFC 9114, section 4.2.2), and resets the stream.
+                let refused = if version == Version::Http3 {
+                    Kind::Uncertain
+                } else {
+                    Kind::Overload
+                };
+                let found = get(&client, origin.port, target.as_bytes()).await;
+                let expected = if takes { Ok(version) } else { Err(refused) };
+                assert_eq!(
+                    found.map(|found| found.0).map_err(|error| error.kind()),
+                    expected,
+                    "{pad} bytes"
+                );
+                client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            }
+        }
+        accepted(origin).await;
     });
 }

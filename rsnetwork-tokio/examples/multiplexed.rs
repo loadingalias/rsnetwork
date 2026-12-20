@@ -21,8 +21,8 @@ use rsnetwork::body::{Body, Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Error, Kind, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits};
+use rsnetwork::drive::{Error, Kind};
+use rsnetwork::h1::BodyLimits;
 use rsnetwork::h2::{self, frame::ErrorCode};
 use rsnetwork::message::ResponseHead;
 use rsnetwork::server::{self, Cleartext, Linger, Response};
@@ -51,19 +51,10 @@ const SERVER: (&[u8], &[u8]) = (
 );
 const NAME: &str = "server.test";
 
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 8 * 1024,
-    fields: 64,
-    name_bytes: 64,
-    value_bytes: 4 * 1024,
-};
-
 const BODY: BodyLimits = BodyLimits {
     body_bytes: 2 << 20,
     drain_bytes: 64 * 1024,
-    extension_bytes: 256,
-    trailer_bytes: 4 * 1024,
-    trailer_fields: 16,
+    ..BodyLimits::DEFAULT
 };
 
 /// At most 100 streams at a time. Each stream starts with the initial window of RFC 9113.
@@ -73,27 +64,11 @@ const H2: h2::Limits = h2::Limits {
         max_header_list_size: 16 * 1024,
         ..h2::Settings::INITIAL
     },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
+    ..server::Limits::DEFAULT.h2
 };
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 256 * 1024,
-    frames: 1024,
-    visits: 4096,
-};
-
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
 
 /// The connections that the server serves at a time.
 const CONNECTIONS: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
-
-const TLS: tls::Limits = tls::Limits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
 
 /// The slots of each thread: a TLS connection decrypts each record in place in a slot, and seals
 /// its records into slots.
@@ -584,22 +559,20 @@ fn serve(listener: TcpListener, signals: &Arc<Signals>) -> Result<(Server, Serve
         diagnostics: Default::default(),
     })?;
     let limits = server::Limits {
-        head: HEAD,
         h2: H2,
         body: BODY,
-        turn: TURN,
-        queue: QUEUE,
         head_timeout: Some(PATIENCE),
         linger: Linger {
             time: Duration::from_secs(5),
             bytes: 64 * 1024,
         },
         cleartext: Cleartext::Http2,
+        ..server::Limits::DEFAULT
     };
     let pools = pools(&budget);
     let make = {
         let (config, budget) = (config.clone(), budget.clone());
-        move || server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget)
+        move || server::Http::tls(&config, (limits, tls::Limits::DEFAULT), Clock.domain(), &budget)
     };
     let signals = Arc::clone(signals);
     let handler = move |exchange| handle(exchange, Arc::clone(&signals));
@@ -702,13 +675,11 @@ async fn connect(address: SocketAddr, root: &[u8]) -> Result<Http2> {
         diagnostics: Default::default(),
     })?;
     let limits = client::Limits {
-        head: HEAD,
         h2: H2,
         body: BODY,
-        turn: TURN,
-        queue: QUEUE,
+        ..client::Limits::DEFAULT
     };
-    let core = client::Http2::tls(&config, NAME, (limits, TLS), Clock.domain(), &budget)?;
+    let core = client::Http2::tls(&config, NAME, (limits, tls::Limits::DEFAULT), Clock.domain(), &budget)?;
     let stream = TcpStream::connect(address).await?;
     Ok(Http2::new(core, stream, pools(&budget))?)
 }
@@ -766,7 +737,6 @@ fn check(holds: bool, what: &str) -> Result<()> {
 mod http3 {
     use std::net::UdpSocket;
 
-    use rsnetwork::h3;
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork_tokio::quic::{Endpoint, Http3Client, Http3Request, Settings};
 
@@ -774,23 +744,8 @@ mod http3 {
 
     /// Each HTTP/3 connection: at most 100 requests, and request and response bodies of `BODY`.
     pub(super) const H3: Settings = Settings {
-        limits: h3::Limits {
-            requests: 100,
-            field_section_bytes: 16 * 1024,
-            blocked_bytes: 256 * 1024,
-            control_bytes: 4096,
-            decoder: rsnetwork::qpack::Limits {
-                table_bytes: 4096,
-                blocked_streams: 16,
-                list_bytes: 16 * 1024,
-                work: 64 * 1024,
-            },
-            encoder: rsnetwork::qpack::EncoderLimits {
-                table_bytes: 4096,
-                sections: 100,
-            },
-        },
         body_bytes: BODY.body_bytes,
+        ..Settings::CLIENT
     };
 
     /// Each QUIC connection. The client gives each stream the window of the initial window of HTTP/2,
