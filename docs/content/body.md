@@ -6,7 +6,7 @@ collection, and the bodies that a sender gives.
 
 rsnetwork is in development and has no release. Today the [HTTP/1.1 engines](http1.md) give and
 take bodies with this model. To decode or encode a gzip or `deflate` body,
-see [decode and encode gzip and deflate bodies](content-coding.md).
+see [decode and encode coded bodies](content-coding.md).
 
 ## Outcomes
 

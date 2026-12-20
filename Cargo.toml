@@ -65,6 +65,8 @@ os-resolver = []
 dns = ["rscrypto/chacha20-rng", "rscrypto/siphash"]
 # HTTP content coding, gzip and `deflate`, from rscodec (`coding`). Off by default.
 coding = ["rscodec/gzip", "rscodec/zlib"]
+# Brotli encoding in content coding (`brotli`), with the static dictionary of RFC 7932. Off by default.
+brotli = ["coding", "rscodec/brotli"]
 # Datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`). With
 # `tls`, its QUIC calls too.
 udp = ["dep:rssocket"]

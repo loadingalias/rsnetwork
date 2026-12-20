@@ -12,12 +12,17 @@
 //! dictionary refuses, and so does each byte after the last gzip member or the zlib trailer, also a
 //! zero byte. A gzip body can hold several members, up to [`Limits::members_max`].
 //!
-//! An [`Encoder`] writes one gzip member with a 10-byte header, or one zlib stream with no preset
-//! dictionary. Equal input, level, and flush points give equal bytes.
+//! An [`Encoder`] writes one gzip member with a 10-byte header, one zlib stream with no preset
+//! dictionary, or, with the `brotli` feature, one Brotli stream. Equal input, [`Profile`], and
+//! flush points give equal bytes.
 
 use core::fmt;
 use core::num::NonZeroU32;
 
+#[cfg(feature = "brotli")]
+use rscodec::brotli;
+#[cfg(feature = "brotli")]
+pub use rscodec::brotli::Quality;
 pub use rscodec::deflate::{Flush, Level};
 pub use rscodec::stream::{Progress, Status};
 use rscodec::{gzip, zlib};
@@ -26,13 +31,16 @@ use rstypes::capacity::{Budget, Permit};
 use crate::message::ResponseHead;
 use crate::value::Field;
 
-/// A content coding that this crate decodes.
+/// A content coding that this crate knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coding {
     /// gzip (RFC 1952), also named `x-gzip`.
     Gzip,
     /// HTTP `deflate`: the zlib format (RFC 1950).
     Deflate,
+    /// Brotli (RFC 7932), named `br`. With the `brotli` feature, an [`Encoder`] writes it. No
+    /// [`Decoder`] reads it.
+    Brotli,
 }
 
 /// Why a coded body refuses.
@@ -48,6 +56,8 @@ pub enum Error {
     Malformed,
     /// A gzip member starts after [`Limits::members_max`].
     Members,
+    /// The window of a Brotli encoder is outside 10 to 24 bits.
+    Window,
     /// The body ended before the end of its coded stream.
     Truncated,
     /// The message has a coding that this crate does not decode, or more than one coding.
@@ -66,6 +76,7 @@ impl fmt::Display for Error {
             Self::Integrity => "a checksum or a length of the coded body does not match",
             Self::Malformed => "the coded body breaks its format",
             Self::Members => "the gzip body has more members than its limit",
+            Self::Window => "the Brotli window is outside 10 to 24 bits",
             Self::Truncated => "the body ended before the end of its coded stream",
             Self::Unsupported => "the body has a content coding that this crate does not decode",
             Self::Range => "a range response does not decode",
@@ -82,6 +93,7 @@ impl Coding {
         match self {
             Self::Gzip => b"gzip",
             Self::Deflate => b"deflate",
+            Self::Brotli => b"br",
         }
     }
 
@@ -91,6 +103,7 @@ impl Coding {
             (b"gzip".as_slice(), Self::Gzip),
             (b"x-gzip", Self::Gzip),
             (b"deflate", Self::Deflate),
+            (b"br", Self::Brotli),
         ]
         .into_iter()
         .find_map(|(name, coding)| token.eq_ignore_ascii_case(name).then_some(coding))
@@ -129,7 +142,7 @@ impl Coding {
     /// highest weight, the first one of `offered` on a tie (RFC 9110, section 12.5.3). Gives
     /// `None` when the request has no such field, or allows none of them: then send no coding.
     pub fn select<'a>(fields: impl IntoIterator<Item = Field<'a>>, offered: &[Self]) -> Option<Self> {
-        let mut weights = [None; 2];
+        let mut weights = [None; 3];
         let mut any = None;
         for item in tokens(fields, b"accept-encoding") {
             let mut parts = item.split(|&byte| byte == b';');
@@ -240,12 +253,14 @@ impl fmt::Debug for Decoder {
 impl Decoder {
     /// A decoder of a body of `coding`, under `limits`, charged to `budget`.
     ///
-    /// Refuses with [`Error::Budget`] when the budget or the allocator refuses its state.
+    /// Refuses with [`Error::Budget`] when the budget or the allocator refuses its state, and with
+    /// [`Error::Unsupported`] for [`Coding::Brotli`]: keep such a body as it is.
     pub fn new(coding: Coding, limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let charge = charge::<Decode>(budget)?;
         let codec = match coding {
             Coding::Gzip => Decode::Gzip(gzip::Decoder::new(limits.members_max)),
             Coding::Deflate => Decode::Deflate(zlib::Decoder::new()),
+            Coding::Brotli => return Err(Error::Unsupported),
         };
         Ok(Self {
             codec: Box::try_new(codec).map_err(|_| Error::Budget)?,
@@ -320,24 +335,52 @@ impl Decoder {
     }
 }
 
-/// The encoder state of a coding. Each encoder has its own box, so it never moves through the
-/// stack of a thread.
-enum Encode {
-    Gzip(Box<gzip::Encoder>),
-    Deflate(Box<zlib::Encoder>),
+/// The coding and the effort of an [`Encoder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Profile {
+    /// gzip at a level of DEFLATE.
+    Gzip(Level),
+    /// HTTP `deflate`, the zlib format, at a level of DEFLATE.
+    Deflate(Level),
+    /// Brotli (RFC 7932) at `quality`, with a window of `1 << window_bits` bytes, from 10 to 24
+    /// bits. A larger window holds more memory and finds matches farther back.
+    #[cfg(feature = "brotli")]
+    Brotli {
+        /// The quality: [`Quality::Q4`] writes the stream of [`Quality::Q5`].
+        quality: Quality,
+        /// The window bits of the stream.
+        window_bits: u32,
+    },
 }
 
-/// The encoder of one coded body at a time, about 650 KiB, which the budget of the caller pays
-/// for. Keep one encoder for each worker, and [`reset`](Self::reset) it for each body.
+/// A Brotli encoder with the two buffers that rscodec takes from its caller.
+#[cfg(feature = "brotli")]
+type BrotliEncoder = brotli::Encoder<Box<[u32]>, Box<[u8]>>;
+
+/// The encoder state of a coding, and its level. Each encoder has its own box, so it never moves
+/// through the stack of a thread.
+enum Encode {
+    Gzip(Box<gzip::Encoder>, Level),
+    Deflate(Box<zlib::Encoder>, Level),
+    #[cfg(feature = "brotli")]
+    Brotli(Box<BrotliEncoder>),
+}
+
+/// The encoder of one coded body at a time, which the budget of the caller pays for. Keep one
+/// encoder for each worker, and [`reset`](Self::reset) it for each body.
 ///
-/// A gzip body is one member with a 10-byte header: no optional field, a time of 0, and the system
-/// 255 (RFC 1952). A `deflate` body is one zlib stream (RFC 1950) with no preset dictionary.
+/// A gzip or `deflate` encoder holds about 650 KiB. A gzip body is one member with a 10-byte
+/// header: no optional field, a time of 0, and the system 255 (RFC 1952). A `deflate` body is one
+/// zlib stream (RFC 1950) with no preset dictionary. A Brotli encoder holds about 10.6 MiB at
+/// quality 5 with a window of 20 bits or less, and 13.6 MiB with 22 bits. The system maps a page of
+/// it only at its first write.
 ///
 /// ```
 /// use core::num::NonZeroU64;
 ///
 /// use rsnetwork::capacity::Budget;
-/// use rsnetwork::coding::{Coding, Encoder, Flush, Level, Status};
+/// use rsnetwork::coding::{Coding, Encoder, Flush, Level, Profile, Status};
 /// use rsnetwork::value::Field;
 ///
 /// /// Encodes the whole `body` with `encoder`, and gives the coded bytes.
@@ -356,9 +399,9 @@ enum Encode {
 /// # fn main() -> Result<(), Box<dyn core::error::Error>> {
 /// let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
 /// // One encoder for each worker: a reset starts it again for each body.
-/// let mut encoder = Encoder::new(Coding::Gzip, Level::L1, &budget)?;
+/// let mut encoder = Encoder::new(Profile::Gzip(Level::L1), &budget)?;
 /// let coded = encoded(&mut encoder, b"hello, hello, hello");
-/// encoder.reset(Level::L1);
+/// encoder.reset();
 /// // The response names its coding, and tells caches that the coding follows `Accept-Encoding`.
 /// let fields = [
 ///     Field::new(b"content-encoding", Coding::Gzip.token())?,
@@ -381,21 +424,50 @@ impl fmt::Debug for Encoder {
 }
 
 impl Encoder {
-    /// An encoder of a body of `coding` at `level`, charged to `budget`. It makes its state in its
-    /// box, so a thread of 2 MiB can make it, also in a debug build.
+    /// An encoder of `profile`, charged to `budget`. It makes its state in its box, so a thread of
+    /// 2 MiB can make it, also in a debug build.
     ///
-    /// Refuses with [`Error::Budget`] when the budget or the allocator refuses its state.
-    pub fn new(coding: Coding, level: Level, budget: &Budget) -> Result<Self, Error> {
-        let (codec, charge) = match coding {
-            Coding::Gzip => {
+    /// Refuses with [`Error::Budget`] when the budget or the allocator refuses its state, and with
+    /// [`Error::Window`] for a Brotli window outside 10 to 24 bits.
+    pub fn new(profile: Profile, budget: &Budget) -> Result<Self, Error> {
+        let (codec, charge) = match profile {
+            Profile::Gzip(level) => {
                 let charge = charge::<gzip::Encoder>(budget)?;
                 let storage = Box::try_new_uninit().map_err(|_| Error::Budget)?;
-                (Encode::Gzip(gzip::Encoder::in_box(storage, level)), charge)
+                (Encode::Gzip(gzip::Encoder::in_box(storage, level), level), charge)
             }
-            Coding::Deflate => {
+            Profile::Deflate(level) => {
                 let charge = charge::<zlib::Encoder>(budget)?;
                 let storage = Box::try_new_uninit().map_err(|_| Error::Budget)?;
-                (Encode::Deflate(zlib::Encoder::in_box(storage, level)), charge)
+                (Encode::Deflate(zlib::Encoder::in_box(storage, level), level), charge)
+            }
+            #[cfg(feature = "brotli")]
+            Profile::Brotli { quality, window_bits } => {
+                // RFC 7932, section 9.1: the window bits of a stream are 10 to 24.
+                if !(10..=24).contains(&window_bits) {
+                    return Err(Error::Window);
+                }
+                let (words, bytes) = (
+                    BrotliEncoder::words(quality),
+                    BrotliEncoder::bytes(quality, window_bits),
+                );
+                // The two buffers and the box of the encoder: three allocations.
+                let size = words
+                    .saturating_mul(4)
+                    .saturating_add(bytes)
+                    .saturating_add(size_of::<BrotliEncoder>()) as u64;
+                let charge = budget
+                    .reserve(size.saturating_add(3 * Budget::ALLOCATION_BYTES))
+                    .map_err(|_| Error::Budget)?;
+                let (words, bytes) = (zeroed::slice(words), zeroed::slice(bytes));
+                let codec = BrotliEncoder::new(
+                    quality,
+                    window_bits,
+                    words.ok_or(Error::Budget)?,
+                    bytes.ok_or(Error::Budget)?,
+                )
+                .map_err(|_| Error::Window)?;
+                (Encode::Brotli(Box::try_new(codec).map_err(|_| Error::Budget)?), charge)
             }
         };
         Ok(Self { codec, _charge: charge })
@@ -410,18 +482,49 @@ impl Encoder {
     /// flush. [`Status::Done`] tells that the output so far holds the whole coded body.
     pub fn encode(&mut self, input: &[u8], output: &mut [u8], flush: Flush) -> Progress {
         match &mut self.codec {
-            Encode::Gzip(codec) => codec.encode(input, output, flush),
-            Encode::Deflate(codec) => codec.encode(input, output, flush),
+            Encode::Gzip(codec, _) => codec.encode(input, output, flush),
+            Encode::Deflate(codec, _) => codec.encode(input, output, flush),
+            #[cfg(feature = "brotli")]
+            Encode::Brotli(codec) => {
+                let flush = match flush {
+                    Flush::None => brotli::Flush::None,
+                    Flush::Sync => brotli::Flush::Sync,
+                    Flush::Finish => brotli::Flush::Finish,
+                };
+                codec.encode(input, output, flush)
+            }
         }
     }
 
-    /// Goes to the start of a new body at `level`, with the same coding. A body in progress is
-    /// lost.
-    pub fn reset(&mut self, level: Level) {
+    /// Goes to the start of a new body with the same profile. A body in progress is lost.
+    pub fn reset(&mut self) {
         match &mut self.codec {
-            Encode::Gzip(codec) => codec.reset(level),
-            Encode::Deflate(codec) => codec.reset(level),
+            Encode::Gzip(codec, level) => codec.reset(*level),
+            Encode::Deflate(codec, level) => codec.reset(*level),
+            #[cfg(feature = "brotli")]
+            Encode::Brotli(codec) => codec.reset(),
         }
+    }
+}
+
+/// The zeroed buffers of a Brotli encoder, which the system maps a page at a time, at its first
+/// write, as rscodec asks. A buffer of zeros that Rust writes would map each page at once.
+#[cfg(feature = "brotli")]
+#[expect(
+    unsafe_code,
+    reason = "zero bytes are a value of u8 and of u32, so a zeroed slice of them is initialized"
+)]
+mod zeroed {
+    /// An integer whose zero bytes are a value.
+    pub(super) trait Integer: Copy {}
+    impl Integer for u8 {}
+    impl Integer for u32 {}
+
+    /// A zeroed slice of `len` integers, or `None` when the allocator refuses it.
+    pub(super) fn slice<T: Integer>(len: usize) -> Option<Box<[T]>> {
+        let slice = Box::<[T]>::try_new_zeroed_slice(len).ok()?;
+        // SAFETY: each byte of the slice is zero, and zero bytes are a value of each `Integer`.
+        Some(unsafe { slice.assume_init() })
     }
 }
 

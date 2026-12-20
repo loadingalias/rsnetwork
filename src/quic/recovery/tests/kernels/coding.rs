@@ -1,13 +1,15 @@
 //! NET Content Coding: the decode of a gzip body, with a new decoder for each body, and its encode
-//! at each level, with one encoder that a reset starts again for each body, against the copy of
-//! its identity bytes, each into outputs of 16 KiB. One more encode makes a new encoder for each
-//! body. The throughput counts decoded bytes.
+//! with gzip at each level and with Brotli at each quality, with one encoder that a reset starts
+//! again for each body, against the copy of its identity bytes, each into outputs of 16 KiB. One
+//! more encode makes a new encoder for each body. The throughput counts decoded bytes.
 
 use core::hint::black_box;
 use criterion::{Criterion, Throughput};
 
 use super::budget;
-use crate::coding::{Coding, Decoder, Encoder, Flush, Level, Limits, Status};
+#[cfg(feature = "brotli")]
+use crate::coding::Quality;
+use crate::coding::{Coding, Decoder, Encoder, Flush, Level, Limits, Profile, Status};
 
 const TEXT: &[u8] = include_bytes!("../../../../../tests/fixtures/coding/text.txt");
 const GZIP: &[u8] = include_bytes!("../../../../../tests/fixtures/coding/text.gz");
@@ -42,15 +44,30 @@ pub(super) fn bodies(c: &mut Criterion) {
             }
         }
     };
-    for (name, level) in [
-        ("gzip_encode_l1_20k", Level::L1),
-        ("gzip_encode_l6_20k", Level::L6),
-        ("gzip_encode_l9_20k", Level::L9),
+    let mut profiles = vec![
+        ("gzip_encode_l1_20k", Profile::Gzip(Level::L1)),
+        ("gzip_encode_l6_20k", Profile::Gzip(Level::L6)),
+        ("gzip_encode_l9_20k", Profile::Gzip(Level::L9)),
+    ];
+    #[cfg(feature = "brotli")]
+    for (name, quality) in [
+        ("br_encode_q4_20k", Quality::Q4),
+        ("br_encode_q5_20k", Quality::Q5),
+        ("br_encode_q6_20k", Quality::Q6),
     ] {
-        let mut encoder = Encoder::new(Coding::Gzip, level, &budget).unwrap();
+        profiles.push((
+            name,
+            Profile::Brotli {
+                quality,
+                window_bits: 22,
+            },
+        ));
+    }
+    for (name, profile) in profiles {
+        let mut encoder = Encoder::new(profile, &budget).unwrap();
         group.bench_function(name, |b| {
             b.iter(|| {
-                encoder.reset(level);
+                encoder.reset();
                 encode(&mut encoder, &mut output);
             })
         });
@@ -58,7 +75,7 @@ pub(super) fn bodies(c: &mut Criterion) {
     group.bench_function("gzip_encode_new_l6_20k", |b| {
         b.iter(|| {
             encode(
-                &mut Encoder::new(Coding::Gzip, Level::L6, &budget).unwrap(),
+                &mut Encoder::new(Profile::Gzip(Level::L6), &budget).unwrap(),
                 &mut output,
             )
         })

@@ -6,7 +6,9 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use rsnetwork::capacity::Budget;
-use rsnetwork::coding::{Coding, Decoder, Encoder, Error, Flush, Level, Limits, Status};
+#[cfg(feature = "brotli")]
+use rsnetwork::coding::Quality;
+use rsnetwork::coding::{Coding, Decoder, Encoder, Error, Flush, Level, Limits, Profile, Status};
 use rsnetwork::value::Field;
 
 const TEXT: &[u8] = include_bytes!("fixtures/coding/text.txt");
@@ -154,27 +156,55 @@ fn members_past_the_limit_refuse() {
     );
 }
 
-/// The encoder holds about 650 KiB. A debug build copies a value that moves by return, so an
-/// encoder that moves through the stack overflows a thread of 2 MiB: the default stack of a test
-/// thread and of a Tokio worker.
+/// The rscodec decoder of Brotli, apart from this crate: the bytes of the whole stream `coded`.
+#[cfg(feature = "brotli")]
+fn brotli_decoded(coded: &[u8]) -> Vec<u8> {
+    let mut decoder = rscodec::brotli::Decoder::new(vec![0; rscodec::brotli::TABLES_MAX], Vec::new());
+    let mut output = vec![0; 2 * TEXT.len()];
+    let progress = decoder.decode_at(coded, &mut output, 0, usize::MAX).unwrap();
+    assert_eq!((progress.status, progress.read), (Status::Done, coded.len()));
+    output.truncate(progress.written);
+    output
+}
+
+/// The Brotli profile of the tests, and a budget for its 13.6 MiB.
+#[cfg(feature = "brotli")]
+const BROTLI: Profile = Profile::Brotli {
+    quality: Quality::Q5,
+    window_bits: 22,
+};
+
+#[cfg(feature = "brotli")]
+fn brotli_budget() -> Budget {
+    Budget::new(NonZeroU64::new(64 << 20).unwrap())
+}
+
+/// A gzip or `deflate` encoder holds about 650 KiB. A debug build copies a value that moves by
+/// return, so an encoder that moves through the stack overflows a thread of 2 MiB: the default
+/// stack of a test thread and of a Tokio worker.
 #[test]
 fn a_thread_of_2_mib_makes_an_encoder_and_encodes_in_a_debug_build() {
-    let decoded = std::thread::Builder::new()
+    std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
-            [Coding::Gzip, Coding::Deflate].map(|coding| {
-                let mut encoder = Encoder::new(coding, Level::L6, &budget()).unwrap();
+            for (profile, coding) in [
+                (Profile::Gzip(Level::L6), Coding::Gzip),
+                (Profile::Deflate(Level::L6), Coding::Deflate),
+            ] {
+                let mut encoder = Encoder::new(profile, &budget()).unwrap();
                 let coded = encode(&mut encoder, TEXT, TEXT.len(), 1 << 16);
-                decode(coding, Limits::DEFAULT, &coded, coded.len(), TEXT.len())
-            })
+                let decoded = decode(coding, Limits::DEFAULT, &coded, coded.len(), TEXT.len());
+                assert!(decoded == (TEXT.to_vec(), Ok(())), "{coding:?}");
+            }
+            #[cfg(feature = "brotli")]
+            {
+                let mut encoder = Encoder::new(BROTLI, &brotli_budget()).unwrap();
+                assert!(brotli_decoded(&encode(&mut encoder, TEXT, TEXT.len(), 1 << 16)) == TEXT);
+            }
         })
         .unwrap()
         .join()
         .unwrap();
-    for (decoded, end) in decoded {
-        assert_eq!(end, Ok(()));
-        assert!(decoded == TEXT);
-    }
 }
 
 /// Wrapper rules 2 and 4 of NET Content Coding: one gzip member with the fixed header of RFC 1952,
@@ -184,29 +214,55 @@ fn a_thread_of_2_mib_makes_an_encoder_and_encodes_in_a_debug_build() {
 fn two_encodes_of_one_input_at_one_level_give_equal_bytes_that_decode_to_the_input() {
     // XFL of RFC 1952: 4 for the fastest method, 2 for the slowest, 0 for another.
     for (level, xfl) in [(Level::L1, 4), (Level::L6, 0), (Level::L9, 2)] {
-        for coding in [Coding::Gzip, Coding::Deflate] {
-            let mut encoder = Encoder::new(coding, level, &budget()).unwrap();
+        for (profile, coding) in [
+            (Profile::Gzip(level), Coding::Gzip),
+            (Profile::Deflate(level), Coding::Deflate),
+        ] {
+            let mut encoder = Encoder::new(profile, &budget()).unwrap();
             let whole = encode(&mut encoder, TEXT, TEXT.len(), 1 << 16);
-            encoder.reset(level);
+            encoder.reset();
             let pieces = encode(&mut encoder, TEXT, 7, 3);
-            assert!(whole == pieces, "{coding:?} {level:?}");
+            assert!(whole == pieces, "{profile:?}");
             assert_eq!(decode(coding, Limits::DEFAULT, &whole, 64, 64), (TEXT.to_vec(), Ok(())));
-            match coding {
+            if coding == Coding::Gzip {
                 // ID1, ID2, CM 8, no flag, MTIME 0, XFL, and OS 255.
-                Coding::Gzip => assert_eq!(whole[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 0xff]),
+                assert_eq!(whole[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 0xff]);
+            } else {
                 // CM 8 with a window of 32 KiB, no FDICT, and the check of the two bytes.
-                Coding::Deflate => {
-                    assert_eq!((whole[0], whole[1] & 0x20), (0x78, 0));
-                    assert_eq!(u16::from_be_bytes([whole[0], whole[1]]) % 31, 0);
-                }
+                assert_eq!((whole[0], whole[1] & 0x20), (0x78, 0));
+                assert_eq!(u16::from_be_bytes([whole[0], whole[1]]) % 31, 0);
             }
         }
     }
     let small = Budget::new(NonZeroU64::new(64 << 10).unwrap());
     assert_eq!(
-        Encoder::new(Coding::Gzip, Level::L1, &small).unwrap_err(),
+        Encoder::new(Profile::Gzip(Level::L1), &small).unwrap_err(),
         Error::Budget
     );
+}
+
+/// RFC 7932 streams at each quality: equal bytes for equal input and quality, however the calls
+/// split the input and the output, and the decoder of rscodec reads them back. The budget pays for
+/// both buffers that the encoder lends rscodec.
+#[cfg(feature = "brotli")]
+#[test]
+fn two_brotli_encodes_of_one_input_at_one_quality_give_equal_bytes_that_decode_to_the_input() {
+    for quality in [Quality::Q4, Quality::Q5, Quality::Q6] {
+        let profile = Profile::Brotli {
+            quality,
+            window_bits: 22,
+        };
+        let mut encoder = Encoder::new(profile, &brotli_budget()).unwrap();
+        let whole = encode(&mut encoder, TEXT, TEXT.len(), 1 << 16);
+        encoder.reset();
+        let pieces = encode(&mut encoder, TEXT, 7, 3);
+        assert!(whole == pieces, "{quality:?}");
+        assert!(brotli_decoded(&whole) == TEXT, "{quality:?}");
+    }
+    // The word buffer at quality 5 takes 8 MiB, and the byte buffer takes 5.6 MiB more.
+    let words = rscodec::brotli::Encoder::<Vec<u32>, Vec<u8>>::words(Quality::Q5);
+    let small = Budget::new(NonZeroU64::new(4 * words as u64 + (1 << 20)).unwrap());
+    assert_eq!(Encoder::new(BROTLI, &small).unwrap_err(), Error::Budget);
 }
 
 #[test]
@@ -222,9 +278,14 @@ fn the_coding_of_a_message_and_the_selection_follow_their_fields() {
         Ok(Some(Coding::Gzip))
     );
     assert_eq!(Coding::of(fields(&[(b"content-encoding", b"identity")])), Ok(None));
+    // This crate knows Brotli, and its decoder refuses it: keep the bytes as they are.
     assert_eq!(
         Coding::of(fields(&[(b"content-encoding", b"br")])),
-        Err(Error::Unsupported)
+        Ok(Some(Coding::Brotli))
+    );
+    assert_eq!(
+        Decoder::new(Coding::Brotli, Limits::DEFAULT, &budget()).unwrap_err(),
+        Error::Unsupported
     );
     assert_eq!(
         Coding::of(fields(&[(b"content-encoding", b"gzip, deflate")])),
@@ -240,6 +301,11 @@ fn the_coding_of_a_message_and_the_selection_follow_their_fields() {
     assert_eq!(select(b"gzip;q=0.5, deflate;q=0.8"), Some(Coding::Deflate));
     assert_eq!(select(b"gzip;q=0, *;q=0.1"), Some(Coding::Deflate));
     assert_eq!(select(b"br, identity"), None);
+    let field = [Field::new(b"accept-encoding", b"gzip, br;q=1").unwrap()];
+    assert_eq!(
+        Coding::select(field, &[Coding::Brotli, Coding::Gzip]),
+        Some(Coding::Brotli)
+    );
     // A weight that breaks its syntax is 0.
     assert_eq!(select(b"gzip;q=0.a, deflate;q=2"), None);
 }

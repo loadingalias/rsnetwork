@@ -1,7 +1,7 @@
-# Decode and encode gzip and deflate bodies
+# Decode and encode coded bodies
 
 The `coding` feature decodes and encodes HTTP bodies with the content coding gzip or `deflate`
-(RFC 9110, section 8.4.1). The codecs come from rscodec. You select the coding, and you drive each
+(RFC 9110, section 8.4.1). The `brotli` feature adds the Brotli encoder (RFC 7932). The codecs come from rscodec. You select the coding, and you drive each
 call: no body decodes or encodes by itself. A decoder writes at most the bytes that its limits
 allow, so a decompression bomb stops at its bound, and a body is complete only after its checks
 pass.
@@ -10,8 +10,13 @@ rsnetwork has no zstd coding, because no consumer needs it. A body coded with zs
 `Error::Unsupported`. A server sends zstd only when `Accept-Encoding` allows it, and the browsers
 that allow zstd also allow gzip.
 
-rsnetwork is in development and has no release. The feature is off by default: turn on `coding`
-in `rsnetwork`, or in `rsnetwork-tokio`. A build without it has no codec.
+This version decodes no Brotli body: `Decoder::new` refuses `Coding::Brotli` with
+`Error::Unsupported`, so keep such a body as it is.
+
+rsnetwork is in development and has no release. Both features are off by default: turn on
+`coding`, or `brotli`, which includes `coding`, in `rsnetwork` or in `rsnetwork-tokio`. A build
+without `coding` has no codec. A build without `brotli` has no Brotli code and no Brotli
+dictionary, which takes 122,784 bytes.
 
 ## Read the coding of a response
 
@@ -22,6 +27,7 @@ in `rsnetwork`, or in `rsnetwork-tokio`. A build without it has no codec.
 | `Ok(None)` | No coding, or only `identity`: read the body as it is |
 | `Ok(Some(Coding::Gzip))` | gzip, also named `x-gzip` |
 | `Ok(Some(Coding::Deflate))` | HTTP `deflate`: the zlib format. Raw DEFLATE is not HTTP `deflate`, and it refuses as malformed |
+| `Ok(Some(Coding::Brotli))` | Brotli, named `br`. `Decoder::new` refuses it with `Error::Unsupported`: keep the bytes as they are |
 | `Err(Error::Unsupported)` | Another coding, or more than one: keep the bytes as they are |
 | `Err(Error::Range)` | A range (206) of a coded body: its bytes are a part of the coded stream, so they never decode |
 
@@ -103,10 +109,23 @@ coding. A weight that breaks its syntax, for example `q=0.a`, is 0.
 
 ## Encode a body
 
-An `Encoder` holds about 650 KiB of state, which it charges to the budget that you give
-`Encoder::new`. Make one encoder for each worker, and call `reset` before each body. The encoder
-makes its state on the heap, so a thread of 2 MiB, such as a Tokio worker, can make it in a debug
-build.
+Choose a `Profile`: the coding and its effort. Make one `Encoder` for each worker with
+`Encoder::new(profile, &budget)`, and call `reset` before each body. The encoder charges its state
+to the budget, and makes it on the heap, so a thread of 2 MiB, such as a Tokio worker, can make it
+in a debug build.
+
+| Profile | Coding | State |
+| --- | --- | --- |
+| `Profile::Gzip(level)` | gzip | About 650 KiB |
+| `Profile::Deflate(level)` | `deflate` | About 650 KiB |
+| `Profile::Brotli { quality, window_bits }` | Brotli, with the `brotli` feature | Quality 4 or 5: 10.6 MiB with 20 window bits or less, 13.6 MiB with 22, and 25.6 MiB with 24. Quality 6: 16.9, 19.9, and 31.9 MiB |
+
+`Level::L1` is the fastest level, `Level::L6` is the default of zlib, and `Level::L9` searches the
+deepest. The Brotli qualities are `Quality::Q4`, `Quality::Q5`, and `Quality::Q6`. Quality 4
+writes the stream of quality 5. The window bits are 10 to 24: a larger window finds matches
+farther back, and holds more memory. The system maps a page of the Brotli state only at its first
+write. rscodec measured 4.7 MiB resident on macOS for an encoder of 4 KiB bodies at quality 5
+with 22 window bits.
 
 Call `encode` with the input, an output of a fixed size, and a `Flush`. Call again while it gives
 `Status::Output`, with more output and the input that it did not read. `Status::Done` tells that
@@ -114,7 +133,7 @@ the output so far holds the whole coded body. The documentation of `coding::Enco
 example:
 
 ```rust
-use rsnetwork::coding::{Coding, Encoder, Flush, Level, Status};
+use rsnetwork::coding::{Coding, Encoder, Flush, Level, Profile, Status};
 use rsnetwork::value::Field;
 
 /// Encodes the whole `body` with `encoder`, and gives the coded bytes.
@@ -131,15 +150,19 @@ fn encoded(encoder: &mut Encoder, mut body: &[u8]) -> Vec<u8> {
 }
 
 // One encoder for each worker: a reset starts it again for each body.
-let mut encoder = Encoder::new(Coding::Gzip, Level::L1, &budget)?;
+let mut encoder = Encoder::new(Profile::Gzip(Level::L1), &budget)?;
 let coded = encoded(&mut encoder, b"hello, hello, hello");
-encoder.reset(Level::L1);
+encoder.reset();
 // The response names its coding, and tells caches that the coding follows `Accept-Encoding`.
 let fields = [
     Field::new(b"content-encoding", Coding::Gzip.token())?,
     Field::new(b"vary", b"accept-encoding")?,
 ];
 ```
+
+For Brotli, offer it to the selection, for example
+`Coding::select(request.fields(), &[Coding::Brotli, Coding::Gzip])`, and make the encoder with
+`Profile::Brotli { quality: Quality::Q5, window_bits: 22 }`. Its token is `br`.
 
 Give the response the length of the coded bytes. For a body that you encode while you send it, give
 no length, and encode each part as it comes:
@@ -150,26 +173,29 @@ no length, and encode each part as it comes:
 | `Flush::Sync` | A part that the peer must decode at once, such as one event of a stream of events. It costs a few bytes |
 | `Flush::Finish` | The last part of the body |
 
-`Level::L1` is the fastest level, `Level::L6` is the default of zlib, and `Level::L9` searches the
-deepest. A gzip body is one member with a 10-byte header: no optional field, a time of 0, and the
-system 255. A `deflate` body is one zlib stream with no preset dictionary. Equal input, level, and
-flush points give equal bytes, however your calls split the input and the output. Encoding has no
-refusal: `Encoder::new` gives `Error::Budget` when the budget or the allocator refuses its state.
+A gzip body is one member with a 10-byte header: no optional field, a time of 0, and the system
+255. A `deflate` body is one zlib stream with no preset dictionary. Equal input, profile, and flush
+points give equal bytes, however your calls split the input and the output. Encoding has no
+refusal. `Encoder::new` gives `Error::Budget` when the budget or the allocator refuses its state,
+and `Error::Window` for Brotli window bits outside 10 to 24.
 
 ## Cost
 
 On an Apple M-series Mac, a text body of 20,000 bytes took these median times for each byte of
-the body, with outputs of 16 KiB. The load average was 5 to 8 from other processes. These numbers
-give a direction only.
+the body, with outputs of 16 KiB. The load average was 3 to 5, and no other build ran. Each encoder
+used `reset` for each body, and each Brotli encoder a window of 22 bits. These numbers give a
+direction only.
 
-| Operation | Time for each byte | Rate |
-| --- | --- | --- |
-| Decode gzip, with a new decoder for each body | 1.05 ns | About 0.95 GB/s |
-| Encode gzip at `Level::L1`, with `reset` for each body | 2.08 ns | About 480 MB/s |
-| Encode gzip at `Level::L6`, with `reset` for each body | 5.22 ns | About 190 MB/s |
-| Encode gzip at `Level::L9`, with `reset` for each body | 10.5 ns | About 93 MB/s |
-| Encode gzip at `Level::L6`, with a new encoder for each body | 5.59 ns | About 180 MB/s |
-| Copy the identity bytes | 0.014 ns | About 73 GB/s |
+| Operation | Time for each byte | Rate | Coded bytes |
+| --- | --- | --- | --- |
+| Decode gzip, with a new decoder for each body | 1.02 ns | About 0.98 GB/s | 5,958 |
+| Encode gzip at `Level::L1` | 2.05 ns | About 490 MB/s | 6,042 |
+| Encode gzip at `Level::L6` | 5.24 ns | About 190 MB/s | 4,999 |
+| Encode gzip at `Level::L9` | 9.97 ns | About 100 MB/s | 5,025 |
+| Encode Brotli at `Quality::Q4` or `Quality::Q5` | 19.5 ns | About 51 MB/s | 3,334 |
+| Encode Brotli at `Quality::Q6` | 19.0 ns | About 53 MB/s | 3,326 |
+| Copy the identity bytes | 0.013 ns | About 80 GB/s | 20,000 |
 
-A new encoder added about 7 µs to each body, so keep one encoder for each worker. Run
+Brotli wrote a third fewer bytes than gzip at `Level::L6`, for about 3.7 times its time. A new
+gzip encoder for each body added about 1.6 µs. Run
 `python3 benches/kernels/run.py measure '^coding/'` to measure your host.

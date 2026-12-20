@@ -25,6 +25,7 @@ socket2 = "0.6.5"
 futures-io = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 
 [features]
+brotli = ["rsnetwork/brotli"]
 coding = ["rsnetwork/coding"]
 # The stub resolver with HTTPS records on the sockets of Tokio (`dns`).
 dns = ["rsnetwork/dns"]
