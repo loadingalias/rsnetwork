@@ -128,7 +128,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The limits of a server, as the server of hyper 1.13 has them. Provisional until N806.
+    /// The limits of a server, as the server of hyper 1.13 has them. Provisional until a measurement qualifies it.
     ///
     /// - A head of 16 KiB in each version: the HTTP/1.1 head, the HTTP/2 header list, and the
     ///   HTTP/3 field section of `bind::quic::http3::Settings::SERVER`. At most 100 fields.

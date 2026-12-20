@@ -143,7 +143,7 @@ binding adds these charges:
 ## Default limits
 
 Each connection type has a default, so a client or a server needs no limit of its own. Each
-value comes from the source in the table, and stays provisional until N806 measures it. To change
+value comes from the source in the table, and stays provisional until a measurement qualifies it. To change
 one limit, write it and take the rest of the default: `client::Limits { queue, ..client::Limits::DEFAULT }`.
 
 | Default | Values | Source |

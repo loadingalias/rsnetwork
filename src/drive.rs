@@ -660,7 +660,7 @@ pub struct TurnLimits {
 }
 
 impl TurnLimits {
-    /// 256 KiB, 1,024 frames, and 4,096 visits. Provisional until N806 measures them.
+    /// 256 KiB, 1,024 frames, and 4,096 visits. Provisional until a measurement qualifies them.
     pub const DEFAULT: Self = Self {
         bytes: 256 * 1024,
         frames: 1024,

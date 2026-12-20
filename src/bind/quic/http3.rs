@@ -57,14 +57,14 @@ pub struct Settings {
 
 impl Settings {
     /// The settings of a client: [`h3::Limits::DEFAULT`], with the head of 64 KiB of
-    /// [`client::Limits::DEFAULT`], and no body limit. Provisional until N806.
+    /// [`client::Limits::DEFAULT`], and no body limit. Provisional until a measurement qualifies it.
     pub const CLIENT: Self = Self {
         limits: h3::Limits::DEFAULT,
         body_bytes: u64::MAX,
     };
 
     /// The settings of a server: 200 requests and the head of 16 KiB of
-    /// [`server::Limits::DEFAULT`], and no body limit. Provisional until N806.
+    /// [`server::Limits::DEFAULT`], and no body limit. Provisional until a measurement qualifies it.
     pub const SERVER: Self = Self {
         limits: h3::Limits {
             requests: 200,

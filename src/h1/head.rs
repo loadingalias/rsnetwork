@@ -43,7 +43,7 @@ pub struct BodyLimits {
 impl BodyLimits {
     /// No size limit, because a body streams and its consumer bounds the bytes that wait. A drain
     /// of 256 KiB, as the server of Go `net/http` reads. Chunk extensions and trailer sections of
-    /// 16 KiB, as hyper 1.13 bounds them, and 100 trailer fields. Provisional until N806.
+    /// 16 KiB, as hyper 1.13 bounds them, and 100 trailer fields. Provisional until a measurement qualifies it.
     pub const DEFAULT: Self = Self {
         body_bytes: u64::MAX,
         drain_bytes: 256 * 1024,
