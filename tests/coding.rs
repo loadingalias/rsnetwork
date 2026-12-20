@@ -1,14 +1,14 @@
-//! HTTP content coding (N611 and N618): the vectors of `tests/fixtures/coding`, which CPython's
-//! `gzip` and `zlib` wrote, through a decoder with input in pieces and short outputs, and the
-//! encoder, whose bodies that decoder reads.
+//! HTTP content coding (N611, N618, and N614): the vectors of `tests/fixtures/coding`, which
+//! CPython's `gzip` and `zlib` and the `brotli` 1.2.1 encoder of Google wrote, through a decoder
+//! with input in pieces and short outputs, and the encoder, whose bodies that decoder reads.
 #![cfg(feature = "coding")]
 
 use core::num::{NonZeroU32, NonZeroU64};
 
 use rsnetwork::capacity::Budget;
-#[cfg(feature = "brotli")]
-use rsnetwork::coding::Quality;
 use rsnetwork::coding::{Coding, Decoder, Encoder, Error, Flush, Level, Limits, Profile, Status};
+#[cfg(feature = "brotli")]
+use rsnetwork::coding::{Progress, Quality};
 use rsnetwork::value::Field;
 
 const TEXT: &[u8] = include_bytes!("fixtures/coding/text.txt");
@@ -19,6 +19,15 @@ const RAW: &[u8] = include_bytes!("fixtures/coding/text.deflate");
 const TWO: &[u8] = include_bytes!("fixtures/coding/two.gz");
 /// 8 MiB of zero bytes in 8,175 coded bytes.
 const BOMB: &[u8] = include_bytes!("fixtures/coding/bomb.gz");
+/// The text as a Brotli stream that declares a window of 4 MiB (`brotli -q 11 -w 22`).
+#[cfg(feature = "brotli")]
+const BR: &[u8] = include_bytes!("fixtures/coding/text.br");
+/// The text as a Brotli stream that declares a window of 16 MiB (`brotli -q 11 -w 24`).
+#[cfg(feature = "brotli")]
+const BR_WIDE: &[u8] = include_bytes!("fixtures/coding/wide.br");
+/// 8 MiB of zero bytes in 14 coded bytes.
+#[cfg(feature = "brotli")]
+const BR_BOMB: &[u8] = include_bytes!("fixtures/coding/bomb.br");
 
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(8 << 20).unwrap())
@@ -278,11 +287,13 @@ fn the_coding_of_a_message_and_the_selection_follow_their_fields() {
         Ok(Some(Coding::Gzip))
     );
     assert_eq!(Coding::of(fields(&[(b"content-encoding", b"identity")])), Ok(None));
-    // This crate knows Brotli, and its decoder refuses it: keep the bytes as they are.
+    // This crate knows Brotli. A build with no `brotli` feature has no decoder for it: keep the
+    // bytes as they are.
     assert_eq!(
         Coding::of(fields(&[(b"content-encoding", b"br")])),
         Ok(Some(Coding::Brotli))
     );
+    #[cfg(not(feature = "brotli"))]
     assert_eq!(
         Decoder::new(Coding::Brotli, Limits::DEFAULT, &budget()).unwrap_err(),
         Error::Unsupported
@@ -308,4 +319,106 @@ fn the_coding_of_a_message_and_the_selection_follow_their_fields() {
     );
     // A weight that breaks its syntax is 0.
     assert_eq!(select(b"gzip;q=0.a, deflate;q=2"), None);
+}
+
+/// [NET Content Coding]: a body that an independent Brotli encoder wrote decodes to its text,
+/// however the calls split the input and the output. The budget of 8 MiB pays for the window of
+/// 4 MiB that the body declares and for the arena, and has no place for a window of 16 MiB.
+#[cfg(feature = "brotli")]
+#[test]
+fn an_independent_brotli_body_decodes_in_pieces_into_short_outputs() {
+    for (piece, out) in [(BR.len(), 64 * 1024), (1000, 4096), (7, 3), (1, 1)] {
+        let (decoded, end) = decode(Coding::Brotli, Limits::DEFAULT, BR, piece, out);
+        assert_eq!(
+            (decoded.as_slice(), end),
+            (TEXT, Ok(())),
+            "pieces of {piece} into {out}"
+        );
+    }
+}
+
+/// A Brotli bomb stops at the ratio, and at the absolute bound, with no byte past it.
+#[cfg(feature = "brotli")]
+#[test]
+fn a_brotli_bomb_stops_at_its_bound_with_no_byte_past_it() {
+    let (decoded, end) = decode(Coding::Brotli, Limits::DEFAULT, BR_BOMB, BR_BOMB.len(), 4096);
+    assert!(decoded.len() <= BR_BOMB.len() * 100, "{}", decoded.len());
+    assert_eq!(end, Err(Error::Expansion));
+    let limits = Limits {
+        decoded_bytes_max: 1 << 20,
+        ratio_max: u32::MAX,
+        ..Limits::DEFAULT
+    };
+    let (decoded, end) = decode(Coding::Brotli, limits, BR_BOMB, 1, 4096);
+    assert_eq!((decoded.len(), end), (1 << 20, Err(Error::Expansion)));
+}
+
+/// A Brotli decoder takes no window before the first byte of its body. A declared window above
+/// the limit of the caller refuses before the decoder charges or allocates it. An admitted body
+/// charges the window that it declares and the arena, and a decoder that drops gives them back.
+#[cfg(feature = "brotli")]
+#[test]
+fn a_brotli_window_above_its_limit_refuses_before_the_decoder_charges_it() {
+    const ARENA: u64 = 4 * 667_136;
+    let limits = Limits {
+        brotli_window_bytes_max: 4 << 20,
+        ..Limits::DEFAULT
+    };
+    let budget = budget();
+    let idle = budget.available();
+    let mut decoder = Decoder::new(Coding::Brotli, limits, &budget).unwrap();
+    let held = budget.available();
+    let waits = Progress {
+        read: 0,
+        written: 0,
+        status: Status::Input,
+    };
+    assert_eq!(decoder.decode(&[], &mut [0; 16]), Ok(waits));
+    // The body declares 16 MiB, twice the budget: a decoder that charges first refuses the budget.
+    assert_eq!(decoder.decode(BR_WIDE, &mut [0; 16]), Err(Error::Window));
+    assert_eq!(decoder.finish(), Err(Error::Window));
+    assert_eq!(budget.available(), held);
+    drop(decoder);
+
+    let mut decoder = Decoder::new(Coding::Brotli, limits, &budget).unwrap();
+    decoder.decode(&BR[..1], &mut []).unwrap();
+    // The window, the arena, and the state of the decoder, far below a window of 16 MiB.
+    let charged = held - budget.available();
+    assert!(
+        ((4 << 20) + ARENA..(4 << 20) + ARENA + (1 << 20)).contains(&charged),
+        "{charged}"
+    );
+    // The application cancels the body.
+    drop(decoder);
+    assert_eq!(budget.available(), idle);
+    // A budget below the declared window refuses at the first byte.
+    let poor = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let mut decoder = Decoder::new(Coding::Brotli, Limits::DEFAULT, &poor).unwrap();
+    assert_eq!(decoder.decode(BR, &mut [0; 16]), Err(Error::Budget));
+}
+
+/// A Brotli stream has no checksum, so its end is its only check: a cut body is never complete,
+/// and a byte after the end refuses. The reserved large-window field and a body whose codes do
+/// not fit the arena of the caller refuse with their causes.
+#[cfg(feature = "brotli")]
+#[test]
+fn a_cut_a_trailing_byte_and_a_small_arena_never_give_a_complete_brotli_body() {
+    let (decoded, end) = decode(Coding::Brotli, Limits::DEFAULT, &BR[..BR.len() - 1], 100, 64);
+    assert_eq!(end, Err(Error::Truncated));
+    assert!(TEXT.starts_with(&decoded) && decoded.len() < TEXT.len());
+    let mut trailing = BR.to_vec();
+    trailing.push(0);
+    for piece in [trailing.len(), 1] {
+        let (_, end) = decode(Coding::Brotli, Limits::DEFAULT, &trailing, piece, 4096);
+        assert_eq!(end, Err(Error::Malformed), "pieces of {piece}");
+    }
+    // RFC 7932, section 9.1: the window bits 1000 with the next bits 001 are reserved.
+    let (_, end) = decode(Coding::Brotli, Limits::DEFAULT, &[0x11], 1, 16);
+    assert_eq!(end, Err(Error::Malformed));
+    let small = Limits {
+        brotli_tables_max: 16,
+        ..Limits::DEFAULT
+    };
+    let (_, end) = decode(Coding::Brotli, small, BR, BR.len(), 4096);
+    assert_eq!(end, Err(Error::Tables));
 }

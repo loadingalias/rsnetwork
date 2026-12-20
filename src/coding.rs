@@ -1,5 +1,6 @@
 //! HTTP content coding (RFC 9110, section 8.4.1): the decode and the encode of gzip and `deflate`
-//! bodies, from rscodec, under the bounds of the caller.
+//! bodies, and with the `brotli` feature of Brotli bodies, from rscodec, under the bounds of the
+//! caller.
 //!
 //! The caller selects the coding and drives each call: no body decodes or encodes by itself. [`Coding::of`]
 //! reads the coding of a message, and [`Coding::select`] the coding of a response from the
@@ -11,6 +12,11 @@
 //! HTTP `deflate` is the zlib format (RFC 1950), never raw DEFLATE. A zlib header with a preset
 //! dictionary refuses, and so does each byte after the last gzip member or the zlib trailer, also a
 //! zero byte. A gzip body can hold several members, up to [`Limits::members_max`].
+//!
+//! A Brotli decoder takes no window before the first byte of its body, which declares the window.
+//! It refuses a window above `Limits::brotli_window_bytes_max` before it allocates, and then
+//! charges and allocates only the declared window and its table arena. A Brotli stream has no
+//! checksum: a byte after its end refuses, and only [`Decoder::finish`] tells a complete body.
 //!
 //! An [`Encoder`] writes one gzip member with a 10-byte header, one zlib stream with no preset
 //! dictionary, or, with the `brotli` feature, one Brotli stream. Equal input, [`Profile`], and
@@ -38,8 +44,8 @@ pub enum Coding {
     Gzip,
     /// HTTP `deflate`: the zlib format (RFC 1950).
     Deflate,
-    /// Brotli (RFC 7932), named `br`. With the `brotli` feature, an [`Encoder`] writes it. No
-    /// [`Decoder`] reads it.
+    /// Brotli (RFC 7932), named `br`. Only with the `brotli` feature, an [`Encoder`] writes it
+    /// and a [`Decoder`] reads it.
     Brotli,
 }
 
@@ -56,8 +62,15 @@ pub enum Error {
     Malformed,
     /// A gzip member starts after [`Limits::members_max`].
     Members,
-    /// The window of a Brotli encoder is outside 10 to 24 bits.
+    /// The window of a Brotli encoder is outside 10 to 24 bits, or a Brotli body declares a
+    /// window above `Limits::brotli_window_bytes_max`. A decoder refuses before it allocates.
     Window,
+    /// The prefix codes of a Brotli body need more table entries than
+    /// `Limits::brotli_tables_max`.
+    Tables,
+    /// One call on a Brotli body passed its work bound: the room of its output, one table arena
+    /// with its context maps, and 4 KiB of tables for each coded byte of the call.
+    Work,
     /// The body ended before the end of its coded stream.
     Truncated,
     /// The message has a coding that this crate does not decode, or more than one coding.
@@ -76,7 +89,9 @@ impl fmt::Display for Error {
             Self::Integrity => "a checksum or a length of the coded body does not match",
             Self::Malformed => "the coded body breaks its format",
             Self::Members => "the gzip body has more members than its limit",
-            Self::Window => "the Brotli window is outside 10 to 24 bits",
+            Self::Window => "the Brotli window is outside its limit",
+            Self::Tables => "the Brotli body needs more table entries than its limit",
+            Self::Work => "a call on the Brotli body passed its work bound",
             Self::Truncated => "the body ended before the end of its coded stream",
             Self::Unsupported => "the body has a content coding that this crate does not decode",
             Self::Range => "a range response does not decode",
@@ -205,14 +220,28 @@ pub struct Limits {
     pub ratio_max: u32,
     /// The most members of a gzip body.
     pub members_max: NonZeroU32,
+    /// The largest window of a Brotli body, in bytes. A body declares its window, from 1 KiB to
+    /// 16 MiB, in its first byte, and its decoder charges and allocates exactly that window.
+    #[cfg(feature = "brotli")]
+    pub brotli_window_bytes_max: usize,
+    /// The entries of the table arena of a Brotli decoder, of 4 bytes each, which it charges and
+    /// allocates with the window.
+    #[cfg(feature = "brotli")]
+    pub brotli_tables_max: usize,
 }
 
 impl Limits {
-    /// 64 MiB of decoded bytes, at most 100 for each coded byte, and 16 gzip members.
+    /// 64 MiB of decoded bytes, at most 100 for each coded byte, and 16 gzip members. With the
+    /// `brotli` feature: each window that a Brotli body can declare, up to 16 MiB, and the arena
+    /// of 667,136 entries (2.6 MiB) that serves each body.
     pub const DEFAULT: Self = Self {
         decoded_bytes_max: 64 << 20,
         ratio_max: 100,
         members_max: NonZeroU32::new(16).expect("16 is not zero"),
+        #[cfg(feature = "brotli")]
+        brotli_window_bytes_max: brotli::WINDOW_MAX,
+        #[cfg(feature = "brotli")]
+        brotli_tables_max: brotli::TABLES_MAX,
     };
 }
 
@@ -222,13 +251,36 @@ impl Default for Limits {
     }
 }
 
+/// A Brotli decoder with the table arena and the window that rscodec takes from its caller.
+#[cfg(feature = "brotli")]
+type BrotliDecoder = brotli::Decoder<Box<[u32]>, Box<[u8]>>;
+
+/// The bytes of the context maps of one Brotli meta-block: 64 for each of 256 literal block types,
+/// and 4 for each of 256 distance block types (RFC 7932, section 7).
+#[cfg(feature = "brotli")]
+const BROTLI_MAPS_BYTES: usize = (64 + 4) * 256;
+
+/// The table bytes that one call on a Brotli body can write for each coded byte that it gets, past
+/// one arena. A body that ends a meta-block each 16 bytes needs 188 for each coded byte.
+#[cfg(feature = "brotli")]
+const BROTLI_WORK_PER_BYTE: usize = 4096;
+
 /// The decoder state of a coding.
 enum Decode {
     Gzip(gzip::Decoder),
     Deflate(zlib::Decoder),
+    /// Brotli. Before the first byte of its body, which declares the window, the decoder has no
+    /// codec: `budget` pays for the window and the arena then.
+    #[cfg(feature = "brotli")]
+    Brotli {
+        codec: Option<(Box<BrotliDecoder>, Permit)>,
+        budget: Budget,
+    },
 }
 
-/// The decoder of one coded body, about 44 KiB, which the budget of the caller pays for.
+/// The decoder of one coded body, which the budget of the caller pays for: about 44 KiB for gzip
+/// and `deflate`. A Brotli decoder adds the window that its body declares and its table arena, at
+/// the first byte of the body.
 pub struct Decoder {
     codec: Box<Decode>,
     limits: Limits,
@@ -254,12 +306,19 @@ impl Decoder {
     /// A decoder of a body of `coding`, under `limits`, charged to `budget`.
     ///
     /// Refuses with [`Error::Budget`] when the budget or the allocator refuses its state, and with
-    /// [`Error::Unsupported`] for [`Coding::Brotli`]: keep such a body as it is.
+    /// [`Error::Unsupported`] for [`Coding::Brotli`] in a build with no `brotli` feature: keep such
+    /// a body as it is.
     pub fn new(coding: Coding, limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let charge = charge::<Decode>(budget)?;
         let codec = match coding {
             Coding::Gzip => Decode::Gzip(gzip::Decoder::new(limits.members_max)),
             Coding::Deflate => Decode::Deflate(zlib::Decoder::new()),
+            #[cfg(feature = "brotli")]
+            Coding::Brotli => Decode::Brotli {
+                codec: None,
+                budget: budget.clone(),
+            },
+            #[cfg(not(feature = "brotli"))]
             Coding::Brotli => return Err(Error::Unsupported),
         };
         Ok(Self {
@@ -281,7 +340,9 @@ impl Decoder {
     /// Refuses with [`Error::Expansion`] when the stream needs to write past a bound of
     /// [`Limits`]: its bytes past the bound are never written. Refuses with
     /// [`Error::Integrity`], [`Error::Malformed`], and [`Error::Members`] for a stream that breaks
-    /// its format. Each call after a refusal gives it again.
+    /// its format. A Brotli body also refuses with [`Error::Window`] and [`Error::Budget`] at its
+    /// first byte, before the decoder allocates, and with [`Error::Tables`] and [`Error::Work`].
+    /// Each call after a refusal gives it again.
     pub fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<Progress, Error> {
         if let Some(error) = self.failed {
             return Err(error);
@@ -307,6 +368,43 @@ impl Decoder {
                     zlib::ErrorKind::Checksum => Error::Integrity,
                     _ => Error::Malformed,
                 }),
+            #[cfg(feature = "brotli")]
+            Decode::Brotli { codec, budget } => 'brotli: {
+                let (codec, _) = match codec {
+                    Some(made) => made,
+                    None => match brotli_start(input, &self.limits, budget) {
+                        Ok(Some(made)) => codec.insert(made),
+                        Ok(None) => {
+                            break 'brotli Ok(Progress {
+                                read: 0,
+                                written: 0,
+                                status: Status::Input,
+                            });
+                        }
+                        Err(error) => break 'brotli Err(error),
+                    },
+                };
+                // A meta-block header of a few bytes can make many tables, so the room of the
+                // output does not bound the work of a call. One meta-block fills at most the arena
+                // and the maps, and each later one in the same call costs coded bytes.
+                let work = room
+                    .saturating_add(self.limits.brotli_tables_max.saturating_mul(4))
+                    .saturating_add(BROTLI_MAPS_BYTES)
+                    .saturating_add(input.len().saturating_mul(BROTLI_WORK_PER_BYTE));
+                match codec.decode(input, &mut output[..room], work) {
+                    // No check covers a byte after the end of the stream.
+                    Ok(progress) if progress.status == Status::Done && progress.read < input.len() => {
+                        Err(Error::Malformed)
+                    }
+                    Ok(progress) => Ok(progress),
+                    Err(error) => Err(match error.kind() {
+                        brotli::ErrorKind::Window => Error::Window,
+                        brotli::ErrorKind::Workspace => Error::Tables,
+                        brotli::ErrorKind::Work => Error::Work,
+                        _ => Error::Malformed,
+                    }),
+                }
+            }
         };
         let progress = decoded.and_then(|progress| {
             // The stream needs more room than the bounds leave.
@@ -333,6 +431,32 @@ impl Decoder {
             None => Err(Error::Truncated),
         }
     }
+}
+
+/// Makes the Brotli decoder at the first byte of `input`, which declares the window, or gives
+/// `None` for no byte. It checks the window against the limit, then charges it with the arena to
+/// `budget`, and only then allocates them.
+#[cfg(feature = "brotli")]
+fn brotli_start(input: &[u8], limits: &Limits, budget: &Budget) -> Result<Option<(Box<BrotliDecoder>, Permit)>, Error> {
+    // The reserved large-window field refuses here, as in the decoder.
+    let Some(window) = brotli::window_bytes(input).map_err(|_| Error::Malformed)? else {
+        return Ok(None);
+    };
+    if window > limits.brotli_window_bytes_max {
+        return Err(Error::Window);
+    }
+    // The window, the arena, and the box of the decoder: three allocations.
+    let size = limits
+        .brotli_tables_max
+        .saturating_mul(4)
+        .saturating_add(window)
+        .saturating_add(size_of::<BrotliDecoder>()) as u64;
+    let charge = budget
+        .reserve(size.saturating_add(3 * Budget::ALLOCATION_BYTES))
+        .map_err(|_| Error::Budget)?;
+    let (tables, window) = (zeroed::slice(limits.brotli_tables_max), zeroed::slice(window));
+    let codec = BrotliDecoder::new(tables.ok_or(Error::Budget)?, window.ok_or(Error::Budget)?);
+    Ok(Some((Box::try_new(codec).map_err(|_| Error::Budget)?, charge)))
 }
 
 /// The coding and the effort of an [`Encoder`].
@@ -507,8 +631,9 @@ impl Encoder {
     }
 }
 
-/// The zeroed buffers of a Brotli encoder, which the system maps a page at a time, at its first
-/// write, as rscodec asks. A buffer of zeros that Rust writes would map each page at once.
+/// The zeroed buffers of a Brotli encoder or decoder, which the system maps a page at a time, at
+/// its first write, as rscodec asks. A buffer of zeros that Rust writes would map each page at
+/// once.
 #[cfg(feature = "brotli")]
 #[expect(
     unsafe_code,
