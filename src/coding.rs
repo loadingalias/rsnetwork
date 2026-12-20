@@ -1,7 +1,7 @@
-//! HTTP content coding (RFC 9110, section 8.4.1): the decode of gzip and `deflate` bodies, from
-//! rscodec, under the bounds of the caller.
+//! HTTP content coding (RFC 9110, section 8.4.1): the decode and the encode of gzip and `deflate`
+//! bodies, from rscodec, under the bounds of the caller.
 //!
-//! The caller selects the coding and drives each call: no body decodes by itself. [`Coding::of`]
+//! The caller selects the coding and drives each call: no body decodes or encodes by itself. [`Coding::of`]
 //! reads the coding of a message, and [`Coding::select`] the coding of a response from the
 //! `Accept-Encoding` of its request. A [`Decoder`] writes at most [`Limits::decoded_bytes_max`]
 //! bytes, and at most [`Limits::ratio_max`] times the coded bytes, so a decompression bomb stops at
@@ -11,10 +11,14 @@
 //! HTTP `deflate` is the zlib format (RFC 1950), never raw DEFLATE. A zlib header with a preset
 //! dictionary refuses, and so does each byte after the last gzip member or the zlib trailer, also a
 //! zero byte. A gzip body can hold several members, up to [`Limits::members_max`].
+//!
+//! An [`Encoder`] writes one gzip member with a 10-byte header, or one zlib stream with no preset
+//! dictionary. Equal input, level, and flush points give equal bytes.
 
 use core::fmt;
 use core::num::NonZeroU32;
 
+pub use rscodec::deflate::{Flush, Level};
 pub use rscodec::stream::{Progress, Status};
 use rscodec::{gzip, zlib};
 use rstypes::capacity::{Budget, Permit};
@@ -312,6 +316,111 @@ impl Decoder {
             Some(error) => Err(error),
             None if self.status == Status::Done => Ok(()),
             None => Err(Error::Truncated),
+        }
+    }
+}
+
+/// The encoder state of a coding. Each encoder has its own box, so it never moves through the
+/// stack of a thread.
+enum Encode {
+    Gzip(Box<gzip::Encoder>),
+    Deflate(Box<zlib::Encoder>),
+}
+
+/// The encoder of one coded body at a time, about 650 KiB, which the budget of the caller pays
+/// for. Keep one encoder for each worker, and [`reset`](Self::reset) it for each body.
+///
+/// A gzip body is one member with a 10-byte header: no optional field, a time of 0, and the system
+/// 255 (RFC 1952). A `deflate` body is one zlib stream (RFC 1950) with no preset dictionary.
+///
+/// ```
+/// use core::num::NonZeroU64;
+///
+/// use rsnetwork::capacity::Budget;
+/// use rsnetwork::coding::{Coding, Encoder, Flush, Level, Status};
+/// use rsnetwork::value::Field;
+///
+/// /// Encodes the whole `body` with `encoder`, and gives the coded bytes.
+/// fn encoded(encoder: &mut Encoder, mut body: &[u8]) -> Vec<u8> {
+///     let (mut coded, mut output) = (Vec::new(), vec![0; 16 * 1024]);
+///     loop {
+///         let progress = encoder.encode(body, &mut output, Flush::Finish);
+///         coded.extend_from_slice(&output[..progress.written]);
+///         body = &body[progress.read..];
+///         if progress.status == Status::Done {
+///             return coded;
+///         }
+///     }
+/// }
+///
+/// # fn main() -> Result<(), Box<dyn core::error::Error>> {
+/// let budget = Budget::new(NonZeroU64::new(1 << 20).expect("not zero"));
+/// // One encoder for each worker: a reset starts it again for each body.
+/// let mut encoder = Encoder::new(Coding::Gzip, Level::L1, &budget)?;
+/// let coded = encoded(&mut encoder, b"hello, hello, hello");
+/// encoder.reset(Level::L1);
+/// // The response names its coding, and tells caches that the coding follows `Accept-Encoding`.
+/// let fields = [
+///     Field::new(b"content-encoding", Coding::Gzip.token())?,
+///     Field::new(b"vary", b"accept-encoding")?,
+/// ];
+/// # assert_eq!(coded[..2], [0x1f, 0x8b]);
+/// # assert_eq!(fields.len(), 2);
+/// # Ok(())
+/// # }
+/// ```
+pub struct Encoder {
+    codec: Encode,
+    _charge: Permit,
+}
+
+impl fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Encoder").finish_non_exhaustive()
+    }
+}
+
+impl Encoder {
+    /// An encoder of a body of `coding` at `level`, charged to `budget`. It makes its state in its
+    /// box, so a thread of 2 MiB can make it, also in a debug build.
+    ///
+    /// Refuses with [`Error::Budget`] when the budget or the allocator refuses its state.
+    pub fn new(coding: Coding, level: Level, budget: &Budget) -> Result<Self, Error> {
+        let (codec, charge) = match coding {
+            Coding::Gzip => {
+                let charge = charge::<gzip::Encoder>(budget)?;
+                let storage = Box::try_new_uninit().map_err(|_| Error::Budget)?;
+                (Encode::Gzip(gzip::Encoder::in_box(storage, level)), charge)
+            }
+            Coding::Deflate => {
+                let charge = charge::<zlib::Encoder>(budget)?;
+                let storage = Box::try_new_uninit().map_err(|_| Error::Budget)?;
+                (Encode::Deflate(zlib::Encoder::in_box(storage, level)), charge)
+            }
+        };
+        Ok(Self { codec, _charge: charge })
+    }
+
+    /// Encodes `input` into `output`, and gives what the call read and wrote. `flush` tells what
+    /// the input ends with: [`Flush::None`] when more input follows, [`Flush::Sync`] when the peer
+    /// must decode each byte so far, as in a stream of events, and [`Flush::Finish`] at the end of
+    /// the body.
+    ///
+    /// [`Status::Output`] asks for more output: call again with the unread input and the same
+    /// flush. [`Status::Done`] tells that the output so far holds the whole coded body.
+    pub fn encode(&mut self, input: &[u8], output: &mut [u8], flush: Flush) -> Progress {
+        match &mut self.codec {
+            Encode::Gzip(codec) => codec.encode(input, output, flush),
+            Encode::Deflate(codec) => codec.encode(input, output, flush),
+        }
+    }
+
+    /// Goes to the start of a new body at `level`, with the same coding. A body in progress is
+    /// lost.
+    pub fn reset(&mut self, level: Level) {
+        match &mut self.codec {
+            Encode::Gzip(codec) => codec.reset(level),
+            Encode::Deflate(codec) => codec.reset(level),
         }
     }
 }

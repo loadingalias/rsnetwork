@@ -1,17 +1,17 @@
-# Decode gzip and deflate bodies
+# Decode and encode gzip and deflate bodies
 
-The `coding` feature decodes HTTP bodies with the content coding gzip or `deflate` (RFC 9110,
-section 8.4.1). The codecs come from rscodec. You select the coding, and you drive each call: no
-body decodes by itself. A decoder writes at most the bytes that its limits allow, so a
-decompression bomb stops at its bound, and a body is complete only after its checks pass.
+The `coding` feature decodes and encodes HTTP bodies with the content coding gzip or `deflate`
+(RFC 9110, section 8.4.1). The codecs come from rscodec. You select the coding, and you drive each
+call: no body decodes or encodes by itself. A decoder writes at most the bytes that its limits
+allow, so a decompression bomb stops at its bound, and a body is complete only after its checks
+pass.
 
 rsnetwork has no zstd coding, because no consumer needs it. A body coded with zstd gives
 `Error::Unsupported`. A server sends zstd only when `Accept-Encoding` allows it, and the browsers
 that allow zstd also allow gzip.
 
 rsnetwork is in development and has no release. The feature is off by default: turn on `coding`
-in `rsnetwork`, or in `rsnetwork-tokio`. A build without it has no codec. The encoder waits for a
-change of rscodec: on a thread of 2 MiB, a debug build of its 650 KiB state overflows the stack.
+in `rsnetwork`, or in `rsnetwork-tokio`. A build without it has no codec.
 
 ## Read the coding of a response
 
@@ -101,10 +101,75 @@ an output of a fixed size.
 a tie. It gives `None` when the request has no such field, or allows none of them: then send no
 coding. A weight that breaks its syntax, for example `q=0.a`, is 0.
 
+## Encode a body
+
+An `Encoder` holds about 650 KiB of state, which it charges to the budget that you give
+`Encoder::new`. Make one encoder for each worker, and call `reset` before each body. The encoder
+makes its state on the heap, so a thread of 2 MiB, such as a Tokio worker, can make it in a debug
+build.
+
+Call `encode` with the input, an output of a fixed size, and a `Flush`. Call again while it gives
+`Status::Output`, with more output and the input that it did not read. `Status::Done` tells that
+the output so far holds the whole coded body. The documentation of `coding::Encoder` runs this
+example:
+
+```rust
+use rsnetwork::coding::{Coding, Encoder, Flush, Level, Status};
+use rsnetwork::value::Field;
+
+/// Encodes the whole `body` with `encoder`, and gives the coded bytes.
+fn encoded(encoder: &mut Encoder, mut body: &[u8]) -> Vec<u8> {
+    let (mut coded, mut output) = (Vec::new(), vec![0; 16 * 1024]);
+    loop {
+        let progress = encoder.encode(body, &mut output, Flush::Finish);
+        coded.extend_from_slice(&output[..progress.written]);
+        body = &body[progress.read..];
+        if progress.status == Status::Done {
+            return coded;
+        }
+    }
+}
+
+// One encoder for each worker: a reset starts it again for each body.
+let mut encoder = Encoder::new(Coding::Gzip, Level::L1, &budget)?;
+let coded = encoded(&mut encoder, b"hello, hello, hello");
+encoder.reset(Level::L1);
+// The response names its coding, and tells caches that the coding follows `Accept-Encoding`.
+let fields = [
+    Field::new(b"content-encoding", Coding::Gzip.token())?,
+    Field::new(b"vary", b"accept-encoding")?,
+];
+```
+
+Give the response the length of the coded bytes. For a body that you encode while you send it, give
+no length, and encode each part as it comes:
+
+| `Flush` | Use it for |
+| --- | --- |
+| `Flush::None` | A part that more parts follow. The encoder can keep the end of the input for the next call |
+| `Flush::Sync` | A part that the peer must decode at once, such as one event of a stream of events. It costs a few bytes |
+| `Flush::Finish` | The last part of the body |
+
+`Level::L1` is the fastest level, `Level::L6` is the default of zlib, and `Level::L9` searches the
+deepest. A gzip body is one member with a 10-byte header: no optional field, a time of 0, and the
+system 255. A `deflate` body is one zlib stream with no preset dictionary. Equal input, level, and
+flush points give equal bytes, however your calls split the input and the output. Encoding has no
+refusal: `Encoder::new` gives `Error::Budget` when the budget or the allocator refuses its state.
+
 ## Cost
 
-On an Apple M-series Mac under a load average of about 15 from other processes, a gzip body of
-20,000 bytes decoded at about 1.08 ns for each decoded byte (about 0.93 GB/s), with a new decoder
-for each body. A copy of the same identity bytes took 0.013 ns for each byte. Run
-`python3 benches/kernels/run.py measure '^coding/'` to measure your host. These numbers give a
-direction only.
+On an Apple M-series Mac, a text body of 20,000 bytes took these median times for each byte of
+the body, with outputs of 16 KiB. The load average was 5 to 8 from other processes. These numbers
+give a direction only.
+
+| Operation | Time for each byte | Rate |
+| --- | --- | --- |
+| Decode gzip, with a new decoder for each body | 1.05 ns | About 0.95 GB/s |
+| Encode gzip at `Level::L1`, with `reset` for each body | 2.08 ns | About 480 MB/s |
+| Encode gzip at `Level::L6`, with `reset` for each body | 5.22 ns | About 190 MB/s |
+| Encode gzip at `Level::L9`, with `reset` for each body | 10.5 ns | About 93 MB/s |
+| Encode gzip at `Level::L6`, with a new encoder for each body | 5.59 ns | About 180 MB/s |
+| Copy the identity bytes | 0.014 ns | About 73 GB/s |
+
+A new encoder added about 7 µs to each body, so keep one encoder for each worker. Run
+`python3 benches/kernels/run.py measure '^coding/'` to measure your host.

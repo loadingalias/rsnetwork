@@ -1,11 +1,12 @@
-//! HTTP content coding (N611): the vectors of `tests/fixtures/coding`, which CPython's `gzip` and
-//! `zlib` wrote, through a decoder with input in pieces and short outputs.
+//! HTTP content coding (N611 and N618): the vectors of `tests/fixtures/coding`, which CPython's
+//! `gzip` and `zlib` wrote, through a decoder with input in pieces and short outputs, and the
+//! encoder, whose bodies that decoder reads.
 #![cfg(feature = "coding")]
 
 use core::num::{NonZeroU32, NonZeroU64};
 
 use rsnetwork::capacity::Budget;
-use rsnetwork::coding::{Coding, Decoder, Error, Limits, Status};
+use rsnetwork::coding::{Coding, Decoder, Encoder, Error, Flush, Level, Limits, Status};
 use rsnetwork::value::Field;
 
 const TEXT: &[u8] = include_bytes!("fixtures/coding/text.txt");
@@ -42,6 +43,32 @@ fn decode(coding: Coding, limits: Limits, coded: &[u8], piece: usize, out: usize
         }
     }
     (decoded, decoder.finish())
+}
+
+/// Encodes `input` in pieces of `piece` bytes into outputs of `out` bytes. The last piece ends the
+/// body.
+fn encode(encoder: &mut Encoder, input: &[u8], piece: usize, out: usize) -> Vec<u8> {
+    let mut coded = Vec::new();
+    let mut output = vec![0; out];
+    let mut pieces = input.chunks(piece).peekable();
+    while let Some(mut piece) = pieces.next() {
+        let flush = if pieces.peek().is_none() {
+            Flush::Finish
+        } else {
+            Flush::None
+        };
+        loop {
+            let progress = encoder.encode(piece, &mut output, flush);
+            coded.extend_from_slice(&output[..progress.written]);
+            piece = &piece[progress.read..];
+            match progress.status {
+                Status::Done => return coded,
+                Status::Output => {}
+                Status::Input => break,
+            }
+        }
+    }
+    panic!("the encoder did not end the body");
 }
 
 #[test]
@@ -124,6 +151,61 @@ fn members_past_the_limit_refuse() {
     assert_eq!(
         (decoded.as_slice(), end),
         (&TEXT[..TEXT.len() / 2], Err(Error::Members))
+    );
+}
+
+/// The encoder holds about 650 KiB. A debug build copies a value that moves by return, so an
+/// encoder that moves through the stack overflows a thread of 2 MiB: the default stack of a test
+/// thread and of a Tokio worker.
+#[test]
+fn a_thread_of_2_mib_makes_an_encoder_and_encodes_in_a_debug_build() {
+    let decoded = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            [Coding::Gzip, Coding::Deflate].map(|coding| {
+                let mut encoder = Encoder::new(coding, Level::L6, &budget()).unwrap();
+                let coded = encode(&mut encoder, TEXT, TEXT.len(), 1 << 16);
+                decode(coding, Limits::DEFAULT, &coded, coded.len(), TEXT.len())
+            })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    for (decoded, end) in decoded {
+        assert_eq!(end, Ok(()));
+        assert!(decoded == TEXT);
+    }
+}
+
+/// Wrapper rules 2 and 4 of NET Content Coding: one gzip member with the fixed header of RFC 1952,
+/// one zlib stream with no preset dictionary (RFC 1950), and equal bytes for equal input and level,
+/// however the calls split the input and the output. The budget pays for the state.
+#[test]
+fn two_encodes_of_one_input_at_one_level_give_equal_bytes_that_decode_to_the_input() {
+    // XFL of RFC 1952: 4 for the fastest method, 2 for the slowest, 0 for another.
+    for (level, xfl) in [(Level::L1, 4), (Level::L6, 0), (Level::L9, 2)] {
+        for coding in [Coding::Gzip, Coding::Deflate] {
+            let mut encoder = Encoder::new(coding, level, &budget()).unwrap();
+            let whole = encode(&mut encoder, TEXT, TEXT.len(), 1 << 16);
+            encoder.reset(level);
+            let pieces = encode(&mut encoder, TEXT, 7, 3);
+            assert!(whole == pieces, "{coding:?} {level:?}");
+            assert_eq!(decode(coding, Limits::DEFAULT, &whole, 64, 64), (TEXT.to_vec(), Ok(())));
+            match coding {
+                // ID1, ID2, CM 8, no flag, MTIME 0, XFL, and OS 255.
+                Coding::Gzip => assert_eq!(whole[..10], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 0xff]),
+                // CM 8 with a window of 32 KiB, no FDICT, and the check of the two bytes.
+                Coding::Deflate => {
+                    assert_eq!((whole[0], whole[1] & 0x20), (0x78, 0));
+                    assert_eq!(u16::from_be_bytes([whole[0], whole[1]]) % 31, 0);
+                }
+            }
+        }
+    }
+    let small = Budget::new(NonZeroU64::new(64 << 10).unwrap());
+    assert_eq!(
+        Encoder::new(Coding::Gzip, Level::L1, &small).unwrap_err(),
+        Error::Budget
     );
 }
 
