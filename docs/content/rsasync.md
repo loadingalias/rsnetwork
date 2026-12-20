@@ -157,6 +157,10 @@ Give UDP separate [receive pools](quic.md#prerequisites) with 64 KiB slots.
 | Local | `local::Server::serve_all(&mut handle, address, accept, pools, make, udp, handler).await?` |
 | Movable | `movable::Server::serve_all(listener, connections_max, pools, make, udp, handler).await?` |
 
+With port 0, the local mode binds UDP first. When a TCP socket already holds that port, it selects
+another one, at most 8 times. The movable mode takes the port of your TCP listener, so UDP must be
+free on it.
+
 Local workers share endpoint keys. Each has a UDP socket and keeps the connections that it accepts.
 On Linux, the kernel distributes datagrams. On macOS, the last socket to bind receives them.
 Use `server.forwards(worker)` to read the forwarding and drop counts.

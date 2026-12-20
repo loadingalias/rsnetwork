@@ -8,10 +8,11 @@ use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
+use std::io;
 use std::sync::Arc;
 
 use rsasync::driver::UdpOptions;
-use rsasync::runtime::Handle;
+use rsasync::runtime::{GroupError, Handle};
 use rsasync::task::{CancelHandle, JoinHandle, spawn_local, spawn_movable, spawn_movable_spread};
 use rsnetwork::bind::quic::{Forwards, Workers, http3};
 use rsnetwork::drive::{Error, Kind};
@@ -157,12 +158,24 @@ impl Drop for Group {
 
 const NO_ROOM: Error = Error::new(Kind::Overload, "reduce the HTTP/3 connection limit");
 
+/// The ports that `local::Server::serve_all` tries with port 0: each attempt that TCP holds already
+/// costs the bind of one UDP group.
+const PORT_ATTEMPTS: usize = 8;
+
+/// Whether a failed attempt of `serve_all` met a TCP socket on the port of its UDP group.
+enum Conflict {
+    None,
+    Tcp,
+}
+
 impl local::Server {
     /// Serve HTTP/1.1, HTTP/2 and HTTP/3 on one port. Each worker has a UDP socket.
     /// The connection limit applies separately to TCP and QUIC on each worker.
     /// Use [`Self::close`] to drain both transports and join their tasks.
     ///
-    /// Returns the error of a listener, a worker or a refused allocation.
+    /// Returns the error of a listener, a worker or a refused allocation. With port 0, the kernel
+    /// selects a free UDP port, which a TCP socket can hold already: then the server selects
+    /// another port, at most 8 times.
     pub async fn serve_all<M, Q, H, F>(
         handle: &mut Handle,
         address: SocketAddr,
@@ -172,6 +185,35 @@ impl local::Server {
         http3: Http3Listener<Q>,
         handler: H,
     ) -> Result<Self, Error>
+    where
+        M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
+        Q: Fn(u64) -> Result<quic::Endpoint, Error> + Clone + Send + 'static,
+        H: Fn(AnyExchange<rsasync::local::TcpStream>) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), Error>> + 'static,
+    {
+        let attempts = if address.port() == 0 { PORT_ATTEMPTS } else { 1 };
+        let mut last = None;
+        for _ in 0..attempts {
+            let (pools, make, http3, handler) = (pools.clone(), make.clone(), http3.clone(), handler.clone());
+            match Self::serve_all_once(handle, address, accept, pools, make, http3, handler).await {
+                Ok(server) => return Ok(server),
+                Err((Conflict::Tcp, error)) => last = Some(error),
+                Err((Conflict::None, error)) => return Err(error),
+            }
+        }
+        Err(last.unwrap_or(NO_ROOM))
+    }
+
+    /// One attempt of [`serve_all`](Self::serve_all) on the port that the UDP group gets.
+    async fn serve_all_once<M, Q, H, F>(
+        handle: &mut Handle,
+        address: SocketAddr,
+        accept: Accept,
+        pools: Pools,
+        make: M,
+        http3: Http3Listener<Q>,
+        handler: H,
+    ) -> Result<Self, (Conflict, Error)>
     where
         M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
         Q: Fn(u64) -> Result<quic::Endpoint, Error> + Clone + Send + 'static,
@@ -211,7 +253,8 @@ impl local::Server {
             Some(http3.settings),
             prepare,
         )
-        .await?;
+        .await
+        .map_err(|error| (Conflict::None, error))?;
         let udp = Group {
             shared,
             advert: Arc::new(Advertisement::new(AltSvc {
@@ -226,9 +269,15 @@ impl local::Server {
         let tcp = Self::serve(handle, address, accept, pools, make, move |e| {
             handler(AnyExchange::Stream(e))
         })
-        .await
-        .map_err(group::group_error);
-        let (mut server, udp) = udp.start(tcp).await?;
+        .await;
+        let conflict = match &tcp {
+            Err(GroupError::Bind(_, error)) if error.kind() == io::ErrorKind::AddrInUse => Conflict::Tcp,
+            _ => Conflict::None,
+        };
+        let (mut server, udp) = udp
+            .start(tcp.map_err(group::group_error))
+            .await
+            .map_err(|error| (conflict, error))?;
         server.http3 = Some(udp);
         Ok(server)
     }
