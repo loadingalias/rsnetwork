@@ -17,6 +17,7 @@ use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
 use crate::h2::session::{Breach, Outflow, Session, Step};
+use crate::h2::stream::Prefix;
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::link::{Link, TWO, earliest, heads, queues};
 use crate::message::{ResponseHead, Stream, Version};
@@ -278,12 +279,22 @@ impl Http2 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
+        self.open(request, &[], deadline.into(), now)
+    }
+
+    /// Sends `request` as [`send`](Self::send) does, with the fields `front` before its own.
+    pub(crate) fn open(
+        &mut self,
+        request: &Request<'_>,
+        front: &[Field<'_>],
+        deadline: ResponseDeadline,
+        now: Instant,
+    ) -> Result<Option<Stream>, Error> {
         super::proxy::check(request.fields)?;
         #[cfg(feature = "tls")]
         if let Some(destination) = &self.tunnel {
             destination.check(request)?;
         }
-        let deadline = deadline.into();
         self.live(now)?;
         if deadline.lifetime().instant().domain() != self.clock {
             return Err(misuse("the deadline is not on the clock of the client"));
@@ -325,6 +336,7 @@ impl Http2 {
             line(b":path", target.as_bytes()),
         ]
         .into_iter()
+        .chain(message::lines(front))
         .chain(message::lines(fields))
         .chain(length_line);
         let (session, _) = self.link.engine();
@@ -373,7 +385,20 @@ impl Http2 {
     /// first, and with [`Kind::Misuse`] when `data` passes the length of the request. Each call of
     /// a request body refuses with [`Kind::Partial`] after the transport failed.
     pub fn write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
-        let len = data.initialized() as u64;
+        self.write_after(stream, Prefix::default(), data, false, now)
+    }
+
+    /// Queues `prefix` and `data` as [`write`](Self::write) does, in one chunk, and ends the
+    /// request body with them when `last`.
+    pub(crate) fn write_after(
+        &mut self,
+        stream: Stream,
+        prefix: Prefix,
+        data: &Lease,
+        last: bool,
+        now: Instant,
+    ) -> Result<(), Error> {
+        let len = (prefix.bytes().len() + data.initialized()) as u64;
         let (index, out) = self.body(stream, now)?;
         if len == 0 {
             return Ok(());
@@ -390,7 +415,8 @@ impl Http2 {
         let (session, outbound) = self.link.engine();
         exchange
             .out
-            .write(session.connection(), outbound, exchange.id, data, false)?;
+            .write((session.connection(), outbound), exchange.id, (prefix, data), last)?;
+        exchange.out.finished |= last;
         self.pump(now).map(drop)
     }
 
@@ -519,8 +545,14 @@ impl Http2 {
     /// with no copy, or its end with its outcome, or `None` when no byte arrived: wait as
     /// [`wait`](Self::wait) says, and call again. Refuses as [`read_into`](Self::read_into) does.
     pub fn next(&mut self, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
+        self.next_at_most(stream, now, usize::MAX)
+    }
+
+    /// Gives at most `max` bytes of the next part as [`next`](Self::next) does. The rest waits in
+    /// the client, and its credit goes back to the server only when a later read takes it.
+    pub(crate) fn next_at_most(&mut self, stream: Stream, now: Instant, max: usize) -> Result<Option<Part>, Error> {
         let index = self.fill(stream, now)?;
-        Ok(self.exchanges[index].inflow.consumer().next())
+        Ok(self.exchanges[index].inflow.consumer().next_at_most(max))
     }
 
     /// Collects the response body of `stream` into `region`, whose free capacity bounds it. Gives
@@ -580,11 +612,13 @@ impl Http2 {
     }
 
     /// Leaves `stream`: the client forgets it. When its exchange did not end, the stream resets
-    /// with `CANCEL`, and the connection goes on.
+    /// with `CANCEL`, and the connection goes on. A second cancel changes nothing.
     pub fn cancel(&mut self, stream: Stream) {
         let Some(index) = self.find(stream) else { return };
         let exchange = &mut self.exchanges[index];
-        exchange.left = true;
+        if core::mem::replace(&mut exchange.left, true) {
+            return;
+        }
         if !exchange.ended && !(exchange.out.ended && exchange.inflow.ended()) {
             self.watch.reset(stream);
             exchange.refuse(

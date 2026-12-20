@@ -21,6 +21,7 @@ use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
 use crate::h2::session::{Breach, Outflow, Session, Step};
+use crate::h2::stream::Prefix;
 use crate::link::Link;
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
@@ -946,8 +947,9 @@ impl Http {
         let exchange = &mut h2.exchanges[index];
         exchange.waits.went(&self.watch, stream);
         if let Some(out) = &mut exchange.out {
+            let chunk = (Prefix::default(), data);
             out.flow
-                .write(session.connection(), outbound, exchange.id, data, last)?;
+                .write((session.connection(), outbound), exchange.id, chunk, last)?;
         }
         self.pump(now).map(drop)
     }

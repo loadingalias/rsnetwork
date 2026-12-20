@@ -903,4 +903,87 @@ each_mode! {
             );
         });
     }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn a_unary_and_a_bidirectional_grpc_call_get_their_messages_and_their_status() {
+        for transport in [Transport::Plain, Transport::Tls] {
+            let runtime = mode::runtime();
+            let make = move || Ok(support::core_h2_server(transport));
+            let handler = |exchange: Exchange<mode::Tcp>| support::grpc_server(exchange, drop);
+            let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+            let address = server.local_addr();
+            mode::on(&runtime, async move {
+                let client = mode::h2_client(transport, address).await;
+                let echo = support::grpc_call(b"/test.Echo/Echo");
+                let mut unary = within(client.call(&echo, Clock.deadline(PATIENCE))).await.unwrap();
+                within(unary.send_last(&Lease::from(&b"ping"[..]))).await.unwrap();
+                assert_eq!(within(support::grpc_reply(&mut unary)).await, Some(b"ping".to_vec()));
+                assert_eq!(within(support::grpc_reply(&mut unary)).await, None, "{transport:?}");
+                // Each reply comes before the next message goes.
+                let mut both = within(client.call(&echo, Clock.deadline(PATIENCE))).await.unwrap();
+                within(both.send(&Lease::from(&b"one"[..]))).await.unwrap();
+                assert_eq!(within(support::grpc_reply(&mut both)).await, Some(b"one".to_vec()));
+                within(both.send_last(&Lease::from(&b"two"[..]))).await.unwrap();
+                assert_eq!(within(support::grpc_reply(&mut both)).await, Some(b"two".to_vec()));
+                assert_eq!(within(support::grpc_reply(&mut both)).await, None, "{transport:?}");
+                drop((unary, both));
+                within(client.close()).await.unwrap();
+                let report = within(server.close(Clock.deadline(PATIENCE))).await;
+                assert_eq!(counts(report), (1, 0, 0, 0), "{transport:?}");
+            });
+            assert!(!runtime.shutdown().expired(), "each operation ended in the grace period");
+        }
+    }
+
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn a_grpc_deadline_and_a_dropped_call_each_reset_the_stream_with_cancel() {
+        use rsnetwork::grpc::Piece;
+        use rsnetwork::h2::frame::ErrorCode;
+        use std::assert_matches;
+        use std::sync::Mutex;
+
+        let runtime = mode::runtime();
+        let (count, ended) = (Count::new(), Arc::new(Mutex::new(Vec::new())));
+        let handler = {
+            let (count, ended) = (Arc::clone(&count), Arc::clone(&ended));
+            move |exchange: Exchange<mode::Tcp>| {
+                let (count, ended) = (Arc::clone(&count), Arc::clone(&ended));
+                support::grpc_server(exchange, move |outcome| {
+                    ended.lock().unwrap().push(outcome);
+                    count.raise();
+                })
+            }
+        };
+        let make = || Ok(support::core_h2_server(Transport::Plain));
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+        let address = server.local_addr();
+        mode::on(&runtime, async move {
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let hold = support::grpc_call(b"/test.Echo/Hold");
+            let cancel = u64::from(ErrorCode::CANCEL.0);
+            let reset = |index: usize| {
+                matches!(ended.lock().unwrap()[index], Outcome::Reset(Some(code)) if code == cancel)
+            };
+            // The server holds the call after one message, and the deadline ends it.
+            let mut call = within(client.call(&hold, Clock.deadline(DEADLINE))).await.unwrap();
+            within(call.send(&Lease::from(&b"wait"[..]))).await.unwrap();
+            assert_matches!(within(call.next()).await, Ok(Piece::Message { rest: 0, .. }));
+            assert_eq!(within(call.next()).await.unwrap_err().kind(), Kind::Deadline);
+            within(count.reach(1)).await;
+            assert!(reset(0), "the deadline resets the stream with CANCEL");
+            // A call that drops before its end resets its stream.
+            let mut call = within(client.call(&hold, Clock.deadline(PATIENCE))).await.unwrap();
+            within(call.send(&Lease::from(&b"wait"[..]))).await.unwrap();
+            assert_matches!(within(call.next()).await, Ok(Piece::Message { rest: 0, .. }));
+            drop(call);
+            within(count.reach(2)).await;
+            assert!(reset(1), "the drop resets the stream with CANCEL");
+            within(client.close()).await.unwrap();
+            let report = within(server.close(Clock.deadline(PATIENCE))).await;
+            assert_eq!(counts(report), (1, 0, 0, 0));
+        });
+        assert!(!runtime.shutdown().expired(), "each operation ended in the grace period");
+    }
 }

@@ -100,7 +100,7 @@ pub mod frame;
 pub(crate) mod message;
 mod schedule;
 pub(crate) mod session;
-mod stream;
+pub(crate) mod stream;
 
 use core::time::Duration;
 

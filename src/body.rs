@@ -223,7 +223,16 @@ impl Consumer {
     /// Takes the waiting bytes as a view of their received region, with no copy, or gives `None`
     /// when no byte waits.
     pub fn take(&mut self) -> Option<Lease> {
-        let waiting = self.waiting.take()?;
+        self.take_at_most(usize::MAX)
+    }
+
+    /// Takes at most `max` waiting bytes as [`take`](Self::take) does. The rest waits.
+    pub(crate) fn take_at_most(&mut self, max: usize) -> Option<Lease> {
+        let mut waiting = self.waiting.take()?;
+        if waiting.initialized() > max {
+            self.waiting = waiting.view(max..);
+            waiting = waiting.view(..max)?;
+        }
         self.delivered += waiting.initialized() as u64;
         Some(waiting)
     }
@@ -236,7 +245,12 @@ impl Consumer {
     /// Takes the waiting bytes as [`take`](Self::take) does, or gives the outcome after them, or
     /// `None` when neither is ready.
     pub(crate) fn next(&mut self) -> Option<Part> {
-        match self.take() {
+        self.next_at_most(usize::MAX)
+    }
+
+    /// Gives at most `max` waiting bytes, or the outcome after them, as [`next`](Self::next) does.
+    pub(crate) fn next_at_most(&mut self, max: usize) -> Option<Part> {
+        match self.take_at_most(max) {
             Some(data) => Some(Part::Data(data)),
             None => self.outcome().cloned().map(Part::End),
         }

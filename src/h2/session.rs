@@ -9,6 +9,7 @@ use rstypes::time::Instant;
 use super::connection::{Connection, Event, Message};
 use super::frame::ErrorCode;
 use super::message::{self, Refusal};
+use super::stream::Prefix;
 use super::{Limits, Role};
 use crate::body::{Inflow, Outcome, Trailers};
 use crate::drive::{Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, queued};
@@ -204,19 +205,18 @@ impl Outflow {
         self.length.is_some_and(|length| self.written != length)
     }
 
-    /// Queues `data` as the next chunk of stream `id`, with no copy, and with the end of the
-    /// stream when `last`. A chunk with bytes waits in its stream, so a full output queue cannot
-    /// refuse it.
+    /// Queues `prefix` and `data` as the next chunk of stream `id`, with no copy, and with the end
+    /// of the stream when `last`. A chunk with bytes waits in its stream, so a full output queue
+    /// cannot refuse it.
     pub(crate) fn write(
         &mut self,
-        connection: &mut Connection,
-        outbound: &mut Outbound,
+        (connection, outbound): (&mut Connection, &mut Outbound),
         id: u32,
-        data: &Lease,
+        (prefix, data): (Prefix, &Lease),
         last: bool,
     ) -> Result<(), Error> {
-        connection.data(outbound, id, data.clone(), last)?;
-        self.written += data.initialized() as u64;
+        connection.prefixed(outbound, id, prefix, data.clone(), last)?;
+        self.written += (prefix.bytes().len() + data.initialized()) as u64;
         (self.chunk, self.last) = (true, last);
         Ok(())
     }

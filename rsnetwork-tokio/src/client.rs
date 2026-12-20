@@ -60,6 +60,125 @@ pub type Http2 = rsnetwork::bind::client::Http2<Socket<rsnetwork::client::Http2>
 /// with `CANCEL`, and the connection goes on.
 pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::Http2>>;
 
+/// One gRPC call of an [`Http2`] connection, which `Http2::call` gives.
+///
+/// A call that drops leaves its stream: when the stream did not end, it resets with `CANCEL`, and
+/// the connection goes on.
+///
+/// A unary call, and a call whose reply messages come in parts. The example runs them against a
+/// loopback server that sends each request message back:
+///
+/// ```
+/// use core::time::Duration;
+///
+/// use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
+/// use rsnetwork::grpc::{self, Code, Piece, Reply, Status};
+/// use rsnetwork::value::{Authority, Target};
+/// use rsnetwork_tokio::Clock;
+/// use rsnetwork_tokio::client::Http2;
+///
+/// type Failure = Box<dyn std::error::Error>;
+///
+/// fn failed(status: &Status) -> Failure {
+///     // The message of a status stays bytes: decode it only where you show it.
+///     let message: Vec<u8> = status.message().collect();
+///     format!("status {}: {}", status.code().0, String::from_utf8_lossy(&message)).into()
+/// }
+///
+/// // Calls `method` with the encoded message `request`, and gives the encoded reply.
+/// async fn unary(client: &Http2, method: &[u8], request: Vec<u8>) -> Result<Vec<u8>, Failure> {
+///     let call = grpc::Request {
+///         authority: Authority::new(b"cache.example")?,
+///         method: Target::new(method)?,
+///         metadata: &[],
+///         message_bytes: 4 << 20,
+///     };
+///     // One deadline covers the whole call. The server gets it in `grpc-timeout`.
+///     let mut call = client.call(&call, Clock.deadline(Duration::from_secs(10))).await?;
+///     call.send_last(&Lease::from(request)).await?;
+///     let mut reply = WriteLoan::new(Vec::with_capacity(64 * 1024));
+///     let replied = matches!(call.collect(&mut reply).await?, Reply::Message);
+///     // After its end, a call gives the same end again.
+///     match call.collect(&mut reply).await? {
+///         Reply::End(status) if status.code() == Code::OK && replied => Ok(reply.filled().to_vec()),
+///         Reply::End(status) => Err(failed(&status)),
+///         Reply::Message => Err("a unary call gave a second message".into()),
+///     }
+/// }
+///
+/// // Gives each part of each reply message of `method` to `part`, as it arrives.
+/// async fn stream(
+///     client: &Http2,
+///     method: &[u8],
+///     request: Vec<u8>,
+///     mut part: impl FnMut(&[u8], u32),
+/// ) -> Result<(), Failure> {
+///     let call = grpc::Request {
+///         authority: Authority::new(b"cache.example")?,
+///         method: Target::new(method)?,
+///         metadata: &[],
+///         message_bytes: 4 << 20,
+///     };
+///     let mut call = client.call(&call, Clock.deadline(Duration::from_secs(60))).await?;
+///     call.send_last(&Lease::from(request)).await?;
+///     loop {
+///         match call.next().await? {
+///             // A view of a received region, with no copy. `rest` bytes of the message follow.
+///             Piece::Message { bytes, rest } => part(bytes.bytes(), rest),
+///             Piece::End(status) if status.code() == Code::OK => return Ok(()),
+///             Piece::End(status) => return Err(failed(&status)),
+///         }
+///     }
+/// }
+/// # use core::alloc::Layout;
+/// # use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+/// # use rsnetwork::body::{Outcome, Part};
+/// # use rsnetwork::capacity::Budget;
+/// # use rsnetwork::client;
+/// # use rsnetwork::server::{self, Response};
+/// # use rsnetwork::value::{self, Field};
+/// # use rsnetwork_tokio::Pools;
+/// # use rsnetwork_tokio::server::Server;
+/// # let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
+/// # let slot = Layout::array::<u8>(16 * 1024)?;
+/// # let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
+/// # let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+/// # runtime.block_on(async {
+/// # let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+/// # let address = listener.local_addr()?;
+/// # let limits = server::Limits { cleartext: server::Cleartext::Http2, ..server::Limits::DEFAULT };
+/// # let make = { let budget = budget.clone(); move || server::Http::plain(limits, Clock.domain(), &budget) };
+/// # let connections = NonZeroUsize::new(16).expect("not zero");
+/// # // The server sends each request byte back, so each message comes back with its prefix.
+/// # let server = Server::serve(listener, connections, pools.clone(), make, |mut exchange| async move {
+/// #     let typed = [Field::new(b"content-type", b"application/grpc").expect("valid")];
+/// #     let status = value::Status::new(200).expect("valid");
+/// #     exchange.respond_streaming(&Response { status, fields: &typed, length: None }).await?;
+/// #     loop {
+/// #         match exchange.next().await? {
+/// #             Part::Data(data) => exchange.write(&data).await?,
+/// #             Part::End(Outcome::Complete(_)) => break,
+/// #             Part::End(_) => return Ok(()),
+/// #         }
+/// #     }
+/// #     exchange.finish_with_trailers(&[Field::new(b"grpc-status", b"0").expect("valid")]).await
+/// # });
+/// # let core = client::Http2::plain(client::Limits::DEFAULT, Clock.domain(), &budget)?;
+/// # let client = Http2::new(core, tokio::net::TcpStream::connect(address).await?, pools)?;
+/// # assert_eq!(unary(&client, b"/pkg.Echo/Echo", b"ping".to_vec()).await?, b"ping");
+/// # let mut parts = Vec::new();
+/// # stream(&client, b"/pkg.Echo/Echo", b"pong".to_vec(), |bytes, _| parts.extend_from_slice(bytes)).await?;
+/// # assert_eq!(parts, b"pong");
+/// # client.close().await?;
+/// # let report = server.close(Clock.deadline(Duration::from_secs(5))).await;
+/// # assert_eq!((report.accepted, report.failed, report.aborted), (1, 0, 0));
+/// # Ok::<(), Failure>(())
+/// # })?;
+/// # Ok::<(), Failure>(())
+/// ```
+#[cfg(feature = "grpc")]
+pub type GrpcCall = rsnetwork::bind::grpc::Call<Socket<rsnetwork::client::Http2>>;
+
 /// One HTTP/1.1 and HTTP/2 client connection over TLS on a Tokio TCP socket, before the server
 /// selected its version with ALPN.
 ///

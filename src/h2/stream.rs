@@ -58,6 +58,43 @@ const MAX: i64 = MAX_STREAM as i64;
 /// smallest `SETTINGS_MAX_FRAME_SIZE`, so each peer takes it. It is the DATA size of nghttp2.
 const QUANTUM: i64 = MIN_FRAME_SIZE as i64;
 
+/// The most bytes that go before a chunk in its first DATA frame: the 5-byte prefix of a gRPC
+/// message.
+pub(crate) const PREFIX: usize = 5;
+
+/// The bytes that go before a chunk, in the header slot of its DATA frame, so the chunk needs no
+/// copy and no frame of its own. A window smaller than the prefix splits it over frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Prefix {
+    bytes: [u8; PREFIX],
+    len: usize,
+}
+
+impl Prefix {
+    /// The prefix `bytes`, at most [`PREFIX`] of them.
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        assert!(bytes.len() <= PREFIX, "a prefix has at most {PREFIX} bytes");
+        let mut prefix = Self {
+            bytes: [0; PREFIX],
+            len: bytes.len(),
+        };
+        prefix.bytes[..bytes.len()].copy_from_slice(bytes);
+        prefix
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// Takes the first `count` bytes, at most all of them, and keeps the rest.
+    fn take(&mut self, count: usize) -> Self {
+        let taken = Self::new(&self.bytes()[..count.min(self.len)]);
+        self.bytes.copy_within(taken.len..self.len, 0);
+        self.len -= taken.len;
+        taken
+    }
+}
+
 /// The priority of each stream of a client: its request bodies share the connection in turn.
 const UPLOAD: Priority = Priority {
     incremental: true,
@@ -150,6 +187,7 @@ enum Body {
     /// A chunk waits. `queued` tells whether the schedule holds the stream: a stream with no send
     /// window leaves it.
     Chunk {
+        prefix: Prefix,
         data: Lease,
         end_stream: bool,
         queued: bool,
@@ -870,11 +908,13 @@ impl Streams {
         }
     }
 
-    /// Puts `data` into the send slot of stream `id`, which [`sendable_data`](Self::sendable_data)
-    /// checked. The stream joins the schedule when it has send credit.
-    pub(super) fn chunk(&mut self, id: u32, data: Lease, end_stream: bool) {
+    /// Puts `prefix` and `data` into the send slot of stream `id`, which
+    /// [`sendable_data`](Self::sendable_data) checked. The stream joins the schedule when it has
+    /// send credit.
+    pub(super) fn chunk(&mut self, id: u32, prefix: Prefix, data: Lease, end_stream: bool) {
         if let Some(index) = self.find(id) {
             self.table[index].body = Body::Chunk {
+                prefix,
                 data,
                 end_stream,
                 queued: false,
@@ -967,11 +1007,11 @@ impl Streams {
     }
 
     /// The next DATA frame of the scheduler: the front stream of the schedule sends at most
-    /// [`QUANTUM`] bytes of its chunk, within the two send windows, and its turn ends. Gives the
-    /// stream, the bytes, and whether the frame ends the stream. A stream that has no send window
-    /// leaves the schedule. Gives `None` when the schedule is empty or the connection window has
-    /// no credit.
-    pub(super) fn next_frame(&mut self) -> Option<(u32, Lease, bool)> {
+    /// [`QUANTUM`] bytes of its chunk, its prefix first, within the two send windows, and its turn
+    /// ends. Gives the stream, the bytes of the prefix and of the chunk, and whether the frame
+    /// ends the stream. A stream that has no send window leaves the schedule. Gives `None` when
+    /// the schedule is empty or the connection window has no credit.
+    pub(super) fn next_frame(&mut self) -> Option<(u32, Prefix, Lease, bool)> {
         while let Some(id) = self.schedule.front() {
             if self.window <= 0 {
                 return None;
@@ -983,6 +1023,7 @@ impl Streams {
                 "each stream of the schedule has a chunk that waits"
             );
             let Body::Chunk {
+                prefix,
                 data,
                 end_stream,
                 queued,
@@ -998,22 +1039,24 @@ impl Streams {
                 continue;
             }
             // Each chunk in the ring has a byte, so the frame has at least one.
-            let sent = i64::try_from(data.initialized())
+            let sent = i64::try_from(data.initialized().saturating_add(prefix.len))
                 .unwrap_or(MAX)
                 .min(QUANTUM)
                 .min(self.window)
                 .min(stream.window);
-            let len = usize::try_from(sent).unwrap_or_default();
+            let head = prefix.take(usize::try_from(sent).unwrap_or_default());
+            let len = usize::try_from(sent).unwrap_or_default() - head.len;
             let (Some(part), Some(rest)) = (data.view(..len), data.view(len..)) else {
                 return None;
             };
             self.window -= sent;
             stream.window -= sent;
-            let end = *end_stream && rest.initialized() == 0;
+            let left = rest.initialized() + prefix.len;
+            let end = *end_stream && left == 0;
             // The stream keeps its place while the rest of its chunk has credit.
-            let stays = rest.initialized() > 0 && stream.window > 0;
+            let stays = left > 0 && stream.window > 0;
             self.schedule.advance(stays);
-            if rest.initialized() > 0 {
+            if left > 0 {
                 *data = rest;
                 *queued = stays;
             } else {
@@ -1028,7 +1071,7 @@ impl Streams {
                 );
                 self.sent.push_back(id);
             }
-            return Some((id, part, end));
+            return Some((id, head, part, end));
         }
         None
     }

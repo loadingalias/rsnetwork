@@ -65,6 +65,8 @@ os-resolver = []
 dns = ["rscrypto/chacha20-rng", "rscrypto/siphash"]
 # HTTP content coding, gzip and `deflate`, from rscodec (`coding`). Off by default.
 coding = ["rscodec/gzip", "rscodec/zlib"]
+# gRPC calls on the HTTP/2 client (`grpc`), and their awaited calls in `bind::grpc`. Off by default.
+grpc = []
 # The instrumentation hook of `rsnetwork::hook`: the events of the clients and the servers for one
 # consumer of the process. Without it, the crate has no hook code.
 hook = []

@@ -46,6 +46,9 @@
 //! a value from either path is the same type.
 //!
 //! The `tcp` feature adds [`host::Tcp`], which binds a connection to a nonblocking std TCP socket.
+//!
+//! The `grpc` feature adds `grpc`: gRPC calls on the HTTP/2 client, with the message bytes of the
+//! caller's codec.
 
 // The TCP binding reads into uninitialized memory with no zeroing, and aborts a connection with a
 // reset. Each feature leaves when std makes it stable.
@@ -74,6 +77,8 @@ pub mod diagnostic;
 #[cfg(feature = "dns")]
 pub mod dns;
 pub mod drive;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 pub mod h1;
 pub mod h2;
 pub mod h3;

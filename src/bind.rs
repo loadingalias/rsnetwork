@@ -53,6 +53,8 @@ pub mod client;
     )
 ))]
 pub mod dns;
+#[cfg(feature = "grpc")]
+pub mod grpc;
 #[cfg(all(
     feature = "tls",
     feature = "udp",

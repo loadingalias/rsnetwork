@@ -18,12 +18,13 @@ use crate::host::shared::{BodyStep, Registration, Streams, Waits};
 use crate::host::{Io, Pools};
 use crate::message::{ResponseHead, Stream};
 use crate::priority::Priority;
+use crate::time::{Deadline, Instant};
 #[cfg(feature = "tls")]
 use crate::tls::{ExportError, Negotiated};
 use crate::value::Field;
 
 /// The refusal of a call after the connection ended.
-const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
+pub(super) const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
 
 /// A connection of the core that carries a client of one version: the client itself, or a
 /// `client::Http` after the server selected that version. The calls of this module take either.
@@ -342,7 +343,7 @@ pub trait Spawn: Share<Connection: Carry<client::Http2> + Streams> {
 }
 
 /// The last handle cancels the task unless a close took it for the join.
-struct Task<B: Spawn> {
+pub(super) struct Task<B: Spawn> {
     join: Option<B::Task>,
 }
 
@@ -463,7 +464,17 @@ impl<B: Spawn> Http2<B> {
         deadline: impl Into<ResponseDeadline>,
     ) -> Result<Exchange<B>, Error> {
         let deadline = deadline.into();
-        let lifetime = deadline.lifetime();
+        let opened = self.open(deadline.lifetime(), |client, now| client.send(request, deadline, now));
+        Ok(self.exchange(opened.await?))
+    }
+
+    /// Awaits `open` on the client while each stream is in use, in the order of the calls that
+    /// wait, until `lifetime`, and gives what it gives.
+    pub(super) async fn open<T>(
+        &self,
+        lifetime: Deadline,
+        mut open: impl FnMut(&mut client::Http2, Instant) -> Result<Option<T>, Error>,
+    ) -> Result<T, Error> {
         if lifetime.instant().domain() != B::now().domain() {
             return Err(Error::new(
                 Kind::Misuse,
@@ -471,9 +482,10 @@ impl<B: Spawn> Http2<B> {
             ));
         }
         let sent = {
-            let mut sent = pin!(self.handle.until(Waits::Place(None), |client, now| {
-                client.carried().send(request, deadline, now)
-            }));
+            let mut sent = pin!(
+                self.handle
+                    .until(Waits::Place(None), |client, now| { open(client.carried(), now) })
+            );
             let mut timer = pin!(B::Timer::default());
             poll_fn(|cx| {
                 if let Poll::Ready(sent) = sent.as_mut().poll(cx) {
@@ -490,12 +502,16 @@ impl<B: Spawn> Http2<B> {
             })
             .await
         };
-        let stream = sent?.ok_or(ENDED)?;
-        Ok(Exchange {
+        sent?.ok_or(ENDED)
+    }
+
+    /// The exchange of `stream`, a stream of this connection.
+    pub(super) fn exchange(&self, stream: Stream) -> Exchange<B> {
+        Exchange {
             handle: self.handle.clone(),
             stream,
             end: None,
-        })
+        }
     }
 
     /// Gives `read` what the TLS handshake negotiated, or `None` before it completed and over
@@ -543,8 +559,8 @@ impl<B: Spawn> Http2<B> {
 /// [`client::Http2::cancel`] says. When its exchange did not end, the stream resets with
 /// `CANCEL`, and the connection goes on.
 pub struct Exchange<B: Spawn> {
-    handle: Handle<B, Task<B>>,
-    stream: Stream,
+    pub(super) handle: Handle<B, Task<B>>,
+    pub(super) stream: Stream,
     /// The outcome of the response body, after the read that gave it.
     end: Option<Outcome>,
 }

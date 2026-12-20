@@ -309,3 +309,66 @@ pub(crate) fn read_to_end(socket: &mut TcpStream) -> Vec<u8> {
         Err(error) => panic!("the peer cannot read: {error}"),
     }
 }
+
+/// A gRPC call of `method` at `server.test`, which takes messages of at most 1 KiB.
+#[cfg(feature = "grpc")]
+pub(crate) fn grpc_call(method: &'static [u8]) -> rsnetwork::grpc::Request<'static> {
+    rsnetwork::grpc::Request {
+        authority: Authority::new(b"server.test").unwrap(),
+        method: Target::new(method).unwrap(),
+        metadata: &[],
+        message_bytes: 1024,
+    }
+}
+
+/// The gRPC server of the cases. `/test.Echo/Echo` sends each request byte back, so each message
+/// comes back with its prefix, and ends with status 0 after the request. Another method sends
+/// one message, `held`, and gives the end of the request body to `report`.
+#[cfg(feature = "grpc")]
+pub(crate) async fn grpc_server<B: rsnetwork::bind::Share<Connection = server::Http>>(
+    mut exchange: rsnetwork::bind::server::Exchange<B>,
+    report: impl FnOnce(rsnetwork::body::Outcome),
+) -> Result<(), rsnetwork::drive::Error> {
+    use rsnetwork::body::{Outcome, Part};
+    use rsnetwork::buffer::Lease;
+    use rsnetwork::value::Field;
+
+    let typed = [Field::new(b"content-type", b"application/grpc").unwrap()];
+    let head = Response {
+        fields: &typed,
+        ..ok(None)
+    };
+    exchange.respond_streaming(&head).await?;
+    let echo = exchange.head().target().as_bytes() == b"/test.Echo/Echo";
+    if !echo {
+        exchange.write(&Lease::from(&b"\0\0\0\0\x04held"[..])).await?;
+    }
+    loop {
+        match exchange.next().await? {
+            Part::Data(data) if echo => exchange.write(&data).await?,
+            Part::Data(_) => {}
+            Part::End(Outcome::Complete(_)) if echo => {
+                let status = [Field::new(b"grpc-status", b"0").unwrap()];
+                return exchange.finish_with_trailers(&status).await;
+            }
+            Part::End(outcome) => {
+                report(outcome);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The next message of `call`, or `None` when the call ended with status `OK`. The caller bounds
+/// the wait with the timer of its runtime.
+#[cfg(feature = "grpc")]
+pub(crate) async fn grpc_reply<B: Spawn>(call: &mut rsnetwork::bind::grpc::Call<B>) -> Option<Vec<u8>> {
+    let mut region = WriteLoan::new(Vec::with_capacity(64));
+    match call.collect(&mut region).await.unwrap() {
+        rsnetwork::grpc::Reply::Message => Some(region.filled().to_vec()),
+        rsnetwork::grpc::Reply::End(status) => {
+            assert_eq!(status.code(), rsnetwork::grpc::Code::OK);
+            None
+        }
+    }
+}

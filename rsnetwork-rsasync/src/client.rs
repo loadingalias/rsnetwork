@@ -62,6 +62,13 @@ pub type Http2<S> = rsnetwork::bind::client::Http2<Socket<S, rsnetwork::client::
 /// with `CANCEL`, and the connection goes on.
 pub type Exchange<S> = rsnetwork::bind::client::Exchange<Socket<S, rsnetwork::client::Http2>>;
 
+/// One gRPC call of an [`Http2`] connection, which `Http2::call` gives.
+///
+/// A call that drops leaves its stream: when the stream did not end, it resets with `CANCEL`, and
+/// the connection goes on.
+#[cfg(feature = "grpc")]
+pub type GrpcCall<S> = rsnetwork::bind::grpc::Call<Socket<S, rsnetwork::client::Http2>>;
+
 /// One HTTP/1.1 and HTTP/2 client connection over TLS on a TCP stream `S` of rsasync, before the
 /// server selected its version with ALPN.
 ///

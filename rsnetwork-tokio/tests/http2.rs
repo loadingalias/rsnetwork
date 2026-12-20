@@ -1353,3 +1353,81 @@ fn a_waiting_http2_request_keeps_its_lifetime_and_a_stream_keeps_its_own_idle_li
         within(server.close(Clock.deadline(PATIENCE))).await;
     });
 }
+
+/// Serves the gRPC calls of the next connection of `listener` until its client closes. Each held
+/// call gives the end of its request body to `report`.
+#[cfg(feature = "grpc")]
+fn serve_grpc(
+    transport: Transport,
+    listener: tokio::net::TcpListener,
+    report: impl Fn(Outcome) + Clone + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut server = support::h2_server(transport, &listener).await;
+        let mut handlers = Vec::new();
+        while let Some(exchange) = server.request().await.unwrap() {
+            handlers.push(tokio::spawn(support::grpc_server(exchange, report.clone())));
+        }
+        for handler in handlers {
+            handler.await.unwrap().unwrap();
+        }
+        server.close().await.unwrap();
+    })
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn a_unary_and_a_bidirectional_grpc_call_get_their_messages_and_their_status() {
+    on_each_runtime(|| async {
+        for transport in [Transport::Plain, Transport::Tls] {
+            let (listener, address) = support::listener().await;
+            let server = serve_grpc(transport, listener, drop);
+            let client = support::h2_client(transport, address).await;
+            let echo = support::grpc_call(b"/test.Echo/Echo");
+            let mut unary = within(client.call(&echo, Clock.deadline(PATIENCE))).await.unwrap();
+            within(unary.send_last(&Lease::from(&b"ping"[..]))).await.unwrap();
+            assert_eq!(within(support::grpc_reply(&mut unary)).await, Some(b"ping".to_vec()));
+            assert_eq!(within(support::grpc_reply(&mut unary)).await, None, "{transport:?}");
+            // Each reply comes before the next message goes.
+            let mut both = within(client.call(&echo, Clock.deadline(PATIENCE))).await.unwrap();
+            within(both.send(&Lease::from(&b"one"[..]))).await.unwrap();
+            assert_eq!(within(support::grpc_reply(&mut both)).await, Some(b"one".to_vec()));
+            within(both.send_last(&Lease::from(&b"two"[..]))).await.unwrap();
+            assert_eq!(within(support::grpc_reply(&mut both)).await, Some(b"two".to_vec()));
+            assert_eq!(within(support::grpc_reply(&mut both)).await, None, "{transport:?}");
+            drop((unary, both));
+            within(client.close()).await.unwrap();
+            within(server).await.unwrap();
+        }
+    });
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn a_grpc_deadline_and_a_dropped_call_each_reset_the_stream_with_cancel() {
+    use rsnetwork::grpc::Piece;
+    use std::assert_matches;
+
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let (ends, mut ended) = mpsc::unbounded_channel();
+        let server = serve_grpc(Transport::Plain, listener, move |outcome| drop(ends.send(outcome)));
+        let client = support::h2_client(Transport::Plain, address).await;
+        let hold = support::grpc_call(b"/test.Echo/Hold");
+        let cancel = u64::from(ErrorCode::CANCEL.0);
+        // The server holds the call after one message, and the deadline ends it.
+        let mut call = within(client.call(&hold, Clock.deadline(DEADLINE))).await.unwrap();
+        within(call.send(&Lease::from(&b"wait"[..]))).await.unwrap();
+        assert_matches!(within(call.next()).await, Ok(Piece::Message { rest: 0, .. }));
+        assert_eq!(within(call.next()).await.unwrap_err().kind(), Kind::Deadline);
+        assert_matches!(within(ended.recv()).await, Some(Outcome::Reset(Some(code))) if code == cancel);
+        // A call that drops before its end resets its stream.
+        let mut call = within(client.call(&hold, Clock.deadline(PATIENCE))).await.unwrap();
+        within(call.send(&Lease::from(&b"wait"[..]))).await.unwrap();
+        assert_matches!(within(call.next()).await, Ok(Piece::Message { rest: 0, .. }));
+        drop(call);
+        assert_matches!(within(ended.recv()).await, Some(Outcome::Reset(Some(code))) if code == cancel);
+        within(client.close()).await.unwrap();
+        within(server).await.unwrap();
+    });
+}

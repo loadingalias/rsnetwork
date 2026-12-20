@@ -16,7 +16,7 @@ use super::frame::{
     INITIAL_WINDOW_SIZE, Kind, MAX_STREAM, NO_RFC7540_PRIORITIES, PREFACE, flag,
 };
 use super::message::{self, Discard, Refusal};
-use super::stream::{self, Drain, Flow, INITIAL_WINDOW, Section, Streams};
+use super::stream::{self, Drain, Flow, INITIAL_WINDOW, PREFIX, Prefix, Section, Streams};
 use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
 use crate::body::Trailers;
 use crate::drive::{
@@ -29,6 +29,9 @@ use crate::priority::Priority;
 /// The size of a slot of the frame pool. The largest frame from the pool is the SETTINGS frame of
 /// the preface: 9 bytes and seven settings of 6 bytes.
 const SLOT: usize = 64;
+
+// A slot holds the header of a DATA frame and the prefix of its chunk.
+const _: () = assert!(SLOT >= 9 + PREFIX);
 
 /// The longest value of a PRIORITY_UPDATE that the connection reads. A priority of RFC 9218 needs
 /// at most 6 bytes, `u=7, i`. A longer value is ignored, as a value that does not parse is: the
@@ -827,11 +830,27 @@ impl Connection {
     /// ([`Kind::Misuse`](crate::drive::Kind::Misuse)). The empty frame also refuses when the
     /// output queue or the pool is full ([`Kind::Overload`](crate::drive::Kind::Overload)).
     pub fn data(&mut self, outbound: &mut Outbound, stream: u32, data: Lease, end_stream: bool) -> Result<(), Error> {
+        self.prefixed(outbound, stream, Prefix::default(), data, end_stream)
+    }
+
+    /// Gives `data` to the send scheduler as [`data`](Self::data) does, after `prefix`, which the
+    /// first DATA frame carries in its header slot: one frame for both, and no copy of `data`.
+    pub(crate) fn prefixed(
+        &mut self,
+        outbound: &mut Outbound,
+        stream: u32,
+        prefix: Prefix,
+        data: Lease,
+        end_stream: bool,
+    ) -> Result<(), Error> {
         if self.end.is_some() {
             return Err(Error::new(ErrorKind::Misuse, "the connection ended"));
         }
-        if self.streams.sendable_data(stream, data.initialized(), end_stream)? {
-            self.streams.chunk(stream, data, end_stream);
+        if self
+            .streams
+            .sendable_data(stream, prefix.bytes().len() + data.initialized(), end_stream)?
+        {
+            self.streams.chunk(stream, prefix, data, end_stream);
             return Ok(());
         }
         // The empty frame goes after the answer that waits, so the frames stay in their order.
@@ -854,8 +873,8 @@ impl Connection {
     }
 
     /// Writes the DATA frames of the send scheduler into `outbound` while they fill at most its
-    /// share of [`DATA_SHARE`]. Each frame takes two entries: a 9-byte header from the pool and a
-    /// view of a chunk. Gives whether a frame waits for room.
+    /// share of [`DATA_SHARE`]. Each frame takes two entries: a 9-byte header and the prefix of its
+    /// chunk from the pool, and a view of the chunk. Gives whether a frame waits for room.
     fn send(&mut self, outbound: &mut Outbound) -> Result<bool, Fault> {
         while outbound.free() >= 2 + outbound.limit() / DATA_SHARE {
             if !self.mark_room() {
@@ -864,10 +883,10 @@ impl Connection {
             let Ok(slot) = self.pool.acquire() else {
                 return Ok(self.streams.ready());
             };
-            let Some((stream, part, end_stream)) = self.streams.next_frame() else {
+            let Some((stream, prefix, part, end_stream)) = self.streams.next_frame() else {
                 return Ok(false);
             };
-            let payload = narrow(part.initialized());
+            let payload = narrow(prefix.bytes().len() + part.initialized());
             let head = Head {
                 length: payload,
                 kind: Kind::Data,
@@ -876,8 +895,10 @@ impl Connection {
             };
             let mut slot = WriteLoan::new(slot);
             slot.fill_from(&head.encode());
-            // The loop checked the room of both regions.
-            for region in [Lease::from(slot.into_inner()), part] {
+            slot.fill_from(prefix.bytes());
+            // The loop checked the room of both regions. A frame of prefix bytes alone has no view.
+            let part = (part.initialized() > 0).then_some(part);
+            for region in [Some(Lease::from(slot.into_inner())), part].into_iter().flatten() {
                 outbound.push(region).map_err(|_| internal())?;
             }
             self.mark(outbound, stream, payload, end_stream);

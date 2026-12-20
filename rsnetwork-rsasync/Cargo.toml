@@ -20,6 +20,8 @@ rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", de
 [features]
 # The stub resolver with HTTPS records on the sockets of rsasync (`dns`).
 dns = ["rsnetwork/dns"]
+# gRPC calls on the HTTP/2 client (`Http2::call`).
+grpc = ["rsnetwork/grpc"]
 # The instrumentation hook of `rsnetwork::hook`.
 hook = ["rsnetwork/hook"]
 # Mount an `http`-typed handler in either server mode.
