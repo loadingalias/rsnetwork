@@ -38,7 +38,7 @@
 # fixed rate `PROBE_RATE_<server>` (for example `PROBE_RATE_tokio=154680`), with no saturation
 # search. It runs one window, the counted window, and a profile of 20 s with no call graph, whose
 # lines `SELF` give the share of the samples of each library and symbol of the server process, also
-# for hyper. A target with one node runs the server and the generator on that node:
+# for hyper. `cost.py` beside this script sums them into the components of a cost record. A target with one node runs the server and the generator on that node:
 # `PROBE_CPUS` (default `0,1`) gives the CPUs of the server, and its rsasync workers, and
 # `PROBE_GENERATOR_CPUS` the CPUs of Nighthawk. `PROBE_CONNECTIONS` (default 15) gives the
 # connections of the cost windows.

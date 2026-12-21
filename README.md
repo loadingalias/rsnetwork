@@ -21,6 +21,8 @@ QUIC. rustls runs TLS, and all cryptography comes from rscrypto, with post-quant
 To serve an existing axum router, enable the optional `tower` feature on `rsnetwork-tokio`.
 [Serve a Tower service](docs/content/tower.md)
 
+To call a gRPC service over HTTP/2, enable the optional `grpc` feature. [Call a gRPC service](docs/content/grpc.md)
+
 rsnetwork is one part of a family of Rust libraries:
 [rscrypto](https://github.com/loadingalias/rscrypto) (cryptography),
 [rsasync](https://github.com/loadingalias/rsasync) (runtime),
