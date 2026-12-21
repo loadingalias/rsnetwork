@@ -393,6 +393,26 @@ fn http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls()
 }
 
 #[test]
+fn a_response_of_unknown_length_ends_in_the_output_of_its_finish_with_no_drive_of_the_server() {
+    let mut pair = Pair::plain();
+    let stream = pair.send(&get(b"/stream"), later(), at(0));
+    let (served, _) = pair.request(at(0));
+    assert!(pair.server.respond(served, &ok(None), at(0)).unwrap());
+    pair.server.write(served, &Lease::from(&b"part"[..]), at(0)).unwrap();
+    pair.server.finish(served, at(0)).unwrap();
+    // A host writes the output after the calls, and waits for input: the server is not driven
+    // again, so the output must end the stream.
+    let bytes = take(&mut pair.server);
+    give(&mut pair.client, bytes);
+    pair.client.drive(at(0)).unwrap();
+    pair.client.response(stream, at(0)).unwrap().expect("the head arrived");
+    let mut region = WriteLoan::new(Vec::with_capacity(64));
+    let collected = pair.client.collect(stream, at(0), &mut region).unwrap();
+    assert_matches!(collected, Collect::Complete(None));
+    assert_eq!(region.filled(), b"part");
+}
+
+#[test]
 fn a_body_of_declared_length_ends_at_its_last_byte_and_a_later_finish_completes_it() {
     let mut pair = Pair::plain();
     let a = pair.send(&get(b"/a"), later(), at(0));

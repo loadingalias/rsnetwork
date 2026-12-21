@@ -838,13 +838,7 @@ impl Http {
         Ok(index)
     }
 
-    pub(super) fn h2_respond(
-        &mut self,
-        stream: Stream,
-        response: &Response<'_>,
-        end: BodyEnd,
-        now: Instant,
-    ) -> Result<bool, Error> {
+    pub(super) fn h2_respond(&mut self, stream: Stream, response: &Response<'_>, end: BodyEnd) -> Result<bool, Error> {
         let index = self.h2_live(stream)?;
         let exchange = &self.h2().exchanges[index];
         if exchange.out.is_some() {
@@ -901,7 +895,7 @@ impl Http {
             end,
             error: None,
         });
-        self.pump(now)?;
+        // The head is in the output queue: the output or the next drive moves it.
         Ok(true)
     }
 
@@ -951,12 +945,28 @@ impl Http {
             out.flow
                 .write((session.connection(), outbound), exchange.id, chunk, last)?;
         }
-        self.pump(now).map(drop)
+        self.h2_send_now()
+    }
+
+    /// Moves the queued frames into the output with no drive, so the calls of a turn cost one
+    /// drive and one TLS record between them: the answers that wait, and the DATA frames of the
+    /// scheduler. Each chunk that went counts as sent at once, as with the `Event::Sent` of a
+    /// drive.
+    fn h2_send_now(&mut self) -> Result<(), Error> {
+        let (session, _, outbound) = h2_of(&mut self.link);
+        session.connection().send_now(outbound);
+        loop {
+            let (session, ..) = h2_of(&mut self.link);
+            let Some(stream) = session.connection().take_sent() else {
+                return Ok(());
+            };
+            self.h2_event(Step::Sent { stream })?;
+        }
     }
 
     /// Ends the body. While a chunk waits for the output, the frame that ends the stream goes
     /// after it, at a later drive.
-    pub(super) fn h2_finish(&mut self, stream: Stream, now: Instant) -> Result<(), Error> {
+    pub(super) fn h2_finish(&mut self, stream: Stream) -> Result<(), Error> {
         let (index, out) = self.h2_body(stream)?;
         if out.flow.short() {
             return Err(SHORT);
@@ -968,7 +978,7 @@ impl Http {
             return Ok(());
         }
         self.h2_end(index)?;
-        self.pump(now).map(drop)
+        self.h2_send_now()
     }
 
     /// Queues the frame that ends the stream at `index`, after the application finished its body

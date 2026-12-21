@@ -264,6 +264,41 @@ impl<T: Transport> Shared<T> {
         ))
     }
 
+    /// Calls the core alone, with no registration, while an owner keeps the drive, as
+    /// [`follow`](Self::follow) does, and gives the value or the error of the call. Gives `None`,
+    /// and keeps nothing, when the call must wait: then it registers and waits as usual. So a call
+    /// that queues a response costs no place, no wait, and no leave.
+    pub(crate) fn settled<V>(
+        &mut self,
+        waits: Waits,
+        call: impl FnOnce(&mut T::Connection) -> Result<Option<V>, Error>,
+        wakes: &mut Vec<Waker>,
+    ) -> Option<Result<V, Error>> {
+        if !self.driver.as_ref().is_some_and(|driver| driver.owner) {
+            return None;
+        }
+        let result = call(self.transport.connection_mut());
+        // No registration has the key 0.
+        let changed = self.changes(0, wakes);
+        match result {
+            Ok(None) => {
+                if changed {
+                    self.moved(None, wakes);
+                }
+                self.rearm(None, wakes);
+                None
+            }
+            Ok(Some(value)) => {
+                if waits != Waits::Connection {
+                    self.wake_place(None, wakes);
+                }
+                self.rearm(None, wakes);
+                Some(Ok(value))
+            }
+            Err(error) => Some(Err(error)),
+        }
+    }
+
     /// One turn of the call of `registration`: `turn` calls the connection and moves its bytes.
     /// `waker` wakes the task of the call. Puts in `wakes` each other handle that the turn wakes,
     /// and gives what the binding does next.

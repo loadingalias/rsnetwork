@@ -872,6 +872,27 @@ impl Connection {
         Ok(())
     }
 
+    /// Moves the answers that wait and the DATA frames of the send scheduler into `outbound`, with
+    /// no input and no time, as a drive does. Then [`take_sent`](Self::take_sent) gives each stream
+    /// whose chunk went, as the `Event::Sent` of a drive does. A server calls it after it queued a
+    /// response, so the response goes out with no drive.
+    pub(crate) fn send_now(&mut self, outbound: &mut Outbound) {
+        if self.end.is_some() || !self.flush(outbound) {
+            return;
+        }
+        if let Err(fault) = self.send(outbound) {
+            self.fail(fault);
+        }
+    }
+
+    /// The next stream whose chunk went into the output queue, for its `Event::Sent`.
+    pub(crate) fn take_sent(&mut self) -> Option<u32> {
+        if self.end.is_some() {
+            return None;
+        }
+        self.streams.take_sent()
+    }
+
     /// Writes the DATA frames of the send scheduler into `outbound` while they fill at most its
     /// share of [`DATA_SHARE`]. Each frame takes two entries: a 9-byte header and the prefix of its
     /// chunk from the pool, and a view of the chunk. Gives whether a frame waits for room.

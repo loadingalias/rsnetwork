@@ -330,6 +330,15 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
         waits: Waits,
         mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
+        // With an owner that moves the bytes, a call that completes needs no place and no wait.
+        let settled = waking(|wakes| {
+            B::with(&self.0, |shared| {
+                shared.settled(waits, |core| call(core, B::now()), wakes)
+            })
+        });
+        if let Some(result) = settled {
+            return result.map(Some);
+        }
         // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
         let mut wait = DropGuard::new(self.wait(waits), |wait| self.leave(&wait.registration));
         let mut timer = pin!(B::Timer::default());

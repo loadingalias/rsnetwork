@@ -34,6 +34,15 @@
 #    20 s with call graphs, and the functions above 3% with their children, with no inlined frame
 #    and no frame of the runtime that only wraps the next one.
 #
+# With `PROBE_COST=1`, the probe gives the cost record of N239 instead: each server runs at the
+# fixed rate `PROBE_RATE_<server>` (for example `PROBE_RATE_tokio=154680`), with no saturation
+# search. It runs one window, the counted window, and a profile of 20 s with no call graph, whose
+# lines `SELF` give the share of the samples of each library and symbol of the server process, also
+# for hyper. A target with one node runs the server and the generator on that node:
+# `PROBE_CPUS` (default `0,1`) gives the CPUs of the server, and its rsasync workers, and
+# `PROBE_GENERATOR_CPUS` the CPUs of Nighthawk. `PROBE_CONNECTIONS` (default 15) gives the
+# connections of the cost windows.
+#
 # Each window is 30 s. It prints one line: the offered and the achieved rate, p50, p99, and
 # p99.9 of Nighthawk, its overflows, the requests that its sequencer blocked, the CPUs that the
 # server process used, and the CPU use of the generator host. The two CPU counts cover about 10 s
@@ -47,6 +56,11 @@ set -euo pipefail
 target="${PROBE_TARGET:-aws-pair-x64}"
 port=8443
 servers="${PROBE_SERVERS:-tokio rsasync hyper}"
+cost="${PROBE_COST:-}"
+cpus="${PROBE_CPUS:-0,1}"
+workers="$(tr ',' '\n' <<<"$cpus" | wc -l | tr -d ' ')"
+connections_cost="${PROBE_CONNECTIONS:-15}"
+pin="${PROBE_GENERATOR_CPUS:+--cpuset-cpus $PROBE_GENERATOR_CPUS}"
 rates="${PROBE_RATES:-20000 40000 60000 80000 100000 130000 160000 200000 240000 280000 320000 360000}"
 # The events of the counted window of N235: the sends and the receives of each I/O path, the
 # submissions of io_uring, the futex calls of the locks, and the context switches.
@@ -56,7 +70,9 @@ image=envoyproxy/nighthawk-dev@sha256:49354226f58b00d5a4c7b3fe8eef63dc9f725fa48c
 hosts="$(~/dev-machines/dev-machine nodes rsnetwork "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
 server="$(sed -n 1p <<<"$hosts")"
 client="$(sed -n 2p <<<"$hosts")"
-[ -n "$server" ] && [ -n "$client" ] || { echo "the pair has no two live nodes" >&2; exit 1; }
+# A target with one node runs the generator beside the server.
+client="${client:-$server}"
+[ -n "$server" ] || { echo "the target has no live node" >&2; exit 1; }
 # Runs the command `$2` on host `$1`. A command over SSH has no login shell, so it gets the path of
 # the toolchain here.
 on() {
@@ -122,12 +138,18 @@ if counts:
     print("COUNTS for each response: " + " ".join("%s=%.3f" % (k, v / responses) for k, v in events.items()))
 '
 
+# Offers the rate `$1` for `$2` seconds with `PROBE_CONNECTIONS` connections and X25519, and prints
+# nothing.
+load() {
+	on "$client" "sudo docker run --rm --network host $pin --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $connections_cost --rps $(($1 / connections_cost)) --duration $2 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-X25519.json)\" --output-format json https://$address:$port/1k > /dev/null 2>&1"
+}
+
 # Runs one window at the total offered rate `$1` with the group `$2` and `$3` connections, and
 # prints its line, which ends with `ok` when it achieved 99% of the offered rate with no failed
 # response.
 window() {
 	local rate=$1 group=$2 connections=$3 counted=${4:-}
-	on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $connections --rps $((rate / connections)) --duration 30 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-$group.json)\" --output-format json https://$address:$port/1k > /tmp/nh.json 2> /tmp/nh.err; echo \$? > /tmp/nh.exit" &
+	on "$client" "sudo docker run --rm --network host $pin --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency $connections --rps $((rate / connections)) --duration 30 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-$group.json)\" --output-format json https://$address:$port/1k > /tmp/nh.json 2> /tmp/nh.err; echo \$? > /tmp/nh.exit" &
 	local load=$!
 	# The increments of the TCP counters of the server start here.
 	on "$server" 'nstat -n || true'
@@ -164,14 +186,29 @@ window() {
 for name in $servers; do
 	case "$name" in
 	tokio) command='./target/release/examples/h2_interop server' ;;
-	rsasync) command='env ALPN=h2 WORKERS=2 ./target/release/examples/h1_interop_rsasync server local' ;;
+	rsasync) command="env ALPN=h2 WORKERS=$workers ./target/release/examples/h1_interop_rsasync server local" ;;
 	hyper) command='./benches/rivals/hyper/target/release/rsnetwork-rival-hyper' ;;
 	*) echo "unknown server $name" >&2; exit 1 ;;
 	esac
 	echo "== server $name"
-	pid="$(on "$server" "cd ~/rsnetwork && (setsid nohup taskset -c 0,1 $command 0.0.0.0:$port tests/tls > /tmp/probe-$name.log 2>&1 & echo \$!)")"
+	pid="$(on "$server" "cd ~/rsnetwork && (setsid nohup taskset -c $cpus $command 0.0.0.0:$port tests/tls > /tmp/probe-$name.log 2>&1 & echo \$!)")"
 	sleep 2
 	on "$server" "cat /tmp/probe-$name.log; grep Cpus_allowed_list /proc/$pid/status; ls /proc/$pid/task | wc -l"
+
+	if [ -n "$cost" ]; then
+		rate="$(eval echo "\${PROBE_RATE_$name:-}")"
+		[ -n "$rate" ] || { echo "PROBE_COST needs PROBE_RATE_$name" >&2; exit 1; }
+		echo "== $name cost at $rate"
+		window "$rate" X25519 "$connections_cost"
+		window "$rate" X25519 "$connections_cost" counted
+		load "$rate" 35 &
+		load_pid=$!
+		sleep 8
+		on "$server" "cd /tmp && sudo perf record -q -F 999 -p $pid -o /tmp/self.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/self.perf --stdio --no-children --sort dso,symbol --percent-limit 0.1 2> /dev/null | grep -E '^ +[0-9]' | cut -c1-220 | sed 's/^/SELF /'"
+		wait "$load_pid"
+		on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
+		continue
+	fi
 
 	saturation=0
 	for rate in $rates; do
@@ -202,11 +239,11 @@ for name in $servers; do
 
 	if [ "$name" != hyper ]; then
 		echo "== $name inclusive profile at $rate"
-		on "$client" "sudo docker run --rm --network host --entrypoint /usr/local/bin/nighthawk_client $image --address-family v4 --protocol http2 --open-loop --concurrency 15 --rps $((rate / 15)) --duration 35 --max-active-requests 100 --max-concurrent-streams 100 --transport-socket \"\$(cat /tmp/tls-X25519.json)\" --output-format json https://$address:$port/1k > /dev/null 2>&1" &
-		load=$!
+		load "$rate" 35 &
+		load_pid=$!
 		sleep 8
 		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 3 -g none 2> /dev/null | grep -E '^ +[0-9]' | grep -v -E '\(inlined\)|0x0000|catch_unwind|poll_future|poll_inner|thread_start|__rust_begin|Harness<|Core<|Box<dyn|with_budget|enter_runtime|blocking::|Scoped<' | head -80 | cut -c1-220"
-		wait "$load"
+		wait "$load_pid"
 	fi
 	on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
 done

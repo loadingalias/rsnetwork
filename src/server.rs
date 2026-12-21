@@ -641,7 +641,7 @@ impl Http {
         self.writable(now)?;
         let sent = match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_respond(stream, response, now),
-            Protocol::H2(..) => self.h2_respond(stream, response, end, now),
+            Protocol::H2(..) => self.h2_respond(stream, response, end),
             Protocol::Pending => Err(NOT_OPEN),
         };
         if let Ok(true) = sent {
@@ -670,7 +670,7 @@ impl Http {
         self.writable(now)?;
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_finish(stream, now),
-            Protocol::H2(..) => self.h2_finish(stream, now),
+            Protocol::H2(..) => self.h2_finish(stream),
             Protocol::Pending => Err(NOT_OPEN),
         }
     }
@@ -1062,8 +1062,8 @@ impl Http {
 impl Io for Http {
     type End = Closed;
 
-    /// Drives the connection as each call of a response does after its own work, and refuses as
-    /// that call does.
+    /// Drives the connection one turn, and refuses as a call of a response does. On HTTP/2, the
+    /// calls of a response only queue their frames, so one turn moves the work of each of them.
     fn advance(&mut self, now: Instant) -> Result<(), Error> {
         self.writable(now)?;
         self.pump(now).map(drop)
