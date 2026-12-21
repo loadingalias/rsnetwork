@@ -28,7 +28,7 @@ use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::Delivery;
 use rsnetwork::tls::{self, CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
-use rsnetwork::value::{Field, Target};
+use rsnetwork::value::Target;
 use rsnetwork_tokio::quic::{Endpoint, Http3, Http3Client, Settings};
 use rsnetwork_tokio::server::{Exchange, Server};
 use rsnetwork_tokio::{Clock, Pools};
@@ -365,7 +365,7 @@ mod mounts {
             };
             let mut sent = connection.send(&post, Clock.deadline(PATIENCE)).await.unwrap();
             sent.write(&Lease::from(&b"stream"[..])).await.unwrap();
-            let trailers = [Field::new(b"x-checksum", b"7").unwrap()];
+            let trailers = [rsnetwork::value::Field::new(b"x-checksum", b"7").unwrap()];
             sent.finish_with_trailers(&trailers).await.unwrap();
             assert_eq!(sent.response().await.unwrap().status().code(), 200);
             let (bytes, outcome) = read(&mut sent).await;

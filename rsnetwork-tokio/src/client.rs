@@ -208,7 +208,6 @@ mod auto {
 
     use rsnetwork::bind;
     use rsnetwork::client::establish::{ConnectError, Dial, Operation};
-    use rsnetwork::drive::Error;
     use tokio::net::TcpStream;
 
     use crate::udp::Udp;
@@ -280,7 +279,7 @@ mod auto {
             name: &rsnetwork::dns::wire::NameBuf,
             records: rsnetwork::dns::Records,
             deadline: rsnetwork::time::Deadline,
-        ) -> Option<impl Future<Output = Result<rsnetwork::dns::Resolution, Error>>> {
+        ) -> Option<impl Future<Output = Result<rsnetwork::dns::Resolution, rsnetwork::drive::Error>>> {
             Some(self.resolver.as_ref()?.lookup(name, records, deadline))
         }
     }

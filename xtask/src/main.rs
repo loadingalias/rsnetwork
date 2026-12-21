@@ -319,7 +319,8 @@ impl Repo {
 
     /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on all
     /// targets of `rsnetwork` in its default, TLS-only, and protocol-only builds, so `cargo test`
-    /// compiles in each, and on `rsnetwork` and its tests for [`WASI_TARGET`]. On a host other
+    /// compiles in each, on the default build of each binding, and on `rsnetwork` and its tests
+    /// for [`WASI_TARGET`]. On a host other
     /// than Linux, the lints and rustdoc also run on [`LINUX_PACKAGES`] for [`LINUX_TARGET`].
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
@@ -354,6 +355,20 @@ impl Repo {
                 .args(features),
             )?;
         }
+        // A feature that gates the only use of an import breaks the default build of a binding.
+        step(
+            "clippy default bindings",
+            &mut self.cargo(&[
+                "clippy",
+                "--locked",
+                "--package",
+                "rsnetwork-tokio",
+                "--package",
+                "rsnetwork-rsasync",
+                "--all-targets",
+                "--quiet",
+            ]),
+        )?;
         step(
             "clippy wasm32-wasip1",
             &mut self.cargo(&[
