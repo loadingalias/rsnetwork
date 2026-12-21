@@ -7,7 +7,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _};
@@ -158,13 +158,16 @@ fn certificate(pem: &[u8]) -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(pem).unwrap()
 }
 
-/// The PEM file `name` with `pem`, in a directory of this test process.
-fn file(name: &str, pem: &[u8]) -> std::path::PathBuf {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("trust-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join(name);
-    std::fs::write(&path, pem).unwrap();
-    path
+/// Two roots in a directory that only this test owns.
+fn certificates(root: &str) -> impl core::ops::Deref<Target = PathBuf> {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(base).unwrap();
+    let path = base.join(format!("trust-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let directory = core::mem::DropGuard::new(path, |path| std::fs::remove_dir_all(path).unwrap());
+    std::fs::write(directory.join(root), ROOT).unwrap();
+    std::fs::write(directory.join("test.pem"), TEST_CA).unwrap();
+    directory
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -205,7 +208,8 @@ fn explicit_roots_replace_the_anchors_of_the_system() {
 
 #[test]
 fn ssl_cert_file_replaces_the_anchors_of_the_system_with_no_fallback() {
-    let path = file("root.pem", ROOT);
+    let directory = certificates("root.pem");
+    let path = directory.join("root.pem");
     environment(Some(&path), None);
     let anchors = Anchors::system().unwrap();
     let source = Source::Environment {
@@ -216,7 +220,7 @@ fn ssl_cert_file_replaces_the_anchors_of_the_system_with_no_fallback() {
     assert_eq!(replay(Trust::System(&anchors)), Ok(Some(source)));
 
     // The bundle of the distribution holds the recorded root, but a chain to it now refuses.
-    environment(Some(&file("test.pem", TEST_CA)), None);
+    environment(Some(&directory.join("test.pem")), None);
     let anchors = Anchors::system().unwrap();
     assert_eq!(
         replay(Trust::System(&anchors)),
@@ -226,10 +230,8 @@ fn ssl_cert_file_replaces_the_anchors_of_the_system_with_no_fallback() {
 
 #[test]
 fn ssl_cert_dir_gives_the_files_with_hashed_names() {
-    // The name that `openssl x509 -hash` gives the root.
-    let directory = file("062cdee6.0", ROOT).parent().unwrap().to_path_buf();
-    // A root in a file that OpenSSL does not look up.
-    file("test.pem", TEST_CA);
+    // OpenSSL finds the root by its hash and skips test.pem.
+    let directory = certificates("062cdee6.0");
     environment(None, Some(&directory));
     let anchors = Anchors::system().unwrap();
     assert_eq!(anchors.count(), 1);
@@ -237,7 +239,7 @@ fn ssl_cert_dir_gives_the_files_with_hashed_names() {
         replay(Trust::System(&anchors)),
         Ok(Some(Source::Environment {
             file: None,
-            directories: vec![directory]
+            directories: vec![directory.to_path_buf()]
         }))
     );
 }
