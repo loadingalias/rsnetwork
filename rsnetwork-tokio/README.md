@@ -1,13 +1,9 @@
 # rsnetwork-tokio
 
-**DO NOT USE IN PRODUCTION.**
+**Do not use in production.** The API can change during development.
 
-rsnetwork-tokio is the Tokio binding of rsnetwork. It runs the HTTP clients and servers, QUIC and HTTP/3, and the
-TLS streams of rsnetwork on the Tokio runtime of the application. `client::Client` is one request call over HTTP/1.1,
-HTTP/2, and HTTP/3.
+Run [rsnetwork](https://github.com/loadingalias/rsnetwork) on your Tokio runtime.
+Use `client::Client` to send requests over HTTP/1.1, HTTP/2, and HTTP/3.
+The binding also provides HTTP servers, QUIC, and TLS streams.
 
-rsnetwork-tokio is in development. Each release can change the API.
-
-rsnetwork-tokio is a crate of [rsnetwork](https://github.com/loadingalias/rsnetwork).
-
-License: Apache-2.0.
+[Use Tokio](https://github.com/loadingalias/rsnetwork/blob/main/docs/content/tokio.md) · [Apache-2.0 license](https://github.com/loadingalias/rsnetwork/blob/main/LICENSE)

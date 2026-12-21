@@ -185,12 +185,10 @@ awaits what the core call says to wait for:
 - `export(label, context, &mut output)` derives keying material from the regular exporter of the
   TLS connection: see [bind a proof to a TLS connection](exporter.md).
 - `tls::Stream::handshake` waits until the handshake completed, and gives what it negotiated.
-- `tls::Stream::finish` ends only the bytes of your end: the peer reads a clean end, and the stream
-  still reads, for example the reply to a request. It waits until the transport took each byte
-  before the `close_notify`.
-- `close` ends the connection, and waits until the transport accepted each output. Over TLS, the
-  end sends `close_notify`. Then it closes the socket. A call of an exchange after the close gives
-  what a call after the release gives.
+- `tls::Stream::finish` sends `close_notify` after the data. You can still read the reply.
+- Await `close` before you stop the runtime. It waits for the transport to accept all output,
+  including `close_notify` over TLS, then closes the socket. Check the
+  [TLS end](tls-stream.md#the-end-of-a-stream) when you read the reply.
 - A call does at most 32 turns in one poll. Each turn that does not wait takes from the
   cooperative budget of the task. Thus a busy connection lets the other tasks of its thread run.
 
@@ -299,8 +297,8 @@ finish each exchange first.
 
 ## Cancellation and drop
 
-A future that you drop changes nothing: the connection keeps its state, and the next call goes on
-from it. To bound a wait, give the exchange a deadline, or drop the future of the call.
+To bound a wait, give the exchange a deadline. If you drop a future that borrows the connection,
+the next call starts from the current state. The drop does not undo a write.
 
 A client, a server connection, or a TLS stream that drops before its close resets the connection,
 so the peer cannot read the cut as the end of the data. Its output that did not go is lost. A

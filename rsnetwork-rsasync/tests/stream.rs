@@ -1,7 +1,7 @@
 //! TLS on the rsasync binding (N105 through N109): a stream carries bytes in each direction and
 //! ends complete after the `close_notify` of the peer, and an engine opens each received buffer in
 //! place, in each mode. Both ends of a connection derive the same exporter material (N501). On the
-//! local workers, a runtime that ends before `close_notify` went gives the peer a cut.
+//! local workers, the peer detects a cut if the runtime stops before it sends `close_notify`.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -62,7 +62,7 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
     use std::sync::mpsc;
     use std::thread;
 
-    use rsasync::runtime::Runtime;
+    use rsasync::driver::TcpOptions;
 
     /// The output of `future`, or `None` when it waits for half a second.
     async fn quiet<F: Future>(future: F) -> Option<F::Output> {
@@ -80,34 +80,29 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
         .await
     }
 
-    const RECORDS: usize = 32;
-    // The peer, on a runtime of its own, reads nothing until the runtime of the writer ended.
+    const PAYLOAD: usize = 32 * RECORD;
+    // A paused reader can still receive the full payload in the TCP buffers. Limit both sockets.
+    const BUFFER: u32 = 16 * 1024;
     let (addresses, address) = mpsc::channel();
     let (ended, ends) = mpsc::channel::<()>();
     let peer = thread::spawn(move || {
-        let mut outcome = None;
         support::local::run(|| async {
-            let (mut listener, local) = support::local::listener().await;
+            let (mut listener, local) = support::local::listener_with(TcpOptions {
+                receive_buffer: Some(BUFFER),
+                ..TcpOptions::default()
+            })
+            .await;
             addresses.send(local).unwrap();
             let tcp = support::local::accept(&mut listener).await;
             let core =
                 tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &support::budget()).unwrap();
             let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
             stream.handshake().await.unwrap();
-            support::within(async {
-                while ends.try_recv().is_err() {
-                    rsasync::task::timer(Clock.deadline(core::time::Duration::from_millis(5)))
-                        .unwrap()
-                        .await
-                        .unwrap();
-                }
-            })
-            .await;
+            // Pause this peer's own thread until the writer stops its runtime.
+            ends.recv_timeout(PATIENCE).unwrap();
             let mut bytes = 0;
-            // macOS can lose the reset of the writer when it follows bytes that the peer did not
-            // acknowledge yet: the peer answers it with a challenge ACK (RFC 5961), and the closed
-            // port answers that with no second reset (N132). A write of the peer after a quiet
-            // time draws a reset from the closed port. A writer that did not close draws none.
+            // macOS can discard a reset after data that the peer did not acknowledge (N132).
+            // A write after a quiet period gets a second reset from the closed port.
             let end = support::within(async {
                 loop {
                     match quiet(stream.next()).await {
@@ -122,40 +117,32 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
                 }
             })
             .await;
-            outcome = Some((bytes, end, stream.closure()));
-        });
-        outcome.unwrap()
+            (bytes, end, stream.closure())
+        })
     });
     let address = address.recv_timeout(PATIENCE).unwrap();
-    let runtime = Runtime::builder()
-        .receive_buffers(Some(support::receive_buffers()))
-        .build()
-        .unwrap();
-    runtime
-        .block_on(async {
-            let config = support::client_config();
-            let core =
-                tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
-            let tcp = support::local::connect(address).await;
-            let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
-            stream.handshake().await.unwrap();
-            for _ in 0..RECORDS {
-                stream.write(&Lease::from(vec![7; RECORD])).await.unwrap();
-            }
-            // The close waits behind the records that the peer did not read, and the end of the
-            // `block_on` drops it with its stream.
-            support::local::spawn(stream.close());
-        })
-        .unwrap_or_else(|_| panic!("the root of the writer ended"));
-    drop(runtime.shutdown());
+    support::local::run(|| async {
+        let config = support::client_config();
+        let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
+        let options = TcpOptions {
+            send_buffer: Some(BUFFER),
+            ..TcpOptions::default()
+        };
+        let tcp = support::local::connect_with(address, options).await;
+        let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
+        stream.handshake().await.unwrap();
+        support::within(stream.write(&Lease::from(vec![7; PAYLOAD])))
+            .await
+            .unwrap();
+        assert!(stream.sent() < stream.written(), "the socket took the full payload");
+        let mut close = Box::pin(stream.close());
+        assert!(support::once(close.as_mut()).await.is_none(), "the close did not wait");
+        support::local::spawn(close);
+    });
     ended.send(()).unwrap();
     let (bytes, end, closure) = peer.join().unwrap();
-    assert!(bytes < RECORDS * RECORD, "each byte went before the end of the runtime");
-    assert!(
-        !matches!(end, Outcome::Complete(_)),
-        "the peer read a clean end: {end:?}"
-    );
-    assert_ne!(closure, Some(Closure::Notified), "the peer read `close_notify`");
+    assert!(bytes < PAYLOAD, "the peer read {bytes} bytes, {end:?}, {closure:?}");
+    std::assert_matches!((end, closure), (Outcome::Reset(None), Some(Closure::Reset)));
 }
 
 /// The material of `export`, a derivation into 32 bytes.

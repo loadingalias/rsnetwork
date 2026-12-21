@@ -106,24 +106,23 @@ cancel, and a clean close.
 
 ## The end of a stream
 
+Read the outcome even if you received all the expected bytes. Only `close_notify` confirms a clean TLS end.
+
 | Outcome | Cause |
 | --- | --- |
-| `Outcome::Complete(None)` | The peer sent `close_notify`: its data ended there, and no byte is lost |
-| `Outcome::Truncated` | The transport ended with no `close_notify`. Bytes of the peer can be lost |
-| `Outcome::Reset(None)` | The transport failed, after `reset`, also inside a record: the bytes of that record do not count |
+| `Outcome::Complete(None)` | The peer sent `close_notify` |
+| `Outcome::Truncated` | The transport ended between records without `close_notify` |
+| `Outcome::Reset(None)` | The transport failed. The stream discards an incomplete record |
 | `Outcome::Cancelled` | Your code closed the stream first |
 
-A TCP end of the peer is never a clean close by itself: it is `Truncated` until a `close_notify`
-proves the end. An end inside a record is no outcome: the read refuses with `Kind::Partial`,
+If TCP input ends inside a record, the read returns `Kind::Partial` with
 `the transport ended inside a TLS record`.
 
 ## Write progress
 
-`written()` counts the bytes that `write` took. `sent()` counts the bytes whose TLS records the
-transport accepted. A record counts when each of its bytes went, so `sent()` is exact to whole
-records of at most 16 KiB. When the transport fails, `sent()` keeps the bytes that went, and the
-bytes after them did not go. "Accepted" is the event of the transport, for example a socket that
-took the bytes, not a proof that the peer read them.
+`written()` counts the plaintext bytes that `write` accepted. `sent()` counts the plaintext in
+complete records that the transport accepted. Each record holds at most 16 KiB.
+Neither count tells you how much the peer read.
 
 The stream seals at most one written region for each entry of its queue before the transport
 accepts its records. Then `write` refuses with `Kind::Overload` until output goes.

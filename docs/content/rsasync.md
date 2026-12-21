@@ -370,33 +370,23 @@ The next write waits for room. The client driver or server connection task sends
 
 For a TLS stream or an HTTP/1.1 connection, the following rules apply.
 
-- A write returns when the send queue took its bytes. It waits only while the queue has no room
-  for them, and the next byte that the kernel takes gives that room.
-- Over TLS, a write returns when the send queue took each record of its bytes. The core seals
-  records only into the free places of the output queue of the connection, so a write of more
-  bytes waits while the kernel takes the records before it.
-- A TLS write before the handshake completed drives the handshake, and returns after it. A
-  `client::Http1` that sends its request before the handshake meets the deadline of the request in
-  `send`, also when the server never answers.
-- The connection learns the exact prefix that the kernel took, with no system call. Over TLS, it
-  counts the plaintext of complete records only.
-- A write after the transport failed refuses with `Kind::Partial`. A TLS close that meets a reset
-  gives `Kind::Partial` too: the peer did not take each byte and `close_notify`.
+- A write waits for space in the send queue. It returns when the queue accepts all the bytes or TLS records.
+- A TLS write during the handshake drives it to completion. The request deadline also applies to the handshake in `client::Http1::send`.
+- The connection tracks the bytes that the kernel accepts without a system call. Over TLS, it counts only
+  [complete records](tls-stream.md#write-progress). The peer can still have unread data.
+- A write after a transport failure returns `Kind::Partial`. A TLS close can also return `Kind::Partial`
+  if a reset interrupts the send.
 
 ## Close
 
-`tls::Stream::finish()` ends only the bytes of your end: it sends `close_notify`, the peer reads a
-clean end, and the stream still reads, for example the reply to a request. It waits until the
-kernel took each byte before the `close_notify`. The test
-`a_client_that_ended_its_bytes_reads_the_reply_that_the_server_derives_after_that_end` of
-`rsnetwork-rsasync/tests/stream.rs` runs it in both modes.
+Call `stream.finish().await` to end your TLS output and keep reading the reply.
+Call `stream.close().await` before you stop the runtime. It waits for the kernel to accept all
+output, including `close_notify`, then closes the socket.
 
-A clean close sends `close_notify` over TLS, waits until the kernel took each byte, `close_notify`
-too, and then shuts down the write side, so the peer reads each byte and a clean end. A connection
-that drops before its release, or whose runtime ends before its close, resets: the peer cannot read
-the cut as the end of the data. Over TLS, the peer reads no `close_notify`. On macOS, the kernel
-of the peer can drop a reset that follows bytes that it did not acknowledge yet. The peer then
-reads no end until it writes, or until its own deadline expires.
+If the runtime stops with output pending, the connection resets. The peer can receive all
+the expected bytes without a [clean TLS end](tls-stream.md#the-end-of-a-stream).
+On macOS, the kernel can discard a reset after data that the peer did not acknowledge.
+The peer can then wait until it writes or its deadline expires.
 
 ## Blocking jobs
 
