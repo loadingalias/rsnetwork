@@ -2,7 +2,8 @@
 //!
 //! Tokio keeps the readiness of each socket that it registered, and clears it only when a read or
 //! a write through Tokio finds no byte. So each read and write goes through Tokio, and the next
-//! wait sleeps until the socket is ready again.
+//! wait sleeps until the socket is ready again. On Linux and macOS, a read that leaves room in its
+//! region also clears the readiness, so one event of the socket costs one receive call.
 
 use core::mem::MaybeUninit;
 use core::net::SocketAddr;
@@ -26,7 +27,21 @@ impl Socket for Stream {
     }
 
     fn read<'a>(&mut self, spare: &'a mut [MaybeUninit<u8>]) -> io::Result<&'a mut [u8]> {
-        self.0.try_io(Interest::READABLE, || receive(&self.0, spare))
+        // A receive that leaves room in `spare` took each byte of the socket. On epoll and kqueue,
+        // the next byte gives a new event, as Tokio assumes for its own reads. Tokio clears the
+        // readiness only for `WouldBlock`, so such a receive gives it to Tokio, and the next read
+        // makes no system call.
+        let room = spare.len();
+        let mut drained = None;
+        let tried = self.0.try_io(Interest::READABLE, || {
+            let received = receive(&self.0, spare)?;
+            if cfg!(any(target_os = "linux", target_os = "macos")) && !received.is_empty() && received.len() < room {
+                drained = Some(received);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(received)
+        });
+        drained.map_or(tried, Ok)
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

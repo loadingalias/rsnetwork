@@ -393,13 +393,14 @@ pub(crate) type Armed = Option<(u64, Timer)>;
 pub(crate) fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: &mut Armed) -> Result<bool, Error> {
     let at = deadline.instant().as_nanos();
     // A timer after the range of the timers of the worker fires early, so each fire looks at the
-    // clock, and arms again.
+    // clock, and arms again. A timer that fires before `deadline` stays: the deadline of a busy
+    // connection moves later at each wait, and only the fire arms the timer again.
     loop {
         if Clock.now().as_nanos() >= at {
             return Ok(true);
         }
         let armed = match timer {
-            Some((armed, timer)) if *armed == at => timer,
+            Some((armed, timer)) if *armed <= at => timer,
             _ => &mut timer.insert((at, arm(deadline)?)).1,
         };
         if Pin::new(armed).poll(cx).is_pending() {
