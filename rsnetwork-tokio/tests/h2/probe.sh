@@ -38,7 +38,11 @@
 # fixed rate `PROBE_RATE_<server>` (for example `PROBE_RATE_tokio=154680`), with no saturation
 # search. It runs one window, the counted window, and a profile of 20 s with no call graph, whose
 # lines `SELF` give the share of the samples of each library and symbol of the server process, also
-# for hyper. `cost.py` beside this script sums them into the components of a cost record. A target with one node runs the server and the generator on that node:
+# for hyper. `cost.py` beside this script sums them into the components of a cost record. The lines
+# `DETAIL` give the same profile with the sample count of each symbol and no lower limit. With
+# `PROBE_BASE=<revision>`, node 1 also builds that revision from a Git archive in a directory and a
+# target directory of its own, and the servers `base_tokio` and `base_rsasync` of `PROBE_SERVERS`
+# run it at the rate of their binding. A target with one node runs the server and the generator on that node:
 # `PROBE_CPUS` (default `0,1`) gives the CPUs of the server, and its rsasync workers, and
 # `PROBE_GENERATOR_CPUS` the CPUs of Nighthawk. `PROBE_CONNECTIONS` (default 15) gives the
 # connections of the cost windows.
@@ -96,6 +100,11 @@ for group in X25519 X25519MLKEM768; do
 done
 on "$server" "command -v perf > /dev/null || (sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-tools-\$(uname -r) linux-tools-common > /dev/null); perf --version"
 on "$server" 'cd ~/rsnetwork && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
+if [ -n "${PROBE_BASE:-}" ]; then
+	echo "base: $(git rev-parse "$PROBE_BASE")"
+	git archive "$PROBE_BASE" | on "$server" 'rm -rf ~/rsnetwork-base && mkdir ~/rsnetwork-base && tar -x -C ~/rsnetwork-base'
+	on "$server" 'cd ~/rsnetwork-base && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
+fi
 on "$server" 'cd ~/rsnetwork/benches/rivals/hyper && cargo build --quiet --release --locked'
 ticks="$(on "$server" 'getconf CLK_TCK')"
 # Each event of the counted window must exist on the server host.
@@ -124,7 +133,7 @@ a, b = ([int(x) for x in line.split()[1:]] for line in (g0, g1))
 total = sum(y - x for x, y in zip(a, b))
 generator = (total - (b[3] - a[3]) - (b[4] - a[4])) / total
 verdict = "ok" if achieved >= 0.99 * int(rate) and failed == 0 and code == "0" else "short"
-print("WINDOW connections=%s group=%s handshake=%s offered=%s achieved=%.0f p50=%.3fms p99=%.3fms p999=%.3fms overflow=%d blocked=%d failed=%d server_cpus=%.2f generator_busy=%.0f%% %s" % (connections, group, curves, rate, achieved, at(0.5), at(0.99), at(0.999), overflow, blocked, failed, server, generator * 100, verdict))
+print("WINDOW connections=%s group=%s handshake=%s offered=%s achieved=%.0f p50=%.3fms p99=%.3fms p999=%.3fms overflow=%d blocked=%d failed=%d server_cpus=%.3f generator_busy=%.0f%% %s" % (connections, group, curves, rate, achieved, at(0.5), at(0.99), at(0.999), overflow, blocked, failed, server, generator * 100, verdict))
 if failed:
     print("COUNTERS " + " ".join("%s=%d" % item for item in sorted(counters.items())))
 if counts:
@@ -184,20 +193,24 @@ window() {
 }
 
 for name in $servers; do
-	case "$name" in
+	# A base server runs the build of `PROBE_BASE`, at the rate of its binding.
+	binding="${name#base_}"
+	root=rsnetwork
+	[ "$binding" = "$name" ] || root=rsnetwork-base
+	case "$binding" in
 	tokio) command='./target/release/examples/h2_interop server' ;;
 	rsasync) command="env ALPN=h2 WORKERS=$workers ./target/release/examples/h1_interop_rsasync server local" ;;
 	hyper) command='./benches/rivals/hyper/target/release/rsnetwork-rival-hyper' ;;
 	*) echo "unknown server $name" >&2; exit 1 ;;
 	esac
 	echo "== server $name"
-	pid="$(on "$server" "cd ~/rsnetwork && (setsid nohup taskset -c $cpus $command 0.0.0.0:$port tests/tls > /tmp/probe-$name.log 2>&1 & echo \$!)")"
+	pid="$(on "$server" "cd ~/$root && (setsid nohup taskset -c $cpus $command 0.0.0.0:$port tests/tls > /tmp/probe-$name.log 2>&1 & echo \$!)")"
 	sleep 2
 	on "$server" "cat /tmp/probe-$name.log; grep Cpus_allowed_list /proc/$pid/status; ls /proc/$pid/task | wc -l"
 
 	if [ -n "$cost" ]; then
-		rate="$(eval echo "\${PROBE_RATE_$name:-}")"
-		[ -n "$rate" ] || { echo "PROBE_COST needs PROBE_RATE_$name" >&2; exit 1; }
+		rate="$(eval echo "\${PROBE_RATE_$binding:-}")"
+		[ -n "$rate" ] || { echo "PROBE_COST needs PROBE_RATE_$binding" >&2; exit 1; }
 		echo "== $name cost at $rate"
 		window "$rate" X25519 "$connections_cost"
 		window "$rate" X25519 "$connections_cost" counted
@@ -205,6 +218,7 @@ for name in $servers; do
 		load_pid=$!
 		sleep 8
 		on "$server" "cd /tmp && sudo perf record -q -F 999 -p $pid -o /tmp/self.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/self.perf --stdio --no-children --sort dso,symbol --percent-limit 0.1 2> /dev/null | grep -E '^ +[0-9]' | cut -c1-220 | sed 's/^/SELF /'"
+		on "$server" "sudo perf report -q -i /tmp/self.perf --stdio --no-children --sort dso,symbol -n 2> /dev/null | grep -E '^ +[0-9]' | sed -E 's/ +(- +- *)?\$//; s/^/DETAIL /'"
 		wait "$load_pid"
 		on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
 		continue

@@ -12,6 +12,8 @@ use std::io;
 use std::panic;
 use std::sync::Arc;
 
+use rsnetwork::bind::server::{First, Polled};
+use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Error;
 use rsnetwork::message::Version;
 use rsnetwork::server::{AltSvc, Http as Core};
@@ -87,6 +89,9 @@ trait Serves: Send + 'static {
     /// The next request, or `None` when the connection takes no more requests.
     fn next(&mut self) -> impl Future<Output = Result<Option<Exchange>, Error>> + Send;
 
+    /// The budget that pays for the first polls of the handlers.
+    fn budget(&self) -> Budget;
+
     /// Starts the shutdown with `deadline`. A connection that ended refuses it.
     fn shutdown(&self, deadline: Deadline);
 
@@ -100,6 +105,10 @@ trait Serves: Send + 'static {
 impl Serves for Http {
     async fn next(&mut self) -> Result<Option<Exchange>, Error> {
         Ok(self.request().await?.map(any))
+    }
+
+    fn budget(&self) -> Budget {
+        Self::budget(self).clone()
     }
 
     fn shutdown(&self, deadline: Deadline) {
@@ -136,8 +145,10 @@ pub struct Report {
 /// the runtime of the caller, and runs the handler once for each request.
 ///
 /// On HTTP/1.1, the handler runs in the task of its connection, one request at a time. On
-/// HTTP/2, each request gets a handler task of its own, at most `SETTINGS_MAX_CONCURRENT_STREAMS`
-/// for each connection, because a stream keeps its place until its exchange drops.
+/// HTTP/2, the connection polls each handler one time in its own task: a handler that completes
+/// there costs no task, and a handler that waits gets a task of its own. A connection runs at
+/// most `SETTINGS_MAX_CONCURRENT_STREAMS` handlers, because a stream keeps its place until its
+/// exchange drops.
 ///
 /// The server owns each task that it spawns: its accept task, one task for each connection, at
 /// most `connections_max` at a time, and the handler tasks of each connection.
@@ -259,7 +270,7 @@ impl Server {
     }
 
     /// Serves HTTP/3 on `endpoint`, an endpoint that [`Endpoint::http3_server`] made, with
-    /// `handler`, under the rules of [`serve`](Self::serve): each request in a task of its own.
+    /// `handler`, under the rules of [`serve`](Self::serve) for the handlers of HTTP/2.
     /// Then each later HTTP/1.1 and HTTP/2 response of the server advertises the endpoint in its
     /// `alt-svc` field, with `max_age`, until the endpoint ends. The close of the server drains the
     /// connections of the endpoint too, and closes it.
@@ -457,7 +468,8 @@ async fn expiry(mut signal: watch::Receiver<Option<Deadline>>) {
 }
 
 /// Serves `connection`: it runs `handler` for each request, and then drives the rest of the
-/// connection. Each HTTP/2 handler is a task of `handlers`. The close of the server,
+/// connection. The first poll of each HTTP/2 and HTTP/3 handler runs here, and a handler that
+/// waits is a task of `handlers`. The close of the server,
 /// which `signal` gives, starts its shutdown. Gives whether the connection and each handler ended
 /// with no error.
 async fn serve<C, H, F>(
@@ -472,6 +484,7 @@ where
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
     let (mut failed, mut closing) = (false, false);
+    let mut first = First::new(&connection.budget());
     // The server keeps the sender of `advert` until its tasks end. A server that dropped stops
     // the advertisement.
     let mut advertising = true;
@@ -498,7 +511,12 @@ where
                     }
                     return Poll::Ready(Next::Advert(changed.flatten()));
                 }
-                request.as_mut().poll(cx).map(Next::Request)
+                let request = request.as_mut().poll(cx);
+                // A connection that waits holds no place for a handler.
+                if request.is_pending() {
+                    first.rest();
+                }
+                request.map(Next::Request)
             })
             .await
         };
@@ -511,7 +529,14 @@ where
             Next::Request(Ok(Some(exchange)))
                 if !matches!(exchange.head().version(), Version::Http10 | Version::Http11) =>
             {
-                handlers.spawn(handler(exchange));
+                // A handler that completes in its first poll needs no task.
+                match first.poll(handler(exchange)).await {
+                    Polled::Done(handled) => failed |= handled.is_err(),
+                    Polled::Panicked => failed = true,
+                    Polled::Waiting(waiting) => drop(handlers.spawn(waiting)),
+                    // With no place, the handler starts in its task.
+                    Polled::Refused(handler) => drop(handlers.spawn(handler)),
+                }
             }
             Next::Request(Ok(Some(exchange))) => {
                 // An HTTP/1.1 handler runs in this task, and the close of the server reaches it.
@@ -570,6 +595,10 @@ fn shutdown(connection: &impl Serves, deadline: Option<Deadline>) {
 impl Serves for crate::quic::Http3 {
     async fn next(&mut self) -> Result<Option<Exchange>, Error> {
         Ok(self.request().await?.map(Exchange::Quic))
+    }
+
+    fn budget(&self) -> Budget {
+        Self::budget(self)
     }
 
     fn shutdown(&self, deadline: Deadline) {

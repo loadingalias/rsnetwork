@@ -29,7 +29,8 @@ use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topolog
 /// connection and its handlers can move between them.
 ///
 /// On HTTP/1.1, the connection task runs one handler at a time.
-/// On HTTP/2 and HTTP/3, each stream gets a handler task in the pool.
+/// On HTTP/2 and HTTP/3, the connection task polls each handler one time. A handler that waits
+/// gets a task in the pool.
 /// If no task slot is free, the connection task runs that handler before it takes another request.
 ///
 /// Use `serve` for TCP. Where QUIC is available, `serve_all` adds a UDP listener and its driver.

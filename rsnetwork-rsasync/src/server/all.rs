@@ -15,6 +15,7 @@ use rsasync::driver::UdpOptions;
 use rsasync::runtime::{GroupError, Handle};
 use rsasync::task::{CancelHandle, JoinHandle, spawn_local, spawn_movable, spawn_movable_spread};
 use rsnetwork::bind::quic::{Forwards, Workers, http3};
+use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::message::Version;
@@ -77,6 +78,10 @@ impl<U: Udp> Serves for Http3<U> {
 
     async fn next(&mut self) -> Result<Option<(Version, Self::Exchange)>, Error> {
         Ok(self.request().await?.map(|exchange| (Version::Http3, exchange)))
+    }
+
+    fn budget(&self) -> Budget {
+        Self::budget(self)
     }
 
     fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {

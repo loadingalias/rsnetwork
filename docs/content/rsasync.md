@@ -96,8 +96,8 @@ new connections at a higher load is not measured.
 - For each accepted stream, `make` gives a server of the core, made with `Clock.domain()`.
 - `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, on
   the worker of the connection. Each worker has its own copy of `make` and of `handler`. On
-  HTTP/1.1, the handler runs in the task of its connection, one request at a time. On HTTP/2, each
-  request gets a handler task of its own: see [HTTP/2](#http2-streams-in-tasks-of-their-own).
+  HTTP/1.1, the handler runs in the task of its connection, one request at a time. On HTTP/2, a
+  handler that waits gets a task of its own: see [HTTP/2](#http2-streams-in-tasks-of-their-own).
 - `server.close(deadline)` stops the accepts. Each connection drains with `deadline`, and then the
   close joins each task, also each handler task. At `deadline`, each connection that did not end
   drops with its HTTP/1.1 handler, so it resets, and the close cancels each HTTP/2 handler task
@@ -132,8 +132,8 @@ task.
   with `Kind::Overload`.
 - `make` runs in the accept task: it must be `Send`. `handler` must be `Clone + Send`, and its
   future must be `Send`. Each connection has its own copy of `handler`. The handler of each
-  HTTP/1.1 request runs in the task of its connection, and the handler of each HTTP/2 request in
-  a movable task of its own.
+  HTTP/1.1 request runs in the task of its connection. The handler of an HTTP/2 request starts
+  there, and goes to a movable task of its own at its first wait.
 - `server.close(deadline)`, a drop of the server, and a drop of the close future have the rules of
   the local server.
 
@@ -271,12 +271,16 @@ A movable stream uses the movable pool. If no slot is free, `Http2::new` returns
 that holds a `drive::Error` of `Kind::Overload`. Free a slot before you start another connection.
 Call `client.close().await` to join the driver. See the [HTTP/2 client](client.md#http2) for deadlines and cancellation.
 
-On a server, each HTTP/2 request gets a handler task of its own in the mode of its connection: a
-task of the worker of a local connection, or a movable task. So the requests of one connection run
-at the same time, and on the movable pool on several workers. A connection runs at most
-`SETTINGS_MAX_CONCURRENT_STREAMS` handlers, because a stream keeps its place until its exchange
-drops. When the runtime has no free task, the handler runs in the task of its connection, and the
-connection takes its next request after it.
+On a server, the connection polls the handler of each HTTP/2 request one time in its own task. A
+handler that completes in that poll, such as the handler of a small response, costs no task. A
+handler that waits gets a task of its own in the mode of its connection: a task of the worker of a
+local connection, or a movable task. So the requests of one connection that wait run at the same
+time, and on the movable pool on several workers. The part of a handler before its first wait runs
+in the task of its connection: a handler that computes for long yields first, and then the other
+streams of its connection go on. A connection runs at most `SETTINGS_MAX_CONCURRENT_STREAMS`
+handlers, because a stream keeps its place until its exchange drops. When the runtime has no free
+task, the handler runs in the task of its connection, and the connection takes its next request
+after it.
 
 The tests of `rsnetwork-rsasync/tests/http2.rs` run each of these rules in both modes. One case
 of `movable.rs` moves the task that drives a connection to another worker, and each stream

@@ -255,9 +255,12 @@ of that runtime.
   connection takes its receive regions from `pools`. A refusal of `make` drops that connection,
   and `Report::refused` counts it.
 - `handler` runs once for each request, with its `server::Exchange`. On HTTP/1.1, it runs in the
-  task of its connection, one request at a time. On HTTP/2, each request gets a handler task of its
-  own, at most `SETTINGS_MAX_CONCURRENT_STREAMS` for each connection, because a stream keeps its
-  place until its exchange drops.
+  task of its connection, one request at a time. On HTTP/2, the connection polls each handler one
+  time in its own task. A handler that completes in that poll costs no task, and a handler that
+  waits gets a task of its own. A connection runs at most `SETTINGS_MAX_CONCURRENT_STREAMS`
+  handlers, because a stream keeps its place until its exchange drops. The part of a handler
+  before its first wait runs in the task of its connection: a handler that computes for long
+  calls `tokio::task::yield_now().await` first, and then runs on any worker.
 - `server.serve_http3(endpoint, max_age, handler)` serves HTTP/3 on a QUIC endpoint with the same
   kind of handler, and then advertises the endpoint on each HTTP/1.1 and HTTP/2 response. The
   `server::Exchange` of a handler is an exchange of any of the three versions. Where QUIC is not

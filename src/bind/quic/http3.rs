@@ -393,6 +393,12 @@ impl<S: Socket> Server<S> {
         }))
     }
 
+    /// The budget of the endpoint, which pays for the first polls of the handlers of the
+    /// connection ([`First`](crate::bind::server::First)).
+    pub fn budget(&self) -> Budget {
+        S::with(&self.connection.shared, |state| state.budget.clone())
+    }
+
     /// Closes the connection with `deadline`, as [`server::Http3::shutdown`] does.
     pub fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
         self.connection

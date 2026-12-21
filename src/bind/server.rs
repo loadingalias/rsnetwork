@@ -3,17 +3,18 @@
 //! Tower service.
 
 use core::fmt;
-#[cfg(feature = "http")]
 use core::future::poll_fn;
-#[cfg(feature = "tower")]
+use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
-#[cfg(feature = "http")]
-use core::task::Poll;
 #[cfg(feature = "tower")]
-use core::task::{Context, ready};
+use core::task::ready;
+use core::task::{Context, Poll};
 use std::io;
+use std::panic::catch_unwind;
 #[cfg(feature = "http")]
 use std::sync::Arc;
+
+use rstypes::capacity::{Budget, Permit};
 
 #[cfg(feature = "tower")]
 use super::Wait;
@@ -43,6 +44,144 @@ const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
 #[cfg(feature = "http")]
 const REGIONS_PER_YIELD: u32 = 32;
 
+/// The first polls that a connection makes before it lets the other tasks of its thread run.
+const FIRST_POLLS_MAX: u32 = 32;
+
+/// The first poll of each handler of one connection, in the task of the connection.
+///
+/// A handler that completes in its first poll, such as the handler of a small response, costs no
+/// task: its calls queue its response, and the next turn of the connection sends it. A handler
+/// that waits keeps its pinned place as a [`Waiting`], for a task of its own. So the part of a
+/// handler before its first wait runs in the task of its connection. A handler that computes for
+/// long lets the other streams of its connection run when it yields first.
+///
+/// A place costs one allocation, which the budget pays for. The handlers of one poll of the
+/// connection use the same place, and [`rest`](Self::rest) frees it.
+pub struct First<F> {
+    budget: Budget,
+    /// The free place of the next handler.
+    place: Option<Place<F>>,
+    /// The first polls since the task let the other tasks run.
+    polls: u32,
+}
+
+/// The pinned place of one handler, with its charge.
+struct Place<F> {
+    handler: Pin<Box<Option<F>>>,
+    _charge: Permit,
+}
+
+/// What the first poll of a handler gave.
+pub enum Polled<F: Future> {
+    /// The handler completed with this output.
+    Done(F::Output),
+    /// The handler panicked. It dropped, as the task of a handler that panics drops it.
+    Panicked,
+    /// The handler waits: give it a task.
+    Waiting(Waiting<F>),
+    /// The budget or the allocator refused the place. The handler did not run.
+    Refused(F),
+}
+
+/// A handler that waits after its first poll, in its pinned place.
+pub struct Waiting<F>(Place<F>);
+
+impl<F: Future> Future for Waiting<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let handler = self.0.handler.as_mut().as_pin_mut();
+        handler.expect("a handler that waits is in its place").poll(cx)
+    }
+}
+
+impl<F> fmt::Debug for Waiting<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waiting").finish_non_exhaustive()
+    }
+}
+
+impl<F: Future> fmt::Debug for Polled<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Done(_) => "Done",
+            Self::Panicked => "Panicked",
+            Self::Waiting(_) => "Waiting",
+            Self::Refused(_) => "Refused",
+        })
+    }
+}
+
+impl<F> fmt::Debug for First<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("First").finish_non_exhaustive()
+    }
+}
+
+impl<F: Future> First<F> {
+    /// The first polls of the handlers of one connection. `budget` pays for each place.
+    pub fn new(budget: &Budget) -> Self {
+        Self {
+            budget: budget.clone(),
+            place: None,
+            polls: 0,
+        }
+    }
+
+    /// Polls `handler` one time in the task of the caller, and gives what the poll gave. After
+    /// each 32 polls, it lets the other tasks of the thread run first. A handler that panics is
+    /// contained here, as a task contains it.
+    pub async fn poll(&mut self, handler: F) -> Polled<F> {
+        let place = self.place.take().or_else(|| {
+            let charge = self.budget.reserve(size_of::<Option<F>>() as u64).ok()?;
+            let handler = Box::into_pin(Box::try_new(None).ok()?);
+            Some(Place {
+                handler,
+                _charge: charge,
+            })
+        });
+        let Some(mut place) = place else {
+            return Polled::Refused(handler);
+        };
+        place.handler.set(Some(handler));
+        if self.polls == FIRST_POLLS_MAX {
+            self.polls = 0;
+            let mut yielded = false;
+            poll_fn(|cx| {
+                if core::mem::replace(&mut yielded, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        self.polls += 1;
+        let polled = poll_fn(|cx| {
+            let handler = place.handler.as_mut().as_pin_mut();
+            let handler = handler.expect("the place holds the handler");
+            Poll::Ready(catch_unwind(AssertUnwindSafe(|| handler.poll(cx))))
+        })
+        .await;
+        if matches!(polled, Ok(Poll::Pending)) {
+            return Polled::Waiting(Waiting(place));
+        }
+        // The handler drops in its place, which the next handler takes.
+        place.handler.set(None);
+        self.place = Some(place);
+        match polled {
+            Ok(Poll::Ready(output)) => Polled::Done(output),
+            _ => Polled::Panicked,
+        }
+    }
+
+    /// Frees the place. Call it when the connection waits for its next request, so a connection
+    /// that waits holds no place.
+    pub fn rest(&mut self) {
+        self.place = None;
+    }
+}
+
 /// One server connection on the transport of a binding, for HTTP/1.1 and HTTP/2.
 ///
 /// It has the calls of [`server::Http`], with its rules. [`request`](Self::request) gives each
@@ -57,6 +196,8 @@ const REGIONS_PER_YIELD: u32 = 32;
 /// resets.
 pub struct Http<B: Share<Connection = server::Http>> {
     handle: Handle<B>,
+    /// The budget of the pools of the connection.
+    budget: Budget,
     /// The registration of [`request`](Self::request) after [`own_io`](Self::own_io): the owner of
     /// the I/O of the connection.
     owner: Option<Registration>,
@@ -81,9 +222,16 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// into. Refuses with the error of the stream, as [`Transport::new`](super::Transport::new) does.
     pub fn new(server: server::Http, stream: B::Stream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
+            budget: pools.budget().clone(),
             handle: Handle::new(server, stream, pools)?,
             owner: None,
         })
+    }
+
+    /// The budget of the pools of the connection, which pays for the [`First`] polls of its
+    /// handlers.
+    pub fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// Makes the calls of [`request`](Self::request) the owner of the I/O of the connection, for

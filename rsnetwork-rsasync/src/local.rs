@@ -74,7 +74,8 @@ pub enum Placement {
 /// one worker, and a handler can hold `!Send` state.
 ///
 /// On HTTP/1.1, the connection task runs one handler at a time.
-/// On HTTP/2 and HTTP/3, each stream gets a handler task on its worker.
+/// On HTTP/2 and HTTP/3, the connection task polls each handler one time. A handler that waits
+/// gets a task on its worker.
 /// If no task slot is free, the connection task runs that handler before it takes another request.
 ///
 /// Use `serve` for TCP. Where QUIC is available, `serve_all` adds a UDP listener and its driver.

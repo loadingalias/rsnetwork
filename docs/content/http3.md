@@ -154,7 +154,7 @@ fn add_http3(
 }
 ```
 
-Give the same handler to `Server::serve`. On HTTP/3, each request gets a handler task of its own,
+Give the same handler to `Server::serve`. On HTTP/3, a handler that waits gets a task of its own,
 as on HTTP/2. `server.close(deadline)` drains the connections of both transports, joins each task,
 and closes the endpoint. Its `Report` counts the connections of both.
 
