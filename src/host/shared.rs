@@ -86,7 +86,7 @@ pub struct Registration {
     /// The call took its place in the order of the places: a wake takes it out again.
     queued: bool,
     /// The calls of the owner of the I/O of the connection: see [`Shared::own`].
-    owner: bool,
+    pub(crate) owner: bool,
 }
 
 /// What one turn of the transport did for a call.
@@ -569,13 +569,26 @@ impl BodyStep {
 
 /// Only the connections of this crate give their changed streams.
 mod sealed {
-    pub trait Sealed {}
+    use crate::time::Instant;
+
+    pub trait Sealed {
+        fn wake_time(&self, _waits: super::Waits) -> Option<Instant> {
+            None
+        }
+    }
 
     impl Sealed for crate::client::Http2 {}
     #[cfg(feature = "tls")]
     impl Sealed for crate::client::Http {}
-    impl Sealed for crate::server::Http {}
+    impl Sealed for crate::server::Http {
+        fn wake_time(&self, waits: super::Waits) -> Option<Instant> {
+            self.h2_time()
+                .filter(|_| waits != super::Waits::Connection || self.ready())
+        }
+    }
 }
+
+pub(crate) use sealed::Sealed;
 
 impl Streams for crate::client::Http2 {
     fn changed(&mut self, each: impl FnMut(Stream)) {
@@ -607,7 +620,7 @@ impl Streams for crate::server::Http {
     }
 
     fn ended(&self) -> bool {
-        ended(crate::host::Io::wait(self))
+        Self::ended(self)
     }
 }
 

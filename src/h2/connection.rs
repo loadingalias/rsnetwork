@@ -563,36 +563,67 @@ impl Connection {
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<Event>, Turn) {
+        self.drive_with(inbound, outbound, now, Some)
+    }
+
+    /// A public drive returns the first event. The server puts events in the exchanges until
+    /// the reader must wait or the turn reaches a limit. All events share one work count.
+    pub(crate) fn drive_with<T>(
+        &mut self,
+        inbound: &mut Inbound,
+        outbound: &mut Outbound,
+        now: Option<Instant>,
+        mut take: impl FnMut(Event) -> Option<T>,
+    ) -> (Option<T>, Turn) {
         self.expire(now);
-        let (mut event, mut progress) = (None, Progress::Blocked(Blocked::Output));
-        if self.flush(outbound) && self.end.is_none() {
-            if self.streams.drained() {
-                self.finish();
-            } else {
-                match self.step(inbound, outbound) {
-                    Ok(Next::Event(next)) => (event, progress) = (Some(next), Progress::Pending),
-                    Ok(Next::Wait(blocked)) => progress = Progress::Blocked(blocked),
-                    Ok(Next::Limit) => progress = Progress::Pending,
-                    Err(fault) => self.fail(fault),
+        let mut event = None;
+        let mut work = Work::default();
+        let mut delivered = false;
+        let mut progress = loop {
+            if self.end.is_some() {
+                break Progress::Pending;
+            }
+            if !self.streams.active() && self.streams.draining() {
+                if self.flush(outbound) {
+                    self.finish();
                 }
-                // The scheduler sends after the reader, so the answers of the reader go first.
-                // No frame follows the GOAWAY of a connection error.
-                if self.end.is_none() {
-                    match self.send(outbound) {
-                        Ok(true) if matches!(progress, Progress::Blocked(_)) => {
-                            progress = Progress::Blocked(Blocked::Output);
-                        }
-                        Ok(_) => {}
-                        Err(fault) => self.fail(fault),
+                break Progress::Blocked(Blocked::Output);
+            }
+            match self.step(inbound, outbound, &mut work) {
+                Ok(Next::Event(next)) => {
+                    event = take(next);
+                    if event.is_some() || work.reached(&self.turn) {
+                        break Progress::Pending;
                     }
+                    delivered = true;
                 }
-                if event.is_none()
-                    && self.end.is_none()
-                    && let Some(stream) = self.streams.take_sent()
-                {
-                    (event, progress) = (Some(Event::Sent { stream }), Progress::Pending);
+                Ok(Next::Wait(blocked)) => break Progress::Blocked(blocked),
+                Ok(Next::Limit) => break Progress::Pending,
+                Err(fault) => {
+                    self.fail(fault);
+                    break Progress::Pending;
                 }
             }
+        };
+        // The reader's answers go first. No frame follows the GOAWAY of a connection error.
+        if self.end.is_none() && self.owed.is_none() {
+            match self.send(outbound) {
+                Ok(true) if matches!(progress, Progress::Blocked(_)) => progress = Progress::Blocked(Blocked::Output),
+                Ok(_) => {}
+                Err(fault) => self.fail(fault),
+            }
+            while event.is_none()
+                && let Some(stream) = self.take_sent()
+            {
+                event = take(Event::Sent { stream });
+                delivered = true;
+            }
+        }
+        // The server can free a slot or close the last stream of a drain when it handles this batch.
+        if event.is_some()
+            || (delivered && (progress == Progress::Blocked(Blocked::Streams) || self.streams.draining()))
+        {
+            progress = Progress::Pending;
         }
         if event.is_none()
             && let Some(end) = self.end
@@ -897,12 +928,12 @@ impl Connection {
     /// share of [`DATA_SHARE`]. Each frame takes two entries: a 9-byte header and the prefix of its
     /// chunk from the pool, and a view of the chunk. Gives whether a frame waits for room.
     fn send(&mut self, outbound: &mut Outbound) -> Result<bool, Fault> {
-        while outbound.free() >= 2 + outbound.limit() / DATA_SHARE {
+        while self.streams.ready() && outbound.free() >= 2 + outbound.limit() / DATA_SHARE {
             if !self.mark_room() {
-                return Ok(self.streams.ready());
+                return Ok(true);
             }
             let Ok(slot) = self.pool.acquire() else {
-                return Ok(self.streams.ready());
+                return Ok(true);
             };
             let Some((stream, prefix, part, end_stream)) = self.streams.next_frame() else {
                 return Ok(false);
@@ -1224,8 +1255,7 @@ impl Connection {
     }
 
     /// Reads frames from `inbound` until an event, a wait, or a limit of the turn.
-    fn step(&mut self, inbound: &mut Inbound, outbound: &mut Outbound) -> Result<Next, Fault> {
-        let mut work = Work::default();
+    fn step(&mut self, inbound: &mut Inbound, outbound: &mut Outbound, work: &mut Work) -> Result<Next, Fault> {
         loop {
             if !self.flush(outbound) {
                 return Ok(Next::Wait(Blocked::Output));
@@ -1240,14 +1270,14 @@ impl Connection {
                     if bytes[..take] != PREFACE[matched..matched + take] {
                         return Err(Fault::peer(ErrorCode::PROTOCOL_ERROR, "the client preface is wrong"));
                     }
-                    consume(inbound, take, &mut work)?;
+                    consume(inbound, take, work)?;
                     self.read = match matched + take {
                         24 => Read::Head,
                         matched => Read::Preface(matched),
                     };
                 }
                 Read::Head => {
-                    if !self.gather(HEAD, inbound, &mut work)? {
+                    if !self.gather(HEAD, inbound, work)? {
                         let boundary = self.carry.len == 0 && self.block.is_none();
                         return Ok(self.wait(inbound, boundary));
                     }
@@ -1262,7 +1292,7 @@ impl Connection {
                     self.read = Read::Fixed(head, fixed);
                 }
                 Read::Fixed(head, len) => {
-                    if !self.gather(len, inbound, &mut work)? {
+                    if !self.gather(len, inbound, work)? {
                         return Ok(self.wait(inbound, false));
                     }
                     let fixed = Fixed::parse(&head, &self.carry.bytes[..len]);
@@ -1293,11 +1323,11 @@ impl Connection {
                     };
                     let len = (left as usize).min(front.region.initialized());
                     let data = front.region.view(..len).ok_or(internal())?;
-                    consume(inbound, len, &mut work)?;
+                    consume(inbound, len, work)?;
                     let left = left - narrow(len);
                     // The padding after the last bytes of the data can be in the same region.
                     let mut padding = if left == 0 { u32::from(fixed.padding()) } else { 0 };
-                    let complete = left == 0 && skip(inbound, &mut padding, &mut work)?;
+                    let complete = left == 0 && skip(inbound, &mut padding, work)?;
                     self.read = match (left, complete) {
                         (0, true) => Read::Head,
                         (0, false) => Read::Padding(head, fixed, padding),
@@ -1320,7 +1350,7 @@ impl Connection {
                         self.read = Read::Head;
                         let bytes = inbound.front().map_or(&[][..], |front| front.region.bytes());
                         let decoded = self.decode(stream, end_stream, &bytes[..left as usize]);
-                        consume(inbound, rest, &mut work)?;
+                        consume(inbound, rest, work)?;
                         return self.decoded(stream, end_stream, decoded);
                     }
                     if left == 0 {
@@ -1350,7 +1380,7 @@ impl Connection {
                     let join = assembly.join.as_mut().ok_or(internal())?;
                     let len = (left as usize).min(front.region.initialized());
                     join.bytes.extend_from_slice(&front.region.bytes()[..len]);
-                    consume(inbound, len, &mut work)?;
+                    consume(inbound, len, work)?;
                     self.read = match left - narrow(len) {
                         0 => Read::Padding(head, fixed, padding),
                         left => Read::Body(head, fixed, left),
@@ -1363,7 +1393,7 @@ impl Connection {
                         self.owed = Some(Owed::SettingsAck);
                         return Ok(Next::Event(Event::Settings(self.peer)));
                     }
-                    if !self.gather(6, inbound, &mut work)? {
+                    if !self.gather(6, inbound, work)? {
                         return Ok(self.wait(inbound, false));
                     }
                     let [i0, i1, v0, v1, v2, v3, ..] = self.carry.bytes;
@@ -1395,7 +1425,7 @@ impl Connection {
                         self.read = Read::Body(head, Fixed::Unknown, left);
                         continue;
                     }
-                    if !self.gather(len, inbound, &mut work)? {
+                    if !self.gather(len, inbound, work)? {
                         return Ok(self.wait(inbound, false));
                     }
                     self.read = Read::Head;
@@ -1412,7 +1442,7 @@ impl Connection {
                     // PRIORITY_UPDATE past its bound, and a DATA payload that the stream layer
                     // discards: discarded, with no copy.
                     let mut left = left;
-                    if !skip(inbound, &mut left, &mut work)? {
+                    if !skip(inbound, &mut left, work)? {
                         self.read = Read::Body(head, fixed, left);
                         return Ok(self.wait(inbound, false));
                     }
@@ -1424,7 +1454,7 @@ impl Connection {
                 }
                 Read::Padding(head, fixed, padding) => {
                     let mut padding = padding;
-                    if !skip(inbound, &mut padding, &mut work)? {
+                    if !skip(inbound, &mut padding, work)? {
                         self.read = Read::Padding(head, fixed, padding);
                         return Ok(self.wait(inbound, false));
                     }

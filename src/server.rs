@@ -66,7 +66,7 @@ use crate::drive::{
     Turn, TurnLimits, misuse, queued,
 };
 use crate::h1::{self, BodyLimits, ServerEvent};
-use crate::h2::session::{Session, Step};
+use crate::h2::session::Session;
 use crate::h2::{self, Role};
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::link::{Link, TWO, earliest, heads, queues};
@@ -350,18 +350,17 @@ pub(crate) enum Protocol {
     H2(Session, H2),
 }
 
-/// An event of a [`Protocol`].
-pub(crate) enum Event {
-    H1(ServerEvent),
-    H2(Step),
-}
-
 impl Engine for Protocol {
-    type Event = Event;
+    type Event = ServerEvent;
 
     /// Before the selection, a drive asks for the next one at once: the server selects the version
     /// between them.
-    fn drive(&mut self, inbound: &mut Inbound, outbound: &mut Outbound, now: Option<Instant>) -> (Option<Event>, Turn) {
+    fn drive(
+        &mut self,
+        inbound: &mut Inbound,
+        outbound: &mut Outbound,
+        now: Option<Instant>,
+    ) -> (Option<ServerEvent>, Turn) {
         match self {
             Self::Pending => (
                 None,
@@ -370,13 +369,13 @@ impl Engine for Protocol {
                     deadline: None,
                 },
             ),
-            Self::H1(server, _) => {
-                let (event, turn) = server.drive(inbound, outbound, now);
-                (event.map(Event::H1), turn)
-            }
-            Self::H2(session, _) => {
-                let (step, turn) = session.drive(inbound, outbound, now);
-                (step.map(Event::H2), turn)
+            Self::H1(server, _) => server.drive(inbound, outbound, now),
+            Self::H2(session, h2) => {
+                h2.now = now;
+                (
+                    None,
+                    session.drive_server(inbound, outbound, now, |step, budget| h2.event(step, budget)),
+                )
             }
         }
     }
@@ -405,6 +404,7 @@ pub struct Http {
     heads: Pool,
     clock: ClockDomain,
     limits: Limits,
+    #[cfg(feature = "tls")]
     budget: Budget,
     /// The deadline of the TLS handshake, from the first call.
     handshake: Option<Deadline>,
@@ -467,6 +467,8 @@ impl Http {
     }
 
     fn new(link: Link<Protocol>, heads: Pool, (clock, limits, budget): (ClockDomain, Limits, &Budget)) -> Self {
+        #[cfg(not(feature = "tls"))]
+        let _ = budget;
         // A connection with no TLS has no handshake.
         let secure = match link {
             Link::Plain(_) => true,
@@ -478,6 +480,7 @@ impl Http {
             heads,
             clock,
             limits,
+            #[cfg(feature = "tls")]
             budget: budget.clone(),
             handshake: None,
             secure,
@@ -513,7 +516,7 @@ impl Http {
             if next.is_some() {
                 return Ok(next);
             }
-            if !self.pump(now)? {
+            if !self.pump(now)? && !self.ready() {
                 break;
             }
         }
@@ -809,9 +812,6 @@ impl Http {
 
     /// Selects the version after the TLS handshake. Gives whether it selected one.
     fn select(&mut self, now: Instant) -> Result<bool, Error> {
-        if !matches!(self.link.engine_ref(), Protocol::Pending) {
-            return Ok(false);
-        }
         #[cfg(feature = "tls")]
         {
             let Some(negotiated) = self.link.negotiated() else {
@@ -919,41 +919,42 @@ impl Http {
         if self.lingering.is_some() || (self.closed && !self.reset) {
             return Ok(false);
         }
-        match self.link.engine_ref() {
+        match self.link.engine().0 {
             Protocol::H1(..) => self.h1_before_drive(),
-            Protocol::H2(..) => self.h2_before_drive()?,
+            Protocol::H2(_, h2) => {
+                h2.idle_at(now);
+                if h2.has_work() {
+                    self.h2_before_drive(now)?;
+                } else if self.link.waits_for_input(now) {
+                    return Ok(false);
+                }
+            }
             Protocol::Pending => {}
         }
         let event = self.link.drive(now)?;
-        if let Wait::Ended(Err(error)) = self.link.wait() {
+        let wait = self.link.wait();
+        if let Wait::Ended(Err(error)) = wait {
             self.fail(error);
         }
-        let selected = self.select(now)?;
+        let selected = matches!(self.link.engine_ref(), Protocol::Pending) && self.select(now)?;
         self.watch.server(&self.link, self.secure, self.closed);
-        let Some(event) = event else {
-            if matches!(self.link.wait(), Wait::Ended(_)) {
-                self.engine_ended();
+        if let Some(event) = event {
+            self.h1_event(event);
+            return Ok(true);
+        }
+        if let Protocol::H2(_, h2) = self.link.engine_ref() {
+            if matches!(wait, Wait::Ended(_)) {
+                self.h2_engine_ended();
+            } else if h2.has_work() {
+                self.h2_before_drive(now)?;
             }
-            return Ok(selected || self.link.wait() == Wait::Now);
-        };
-        match event {
-            Event::H1(event) => self.h1_event(event),
-            Event::H2(step) => self.h2_event(step)?,
         }
-        Ok(true)
+        Ok(selected || wait == Wait::Now)
     }
 
-    /// The engine ended: each stream that it carried ends with it.
-    fn engine_ended(&mut self) {
-        if let Protocol::H2(..) = self.link.engine_ref() {
-            self.h2_engine_ended();
-        }
-    }
-
-    /// Applies the deadlines at `now`: of the TLS handshake, of a shutdown, of the linger, and of
-    /// an HTTP/2 connection with no stream.
+    /// Apply the deadlines of the TLS handshake, the shutdown and the linger.
     fn tick(&mut self, now: Instant) {
-        if self.closed {
+        if self.closed || (self.secure && self.shutdown.is_none() && self.lingering.is_none()) {
             return;
         }
         if !self.secure && self.handshake.is_none() {
@@ -987,8 +988,6 @@ impl Http {
         } else if reached(self.lingering.map(|lingering| lingering.deadline)) {
             self.lingering = None;
             self.closed = true;
-        } else if let Protocol::H2(..) = self.link.engine_ref() {
-            self.h2_idle(now);
         }
         self.watch.server(&self.link, self.secure, self.closed);
     }
@@ -1041,8 +1040,25 @@ impl Http {
         self.failure.map_or(Ok(()), Err)
     }
 
+    /// No stream waits for a change after the connection ends or starts its linger.
+    pub(crate) const fn ended(&self) -> bool {
+        self.closed || self.lingering.is_some()
+    }
+
+    /// With an I/O owner, a handler needs no clock while the server has no deadline to apply.
+    pub(crate) fn h2_time(&self) -> Option<Instant> {
+        if let Protocol::H2(_, h2) = self.link.engine_ref()
+            && self.shutdown.is_none()
+            && !self.ended()
+            && h2.idle.is_none()
+        {
+            return h2.now;
+        }
+        None
+    }
+
     /// Whether the version has work for the next call with no wait.
-    fn ready(&self) -> bool {
+    pub(crate) fn ready(&self) -> bool {
         match self.link.engine_ref() {
             Protocol::H1(_, h1) => h1.next.is_some() && h1.delivered(self.link.accepted()),
             Protocol::H2(_, h2) => h2.ready(),
@@ -1080,7 +1096,10 @@ impl Io for Http {
                 deadline: lingering.deadline,
             };
         }
-        if self.ready() {
+        // The transport can return the last head slot after the reader asked for input.
+        if self.ready()
+            || matches!(self.link.engine_ref(), Protocol::H2(_, h2) if h2.output_full && self.link.outstanding().is_empty())
+        {
             return Wait::Now;
         }
         let deadline = earliest(earliest(self.shutdown, self.handshake), self.version_deadline());

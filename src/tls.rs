@@ -1772,6 +1772,11 @@ impl<E: Engine> Tls<E> {
         &self.engine
     }
 
+    /// A receive can put bytes directly in the TLS region, outside the host queue.
+    pub(crate) fn has_input(&self) -> bool {
+        self.region.is_some() || self.next.is_some() || self.unqueued.is_some() || self.inbound.front().is_some()
+    }
+
     /// The connection with `engine` in place of its inner engine, with each other part.
     pub(crate) fn with_engine<F>(self, engine: F) -> Tls<F> {
         Tls { engine, ..self }
@@ -1826,6 +1831,9 @@ impl<E: Engine> Tls<E> {
         self.wait = None;
         self.take_queued(inbound)?;
         let stopped = loop {
+            if !self.has_input() {
+                break false;
+            }
             self.complete_from_next()?;
             self.handshake(inbound.ended() && inbound.front().is_none(), &mut work)?;
             let stopped = self.open(&mut work)?;

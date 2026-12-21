@@ -462,6 +462,14 @@ impl<E: Engine> Connection<E> {
         &self.engine
     }
 
+    /// The last drive needs input, and neither input nor its deadline has arrived.
+    pub(crate) fn waits_for_input(&self, now: Instant) -> bool {
+        matches!(self.wait, Wait::Until { blocked: Blocked::Input, deadline }
+            if deadline.is_none_or(|at| at.is_reached(now) == Ok(false)))
+            && self.inbound.front().is_none()
+            && !self.inbound.ended()
+    }
+
     /// Runs an exchange that comes before the engine, such as a SOCKS5 handshake, on the queues.
     /// Gives whether it completed. Its wait is the wait of the connection.
     pub(crate) fn open(

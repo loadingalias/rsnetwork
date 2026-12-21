@@ -14,8 +14,7 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
 use super::{AltSvc, BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response};
-use crate::body::Inflow;
-use crate::body::{Collect, Outcome, Part, Read};
+use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
@@ -155,8 +154,8 @@ impl Exchange {
 /// The streams of an HTTP/2 connection.
 ///
 /// A drive and a call visit only the streams that changed, so their work does not grow with the
-/// streams that wait. Each event of a stream puts it in `changes` and in `settle`, and each call
-/// of the application on its stream puts it in `settle`, one time each.
+/// streams that wait. Each event puts its stream in `changes` once. Each stream that can have
+/// work before the next drive goes in `settle` once.
 #[derive(Debug)]
 pub(crate) struct H2 {
     /// A removal moves only the last exchange, into the place of the removed one. So a stream
@@ -171,14 +170,20 @@ pub(crate) struct H2 {
     settle: VecDeque<u32>,
     /// The streams that changed since the last [`Http::changed`].
     changes: Vec<u32>,
-    /// The streams whose request waits for [`Http::request`].
-    fresh: usize,
+    /// The next entry of `order` to check for a new request.
+    next: usize,
     _charges: [Permit; 4],
     /// The deadline of the connection while it has no stream.
     pub(super) idle: Option<Deadline>,
+    /// The time of the drive that gave the requests and their body parts.
+    pub(super) now: Option<Instant>,
     timeout: Option<Duration>,
+    /// The last drive ran out of output space or head slots.
+    pub(super) output_full: bool,
     /// The GOAWAY of a shutdown waits for room in the output queue.
     goaway: bool,
+    /// The application refuses each new stream during shutdown.
+    shutdown: bool,
     body_bytes: u64,
 }
 
@@ -201,11 +206,14 @@ impl H2 {
             // The conversion keeps the buffer of the `Vec`, with no new allocation.
             settle: VecDeque::from(settle),
             changes,
-            fresh: 0,
+            next: 0,
             _charges: [table, ordered, settled, changed],
             idle: None,
+            now: None,
             timeout: limits.head_timeout,
+            output_full: false,
             goaway: false,
+            shutdown: false,
             body_bytes: limits.body.body_bytes,
         })
     }
@@ -255,7 +263,11 @@ impl H2 {
                 .binary_search_by_key(&id, |&(id, _)| id)
                 .expect("each exchange is in the order")
         };
-        self.order.remove(at(&self.order, exchange.id));
+        let position = at(&self.order, exchange.id);
+        self.order.remove(position);
+        if position < self.next {
+            self.next -= 1;
+        }
         if let Some(moved) = self.exchanges.get(index) {
             let moved = at(&self.order, moved.id);
             self.order[moved].1 = index;
@@ -343,9 +355,160 @@ impl H2 {
         })
     }
 
+    /// Records the event of an existing stream for the handler and the next drive.
+    fn changed_exchange(&mut self, stream: u32) -> Option<&mut Exchange> {
+        let index = find(&self.order, stream)?;
+        self.touch(index);
+        self.mark(index);
+        Some(&mut self.exchanges[index])
+    }
+
+    fn sent(&mut self, stream: u32) {
+        if let Some(exchange) = self.changed_exchange(stream)
+            && let Some(out) = &mut exchange.out
+        {
+            out.flow.sent();
+        }
+    }
+
+    /// Queue each request and body part directly in its exchange. A later reset keeps the
+    /// parts that arrived before it.
+    pub(super) fn event(&mut self, step: Step, budget: &Budget) {
+        let body_bytes = self.body_bytes;
+        match step {
+            Step::Request {
+                stream,
+                end_stream,
+                head,
+            } => {
+                let mut exchange = Exchange::new(stream, Stage::Given);
+                exchange.stage = match head {
+                    // A section larger than the list limit gets its status before it goes up.
+                    Err(Refusal::TooLarge) => Stage::Answer(Status(431)),
+                    _ if self.shutdown => Stage::Refused(ErrorCode::REFUSED_STREAM),
+                    Err(Refusal::Malformed) => Stage::Refused(ErrorCode::PROTOCOL_ERROR),
+                    Err(Refusal::Capacity) => Stage::Refused(ErrorCode::REFUSED_STREAM),
+                    Ok(head) if head.length().is_some_and(|length| length > body_bytes) => Stage::Answer(Status(413)),
+                    Ok(head) if end_stream && head.length().is_some_and(|length| length != 0) => {
+                        Stage::Refused(ErrorCode::PROTOCOL_ERROR)
+                    }
+                    Ok(head) => {
+                        exchange.declared = head.length();
+                        exchange.head = head.method() == Method::HEAD;
+                        exchange.connect = head.method() == Method::CONNECT;
+                        // A request with no body needs no 100.
+                        if !end_stream && head.expects_continue() {
+                            exchange.expect = Expect::Waits;
+                        }
+                        Stage::Fresh(head)
+                    }
+                };
+                match exchange.stage {
+                    Stage::Refused(code) => exchange.refuse(code, Outcome::Cancelled),
+                    Stage::Fresh(_) if end_stream => exchange.inflow.end(Outcome::Complete(None)),
+                    _ => {}
+                }
+                assert!(
+                    self.exchanges.len() < self.exchanges.capacity(),
+                    "the engine carries at most as many streams as the table holds"
+                );
+                assert!(
+                    self.order.last().is_none_or(|&(last, _)| last < exchange.id),
+                    "the identifier of each new stream is larger than each before"
+                );
+                self.idle = None;
+                let index = self.exchanges.len();
+                self.order.push((exchange.id, index));
+                self.exchanges.push(exchange);
+                self.touch(index);
+                if !matches!(self.exchanges[index].stage, Stage::Fresh(_)) {
+                    self.mark(index);
+                }
+            }
+            Step::Trailers { stream, trailers } => {
+                if let Some(exchange) = self.changed_exchange(stream) {
+                    match exchange.inflow.trailers(trailers, exchange.declared) {
+                        Ok(()) => {}
+                        Err(Refusal::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
+                        // A trailer section larger than the list limit: the body is not complete.
+                        Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed),
+                        Err(Refusal::Capacity) => exchange.refuse(
+                            ErrorCode::INTERNAL_ERROR,
+                            Outcome::Reset(Some(u64::from(ErrorCode::INTERNAL_ERROR.0))),
+                        ),
+                    }
+                }
+            }
+            Step::Data {
+                stream,
+                data,
+                end_stream,
+            } => {
+                let Some(exchange) = self.changed_exchange(stream) else {
+                    return;
+                };
+                if exchange.reset.is_some()
+                    || exchange.inflow.ended()
+                    || !matches!(exchange.stage, Stage::Fresh(_) | Stage::Given)
+                {
+                    // The stream ends: its bytes only count for the credit of the peer.
+                    exchange.inflow.discard(data);
+                    return;
+                }
+                match exchange
+                    .inflow
+                    .receive(data, end_stream, exchange.declared, body_bytes, budget)
+                {
+                    Ok(()) => {}
+                    Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
+                    Err(Breach::TooLarge) => exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed),
+                    Err(Breach::Capacity) => exchange.refuse(
+                        ErrorCode::INTERNAL_ERROR,
+                        Outcome::Reset(Some(u64::from(ErrorCode::INTERNAL_ERROR.0))),
+                    ),
+                }
+            }
+            Step::Reset { stream, code } => {
+                if let Some(exchange) = self.changed_exchange(stream) {
+                    exchange.ended = true;
+                    exchange.reset = None;
+                    exchange.end(
+                        Outcome::Reset(Some(u64::from(code.0))),
+                        Error::new(Kind::Partial, "the client reset the stream"),
+                    );
+                }
+            }
+            Step::Sent { stream } => self.sent(stream),
+            // The engine drains the streams up to the last one, and then ends.
+            Step::GoAway { .. } | Step::Response { .. } => {}
+        }
+    }
+
+    /// Closes a connection that had no stream for the head timeout, with GOAWAY.
+    pub(super) fn idle_at(&mut self, now: Instant) {
+        if !self.exchanges.is_empty() || self.goaway || self.shutdown {
+            self.idle = None;
+            return;
+        }
+        let Some(timeout) = self.timeout else { return };
+        match self.idle {
+            None => self.idle = now.checked_add(timeout).ok().map(Deadline::at),
+            Some(deadline) if deadline.is_reached(now) == Ok(true) => {
+                self.idle = None;
+                self.goaway = true;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A handler, a received frame, or a shutdown can leave output for the next drive.
+    pub(super) fn has_work(&self) -> bool {
+        !self.settle.is_empty() || self.goaway
+    }
+
     /// Whether a request waits for [`Http::request`].
     pub(super) const fn ready(&self) -> bool {
-        self.fresh > 0
+        self.next < self.order.len()
     }
 
     /// Whether a stream of the application has a body or a response in flight.
@@ -402,18 +565,14 @@ impl Http {
     /// Gives the first request that waits. After a shutdown, each request that waits is refused
     /// with `REFUSED_STREAM`, so the client can send it again.
     pub(super) fn h2_next(&mut self) -> Option<(Stream, RequestHead)> {
-        let shutdown = self.shutdown.is_some();
         let (_, h2, _) = h2_of(&mut self.link);
-        let mut at = 0;
-        while h2.fresh > 0 && at < h2.order.len() {
-            let index = h2.order[at].1;
-            at += 1;
+        while let Some(&(_, index)) = h2.order.get(h2.next) {
+            h2.next += 1;
             let exchange = &mut h2.exchanges[index];
             if !matches!(exchange.stage, Stage::Fresh(_)) {
                 continue;
             }
-            h2.fresh -= 1;
-            if shutdown {
+            if h2.shutdown {
                 exchange.stage = Stage::Refused(ErrorCode::REFUSED_STREAM);
                 exchange.refuse(ErrorCode::REFUSED_STREAM, Outcome::Cancelled);
                 h2.mark(index);
@@ -480,7 +639,7 @@ impl Http {
     /// read, the resets and answers of the server, the end of each stream that its handler closed,
     /// and the GOAWAY of a shutdown. A call that finds no room in the output queue waits for the
     /// next drive.
-    pub(super) fn h2_before_drive(&mut self) -> Result<(), Error> {
+    pub(super) fn h2_before_drive(&mut self, now: Instant) -> Result<(), Error> {
         if !self.h2_engine_live() {
             return Ok(());
         }
@@ -493,18 +652,17 @@ impl Http {
                     h2.settle.pop_front();
                     h2.exchanges[index].settle = false;
                 }
-                // The removal took the stream out of the list.
-                Settled::Removed => {}
+                // Start the idle timeout when the last stream leaves, even if no input follows.
+                Settled::Removed => self.h2().idle_at(now),
                 // The stream stays first, for the next drive.
-                Settled::Full => return Ok(()),
+                Settled::Full => break,
             }
         }
-        if self.h2().goaway {
-            let (session, _, outbound) = self.h2_parts();
-            if queued(session.connection().shutdown(outbound))?.is_some() {
-                self.h2().goaway = false;
-            }
+        let (session, h2, outbound) = self.h2_parts();
+        if h2.goaway && h2.settle.is_empty() {
+            h2.goaway = queued(session.connection().shutdown(outbound))?.is_none();
         }
+        h2.output_full = h2.has_work();
         Ok(())
     }
 
@@ -551,7 +709,9 @@ impl Http {
         {
             exchange.reset = Some(ErrorCode::NO_ERROR);
         }
-        if let Stage::Answer(status) = self.h2().exchanges[index].stage {
+        if !exchange.ended
+            && let Stage::Answer(status) = exchange.stage
+        {
             match self.h2_answer(index, status)? {
                 Settled::Kept => {}
                 settled => return Ok(settled),
@@ -580,9 +740,9 @@ impl Http {
         let exchange = &mut self.h2().exchanges[index];
         exchange.ended |= !open;
         let done = match exchange.stage {
-            Stage::Refused(_) => exchange.ended,
+            Stage::Refused(_) | Stage::Answer(_) => exchange.ended,
             Stage::Given => exchange.closed && exchange.ended,
-            Stage::Fresh(_) | Stage::Answer(_) => false,
+            Stage::Fresh(_) => false,
         };
         if !done {
             return Ok(Settled::Kept);
@@ -621,140 +781,6 @@ impl Http {
         exchange.stage = Stage::Refused(ErrorCode::NO_ERROR);
         exchange.reset = Some(ErrorCode::NO_ERROR);
         Ok(Settled::Kept)
-    }
-
-    pub(super) fn h2_event(&mut self, step: Step) -> Result<(), Error> {
-        if let Step::Trailers { stream, .. }
-        | Step::Data { stream, .. }
-        | Step::Reset { stream, .. }
-        | Step::Sent { stream } = step
-            && let Some(index) = self.h2().find(Stream(u64::from(stream)))
-        {
-            let h2 = self.h2();
-            h2.touch(index);
-            h2.mark(index);
-        }
-        let shutdown = self.shutdown.is_some();
-        let budget = &self.budget;
-        let (_, h2, _) = h2_of(&mut self.link);
-        let body_bytes = h2.body_bytes;
-        match step {
-            Step::Request {
-                stream,
-                end_stream,
-                head,
-            } => {
-                let mut exchange = Exchange::new(stream, Stage::Given);
-                exchange.stage = match head {
-                    // A section larger than the list limit gets its status before it goes up.
-                    Err(Refusal::TooLarge) => Stage::Answer(Status(431)),
-                    _ if shutdown => Stage::Refused(ErrorCode::REFUSED_STREAM),
-                    Err(Refusal::Malformed) => Stage::Refused(ErrorCode::PROTOCOL_ERROR),
-                    Err(Refusal::Capacity) => Stage::Refused(ErrorCode::REFUSED_STREAM),
-                    Ok(head) if head.length().is_some_and(|length| length > body_bytes) => Stage::Answer(Status(413)),
-                    Ok(head) if end_stream && head.length().is_some_and(|length| length != 0) => {
-                        Stage::Refused(ErrorCode::PROTOCOL_ERROR)
-                    }
-                    Ok(head) => {
-                        exchange.declared = head.length();
-                        exchange.head = head.method() == Method::HEAD;
-                        exchange.connect = head.method() == Method::CONNECT;
-                        // A request with no body needs no 100.
-                        if !end_stream && head.expects_continue() {
-                            exchange.expect = Expect::Waits;
-                        }
-                        Stage::Fresh(head)
-                    }
-                };
-                match exchange.stage {
-                    Stage::Refused(code) => exchange.refuse(code, Outcome::Cancelled),
-                    Stage::Fresh(_) if end_stream => exchange.inflow.end(Outcome::Complete(None)),
-                    _ => {}
-                }
-                assert!(
-                    h2.exchanges.len() < h2.exchanges.capacity(),
-                    "the engine carries at most as many streams as the table holds"
-                );
-                assert!(
-                    h2.order.last().is_none_or(|&(last, _)| last < exchange.id),
-                    "the identifier of each new stream is larger than each before"
-                );
-                if matches!(exchange.stage, Stage::Fresh(_)) {
-                    h2.fresh += 1;
-                }
-                let index = h2.exchanges.len();
-                h2.order.push((exchange.id, index));
-                h2.exchanges.push(exchange);
-                h2.touch(index);
-                h2.mark(index);
-            }
-            Step::Trailers { stream, trailers } => {
-                if let Some(index) = h2.find(Stream(u64::from(stream))) {
-                    let exchange = &mut h2.exchanges[index];
-                    match exchange.inflow.trailers(trailers, exchange.declared) {
-                        Ok(()) => {}
-                        Err(Refusal::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
-                        // A trailer section larger than the list limit: the body is not complete.
-                        Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed),
-                        Err(Refusal::Capacity) => exchange.refuse(
-                            ErrorCode::INTERNAL_ERROR,
-                            Outcome::Reset(Some(u64::from(ErrorCode::INTERNAL_ERROR.0))),
-                        ),
-                    }
-                }
-            }
-            Step::Data {
-                stream,
-                data,
-                end_stream,
-            } => {
-                let Some(index) = h2.find(Stream(u64::from(stream))) else {
-                    return Ok(());
-                };
-                let exchange = &mut h2.exchanges[index];
-                if exchange.reset.is_some()
-                    || exchange.inflow.ended()
-                    || !matches!(exchange.stage, Stage::Fresh(_) | Stage::Given)
-                {
-                    // The stream ends: its bytes only count for the credit of the peer.
-                    exchange.inflow.discard(data);
-                    return Ok(());
-                }
-                match exchange
-                    .inflow
-                    .receive(data, end_stream, exchange.declared, body_bytes, budget)
-                {
-                    Ok(()) => {}
-                    Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
-                    Err(Breach::TooLarge) => exchange.refuse(ErrorCode::CANCEL, Outcome::Malformed),
-                    Err(Breach::Capacity) => exchange.refuse(
-                        ErrorCode::INTERNAL_ERROR,
-                        Outcome::Reset(Some(u64::from(ErrorCode::INTERNAL_ERROR.0))),
-                    ),
-                }
-            }
-            Step::Reset { stream, code } => {
-                if let Some(index) = h2.find(Stream(u64::from(stream))) {
-                    let exchange = &mut h2.exchanges[index];
-                    exchange.ended = true;
-                    exchange.reset = None;
-                    exchange.end(
-                        Outcome::Reset(Some(u64::from(code.0))),
-                        Error::new(Kind::Partial, "the client reset the stream"),
-                    );
-                }
-            }
-            Step::Sent { stream } => {
-                if let Some(index) = h2.find(Stream(u64::from(stream)))
-                    && let Some(out) = &mut h2.exchanges[index].out
-                {
-                    out.flow.sent();
-                }
-            }
-            // The engine drains the streams up to the last one, and then ends.
-            Step::GoAway { .. } | Step::Response { .. } => {}
-        }
-        Ok(())
     }
 
     /// The engine ended: each stream ends with it. A response whose end is in the output goes on
@@ -945,22 +971,17 @@ impl Http {
             out.flow
                 .write((session.connection(), outbound), exchange.id, chunk, last)?;
         }
-        self.h2_send_now()
+        self.h2_send_now();
+        Ok(())
     }
 
-    /// Moves the queued frames into the output with no drive, so the calls of a turn cost one
-    /// drive and one TLS record between them: the answers that wait, and the DATA frames of the
-    /// scheduler. Each chunk that went counts as sent at once, as with the `Event::Sent` of a
-    /// drive.
-    fn h2_send_now(&mut self) -> Result<(), Error> {
-        let (session, _, outbound) = h2_of(&mut self.link);
-        session.connection().send_now(outbound);
-        loop {
-            let (session, ..) = h2_of(&mut self.link);
-            let Some(stream) = session.connection().take_sent() else {
-                return Ok(());
-            };
-            self.h2_event(Step::Sent { stream })?;
+    /// Flush the scheduler and take each completed chunk before the next call.
+    fn h2_send_now(&mut self) {
+        let (session, h2, outbound) = self.h2_parts();
+        let connection = session.connection();
+        connection.send_now(outbound);
+        while let Some(stream) = connection.take_sent() {
+            h2.sent(stream);
         }
     }
 
@@ -978,7 +999,8 @@ impl Http {
             return Ok(());
         }
         self.h2_end(index)?;
-        self.h2_send_now()
+        self.h2_send_now();
+        Ok(())
     }
 
     /// Queues the frame that ends the stream at `index`, after the application finished its body
@@ -1080,7 +1102,9 @@ impl Http {
     }
 
     pub(super) fn h2_shutdown(&mut self, now: Instant) -> Result<(), Error> {
-        self.h2().goaway = true;
+        let h2 = self.h2();
+        h2.shutdown = true;
+        h2.goaway = true;
         self.h2_next();
         self.tick(now);
         self.pump(now).map(drop)
@@ -1094,25 +1118,6 @@ impl Http {
             h2.exchanges[index].end(Outcome::Cancelled, error);
             h2.touch(index);
             h2.mark(index);
-        }
-    }
-
-    /// Closes a connection that had no stream for the head timeout, with GOAWAY.
-    pub(super) fn h2_idle(&mut self, now: Instant) {
-        let shutdown = self.shutdown.is_some();
-        let h2 = self.h2();
-        if !h2.exchanges.is_empty() || shutdown || h2.goaway {
-            h2.idle = None;
-            return;
-        }
-        let Some(timeout) = h2.timeout else { return };
-        match h2.idle {
-            None => h2.idle = now.checked_add(timeout).ok().map(Deadline::at),
-            Some(deadline) if deadline.is_reached(now) == Ok(true) => {
-                h2.idle = None;
-                h2.goaway = true;
-            }
-            Some(_) => {}
         }
     }
 }

@@ -22,7 +22,7 @@ use crate::body::{Collect, Outcome, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::drive::{Error, Kind, queued};
 use crate::host::shared::{BodyStep, Registration, Waits};
-use crate::host::{self, Io as _, Pools};
+use crate::host::{Io as _, Pools};
 #[cfg(feature = "tower")]
 use crate::http::tower::{self, ReadBody, RequestBody, Service};
 #[cfg(feature = "http")]
@@ -103,7 +103,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
         let call = |server: &mut server::Http, now| {
             Ok(match server.request(now)? {
                 Some(request) => Some(Some(request)),
-                None if matches!(server.wait(), host::Wait::Linger { .. } | host::Wait::Ended(_)) => Some(None),
+                None if server.ended() => Some(None),
                 None => None,
             })
         };

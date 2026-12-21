@@ -249,6 +249,16 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
         kept: &mut Option<T>,
         hold: Hold,
     ) -> Result<Turn<T, Interest>, Error> {
+        self.turn_at(call, kept, hold, Clock.now())
+    }
+
+    fn turn_at<T>(
+        &mut self,
+        call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+        kept: &mut Option<T>,
+        hold: Hold,
+        now: Instant,
+    ) -> Result<Turn<T, Interest>, Error> {
         let Self {
             connection,
             stream,
@@ -257,9 +267,9 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
         let Some(stream) = stream else {
             // A shared connection closes its stream after its release, while other handles can
             // still call: such a call gives what a call after the release gives.
-            return Ok(Turn::Done(call(connection, Clock.now())?, None));
+            return Ok(Turn::Done(call(connection, now)?, None));
         };
-        link.turn(stream, connection, (call, kept), hold, Clock.now())
+        link.turn(stream, connection, (call, kept), hold, now)
     }
 
     /// The stream and its send queue keep the waker of the latest poll. Refuses when the driver
@@ -533,9 +543,10 @@ impl Link {
             return Ok(Turn::Done(Some(value), None));
         }
         self.send(stream, connection)?;
+        let wait = connection.wait();
         if let Some((value, owes)) = given {
             if !owes || self.in_queue(connection) {
-                return Ok(Turn::Done(Some(value), self.interest(connection)));
+                return Ok(Turn::Done(Some(value), self.interest(wait)));
             }
             // The output of the call cannot go: the call gives the failure, not its value.
             if self.failed {
@@ -543,7 +554,7 @@ impl Link {
             }
             *kept = Some(value);
         } else {
-            moved |= self.linger(stream, connection);
+            moved |= matches!(wait, Wait::Linger { .. }) && self.linger(stream, connection);
             if connection.release().is_some() {
                 return Ok(Turn::Done(call(connection, now)?, None));
             }
@@ -551,7 +562,7 @@ impl Link {
         if moved || self.held.is_some() {
             return Ok(Turn::Now);
         }
-        match self.interest(connection) {
+        match self.interest(wait) {
             None => Ok(Turn::Now),
             Some(Interest {
                 input: false,
@@ -563,16 +574,16 @@ impl Link {
         }
     }
 
-    /// What `connection` waits for, or `None` when it has work now.
-    fn interest<C: Io>(&self, connection: &C) -> Option<Interest> {
-        let deadline = match connection.wait() {
+    /// What the transport waits for, or `None` when the connection has work now.
+    fn interest(&self, wait: Wait) -> Option<Interest> {
+        let (input, deadline) = match wait {
             Wait::Now => return None,
-            Wait::Until { deadline, .. } => deadline,
-            Wait::Linger { deadline } => Some(deadline),
-            Wait::Ended(_) => None,
+            Wait::Until { blocked, deadline } => (blocked == Blocked::Input, deadline),
+            Wait::Linger { deadline } => (true, Some(deadline)),
+            Wait::Ended(_) => (false, None),
         };
         Some(Interest {
-            input: self.wants_input(connection),
+            input: input && self.reading && self.held.is_none(),
             room: self.full,
             // The next byte that the kernel takes moves the connection.
             settled: (self.accepted < self.admitted).then(|| self.accepted + 1),
@@ -652,12 +663,7 @@ impl Link {
     /// At the linger of the connection, after the kernel took each output, shuts down the write
     /// side one time, so the peer reads the end of the stream. Gives whether it did.
     fn linger<S: Tcp, C: Io>(&mut self, stream: &mut S, connection: &C) -> bool {
-        if self.failed
-            || self.shut
-            || self.accepted < self.admitted
-            || !matches!(connection.wait(), Wait::Linger { .. })
-            || !connection.outstanding().is_empty()
-        {
+        if self.failed || self.shut || self.accepted < self.admitted || !connection.outstanding().is_empty() {
             return false;
         }
         // A dropped half-close still runs, after each send.
@@ -672,19 +678,6 @@ impl Link {
         // The connection offers its regions in order, and the queue admitted each one.
         let admitted = outstanding.submitted.is_none() && outstanding.regions <= outstanding.admitted_regions;
         admitted && outstanding.unqueued_bytes == 0 && self.full.is_none()
-    }
-
-    /// Whether the connection waits for input that the stream can give.
-    fn wants_input<C: Io>(&self, connection: &C) -> bool {
-        self.reading
-            && self.held.is_none()
-            && matches!(
-                connection.wait(),
-                Wait::Until {
-                    blocked: Blocked::Input,
-                    ..
-                } | Wait::Linger { .. }
-            )
     }
 
     /// Gives `region` to the connection, or holds it when the connection cannot take it now.

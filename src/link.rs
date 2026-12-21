@@ -62,6 +62,15 @@ impl<E: Engine> Link<E> {
         }
     }
 
+    /// A server with no work from its handlers can keep the wait of the last drive.
+    pub(crate) fn waits_for_input(&self, now: Instant) -> bool {
+        match self {
+            Self::Plain(connection) => connection.waits_for_input(now),
+            #[cfg(feature = "tls")]
+            Self::Tls(connection) => connection.waits_for_input(now) && !connection.engine().has_input(),
+        }
+    }
+
     /// Drives the connection one time at `now`.
     pub(crate) fn drive(&mut self, now: Instant) -> Result<Option<E::Event>, Error> {
         each!(self, connection => connection.drive(Some(now)))

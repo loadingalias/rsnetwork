@@ -266,8 +266,8 @@ impl<S: Socket> Tcp<S> {
 
     /// Moves the bytes between the socket and `connection`, and tells what to do next.
     ///
-    /// A pump gives the connection a region that it gave back, or reads one time when it waits
-    /// for input. Then it writes each output, and shuts down the write side at the linger. A
+    /// A pump returns a held region and writes each output. Then it reads once if the connection
+    /// waits for input. It shuts down the write side at the linger. A
     /// failure of the socket resets the connection, so the connection reports it. Call the
     /// connection after each pump: only its calls drive it.
     ///
@@ -289,45 +289,39 @@ impl<S: Socket> Tcp<S> {
             self.give(connection, held);
             moved = self.held.is_none();
         }
-        let input = matches!(
-            connection.wait(),
-            Wait::Until {
-                blocked: Blocked::Input,
-                ..
-            } | Wait::Linger { .. }
-        );
-        let (mut again, mut starved) = (false, false);
-        let read = (input && self.reading && self.held.is_none()).then(|| self.read(connection, pool));
-        // The output goes also when the connection refused its input region: a sent output can
-        // give its capacity back.
-        if !self.failed {
-            let (wrote, interrupted) = self.write(connection, pool);
-            moved |= wrote;
-            again |= interrupted;
-        }
-        match read.transpose()? {
-            Some(Read::Moved) => moved = true,
-            Some(Read::Again) => again = true,
-            Some(Read::Starved) => starved = true,
-            Some(Read::Blocked) | None => {}
-        }
-        if !self.failed && !self.shut && matches!(connection.wait(), Wait::Linger { .. }) {
-            moved |= self.half_close(connection);
-        }
-
-        if let Some(released) = self.released(connection) {
-            return Ok(released);
-        }
-        if moved || again || self.held.is_some() {
-            return Ok(Next::Now);
-        }
-        let (input, deadline) = match connection.wait() {
+        // A write can free a receive slot. A TLS seal can change the wait.
+        let (wrote, mut again) = if self.failed {
+            (false, false)
+        } else {
+            self.write(connection, pool)
+        };
+        moved |= wrote;
+        let wait = connection.wait();
+        let (input, deadline) = match wait {
             Wait::Now => return Ok(Next::Now),
             Wait::Until { blocked, deadline } => (blocked == Blocked::Input, deadline),
             Wait::Linger { deadline } => (true, Some(deadline)),
             Wait::Ended(_) => (false, None),
         };
-        let input = input && self.reading;
+        let input = input && self.reading && self.held.is_none();
+        let mut starved = false;
+        if input {
+            match self.read(connection, pool)? {
+                Read::Moved => moved = true,
+                Read::Again => again = true,
+                Read::Starved => starved = true,
+                Read::Blocked => {}
+            }
+        }
+        if let Some(released) = self.released(connection) {
+            return Ok(released);
+        }
+        if !self.failed && !self.shut && matches!(wait, Wait::Linger { .. }) {
+            moved |= self.half_close(connection);
+        }
+        if moved || again || self.held.is_some() {
+            return Ok(Next::Now);
+        }
         Ok(Next::Wait {
             read: input && !starved,
             write: self.short,

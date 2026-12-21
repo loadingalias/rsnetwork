@@ -190,8 +190,8 @@ shutdown of the server.
 
 ### What a pump does
 
-A pump reads one time when the connection waits for input or lingers, and then writes each output
-until the socket takes only part of one. It gives each result of the socket to the connection:
+A pump writes each output until the socket takes only part of one. Then it checks the wait.
+It reads once if the connection waits for input or lingers.
 
 | The socket gives | The pump |
 | --- | --- |

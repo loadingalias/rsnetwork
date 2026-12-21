@@ -810,9 +810,9 @@ impl Streams {
         Ok(())
     }
 
-    /// Whether the connection ends: a GOAWAY went or came, and no stream is open.
-    pub(super) fn drained(&self) -> bool {
-        self.table.is_empty() && (self.peer_goaway.is_some() || matches!(self.drain, Drain::Sent(_)))
+    /// A GOAWAY went or came. The connection ends when the last stream closes.
+    pub(super) fn draining(&self) -> bool {
+        self.peer_goaway.is_some() || matches!(self.drain, Drain::Sent(_))
     }
 
     /// Whether a stream is open or half-closed.

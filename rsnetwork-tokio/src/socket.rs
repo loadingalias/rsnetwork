@@ -183,12 +183,22 @@ impl<C: Io> Transport for Socket<C> {
         slot: &mut SlotWait,
         hold: Hold,
     ) -> Result<Turn<T, Interest>, Error> {
+        self.turn_at(call, slot, hold, Clock.now())
+    }
+
+    fn turn_at<T>(
+        &mut self,
+        call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
+        slot: &mut SlotWait,
+        hold: Hold,
+        now: Instant,
+    ) -> Result<Turn<T, Interest>, Error> {
         let Some(tcp) = self.tcp.as_mut() else {
             // A shared connection closes its socket after its release, while other handles can
             // still call: such a call gives what a call after the release gives.
-            return Ok(Turn::Done(call(&mut self.connection, Clock.now())?, None));
+            return Ok(Turn::Done(call(&mut self.connection, now)?, None));
         };
-        if let Some(value) = call(&mut self.connection, Clock.now())? {
+        if let Some(value) = call(&mut self.connection, now)? {
             // With no interest, the shared record wakes the call that drives.
             if hold == Hold::Never {
                 return Ok(Turn::Done(Some(value), None));
@@ -211,7 +221,7 @@ impl<C: Io> Transport for Socket<C> {
             }) => return Err(CAPACITY),
             Some(interest) => Turn::Wait(interest),
             None if next == Next::Now => Turn::Now,
-            None => Turn::Done(call(&mut self.connection, Clock.now())?, None),
+            None => Turn::Done(call(&mut self.connection, now)?, None),
         })
     }
 

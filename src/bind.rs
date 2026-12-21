@@ -29,7 +29,7 @@ use core::task::{Context, Poll, ready};
 use std::io;
 
 use crate::drive::{Error, Kind, Outstanding};
-use crate::host::shared::{self, Step, Streams, Turn, Waits, waking};
+use crate::host::shared::{self, Sealed as _, Step, Streams, Turn, Waits, waking};
 use crate::host::{Io, Pools};
 use crate::time::{Deadline, Instant};
 
@@ -129,6 +129,18 @@ pub trait Transport: Sized {
         state: &mut Self::Call<T>,
         hold: Hold,
     ) -> Result<Turn<T, Self::Interest>, Error>;
+
+    /// Run another turn of the same poll at its start time. A binding that takes its own
+    /// clock reading in [`turn`](Self::turn) can use that method here.
+    fn turn_at<T>(
+        &mut self,
+        call: &mut impl FnMut(&mut Self::Connection, Instant) -> Result<Option<T>, Error>,
+        state: &mut Self::Call<T>,
+        hold: Hold,
+        _now: Instant,
+    ) -> Result<Turn<T, Self::Interest>, Error> {
+        self.turn(call, state, hold)
+    }
 
     /// Makes `cx` wake at each event of `interest`, with `timer` for its deadline. Gives whether
     /// one of them is ready now: then the call turns again. Only one call of a connection waits
@@ -333,7 +345,14 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
         // With an owner that moves the bytes, a call that completes needs no place and no wait.
         let settled = waking(|wakes| {
             B::with(&self.0, |shared| {
-                shared.settled(waits, |core| call(core, B::now()), wakes)
+                shared.settled(
+                    waits,
+                    |core| {
+                        let now = core.wake_time(waits).unwrap_or_else(B::now);
+                        call(core, now)
+                    },
+                    wakes,
+                )
             })
         });
         if let Some(result) = settled {
@@ -393,6 +412,7 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
         call: &mut impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
         mut timer: Pin<&mut B::Timer>,
     ) -> Poll<Result<Option<T>, Error>> {
+        let mut now = None;
         for _ in 0..TURNS_PER_POLL {
             let next = waking(|wakes| {
                 B::with(&self.0, |shared| {
@@ -402,12 +422,27 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
                     {
                         step
                     } else {
-                        let hold = if shared.alone(registration) {
+                        // The owner asks for the next request at once. Move the output and
+                        // compute the wait when it runs out of requests.
+                        let owner = registration.owner;
+                        let hold = if !owner && shared.alone(registration) {
                             Hold::Output
                         } else {
                             Hold::Never
                         };
-                        let turn = |link: &mut Link<B, A>| link.socket.turn(call, state.get_or_insert_default(), hold);
+                        let turn = |link: &mut Link<B, A>| {
+                            let state = state.get_or_insert_default();
+                            if !owner {
+                                return link.socket.turn(call, state, hold);
+                            }
+                            let at = *now.get_or_insert_with(|| {
+                                link.socket
+                                    .connection()
+                                    .wake_time(Waits::Connection)
+                                    .unwrap_or_else(B::now)
+                            });
+                            link.socket.turn_at(call, state, hold, at)
+                        };
                         shared.turn(registration, cx.waker(), turn, wakes)
                     };
                     match step {

@@ -393,6 +393,32 @@ fn http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls()
 }
 
 #[test]
+fn one_server_turn_wakes_each_stream_of_the_receive_and_keeps_the_requests_in_order() {
+    for mut pair in [
+        Pair::plain(),
+        #[cfg(feature = "os-entropy")]
+        Pair::tls(),
+    ] {
+        for _ in 0..8 {
+            pair.transport(at(0));
+            assert!(pair.server.request(at(0)).unwrap().is_none());
+        }
+        let first = pair.send(&get(b"/first"), later(), at(0));
+        let second = pair.send(&get(b"/second"), later(), at(0));
+        pair.transport(at(0));
+        pair.server.advance(at(0)).unwrap();
+        let mut changed = Vec::new();
+        pair.server.changed(|stream| changed.push(stream));
+        assert_eq!(changed, [first, second]);
+        for (stream, path) in [(first, &b"/first"[..]), (second, b"/second")] {
+            assert_eq!(pair.server.wait(), Wait::Now);
+            let (served, head) = pair.server.request(at(0)).unwrap().expect("the queued request");
+            assert_eq!((served, head.target().as_bytes()), (stream, path));
+        }
+    }
+}
+
+#[test]
 fn a_response_of_unknown_length_ends_in_the_output_of_its_finish_with_no_drive_of_the_server() {
     let mut pair = Pair::plain();
     let stream = pair.send(&get(b"/stream"), later(), at(0));
@@ -951,6 +977,8 @@ fn a_connection_with_no_stream_for_the_head_timeout_closes_with_goaway() {
     // The idle time starts when the last stream ends.
     assert!(pair.server.request(at(1_000)).unwrap().is_none());
     assert!(pair.server.request(at(5_999)).unwrap().is_none());
+    // The earlier timer of the header encoder ran. The idle timeout still starts at the last close.
+    assert_matches!(pair.server.wait(), Wait::Until { deadline: Some(deadline), .. } if deadline.instant() == at(6_000));
     pair.transport(at(5_999));
     assert!(
         pair.client.send(&get(b"/"), later(), at(5_999)).unwrap().is_some(),
@@ -1275,6 +1303,87 @@ fn request(fields: &[(&'static [u8], &'static [u8])]) -> Vec<(&'static [u8], &'s
     ];
     lines.extend_from_slice(fields);
     lines
+}
+
+#[test]
+fn a_batch_of_error_responses_resumes_when_the_transport_returns_the_head_slots() {
+    let mut raw = Raw::new(Role::Client);
+    let mut server = Http::plain(SERVER_LIMITS, clock(), &budget()).unwrap();
+    let large = request(&[(b"content-length", b"2000000")]);
+    let expected = [(); 3].map(|()| Seen::Status(raw.open(&large, true), 413));
+    give(&mut server, raw.output());
+    let mut seen = Vec::new();
+    for _ in &expected {
+        assert!(server.request(at(0)).unwrap().is_none());
+        seen.extend(raw.input(take(&mut server)));
+        if server.wait() != Wait::Now {
+            break;
+        }
+    }
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn goaway_with_the_last_refused_request_needs_no_more_input_to_close() {
+    let mut raw = Raw::new(Role::Client);
+    let stream = raw.open(&request(&[(b"content-length", b"2000000")]), true);
+    raw.connection.shutdown(&mut raw.outbound).unwrap();
+    let mut server = Http::plain(SERVER_LIMITS, clock(), &budget()).unwrap();
+    give(&mut server, raw.output());
+    assert!(server.request(at(0)).unwrap().is_none());
+    assert_eq!(raw.input(take(&mut server)), [Seen::Status(stream, 413)]);
+    assert_eq!(server.wait(), Wait::Now);
+    assert!(server.request(at(0)).unwrap().is_none());
+    assert_matches!(server.wait(), Wait::Linger { .. });
+}
+
+#[test]
+fn a_reset_before_the_error_response_frees_the_only_slot_for_the_next_request() {
+    let mut limits = SERVER_LIMITS;
+    limits.h2.settings.max_concurrent_streams = 1;
+    let mut server = Http::plain(limits, clock(), &budget()).unwrap();
+    let mut raw = Raw::new(Role::Client);
+    let first = raw.open(&request(&[(b"content-length", b"2000000")]), false);
+    raw.connection
+        .reset(&mut raw.outbound, first, ErrorCode::CANCEL)
+        .unwrap();
+    let next = raw.open(&request(&[]), true);
+    give(&mut server, raw.output());
+    let (stream, _) = server
+        .request(at(0))
+        .unwrap()
+        .expect("the next request needs no more input");
+    assert_eq!(stream.id(), u64::from(next));
+    assert!(raw.input(take(&mut server)).is_empty());
+}
+
+#[test]
+fn a_batch_of_requests_shares_the_frame_limit_of_one_server_turn() {
+    let limits = Limits {
+        turn: TurnLimits { frames: 2, ..TURN },
+        ..SERVER_LIMITS
+    };
+    let mut server = Http::plain(limits, clock(), &budget()).unwrap();
+    let mut raw = Raw::new(Role::Client);
+    give(&mut server, raw.output());
+    assert!(server.request(at(0)).unwrap().is_none());
+    raw.input(take(&mut server));
+    give(&mut server, raw.output());
+    assert!(server.request(at(0)).unwrap().is_none());
+    for _ in 0..3 {
+        raw.open(&request(&[]), true);
+    }
+    give(&mut server, raw.output());
+    server.advance(at(0)).unwrap();
+    let mut changed = Vec::new();
+    server.changed(|stream| changed.push(stream.id()));
+    assert!((1..=2).contains(&changed.len()));
+    assert_eq!(server.wait(), Wait::Now);
+    for _ in 0..2 {
+        server.advance(at(0)).unwrap();
+        server.changed(|stream| changed.push(stream.id()));
+    }
+    assert_eq!(changed, [1, 3, 5]);
 }
 
 #[test]

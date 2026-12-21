@@ -12,7 +12,7 @@ use super::message::{self, Refusal};
 use super::stream::Prefix;
 use super::{Limits, Role};
 use crate::body::{Inflow, Outcome, Trailers};
-use crate::drive::{Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, queued};
+use crate::drive::{Error, Inbound, Kind, Outbound, Turn, TurnLimits, queued};
 use crate::message::{RequestHead, ResponseHead};
 use crate::value::Field;
 
@@ -97,13 +97,35 @@ impl Session {
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<Step>, Turn) {
-        let (event, mut turn) = self.connection.drive(inbound, outbound, now);
-        let step = match event {
-            Some(Event::Headers {
+        let (event, turn) = self.connection.drive(inbound, outbound, now);
+        (event.and_then(|event| Self::step(event, self.connection.role())), turn)
+    }
+
+    /// Places each event of the turn in its server exchange, in wire order.
+    pub(crate) fn drive_server(
+        &mut self,
+        inbound: &mut Inbound,
+        outbound: &mut Outbound,
+        now: Option<Instant>,
+        mut queue: impl FnMut(Step, &Budget),
+    ) -> Turn {
+        self.connection
+            .drive_with(inbound, outbound, now, |event| {
+                if let Some(step) = Self::step(event, Role::Server) {
+                    queue(step, &self.budget);
+                }
+                None::<()>
+            })
+            .1
+    }
+
+    fn step(event: Event, role: Role) -> Option<Step> {
+        match event {
+            Event::Headers {
                 stream,
                 end_stream,
                 message,
-            }) => Some(match message {
+            } => Some(match message {
                 Ok(Message::Request(head)) => Step::Request {
                     stream,
                     end_stream,
@@ -114,7 +136,7 @@ impl Session {
                     end_stream,
                     head: Ok(head),
                 },
-                Err(refusal) if self.connection.role() == Role::Server => Step::Request {
+                Err(refusal) if role == Role::Server => Step::Request {
                     stream,
                     end_stream,
                     head: Err(refusal),
@@ -125,28 +147,21 @@ impl Session {
                     head: Err(refusal),
                 },
             }),
-            Some(Event::Trailers { stream, trailers }) => Some(Step::Trailers { stream, trailers }),
-            Some(Event::Data {
+            Event::Trailers { stream, trailers } => Some(Step::Trailers { stream, trailers }),
+            Event::Data {
                 stream,
                 data,
                 end_stream,
-            }) => Some(Step::Data {
+            } => Some(Step::Data {
                 stream,
                 data,
                 end_stream,
             }),
-            Some(Event::Reset { stream, code } | Event::StreamError { stream, code }) => {
-                Some(Step::Reset { stream, code })
-            }
-            Some(Event::Sent { stream }) => Some(Step::Sent { stream }),
-            Some(Event::GoAway { last_stream, .. }) => Some(Step::GoAway { last_stream }),
-            Some(Event::Settings(_) | Event::PingAck(_)) => {
-                turn.progress = Progress::Pending;
-                None
-            }
-            None => None,
-        };
-        (step, turn)
+            Event::Reset { stream, code } | Event::StreamError { stream, code } => Some(Step::Reset { stream, code }),
+            Event::Sent { stream } => Some(Step::Sent { stream }),
+            Event::GoAway { last_stream, .. } => Some(Step::GoAway { last_stream }),
+            Event::Settings(_) | Event::PingAck(_) => None,
+        }
     }
 }
 
