@@ -13,7 +13,7 @@ use std::assert_matches;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
+use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2::frame::ErrorCode;
 use rsnetwork::h2::{self, Connection, Event, Message, Role};
@@ -1305,6 +1305,17 @@ fn request(fields: &[(&'static [u8], &'static [u8])]) -> Vec<(&'static [u8], &'s
     lines
 }
 
+/// Whether `connection` asks for a call when output goes, and reads on.
+fn names_output(connection: &impl Io) -> bool {
+    matches!(
+        connection.wait(),
+        Wait::Until {
+            blocked: Blocked::InputOrOutput,
+            ..
+        }
+    )
+}
+
 #[test]
 fn a_batch_of_error_responses_resumes_when_the_transport_returns_the_head_slots() {
     let mut raw = Raw::new(Role::Client);
@@ -1315,11 +1326,54 @@ fn a_batch_of_error_responses_resumes_when_the_transport_returns_the_head_slots(
     let mut seen = Vec::new();
     for _ in &expected {
         assert!(server.request(at(0)).unwrap().is_none());
+        let waits = names_output(&server);
         seen.extend(raw.input(take(&mut server)));
+        assert_eq!(
+            waits,
+            seen.len() < expected.len(),
+            "the wait names the answer that found no slot"
+        );
         if server.wait() != Wait::Now {
             break;
         }
     }
+    assert_eq!(seen, expected);
+}
+
+/// A client leaves eight requests at once, and its output queue holds three frames. A host that
+/// takes the output and waits as the client says sends each reset, with no byte of the server.
+#[test]
+fn a_batch_of_resets_resumes_when_the_transport_takes_the_output() {
+    let limits = client::Limits {
+        queue: NonZeroUsize::new(3).unwrap(),
+        ..CLIENT_LIMITS
+    };
+    let mut client = client::Http2::plain(limits, clock(), &budget()).unwrap();
+    let mut raw = Raw::new(Role::Server);
+    raw.input(take(&mut client));
+    let streams = [(); 8].map(|()| {
+        let stream = client.send(&get(b"/"), later(), at(0)).unwrap().expect("a free place");
+        raw.input(take(&mut client));
+        stream
+    });
+    for stream in streams {
+        client.cancel(stream);
+    }
+    let mut seen = Vec::new();
+    for _ in &streams {
+        client.drive(at(0)).unwrap();
+        let waits = names_output(&client);
+        seen.extend(raw.input(take(&mut client)));
+        assert_eq!(
+            waits,
+            seen.len() < streams.len(),
+            "the wait names the reset that found no room"
+        );
+        if client.wait() != Wait::Now {
+            break;
+        }
+    }
+    let expected = streams.map(|stream| Seen::Reset(u32::try_from(stream.id()).unwrap(), ErrorCode::CANCEL));
     assert_eq!(seen, expected);
 }
 

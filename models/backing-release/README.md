@@ -2,7 +2,8 @@
 
 This is the design model of task N014. It checks how two ownership contracts compose in the
 action vocabulary (N004, `src/drive.rs`) and the datagram form (N604). The protocol keeps output
-until exact acceptance and peer acknowledgement. The runtime keeps each accepted submission until
+until exact acceptance and peer acknowledgement, or until an ordered driver of a stream admits it
+(N245). The runtime keeps each accepted submission until
 its terminal event. The sources are in the local design `docs/specs/networking.md`: Backing and
 Completion Ownership, Resource and Progress Bounds, and Datagram Form. The driver side is the
 terminal-release contract of rsasync, which its model R000 checks (`models/operation-ownership/` in
@@ -19,7 +20,7 @@ A partial acceptance keeps the unaccepted suffix of each backing with its writer
 acknowledgement, or an acknowledgement of a number that the sender never sent, changes no
 ownership.
 
-Five concrete failures:
+Six concrete failures:
 
 - The peer acknowledges the first copy of a slice while its retransmission is still in the
   kernel. The protocol frees the slice at the acknowledgement, and the kernel then reads freed
@@ -34,6 +35,8 @@ Five concrete failures:
 - The protocol accepts the whole header of a frame and none of its payload. It drops its views
   of the whole frame, so the payload's backing is released before the protocol accepts its bytes
   (`SpanRelease_bad`).
+- An ordered driver admits a region of a TCP stream, and takes no view of its own. The writer drops
+  its view at the admission, and the kernel then reads freed memory (`AdmitBorrows_bad`).
 
 ## Run it
 
@@ -68,12 +71,12 @@ backings, because `Init` chooses the layout.
 | Part | Model |
 | --- | --- |
 | Backings | The layout `of[s]` gives the backing of each slice, and no step changes it. `Init` has each layout up to a renaming of the backings: with two slices, one backing of two slices, or two backings of one slice each. Each backing is charged once when it is created. A pool slot is a backing whose charge its pool took once, at the construction of the pool. For a slot, `charge[b]` counts the one slot that the backing holds, and the release returns that slot to the pool with no change of the pool's charge. Each holder keeps its own view of each backing that it uses |
-| Writer | It gives its region of `Slices` slices, in stream order, to the protocol. `wr` is the stable offset: the first slice that the protocol has not accepted. The writer keeps a view of each backing of the suffix (`wv`) until it drops the suffix (`wgone`) |
+| Writer | It gives its region of `Slices` slices, in stream order, to the protocol. `wr` is the stable offset: the first slice that the protocol has not accepted. The writer keeps a view of each backing of the suffix that it still owns (`wv`) until it drops the suffix (`wgone`). `Kept` is the first slice of that suffix: `wr`, or `ad` on the stream path |
 | Retransmit store | `st[s]`: `wait` (not accepted), `store` (accepted, not acknowledged), `acked`, or `dropped` (the stream ended first). The store keeps a view of each slice in `store` (`sv`) |
 | Outputs | Each slice goes out in up to `Copies` datagrams: the first one and each retransmission, each with a new packet number. One datagram is one output. It gathers the next copy of each slice in a set of stored slices, so it can hold views of two backings. `fl` holds the outputs in the kernel |
 | Driver | `k[s][c]`: `none` (not submitted), `ref` (refused), `fly` (accepted, result pending), `zc` (the result came, and a notice follows), `res` (the result was terminal), or `ntc` (the notice came). All copies of one output change together. The driver keeps one view of each backing of each output in the kernel (`dv`) |
 | End | `end`: `none`, or the end of the stream: `cancel`, `deadline`, or `close` |
-| Stream | On the stream path, `ad` is the first slice that the driver has not admitted. `Admit(j)` makes the slices `ad .. j` one output in the kernel. `wr` is the first slice that the kernel has not accepted, and `AcceptThrough(j)` moves it. The writer keeps its views until that report |
+| Stream | On the stream path, `ad` is the first slice that the driver has not admitted. `Admit(j)` makes the slices `ad .. j` one output in the kernel. `wr` is the first slice that the kernel has not accepted, and `AcceptThrough(j)` moves it. The driver owns each slice before `ad`, so the admission drops the writer's views of them, and that report changes no view |
 | Release | The release hook of a backing runs in the step that drops its last view. `rel[b]` counts its runs, and `charge[b]` counts the charges that the budget holds for backing `b`. `xv[b]` counts views of `b` that no holder owns |
 | History | `ev`: the kind of the last step. No action reads it. The acknowledgement property and the witnesses read it |
 
@@ -116,12 +119,12 @@ Each known-bad variant still fails its own property under all of them (see the e
      can keep one view of the backing for both. Only a positive count matters (reduction 6), so
      the projection gives that view to each region, and it drops in the same step in each.
 
-     No step adds a view of a backing of which its region holds none. `Accept` needs the
-     writer's suffix, which `SuffixKept` ties to a view. `Send` needs `st[s] = "store"`, which
-     holds exactly when `s \in sv`: `Init` starts both empty, and only `Accept`, `PeerAck`, and
-     `End` change them, together (`BackingRelease.tla` lines 159-160, 249-250, and 268-269). A
-     later region gets its first view of a shared backing as a clone or a view of a live `Lease`
-     of `rstypes`, so no region adds a view to a backing whose count is zero.
+     No step adds a view of a backing of which its region holds none. `Accept` and `Admit` need
+     the writer's suffix, which `SuffixKept` ties to a view. `Send` needs `st[s] = "store"`,
+     which holds exactly when `s \in sv`: `Init` starts both empty, and only `Accept`,
+     `PeerAck`, and `End` change them, together. A later region gets its first view of a shared
+     backing as a clone or a view of a live `Lease` of `rstypes`, so no region adds a view to a
+     backing whose count is zero.
 
      So the views of a region are positive exactly while an obligation of that region holds, by
      `AliveWhileHeld` and `ReleasedAfterLast`. The sum is positive exactly while an obligation of
@@ -171,8 +174,8 @@ pool.
 | `Notice(o)` | Terminal-event table: the zero-copy notice releases the backings of its own request | — | A payload region stays owned until the zero-copy notice of each datagram that carried it | `Notice(g)` |
 | `PeerAck(s, c)` | Datagram Form: acknowledgements name packet numbers; an acknowledgement of a number that the sender never sent shows a faulty peer | `AckError::Duplicate` and `AckError::Unknown`: the acknowledgement refuses and changes no state | RFC 9002 acknowledgement processing; the end of a range's retention at its acknowledgement | — |
 | `End(why)` | Backing and Completion Ownership: cancellation, a dropped future, close, and a request deadline prove no release; final completion releases the remaining ownership | `Progress::Terminal`, and the errors of `Kind::Cancelled` and `Kind::Deadline`. The host keeps each `Output` until its terminal event | Reset, the end of the parent, and the integrity outcome | `CloseDone`, and `EndTask` for a close at shutdown |
-| `Admit(j)` | TCP sends on rsasync (N118): an ordered driver takes consecutive outputs before the kernel accepts a byte; admission releases no capacity and counts no delivery | `Outbound::admit(id)`: the driver owns the whole offered region, and the queue keeps its view until the kernel accepts it. Path `stream` only | — | — |
-| `AcceptThrough(j)` | TCP sends on rsasync (N118): one cumulative report of the kernel releases only the accepted prefix, also inside a later output; a repeated report adds no bytes, and a report past the admitted bytes changes no state | `Outbound::accept_through(end)`: the queue retires each region that the prefix covers, and keeps a view of the suffix of the region in which it ends. `AckError::TooLarge` for a report past the admitted bytes. Path `stream` only | — | — |
+| `Admit(j)` | TCP sends on rsasync (N118): an ordered driver takes consecutive outputs before the kernel accepts a byte; the driver owns each output that it admitted, and admission counts no delivery (N245) | `Outbound::admit(id)`: the driver owns the whole offered region. The queue drops its view, and counts the region and its bytes against its limits until the kernel accepts them. Path `stream` only | — | — |
+| `AcceptThrough(j)` | TCP sends on rsasync (N118): one cumulative report of the kernel counts only the accepted prefix, also inside a later output; a repeated report adds no bytes, and a report past the admitted bytes changes no state | `Outbound::accept_through(end)`: the queue retires the place of each region that the prefix covers, and keeps the byte count of the rest of the region in which it ends. `AckError::TooLarge` for a report past the admitted bytes. Path `stream` only | — | — |
 
 ## Properties
 
@@ -182,11 +185,11 @@ pool.
 | `ChargedOnce` | The budget charges each backing once while it is alive, and not after its release. A pool slot holds one slot of its pool while it is alive, and its release returns that slot | Invariant |
 | `ReleaseAtMostOnce` | Release occurs once: the hook of a backing never runs a second time | Invariant |
 | `ReleasedAfterLast` | Release occurs after the last obligation ends: when no obligation of a backing remains, its hook has run. It runs in the step that drops the last view, so a leak shows as a violation | Invariant |
-| `SuffixKept` | Partial acceptance preserves the suffix: the writer keeps a view of each backing of a slice that the protocol has not accepted, until the writer drops it | Invariant |
+| `SuffixKept` | Partial acceptance and admission preserve the suffix: the writer keeps a view of each backing of a slice that it still owns, until the writer drops it | Invariant |
 | `AckKeepsOwnership` | Repeated or unknown acknowledgements change no ownership: such a step changes no variable except `ev` | Action property |
 
 Each invariant applies to each backing of the layout. `TypeOK` is also an invariant of each main
-profile. The obligations of a backing are the writer's unaccepted suffix in it, each of its
+profile. The obligations of a backing are the suffix in it that the writer still owns, each of its
 slices in the store, and each copy of its slices in `fly` or `zc`. They come from the logical
 state, not from the views, so a holder that drops its view too early shows as a violation.
 `AckKeepsOwnership` reads the class of the step from `ev`. TLC checks an action property on each
@@ -230,7 +233,8 @@ property, at the declared bounds.
 | `DoubleRelease_bad` | A close runs the release hook again for each backing that no view holds | `ReleaseAtMostOnce` |
 | `UnknownAck_bad` | An acknowledgement of a number that the sender never sent ends the store's retention of its slice | `AckKeepsOwnership` |
 | `GatherOneView_bad` | The driver keeps a view of the backing of the first slice of an output only. So the other backing of a gathered output is released while the kernel reads it | `AliveWhileHeld` |
-| `AdmitAccepts_bad` | On the stream path, the admission of an output drops the writer's views of its slices, as if the kernel had accepted them. So a backing is released at the result of the driver while the kernel has not reported its bytes | `AliveWhileHeld` |
+| `AdmitBorrows_bad` | On the stream path, the driver admits an output and takes no view of its own, as if the writer kept the slices for it. The writer dropped its views, so the backing is released while the kernel reads it | `AliveWhileHeld` |
+| `AdmitRetains_bad` | On the stream path, the writer keeps its views of the admitted slices until the kernel reports them. So a backing stays after its last use while no turn reads the report, as the slot of a connection that waits for its next request | `ReleasedAfterLast` |
 | `SpanRelease_bad` | A partial acceptance that covers the first region of the output, the run of slices of one backing, drops each view of the writer. So the next backing is released while the protocol has not accepted its bytes | `AliveWhileHeld` |
 
 `SpanRelease_bad` stays for its own defect: a release of the next backing at a partial acceptance
@@ -301,46 +305,50 @@ The shortest counterexamples, as actions and observations, with the layout of ea
   while its copy is in `fly`.
 - `SpanRelease_bad`, layout `<<1, 2>>`: `Accept(1)`. The writer drops its view of backing 2, and
   backing 2 is released before the protocol accepts its slice.
+- `AdmitBorrows_bad`, layout `<<1, 2>>`: `Admit(1)`. No holder has a view of backing 1, and it is
+  released while its output is in `fly`.
+- `AdmitRetains_bad`, layout `<<1, 2>>`: `Admit(1)`; the terminal `Result` of that output. No
+  obligation of backing 1 remains, and the writer still keeps its view, so the release did not run.
 
 ## Evidence record
 
-Each profile ran one time on this Mac on 2026-11-28, at the model digest
-`sha256:8b757a92e0e1605929a912e03a2bd52a886b900438c7636e9455cc9832dbc1d6` (29 files) that the
-command printed (N121). Only this README changed after the run, and the source copy of each
+Each profile ran one time on this Mac on 2026-12-21, at the model digest
+`sha256:f0a4259a257dd20d983e348ec2464e0172b0ee33bcea75dfdbc945bf6cf24310` (30 files) that the
+command printed (N245). Only this README changed after the run, and the source copy of each
 profile equals the current module and its configuration. The tools were temurin-jre
-`21.0.13.1+2`, tla2tools `1.8.0+bc1b506bdcad`, and Apalache `0.63.0`. TLC ran each profile with
+`21.0.13.1+2`, tla2tools `1.8.0+7c00e6c4f31e`, and Apalache `0.63.0`. TLC ran each profile with
 `-workers auto` and the default memory settings.
 
 ```sh
 cargo xtask model backing-release
 ```
 
-The host: macOS 27.2.1, Darwin 27.2.0 arm64, MacBookPro18,3, 10 CPUs, 16 GiB. Another session
-ran a test suite on the Mac during part of the run, so the times are functional evidence only.
+The host: macOS 27.2.1, Darwin 27.2.0 arm64, MacBookPro18,3, 10 CPUs, 16 GiB. Other
+sessions used the Mac during the run, and the run had a low priority, so the times are functional
+evidence only.
 
 | Profile | Verdict | Distinct states | Depth | Time |
 | --- | --- | ---: | ---: | ---: |
-| `BackingRelease.cfg` | ok: complete, 0 states left on the queue | 107,482 | 16 | 2.23 s |
-| `BackingRelease.Copies3.cfg` | ok: complete, 0 states left on the queue | 2,760,450 | 21 | 154.22 s |
-| `BackingRelease.Slices3.cfg` | ok: complete, 0 states left on the queue | 25,161,615 | 21 | 746.46 s |
-| `BackingRelease.Stream.cfg` | ok: complete, 0 states left on the queue | 3,986 | 11 | 0.80 s |
-| `BackingRelease.StreamSlices3.cfg` | ok: complete, 0 states left on the queue | 68,120 | 13 | 1.76 s |
+| `BackingRelease.cfg` | ok: complete, 0 states left on the queue | 107,482 | 16 | 2.39 s |
+| `BackingRelease.Copies3.cfg` | ok: complete, 0 states left on the queue | 2,760,450 | 22 | 54.12 s |
+| `BackingRelease.Slices3.cfg` | ok: complete, 0 states left on the queue | 25,161,615 | 22 | 1,359.97 s |
+| `BackingRelease.Stream.cfg` | ok: complete, 0 states left on the queue | 3,986 | 10 | 0.80 s |
+| `BackingRelease.StreamSlices3.cfg` | ok: complete, 0 states left on the queue | 68,120 | 13 | 1.89 s |
 
-The datagram profiles found the same distinct states as the record of N014 (`b55e2778`, on
-2026-11-16 and 2026-11-17), so the stream path left the datagram path unchanged. The depth of
-`Slices3` was 22 in that record, on 16 workers. TLC reports the depth of a search with several
-workers only approximately, and the distinct states are equal.
+Each profile of this table found the same distinct states as the record of N121 (`a4a13d0`, on
+2026-11-28): N245 changed which views a state has, and no step of the logical state. TLC reports
+the depth of a search with several workers only approximately.
 
-Each known-bad profile checks one property, and it violated that property, in 0.45 to 1.03
+Each known-bad profile checks one property, and it violated that property, in 0.42 to 0.70
 seconds:
 
 - `AliveWhileHeld`: `ReleaseAtAck_bad`, `DeadlineRelease_bad`, `GatherOneView_bad`,
-  `SpanRelease_bad`, and `AdmitAccepts_bad`.
+  `SpanRelease_bad`, and `AdmitBorrows_bad`.
 - `SuffixKept`: `WholeRelease_bad`.
 - `ChargedOnce`: `ChargePerCopy_bad`.
-- `ReleasedAfterLast`: `RefusalLeak_bad`.
+- `ReleasedAfterLast`: `RefusalLeak_bad` and `AdmitRetains_bad`.
 - `ReleaseAtMostOnce`: `DoubleRelease_bad`.
 - `AckKeepsOwnership`: `UnknownAck_bad`.
 
-Each of the thirteen witnesses reached its target, in 0.50 to 1.71 seconds. This is a complete
+Each of the thirteen witnesses reached its target, in 0.43 to 1.41 seconds. This is a complete
 bounded model result under the assumptions and reductions above. It proves no Rust code.

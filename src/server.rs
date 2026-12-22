@@ -1066,6 +1066,16 @@ impl Http {
         }
     }
 
+    /// Whether work waits for output to go: the next request of HTTP/1.1, which comes after the
+    /// response before it, or the work of HTTP/2 streams that found no room.
+    fn output_waits(&self) -> bool {
+        match self.link.engine_ref() {
+            Protocol::H1(_, h1) => h1.next.is_some(),
+            Protocol::H2(_, h2) => h2.output_full,
+            Protocol::Pending => false,
+        }
+    }
+
     /// The deadline of the version: of an HTTP/2 connection with no stream.
     fn version_deadline(&self) -> Option<Deadline> {
         match self.link.engine_ref() {
@@ -1111,7 +1121,11 @@ impl Io for Http {
                 deadline,
             },
             Wait::Until { blocked, deadline: own } => Wait::Until {
-                blocked,
+                blocked: if self.output_waits() {
+                    blocked.or_output()
+                } else {
+                    blocked
+                },
                 deadline: earliest(own, deadline),
             },
             wait => wait,

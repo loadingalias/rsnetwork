@@ -201,6 +201,10 @@ pub struct Http<B: Share<Connection = server::Http>> {
     /// The registration of [`request`](Self::request) after [`own_io`](Self::own_io): the owner of
     /// the I/O of the connection.
     owner: Option<Registration>,
+    /// The timer of the owner, with its charge. It lasts across the calls, so a deadline that
+    /// moves later at each request costs no timer operation. With no memory for it, each call has
+    /// its own timer.
+    timer: Option<(Pin<Box<B::Timer>>, Permit)>,
 }
 
 /// A connection that drops gives up its drive, so a call that waits drives.
@@ -225,6 +229,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             budget: pools.budget().clone(),
             handle: Handle::new(server, stream, pools)?,
             owner: None,
+            timer: None,
         })
     }
 
@@ -240,7 +245,14 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// A handler that needs room waits for the loop. Call [`yield_drive`](Self::yield_drive)
     /// before you run an HTTP/2 handler in the task of the loop.
     pub fn own_io(&mut self) {
-        self.owner.get_or_insert_with(|| self.handle.own());
+        if self.owner.is_none() {
+            self.owner = Some(self.handle.own());
+            let charge = self.budget.reserve(size_of::<B::Timer>() as u64).ok();
+            self.timer = charge.and_then(|charge| {
+                let timer = Box::try_new(B::Timer::default()).ok()?;
+                Some((Box::into_pin(timer), charge))
+            });
+        }
     }
 
     /// Gives the next request on its own exchange when it arrives. Gives `None` when the
@@ -256,7 +268,10 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             })
         };
         let request = match &mut self.owner {
-            Some(owner) => self.handle.until_owned(owner, call).await,
+            Some(owner) => {
+                let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
+                self.handle.until_owned(owner, timer, call).await
+            }
             None => self.handle.until(Waits::Connection, call).await,
         };
         let request = request?.flatten();
@@ -475,7 +490,12 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
 
     /// How much of the response the transport accepted, or `None` before the response.
     pub fn delivery(&self) -> Option<Delivery> {
-        self.handle.look(|server| server.delivery(self.stream))
+        B::with(&self.handle.0, |state| {
+            let socket = &mut state.transport_mut().socket;
+            // A connection that waits only for input takes no wake for the output that went.
+            socket.settle();
+            socket.connection().delivery(self.stream)
+        })
     }
 
     /// Gives `read` what the TLS handshake negotiated, or `None` over TCP, and gives what `read`

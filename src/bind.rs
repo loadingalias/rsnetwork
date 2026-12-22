@@ -121,8 +121,9 @@ pub trait Transport: Sized {
     /// can keep the value of the call in `state`, when `hold` allows it. Then it gives the value
     /// after it took the output of the call. With [`Hold::Never`], a turn whose call gives a value
     /// gives `Done` with no interest, and moves no bytes: the call that drives moves them at its
-    /// next turn, with the bytes of each call before it. Refuses with the error of `call` or of
-    /// the transport.
+    /// next turn, with the bytes of each call before it. [`Hold::Owner`] does the same, and
+    /// tells that no call waits for output to go. Refuses with the error of `call` or of the
+    /// transport.
     fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut Self::Connection, Instant) -> Result<Option<T>, Error>,
@@ -153,6 +154,10 @@ pub trait Transport: Sized {
         timer: Pin<&mut Self::Timer>,
         state: &mut Self::Call<T>,
     ) -> Result<bool, Error>;
+
+    /// Gives the connection the bytes that the transport took since the last turn, with no wait.
+    /// A transport that learns them in its turn does nothing.
+    fn settle(&mut self) {}
 
     /// Whether `deadline` came: else `cx` wakes at it, through `timer`. Refuses as
     /// [`ready`](Self::ready) does.
@@ -209,6 +214,11 @@ pub enum Hold {
     /// after this call: the call gives its value at once, and moves no bytes. So one move takes
     /// the output of each call before it.
     Never,
+    /// The owner of the I/O calls, and no other call waits. Its call gives its value at once, as
+    /// with [`Never`](Self::Never), and its next call moves the bytes. No call waits for output
+    /// to go. So a turn with no value, on a connection that waits only for input, need not turn
+    /// again or wake because the transport took output: the next turn learns it.
+    Owner,
 }
 
 /// Calls `call` with the time now until it gives a value, and gives that value. This is the step
@@ -369,14 +379,17 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
     }
 
     /// Calls `call` as [`until`](Self::until) does, for the owner of the I/O of the connection:
-    /// its registration lasts across its calls, as [`shared::Shared::own`] says.
+    /// its registration lasts across its calls, as [`shared::Shared::own`] says, and so does
+    /// `kept`, its timer, when it has one.
     async fn until_owned<T>(
         &self,
         owner: &mut shared::Registration,
+        kept: Option<Pin<&mut B::Timer>>,
         mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
         let mut state = Some(B::Call::default());
-        let mut timer = pin!(B::Timer::default());
+        let mut own = pin!(B::Timer::default());
+        let mut timer = kept.unwrap_or(own.as_mut());
         // A cancelled request cannot wake again to move the bytes of a waiting handler.
         let mut owner = DropGuard::new(owner, |owner| self.leave(owner));
         let result = poll_fn(|cx| self.poll(cx, &mut owner, &mut state, &mut call, timer.as_mut())).await;
@@ -425,10 +438,10 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
                         // The owner asks for the next request at once. Move the output and
                         // compute the wait when it runs out of requests.
                         let owner = registration.owner;
-                        let hold = if !owner && shared.alone(registration) {
-                            Hold::Output
-                        } else {
-                            Hold::Never
+                        let hold = match (owner, shared.alone(registration)) {
+                            (false, true) => Hold::Output,
+                            (true, true) => Hold::Owner,
+                            (_, false) => Hold::Never,
                         };
                         let turn = |link: &mut Link<B, A>| {
                             let state = state.get_or_insert_default();

@@ -29,7 +29,7 @@ use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
 use rsasync::task::{TimerRefused, timer};
 use rsasync::timer::{Refused as Storage, Timer};
 use rsnetwork::bind::{self, Hold, Share, Transport};
-use rsnetwork::drive::{Ecn, Endpoint, Error, Kind, Outstanding};
+use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Pools, Wait};
 use rsnetwork::time::{Deadline, Instant};
@@ -314,6 +314,12 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             .map_or(Ok(false), |deadline| expired(cx, deadline, timer.get_mut()))
     }
 
+    fn settle(&mut self) {
+        if let Some(stream) = &self.stream {
+            self.link.progress(stream, &mut self.connection);
+        }
+    }
+
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Armed>) -> Result<bool, Error> {
         expired(cx, deadline, timer.get_mut())
     }
@@ -507,7 +513,9 @@ impl Link {
         hold: Hold,
         now: Instant,
     ) -> Result<Turn<T, Interest>, Error> {
-        let mut moved = self.progress(stream, connection);
+        // The call of this turn sees the bytes that the kernel took. Only another call that
+        // waits needs one more turn for them.
+        let mut moved = self.progress(stream, connection) && hold == Hold::Never;
         if let Some(region) = self.held.take() {
             self.give(connection, region);
             moved |= self.held.is_none();
@@ -538,16 +546,17 @@ impl Link {
         };
         // The call that waits seals and queues this output with that of each call before it, at
         // its next turn. With no interest, the shared record wakes it.
-        if hold == Hold::Never
+        if hold != Hold::Output
             && let Some((value, _)) = given
         {
             return Ok(Turn::Done(Some(value), None));
         }
+        let before = (hold == Hold::Owner).then(|| connection.wait());
         self.send(stream, connection)?;
         let wait = connection.wait();
         if let Some((value, owes)) = given {
             if !owes || self.in_queue(connection) {
-                return Ok(Turn::Done(Some(value), self.interest(wait)));
+                return Ok(Turn::Done(Some(value), self.interest(wait, true)));
             }
             // The output of the call cannot go: the call gives the failure, not its value.
             if self.failed {
@@ -563,7 +572,19 @@ impl Link {
         if moved || self.held.is_some() {
             return Ok(Turn::Now);
         }
-        match self.interest(wait) {
+        // No call waits for output to go. So a connection that waited only for input before the
+        // send waits only for input after it: the seal asks for one more drive, which has no work,
+        // and the next turn reads the bytes that the kernel took.
+        let (wait, settles) = match before {
+            Some(
+                before @ Wait::Until {
+                    blocked: Blocked::Input,
+                    ..
+                },
+            ) if !matches!(wait, Wait::Ended(_)) && self.in_queue(connection) => (before, false),
+            _ => (wait, true),
+        };
+        match self.interest(wait, settles) {
             None => Ok(Turn::Now),
             Some(Interest {
                 input: false,
@@ -575,8 +596,9 @@ impl Link {
         }
     }
 
-    /// What the transport waits for, or `None` when the connection has work now.
-    fn interest(&self, wait: Wait) -> Option<Interest> {
+    /// What the transport waits for, or `None` when the connection has work now. With `settles`,
+    /// it also waits for the kernel to take the next byte.
+    fn interest(&self, wait: Wait, settles: bool) -> Option<Interest> {
         let (input, deadline) = match wait {
             Wait::Now => return None,
             Wait::Until { blocked, deadline } => (blocked.reads(), deadline),
@@ -587,7 +609,7 @@ impl Link {
             input: input && self.reading && self.held.is_none(),
             room: self.full,
             // The next byte that the kernel takes moves the connection.
-            settled: (self.accepted < self.admitted).then(|| self.accepted + 1),
+            settled: (settles && self.accepted < self.admitted).then(|| self.accepted + 1),
             deadline,
         })
     }

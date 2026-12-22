@@ -302,7 +302,11 @@ pub struct Outbound {
 
 /// A region in an [`Outbound`] queue.
 struct Queued {
-    region: Lease,
+    /// The region, or `None` after the driver took it: then only the driver keeps its bytes, and
+    /// frees them when the kernel took them, with no call of the queue.
+    region: Option<Lease>,
+    /// The bytes of the region that the transport has not accepted.
+    len: usize,
     /// The region holds body bytes, not framing.
     payload: bool,
 }
@@ -392,7 +396,11 @@ impl Outbound {
         let Some(end) = self.pushed.checked_add(len as u64) else {
             return Err(region);
         };
-        self.regions.push_back(Queued { region, payload });
+        self.regions.push_back(Queued {
+            region: Some(region),
+            len,
+            payload,
+        });
         self.pushed = end;
         Ok(())
     }
@@ -420,7 +428,7 @@ impl Outbound {
         if self.outstanding.is_some() {
             return None;
         }
-        let region = self.regions.get(self.admitted)?.region.clone();
+        let region = self.regions.get(self.admitted)?.region.clone()?;
         let id = ActionId(self.next);
         self.next = self.next.checked_add(1)?;
         self.outstanding = Some(id);
@@ -448,9 +456,11 @@ impl Outbound {
 
     /// Records that the ordered driver took the whole offered region. Gives its ending byte offset.
     ///
-    /// The host can now submit the next region. The queue retains the bytes until kernel acceptance.
+    /// The host can now submit the next region. The queue counts the bytes until kernel
+    /// acceptance, and drops its lease of them: the driver owns the region.
     pub fn admit(&mut self, id: ActionId) -> Result<u64, AckError> {
         let len = self.offered_len(id)?;
+        self.regions[self.admitted].region = None;
         self.admitted_bytes = self.admitted_bytes.strict_add(len as u64);
         self.admitted += 1;
         self.outstanding = None;
@@ -474,7 +484,7 @@ impl Outbound {
 
     fn offered_len(&self, id: ActionId) -> Result<usize, AckError> {
         match self.outstanding {
-            Some(offered) if offered == id => Ok(self.regions[self.admitted].region.initialized()),
+            Some(offered) if offered == id => Ok(self.regions[self.admitted].len),
             _ if id.0 < self.next => Err(AckError::Duplicate),
             _ => Err(AckError::Unknown),
         }
@@ -488,13 +498,15 @@ impl Outbound {
                 .regions
                 .front_mut()
                 .expect("the accepted prefix fits the queued regions");
-            let len = front.region.initialized();
-            let take = len.min(usize::try_from(bytes).unwrap_or(usize::MAX));
+            let take = front.len.min(usize::try_from(bytes).unwrap_or(usize::MAX));
             self.accepted.add(take as u64, front.payload);
-            if take == len {
+            if take == front.len {
                 self.regions.pop_front();
             } else {
-                front.region = front.region.view(take..).expect("the suffix is within the region");
+                front.len -= take;
+                if let Some(region) = &mut front.region {
+                    *region = region.view(take..).expect("the suffix is within the region");
+                }
             }
             bytes -= take as u64;
         }

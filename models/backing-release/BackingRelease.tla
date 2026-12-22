@@ -21,13 +21,15 @@
 (* Path "stream" checks the output of a TCP stream instead: an ordered     *)
 (* driver admits consecutive outputs before the kernel accepts a byte, and *)
 (* one cumulative report of the kernel can end inside a later output       *)
-(* (networking.md, "TCP sends on rsasync"). It has no retransmit store.    *)
+(* (networking.md, "TCP sends on rsasync"). The driver owns each slice     *)
+(* that it admitted, and the report only counts bytes. The path has no     *)
+(* retransmit store.                                                       *)
 (*                                                                         *)
 (* Each holder keeps its own view of each backing that it uses. The       *)
 (* release hook of a backing runs in the step that drops its last view.   *)
 (* The properties compare the views of each backing with the obligations  *)
-(* that the design names: the writer's unaccepted suffix, the store's     *)
-(* unacknowledged slices, and each kernel use.                            *)
+(* that the design names: the suffix that the writer still owns, the      *)
+(* store's unacknowledged slices, and each kernel use.                    *)
 (*                                                                         *)
 (* Bug selects one known-bad variant. "none" is the design.                *)
 (***************************************************************************)
@@ -41,7 +43,7 @@ CONSTANTS
 
 Bugs == {"none", "ReleaseAtAck", "WholeRelease", "DeadlineRelease",
          "ChargePerCopy", "RefusalLeak", "UnknownAck", "DoubleRelease",
-         "GatherOneView", "SpanRelease", "AdmitAccepts"}
+         "GatherOneView", "SpanRelease", "AdmitBorrows", "AdmitRetains"}
 
 ASSUME
     /\ Slices \in Nat \ {0}
@@ -109,11 +111,15 @@ Views(b) ==
 
 InKernel(s, c) == k[s][c] \in {"fly", "zc"}
 
-\* An obligation that the design names keeps backing b: the writer's
-\* unaccepted suffix in b, a slice of b that the store must send again, or a
+\* The first slice that the writer still owns: the first one that the protocol
+\* has not accepted, or on the stream path, that the driver has not admitted.
+Kept == IF Path = "stream" THEN ad ELSE wr
+
+\* An obligation that the design names keeps backing b: the suffix in b that
+\* the writer still owns, a slice of b that the store must send again, or a
 \* kernel use of a slice of b.
 Held(b) ==
-    \/ ~wgone /\ b \in BackingsIn(wr, Slices)
+    \/ ~wgone /\ b \in BackingsIn(Kept, Slices)
     \/ \E s \in S : of[s] = b /\ st[s] = "store"
     \/ \E s \in S, c \in C : of[s] = b /\ InKernel(s, c)
 
@@ -287,9 +293,11 @@ End(why) ==
 
 \* The ordered driver of a stream admits the slices ad .. j as one output.
 \* It keeps a view of each backing of the output until its terminal event, and
-\* the writer keeps its views until the kernel accepts the bytes.
-\* AdmitAccepts: the admission drops the writer's views of the admitted
-\* slices, as if the kernel had accepted them.
+\* the writer keeps only its views of the slices after them.
+\* AdmitBorrows: the driver takes no view of its own, as if the writer kept
+\* the admitted slices for it.
+\* AdmitRetains: the writer keeps its views of the admitted slices until the
+\* kernel reports them.
 Admit(j) ==
     LET o == {<<s, 1>> : s \in ad .. j}
     IN /\ Path = "stream"
@@ -300,22 +308,22 @@ Admit(j) ==
        /\ ad' = j + 1
        /\ k' = [s \in S |-> [c \in C |-> IF <<s, c>> \in o THEN "fly" ELSE k[s][c]]]
        /\ fl' = fl \cup {o}
-       /\ dv' = dv \cup {<<o, b>> : b \in Out(o)}
-       /\ wv' = IF Bug = "AdmitAccepts" THEN wv \cap BackingsIn(j + 1, Slices) ELSE wv
+       /\ dv' = IF Bug = "AdmitBorrows" THEN dv ELSE dv \cup {<<o, b>> : b \in Out(o)}
+       /\ wv' = IF Bug = "AdmitRetains" THEN wv ELSE BackingsIn(j + 1, Slices)
        /\ ev' = "admit"
        /\ Settle(Zero, Zero)
 
 \* The kernel reports that it accepted each slice through j: one prefix of
-\* the admitted slices, which can end inside an admitted output. The writer
-\* keeps its view of each backing of the rest. A repeated or older report
-\* changes nothing, and a report past the admitted slices refuses and
-\* changes nothing.
+\* the admitted slices, which can end inside an admitted output. The report
+\* counts the bytes, and changes no view: the driver owns them. A repeated or
+\* older report changes nothing, and a report past the admitted slices refuses
+\* and changes nothing.
 AcceptThrough(j) ==
     /\ Path = "stream"
     /\ UNCHANGED <<of, ad, wgone, st, k, fl, end, sv, dv, xv>>
     /\ IF wr <= j /\ j < ad
        THEN /\ wr' = j + 1
-            /\ wv' = wv \cap BackingsIn(j + 1, Slices)
+            /\ wv' = IF Bug = "AdmitRetains" THEN wv \cap BackingsIn(j + 1, Slices) ELSE wv
             /\ ev' = "accept"
        ELSE /\ UNCHANGED <<wr, wv>>
             /\ ev' = IF j < wr THEN "repeat" ELSE "unknown"
@@ -367,9 +375,9 @@ ReleaseAtMostOnce == \A b \in Used : rel[b] <= 1
 \* runs in the step that ends its last obligation.
 ReleasedAfterLast == \A b \in Used : ~Held(b) => rel[b] = 1
 
-\* After a partial acceptance, the writer keeps a view of each backing of the
-\* suffix that the protocol has not accepted, until the writer drops it.
-SuffixKept == \A b \in Used : (~wgone /\ b \in BackingsIn(wr, Slices)) => b \in wv
+\* After a partial acceptance or admission, the writer keeps a view of each
+\* backing of the suffix that it still owns, until the writer drops it.
+SuffixKept == \A b \in Used : (~wgone /\ b \in BackingsIn(Kept, Slices)) => b \in wv
 
 \* A repeated acknowledgement and an acknowledgement of a number that the
 \* sender never sent change no ownership.

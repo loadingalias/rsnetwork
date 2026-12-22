@@ -200,7 +200,7 @@ impl<C: Io> Transport for Socket<C> {
         };
         if let Some(value) = call(&mut self.connection, now)? {
             // With no interest, the shared record wakes the call that drives.
-            if hold == Hold::Never {
+            if hold != Hold::Output {
                 return Ok(Turn::Done(Some(value), None));
             }
             // The output of the call goes now, also when the next call comes late. A pump

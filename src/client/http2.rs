@@ -168,6 +168,8 @@ pub struct Http2 {
     end: Option<Error>,
     /// The application closed the client.
     closing: bool,
+    /// The last [`settle`](Self::settle) found no room in the output queue.
+    output_full: bool,
     /// The server sent GOAWAY.
     goaway: bool,
     watch: Watch,
@@ -252,6 +254,7 @@ impl Http2 {
             _charge: charge,
             end: None,
             closing: false,
+            output_full: false,
             goaway: false,
             watch: Watch::new(),
         })
@@ -783,10 +786,13 @@ impl Http2 {
     /// read, the resets of the client, and the end of each stream that the application left. A
     /// call that finds no room in the output queue waits for the next drive.
     fn settle(&mut self) -> Result<(), Error> {
+        self.output_full = false;
         if matches!(self.link.wait(), Wait::Ended(_)) {
             self.exchanges.retain(|exchange| !exchange.left);
             return Ok(());
         }
+        // Each return before the end of the loop found no room.
+        self.output_full = true;
         let mut index = 0;
         while index < self.exchanges.len() {
             if self.end_body(index)? {
@@ -812,6 +818,7 @@ impl Http2 {
                 return Ok(());
             }
         }
+        self.output_full = false;
         Ok(())
     }
 
@@ -1066,8 +1073,10 @@ impl Io for Http2 {
             .map(Exchange::timer)
             .fold(None, earliest);
         match self.link.wait() {
+            // The transport took the output that the work of a stream waited for.
+            Wait::Until { .. } if self.output_full && self.link.outstanding().is_empty() => Wait::Now,
             Wait::Until { blocked, deadline: own } => Wait::Until {
-                blocked,
+                blocked: if self.output_full { blocked.or_output() } else { blocked },
                 deadline: earliest(own, deadline),
             },
             wait => wait,

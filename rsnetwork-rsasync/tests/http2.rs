@@ -21,7 +21,8 @@ mod support;
 mod peer;
 use peer::{C31, frame, preface, raw};
 
-use core::num::NonZeroUsize;
+use core::alloc::Layout;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
@@ -36,9 +37,11 @@ use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::{Operation, Request};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::h2;
+use rsnetwork::host::Pools;
 use rsnetwork::server::{self, Closed, Delivery};
+use rsnetwork::tls::RECORD_BYTES_MAX;
 use rsnetwork::value::{Method, Target};
-use rsnetwork_rsasync::server::{Exchange, Report};
+use rsnetwork_rsasync::server::{Exchange, Http, Report};
 use rsnetwork_rsasync::{Clock, Tcp, client};
 use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, join, ok, once, region, within};
 
@@ -978,6 +981,43 @@ each_mode! {
                 ),
                 "{delivery:?}"
             );
+        });
+    }
+
+    #[test]
+    fn a_connection_that_waits_only_for_input_gives_the_delivery_of_its_response_and_holds_no_slot() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let collected = Count::new();
+            let serving = mode::spawn({
+                let collected = Arc::clone(&collected);
+                async move {
+                    let slot = Layout::array::<u8>(RECORD_BYTES_MAX).unwrap();
+                    let pools = Pools::new(&support::budget(), NonZeroU32::MIN, slot);
+                    let core = support::core_h2_server(Transport::Tls);
+                    let mut server = Http::new(core, mode::accept(&mut listener).await, pools.clone()).unwrap();
+                    server.own_io();
+                    let mut exchange = server.request().await.unwrap().expect("a request");
+                    exchange.respond(&ok(None)).await.unwrap();
+                    exchange.write(&Lease::from(&b"hello"[..])).await.unwrap();
+                    exchange.finish().await.unwrap();
+                    // One poll of the owner sends the response. No later poll turns the connection.
+                    let mut request = pin!(server.request());
+                    assert!(once(request.as_mut()).await.is_none(), "the client sends no other request");
+                    collected.reach(1).await;
+                    // The local worker of the connection sealed the records in the slot of this thread.
+                    let free = pools.with(|pool| pool.acquire().is_ok()).unwrap();
+                    (exchange.delivery(), free)
+                }
+            });
+            let client = mode::h2_client(Transport::Tls, address).await;
+            let mut exchange = client.send(&request(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
+            exchange.response().await.unwrap();
+            assert_eq!(collect(&mut exchange).await.1, b"hello");
+            collected.raise();
+            let (delivery, free) = within(join(serving)).await;
+            assert_eq!(delivery, Some(Delivery::Complete { accepted: 5 }));
+            assert!(free, "the connection holds the slot of its records after the kernel took them");
         });
     }
 

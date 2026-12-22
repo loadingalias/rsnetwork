@@ -372,6 +372,11 @@ A local worker drains its own queues. In the movable pool, the worker that start
 On HTTP/2, each stream can hold one body chunk. A write returns when the connection accepts that chunk.
 The next write waits for room. The client driver or server connection task sends chunks as the peer gives credit.
 
+A connection task that waits only for input takes no wake when the kernel accepts its output.
+Its next turn reads the accepted bytes, and `Exchange::delivery` of a server reads them at each call.
+The task wakes for them only while something waits for them: a handler that waits for room, the next
+HTTP/1.1 request, a reset that found no room, or the close.
+
 For a TLS stream or an HTTP/1.1 connection, the following rules apply.
 
 - A write waits for space in the send queue. It returns when the queue accepts all the bytes or TLS records.

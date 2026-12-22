@@ -138,6 +138,7 @@ Use this path when the driver owns admitted regions and sends their bytes in str
 
 1. Take the next region with `output(&mut pool)`. Give it to the driver within its byte and region limits.
 2. On admission, call `admit(id)`. Save the returned ending byte offset if you need to wait for that region.
+   The queue then keeps only the byte count of the region. The driver owns the bytes, and frees them after their last use.
 3. On refusal, call `ack(id, 0)`. Wait for capacity or return the driver's terminal error.
 4. Continue taking regions while the driver has room.
 5. When the kernel accepts bytes, call `accept_through(end)` with the total since the first output on the connection.
@@ -247,6 +248,7 @@ it keeps between its polls.
 | `Interest` | What the connection waits for: the events of the socket, and a deadline. Its `host::shared::Interest::covers(other)` tells whether a wait for it wakes at each event of `other`, or before it |
 | `ready(cx, interest, timer, state)` | Make `cx` wake at each event of `interest`, and give `true` when one is ready now. Only one call of a connection waits for the socket at a time |
 | `Call<T>` | The state of one call between its polls, for example a wait for a slot of the pool. Its `Default` is the state of a new call |
+| `settle()` | Give the connection the bytes that the socket took since the last turn, with no wait. The default does nothing, for a socket that learns them in its turn. `Exchange::delivery` calls it first |
 | `Timer`, `expired(cx, deadline, timer)` | The timer of one call, and whether `deadline` came. Each call pins its timer, so a timer of the runtime that must not move can be it |
 | `proceed(cx)` | One unit of the cooperative budget of the task, for a turn that does not wait. A runtime with no budget gives `Poll::Ready(())` |
 | `now()` | The time now, on the clock of the connection |
@@ -258,6 +260,11 @@ then keep the value in `state` until the socket took that output. With `Hold::Ne
 waits. When `call` gives a value and queued output, give `Turn::Done(value, None)` at once, and do
 not move that output: the shared record wakes the call that waits, and its next turn moves the
 output of several calls together. The HTTP/2 client driver can also combine writes across streams.
+`Hold::Owner` is the call of the owner of the I/O while no other call waits. Give a value at once,
+as with `Hold::Never`. No call then waits for output to go. So when `call` gives no value and the
+wait of the connection names only `Blocked::Input`, a turn whose output all went can give
+`Turn::Wait` with no interest in that output. The next turn learns which bytes the socket took. A
+binding can also treat `Hold::Owner` as `Hold::Never`, at the cost of one more turn or wake.
 A socket that drops before the release of its connection resets the connection.
 
 `bind::Share` has these items:

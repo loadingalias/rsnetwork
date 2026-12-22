@@ -104,7 +104,7 @@ A `Received` is one received region with its facts:
 | `limit()`, `free()` | The most regions that the queue holds, and the number that it can take now |
 | `submit()` | Offers the next region in stream order. It returns `None` while an offer needs a result or when no region remains to offer |
 | `ack(id, accepted)` | Acknowledges that the transport accepted the first `accepted` bytes of output `id`. The next output gives the bytes after them, at the same address, with no copy |
-| `admit(id)` | Records that the driver took the whole offered region. Returns its ending byte offset and makes the next region available |
+| `admit(id)` | Records that the driver took the whole offered region. Returns its ending byte offset and makes the next region available. The queue drops its lease of the region and counts its bytes until `accept_through` reports them |
 | `accept_through(end)` | Records the kernel-accepted prefix from the start of this queue, in bytes. The prefix can cross several regions. Repeated or older offsets add no bytes |
 | `outstanding()` | Gives the total pending regions and bytes, the current offer ID, and the admitted regions and bytes within those totals. Its `unqueued_bytes` is 0: the `outstanding()` of a connection adds the bytes that its engine holds before the queue, for example TLS plaintext that waits for its seal |
 

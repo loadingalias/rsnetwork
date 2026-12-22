@@ -18,7 +18,8 @@ when you change one of its rules or the wire format that the rules constrain.
   that a partial acceptance keeps the suffix of each backing with its writer, and that a
   repeated or unknown acknowledgement changes no ownership. Its stream path checks the output of
   a TCP stream to an ordered driver: the driver admits consecutive outputs before the kernel
-  accepts a byte, and one report of the kernel can end inside a later output. The
+  accepts a byte, and one report of the kernel can end inside a later output. The driver owns each
+  output from its admission, and the report only counts bytes. The
   [boundary assumptions](#backing-release-boundary-assumptions) below state what it takes from
   the runtime.
 
@@ -130,10 +131,10 @@ you record evidence.
 ## Backing-release boundary assumptions
 
 The backing-release model composes two ownership contracts. The protocol keeps output until
-exact acceptance and peer acknowledgement. The rsasync driver keeps each accepted submission
-until its terminal event. The model takes the driver side from rsasync's terminal-release
-contract, which the rsasync model `models/operation-ownership/` checks. It owns no driver. These
-facts are its boundary:
+exact acceptance and peer acknowledgement, or until an ordered driver of a stream admits it.
+The rsasync driver keeps each accepted submission until its terminal event. The model takes the
+driver side from rsasync's terminal-release contract, which the rsasync model
+`models/operation-ownership/` checks. It owns no driver. These facts are its boundary:
 
 - An accepted submission gives the driver a view of each backing of its regions until its
   terminal event. A refused submission returns the views to the caller.
