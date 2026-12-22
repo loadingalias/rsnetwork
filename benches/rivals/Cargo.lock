@@ -345,7 +345,7 @@ dependencies = [
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#438adb5216a7688aa16d13195dbef511fe0ca5dc"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#a5e4f4ad4efe2b50dc4aca1501d420bc77e985cd"
 
 [[package]]
 name = "same-file"
