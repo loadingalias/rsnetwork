@@ -836,15 +836,17 @@ impl Connection {
             out.fill_from(&head(len, Kind::Continuation, flags).encode());
             at += len;
         }
-        let lease = Lease::from(out.into_inner());
+        let lease = Lease::from(out.into_inner().discard_prefix(start).map_err(|_| full())?);
+        if first == block {
+            return push_region(outbound, lease);
+        }
         let view = |range: core::ops::Range<usize>| lease.view(range).ok_or_else(full);
-        let fragments = start + HEAD;
-        push_region(outbound, view(start..fragments + first)?)?;
-        let (mut at, mut tail) = (first, fragments + block);
+        push_region(outbound, view(0..HEAD + first)?)?;
+        let (mut at, mut tail) = (first, HEAD + block);
         while at < block {
             let len = (block - at).min(max);
             push_region(outbound, view(tail..tail + HEAD)?)?;
-            push_region(outbound, view(fragments + at..fragments + at + len)?)?;
+            push_region(outbound, view(HEAD + at..HEAD + at + len)?)?;
             at += len;
             tail += HEAD;
         }

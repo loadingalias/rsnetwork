@@ -1034,7 +1034,7 @@ fn a_turn_stops_at_its_frame_limit() {
 
 /// A header block larger than the peer's `SETTINGS_MAX_FRAME_SIZE` goes out as a HEADERS frame
 /// and CONTINUATION frames of at most that size, from one region (RFC 9113, section 4.3). A peer
-/// decodes them as the same lines.
+/// decodes them as the same lines. The bytes that the region held before do not go out.
 #[test]
 fn a_large_header_block_goes_out_as_continuation_frames() {
     let mut client = Peer::new(Role::Client, LIMITS);
@@ -1067,7 +1067,9 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
             never_indexed: false,
         },
     ];
-    let region = Backing::from(Vec::with_capacity(64 * 1024));
+    let mut held = Vec::with_capacity(64 * 1024);
+    held.extend_from_slice(b"held");
+    let region = Backing::from(held);
     let stream = client
         .connection
         .open(&mut client.outbound, sent.iter().copied(), true, region)

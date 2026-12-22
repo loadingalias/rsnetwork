@@ -415,10 +415,17 @@ impl Outbound {
         self.accepted
     }
 
-    /// Whether the front region holds body bytes.
+    /// Takes the next region for a caller that uses each of its bytes at once, as a TLS seal does:
+    /// the queue counts them as accepted. Also tells whether the region holds body bytes. Gives
+    /// `None` while a host has the next region.
     #[cfg(feature = "tls")]
-    pub(crate) fn front_is_payload(&self) -> bool {
-        self.regions.front().is_some_and(|queued| queued.payload)
+    pub(crate) fn take(&mut self) -> Option<(Lease, bool)> {
+        if self.outstanding.is_some() {
+            return None;
+        }
+        let taken = self.regions.pop_front_if(|front| front.region.is_some())?;
+        self.accepted.add(taken.len as u64, taken.payload);
+        taken.region.map(|region| (region, taken.payload))
     }
 
     /// Offers the next region in stream order. The driver already owns each region before it.

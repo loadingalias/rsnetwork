@@ -1046,18 +1046,22 @@ impl Streams {
                 .min(stream.window);
             let head = prefix.take(usize::try_from(sent).unwrap_or_default());
             let len = usize::try_from(sent).unwrap_or_default() - head.len;
-            let (Some(part), Some(rest)) = (data.view(..len), data.view(len..)) else {
-                return None;
+            let left = data.initialized() - len + prefix.len;
+            // The last frame of a chunk takes its lease, with no new count.
+            let part = if left == 0 {
+                core::mem::replace(data, Lease::from(&[][..]))
+            } else {
+                let part = data.view(..len)?;
+                *data = data.view(len..)?;
+                part
             };
             self.window -= sent;
             stream.window -= sent;
-            let left = rest.initialized() + prefix.len;
             let end = *end_stream && left == 0;
             // The stream keeps its place while the rest of its chunk has credit.
             let stays = left > 0 && stream.window > 0;
             self.schedule.advance(stays);
             if left > 0 {
-                *data = rest;
                 *queued = stays;
             } else {
                 // A chunk that ends the stream closes it at its `Event::Sent`.

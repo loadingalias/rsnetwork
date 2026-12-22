@@ -1374,15 +1374,16 @@ impl Region {
         added
     }
 
-    /// Freezes the opened records, the bytes before `start`, into a lease, with no copy. The rest
-    /// of the region stays writable.
-    fn freeze_opened(&mut self) -> Lease {
+    /// Freezes the plaintext at `range`, in the bytes before `start`, into a lease, with no copy.
+    /// The region gives up the bytes before it, and the bytes after it stay writable.
+    fn freeze(&mut self, range: Range<usize>) -> Lease {
         let backing = core::mem::replace(&mut self.backing, Backing::from(Vec::new()));
         let (lease, rest) = backing
-            .freeze_prefix(self.start)
+            .discard_prefix(range.start)
+            .and_then(|backing| backing.freeze_prefix(range.len()))
             .expect("the opened records are received bytes");
         self.backing = rest;
-        self.start = 0;
+        self.start -= range.end;
         lease
     }
 }
@@ -2127,9 +2128,9 @@ impl<E: Engine> Tls<E> {
 
     /// Opens the complete records of the input region in place, until a limit of the turn stops
     /// it or the inbound queue of the inner engine has no place. Gives whether such a stop left
-    /// records to open. The plaintext of each record reaches the inner engine at once, as a view
-    /// of the frozen part of the region. A record that ends in the waiting region of the host
-    /// opens across both regions, and the input continues in the second one.
+    /// records to open. The plaintext of each record reaches the inner engine at once, as a frozen
+    /// part of the region. A record that ends in the waiting region of the host opens across both
+    /// regions, and the input continues in the second one.
     fn open(&mut self, work: &mut Work) -> Result<bool, Fault> {
         let (Phase::Records(records), Some(endpoint)) = (&mut self.phase, self.endpoint) else {
             return Ok(false);
@@ -2199,14 +2200,11 @@ impl<E: Engine> Tls<E> {
             match opened.content {
                 Content::Data => {
                     let before = done.as_mut().unwrap_or(&mut *region);
-                    if !in_first.is_empty()
-                        && let Some(plaintext) = before.freeze_opened().view(in_first)
-                    {
-                        push(&mut self.inbound, plaintext, endpoint, self.capacity);
+                    if !in_first.is_empty() {
+                        push(&mut self.inbound, before.freeze(in_first), endpoint, self.capacity);
                     }
-                    if !in_second.is_empty()
-                        && let Some(plaintext) = region.freeze_opened().view(in_second)
-                    {
+                    if !in_second.is_empty() {
+                        let plaintext = region.freeze(in_second);
                         if self.inbound.free() > 0 {
                             push(&mut self.inbound, plaintext, endpoint, self.capacity);
                         } else {
@@ -2286,9 +2284,10 @@ impl<E: Engine> Tls<E> {
             if outbound.free() < waiting(out.host, out.own) {
                 break;
             }
-            let payload = self.outbound.front_is_payload();
-            let Some(output) = self.outbound.submit() else { break };
-            let plaintext = output.region.bytes();
+            let Some((region, payload)) = self.outbound.take() else {
+                break;
+            };
+            let plaintext = region.bytes();
             let mut rest = plaintext;
             let (mut start, mut len, mut record) = (offset(&out), 0, 0);
             let mut into_host = out.host_room().is_some();
@@ -2319,7 +2318,6 @@ impl<E: Engine> Tls<E> {
                 rest = after;
             }
             self.sent.push(start, offset(&out), len, record, payload);
-            self.outbound.ack(output.id, plaintext.len())?;
             self.copies.encrypted += plaintext.len() as u64;
             work.add(plaintext.len(), plaintext.len().div_ceil(CONTENT_MAX));
         }

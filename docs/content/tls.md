@@ -319,9 +319,8 @@ host uses decides the copies of received bytes:
 | A read-only region | `Connection::receive(Received)` | Each byte, into a writable region (`received`). A region larger than `input_bytes` copies in parts: the records of each part open before the next part |
 
 The plaintext of each record reaches the engine in the drive that decrypts it, with no copy. The
-connection freezes the region up to the end of the record, and the rest of the region stays
-writable for the next receive. A record that does not fit in the rest of its region moves to a new
-region (`partial`).
+connection freezes the plaintext in its region, and the bytes after it stay writable for the next
+receive. A record that does not fit in the rest of its region moves to a new region (`partial`).
 
 ### Input regions from the pool of the host
 
