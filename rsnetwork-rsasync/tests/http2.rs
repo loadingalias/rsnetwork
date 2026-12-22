@@ -35,7 +35,8 @@ use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::{Operation, Request};
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::server::{Closed, Delivery};
+use rsnetwork::h2;
+use rsnetwork::server::{self, Closed, Delivery};
 use rsnetwork::value::{Method, Target};
 use rsnetwork_rsasync::server::{Exchange, Report};
 use rsnetwork_rsasync::{Clock, Tcp, client};
@@ -194,6 +195,82 @@ each_mode! {
                 "each operation ended in the grace period"
             );
         }
+    }
+
+    #[test]
+    fn a_client_that_uploads_one_body_while_it_downloads_another_completes_both() {
+        // Each end can send 8 MiB before the other one reads, more than the sockets hold.
+        const TOTAL: usize = 32 << 20;
+        const PART: usize = 256 << 10;
+        const DUPLEX: h2::Limits = h2::Limits {
+            settings: h2::Settings {
+                initial_window_size: 8 << 20,
+                ..support::H2.settings
+            },
+            connection_window: 8 << 20,
+            ..support::H2
+        };
+        let runtime = mode::runtime();
+        let handler = |mut exchange: Exchange<mode::Tcp>| async move {
+            if exchange.head().target().as_bytes() == b"/down" {
+                exchange.respond(&ok(Some(TOTAL as u64))).await?;
+                let part = Lease::from(vec![b'd'; PART]);
+                for _ in 0..TOTAL / PART {
+                    exchange.write(&part).await?;
+                }
+            } else {
+                let mut length = 0;
+                while let Part::Data(data) = exchange.next().await? {
+                    length += data.initialized();
+                }
+                assert_eq!(length, TOTAL, "the upload is complete");
+                exchange.respond(&ok(Some(0))).await?;
+            }
+            exchange.finish().await
+        };
+        let make = || {
+            let limits = server::Limits {
+                h2: DUPLEX,
+                cleartext: server::Cleartext::Http2,
+                ..support::server_limits()
+            };
+            server::Http::plain(limits, Clock.domain(), &support::budget())
+        };
+        let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
+        let address = server.local_addr();
+        mode::on(&runtime, async move {
+            let limits = rsnetwork::client::Limits {
+                h2: DUPLEX,
+                ..support::CLIENT
+            };
+            let core = rsnetwork::client::Http2::plain(limits, Clock.domain(), &support::budget()).unwrap();
+            let client = client::Http2::new(core, mode::connect(address).await, support::pools()).unwrap();
+            let upload = mode::spawn({
+                let client = client.clone();
+                async move {
+                    let request = Request {
+                        method: Method::POST,
+                        length: Some(TOTAL as u64),
+                        ..request(b"/up")
+                    };
+                    let mut exchange = client.send(&request, Clock.deadline(PATIENCE)).await?;
+                    let part = Lease::from(vec![b'u'; PART]);
+                    for _ in 0..TOTAL / PART {
+                        exchange.write(&part).await?;
+                    }
+                    exchange.finish().await?;
+                    exchange.response().await.map(|head| head.status().code())
+                }
+            });
+            let mut download = client.send(&request(b"/down"), Clock.deadline(PATIENCE)).await.unwrap();
+            download.response().await.unwrap();
+            let mut length = 0;
+            while let Part::Data(data) = download.next().await.unwrap() {
+                length += data.initialized();
+            }
+            assert_eq!(length, TOTAL, "the download is complete");
+            assert_eq!(join(upload).await, Ok(200));
+        });
     }
 
     #[test]

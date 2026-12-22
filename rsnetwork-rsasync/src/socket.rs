@@ -29,7 +29,7 @@ use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
 use rsasync::task::{TimerRefused, timer};
 use rsasync::timer::{Refused as Storage, Timer};
 use rsnetwork::bind::{self, Hold, Share, Transport};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
+use rsnetwork::drive::{Ecn, Endpoint, Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Pools, Wait};
 use rsnetwork::time::{Deadline, Instant};
@@ -579,7 +579,7 @@ impl Link {
     fn interest(&self, wait: Wait) -> Option<Interest> {
         let (input, deadline) = match wait {
             Wait::Now => return None,
-            Wait::Until { blocked, deadline } => (blocked == Blocked::Input, deadline),
+            Wait::Until { blocked, deadline } => (blocked.reads(), deadline),
             Wait::Linger { deadline } => (true, Some(deadline)),
             Wait::Ended(_) => (false, None),
         };

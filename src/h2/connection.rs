@@ -608,7 +608,11 @@ impl Connection {
         // The reader's answers go first. No frame follows the GOAWAY of a connection error.
         if self.end.is_none() && self.owed.is_none() {
             match self.send(outbound) {
-                Ok(true) if matches!(progress, Progress::Blocked(_)) => progress = Progress::Blocked(Blocked::Output),
+                // DATA waits for room, and the reader goes on: else two ends that both send large
+                // bodies would each wait for the other one to read.
+                Ok(true) if let Progress::Blocked(blocked) = progress => {
+                    progress = Progress::Blocked(blocked.or_output())
+                }
                 Ok(_) => {}
                 Err(fault) => self.fail(fault),
             }

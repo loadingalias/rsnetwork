@@ -69,8 +69,9 @@ The order of the DATA frames of streams whose chunks of 3 frames are all ready, 
 - The scheduler sends after the drive reads frames, so the answers of the drive go first.
 - DATA frames use at most half of the entries of the output queue. Thus the header sections,
   answers, WINDOW_UPDATE frames of `release`, and resets of your calls find room between drives.
-  When DATA waits for room, the turn is `Blocked(Blocked::Output)`: acknowledge the output, then
-  drive again.
+  When DATA waits for room, the turn is `Blocked(Blocked::InputOrOutput)`: acknowledge the output,
+  then drive again. Go on receiving while you send: two ends that send large bodies at the same
+  time and do not read block each other (RFC 9113, section 5.2.2).
 
 16,384 bytes is the smallest `SETTINGS_MAX_FRAME_SIZE`, so each peer takes the frames.
 

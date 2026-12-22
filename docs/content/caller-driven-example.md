@@ -33,7 +33,7 @@ shutdown: the server abandoned its connection with output that the socket did no
 
 Each turn of the loop does these steps for each connection:
 
-1. Read the socket once, but only when `wait()` is `Until { blocked: Blocked::Input, .. }`. Give
+1. Read the socket once, but only when `wait()` is `Until` and its `blocked.reads()` is `true`. Give
    the bytes to `receive`. When the input queue is full, `receive` gives the region back: keep it,
    and give it again in the next turn.
 2. Call `drive(now)` until it gives no event, and answer each event with the engine and the output

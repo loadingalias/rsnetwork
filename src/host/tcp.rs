@@ -10,7 +10,7 @@ use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Pool, WriteLoan};
 use rstypes::time::Deadline;
 
 use super::{Io, Wait};
-use crate::drive::{Blocked, Ecn, Endpoint, Error, Outstanding, Received};
+use crate::drive::{Ecn, Endpoint, Error, Outstanding, Received};
 
 /// The calls of a nonblocking TCP socket that [`Tcp`] makes. A std [`TcpStream`] has them. A
 /// binding implements them for the socket of its runtime, for example a runtime that must see
@@ -299,7 +299,7 @@ impl<S: Socket> Tcp<S> {
         let wait = connection.wait();
         let (input, deadline) = match wait {
             Wait::Now => return Ok(Next::Now),
-            Wait::Until { blocked, deadline } => (blocked == Blocked::Input, deadline),
+            Wait::Until { blocked, deadline } => (blocked.reads(), deadline),
             Wait::Linger { deadline } => (true, Some(deadline)),
             Wait::Ended(_) => (false, None),
         };

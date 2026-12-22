@@ -15,7 +15,7 @@ use std::net::{TcpListener, TcpStream};
 use rsnetwork::body::{Body, Outcome};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
+use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -544,15 +544,7 @@ impl<E: Engine> Peer<E> {
     fn pump(&mut self) -> io::Result<()> {
         if let Some(received) = self.held.take() {
             self.held = self.connection.receive(received).err();
-        } else if self.reading
-            && matches!(
-                self.connection.wait(),
-                Wait::Until {
-                    blocked: Blocked::Input,
-                    ..
-                }
-            )
-        {
+        } else if self.reading && matches!(self.connection.wait(), Wait::Until { blocked, .. } if blocked.reads()) {
             let mut region = vec![0; self.read_size];
             match self.socket.read(&mut region) {
                 Ok(0) => self.connection.end_input(),

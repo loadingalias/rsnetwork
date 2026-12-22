@@ -721,14 +721,34 @@ pub enum Progress {
 pub enum Blocked {
     /// More received bytes.
     Input,
-    /// The acknowledgement of its outstanding output.
+    /// The acknowledgement of its outstanding output. The engine reads no byte before it.
     Output,
+    /// More received bytes, or the acknowledgement of its outstanding output, whichever comes
+    /// first: for example, HTTP/2 DATA waits for room while the engine reads on. Go on receiving,
+    /// because the peer can wait for that before it receives itself.
+    InputOrOutput,
     /// This many more bytes of capacity.
     Capacity(u64),
     /// A free stream slot: the engine reads no new stream of the peer until the application
     /// closes a stream that a reset ended, with
     /// [`h2::Connection::close`](crate::h2::Connection::close).
     Streams,
+}
+
+impl Blocked {
+    /// Whether more received bytes can help, so the host goes on receiving.
+    pub const fn reads(self) -> bool {
+        matches!(self, Self::Input | Self::InputOrOutput)
+    }
+
+    /// This cause for an engine with other work that waits for output to go.
+    pub(crate) const fn or_output(self) -> Self {
+        if self.reads() {
+            Self::InputOrOutput
+        } else {
+            Self::Output
+        }
+    }
 }
 
 /// The error of an engine or a binding: a [`Kind`], which names the recovery, and a fixed reason.

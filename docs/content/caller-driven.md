@@ -39,6 +39,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 | --- | --- |
 | `Blocked::Input` | Received bytes, or the end of the input |
 | `Blocked::Output` | The socket to accept output: the engine has output that must go first |
+| `Blocked::InputOrOutput` | The first of these two: for example, HTTP/2 DATA waits for room while the engine reads on. Go on reading, because a peer can wait for that before it reads itself. `blocked.reads()` tells it for both waits |
 | `Blocked::Capacity(n)` | `n` more bytes of capacity, for example after your code consumes a body |
 | `Blocked::Streams` | HTTP/2 only: a free stream slot. Your code closes a stream when its handler ends: with `server::Http::close`, or with `h2::Connection::close` after a reset. The HTTP/1.1 engines never give it |
 

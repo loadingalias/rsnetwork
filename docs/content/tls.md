@@ -303,7 +303,7 @@ does, and ALPN selects HTTP/1.1 or HTTP/2: see [serve HTTP/1.1 and HTTP/2 reques
 a byte stream over TLS: see [send a byte stream over TLS](tls-stream.md).
 
 The record layer seals at most one plaintext region for each entry of the plaintext output queue
-before the transport accepts its records. Then it waits, and the turn is `Blocked::Output`. Thus
+before the transport accepts its records. Then it waits until the transport accepts output. Thus
 the bytes in flight stay bounded, and the server can tell which body bytes the transport
 accepted.
 

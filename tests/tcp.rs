@@ -875,6 +875,76 @@ fn at_the_linger_the_socket_half_closes_so_the_peer_reads_the_response_and_its_e
     assert_eq!(server.release().map(|closed| closed.result), Some(Ok(())));
 }
 
+/// Over TCP and over TLS, the client uploads eight bodies of 4 MiB while the server sends eight:
+/// more than the sockets hold. An end whose DATA waits for room must read on (RFC 9113, section
+/// 5.2.2), else each end waits for the other one to read. Each end gets every byte.
+#[test]
+fn two_http2_ends_that_send_large_bodies_at_the_same_time_each_get_every_byte() {
+    const STREAMS: usize = 8;
+    const TOTAL: usize = STREAMS * PARTS * PART;
+    let request = Request {
+        method: Method::POST,
+        target: Target::new(b"/").unwrap(),
+        authority: Authority::new(b"a").unwrap(),
+        fields: &[],
+        length: None,
+    };
+    let response = Response {
+        status: Status::new(200).unwrap(),
+        fields: &[],
+        length: None,
+    };
+    let part = Lease::from(vec![b'x'; PART]);
+    for tls in [false, true] {
+        let clock = Clock::new();
+        let ((client, mut near), (mut server, mut far)) = pair(tls, Version::Http2);
+        let Client::H2(mut client, _) = client else {
+            panic!("the pair has an HTTP/2 client");
+        };
+        // Each stream with the parts that its end wrote, and the bytes that arrived at each end.
+        let (mut uploads, mut downloads) = (Vec::new(), Vec::new());
+        let (mut up, mut down) = (0, 0);
+        while (up, down) != (TOTAL, TOTAL) {
+            clock.guard();
+            let now = clock.now();
+            if uploads.len() < STREAMS
+                && let Some(stream) = client.send(&request, clock.deadline(), now).unwrap()
+            {
+                uploads.push((stream, 0));
+            }
+            for (stream, sent) in &mut uploads {
+                if *sent < PARTS && written(client.write(*stream, &part, now)) {
+                    *sent += 1;
+                }
+                if client.response(*stream, now).unwrap().is_some() {
+                    while let Some(Part::Data(data)) = client.next(*stream, now).unwrap() {
+                        down += data.initialized();
+                    }
+                }
+            }
+            pump(&mut near, &mut client);
+            if let Some((stream, _)) = server.request(now).unwrap() {
+                downloads.push((stream, None));
+            }
+            for (stream, sent) in &mut downloads {
+                if sent.is_none() && server.respond(*stream, &response, now).unwrap() {
+                    *sent = Some(0);
+                }
+                if let Some(sent) = sent
+                    && *sent < PARTS
+                    && written(server.write(*stream, &part, now))
+                {
+                    *sent += 1;
+                }
+                while let Some(Part::Data(data)) = server.next(*stream, now).unwrap() {
+                    up += data.initialized();
+                }
+            }
+            pump(&mut far, &mut server);
+        }
+    }
+}
+
 /// A client that keeps the views of the body that it read holds each slot of a pool of two. The
 /// socket then waits for no event of the socket, so a poller does not wake for bytes that it
 /// cannot read. When the client drops the views, the socket reads the rest.

@@ -216,14 +216,14 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
                 tracked(|| connection.release(&mut outbound, stream, bytes))
                     .expect("the consumer releases the bytes that it holds");
             }
-            stalled = if progress == Progress::Blocked(Blocked::Output) {
+            stalled = if matches!(progress, Progress::Blocked(Blocked::Output | Blocked::InputOrOutput)) {
                 stalled + 1
             } else {
                 0
             };
             assert!(stalled < 2, "the connection waits for output that the transport took");
             match progress {
-                Progress::Pending | Progress::Blocked(Blocked::Output) => {}
+                Progress::Pending | Progress::Blocked(Blocked::Output | Blocked::InputOrOutput) => {}
                 Progress::Blocked(Blocked::Input) => match chunks.next() {
                     Some(chunk) => {
                         let received = Received {

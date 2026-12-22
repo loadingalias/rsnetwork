@@ -270,6 +270,7 @@ pub enum Wait {
     ///
     /// - [`Blocked::Input`]: when bytes arrive, or the peer closes its side.
     /// - [`Blocked::Output`]: when the transport accepts output.
+    /// - [`Blocked::InputOrOutput`]: at the first of these two. Go on receiving.
     /// - [`Blocked::Capacity`]: when that much capacity is free again.
     /// - [`Blocked::Streams`]: when the application closes an HTTP/2 stream that a reset ended.
     ///

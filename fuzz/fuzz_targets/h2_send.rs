@@ -319,7 +319,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                 _ => None,
             };
             let progress = turn.progress;
-            if progress == Progress::Blocked(Blocked::Output) {
+            if matches!(progress, Progress::Blocked(Blocked::Output | Blocked::InputOrOutput)) {
                 assert!(
                     outbound.free() < outbound.limit(),
                     "the connection waits for an empty queue"
@@ -375,7 +375,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                 None => {}
             }
             match progress {
-                Progress::Pending | Progress::Blocked(Blocked::Output) => {}
+                Progress::Pending | Progress::Blocked(Blocked::Output | Blocked::InputOrOutput) => {}
                 Progress::Blocked(Blocked::Input) => {
                     model.idle();
                     match chunks.next() {

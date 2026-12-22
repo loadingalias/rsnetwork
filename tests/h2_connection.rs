@@ -2147,7 +2147,7 @@ fn calls_between_drives_find_room_while_bodies_wait() {
         }
         assert_eq!(
             server.drive(),
-            (None, Progress::Blocked(Blocked::Output)),
+            (None, Progress::Blocked(Blocked::InputOrOutput)),
             "the bodies wait"
         );
         let result = match call {

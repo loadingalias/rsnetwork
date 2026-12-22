@@ -90,6 +90,7 @@ Wait only for the cause that `Until` names:
 | --- | --- |
 | `Blocked::Input` | Bytes arrive, or the input ends |
 | `Blocked::Output` | The transport accepts output |
+| `Blocked::InputOrOutput` | The first of these two. Go on receiving: a peer can wait for that before it receives itself |
 | `Blocked::Capacity(n)` | `n` more bytes of capacity are free |
 | `Blocked::Streams` | HTTP/2 only: your code closes a stream that a reset ended |
 
