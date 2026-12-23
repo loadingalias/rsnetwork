@@ -1,4 +1,4 @@
-//! The indexes of an encoder (N221, N229): a static table by the length and the last byte of each
+//! The indexes of an encoder: a static table by the length and the last byte of each
 //! name, and the dynamic table by a key of the name and the value, and of the name, of each entry.
 //!
 //! The index keeps 4 bytes for each entry of the dynamic table, newest first, in a ring that grows

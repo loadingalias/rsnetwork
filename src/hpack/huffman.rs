@@ -278,7 +278,7 @@ const EOS: u16 = 256;
 /// The bits of each lookup in [`Tables::used`]. Most strings use codes of 5 to 8 bits, so one
 /// lookup gives two bytes for most windows. 14 bits, not 12, also take the codes of 13 and 14
 /// bits with no search: Huffman `long` took about 0.8 of the time on Graviton4, Granite Rapids, and
-/// the M1 Pro, and no case took more (N230).
+/// the M1 Pro, and no case took more.
 const FAST_BITS: usize = 14;
 
 // A round of four lookups follows a refill of at least 56 bits.
@@ -550,7 +550,7 @@ impl From<Invalid> for Refused {
 /// It writes the decoded bytes that fit in `out` to its start, so the caller can check a string
 /// longer than its space.
 // Out of line, as the loop was before it took a generic output: inline, the loop changed the
-// decode loop of its caller, which cost up to 11% of the cycles of an HPACK decode (N227).
+// decode loop of its caller, which cost up to 11% of the cycles of an HPACK decode.
 #[inline(never)]
 pub(crate) fn decode(code: &[u8], out: &mut [u8]) -> Result<usize, Refused> {
     let limit = out.len();
@@ -645,7 +645,7 @@ struct Chain<'a> {
 }
 
 // Each step is inline in each instance of the decode loop: an instance for another output can be
-// in another codegen unit, where a step as a call cost up to 19% of the cycles of a decode (N227).
+// in another codegen unit, where a step as a call cost up to 19% of the cycles of a decode.
 // `bits` is at most 63, and a shift removes at most `bits` bits, so each count is less than 64.
 // The mask `& 63` changes no count: it only removes the check of overflow from each lookup, which
 // a shift of AArch64 and x86_64 makes itself.

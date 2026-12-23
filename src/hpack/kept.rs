@@ -1,4 +1,4 @@
-//! The lines of an encoder whose dynamic table has no room (N221).
+//! The lines of an encoder whose dynamic table has no room.
 //!
 //! While the table has no room, a line that no static entry holds is a literal, and its bytes
 //! depend only on its name and its value. A sender often sends the same lines in each block, so

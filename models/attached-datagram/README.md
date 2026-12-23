@@ -640,7 +640,7 @@ Collection and teardown returned 0. No checker was left running at completion, a
 status command confirmed no AWS instance or EBS volume. The final index links that cleanup record.
 
 The durable final archive is
-`/Users/mr.wolf/.local/state/model-evidence/rsnetwork/N000/20261112-retired-history-network-model-evidence.tar.gz`.
+`~/.local/state/model-evidence/rsnetwork/N000/20261112-retired-history-network-model-evidence.tar.gz`.
 Its adjacent `.sha256`, `.inventory.json`, and `.receipt.json` files record the archive checksum,
 payload hashes, final source commit, and verified copies. The worktree-relative evidence paths
 above survive under `worktree-target-model/` in that archive. Its `source/` directory contains

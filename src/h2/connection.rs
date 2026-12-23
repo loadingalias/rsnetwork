@@ -546,11 +546,6 @@ impl Connection {
         self.peer
     }
 
-    /// The limits of the HPACK decoder.
-    pub fn header_limits(&self) -> hpack::Limits {
-        self.header
-    }
-
     /// Reads the frames in `inbound`, and gives the next event and the [`Turn`].
     ///
     /// A header block decodes into the head of its message, which the event gives. Drive again

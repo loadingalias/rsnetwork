@@ -71,7 +71,7 @@ pub(crate) const STATIC: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),
 ];
 
-/// The index of [`STATIC`] for an encoder (N221).
+/// The index of [`STATIC`] for an encoder.
 pub(crate) static STATIC_INDEX: Static<61> = Static::new(&STATIC);
 
 /// The size that an entry adds to its name and value (RFC 7541, section 4.1).

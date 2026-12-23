@@ -174,7 +174,7 @@ impl core::fmt::Debug for Session {
 }
 
 /// The body that one end sends on a stream: its declared length, the bytes that went, and its end.
-/// The HTTP/2 client and server share it (N813).
+/// The HTTP/2 client and server share it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Outflow {
     pub(crate) length: Option<u64>,

@@ -116,7 +116,7 @@ pub(crate) const STATIC: [(&[u8], &[u8]); 99] = [
     (b"x-frame-options", b"sameorigin"),
 ];
 
-/// The index of [`STATIC`] for an encoder (N221).
+/// The index of [`STATIC`] for an encoder.
 pub(crate) static STATIC_INDEX: Static<99> = Static::new(&STATIC);
 
 /// A dynamic table of QPACK: the ring of HPACK, and the absolute index of each entry.

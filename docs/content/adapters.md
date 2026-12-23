@@ -91,7 +91,7 @@ Wait only for the cause that `Until` names:
 | `Blocked::Input` | Bytes arrive, or the input ends |
 | `Blocked::Output` | The transport accepts output |
 | `Blocked::InputOrOutput` | The first of these two. Go on receiving: a peer can wait for that before it receives itself |
-| `Blocked::Capacity(n)` | `n` more bytes of capacity are free |
+| `Blocked::Capacity(n)` | `n` more bytes of capacity are free. A budget from `Budget::with_listener` calls your code after each release |
 | `Blocked::Streams` | HTTP/2 only: your code closes a stream that a reset ended |
 
 Also wake it at `deadline`. A socket can almost always take output, so a binding that waits for
@@ -315,9 +315,3 @@ never ends, and an HTTP/2 client does not answer the SETTINGS and PING of its se
 until the transport completes it. A socket that closes before the release resets the connection,
 so the peer cannot read the close as the end of the data. `host::Tcp::close` does so, and reports
 the output that did not go.
-
-## Not yet in the interface
-
-- A wake when capacity is free again. It needs a release listener in the shared capacity types. Until
-  then, drive again after your code releases capacity, for example after it consumes a body.
-- A send of several output regions in one call.

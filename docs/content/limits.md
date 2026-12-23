@@ -55,12 +55,15 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | TLS session that a handshake takes | The session and its copies in the handshake, to the budget of the connection | When the handshake takes it, until the handshake completes |
 
 A join or a call of rustls that the budget cannot pay for does not fail the connection: the turn is
-`Progress::Blocked(Blocked::Capacity(n))`, and the engine tries again in a later drive. The received
-regions and the head regions that you give are yours, so you charge them, for example with a pool of
-`rsnetwork::buffer` on the same budget. A region from a pool needs nothing more. Another region
-costs one more allocation when the engine freezes it into a lease: `Backing::lease_layout()` gives
-its size before you give the region. Charge it with the region, and keep that charge in the release
-hook of the backing, which drops after the last view of the lease.
+`Progress::Blocked(Blocked::Capacity(n))`, and the engine tries again in a later drive. A release of
+the budget does not wake a connection of the Tokio or rsasync binding: it tries again at its next
+call or deadline.
+
+The received regions and the head regions that you give are yours, so you charge them, for example
+with a pool of `rsnetwork::buffer` on the same budget. A region from a pool needs nothing more.
+Another region costs one more allocation when the engine freezes it into a lease:
+`Backing::lease_layout()` gives its size before you give the region. Charge it with the region, and
+keep that charge in the release hook of the backing, which drops after the last view of the lease.
 
 ## TLS handshakes
 

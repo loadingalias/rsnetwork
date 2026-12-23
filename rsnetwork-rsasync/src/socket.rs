@@ -2,11 +2,11 @@
 //!
 //! The stream receives into the buffers that the kernel selects from the provided buffers of the
 //! worker, and the connection takes each buffer with no copy. The stream keeps one selected
-//! receive, and its waiter, between the polls of the calls (rsasync R424). So a receive that waits
+//! receive, and its waiter, between the polls of the calls. So a receive that waits
 //! holds no buffer and no borrow of the stream, and a call that ends leaves the receive with the
 //! stream: the next call takes the bytes that came, also on another worker of the movable pool.
 //!
-//! Each output goes into the send queue of the stream (rsasync R419) in stream order: in the turn
+//! Each output goes into the send queue of the stream in stream order: in the turn
 //! of its call, or, with another call that waits, in the next turn of that call, together with the
 //! output of each call before it. A driver of rsasync sends the queue, also while no call runs, and
 //! the connection learns the exact prefix that the kernel took from the queue, with no system

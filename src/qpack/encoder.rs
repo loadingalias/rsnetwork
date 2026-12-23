@@ -373,7 +373,7 @@ impl Indexed {
     /// Encodes `lines` as the field section of `stream`, as [`Encoder::encode`] says, with the
     /// dynamic table. `instruction_end` is the end of the bytes of the encoder stream that the
     /// caller can send, and `needed` the room of the longest lines.
-    // Inline in its one caller: as a call, a short section took 4% more cycles (N228).
+    // Inline in its one caller: as a call, a short section took 4% more cycles.
     #[inline(always)]
     fn encode<'a, B: BufferMut, C: BufferMut>(
         &mut self,

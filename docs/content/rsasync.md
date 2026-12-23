@@ -20,7 +20,7 @@ address on each local worker: see [serve one address on several workers](quic.md
 rsnetwork is in development and has no release. The `rsnetwork-rsasync` package supplies this
 binding on Linux and macOS for x86_64 and aarch64.
 
-The HTTP/1.1 conformance suite and the HTTP/2 tests pass in both modes on Linux x86_64 with
+The [HTTP/1.1 conformance suite](conformance.md) and the HTTP/2 tests pass in both modes on Linux x86_64 with
 io_uring and macOS aarch64 with kqueue. The HTTP/2 tests cover TCP with prior knowledge and
 TLS with ALPN `h2`. The local mode also has run evidence on Linux aarch64 with io_uring.
 macOS x86_64 has no run evidence.

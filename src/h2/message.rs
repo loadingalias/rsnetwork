@@ -7,7 +7,7 @@
 //! missing, a field is connection-specific (section 8.2.2), or `content-length` is not one
 //! decimal number. Its stream ends with a stream error `PROTOCOL_ERROR`.
 //!
-//! A received head is the [`Sink`] of its decode (N219): it checks each line one time and writes
+//! A received head is the [`Sink`] of its decode: it checks each line one time and writes
 //! it one time into one charged region, the values of its pseudo-header fields and then each field
 //! as `name: value` and CR LF, which [`Fields`] reads. A field that came never indexed has an HTAB
 //! in place of the space. The region starts at the size of the last
@@ -374,7 +374,7 @@ enum Pseudo {
 /// The room of a head before the first section of its connection.
 const FIRST: usize = 256;
 
-/// A received header section, which its decode writes one line at a time (N219). It checks each
+/// A received header section, which its decode writes one line at a time. It checks each
 /// line one time and writes it one time into one charged region: the values of the pseudo-header
 /// fields of a request, and then each field as `name: value` and CR LF.
 ///
