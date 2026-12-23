@@ -110,11 +110,11 @@ async fn proxy(listener: TcpListener) -> Vec<u8> {
     wire.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
     let (mut client_read, mut client_write) = wire.split();
     let (mut server_read, mut server_write) = origin.split();
-    tokio::select! {
+    // A client that drops a response before its end closes with a reset, so an error is an end too.
+    let _end = tokio::select! {
         result = tokio::io::copy(&mut client_read, &mut server_write) => result,
         result = tokio::io::copy(&mut server_read, &mut client_write) => result,
-    }
-    .unwrap();
+    };
     request
 }
 

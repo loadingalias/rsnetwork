@@ -12,7 +12,7 @@ use rsnetwork::client::{Operation, Request};
 use rsnetwork::drive::Kind;
 use rsnetwork::message::Version;
 use rsnetwork::tls::{self, StreamLimits};
-use rsnetwork::value::{Authority, Field, Scheme};
+use rsnetwork::value::{Authority, Field, Scheme, Target};
 use rsnetwork_tokio::Clock;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -51,14 +51,14 @@ async fn relay(listener: TcpListener, port: u16) {
     let mut wire = connect(listener, port).await;
     let mut origin = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     wire.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-    // Stop at the first EOF. A second shutdown can race a peer that already closed.
+    // Stop at the first end. A second shutdown can race a peer that already closed. A client that
+    // drops a response before its end closes with a reset, so an error is an end too.
     let (mut client_read, mut client_write) = wire.split();
     let (mut server_read, mut server_write) = origin.split();
-    let forwarded = tokio::select! {
+    let _end = tokio::select! {
         result = tokio::io::copy(&mut client_read, &mut server_write) => result,
         result = tokio::io::copy(&mut server_read, &mut client_write) => result,
     };
-    assert!(forwarded.unwrap() > 0);
 }
 
 const STREAM: StreamLimits = StreamLimits {
@@ -105,8 +105,8 @@ async fn tls_relay(listener: TcpListener, port: u16) {
                 }
             },
             count = origin.read(&mut buf), if reading => {
-                let n = count.unwrap();
-                // The origin can close after its own close_notify reaches it.
+                // The origin drops its stream after the close_notify of the client, which resets.
+                let n = count.unwrap_or(0);
                 reading = n != 0;
                 if reading {
                     wire.write(&Lease::from(buf[..n].to_vec())).await.unwrap();
@@ -286,8 +286,10 @@ fn an_application_cannot_send_proxy_authorization_in_tunneled_trailers() {
         let client = client(Versions::ALL, false, LONG, PATIENCE)
             .with_proxy_policy(Arc::new(move |_, _| Ok(Some(proxy.clone()))));
         let authority = format!("server.test:{}", origin.port);
+        // The origin holds its answer, which would end the stream before the trailers.
         let request = Request {
             authority: Authority::new(authority.as_bytes()).unwrap(),
+            target: Target::new(b"/hold").unwrap(),
             length: None,
             ..support::get()
         };
@@ -302,6 +304,7 @@ fn an_application_cannot_send_proxy_authorization_in_tunneled_trailers() {
             Kind::Misuse
         );
         sent.finish().await.unwrap();
+        origin.hold.notify_one();
         assert_eq!(sent.response().await.unwrap().status().code(), 200);
         drop(sent);
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
