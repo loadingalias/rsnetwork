@@ -15,8 +15,8 @@
 //!   `PEER-RESET /slow <parts> <kind>` when the peer reset the stream.
 //! - `/shutdown`: `closing`, and then the close of the server: a GOAWAY on each connection, the
 //!   exchanges in flight end, and `REPORT accepted=<n> failed=<n> aborted=<n>`.
-//! - `/urgency/<name>`: 16 MiB in parts of 1 MiB, after two of these requests arrived, so both
-//!   bodies wait together and only their priorities (RFC 9218) order them (N212, N409).
+//! - `/urgency/<name>`: 16 MiB, after two of these requests arrived, so both bodies wait together
+//!   and only their priorities (RFC 9218) order them (N212, N409).
 //! - `/1k`: 1024 bytes, a view of one static region, for the small-response probe of N211. It
 //!   discards a request body.
 //! - `/browser` and `/goaway`: the pages of the browser cells. `POST /report` prints `BROWSER <body>`.
@@ -53,6 +53,7 @@ use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{self, Kind, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
+use rsnetwork::message::Version;
 use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
@@ -99,9 +100,8 @@ const TLS: tls::Limits = tls::Limits {
     key_records_max: u64::MAX,
     turn: TURN,
 };
-/// The body of each `/urgency` response, in parts that the send limit of a QUIC connection holds.
+/// The body of each `/urgency` response.
 const URGENCY_BYTES: usize = 16 << 20;
-const URGENCY_PART: usize = 1 << 20;
 /// The body of each `/1k` response.
 static KIB: [u8; 1024] = [b'k'; 1024];
 /// The sessions that the server keeps, and the bytes of 0-RTT packets that a QUIC connection of it
@@ -363,8 +363,15 @@ async fn route(
         b"/urgency/high" | b"/urgency/low" => {
             both.wait().await;
             exchange.respond(&ok(u64::try_from(URGENCY_BYTES).ok())).await?;
-            let part = Lease::from(vec![b'u'; URGENCY_PART]);
-            for _ in 0..URGENCY_BYTES / URGENCY_PART {
+            // The send limit of a QUIC connection holds parts of 1 MiB. An HTTP/2 stream holds one
+            // chunk, so the other body would go between two parts.
+            let parts = if exchange.head().version() == Version::Http3 {
+                16
+            } else {
+                1
+            };
+            let part = Lease::from(vec![b'u'; URGENCY_BYTES / parts]);
+            for _ in 0..parts {
                 exchange.write(&part).await?;
             }
             exchange.finish().await
