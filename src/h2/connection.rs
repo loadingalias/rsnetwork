@@ -608,7 +608,7 @@ impl Connection {
         // The reader's answers go first. No frame follows the GOAWAY of a connection error.
         if self.end.is_none() && self.owed.is_none() {
             match self.send(outbound) {
-                // DATA waits for room, and the reader goes on: else two ends that both send large
+                // A frame waits for room, and the reader goes on: else two ends that both send large
                 // bodies would each wait for the other one to read.
                 Ok(true) if let Progress::Blocked(blocked) = progress => {
                     progress = Progress::Blocked(blocked.or_output())
@@ -932,7 +932,8 @@ impl Connection {
 
     /// Writes the DATA frames of the send scheduler into `outbound` while they fill at most its
     /// share of [`DATA_SHARE`]. Each frame takes two entries: a 9-byte header and the prefix of its
-    /// chunk from the pool, and a view of the chunk. Gives whether a frame waits for room.
+    /// chunk from the pool, and a view of the chunk. Gives whether a frame waits for room: DATA, or
+    /// the credit of the connection, which [`flush`](Self::flush) sends.
     fn send(&mut self, outbound: &mut Outbound) -> Result<bool, Fault> {
         while self.streams.ready() && outbound.free() >= 2 + outbound.limit() / DATA_SHARE {
             if !self.mark_room() {
@@ -961,7 +962,7 @@ impl Connection {
             }
             self.mark(outbound, stream, payload, end_stream);
         }
-        Ok(self.streams.ready())
+        Ok(self.streams.ready() || self.streams.connection_due().is_some())
     }
 
     /// Resets an open `stream` with RST_STREAM of `code`, and ends it (RFC 9113, section 6.4).

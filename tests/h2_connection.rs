@@ -1590,6 +1590,31 @@ fn a_window_grant_never_exceeds_the_capacity_that_the_consumer_admitted() {
     assert!(granted > 0 && granted <= 996, "{granted} bytes of padding");
 }
 
+/// The credit of discarded DATA returns to the connection window (RFC 9113, section 6.9), also when
+/// the output queue is full at that time. The turn names the output too, so the host drives again
+/// when the queue has room. Else the peer, which has no window left, and this end would each wait
+/// for the other one.
+#[test]
+fn a_connection_credit_that_finds_a_full_output_queue_goes_out_after_it() {
+    let mut server = Peer::acknowledged(LIMITS);
+    server.receive(&plain_request(1, false));
+    server.run();
+    server
+        .connection
+        .reset(&mut server.outbound, 1, ErrorCode::CANCEL)
+        .expect("the stream is open");
+    server.sent();
+    while server.connection.ping(&mut server.outbound, [0; 8]).is_ok() {}
+    // The DATA of the stream that the server reset uses the complete connection window.
+    for bytes in [16_384, 16_384, 16_384, 16_383] {
+        server.receive(&data(1, false, &vec![0; bytes]));
+    }
+    assert_eq!(server.run(), (vec![], Progress::Blocked(Blocked::InputOrOutput)));
+    server.sent();
+    assert_eq!(server.run(), (vec![], WAIT));
+    assert_eq!(grants(&server.sent(), 0), [65_535]);
+}
+
 /// A WINDOW_UPDATE that takes a window past 2^31 - 1 ends the stream with RST_STREAM
 /// FLOW_CONTROL_ERROR, or the connection with GOAWAY FLOW_CONTROL_ERROR (RFC 9113, section
 /// 6.9.1). A `SETTINGS_INITIAL_WINDOW_SIZE` that takes a window past it is a connection error
