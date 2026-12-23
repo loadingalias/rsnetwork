@@ -1,0 +1,33 @@
+# The checks that need Windows 11 on ARM64. The workflow starts only by hand:
+# `gh workflow run windows-arm64.yml`. A public repository pays nothing for this
+# runner.
+name: Windows ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  trust:
+    name: trust
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The image has rustup. The host selects a native ARM64 toolchain.
+      - name: Install Rust
+        shell: pwsh
+        run: rustup set default-host aarch64-pc-windows-msvc && rustup toolchain install
+
+      - name: Trust tests
+        shell: pwsh
+        run: tests/trust/run.ps1
