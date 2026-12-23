@@ -44,8 +44,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # The shell calculates the key, as in top-secret: hashFiles() does not
-      # work on the RunsOn minimal images.
+      # The shell calculates the key: hashFiles() does not work on the RunsOn
+      # minimal images.
       - name: Cache key
         id: key
         shell: bash
