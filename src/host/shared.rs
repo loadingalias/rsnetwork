@@ -85,7 +85,8 @@ pub enum Waits {
 pub struct Registration {
     key: u64,
     waits: Waits,
-    /// The call took its place in the order of the places: a wake takes it out again.
+    /// The call took its place in the order of the places: a wake takes it out again. A call that
+    /// ends after that wake, without the place, gives the wake on.
     queued: bool,
     /// The calls of the owner of the I/O of the connection: see [`Shared::own`].
     pub(crate) owner: bool,
@@ -364,6 +365,7 @@ impl<T: Transport> Shared<T> {
                         self.owes_wake = true;
                     } else {
                         self.wake_place(Some(key), wakes);
+                        registration.queued = false;
                     }
                 }
                 if registration.owner {
@@ -418,13 +420,18 @@ impl<T: Transport> Shared<T> {
 
     /// The call of `registration` ends: it leaves each list, and its drive. When it was in a list
     /// or drove the connection, and no call drives it then, the next call that waits wakes to
-    /// drive it.
+    /// drive it. When it woke for a place that it did not take, the next call that waits for one
+    /// wakes.
     pub fn leave(&mut self, registration: &Registration, wakes: &mut Vec<Waker>) {
         let key = registration.key;
         let waits = self.waits();
         self.streams.retain(|&(_, waiter, _)| waiter != key);
+        let placed = self.waits();
         for order in &mut self.places {
             order.retain(|&(waiter, _)| waiter != key);
+        }
+        if registration.queued && self.waits() == placed {
+            self.wake_place(None, wakes);
         }
         self.watchers.retain(|&(waiter, _)| waiter != key);
         let had = waits != self.waits();
@@ -528,8 +535,8 @@ impl<T: Transport> Shared<T> {
                     order.insert(index, (key, waker.clone()));
                     // Trailers can wait on one stream. A full head pool blocks every response,
                     // so passing that wake would run the entire queue without progress.
-                    if matches!(registration.waits, Waits::Place(Some(_)))
-                        && core::mem::replace(&mut registration.queued, true)
+                    if core::mem::replace(&mut registration.queued, true)
+                        && matches!(registration.waits, Waits::Place(Some(_)))
                         && let Some((_, next)) = order.remove(index + 1)
                     {
                         wakes.push(next);

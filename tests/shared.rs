@@ -571,6 +571,26 @@ fn a_change_before_the_owner_runs_reaches_the_handle_that_waits_for_the_connecti
     assert_eq!(watch.wakes(), 1);
 }
 
+/// A cancel frees the only stream, and the first of two requests that wait wakes for it. Its future
+/// drops before it runs, for example because its task ends. The place goes to the next request.
+#[test]
+fn a_call_that_drops_after_its_wake_gives_the_place_to_the_next_one() {
+    let mut shared = Shared::new(Memory::new(1));
+    let open = send(&mut shared, later());
+    let mut driver = Handle::new(&mut shared, Waits::Connection);
+    let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
+    assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
+    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    let [mut dropped, mut next] = [(); 2].map(|()| Handle::new(&mut shared, Waits::Place(None)));
+    assert_eq!(poll(&mut shared, &mut dropped, request), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut next, request), Polled::Waits);
+    waking(|wakes| shared.change(|client| client.cancel(open), wakes));
+    assert_eq!((dropped.wakes(), next.wakes()), (1, 0));
+    waking(|wakes| shared.leave(&dropped.registration, wakes));
+    assert_eq!(next.wakes(), 1);
+    assert_matches!(poll(&mut shared, &mut next, request), Polled::Ready(Some(_)));
+}
+
 #[test]
 fn a_full_response_head_pool_does_not_wake_the_whole_queue() {
     let mut shared = Shared::new(Memory::new(8));
