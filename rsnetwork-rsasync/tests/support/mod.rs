@@ -547,6 +547,19 @@ pub(crate) mod movable {
             .unwrap()
     }
 
+    /// A listener on a loopback port that is free for UDP too. The kernel gives a port that is free
+    /// for TCP only: another test can hold the UDP port of the same number.
+    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
+    async fn shared_listener() -> Listener {
+        for _ in 0..16 {
+            let (listener, address) = listener().await;
+            if std::net::UdpSocket::bind(address).is_ok() {
+                return listener;
+            }
+        }
+        panic!("no TCP port of 16 had a free UDP port of the same number");
+    }
+
     #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn serve_all<M, H, F>(http3: Http3Listener<M>, handler: H) -> (Runtime, Server)
     where
@@ -557,7 +570,7 @@ pub(crate) mod movable {
         let runtime = runtime();
         let server = runtime
             .block_on(async move {
-                let (listener, _) = listener().await;
+                let listener = shared_listener().await;
                 let make = || Ok(core_server(Transport::Tls));
                 Server::serve_all(listener, NonZeroUsize::new(4).unwrap(), pools(), make, http3, handler)
                     .await

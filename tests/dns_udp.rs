@@ -106,9 +106,15 @@ fn over_tcp(listener: &TcpListener, peer: SocketAddr, exchange: Exchange, budget
 #[test]
 fn a_lookup_runs_over_the_udp_sockets_of_the_host_and_a_cut_answer_completes_over_tcp() {
     let budget = Budget::new(NonZeroU64::new(1 << 26).unwrap());
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let server_address = listener.local_addr().unwrap();
-    let server = UdpSocket::bind(server_address).unwrap();
+    // The kernel gives a port that is free for TCP only: another test can hold the UDP port.
+    let (listener, server) = (0..16)
+        .find_map(|_| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let server = UdpSocket::bind(listener.local_addr().unwrap()).ok()?;
+            Some((listener, server))
+        })
+        .expect("a port that is free for TCP and UDP");
+    let server_address = server.local_addr().unwrap();
     server.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut resolver = Resolver::new(Config {
         servers: &[server_address],
