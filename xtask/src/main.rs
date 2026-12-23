@@ -33,8 +33,9 @@ Commands
   fix [Cargo args]     Apply Clippy fixes, format, then fail on the lints that remain (local only)
   check [Cargo args]   Check formatting (also of fuzz/ and benches/rivals/), lints, rustdoc,
                        all targets of rsnetwork in its default, TLS-only, and protocol-only
-                       builds, the lints of wasm32-wasip1, the lints and rustdoc of Linux
-                       from another Unix host, and the closure, and change no file (the CI gate)
+                       builds, the lints of wasm32-wasip1 and wasm32-unknown-unknown, the lints
+                       and rustdoc of Linux from another Unix host, and the closure, and change
+                       no file (the CI gate)
   test [Nextest args]  Run the tests; with no arguments, also run the doctests
   model [--tlc-heap-mib=N --tlc-fp-mib=N] [model[/file]]...
                        Check the TLA+ models in models/; with no argument, every profile
@@ -91,6 +92,10 @@ const PROTOCOL_CLOSURE: &[&str] = &["rsnetwork", "rstypes", "rscrypto", "rscodec
 /// The WebAssembly target of the core (N318). Its tests run in Wasmtime:
 /// `cargo xtask test -p rsnetwork --target wasm32-wasip1`.
 const WASI_TARGET: &str = "wasm32-wasip1";
+
+/// The WebAssembly target with no operating system (N325). The library builds there, and takes its
+/// entropy and its time from the caller. The tests need a system.
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
 /// The crates that the default `tls` feature adds: rustls, the rscrypto provider, and their
 /// dependencies. None builds C, and only rscrypto does cryptography (N101). A new crate here needs
@@ -319,9 +324,9 @@ impl Repo {
 
     /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on all
     /// targets of `rsnetwork` in its default, TLS-only, and protocol-only builds, so `cargo test`
-    /// compiles in each, on the default build of each binding, and on `rsnetwork` and its tests
-    /// for [`WASI_TARGET`]. On a host other
-    /// than Linux, the lints and rustdoc also run on [`LINUX_PACKAGES`] for [`LINUX_TARGET`].
+    /// compiles in each, on the default build of each binding, on `rsnetwork` and its tests for
+    /// [`WASI_TARGET`], and on the library for [`WASM_TARGET`]. On a host other than Linux, the
+    /// lints and rustdoc also run on [`LINUX_PACKAGES`] for [`LINUX_TARGET`].
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
         step("fmt --check", &mut self.cargo(&["fmt", "--all", "--check"]))?;
@@ -369,20 +374,22 @@ impl Repo {
                 "--quiet",
             ]),
         )?;
-        step(
-            "clippy wasm32-wasip1",
-            &mut self.cargo(&[
-                "clippy",
-                "--locked",
-                "--package",
-                "rsnetwork",
-                "--all-targets",
-                "--all-features",
-                "--target",
-                WASI_TARGET,
-                "--quiet",
-            ]),
-        )?;
+        for (target, selection) in [(WASI_TARGET, "--all-targets"), (WASM_TARGET, "--lib")] {
+            step(
+                &format!("clippy {target}"),
+                &mut self.cargo(&[
+                    "clippy",
+                    "--locked",
+                    "--package",
+                    "rsnetwork",
+                    selection,
+                    "--all-features",
+                    "--target",
+                    target,
+                    "--quiet",
+                ]),
+            )?;
+        }
         step(
             "rustdoc",
             self.cargo(&["doc", "--locked", "--no-deps", "--quiet"]).args(&scope),

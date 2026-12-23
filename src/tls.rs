@@ -62,8 +62,6 @@ use std::sync::{Arc, PoisonError, RwLock};
 use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
 use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Violation};
 use rscrypto_rustls::kx_group::{P256Group, X25519Group, X25519MlKem768Group};
-#[cfg(feature = "os-entropy")]
-use rscrypto_rustls::kx_group::{SECP256R1, X25519, X25519MLKEM768};
 use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
@@ -79,7 +77,6 @@ use rustls::server::{
     ClientHello, NoServerSessionStorage, ParsedCertificate, PreferServerOrder, ServerCredentialResolver,
     StoresServerSessions, Tls13Tickets, WebPkiClientVerifier,
 };
-use rustls::split::SplitConnection;
 use rustls::{
     ClientSide, CommonState, ConnectionTrafficSecrets, ExtractedSecrets, HandshakeKind, KeyingMaterialExporter,
     MessageHandler, RootCertStore, ServerSide, SideData, SupportedCipherSuite, Tcp, TlsInputBuffer,
@@ -92,7 +89,9 @@ pub use profile::{CipherSuite, ClassicalSelection, KeyExchangeProfile, Profile};
 pub use rscrypto::ChaCha20Rng;
 pub use rustls::pki_types::pem::PemObject;
 pub use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
-pub use rustls::time_provider::{DefaultTimeProvider, TimeProvider};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+pub use rustls::time_provider::DefaultTimeProvider;
+pub use rustls::time_provider::TimeProvider;
 pub use stream::{Stream, StreamLimits};
 
 use crate::diagnostic::{Keys, Side, Sinks};
@@ -198,7 +197,7 @@ pub struct ServerOptions<'a> {
 
 /// Where the randomness of a configuration comes from.
 #[cfg_attr(
-    feature = "os-entropy",
+    all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))),
     expect(
         clippy::large_enum_variant,
         reason = "a configuration takes one value by move, one time, so a box would add an allocation and save nothing"
@@ -206,8 +205,8 @@ pub struct ServerOptions<'a> {
 )]
 pub enum Entropy {
     /// The operating system, which the provider reads at each draw. Only the `os-entropy`
-    /// feature has it.
-    #[cfg(feature = "os-entropy")]
+    /// feature has it, and `wasm32-unknown-unknown` never does.
+    #[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
     System,
     /// A seeded generator. Each connection, and each key that the configuration loads, draws from
     /// its own child of it, in the order of the calls that make them. So a run with the same seed,
@@ -219,7 +218,7 @@ pub enum Entropy {
 impl fmt::Debug for Entropy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            #[cfg(feature = "os-entropy")]
+            #[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
             Self::System => "System",
             Self::Seeded(_) => "Seeded",
         })
@@ -238,8 +237,6 @@ static SCOPED_GROUPS: Groups = [
     &X25519Group::new(&SCOPED),
     &P256Group::new(&SCOPED),
 ];
-#[cfg(feature = "os-entropy")]
-static SYSTEM_GROUPS: Groups = [X25519MLKEM768, X25519, SECP256R1];
 
 /// The ticket keys of a provider: none. A server resumes from its own session store, so rustls
 /// asks for no stateless ticket.
@@ -289,13 +286,17 @@ impl Randomness {
                 key_provider: &SCOPED_KEYS,
                 ticketer_factory: &NoTickets,
             },
-            #[cfg(feature = "os-entropy")]
-            Entropy::System => CryptoProvider {
-                tls13_cipher_suites,
-                kx_groups: select(&SYSTEM_GROUPS),
-                ticketer_factory: &NoTickets,
-                ..rscrypto_rustls::DEFAULT_PROVIDER
-            },
+            #[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
+            Entropy::System => {
+                use rscrypto_rustls::kx_group::{SECP256R1, X25519, X25519MLKEM768};
+                static GROUPS: Groups = [X25519MLKEM768, X25519, SECP256R1];
+                CryptoProvider {
+                    tls13_cipher_suites,
+                    kx_groups: select(&GROUPS),
+                    ticketer_factory: &NoTickets,
+                    ..rscrypto_rustls::DEFAULT_PROVIDER
+                }
+            }
         })
     }
 
@@ -306,7 +307,7 @@ impl Randomness {
             Entropy::Seeded(root) => Some(replay::Stream::new(
                 root.child(label, self.next.fetch_add(1, Ordering::Relaxed)),
             )),
-            #[cfg(feature = "os-entropy")]
+            #[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
             Entropy::System => None,
         }
     }
@@ -888,10 +889,14 @@ fn keys<S: SideData>(
     let exporter = connection
         .exporter()
         .map_err(|_| Error::new(Kind::Unsupported, "rustls did not give the exporter"))?;
-    let (secrets, kernel) = connection
-        .split()
-        .and_then(SplitConnection::dangerous_into_kernel_connection)
-        .map_err(|_| no_keys())?;
+    let (secrets, kernel) = cfg_select! {
+        // rustls has no `split` without its `std` feature. `check` refuses this target first.
+        all(target_family = "wasm", target_os = "unknown") => Err(no_keys()),
+        _ => connection
+            .split()
+            .and_then(rustls::split::SplitConnection::dangerous_into_kernel_connection)
+            .map_err(|_| no_keys()),
+    }?;
     Ok((secrets, kernel, exporter))
 }
 
@@ -1555,6 +1560,9 @@ impl From<Violation> for Fault {
 ///
 /// The host gives it ciphertext and sends its ciphertext. The inner engine reads and writes
 /// plaintext in its own queues, which [`parts`](Self::parts) lends to the application.
+///
+/// On `wasm32-unknown-unknown`, each constructor refuses with [`Kind::Unsupported`]: rustls gives
+/// no traffic keys there. QUIC needs none of them.
 pub struct Tls<E> {
     engine: E,
     tunnel: Option<Box<tunnel::Tunnel>>,
@@ -2393,8 +2401,14 @@ fn record_slot(pool: &mut Pool) -> Result<Option<Backing>, PoolEmpty> {
         .map(|slot| (slot.capacity() >= RECORD_BYTES_MAX).then_some(slot))
 }
 
-/// Refuses `limits` that cannot work.
+/// Refuses a target whose rustls gives no traffic keys, and `limits` that cannot work.
 fn check(limits: &Limits) -> Result<(), Error> {
+    if cfg!(all(target_family = "wasm", target_os = "unknown")) {
+        return Err(Error::new(
+            Kind::Unsupported,
+            "wasm32-unknown-unknown has no TLS over TCP: use QUIC",
+        ));
+    }
     if limits.input_bytes < RECORD_BYTES_MAX {
         return Err(Error::new(
             Kind::Misuse,

@@ -433,8 +433,9 @@ connection. When that budget cannot pay for it, the handshake is full.
 ## Replay a run
 
 `Entropy::System` reads the randomness of each handshake from the operating system. It needs the
-`os-entropy` feature, which is on by default. `Entropy::Seeded(generator)` takes the randomness
-from a seeded `ChaCha20Rng` instead. A build with `default-features = false` and the `tls` feature
+`os-entropy` feature, which is on by default, and does not exist on `wasm32-unknown-unknown`, which
+has no operating system. `Entropy::Seeded(generator)` takes the randomness from a seeded
+`ChaCha20Rng` instead. A build with `default-features = false` and the `tls` feature
 alone has no generator of the operating system in its dependencies, and each configuration takes
 `Entropy::Seeded`. Use it when your process owns its entropy, for example through its own seam. Each connection, and each
 key that the configuration loads, draws from its own child of the generator, in the order of the

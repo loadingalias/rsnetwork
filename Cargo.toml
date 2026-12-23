@@ -30,7 +30,14 @@ rscrypto = { version = "0.15.0", default-features = false, features = ["rapidhas
 # Basic proxy authentication uses secret Base64. The std feature enables detection of DIT on Arm.
 rscodec = { version = "=0.2.2", default-features = false, features = ["base64", "std"] }
 # The rustls that the provider builds against. Move it to 0.24.0 when the provider does.
-rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"], optional = true }
+rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["webpki"], optional = true }
+
+# `wasm32-unknown-unknown` has no operating system. There, rustls builds without its `std` feature,
+# which needs a clock, and `os-entropy` adds nothing. Cargo gives a feature to each entry of one
+# name, so the entry with the generator has another one: the crate name, with `_`.
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"], optional = true }
+rscrypto_rustls = { package = "rscrypto-rustls", version = "0.3.0", default-features = false, features = ["os-entropy"], optional = true }
 
 # The driver-free datagram I/O of the runtime family (the `udp` feature), on the targets of
 # `host::udp`. It has no dependency of its own.
@@ -54,7 +61,7 @@ tls = [
     "dep:rustls",
 ]
 # `tls::Entropy::System` draws from the operating system through the provider.
-os-entropy = ["tls", "rscrypto-rustls/os-entropy"]
+os-entropy = ["tls", "dep:rscrypto_rustls"]
 # The binding of a caller-driven host to a nonblocking std TCP socket (`host::Tcp`). It adds no
 # dependency. Until `Read::read_buf` and `TcpStream::set_linger` are stable, it needs nightly.
 tcp = []

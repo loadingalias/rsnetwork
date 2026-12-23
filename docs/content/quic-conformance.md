@@ -22,8 +22,11 @@ expected result.
 
 The QUIC core and its tests build for `wasm32-wasip1`, and the tests run in Wasmtime. This is a
 compile and test target only: no browser run and no other WebAssembly host has a claim.
-`wasm32-unknown-unknown` does not build yet, because rustls with `std` needs a JavaScript clock
-on that target.
+
+The library also builds for `wasm32-unknown-unknown`, with no run claim. That target has no
+operating system, so the caller gives each configuration its randomness (`tls::Entropy::Seeded`)
+and its clock (a `tls::TimeProvider`). `Entropy::System` and `DefaultTimeProvider` do not exist
+there. TLS over TCP refuses with `Kind::Unsupported`.
 
 Prerequisites: `wasmtime` on the `PATH`. `rust-toolchain.toml` installs the `wasm32-wasip1`
 target, and `.cargo/config.toml` makes Wasmtime the test runner of that target.
@@ -35,8 +38,9 @@ cargo xtask test -p rsnetwork --target wasm32-wasip1 --cargo-profile release \
 
 The command runs the QUIC unit tests and the QUIC test binaries. The release profile keeps the
 overflow checks and runs about four times faster than the test profile in Wasmtime. A test that
-needs a thread, a socket, or a process cannot run on `wasm32-wasip1`. `cargo xtask check` builds and lints the core and all of its tests for this target, so a change
-that cannot build there fails the check.
+needs a thread, a socket, or a process cannot run on `wasm32-wasip1`. `cargo xtask check` lints the
+core and all of its tests for this target, and the library for `wasm32-unknown-unknown`, so a
+change that cannot build there fails the check.
 
 ## Replay a run
 
