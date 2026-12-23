@@ -7,7 +7,8 @@
 //!
 //! - The server serves the files of `/www` on port 443 of each address family from one endpoint,
 //!   with the chain `cert.pem` and the key `priv.key` of `/certs`. In the case `retry` it asks each
-//!   client for an address proof. In the case `connectionmigration` it gives the preferred
+//!   client for an address proof. In the case `zerortt` it takes early data: each request only
+//!   reads a file. In the case `connectionmigration` it gives the preferred
 //!   addresses `SERVER_V4` and `SERVER_V6` on `PREFERRED_PORT`, 4433, with a socket of the
 //!   endpoint for each: the runner counts a server packet only from the two addresses of its
 //!   server container, so a preferred address is another port of them.
@@ -15,10 +16,11 @@
 //!   It uses one connection, and one stream for each file, with small receive windows. In the
 //!   case `multiconnect` it uses one connection for each file. In the case `resumption` it gets
 //!   the first file, closes, and gets the other files on a resumed connection. In the case
+//!   `zerortt` the requests of that connection are early data. In the case
 //!   `keyupdate` it updates its keys each 400 packets. A client moves to the preferred address
 //!   of a server that gives one of its address family.
 //! - A case that this endpoint does not run exits with 127, as the runner asks: `chacha20` (the
-//!   TLS configuration selects no cipher suite), `zerortt` (N323), and `v2` (N309).
+//!   TLS configuration selects no cipher suite) and `v2` (N309).
 //!
 //! `SSLKEYLOGFILE` names the key log file, and `QLOGDIR` the directory of the qlog. `WWW`,
 //! `DOWNLOADS`, `CERTS`, and `PORT` replace the paths and the port of the runner for a local run.
@@ -82,6 +84,8 @@ mod run {
     const REQUEST_BYTES_MAX: usize = 4096;
     /// The bytes of each region that the server sends.
     const CHUNK_BYTES: usize = 32 * 1024;
+    /// The bytes of 0-RTT packets that a server connection takes: more than one initial window.
+    const EARLY_BYTES_MAX: u64 = 64 * 1024;
     /// The most bytes that each sink holds before the task of its file takes them.
     const KEY_LOG_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024).expect("not zero");
     const QLOG_BYTES: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024).expect("not zero");
@@ -115,6 +119,7 @@ mod run {
                     | "transfer"
                     | "retry"
                     | "resumption"
+                    | "zerortt"
                     | "multiconnect"
                     | "ecn"
                     | "connectionmigration"
@@ -122,7 +127,15 @@ mod run {
             ),
             "client" => matches!(
                 case.as_str(),
-                "handshake" | "transfer" | "retry" | "resumption" | "multiconnect" | "ecn" | "keyupdate" | "http3"
+                "handshake"
+                    | "transfer"
+                    | "retry"
+                    | "resumption"
+                    | "zerortt"
+                    | "multiconnect"
+                    | "ecn"
+                    | "keyupdate"
+                    | "http3"
             ),
             _ => {
                 log("set ROLE to client or server");
@@ -359,6 +372,7 @@ mod run {
             } else {
                 EndpointLimits::default().retry_at
             },
+            early_bytes_max: if case == "zerortt" { EARLY_BYTES_MAX } else { 0 },
             ..EndpointLimits::default()
         };
         let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT)?);
@@ -412,7 +426,8 @@ mod run {
 
     /// Gets the file `name` of the server on a new stream, and writes it into `directory`.
     async fn download(connection: Connection, name: String, directory: Arc<PathBuf>) -> Result<()> {
-        let (mut send, mut recv) = connection.open_bi().await?;
+        // Early data on a connection that did not complete its handshake. A GET can run two times.
+        let (mut send, mut recv) = connection.open_early_bi().await?;
         // The stream of each file, for the qlog records of a file that `run.sh` prints.
         log(&format!("GET {name} stream {}", send.id().get()));
         send.write(&Lease::from(format!("GET /{name}\r\n").into_bytes()))
@@ -429,7 +444,8 @@ mod run {
     }
 
     /// One client and the server of its requests.
-    struct Client {
+    struct Client<'a> {
+        case: &'a str,
         endpoint: Endpoint,
         config: ClientConfig,
         name: String,
@@ -439,7 +455,7 @@ mod run {
         directory: Arc<PathBuf>,
     }
 
-    impl Client {
+    impl Client<'_> {
         fn connection(&self) -> Result<quic::Connection> {
             let path = self.endpoint.path(self.server)?;
             Ok(quic::Connection::client(
@@ -495,10 +511,10 @@ mod run {
         /// Gets each file of `names` on one new connection, each on a stream of its own, and
         /// closes the connection. Gives the handshake of the connection.
         async fn fetch(&self, names: &[&str]) -> Result<Handshake> {
-            let connection = self.endpoint.connect(self.connection()?).await?;
-            let handshake = connection
-                .negotiated(|negotiated| negotiated.map(|negotiated| negotiated.handshake))?
-                .ok_or("the connection has no negotiated evidence")?;
+            let connection = self.endpoint.connect_early(self.connection()?)?;
+            if self.case != "zerortt" {
+                connection.established().await?;
+            }
             let mut transfers = JoinSet::new();
             for name in names {
                 transfers.spawn(download(connection.clone(), (*name).into(), self.directory.clone()));
@@ -506,6 +522,9 @@ mod run {
             while let Some(transfer) = transfers.join_next().await {
                 transfer??;
             }
+            let handshake = connection
+                .negotiated(|negotiated| negotiated.map(|negotiated| negotiated.handshake))?
+                .ok_or("the connection has no negotiated evidence")?;
             // The path at the end shows a move to the preferred address of the server.
             log(&format!(
                 "{} files, {handshake:?}, path {:?}, {:?}",
@@ -548,6 +567,7 @@ mod run {
             diagnostics: sinks("client", &budget, &mut files)?,
         })?;
         let client = Client {
+            case,
             endpoint: Endpoint::client(socket(server.is_ipv6(), 0)?, pools(&budget))?,
             config,
             name: host.into(),
@@ -573,7 +593,7 @@ mod run {
                     client.fetch(&[name]).await?;
                 }
             }
-            "resumption" => {
+            "resumption" | "zerortt" => {
                 let (first, rest) = names.split_first().ok_or("REQUESTS names no URL")?;
                 client.fetch(&[first]).await?;
                 let handshake = client.fetch(rest).await?;

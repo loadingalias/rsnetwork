@@ -17,8 +17,8 @@ ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 WORK=${WORK:-$HOME/quic-interop}
 PEERS=${PEERS:-quinn,quic-go,ngtcp2}
 STEPS=${STEPS:-self server client}
-# The cases of TESTCASES_QUIC at the pin. The endpoint leaves chacha20, zerortt, and v2 to
-# the runner as unsupported.
+# The cases of TESTCASES_QUIC at the pin. The endpoint leaves chacha20 and v2 to the runner as
+# unsupported.
 CASES=${CASES:-handshake,transfer,longrtt,chacha20,multiplexing,retry,resumption,zerortt,http3,blackhole,keyupdate,ecn,amplificationlimit,handshakeloss,transferloss,handshakecorruption,transfercorruption,ipv6,v2,rebind-port,rebind-addr,connectionmigration}
 # The runner has no release: this is its `master` of 2026-12-10.
 RUNNER=75fb917a53bb0fd99b5989ac8b2971cad7c164f9

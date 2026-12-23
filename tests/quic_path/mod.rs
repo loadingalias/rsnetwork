@@ -212,7 +212,7 @@ impl Received {
     ) {
         for event in events {
             match event {
-                Event::Stream { stream, data, end } => {
+                Event::Stream { stream, data, end, .. } => {
                     let entry = self.streams.entry(stream.get()).or_default();
                     assert!(!entry.1, "no byte comes after the end of a stream");
                     entry.0.extend_from_slice(data.bytes());

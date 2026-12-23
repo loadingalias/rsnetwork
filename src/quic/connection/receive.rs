@@ -102,13 +102,14 @@ impl Connection {
 
     /// Whether a packet of `kind` to `dcid` is for this connection: its destination is a
     /// connection ID that this end issued, or the first destination of the client while the
-    /// server has its Initial keys.
+    /// server has its Initial keys, or for a 0-RTT packet while the server takes early data.
     fn ours(&self, kind: PacketKind, dcid: ConnectionId) -> bool {
-        self.ids.issues(dcid)
-            || (matches!(self.end, End::Server { .. })
-                && kind == PacketKind::Initial
-                && dcid == self.retry_cid.unwrap_or(self.original_cid)
-                && !self.spaces[0].discarded)
+        let first = match (&self.end, kind) {
+            (End::Server { .. }, PacketKind::Initial) => !self.spaces[0].discarded,
+            (End::Server { early, .. }, PacketKind::ZeroRtt) => early.is_some(),
+            _ => false,
+        };
+        self.ids.issues(dcid) || (first && dcid == self.retry_cid.unwrap_or(self.original_cid))
     }
 
     /// Runs the timers at `now`, and the work that waits: the events of the streams, the frames
@@ -208,6 +209,10 @@ impl Connection {
             .one_rtt
             .as_ref()
             .and_then(|keys| keys.previous.as_ref().map(|(_, until)| *until));
+        let early = match &self.end {
+            End::Server { early: Some(early), .. } => early.until,
+            _ => None,
+        };
         let handshake = if self.confirmed { None } else { self.handshake_deadline };
         let validation = self.paths.validation.as_ref().map(|validation| validation.until);
         let probe = self.paths.probe.as_ref();
@@ -219,6 +224,7 @@ impl Connection {
             probe.and_then(Probe::challenge_at),
             probe.map(|probe| probe.until),
             previous,
+            early,
             self.recovery_timer().map(|(at, _)| at),
             self.paths.active.pacing_wait,
         ]
@@ -297,9 +303,10 @@ impl Connection {
     }
 
     /// Ends the connection at its idle or handshake deadline, with no packet (RFC 9000, section
-    /// 10.1), and at the end of its closing or draining period. Drops the old key of the peer at
-    /// its deadline, and leaves a path that gave no answer in the time of its validation. When the
-    /// peer gave no connection ID for the path before that one, the connection ends there.
+    /// 10.1), and at the end of its closing or draining period. Drops the old key and the 0-RTT keys
+    /// of the peer at their deadlines, and leaves a path that gave no answer in the time of its
+    /// validation. When the peer gave no connection ID for the path before that one, the connection
+    /// ends there.
     fn timers(&mut self, now: Instant, work: &mut Work) -> Result<(), Error> {
         if self.outcome.is_some() {
             return Ok(());
@@ -334,6 +341,11 @@ impl Connection {
         {
             keys.previous = None;
         }
+        if let End::Server { early, .. } = &mut self.end
+            && reached(early.as_ref().and_then(|early| early.until), now)?
+        {
+            *early = None;
+        }
         // The connection returns to its last validated path, with the delivery state of that path
         // (RFC 9000, sections 8.2.4 and 9.3.2). A connection that cannot return has no path.
         let validation = self.paths.validation.as_ref();
@@ -344,8 +356,8 @@ impl Connection {
             return Err(NO_PATH);
         }
         self.probe_ended(now)?;
-        if self.early == Early::Due {
-            self.early = Early::Spent;
+        if self.hurry == Hurry::Due {
+            self.hurry = Hurry::Spent;
             if self.spaces[Level::Initial as usize].keys.is_some() {
                 self.resend(Level::Initial, work)?;
             }
@@ -388,10 +400,9 @@ impl Connection {
     /// `level` that wait for their acknowledgement. Each other space with data in flight sends it
     /// again in the same probe, in coalesced packets (RFC 9002, sections 6.2.3 and 6.2.4).
     fn resend(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
-        let confirmed = self.confirmed;
+        let sealing = Level::ALL.map(|level| self.sealing(level).is_some());
         for (other, space) in Level::ALL.into_iter().zip(&mut self.spaces) {
-            let in_flight = space.keys.is_some() && space.history.pto_start().is_some();
-            if other != level && !(in_flight && (other != Level::Data || confirmed)) {
+            if other != level && !(sealing[other as usize] && space.history.pto_start().is_some()) {
                 continue;
             }
             space.probe = true;
@@ -415,16 +426,17 @@ impl Connection {
     /// The peer did not get the Initial data of this end: the next turn sends it again, one time
     /// for each connection (RFC 9002, section 6.2.3).
     fn hurry(&mut self) {
-        if self.early == Early::Unused {
-            self.early = Early::Due;
+        if self.hurry == Hurry::Unused {
+            self.hurry = Hurry::Due;
             self.more = true;
         }
     }
 
-    /// Keeps a copy of `packet` of `level`, which arrived on `path` ahead of its keys, while fewer
+    /// Keeps a copy of `packet` of `kind`, which arrived on `path` ahead of its keys, while fewer
     /// than [`AHEAD_MAX`] wait and the budget has room. A packet of a space whose keys are gone
     /// drops.
-    fn hold(&mut self, packet: packet::Protected<'_>, level: Level, path: Path, ecn: Ecn) {
+    fn hold(&mut self, packet: packet::Protected<'_>, kind: PacketKind, path: Path, ecn: Ecn) {
+        let level = Level::of(kind);
         self.unopened(level);
         let bytes = packet.bytes();
         let full = self.ahead.len() == AHEAD_MAX;
@@ -439,7 +451,7 @@ impl Connection {
         {
             self.ahead.push(Ahead {
                 bytes,
-                level,
+                kind,
                 path,
                 ecn,
                 _storage,
@@ -453,14 +465,16 @@ impl Connection {
         if self.ending.is_some() {
             self.ahead = Vec::new();
         }
-        let ready = |level| match level {
-            Level::Data => self.one_rtt.is_some() && self.peer.is_some(),
-            level => self.spaces[level as usize].keys.is_some(),
+        let ready = |kind| match kind {
+            PacketKind::OneRtt => self.facts.is_some(),
+            // rustls accepts or refuses the early data when it gives the 1-RTT keys.
+            PacketKind::ZeroRtt => self.one_rtt.is_some(),
+            kind => self.spaces[Level::of(kind) as usize].keys.is_some(),
         };
         if self.reading.is_some() {
             return false;
         }
-        let Some(at) = self.ahead.iter().position(|ahead| ready(ahead.level)) else {
+        let Some(at) = self.ahead.iter().position(|ahead| ready(ahead.kind)) else {
             return false;
         };
         let ahead = self.ahead.remove(at);
@@ -563,10 +577,19 @@ impl Connection {
 
     fn detect_loss(&mut self, level: Level, now: Instant, work: &mut Work) -> Result<bool, Error> {
         let space = &mut self.spaces[level as usize];
+        let early = match self.end {
+            End::Client { early_sent, .. } if level == Level::Data => early_sent,
+            _ => 0,
+        };
         let qlog = &self.qlog;
         let gone = |number, reordered| {
             if let Some(trace) = qlog {
-                trace.lost(now, level.packet_type(), number, reordered);
+                let kind = if number < early {
+                    PacketKind::ZeroRtt
+                } else {
+                    level.kind()
+                };
+                trace.lost(now, kind, number, reordered);
             }
         };
         let (ids, done) = (&mut self.ids, &mut self.handshake_done);
@@ -631,6 +654,20 @@ impl Connection {
                 space.install(packet::initial_keys(V1, scid, Side::Client));
                 space.send.rewind();
                 space.probe = false;
+                // The server dropped the 0-RTT packets too (RFC 9000, section 17.2.3), so their
+                // frames go out again.
+                let space = &mut self.spaces[Level::Data as usize];
+                while let Some(records) = space.history.take(&mut self.paths) {
+                    for record in records.iter() {
+                        again(
+                            record,
+                            &mut self.ids,
+                            (&mut self.streams, &mut self.channels),
+                            &mut self.handshake_done,
+                            (&mut space.retry, &mut space.credit),
+                        )?;
+                    }
+                }
                 // The connection starts again, with the connection ID of the Retry packet.
                 self.paths.switch(PathState::new(
                     path,
@@ -656,9 +693,11 @@ impl Connection {
         if server && kind == PacketKind::Initial && bytes < DATAGRAM_MIN {
             return Ok(());
         }
-        let Some(level) = Level::of(kind).filter(|_| ours) else {
+        if !ours {
             return Ok(());
-        };
+        }
+        let level = Level::of(kind);
+        let one_rtt = kind == PacketKind::OneRtt;
         // Another path carries only 1-RTT packets, after the handshake is confirmed. A server takes
         // each path. A client takes only the path that it left, the path to the preferred address
         // of the server, and after its move there, the path of the handshake, where the server
@@ -671,22 +710,39 @@ impl Connection {
             .is_some_and(|validation| validation.fallback.addresses == path)
             || self.paths.probe.as_ref().is_some_and(|probe| probe.path == path)
             || matches!(self.end, End::Client { left: Some(left), .. } if left == path);
-        if !active && !(level == Level::Data && self.confirmed && (server || known)) {
+        if !active && !(one_rtt && self.confirmed && (server || known)) {
             return Ok(());
         }
         // A client takes the connection ID of the server from its first Initial packet, and drops
         // each later packet with another one (RFC 9000, section 7.2).
-        if level != Level::Data && self.initial_peer.is_some_and(|first| first != scid) {
+        if !one_rtt && self.initial_peer.is_some_and(|first| first != scid) {
             return Ok(());
         }
         let space = &self.spaces[level as usize];
         let expected = space.ranges.largest().map_or(0, |largest| largest + 1);
-        let opened = match level {
-            Level::Data => {
+        let opened = match kind {
+            PacketKind::ZeroRtt => {
+                let End::Server { early: Some(early), .. } = &self.end else {
+                    return Ok(());
+                };
+                let Some(keys) = &early.keys else {
+                    self.hold(packet, kind, path, ecn);
+                    return Ok(());
+                };
+                // The client sends the frames of a packet past the limit again after the handshake.
+                if packet.bytes().len() as u64 > early.left {
+                    return Ok(());
+                }
+                packet
+                    .unmask(&*keys.header, expected)
+                    .and_then(|unmasked| unmasked.open(&*keys.packet))
+                    .map(|packet| (packet, false, true))
+            }
+            PacketKind::OneRtt => {
                 // No 1-RTT packet is read before the handshake completes (RFC 9001, section
-                // 5.7): the parameters of the peer, which the frames need, come with it.
-                let Some(keys) = self.one_rtt.as_mut().filter(|_| self.peer.is_some()) else {
-                    self.hold(packet, level, path, ecn);
+                // 5.7).
+                let Some(keys) = self.one_rtt.as_mut().filter(|_| self.facts.is_some()) else {
+                    self.hold(packet, kind, path, ecn);
                     return Ok(());
                 };
                 let unmasked = match packet.unmask(&*keys.remote.header, expected) {
@@ -708,9 +764,9 @@ impl Connection {
                     (false, _) => unmasked.open(&*keys.next.remote).map(|packet| (packet, true, forward)),
                 }
             }
-            _ => {
+            PacketKind::Initial | PacketKind::Handshake => {
                 let Some(keys) = &space.keys else {
-                    self.hold(packet, level, path, ecn);
+                    self.hold(packet, kind, path, ecn);
                     return Ok(());
                 };
                 packet
@@ -741,10 +797,7 @@ impl Connection {
             return Ok(());
         }
         if let Some(trace) = &self.qlog {
-            let (dcid, scid) = match *packet.header() {
-                Header::Protected { dcid, scid, .. } => (dcid, (level != Level::Data).then_some(scid)),
-                _ => (self.local_cid, None),
-            };
+            let scid = (!one_rtt).then_some(scid);
             let exponent = self
                 .peer
                 .as_ref()
@@ -754,7 +807,7 @@ impl Connection {
                 false,
                 &qlog::Packet {
                     header: qlog::Header {
-                        kind: level.packet_type(),
+                        kind,
                         number,
                         dcid,
                         scid,
@@ -793,7 +846,15 @@ impl Connection {
                 self.ping = true;
             }
         }
-        if level == Level::Data
+        if let End::Server { early: Some(early), .. } = &mut self.end {
+            if kind == PacketKind::ZeroRtt {
+                early.left -= packet.wire_bytes() as u64;
+            } else if one_rtt && early.until.is_none() {
+                let path = &self.paths.active;
+                early.until = Some(after(now, 3 * path.pto(path.ack_delay_max))?);
+            }
+        }
+        if one_rtt
             && let Some(keys) = &mut self.one_rtt
             && keys.phase == packet.key_phase()
         {
@@ -819,7 +880,7 @@ impl Connection {
             destination: dcid,
             path,
             probing: true,
-            level,
+            kind,
             payload: packet.payload(),
             at: 0,
             number,
@@ -861,7 +922,8 @@ impl Connection {
             return Ok(None);
         };
         let server = matches!(self.end, End::Server { .. });
-        let (level, handshake_level) = (reading.level, reading.level != Level::Data);
+        let level = Level::of(reading.kind);
+        let (early, handshake_level) = (reading.kind == PacketKind::ZeroRtt, level != Level::Data);
         loop {
             let bytes = reading.payload.bytes().get(reading.at..).unwrap_or_default();
             if bytes.is_empty() {
@@ -901,6 +963,9 @@ impl Connection {
                 Frame::parse(bytes).map_err(|error| Failure::transport(error.code, error.frame_type, VIOLATION))?;
             reading.at += len;
             work.add(0, 1);
+            if early && !frame.permitted(reading.kind) {
+                return Err(Failure::transport(ErrorCode::PROTOCOL_VIOLATION, 0, VIOLATION));
+            }
             // The data of a STREAM or DATAGRAM frame is the end of its frame.
             let data = |data: &[u8]| reading.at - data.len()..reading.at;
             if reading.accepted && !matches!(frame, Frame::Datagram { .. }) {
@@ -981,7 +1046,7 @@ impl Connection {
                     fin,
                 } => self
                     .streams
-                    .stream_in(stream, (offset, fin), data(bytes), &reading.payload),
+                    .stream_in(stream, Segment { offset, fin, early }, data(bytes), &reading.payload),
                 Frame::ResetStream {
                     stream,
                     code,
@@ -1003,11 +1068,14 @@ impl Connection {
                         .unreliable_in(len, data(bytes), &reading.payload)
                         .map(|event| {
                             if reading.accepted {
-                                event
-                            } else {
-                                reading.first_datagram.get_or_insert(start);
-                                None
+                                return event;
                             }
+                            // The event of an unreliable datagram has no mark of early data, so an
+                            // early one drops.
+                            if !early {
+                                reading.first_datagram.get_or_insert(start);
+                            }
+                            None
                         })
                 }
                 Frame::NewConnectionId {

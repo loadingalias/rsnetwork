@@ -7,7 +7,9 @@ use core::future::join;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::ops::{Deref, RangeInclusive};
+use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io;
 use std::net::UdpSocket;
@@ -68,13 +70,19 @@ pub(crate) fn configs() -> (ClientConfig, ServerConfig) {
     configs_for(CLASSICAL)
 }
 
-pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerConfig) {
+pub(crate) fn configs_for(chain: Chain) -> (ClientConfig, ServerConfig) {
+    configs_with(chain, Resumption::Off)
+}
+
+/// The configurations of a client and a server with the certificates of a chain, each with
+/// `resumption`.
+fn configs_with((root, leaf, rest): Chain, resumption: Resumption) -> (ClientConfig, ServerConfig) {
     let client = ClientConfig::new(ClientOptions {
         profile: Default::default(),
         trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
         identity: None,
         protocols: &[ALPN],
-        resumption: Resumption::Off,
+        resumption,
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
@@ -93,7 +101,7 @@ pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerCon
         },
         client_roots: None,
         protocols: &[ALPN],
-        resumption: Resumption::Off,
+        resumption,
         budget: &budget(),
         clock: Arc::new(At),
         entropy: Entropy::System,
@@ -105,8 +113,20 @@ pub(crate) fn configs_for((root, leaf, rest): Chain) -> (ClientConfig, ServerCon
 
 /// A listener whose connections have `limits`.
 pub(crate) fn listener(config: &ServerConfig, limits: Limits) -> quic::Endpoint {
+    listener_with(config, limits, EndpointLimits::default())
+}
+
+fn listener_with(config: &ServerConfig, limits: Limits, admission: EndpointLimits) -> quic::Endpoint {
     let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
-    quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), limits, &budget()).unwrap()
+    quic::Endpoint::new(config, keys, 0, admission, limits, &budget()).unwrap()
+}
+
+/// The output of the first poll of `future`, or `None` when it waits.
+fn ready<F: Future>(future: F) -> Option<F::Output> {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
 }
 
 /// Connects `client` to the server at `address`, which `server` accepts, with the client limits
@@ -539,6 +559,56 @@ pub(crate) async fn a_rebind_with_no_spare_connection_id_refuses_and_changes_not
     ends.close().await;
 }
 
+pub(crate) async fn a_marked_stream_of_a_resumed_client_carries_early_data_and_no_other_stream_does<B: Binding>() {
+    let (client_config, server_config) = configs_with(CLASSICAL, Resumption::Process(NonZeroUsize::new(8).unwrap()));
+    let admission = EndpointLimits {
+        early_bytes_max: 1 << 16,
+        ..EndpointLimits::default()
+    };
+    let server = B::server(listener_with(&server_config, Limits::DEFAULT, admission)).await;
+    let client = B::client().await;
+    let address = server.local_addr();
+    let start = || {
+        let path = client.path(address).unwrap();
+        quic::Connection::client(&client_config, NAME, path, Limits::DEFAULT, &budget(), B::now()).unwrap()
+    };
+    // With no session, a marked stream waits for the handshake.
+    let first = client.connect_early(start()).unwrap();
+    let (mut send, _reply) = B::within(first.open_early_bi()).await.unwrap();
+    B::within(first.established()).await.unwrap();
+    send.write(&Lease::from(b"first".to_vec())).await.unwrap();
+    let at_server = B::within(server.accept()).await.unwrap();
+    let (_answer, request) = B::within(at_server.accept_bi()).await.unwrap();
+    assert!(!request.is_early());
+    // The session tickets arrive before the bytes of this reply.
+    echo::<B>(&first, &at_server, b"ping", 5).await;
+
+    // The callback holds the state of the server, so no answer comes before the request is queued.
+    let core = start();
+    let (resumed, mut recv) = at_server
+        .negotiated(|_| {
+            let resumed = client.connect_early(core).unwrap();
+            let (mut send, recv) = ready(resumed.open_early_bi()).unwrap().unwrap();
+            ready(send.write(&Lease::from(b"early".to_vec()))).unwrap().unwrap();
+            ready(send.finish()).unwrap().unwrap();
+            assert!(ready(resumed.open_bi()).is_none(), "a stream with no mark waits");
+            (resumed, recv)
+        })
+        .unwrap();
+    let at_server = B::within(server.accept()).await.unwrap();
+    let (mut answer, mut request) = B::within(at_server.accept_bi()).await.unwrap();
+    let (received, collected) = collect::<B>(&mut request, 64).await;
+    assert!(matches!(collected, Collect::Complete(None)) && received == b"early");
+    assert!(request.is_early());
+    B::within(at_server.established()).await.unwrap();
+    answer.write(&Lease::from(b"answer".to_vec())).await.unwrap();
+    answer.finish().await.unwrap();
+    let (received, collected) = collect::<B>(&mut recv, 64).await;
+    assert!(matches!(collected, Collect::Complete(None)) && received == b"answer");
+    drop((first, resumed, at_server));
+    assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
+}
+
 /// The cases of this module, one test each, which run `$run` with each case of the binding `$binding`.
 macro_rules! cases {
     ($binding:ty, $run:path) => {
@@ -573,6 +643,10 @@ macro_rules! cases {
         #[test]
         fn a_rebind_with_no_spare_connection_id_refuses_and_changes_nothing_until_one_arrives() {
             $run(quic_api::a_rebind_with_no_spare_connection_id_refuses_and_changes_nothing_until_one_arrives::<$binding>);
+        }
+        #[test]
+        fn a_marked_stream_of_a_resumed_client_carries_early_data_and_no_other_stream_does() {
+            $run(quic_api::a_marked_stream_of_a_resumed_client_carries_early_data_and_no_other_stream_does::<$binding>);
         }
     };
 }

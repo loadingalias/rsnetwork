@@ -74,8 +74,8 @@ sends no more, so its `export` refuses with `Closed` too: derive before `finish`
 | `rsnetwork_rsasync::client::Http1`, `client::Http2`, `server::Exchange`, `tls::Stream` | `export(label, context, &mut output)`, with no wait |
 
 `export` fills `output` with `output.len()` bytes, or refuses with an `ExportError`. The call
-derives from the regular exporter only, never from the early exporter: 0-RTT is off, and a
-resumed connection derives from its own regular exporter.
+derives from the regular exporter only, never from the early exporter. A resumed connection
+derives from its own regular exporter, after its handshake.
 
 On QUIC, the handshake is the TLS 1.3 handshake of the connection (RFC 9001), and the call derives
 from its regular exporter. A proof of a QUIC connection does not verify on a TLS connection over

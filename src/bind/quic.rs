@@ -382,6 +382,8 @@ struct Stream {
     sending: Option<Sending>,
     /// The regions that the connection holds and did not put in a packet yet.
     queued: usize,
+    /// Early data can be in the bytes that arrived.
+    early: bool,
     reader: Wakers,
     writer: Wakers,
     /// The peer opened the stream, and no accept took it yet.
@@ -550,6 +552,7 @@ impl Stream {
             inflow: (both || !ours).then(Inflow::default),
             sending: (both || ours).then_some(Sending::Open),
             queued: 0,
+            early: false,
             reader: Wakers::default(),
             writer: Wakers::default(),
             unaccepted: !ours,
@@ -669,7 +672,12 @@ impl Conn {
                 self.end.get_or_insert(outcome);
                 self.wake_all(wakes);
             }
-            Event::Stream { stream: id, data, end } => {
+            Event::Stream {
+                stream: id,
+                data,
+                end,
+                early,
+            } => {
                 let Some(stream) = self.arrived(id, wakes) else {
                     // The state of the stream has no room: the peer sends no more of it.
                     let _refused = connection.stop(id, DROP_CODE);
@@ -677,6 +685,7 @@ impl Conn {
                 };
                 let Self { streams, budget, .. } = self;
                 let stream = &mut streams[stream];
+                stream.early |= early;
                 stream.reader.wake(wakes);
                 let Some(inflow) = &mut stream.inflow else {
                     return;
@@ -903,8 +912,9 @@ impl<S: Socket> State<S> {
     }
 
     /// One step of the connection of `key`: `call` on its core connection, and its event. Gives
-    /// whether an event came, and the turn, or `None` when the core connection left. The first
-    /// step after the handshake gives the connection to the calls that wait for it.
+    /// whether an event came, and the turn, or `None` when the core connection left. The step that
+    /// completes the handshake, or that accepts the early data, gives the connection to the calls
+    /// that wait for it.
     fn step(
         &mut self,
         key: Key,
@@ -912,28 +922,35 @@ impl<S: Socket> State<S> {
         now: Instant,
         wakes: &mut Vec<Waker>,
     ) -> Option<(bool, Turn)> {
-        let (evented, turn, established, token) = self.with(key, |conn, connection| {
+        let (evented, turn, ready, token) = self.with(key, |conn, connection| {
+            let known = connection.peer_parameters().is_some();
             let (event, turn) = call(connection);
             let evented = event.is_some();
             if let Some(event) = event {
                 conn.event(event, connection, now, wakes);
             }
-            let established = conn.established.is_none() && connection.negotiated().is_some();
-            if established {
+            let complete = conn.established.is_none() && connection.negotiated().is_some();
+            if complete {
                 conn.established = Some(now);
                 conn.watchers.wake(wakes);
             }
+            // The requests of an HTTP/3 connection have no mark of early data, so it waits for the
+            // handshake.
+            let ready = match conn.http {
+                Some(_) => complete,
+                None => !known && connection.peer_parameters().is_some(),
+            };
             conn.peer_close = conn.peer_close.or_else(|| connection.peer_close());
             conn.local = connection.path().local;
             if matches!(turn.progress, Progress::Terminal(_)) {
                 conn.last = Some((connection.traffic(), connection.recovery()));
             }
-            (evented, turn, established, connection.take_address_token())
+            (evented, turn, ready, connection.take_address_token())
         })?;
         if let (Some(token), End::Client(tokens)) = (token, &mut self.end) {
             tokens.keep(token, &self.budget);
         }
-        if established && matches!(self.end, End::Server(_)) {
+        if ready && matches!(self.end, End::Server(_)) {
             self.accepts.push_back(key);
             if let Some(conn) = self.conn(key) {
                 conn.queued = true;
@@ -1581,8 +1598,8 @@ impl<S: Socket> Endpoint<S> {
     }
 
     /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`,
-    /// and its driver. [`accept`](Self::accept) gives each connection after its handshake. The
-    /// listener charges the state that the endpoint keeps for each connection.
+    /// and its driver. [`accept`](Self::accept) gives each connection. The listener charges the
+    /// state that the endpoint keeps for each connection.
     /// [`add_socket`](Self::add_socket) gives the endpoint more sockets.
     ///
     /// Refuses with [`Kind::Overload`] when the budget of the listener or the allocator refuses.
@@ -1673,6 +1690,13 @@ impl<S: Socket> Endpoint<S> {
         self.connect_with(connection, None).await
     }
 
+    /// Starts `connection`, as [`connect`](Self::connect) does, and gives it at once, so it can
+    /// send early data: [`Connection::open_early_bi`] and [`Connection::open_early_uni`] open its
+    /// streams. [`Connection::established`] waits until the handshake completes.
+    pub fn connect_early(&self, connection: quic::Connection) -> Result<Connection<S>, Error> {
+        self.open(connection, None)
+    }
+
     /// Starts `connection`, as [`connect`](Self::connect) does, with the HTTP/3 layer of `http`.
     async fn connect_with(
         &self,
@@ -1736,7 +1760,9 @@ impl<S: Socket> Endpoint<S> {
         })
     }
 
-    /// Waits for the next connection whose handshake completed, in their order.
+    /// Waits for the next connection whose handshake completed, in their order. A listener with
+    /// [`early_bytes_max`](quic::EndpointLimits::early_bytes_max) gives a connection as soon as it
+    /// accepts its early data: [`RecvStream::is_early`] marks the streams that carry it.
     ///
     /// Refuses with [`Kind::Misuse`] on a client endpoint and on an HTTP/3 endpoint, and with
     /// [`Kind::Cancelled`] after the close of the endpoint.
@@ -1744,8 +1770,8 @@ impl<S: Socket> Endpoint<S> {
         self.accepted(false).await
     }
 
-    /// Waits for the next connection whose handshake completed, on a server endpoint whose
-    /// connections carry HTTP/3 when `http` is true, and raw streams else.
+    /// Waits for the next connection that is ready, on a server endpoint whose connections carry
+    /// HTTP/3 when `http` is true, and raw streams else.
     async fn accepted(&self, http: bool) -> Result<Connection<S>, Error> {
         poll_fn(|cx| {
             locked::<S, _>(&self.shared, |state, _| {
@@ -1960,6 +1986,15 @@ impl<S: Socket> State<S> {
     }
 }
 
+/// When a stream of this end can open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// At once: what a client writes before the handshake completes is early data.
+    Early,
+    /// After the peer gave its limits in the handshake.
+    Answered,
+}
+
 /// One connection of an endpoint. Clones share the connection.
 ///
 /// The connection closes with the code 0 when its last handle drops, also each handle of its
@@ -2089,11 +2124,27 @@ impl<S: Socket> Connection<S> {
         })
     }
 
-    fn poll_open(&self, cx: &Context<'_>, direction: Direction) -> Poll<Result<StreamId, Error>> {
+    /// Waits until the handshake completes. Then no byte that the connection received is the replay
+    /// of an attacker.
+    ///
+    /// Refuses with the error of a connection that ended before.
+    pub async fn established(&self) -> Result<(), Error> {
+        poll_fn(|cx| self.poll_established(cx)).await.map(drop)
+    }
+
+    fn poll_open(&self, cx: &Context<'_>, direction: Direction, start: Start) -> Poll<Result<StreamId, Error>> {
         let halves = if direction == Direction::Bidirectional { 2 } else { 1 };
         self.locked(|state, wakes| {
             state.poll(self.key, wakes, |conn, connection, _| {
-                match connection.open(direction) {
+                let opened = match start {
+                    Start::Early => connection.open_early(direction),
+                    Start::Answered if connection.peer_parameters().is_none() => {
+                        conn.watchers.add(cx.waker());
+                        return Poll::Pending;
+                    }
+                    Start::Answered => connection.open(direction),
+                };
+                match opened {
                     Ok(Some(id)) => {
                         if let Err(error) = conn.opened(id, halves) {
                             // The stream has no state here: it ends at once.
@@ -2141,18 +2192,36 @@ impl<S: Socket> Connection<S> {
         })
     }
 
-    /// Opens a bidirectional stream. Waits while the stream limit of the peer allows no new one.
+    /// Opens a bidirectional stream, whose bytes are never early data. Waits while the stream limit
+    /// of the peer allows no new one, and on a client until the handshake completes.
     ///
     /// Refuses with [`Kind::Overload`] when the budget cannot pay for the stream, and with the
     /// error of a connection that ended.
     pub async fn open_bi(&self) -> Result<(SendStream<S>, RecvStream<S>), Error> {
-        let id = poll_fn(|cx| self.poll_open(cx, Direction::Bidirectional)).await?;
+        let id = poll_fn(|cx| self.poll_open(cx, Direction::Bidirectional, Start::Answered)).await?;
         Ok((self.send_half(id), self.recv_half(id)))
     }
 
     /// Opens a unidirectional stream, as [`open_bi`](Self::open_bi) does.
     pub async fn open_uni(&self) -> Result<SendStream<S>, Error> {
-        let id = poll_fn(|cx| self.poll_open(cx, Direction::Unidirectional)).await?;
+        let id = poll_fn(|cx| self.poll_open(cx, Direction::Unidirectional, Start::Answered)).await?;
+        Ok(self.send_half(id))
+    }
+
+    /// Opens a bidirectional stream, as [`quic::Connection::open_early`] does: what a client writes
+    /// before the handshake completes is early data, and **an attacker can replay it**. Waits until
+    /// the handshake completes when the connection can send no early data, and while the stream
+    /// limit of the peer allows no new stream.
+    ///
+    /// Refuses as [`open_bi`](Self::open_bi) does.
+    pub async fn open_early_bi(&self) -> Result<(SendStream<S>, RecvStream<S>), Error> {
+        let id = poll_fn(|cx| self.poll_open(cx, Direction::Bidirectional, Start::Early)).await?;
+        Ok((self.send_half(id), self.recv_half(id)))
+    }
+
+    /// Opens a unidirectional stream, as [`open_early_bi`](Self::open_early_bi) does.
+    pub async fn open_early_uni(&self) -> Result<SendStream<S>, Error> {
+        let id = poll_fn(|cx| self.poll_open(cx, Direction::Unidirectional, Start::Early)).await?;
         Ok(self.send_half(id))
     }
 
@@ -2622,6 +2691,16 @@ impl<S: Socket> RecvStream<S> {
             self.end = ended;
         }
         read
+    }
+
+    /// Whether early data can be in the bytes that arrived so far. An attacker can replay early data
+    /// until the handshake completes. So ask after the read of a request, and before an action that
+    /// must not run two times, wait for [`Connection::established`].
+    pub fn is_early(&self) -> bool {
+        locked::<S, _>(&self.shared, |state, _| {
+            let stream = state.conn(self.key).and_then(|conn| conn.stream(self.id));
+            stream.is_none_or(|stream| stream.early)
+        })
     }
 
     /// The outcome of the stream, after a read gave its end.

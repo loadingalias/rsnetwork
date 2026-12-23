@@ -168,7 +168,7 @@ refuse with `Kind::Overload` when it cannot pay.
 
 `Profile::default()` prefers X25519MLKEM768, then X25519, then P-256.
 The client sends a P-256 share only on request. Set `profile.key_exchange` to [require hybrid or X25519 alone](pq-profiles.md).
-TLS 1.2 and 0-RTT are off.
+TLS 1.2 is off. 0-RTT is off on TCP, and on QUIC [both ends select it](quic.md#send-early-data).
 
 ## Choose cipher suites
 

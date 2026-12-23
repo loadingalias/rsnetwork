@@ -24,7 +24,9 @@ use rsnetwork::drive::{Blocked, Kind, Progress};
 use rsnetwork::quic::frame::Direction;
 use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{Datagrams, Header, Kind as PacketKind};
-use rsnetwork::quic::{Connection, Event, Limits, Path};
+use rsnetwork::quic::{
+    Connection, Endpoint, EndpointKeys, EndpointLimits, Event, Limits, Path, REDEEMED_BYTES_DEFAULT, Route,
+};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     ClientConfig, ClientOptions, Entropy, Handshake, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
@@ -161,19 +163,15 @@ fn reversed(datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     first
 }
 
-/// Runs the connections of `profile`, and gives the excess of each end, the handshake of each
-/// connection, and the live heap of each end before its last connection drops.
-fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
-    EXCESS.set([0; 2]);
-    BUDGETS.with_borrow_mut(|budgets| budgets.iter_mut().for_each(Vec::clear));
+/// The configurations of `profile`. They belong to the application: only the sessions of their
+/// stores are charged, to their own budgets.
+fn configs(profile: &Profile) -> (ClientConfig, ServerConfig) {
     let ((leaf, key), chain, root) = (profile.leaf, &profile.chain, profile.root);
     let names: Vec<Vec<u8>> = (0..profile.names)
         .map(|at| [vec![b'x'; 199], vec![u8::try_from(at).unwrap()]].concat())
         .collect();
     let mut protocols: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
     protocols.push(b"h3");
-    // The configurations belong to the application: only the sessions of their stores are
-    // charged, to their own budgets.
     let client_config = {
         ClientConfig::new(ClientOptions {
             profile: Default::default(),
@@ -207,6 +205,15 @@ fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
         })
         .unwrap()
     };
+    (client_config, server_config)
+}
+
+/// Runs the connections of `profile`, and gives the excess of each end, the handshake of each
+/// connection, and the live heap of each end before its last connection drops.
+fn run(profile: &Profile) -> ([u64; 2], Vec<Option<Handshake>>, [u64; 2]) {
+    EXCESS.set([0; 2]);
+    BUDGETS.with_borrow_mut(|budgets| budgets.iter_mut().for_each(Vec::clear));
+    let (client_config, server_config) = configs(profile);
     let client_limits = Limits {
         streams_bidi_max: profile.streams,
         streams_uni_max: profile.streams,
@@ -364,6 +371,68 @@ fn the_heap_of_each_end_of_a_quic_connection_stays_within_its_charges() {
             };
             assert_eq!(handshake, Some(expected), "{}: connection {connection}", profile.name);
         }
+    }
+}
+
+#[test]
+fn the_heap_of_a_client_that_sends_early_data_stays_within_its_charges() {
+    counting::CHECK.set(Some(check));
+    let (client_config, server_config) = configs(&Profile {
+        resumption: Resumption::Process(NonZeroUsize::new(8).unwrap()),
+        ..Profile::new("early data")
+    });
+    let keys = Arc::new(EndpointKeys::generate(&server_config, 0, REDEEMED_BYTES_DEFAULT).unwrap());
+    let admission = EndpointLimits {
+        early_bytes_max: 1 << 16,
+        ..EndpointLimits::default()
+    };
+    let shared = Budget::new(NonZeroU64::new(1 << 24).unwrap());
+    let mut endpoint = Endpoint::new(&server_config, keys, 1, admission, Limits::DEFAULT, &shared).unwrap();
+    // The first connection gives the session.
+    for early_bytes in [0, 20_000] {
+        let client_budget = budget(CLIENT_END, 1 << 24);
+        let route = path(4301, 443);
+        let mut client = owned(CLIENT_END, || {
+            Connection::client(
+                &client_config,
+                "server.test",
+                route,
+                Limits::DEFAULT,
+                &client_budget,
+                now(),
+            )
+        })
+        .unwrap();
+        if early_bytes > 0 {
+            let stream = owned(CLIENT_END, || client.open_early(Direction::Unidirectional)).unwrap();
+            let data = Lease::from(vec![7; early_bytes]);
+            owned(CLIENT_END, || client.send(stream.expect("early data"), data, true)).unwrap();
+        }
+        let (mut server, mut received) = (None, 0);
+        for _ in 0..16 {
+            for datagram in send(CLIENT_END, &mut client) {
+                let route = endpoint
+                    .route(path(443, 4301), &datagram, &mut [0; 1200], now())
+                    .unwrap();
+                let (Route::Accepted(handle) | Route::Existing(handle)) = route else {
+                    panic!("unexpected route {route:?}")
+                };
+                server = Some(handle);
+                let took = endpoint.with_connection(handle, |server| give(SERVER_END, server, datagram));
+                received += took.unwrap();
+            }
+            let answer = endpoint.with_connection(server.expect("a connection"), |server| send(SERVER_END, server));
+            for datagram in answer.unwrap() {
+                give(CLIENT_END, &mut client, datagram);
+            }
+        }
+        assert!(client.is_confirmed());
+        assert_eq!(received, early_bytes);
+        assert_eq!(
+            EXCESS.get()[CLIENT_END - 1],
+            0,
+            "with {early_bytes} bytes of early data"
+        );
     }
 }
 

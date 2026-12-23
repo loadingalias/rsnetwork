@@ -5,7 +5,7 @@
 //! the counts of its stream when the reassembly bound refuses a part of it, and a gap between its
 //! pieces costs no memory. The same client probes a path that the connection does not use, and
 //! moves between its frames (N307). It also gives a listener a connection ID whose reset token
-//! the test knows (N304).
+//! the test knows (N304), and early data with the frames that a 0-RTT packet cannot carry (N323).
 //!
 //! The client is a harness: rustls runs its handshake, and the packet layer of the core seals and
 //! opens its packets. It sends each frame that a test gives it, on a path with no loss.
@@ -33,8 +33,8 @@ use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
 use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::ServerName;
-use rustls::quic::{ClientHandshake, KeyChange, PacketKeySet, QuicEvent, Secrets, Version};
-use rustls::{RootCertStore, TlsInputBuffer as _, VecInput};
+use rustls::quic::{ClientHandshake, DirectionalKeys, KeyChange, PacketKeySet, Quic, QuicEvent, Secrets, Version};
+use rustls::{ClientSide, RootCertStore, TlsInputBuffer as _, VecInput};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
@@ -61,9 +61,15 @@ fn path(port: u16) -> Path {
 
 /// A client that a test drives by hand.
 struct Rogue {
+    /// The configuration, which keeps the sessions of its clients.
+    config: Arc<rustls::ClientConfig>,
     tls: Option<ClientHandshake>,
+    /// The connection after its handshake, which reads the session tickets.
+    done: Option<rustls::Connection<ClientSide, Quic>>,
     events: Vec<QuicEvent>,
     keys: [Option<Keys>; 3],
+    /// The 0-RTT keys of a client that resumes a session that permits early data.
+    early: Option<DirectionalKeys>,
     /// The secrets of the 1-RTT phases after the first one.
     next: Option<Secrets>,
     /// The CRYPTO bytes of the server at each level, in order, and their end.
@@ -81,7 +87,6 @@ struct Rogue {
     /// The connection ID of the server, which its first packet gives, and the one of the client.
     server_cid: ConnectionId,
     cid: ConnectionId,
-    complete: bool,
     /// Each CONNECTION_CLOSE frame of the server: its code and the type of the frame that caused it.
     closes: Vec<(u64, Option<u64>)>,
     /// The data of each PATH_RESPONSE frame of the server.
@@ -92,7 +97,7 @@ struct Rogue {
 
 impl Rogue {
     /// Starts a client that offers `parameters`, with its connection ID in them.
-    fn new(mut parameters: Parameters) -> Self {
+    fn new(parameters: Parameters) -> Self {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(CA.to_vec())).unwrap();
         let mut config = rustls::ClientConfig::builder_with_details(
@@ -103,6 +108,12 @@ impl Rogue {
         .with_no_client_auth()
         .unwrap();
         config.alpn_protocols = vec![ApplicationProtocol::from(b"test".to_vec())];
+        config.enable_early_data = true;
+        Self::start(Arc::new(config), parameters)
+    }
+
+    /// Starts a client of `config`, which resumes a session that `config` keeps.
+    fn start(config: Arc<rustls::ClientConfig>, mut parameters: Parameters) -> Self {
         let (original, cid) = (
             ConnectionId::new(&[0xa5; 8]).unwrap(),
             ConnectionId::new(&[0x5a; 8]).unwrap(),
@@ -111,12 +122,15 @@ impl Rogue {
         let mut encoded = vec![0; parameters.encoded_len().unwrap()];
         parameters.write(&mut encoded).unwrap();
         let mut events = Vec::new();
-        let needs = Arc::new(config)
+        let needs = config
             .connect(ServerName::try_from("server.test").unwrap())
             .start_quic_handshake(Version::V1, encoded, &mut events)
             .unwrap();
         let mut rogue = Self {
+            config,
+            early: needs.zero_rtt_keys(),
             tls: Some(ClientHandshake::NeedsInput(needs)),
+            done: None,
             events,
             keys: [Some(packet::initial_keys(V1, &original, Side::Client)), None, None],
             next: None,
@@ -130,7 +144,6 @@ impl Rogue {
             read: 0,
             server_cid: original,
             cid,
-            complete: false,
             closes: Vec::new(),
             answers: Vec::new(),
             challenges: Vec::new(),
@@ -280,6 +293,10 @@ impl Rogue {
     /// Runs rustls while it makes progress. rustls reports what a call consumed by the next call
     /// at the latest, so it waits for input after two calls in a row with no progress.
     fn advance(&mut self) {
+        if let Some(connection) = &mut self.done {
+            connection.read_hs(&mut self.input[DATA]).unwrap();
+            return;
+        }
         let mut stalled = false;
         for _ in 0..64 {
             let before = (self.read, self.input[self.read].slice_mut().len());
@@ -288,10 +305,11 @@ impl Rogue {
                     (needs.process(&mut self.input[self.read], &mut self.events), false)
                 }
                 Some(ClientHandshake::VerifyServerIdentity(verify)) => (verify.with_config(&mut self.events), true),
-                Some(ClientHandshake::Complete(_)) | None => {
-                    self.complete = true;
+                Some(ClientHandshake::Complete(connection)) => {
+                    self.done = Some(connection);
                     return;
                 }
+                None => return,
                 Some(_) => panic!("a state of rustls that the harness does not know"),
             };
             self.tls = Some(next.unwrap());
@@ -309,6 +327,25 @@ impl Rogue {
     /// A 1-RTT packet with `frames`.
     fn data(&mut self, frames: &[Frame<'_>]) -> Vec<u8> {
         self.packet(DATA, frames)
+    }
+
+    /// A 0-RTT packet with `frames`. The 0-RTT and the 1-RTT packets share their numbers.
+    fn early(&mut self, frames: &[Frame<'_>]) -> Vec<u8> {
+        let mut out = vec![0; 1500];
+        let (dcid, scid) = (self.server_cid, self.cid);
+        let header = Outgoing::ZeroRtt {
+            dcid: &dcid,
+            scid: &scid,
+        };
+        let mut builder = Builder::new(V1, &mut out, header, self.numbers[DATA], 4).unwrap();
+        self.numbers[DATA] += 1;
+        for frame in frames {
+            builder.frame(frame).unwrap();
+        }
+        let keys = self.early.as_ref().expect("the session permits early data");
+        let len = builder.seal(keys).unwrap();
+        out.truncate(len);
+        out
     }
 }
 
@@ -359,7 +396,7 @@ fn give_at(connection: &mut Connection, path: Path, datagram: &[u8], at: Instant
     panic!("a datagram gives at most 64 events");
 }
 
-fn server_config(budget: &Budget) -> ServerConfig {
+fn server_config(budget: &Budget, resumption: Resumption) -> ServerConfig {
     ServerConfig::new(ServerOptions {
         profile: Default::default(),
         identity: Identity {
@@ -368,7 +405,7 @@ fn server_config(budget: &Budget) -> ServerConfig {
         },
         client_roots: None,
         protocols: &[b"test"],
-        resumption: Resumption::Off,
+        resumption,
         budget,
         clock: Arc::new(At(VALID)),
         entropy: Entropy::System,
@@ -386,7 +423,7 @@ fn pair(limits: Limits, complete: bool) -> (Connection, Rogue) {
 /// As [`pair`], with a client that offers to take `channels` attached channels.
 fn pair_offering(limits: Limits, complete: bool, channels: Option<u64>) -> (Connection, Rogue) {
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
-    let config = server_config(&budget);
+    let config = server_config(&budget, Resumption::Off);
     let mut rogue = Rogue::new(Parameters {
         data_bytes_initial: 1 << 20,
         attached_channels_max: channels,
@@ -748,7 +785,7 @@ fn a_part_of_a_client_hello_waits_for_input_also_with_one_frame_for_each_turn() 
         ..Limits::DEFAULT
     };
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
-    let config = server_config(&budget);
+    let config = server_config(&budget, Resumption::Off);
     let mut rogue = Rogue::new(Parameters::default());
     let hello = rogue.crypto(0);
     assert_eq!(hello.len(), 2, "the ClientHello takes two datagrams");
@@ -1032,7 +1069,7 @@ fn a_datagram_from_a_new_address_pays_for_three_times_its_bytes_one_time() {
 /// after the handshake, and the client.
 fn listened(preferred: Option<SocketAddrV4>) -> (Endpoint, Handle, Rogue) {
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
-    let config = server_config(&budget);
+    let config = server_config(&budget, Resumption::Off);
     let keys = Arc::new(EndpointKeys::generate(&config, 0, REDEEMED_BYTES_DEFAULT).unwrap());
     let limits = EndpointLimits {
         connections_max: 4,
@@ -1046,11 +1083,14 @@ fn listened(preferred: Option<SocketAddrV4>) -> (Endpoint, Handle, Rogue) {
         data_bytes_initial: 1 << 20,
         ..Parameters::default()
     });
+    let handle = shake(&mut endpoint, &mut rogue, 4301);
+    (endpoint, handle, rogue)
+}
+
+/// The connection of `endpoint` with `rogue` on the port `port`, after the handshake.
+fn shake(endpoint: &mut Endpoint, rogue: &mut Rogue, port: u16) -> Handle {
     let hello = rogue.crypto(0);
-    let mut reply = [0; 1200];
-    let Route::Accepted(handle) = endpoint.route(path(4301), &hello[0], &mut reply, now()).unwrap() else {
-        panic!("the listener takes the first Initial packet")
-    };
+    let handle = admitted(endpoint, port, &hello[0]);
     for flight in [hello, Vec::new()] {
         for datagram in &flight {
             endpoint.with_connection(handle, |server| give(server, datagram));
@@ -1068,7 +1108,74 @@ fn listened(preferred: Option<SocketAddrV4>) -> (Endpoint, Handle, Rogue) {
         endpoint.with_connection(handle, |server| server.is_confirmed()),
         Some(true)
     );
-    (endpoint, handle, rogue)
+    handle
+}
+
+/// The connection that `endpoint` makes for `initial`, the first datagram of a client on the port
+/// `port`.
+fn admitted(endpoint: &mut Endpoint, port: u16, initial: &[u8]) -> Handle {
+    let Route::Accepted(handle) = endpoint.route(path(port), initial, &mut [0; 1200], now()).unwrap() else {
+        panic!("the listener takes the first Initial packet")
+    };
+    handle
+}
+
+#[test]
+fn early_data_takes_no_unreliable_datagram_and_no_frame_that_only_a_later_packet_carries() {
+    let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
+    let config = server_config(&budget, Resumption::Process(NonZeroUsize::new(8).unwrap()));
+    let keys = Arc::new(EndpointKeys::generate(&config, 0, REDEEMED_BYTES_DEFAULT).unwrap());
+    let admission = EndpointLimits {
+        early_bytes_max: 1 << 16,
+        ..EndpointLimits::default()
+    };
+    let limits = Limits {
+        unreliable_bytes_max: Some(1 << 16),
+        ..Limits::DEFAULT
+    };
+    let mut endpoint = Endpoint::new(&config, keys, 1, admission, limits, &budget).unwrap();
+    let mut resumed = |port, frames: &[Frame<'_>]| {
+        // The first client gets the session of the second one.
+        let mut first = Rogue::new(Parameters::default());
+        shake(&mut endpoint, &mut first, port);
+        let mut rogue = Rogue::start(first.config, Parameters::default());
+        let hello = rogue.crypto(0);
+        let handle = admitted(&mut endpoint, port + 100, &hello[0]);
+        let early = rogue.early(frames);
+        let answer = endpoint.with_connection(handle, |server| {
+            for datagram in &hello {
+                assert!(give(server, datagram).is_empty());
+            }
+            (give(server, &early), sent(server), server.drive(now()).1.progress)
+        });
+        let (events, datagrams, progress) = answer.unwrap();
+        for datagram in datagrams {
+            rogue.receive(&datagram);
+        }
+        (events, rogue.closes, progress)
+    };
+    // The event of an unreliable datagram has no mark, so an early one drops.
+    let datagram = Frame::Datagram { data: b"unmarked" };
+    let (events, closes, _) = resumed(4301, &[stream(0, 0, b"marked", false), datagram]);
+    assert_matches!(&events[..], [Event::Stream { data, early: true, .. }] if data.bytes() == b"marked");
+    assert!(closes.is_empty());
+    // RFC 9000, section 12.4, table 3.
+    let ack = Frame::parse(&[0x02, 0, 0, 0, 0]).unwrap().0;
+    let later = [
+        ack,
+        Frame::Crypto { offset: 0, data: b"x" },
+        Frame::PathResponse { data: [0; 8] },
+        Frame::RetireConnectionId { sequence: 0 },
+    ];
+    for (port, frame) in (4302..).zip(later) {
+        let (_, closes, progress) = resumed(port, &[frame]);
+        assert_eq!(
+            closes.first(),
+            Some(&(ErrorCode::PROTOCOL_VIOLATION.0, Some(0))),
+            "{frame:?}"
+        );
+        assert_matches!(progress, Progress::Terminal(Err(error)) if error.kind() == Kind::Malformed);
+    }
 }
 
 #[test]

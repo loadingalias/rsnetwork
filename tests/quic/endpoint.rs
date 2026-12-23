@@ -24,7 +24,7 @@ use rsnetwork::time::Instant;
 use rsnetwork::tls::{ClientConfig, Resumption, ServerConfig};
 
 /// The path of the listener for a client at the port `port` of the loopback address.
-fn address(port: u16) -> Path {
+pub(super) fn address(port: u16) -> Path {
     path(SERVER_PORT, port)
 }
 
@@ -34,7 +34,7 @@ fn configs() -> (ClientConfig, ServerConfig, Arc<EndpointKeys>) {
 
 /// The configurations of a client that trusts `root` and of a server with `leaf` and `chain`, each
 /// with `resumption`.
-fn configs_for(
+pub(super) fn configs_for(
     root: &[u8],
     leaf: Leaf,
     chain: Chain,

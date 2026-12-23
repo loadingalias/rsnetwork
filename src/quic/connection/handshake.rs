@@ -13,7 +13,7 @@ impl Connection {
                 return Ok(());
             }
             let level = self.read;
-            let visible = self.spaces[level as usize].receive.ordered();
+            let visible = self.spaces[level as usize].receive.visible();
             let ready = self.tls.ready();
             if !ready && (visible == 0 || self.stall == Some((level, visible, true))) {
                 return Ok(());
@@ -65,6 +65,7 @@ impl Connection {
             self.held.after(bytes, &own);
             self.tls = next.map_err(|error| Failure::tls(&error))?;
             taken?;
+            self.answered(now)?;
             self.completed(now)?;
             // rustls reports what a call consumed by the next call at the latest, so a stall is two
             // calls in a row on the same data that consume nothing, give no event, and keep the
@@ -211,6 +212,31 @@ impl Connection {
         Ok(())
     }
 
+    /// When rustls answered the ClientHello, on a server that permits early data: the 0-RTT keys and
+    /// the parameters of a client whose early data rustls accepted, or the end of the early data.
+    fn answered(&mut self, now: Instant) -> Result<(), Failure> {
+        // The answer of a server gives its 1-RTT keys. A HelloRetryRequest does not.
+        let End::Server { early: slot, .. } = &mut self.end else {
+            return Ok(());
+        };
+        let Some(early) = slot
+            .as_mut()
+            .filter(|early| early.keys.is_none() && self.one_rtt.is_some())
+        else {
+            return Ok(());
+        };
+        let Tls::Server(ServerHandshake::NeedsInput(needs)) = &self.tls else {
+            return Ok(());
+        };
+        early.keys = needs.zero_rtt_keys();
+        if early.keys.is_none() {
+            *slot = None;
+            return Ok(());
+        }
+        let parameters = parameters(needs.quic_transport_parameters(), Sender::Client)?;
+        self.meet(&parameters, now)
+    }
+
     /// When rustls completed the handshake: the facts, the parameters of the peer, and on a
     /// server the confirmation and its HANDSHAKE_DONE.
     fn completed(&mut self, now: Instant) -> Result<(), Failure> {
@@ -229,13 +255,16 @@ impl Connection {
         if self.facts.is_some() {
             return Ok(());
         }
-        let (common, parameters, sender): (&rustls::CommonState, _, _) = match &self.tls {
+        let (common, encoded, sender): (&rustls::CommonState, _, _) = match &self.tls {
             Tls::ClientDone(connection) => (&**connection, connection.quic_transport_parameters(), Sender::Server),
             Tls::ServerDone(connection) => (&**connection, connection.quic_transport_parameters(), Sender::Client),
             _ => return Ok(()),
         };
-        let invalid = || Failure::transport(ErrorCode::TRANSPORT_PARAMETER_ERROR, 0, PARAMETERS);
-        let parameters = Parameters::parse(parameters.ok_or_else(invalid)?, sender).map_err(|_| invalid())?;
+        let parameters = parameters(encoded, sender)?;
+        let refused = match &self.tls {
+            Tls::ClientDone(connection) => !connection.side().is_early_data_accepted(),
+            _ => false,
+        };
         let identity = common.peer_identity();
         let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
         let facts = Facts::of(common, &self.report)?.ok_or(Error::new(
@@ -244,30 +273,21 @@ impl Connection {
         ))?;
         self.facts = Some(facts);
         self.held.finished(peer, evidence, &self.own.get());
-        self.validate(&parameters)?;
-        self.ids
-            .first_peer(self.paths.active.remote_cid, parameters.stateless_reset_token);
-        if let Some(preferred) = parameters.preferred_address {
-            self.ids
-                .preferred_peer(preferred.connection_id, preferred.reset_token)
-                .map_err(|code| Failure::transport(code, 0, PARAMETERS))?;
-            let chosen = self.server_address(&preferred);
-            if let End::Client { preferred: slot, .. } = &mut self.end {
-                *slot = chosen;
-            }
+        if let End::Client { early, .. } = &mut self.end
+            && early.take().is_some()
+            && refused
+        {
+            // The frames of each 0-RTT packet go out again, under the new limits.
+            let space = &mut self.spaces[Level::Data as usize];
+            space.history.discard(&mut self.paths);
+            space.retry.clear();
+            self.streams.rewind();
         }
-        if let Some(trace) = &self.qlog {
-            trace.parameters(now, Initiator::Remote, &parameters);
+        // A server that accepted early data met its client before.
+        if self.peer.is_none() {
+            self.meet(&parameters, now)?;
         }
-        self.peer = Some(parameters);
-        self.streams.peer(&parameters);
         self.channels.peer(&parameters);
-        self.paths.active.ack_delay_max = parameters.ack_delay_max;
-        self.paths.active.mtu.limit(parameters.udp_payload_bytes_max);
-        self.idle = match (self.limits.idle_timeout, parameters.idle_timeout) {
-            (Some(local), Some(remote)) => Some(local.min(remote)),
-            (local, remote) => local.or(remote),
-        };
         self.read = Level::Data;
         // The connection ID of a preferred address is the second ID of its server. This end
         // issues as many IDs as both limits allow.
@@ -290,6 +310,36 @@ impl Connection {
             }
             self.confirm();
         }
+        Ok(())
+    }
+
+    /// Takes the transport parameters of the peer, and so its limits.
+    fn meet(&mut self, parameters: &Parameters, now: Instant) -> Result<(), Failure> {
+        self.validate(parameters)?;
+        self.ids
+            .first_peer(self.paths.active.remote_cid, parameters.stateless_reset_token);
+        if let Some(preferred) = parameters.preferred_address {
+            self.ids
+                .preferred_peer(preferred.connection_id, preferred.reset_token)
+                .map_err(|code| Failure::transport(code, 0, PARAMETERS))?;
+            let chosen = self.server_address(&preferred);
+            if let End::Client { preferred: slot, .. } = &mut self.end {
+                *slot = chosen;
+            }
+        }
+        if let Some(trace) = &self.qlog {
+            trace.parameters(now, Initiator::Remote, parameters);
+        }
+        self.peer = Some(*parameters);
+        if !self.streams.peer(parameters) {
+            return Err(Failure::transport(ErrorCode::PROTOCOL_VIOLATION, 0, VIOLATION));
+        }
+        self.paths.active.ack_delay_max = parameters.ack_delay_max;
+        self.paths.active.mtu.limit(parameters.udp_payload_bytes_max);
+        self.idle = match (self.limits.idle_timeout, parameters.idle_timeout) {
+            (Some(local), Some(remote)) => Some(local.min(remote)),
+            (local, remote) => local.or(remote),
+        };
         Ok(())
     }
 
@@ -350,4 +400,11 @@ impl Connection {
             self.outcome = Some(Err(failure.error));
         }
     }
+}
+
+/// The transport parameters of a peer that `sender` names, from their encoding.
+fn parameters(encoded: Option<&[u8]>, sender: Sender) -> Result<Parameters, Failure> {
+    encoded
+        .and_then(|encoded| Parameters::parse(encoded, sender).ok())
+        .ok_or(Failure::transport(ErrorCode::TRANSPORT_PARAMETER_ERROR, 0, PARAMETERS))
 }

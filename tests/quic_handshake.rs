@@ -8,6 +8,8 @@ use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+#[path = "quic/early.rs"]
+mod early;
 #[path = "quic/endpoint.rs"]
 mod endpoint;
 
@@ -758,6 +760,18 @@ fn a_key_update_keeps_the_connection_and_the_crypto_stream_of_its_data_space() {
     let mut next = Pair::new(&config, pair.config.clone(), (Limits::DEFAULT, Limits::DEFAULT));
     next.run(at(0), Order::Sent);
     assert_eq!(next.client.negotiated().unwrap().handshake, Handshake::Resumed);
+}
+
+#[test]
+fn each_of_two_connections_that_start_together_resumes_a_session_of_the_first_one() {
+    let (config, server) = (client_config(CA, SESSIONS), server_config(SERVER, &[], SESSIONS));
+    let start = || Pair::new(&config, server.clone(), (Limits::DEFAULT, Limits::DEFAULT));
+    start().run(at(0), Order::Sent);
+    // The first connection got two tickets, in one packet.
+    for mut pair in [start(), start()] {
+        pair.run(at(0), Order::Sent);
+        assert_eq!(pair.client.negotiated().unwrap().handshake, Handshake::Resumed);
+    }
 }
 
 /// The exporter of a QUIC connection (N514), as a native session profile uses it: each end derives

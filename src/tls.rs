@@ -32,7 +32,9 @@
 //! - **Randomness.** Each configuration takes its randomness explicitly: the system, or a seeded
 //!   generator whose child streams replay a run byte for byte ([`Entropy`]).
 //! - **Resumption.** Sessions resume only in the process that made them ([`Resumption`]).
-//! - **0-RTT.** Off: neither end sends or accepts early data.
+//! - **0-RTT.** Off on TCP: neither end sends or accepts early data. On QUIC, each caller selects it:
+//!   a server with [`early_bytes_max`](crate::quic::EndpointLimits::early_bytes_max), and a client with
+//!   [`open_early`](crate::quic::Connection::open_early).
 //! - **Exporter.** [`Tls::export`] derives keying material from the regular exporter of the
 //!   established connection (RFC 8446, section 7.5), for example to bind a proof of possession to
 //!   the connection. It is not authorization and not freshness: see [`ExportError`].
@@ -343,6 +345,8 @@ const KEY: &[u8; 8] = b"tls-key\0";
 #[derive(Clone)]
 pub struct ClientConfig {
     pub(crate) config: Arc<rustls::ClientConfig>,
+    /// The configuration of the QUIC connections, which can offer early data.
+    pub(crate) quic: Arc<rustls::ClientConfig>,
     resumption: Resumption,
     pub(crate) entropy: Arc<Randomness>,
     pub(crate) report: Report,
@@ -410,8 +414,13 @@ impl ClientConfig {
             None => rustls::client::Resumption::disabled(),
             Some(store) => rustls::client::Resumption::store(Arc::clone(store) as Arc<dyn ClientSessionStore>),
         };
+        // Early data has the protocol of the session that it resumes (RFC 8446, section 4.2.10).
+        // With one ALPN name, the caller knows that protocol before the handshake completes.
+        let mut quic = config.clone();
+        quic.enable_early_data = options.protocols.len() == 1;
         Ok(Self {
             config: Arc::new(config),
+            quic: Arc::new(quic),
             resumption: options.resumption,
             entropy: Arc::new(entropy),
             report: Report {
@@ -536,6 +545,17 @@ impl ServerConfig {
     /// Where the sessions of this configuration can resume.
     pub fn resumption(&self) -> Resumption {
         self.resumption
+    }
+
+    /// This configuration for a QUIC server that accepts early data: its session tickets permit it.
+    pub(crate) fn with_early_data(&self) -> Self {
+        let mut config = (*self.config).clone();
+        // The one size that permits early data on QUIC (RFC 9001, section 4.6.1).
+        config.max_early_data_size = u32::MAX;
+        Self {
+            config: Arc::new(config),
+            ..self.clone()
+        }
     }
 }
 
@@ -911,7 +931,7 @@ fn no_keys() -> Error {
 }
 
 /// The handshake message types after the handshake (RFC 8446, section 4).
-const NEW_SESSION_TICKET: u8 = 4;
+pub(crate) const NEW_SESSION_TICKET: u8 = 4;
 const KEY_UPDATE: u8 = 24;
 /// A KeyUpdate that does not ask the peer for one (RFC 8446, section 4.6.3).
 const KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [KEY_UPDATE, 0, 0, 1, 0];
@@ -1143,7 +1163,7 @@ fn waiting(host: &Option<Host>, own: &Bytes) -> usize {
 
 /// The end of the handshake message that starts `bytes`: its header and its body. A partial
 /// header needs at least its 4 bytes.
-fn message_end(bytes: &[u8]) -> usize {
+pub(crate) fn message_end(bytes: &[u8]) -> usize {
     match bytes {
         [_, high, middle, low, ..] => {
             MESSAGE_HEADER + (usize::from(*high) << 16 | usize::from(*middle) << 8 | usize::from(*low))

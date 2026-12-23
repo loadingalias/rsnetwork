@@ -205,16 +205,21 @@ impl Connection {
             || !space.retry.is_empty()
             || (level == Level::Data
                 && (self.handshake_done
-                    || self.ping
+                    || self.pings()
                     || self.path_frames()
                     || self.ids.pending()
                     || self.channels.pending()
                     || self.streams.pending()))
     }
 
+    /// Whether a PING frame goes in the next packet of the data space: it waits for a 1-RTT packet.
+    const fn pings(&self) -> bool {
+        self.ping && self.one_rtt.is_some()
+    }
+
     fn wants(&self, level: Level, admitted: bool) -> bool {
         let space = &self.spaces[level as usize];
-        self.keys(level).is_some() && (space.ranges.due || space.probe || (self.has_data(level) && admitted))
+        self.sealing(level).is_some() && (space.ranges.due || space.probe || (self.has_data(level) && admitted))
     }
 
     /// Builds a datagram of the packets that wait, at most one for each level.
@@ -352,18 +357,41 @@ impl Connection {
         }
     }
 
-    /// The packets that the keys of `level` sealed, and the most that they seal: for 1-RTT keys
-    /// the limit of [`OneRtt`], and for the keys of the handshake the confidentiality limit of
-    /// their suite (RFC 9001, section 6.6).
-    fn key_use(&self, level: Level) -> Option<(u64, u64)> {
-        match level {
-            Level::Data => self.one_rtt.as_ref().map(|keys| (keys.sealed, keys.limit)),
-            _ => {
-                let space = &self.spaces[level as usize];
-                let keys = space.keys.as_ref()?;
-                Some((space.sealed, keys.local.packet.confidentiality_limit()))
-            }
+    /// The keys that seal the packets of `level`, when the level has them. A client seals the data
+    /// space with its 0-RTT keys until its 1-RTT keys come.
+    pub(super) fn sealing(&self, level: Level) -> Option<&DirectionalKeys> {
+        match (&self.end, level) {
+            (End::Client { early: Some(early), .. }, Level::Data) => Some(&early.keys),
+            _ => self.keys(level).map(|(local, _)| local),
         }
+    }
+
+    /// The kind of the packets that this end sends at `level` now.
+    fn kind(&self, level: Level) -> PacketKind {
+        match self.end {
+            End::Client { early: Some(_), .. } if level == Level::Data => PacketKind::ZeroRtt,
+            _ => level.kind(),
+        }
+    }
+
+    /// The packets that the sealing keys of `level` sealed, and the most that they seal: for 1-RTT
+    /// keys the limit of [`OneRtt`], and for each other key the confidentiality limit of its suite
+    /// (RFC 9001, section 6.6).
+    fn key_use(&self, level: Level) -> Option<(u64, u64)> {
+        let sealed = match (&self.end, &self.one_rtt, level) {
+            (
+                End::Client {
+                    early: Some(_),
+                    early_sent,
+                    ..
+                },
+                _,
+                Level::Data,
+            ) => *early_sent,
+            (_, Some(keys), Level::Data) => return Some((keys.sealed, keys.limit)),
+            _ => self.spaces[level as usize].sealed,
+        };
+        Some((sealed, self.sealing(level)?.packet.confidentiality_limit()))
     }
 
     /// Seals the packet of `builder`, which has the number `number` of `level`. Gives its bytes.
@@ -383,19 +411,20 @@ impl Connection {
                 Error::new(Kind::Overload, "the QUIC packet key sealed each packet of its limit"),
             ));
         }
-        let (keys, _) = self
-            .keys(level)
+        let keys = self
+            .sealing(level)
             .ok_or(Error::new(Kind::Unsupported, "a QUIC level has no keys for its packet"))?;
+        let kind = self.kind(level);
         if let Some(trace) = &self.qlog {
             trace.packet(
                 now,
                 true,
                 &qlog::Packet {
                     header: qlog::Header {
-                        kind: level.packet_type(),
+                        kind,
                         number,
                         dcid,
-                        scid: (level != Level::Data).then_some(self.initial_local),
+                        scid: (kind != PacketKind::OneRtt).then_some(self.initial_local),
                     },
                     length: builder.sealed_bytes(),
                     payload: builder.payload(),
@@ -411,11 +440,21 @@ impl Connection {
         })?;
         let space = &mut self.spaces[level as usize];
         space.next = number + 1;
-        if level != Level::Data {
-            space.sealed += 1;
-        } else if let Some(keys) = &mut self.one_rtt {
-            keys.sealed += 1;
-            keys.first_sent.get_or_insert(number);
+        match (&mut self.end, &mut self.one_rtt, level) {
+            (
+                End::Client {
+                    early: Some(_),
+                    early_sent,
+                    ..
+                },
+                _,
+                Level::Data,
+            ) => *early_sent += 1,
+            (_, Some(keys), Level::Data) => {
+                keys.sealed += 1;
+                keys.first_sent.get_or_insert(number);
+            }
+            _ => space.sealed += 1,
         }
         Ok(len)
     }
@@ -615,17 +654,21 @@ impl Connection {
             self.key_limit(level, now)?;
         }
         let (dcid, scid) = (self.paths.active.remote_cid, self.initial_local);
-        let header = match level {
-            Level::Initial => Outgoing::Initial {
+        let header = match self.kind(level) {
+            PacketKind::Initial => Outgoing::Initial {
                 dcid: &dcid,
                 scid: &scid,
                 token: self.initial_token.as_ref().map_or(&[], |t| t.bytes.as_slice()),
             },
-            Level::Handshake => Outgoing::Handshake {
+            PacketKind::Handshake => Outgoing::Handshake {
                 dcid: &dcid,
                 scid: &scid,
             },
-            Level::Data => Outgoing::OneRtt {
+            PacketKind::ZeroRtt => Outgoing::ZeroRtt {
+                dcid: &dcid,
+                scid: &scid,
+            },
+            PacketKind::OneRtt => Outgoing::OneRtt {
                 dcid: &dcid,
                 spin: false,
                 key_phase: self.one_rtt.as_ref().is_some_and(|keys| keys.phase),
@@ -649,6 +692,7 @@ impl Connection {
                 return Ok(None);
             }
         } else {
+            let pings = level == Level::Data && self.pings();
             let space = &mut self.spaces[level as usize];
             space.ranges.write(&mut output.builder, now)?;
             let after_ack = output.room();
@@ -679,7 +723,7 @@ impl Connection {
                 {
                     self.handshake_done = false;
                 }
-                if level == Level::Data && self.ping && output.builder.frame(&Frame::Ping).is_ok() {
+                if pings && output.builder.frame(&Frame::Ping).is_ok() {
                     self.ping = false;
                 }
                 space.resend(&self.streams, &mut output);

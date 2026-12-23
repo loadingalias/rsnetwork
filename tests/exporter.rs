@@ -198,7 +198,8 @@ fn a_resumed_connection_derives_from_its_own_regular_exporter() {
     let full = connect(&configs);
     let resumed = connect(&configs);
     assert_eq!(resumed.0.negotiated().unwrap().handshake, Handshake::Resumed);
-    // 0-RTT is off, so the early exporter has no secret: both ends derive from the regular one.
+    // 0-RTT is off on TCP, so the early exporter has no secret: both ends derive from the regular
+    // one.
     let initial = context(b"initial", 1);
     assert_eq!(prove(&resumed.0, &initial), prove(&resumed.1, &initial));
     assert_ne!(prove(&resumed.1, &initial), prove(&full.1, &initial));

@@ -261,6 +261,11 @@ pub(crate) fn chain_bytes(identity: Option<&VerifiedIdentity<'_>>) -> u64 {
     bytes as u64
 }
 
+/// The limits that a QUIC server gave to its client with a session. A client that sends early data
+/// uses them before it knows the new ones, so a server that accepts early data lowers none of them
+/// (RFC 9000, section 7.4.1).
+pub(crate) type Promised = [u64; 6];
+
 /// The charge of the rustls memory of one connection: the state of its handshake, and after the
 /// hand-off the state of its kernel connection.
 pub(crate) struct Held {
@@ -278,6 +283,9 @@ pub(crate) struct Held {
     sessions: u64,
     /// The transport parameters of a QUIC peer, which rustls keeps until the connection ends.
     parameters: u64,
+    /// The limits of a QUIC server that can accept early data. The store keeps them with each
+    /// session of the connection, and gives no session of higher ones.
+    pub(crate) promised: Option<Promised>,
 }
 
 impl Held {
@@ -299,6 +307,7 @@ impl Held {
             chain: 0,
             sessions: 0,
             parameters: 0,
+            promised: None,
         })
     }
 
@@ -358,6 +367,7 @@ enum Call {
         credit: Credit,
         output: Credit,
         sessions: u64,
+        promised: Option<Promised>,
     },
     /// The hand-off of a session ticket to the client store, with its charge.
     Ticket(Ticket),
@@ -375,12 +385,14 @@ pub(crate) fn handshake<R>(held: &mut Held, output: &mut Credit, f: impl FnOnce(
         credit: core::mem::replace(&mut held.credit, held.budget.credit(0)),
         output: core::mem::replace(output, held.budget.credit(0)),
         sessions: 0,
+        promised: held.promised,
     };
     let (result, call) = run(call, f);
     if let Some(Call::Handshake {
         credit,
         output: taken,
         sessions,
+        ..
     }) = call
     {
         held.credit = credit;
@@ -552,6 +564,7 @@ impl ClientSessionStore for ClientStore {
                 credit,
                 output: written,
                 sessions,
+                ..
             }) => {
                 credit.charge(work).ok()?;
                 if written.charge(output).is_err() {
@@ -581,6 +594,8 @@ pub(crate) struct ServerStore {
 struct Session {
     key: Vec<u8>,
     value: Vec<u8>,
+    /// The limits of the QUIC server that made the session, when it could accept early data.
+    promised: Option<Promised>,
     _charge: Permit,
 }
 
@@ -606,6 +621,10 @@ impl StoresServerSessions for ServerStore {
         let Ok(owned) = try_copy(key) else {
             return false;
         };
+        let promised = RUNNING.with_borrow(|call| match call {
+            Some(Call::Handshake { promised, .. }) => *promised,
+            _ => None,
+        });
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.retain(|session| session.key != owned);
         if sessions.len() == sessions.capacity() {
@@ -614,6 +633,7 @@ impl StoresServerSessions for ServerStore {
         sessions.push(Session {
             key: owned,
             value,
+            promised,
             _charge: charge,
         });
         true
@@ -633,7 +653,19 @@ impl StoresServerSessions for ServerStore {
         let work = (SESSION + session.value.capacity() as u64)
             .saturating_add(READ_SERVER.saturating_mul(session.value.len() as u64));
         let paid = RUNNING.with_borrow_mut(|call| match call {
-            Some(Call::Handshake { credit, sessions, .. }) => {
+            Some(Call::Handshake {
+                credit,
+                sessions,
+                promised,
+                ..
+            }) => {
+                // A full handshake follows: it refuses the early data of a client that remembers
+                // a higher limit.
+                if let (Some(then), Some(now)) = (session.promised, *promised)
+                    && then.iter().zip(now).any(|(&then, now)| then > now)
+                {
+                    return None;
+                }
                 credit.charge(work).ok()?;
                 *sessions += work;
                 Some(())

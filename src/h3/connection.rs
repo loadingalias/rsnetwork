@@ -728,7 +728,7 @@ impl Connection {
         };
         self.out.wake();
         let event = match event {
-            quic::Event::Stream { stream, data, end } => {
+            quic::Event::Stream { stream, data, end, .. } => {
                 self.input = Some(Input {
                     id: stream,
                     bytes: data,

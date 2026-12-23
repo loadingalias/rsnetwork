@@ -55,7 +55,7 @@ impl Exchange {
             self.stream = Some(id);
         }
         match event {
-            Some(Event::Stream { stream, data, end }) => {
+            Some(Event::Stream { stream, data, end, .. }) => {
                 if stream.get() != 0 || *self.stream.get_or_insert(stream) != stream || self.finished {
                     return Err("data arrived outside the one bidirectional stream".into());
                 }

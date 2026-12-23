@@ -12,7 +12,7 @@ use crate::quic::Event;
 use crate::quic::frame::Frame;
 use crate::quic::packet::Side;
 use crate::quic::recovery::{History, Paths, Settlement};
-use crate::quic::stream::{Config, Streams};
+use crate::quic::stream::{Config, Segment, Streams};
 
 fn window(live: u64) -> (History, Paths) {
     let mut paths = connection(&budget(), Duration::from_millis(20));
@@ -109,13 +109,21 @@ fn receiver() -> Streams {
     Streams::new(Side::Server, config, &budget())
 }
 
+const fn segment(offset: u64) -> Segment {
+    Segment {
+        offset,
+        fin: false,
+        early: false,
+    }
+}
+
 /// Return the bytes that went straight to the consumer on receipt of each STREAM frame.
 #[inline(never)]
 fn insert_frames(receiver: &mut Streams, offsets: &[u64], payload: &Lease) -> usize {
     let mut received = 0;
     for &offset in offsets {
         if let Some(Event::Stream { data, .. }) =
-            receiver.stream_in(0, (offset, false), 0..FRAME_BYTES, payload).unwrap()
+            receiver.stream_in(0, segment(offset), 0..FRAME_BYTES, payload).unwrap()
         {
             received += black_box(data).initialized();
         }

@@ -134,6 +134,12 @@ pub enum Event {
         data: Lease,
         /// The peer ended the stream, and these are its last bytes: the data is complete.
         end: bool,
+        /// The bytes or the end can be early data, which came in 0-RTT packets. An attacker can
+        /// replay them until the handshake completes, when
+        /// [`Connection::negotiated`](super::Connection::negotiated) gives its facts. Only a server
+        /// with [`EndpointLimits::early_bytes_max`](super::EndpointLimits::early_bytes_max) gets
+        /// early data.
+        early: bool,
     },
     /// RESET_STREAM: the peer ended its direction of a stream early. The bytes that did not go up
     /// are gone, and the data of the stream is not complete.
@@ -190,11 +196,17 @@ impl fmt::Debug for Event {
     /// The data is peer bytes, so only its length shows.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stream { stream, data, end } => f
+            Self::Stream {
+                stream,
+                data,
+                end,
+                early,
+            } => f
                 .debug_struct("Stream")
                 .field("stream", stream)
                 .field("len", &data.initialized())
                 .field("end", end)
+                .field("early", early)
                 .finish(),
             Self::Reset { stream, code } => f
                 .debug_struct("Reset")
@@ -240,6 +252,15 @@ impl From<Refused> for Stop {
     fn from(refused: Refused) -> Self {
         Self::Refused(refused)
     }
+}
+
+/// The place of the data of a STREAM frame in its stream, and the packet that it came in.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Segment {
+    pub(super) offset: u64,
+    pub(super) fin: bool,
+    /// The packet was a 0-RTT packet.
+    pub(super) early: bool,
 }
 
 /// The limits of the caller that the layer keeps.
@@ -372,6 +393,8 @@ struct Recv {
     next: u64,
     /// The bytes that went up to the consumer.
     up: u64,
+    /// The highest end of the data of 0-RTT packets. The end of the stream counts as one more byte.
+    early_end: u64,
     final_size: Option<u64>,
     state: Receiving,
     reorder: Reorder,
@@ -393,7 +416,11 @@ struct Send {
     /// The first region whose bytes still need an ACK.
     held: u32,
     head_at: usize,
+    /// The regions that wait, at most [`STREAM_REGIONS_MAX`].
     regions: usize,
+    /// The bytes that went out as early data, when the server refused it. They go out again, and
+    /// the regions that end in them do not count in `regions` again.
+    refused: u64,
     state: Sending,
     priority: Priority,
 }
@@ -599,18 +626,87 @@ impl Streams {
         }
     }
 
-    /// Takes the limits of the peer from its transport parameters, when the handshake completes.
-    pub(super) fn peer(&mut self, parameters: &Parameters) {
-        self.active = true;
-        self.send_max = parameters.data_bytes_initial;
-        self.local[0].limit = parameters.streams_bidi_initial;
-        self.local[1].limit = parameters.streams_uni_initial;
-        self.peer_stream_bytes = [
+    /// Takes the limits of the peer from its transport parameters: the ones that a client remembers
+    /// for its early data, and the ones of the handshake. Gives `false` when one is below the limit
+    /// in use: a server that accepts early data lowers none of them (RFC 9000, section 7.4.1, and
+    /// RFC 9221, section 3).
+    #[must_use]
+    pub(super) fn peer(&mut self, parameters: &Parameters) -> bool {
+        let stream_bytes = [
             parameters.stream_bytes_bidi_local_initial,
             parameters.stream_bytes_bidi_remote_initial,
             parameters.stream_bytes_uni_initial,
         ];
+        let streams = [parameters.streams_bidi_initial, parameters.streams_uni_initial];
+        if parameters.data_bytes_initial < self.send_max
+            || parameters.datagram_bytes_max < self.peer_unreliable
+            || stream_bytes
+                .iter()
+                .zip(&self.peer_stream_bytes)
+                .any(|(new, old)| new < old)
+            || streams.iter().zip(&self.local).any(|(&new, old)| new < old.limit)
+        {
+            return false;
+        }
+        self.active = true;
+        self.send_max = parameters.data_bytes_initial;
+        self.peer_stream_bytes = stream_bytes;
         self.peer_unreliable = parameters.datagram_bytes_max;
+        // Only early streams are in the table now.
+        for at in 0..self.index.len() {
+            let slot = self.index[at].1 as usize;
+            let max = self.send_limit(self.slots[slot].id);
+            if let Some(send) = &mut self.slots[slot].send {
+                send.max = max;
+            }
+            self.schedule(slot);
+        }
+        self.max_streams_in(Direction::Bidirectional, streams[0]);
+        self.max_streams_in(Direction::Unidirectional, streams[1]);
+        true
+    }
+
+    /// Takes back the early data that the server refused: each byte and each frame of the streams
+    /// goes out again, under the limits that the next [`peer`](Self::peer) gives.
+    pub(super) fn rewind(&mut self) {
+        for local in &mut self.local {
+            (local.limit, local.blocked_at) = (0, None);
+        }
+        (self.send_max, self.send_used, self.send_queued) = (0, 0, 0);
+        (self.peer_stream_bytes, self.peer_unreliable) = ([0; 3], None);
+        (self.blocked_at, self.owed) = (None, 0);
+        self.fifo[list::CONTROL] = [NONE; 2];
+        for at in 0..self.index.len() {
+            let slot = self.index[at].1 as usize;
+            self.unlink(slot);
+            let stream = &mut self.slots[slot];
+            stream.linked &= !(1 << list::CONTROL);
+            stream.control = 0;
+            if let Some(Receiving::Stopped(_)) = stream.recv.as_ref().map(|recv| recv.state) {
+                stream.control |= control::STOP;
+            }
+            let Some(send) = &mut stream.send else { continue };
+            if matches!(send.state, Sending::Reset { .. }) {
+                stream.control |= control::RESET;
+            } else {
+                if send.state == Sending::FinSent {
+                    send.state = Sending::Finishing;
+                }
+                send.queued += send.offset;
+                send.refused = send.offset;
+                (send.head, send.head_at) = (send.held, 0);
+            }
+            (send.offset, send.max, send.blocked_at) = (0, 0, None);
+            self.send_queued += send.queued;
+        }
+    }
+
+    /// The first limit of the peer for the bytes that this end sends on stream `id`.
+    fn send_limit(&self, id: StreamId) -> u64 {
+        self.peer_stream_bytes[match id.direction() {
+            Direction::Bidirectional => usize::from(id.initiator() == self.side),
+            Direction::Unidirectional => 2,
+        }]
     }
 
     /// The entry of stream `id`.
@@ -658,6 +754,7 @@ impl Streams {
             window: Window::new(self.config.stream_bytes),
             next: 0,
             up: 0,
+            early_end: 0,
             final_size: None,
             state: Receiving::Open,
             reorder: Reorder::default(),
@@ -665,19 +762,14 @@ impl Streams {
         let send = (both || local).then(|| Send {
             offset: 0,
             queued: 0,
-            max: self.peer_stream_bytes[if !both {
-                2
-            } else if local {
-                1
-            } else {
-                0
-            }],
+            max: self.send_limit(id),
             blocked_at: None,
             head: NONE,
             tail: NONE,
             held: NONE,
             head_at: 0,
             regions: 0,
+            refused: 0,
             state: Sending::Open,
             priority: Priority::DEFAULT,
         });
@@ -795,7 +887,35 @@ impl Streams {
     /// A frame of stream `slot` waits to go out.
     fn owe(&mut self, slot: usize, frame: u8) {
         self.slots[slot].control |= frame;
-        self.push(list::CONTROL, slot);
+        if !self.held_back(slot) {
+            self.push(list::CONTROL, slot);
+        }
+    }
+
+    /// Whether stream `slot` is above the stream limit of the peer: an early stream, after the
+    /// server refused the early data and gave a lower limit. It sends nothing until the limit
+    /// rises.
+    fn held_back(&self, slot: usize) -> bool {
+        let id = self.slots[slot].id;
+        id.initiator() == self.side && id.index() >= self.local[id.direction() as usize].limit
+    }
+
+    /// Lets stream `slot` send what waits: its data, or the frame that names the limit of its data,
+    /// or its end when no data waits.
+    fn schedule(&mut self, slot: usize) {
+        let Some(send) = &mut self.slots[slot].send else {
+            return;
+        };
+        if send.queued == 0 {
+            if send.state == Sending::Finishing {
+                // An end with no byte goes out as a frame of its own, which needs no credit.
+                self.owe(slot, control::FIN);
+            }
+        } else if send.offset < send.max {
+            self.link(slot);
+        } else if send.blocked_at.replace(send.max) != Some(send.max) {
+            self.owe(slot, control::BLOCKED);
+        }
     }
 
     /// An event of stream `slot` waits, unless the application is done with the stream.
@@ -842,7 +962,7 @@ impl Streams {
     /// Puts stream `slot` into the scheduler: a stream that is not incremental at its place in
     /// the order of the identifiers, and an incremental one at the end of its list.
     fn link(&mut self, slot: usize) {
-        if self.slots[slot].linked & list::READY != 0 {
+        if self.slots[slot].linked & list::READY != 0 || self.held_back(slot) {
             return;
         }
         let Some((level, class)) = self.place(slot) else {
@@ -1002,11 +1122,12 @@ impl Streams {
         Ok(grown)
     }
 
-    /// A STREAM frame: the bytes at `range` of `payload` are the data of stream `id` at `offset`.
+    /// A STREAM frame: the bytes at `range` of `payload` are the data of stream `id` at the
+    /// offset of its segment.
     pub(super) fn stream_in(
         &mut self,
         id: u64,
-        (offset, fin): (u64, bool),
+        Segment { offset, fin, early }: Segment,
         range: Range<usize>,
         payload: &Lease,
     ) -> Result<Option<Event>, Stop> {
@@ -1026,6 +1147,9 @@ impl Streams {
         self.window.used += grown;
         if fin {
             recv.final_size = Some(end);
+        }
+        if early {
+            recv.early_end = recv.early_end.max(end + u64::from(fin));
         }
         let open = recv.state == Receiving::Open;
         if open && offset > recv.next && !range.is_empty() {
@@ -1051,6 +1175,7 @@ impl Streams {
         let Some(data) = payload.view(start..range.end) else {
             return Ok(None);
         };
+        let early = recv.next < recv.early_end;
         recv.next += fresh;
         recv.up += fresh;
         let waits = self.reassembly.ready(&mut recv.reorder, recv.next);
@@ -1064,6 +1189,7 @@ impl Streams {
             stream: id,
             data,
             end: ends,
+            early,
         }))
     }
 
@@ -1153,9 +1279,7 @@ impl Streams {
             && max > send.max
         {
             send.max = max;
-            if send.queued > 0 {
-                self.link(slot);
-            }
+            self.schedule(slot);
         }
         Ok(())
     }
@@ -1165,12 +1289,34 @@ impl Streams {
         id.index() < self.remote[id.direction() as usize].limit
     }
 
-    /// A MAX_STREAMS frame.
+    /// A MAX_STREAMS frame, or the first stream limit of the peer. The early streams that the
+    /// last limit held back go on.
     pub(super) fn max_streams_in(&mut self, direction: Direction, max: u64) {
         let local = &mut self.local[direction as usize];
-        if max > local.limit {
-            local.limit = max;
+        let last = local.limit;
+        local.limit = last.max(max);
+        let (next, limit) = (local.next, local.limit);
+        if next < limit {
             self.openable[direction as usize] |= core::mem::take(&mut local.wanted);
+        } else if next > limit {
+            self.streams_blocked(direction);
+        }
+        for index in last..limit.min(next) {
+            if let Some(slot) = self.find(StreamId::of(self.side, direction, index)) {
+                let slot = slot as usize;
+                if self.slots[slot].control != 0 {
+                    self.push(list::CONTROL, slot);
+                }
+                self.schedule(slot);
+            }
+        }
+    }
+
+    /// Owes a STREAMS_BLOCKED frame of `direction`, one time for each limit of the peer.
+    fn streams_blocked(&mut self, direction: Direction) {
+        let local = &mut self.local[direction as usize];
+        if local.blocked_at.replace(local.limit) != Some(local.limit) {
+            self.owed |= owed::STREAMS_BLOCKED << direction as usize;
         }
     }
 
@@ -1218,6 +1364,7 @@ impl Streams {
             {
                 if let Some(data) = self.reassembly.take(&mut recv.reorder, recv.next) {
                     let len = data.initialized() as u64;
+                    let early = recv.next < recv.early_end;
                     recv.next += len;
                     recv.up += len;
                     let end = recv.final_size == Some(recv.next);
@@ -1227,7 +1374,12 @@ impl Streams {
                     if !self.reassembly.ready(&mut recv.reorder, recv.next) {
                         stream.notify &= !notify::READABLE;
                     }
-                    return Some(Event::Stream { stream: id, data, end });
+                    return Some(Event::Stream {
+                        stream: id,
+                        data,
+                        end,
+                        early,
+                    });
                 }
                 stream.notify &= !notify::READABLE;
             }
@@ -1265,16 +1417,13 @@ impl Streams {
     }
 
     /// Opens the next stream of `direction` of this end, or gives `None` when the limit of the
-    /// peer allows no new stream: [`Event::Openable`] then tells when it does.
+    /// peer allows no new stream, or did not arrive: [`Event::Openable`] then tells when it does.
     pub(super) fn open(&mut self, direction: Direction) -> Result<Option<StreamId>, Error> {
-        if !self.active {
-            return Err(Error::new(Kind::Misuse, "the QUIC handshake is not complete"));
-        }
         let local = &mut self.local[direction as usize];
         if local.next >= local.limit {
             local.wanted = true;
-            if local.blocked_at.replace(local.limit) != Some(local.limit) {
-                self.owed |= owed::STREAMS_BLOCKED << direction as usize;
+            if self.active {
+                self.streams_blocked(direction);
             }
             return Ok(None);
         }
@@ -1400,20 +1549,10 @@ impl Streams {
         // A `Sent` event that waits is from before this region. The stream tells it again when
         // this region is in a packet.
         self.slots[slot].notify &= !notify::SENT;
-        let Some(send) = &mut self.slots[slot].send else {
-            return Ok(());
-        };
-        if end {
+        if end && let Some(send) = &mut self.slots[slot].send {
             send.state = Sending::Finishing;
         }
-        if send.queued == 0 {
-            // An end with no byte goes out as a frame of its own, which needs no credit.
-            self.owe(slot, control::FIN);
-        } else if send.offset < send.max {
-            self.link(slot);
-        } else if send.blocked_at.replace(send.max) != Some(send.max) {
-            self.owe(slot, control::BLOCKED);
-        }
+        self.schedule(slot);
         Ok(())
     }
 
@@ -1581,9 +1720,6 @@ impl Streams {
 
     /// Queues `data` as one unreliable datagram, for a packet with `room` bytes for its frames.
     pub(super) fn unreliable(&mut self, data: Lease, room: usize) -> Result<(), Error> {
-        if !self.active {
-            return Err(Error::new(Kind::Misuse, "the QUIC handshake is not complete"));
-        }
         let (Some(bound), Some(largest)) = (self.config.unreliable_bytes, self.unreliable_room(room)) else {
             return Err(Error::new(
                 Kind::Unsupported,
@@ -1955,7 +2091,7 @@ impl Streams {
             if len == bytes.len() {
                 send.head = region.next;
                 send.head_at = 0;
-                send.regions -= 1;
+                send.regions -= usize::from(send.offset > send.refused);
             }
             let (sent, blocked) = (send.queued == 0, send.offset == send.max);
             if sent || blocked {

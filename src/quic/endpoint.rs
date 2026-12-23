@@ -48,6 +48,20 @@ pub struct EndpointLimits {
     pub retry_at: u16,
     /// Bytes that each connection may use. New handshakes cannot take these from an established connection.
     pub connection_bytes_max: NonZeroU64,
+    /// The bytes of 0-RTT packets that each connection takes. Zero, the default, refuses early
+    /// data: each byte of a client then waits for the handshake.
+    ///
+    /// Early data saves one round trip for a client that resumes a session, but **an attacker can
+    /// replay it**. A session resumes one time, so the server takes one copy. When the copy of an
+    /// attacker arrives first, the client makes a full handshake and sends the same data again. A
+    /// limit above zero is thus a promise of the caller: until the handshake completes, the
+    /// application acts only on early data that it can take two times with no harm (RFC 9001,
+    /// section 9.2). [`Event::Stream`](super::Event::Stream) marks early data.
+    ///
+    /// The configuration must have [`Resumption::Process`](tls::Resumption::Process). A session
+    /// whose connection had a higher limit of data, streams, or connection IDs than this endpoint
+    /// gives does not resume: its client makes a full handshake.
+    pub early_bytes_max: u64,
 }
 
 impl Default for EndpointLimits {
@@ -57,6 +71,7 @@ impl Default for EndpointLimits {
             handshakes_max: 64,
             retry_at: 32,
             connection_bytes_max: NonZeroU64::new(16 << 20).expect("16 MiB is positive"),
+            early_bytes_max: 0,
         }
     }
 }
@@ -102,6 +117,15 @@ pub enum Route {
     Forward(u64),
 }
 
+/// What a listener gives to a connection that it admits.
+pub(super) struct Admission {
+    pub(super) issuer: Issuer,
+    pub(super) proof: Option<Proof>,
+    /// The preferred addresses: IPv4, then IPv6.
+    pub(super) preferred: [Option<SocketAddr>; 2],
+    pub(super) early_bytes_max: u64,
+}
+
 pub(super) struct Issuer {
     keys: Arc<EndpointKeys>,
     worker: u64,
@@ -129,7 +153,7 @@ enum Key {
 
 struct Registered {
     connection: Box<Connection>,
-    /// The route of the first Initial packets, until the handshake is confirmed.
+    /// The route of the first Initial and 0-RTT packets, until the handshake is confirmed.
     initial: Option<Key>,
     ids: [Option<ConnectionId>; super::CONNECTION_IDS_MAX as usize],
     /// The routes of a stateless reset that this connection has in the table. Each one is an
@@ -218,7 +242,11 @@ impl Endpoint {
             entry: None,
         })?;
         Ok(Self {
-            config: config.clone(),
+            config: if limits.early_bytes_max == 0 {
+                config.clone()
+            } else {
+                config.with_early_data()
+            },
             keys,
             worker,
             limits,
@@ -277,10 +305,10 @@ impl Endpoint {
     }
 
     /// The worker number of another endpoint of these keys that issued `dcid`, for a packet of
-    /// `kind` that this listener does not route. A client chooses the ID of its first Initial
-    /// packets, so an Initial packet starts its connection where it lands.
+    /// `kind` that this listener does not route. A client chooses the ID of its first Initial and
+    /// 0-RTT packets, so its connection starts where they land.
     fn elsewhere(&self, kind: PacketKind, dcid: &ConnectionId) -> Option<u64> {
-        if kind == PacketKind::Initial {
+        if matches!(kind, PacketKind::Initial | PacketKind::ZeroRtt) {
             return None;
         }
         self.keys.worker(dcid).filter(|&worker| worker != self.worker)
@@ -363,6 +391,11 @@ impl Endpoint {
         if let Some(handle) = self.routes.get(&Key::Local(dcid)) {
             return Ok(Route::Existing(handle));
         }
+        if matches!(kind, PacketKind::Initial | PacketKind::ZeroRtt)
+            && let Some(handle) = self.routes.get(&Key::Initial(path, dcid))
+        {
+            return Ok(Route::Existing(handle));
+        }
         if let Some(worker) = self.elsewhere(kind, &dcid) {
             return Ok(Route::Forward(worker));
         }
@@ -378,9 +411,6 @@ impl Endpoint {
                 return Ok(Route::Reply(len));
             }
             return Ok(Route::Dropped);
-        }
-        if let Some(h) = self.routes.get(&Key::Initial(path, dcid)) {
-            return Ok(Route::Existing(h));
         }
         let Some(index) = self.free.filter(|_| self.handshakes < self.limits.handshakes_max) else {
             return Ok(Route::Refused);
@@ -411,15 +441,20 @@ impl Endpoint {
             .reserve(Layout::new::<Connection>().size() as u64 + Budget::ALLOCATION_BYTES)
             .map_err(|_| NO_ROOM)?;
         let budget = Budget::try_new(self.limits.connection_bytes_max).map_err(|_| NO_ROOM)?;
-        let issuer = Issuer {
-            worker: self.worker,
-            peer,
-            keys: Arc::clone(&self.keys),
+        let admission = Admission {
+            issuer: Issuer {
+                worker: self.worker,
+                peer,
+                keys: Arc::clone(&self.keys),
+            },
+            proof,
+            preferred: self.preferred,
+            early_bytes_max: self.limits.early_bytes_max,
         };
         let conn = Connection::server_admitted(
             &self.config,
             &header,
-            Some((issuer, proof, self.preferred)),
+            Some(admission),
             path,
             self.connection_limits,
             &budget,

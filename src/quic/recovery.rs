@@ -1195,11 +1195,16 @@ impl History {
         Records::default()
     }
 
+    /// Drops each packet of the space, with no sign of congestion.
     pub(super) fn discard(&mut self, paths: &mut Paths) {
-        while self.first != NONE {
-            self.remove(paths, self.first, Settlement::Discarded);
-        }
+        while self.take(paths).is_some() {}
+    }
+
+    /// Drops the oldest packet of the space, as [`discard`](Self::discard) does, and gives the
+    /// records of its frames.
+    pub(super) fn take(&mut self, paths: &mut Paths) -> Option<Records> {
         (self.walk, self.scan) = (None, None);
+        (self.first != NONE).then(|| self.remove(paths, self.first, Settlement::Discarded).records)
     }
 
     /// Checks the ECN counts of an ACK frame for the active path `path`. `marked` of its marked

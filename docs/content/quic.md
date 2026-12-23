@@ -32,8 +32,7 @@ with io_uring.
   fills up to 64 KiB, and the endpoint drops a receive that its slot truncates.
 - A budget for each connection: see [limits](limits.md#quic).
 
-0-RTT is off: a client sends its first stream bytes after the handshake, and a server refuses
-early data.
+0-RTT is off until both ends select it: see [send early data](#send-early-data).
 
 ## Accept connections
 
@@ -215,11 +214,49 @@ Both ends ran in one thread, so each time is the work of both ends. A second run
 gave each median within 5 µs. The measurement is the ignored test `handshake_times_on_loopback`
 of `rsnetwork-tokio/tests/quic.rs`. Other processors, and aarch64, have no measurement yet.
 
+## Send early data
+
+A client that resumes a session can send a request with its ClientHello (0-RTT), one round trip
+before the handshake completes. **An attacker can replay that request**, so the server can get it
+two times (RFC 9001, section 9.2). Send as early data only what the server can run two times with
+no harm.
+
+Set `Resumption::Process(n)` in both configurations, and give the client one ALPN name. Then:
+
+1. On the server, set `EndpointLimits::early_bytes_max`: the bytes of 0-RTT packets that each
+   connection takes. With 0, the default, the server refuses early data.
+2. On the client, call `connect_early` and `open_early_bi`, or `open_early_uni`, in place of
+   `connect` and `open_bi`:
+
+```rust
+let connection = endpoint.connect_early(core)?;
+let (mut send, mut recv) = connection.open_early_bi().await?;
+```
+
+With no session, `open_early_bi` waits for the handshake, as `open_bi` always does. When the
+server refuses the early data, the connection sends the same bytes again after the handshake. Your
+code is the same for each case.
+
+The server gets the connection from `accept` when it takes the early data, before the handshake
+completes. Before an action that must not run two times, ask `is_early` and wait for `established`.
+After that, no byte of the connection is a replay:
+
+```rust
+if recv.is_early() && !can_run_twice(&request) {
+    connection.established().await?;
+}
+```
+
+A server takes the early data of a session one time. It refuses early data when its `quic::Limits`
+are below the ones of the session, and the handshake is then full. Unreliable datagrams and HTTP/3
+requests are never early data.
+
 ## Send and receive on streams
 
 | Call | What it does |
 | --- | --- |
 | `Connection::open_bi`, `open_uni` | Opens a stream. Waits while the stream limit of the peer allows no new one |
+| `Connection::open_early_bi`, `open_early_uni` | Opens a stream that can carry [early data](#send-early-data) |
 | `Connection::accept_bi`, `accept_uni` | Waits for the next stream that the peer opened, in the order of their IDs |
 | `SendStream::write(&lease)` | Sends a region with no copy. The connection keeps a view of it until the peer acknowledges it |
 | `SendStream::finish` | Ends the stream after its bytes. A second finish changes nothing |
@@ -228,6 +265,7 @@ of `rsnetwork-tokio/tests/quic.rs`. Other processors, and aarch64, have no measu
 | `SendStream::stopped` | The code of a STOP_SENDING of the peer, or `None` |
 | `RecvStream::next` | Gives the next bytes as a view of their received region, with no copy, or the end |
 | `RecvStream::read_into`, `collect` | Copy the bytes into your region, as the [body calls](body.md) do |
+| `RecvStream::is_early` | Whether [early data](#send-early-data) can be in the bytes that arrived |
 | `RecvStream::stop(code)` | Ends the receive direction early, with a code of your protocol |
 
 A write waits while 4 regions of its stream did not go out, and while the bytes that the
@@ -445,8 +483,8 @@ async fn echo(connection: Connection<UdpSocket>) {
 ```
 
 `Endpoint` derefs to `rsnetwork::bind::quic::Endpoint`, which has each other call of this page:
-`connect`, `accept`, `add_socket`, `rebind`, `keep_tokens`, `path`, and `local_addr`. The Tokio
-endpoint derefs to it too. `Endpoint::client`, `Endpoint::server`, and `close` are the calls of the
+`connect`, `connect_early`, `accept`, `add_socket`, `rebind`, `keep_tokens`, `path`, and
+`local_addr`. The Tokio endpoint derefs to it too. `Endpoint::client`, `Endpoint::server`, and `close` are the calls of the
 binding: `close(code).await` joins the driver task, and a drop of the last clone cancels it.
 `Connection<S>`, `SendStream<S>`, and `RecvStream<S>` are the handles of `bind::quic`, with no
 read and write traits: send regions with `write`, and read views or copies with `next`,

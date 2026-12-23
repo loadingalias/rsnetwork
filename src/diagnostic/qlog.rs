@@ -10,6 +10,7 @@ use core::time::Duration;
 
 use super::{Qlog, Record, Side, Sink};
 use crate::quic::frame::{self, Direction, Frame};
+use crate::quic::packet::Kind;
 use crate::quic::{ConnectionId, Path};
 use crate::time::Instant;
 
@@ -159,27 +160,19 @@ impl Initiator {
     }
 }
 
-/// The type of a QUIC packet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PacketType {
-    Initial,
-    Handshake,
-    OneRtt,
-}
-
-impl PacketType {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Initial => "initial",
-            Self::Handshake => "handshake",
-            Self::OneRtt => "1RTT",
-        }
+/// The type of a packet of `kind` in the qlog.
+const fn packet_type(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Initial => "initial",
+        Kind::Handshake => "handshake",
+        Kind::ZeroRtt => "0RTT",
+        Kind::OneRtt => "1RTT",
     }
 }
 
 /// The header of a packet that the qlog shows.
 pub(crate) struct Header {
-    pub(crate) kind: PacketType,
+    pub(crate) kind: Kind,
     pub(crate) number: u64,
     pub(crate) dcid: ConnectionId,
     /// The source connection ID of a long header.
@@ -298,7 +291,7 @@ impl Trace {
         self.event(now, name, |data| {
             let header = &packet.header;
             data.object("header", |h| {
-                h.text("packet_type", header.kind.name());
+                h.text("packet_type", packet_type(header.kind));
                 h.number("packet_number", header.number);
                 if let Some(scid) = header.scid {
                     h.hex("scid", scid.as_bytes());
@@ -322,10 +315,10 @@ impl Trace {
     }
 
     /// `quic:packet_lost`, for the packet `number` of `kind`.
-    pub(crate) fn lost(&self, now: Instant, kind: PacketType, number: u64, reordered: bool) {
+    pub(crate) fn lost(&self, now: Instant, kind: Kind, number: u64, reordered: bool) {
         self.event(now, "quic:packet_lost", |data| {
             data.object("header", |h| {
-                h.text("packet_type", kind.name());
+                h.text("packet_type", packet_type(kind));
                 h.number("packet_number", number);
             });
             data.text(

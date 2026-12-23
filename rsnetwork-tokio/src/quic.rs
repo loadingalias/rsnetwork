@@ -85,7 +85,7 @@ impl Endpoint {
 
     /// A server endpoint on `socket`, a bound UDP socket, with `listener`, which receives into the
     /// regions of `pools`. Its driver runs in a task of the runtime of the caller.
-    /// [`accept`](Self::accept) gives each connection after its handshake.
+    /// [`accept`](Self::accept) gives each connection.
     ///
     /// Refuses as [`client`](Self::client) does, and with [`Kind::Overload`] when the budget of
     /// the listener refuses the state of its connections.
@@ -149,8 +149,13 @@ impl Endpoint {
         self.inner.connect(connection).await.map(Connection)
     }
 
-    /// Waits for the next connection whose handshake completed, as [`bind::Endpoint::accept`]
-    /// does.
+    /// Starts `connection`, as [`connect`](Self::connect) does, and gives it at once, so it can
+    /// send early data, as [`bind::Endpoint::connect_early`] says.
+    pub fn connect_early(&self, connection: quic::Connection) -> Result<Connection, Error> {
+        self.inner.connect_early(connection).map(Connection)
+    }
+
+    /// Waits for the next connection, as [`bind::Endpoint::accept`] does.
     pub async fn accept(&self) -> Result<Connection, Error> {
         self.inner.accept().await.map(Connection)
     }
@@ -261,6 +266,17 @@ impl Connection {
     /// Opens a unidirectional stream, as [`bind::Connection::open_uni`] does.
     pub async fn open_uni(&self) -> Result<SendStream, Error> {
         self.0.open_uni().await.map(SendStream)
+    }
+
+    /// Opens a bidirectional stream for early data, as [`bind::Connection::open_early_bi`] does.
+    pub async fn open_early_bi(&self) -> Result<(SendStream, RecvStream), Error> {
+        let (send, recv) = self.0.open_early_bi().await?;
+        Ok((SendStream(send), RecvStream(recv)))
+    }
+
+    /// Opens a unidirectional stream for early data, as [`bind::Connection::open_early_uni`] does.
+    pub async fn open_early_uni(&self) -> Result<SendStream, Error> {
+        self.0.open_early_uni().await.map(SendStream)
     }
 
     /// Waits for the next bidirectional stream of the peer, as [`bind::Connection::accept_bi`]

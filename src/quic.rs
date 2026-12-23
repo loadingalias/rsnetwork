@@ -8,9 +8,12 @@
 //! - **Connections.** [`Connection`] runs the TLS 1.3 handshake on rustls's QUIC API, with the
 //!   configurations of [`tls`](crate::tls): the packet number spaces and their keys, the CRYPTO
 //!   streams under [`CRYPTO_BUFFER_BYTES_MAX`], key updates, and the idle and handshake timeouts
-//!   of [`Limits`]. 0-RTT is off. Each byte that the engine and rustls keep is charged to the
+//!   of [`Limits`]. Each byte that the engine and rustls keep is charged to the
 //!   budget of the connection. After a peer closes the connection, [`Connection::peer_close`]
 //!   gives its application code or its transport code and frame type.
+//! - **Early data.** 0-RTT is off until both ends select it: a server with
+//!   [`EndpointLimits::early_bytes_max`], and a client with [`Connection::open_early`]. An attacker
+//!   can replay early data, so [`Event::Stream`] marks it.
 //! - **Paths.** The host gives the [`Path`] of each received region, and sends each datagram on
 //!   the path of its [`Transmission`]. A server follows a peer that moves, and validates the new
 //!   address before it sends more than three times the bytes that came from it. A validation with

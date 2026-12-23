@@ -364,7 +364,7 @@ impl<S: Udp> Endpoint<S> {
 
     /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`.
     /// Its driver runs in a task, as for [`client`](Self::client). [`accept`] gives each
-    /// connection after its handshake.
+    /// connection.
     ///
     /// Refuses as [`bind::Endpoint::server`] does, and when the runtime spawns no task.
     ///

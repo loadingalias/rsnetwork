@@ -15,6 +15,7 @@ use rstypes::capacity::{Budget, Credit};
 use rustls::TlsInputBuffer;
 
 use super::reassembly::Refused;
+use crate::tls::{NEW_SESSION_TICKET, message_end};
 
 /// The CRYPTO bytes that one level buffers past the first byte that rustls did not consume: the
 /// largest handshake message that rustls reads, 2^16 - 1 bytes, with its 4-byte header. So no
@@ -140,13 +141,28 @@ impl Receive {
             _ => 0,
         }
     }
+
+    /// The bytes that the next rustls call reads: the ordered bytes, or the first session ticket of
+    /// them, because a call has the charge of one ticket.
+    pub(super) fn visible(&self) -> usize {
+        let ordered = self.ordered();
+        let bytes = &self.bytes[self.start()..][..ordered];
+        match bytes.first() {
+            Some(&NEW_SESSION_TICKET) => message_end(bytes).min(ordered),
+            _ => ordered,
+        }
+    }
+
+    /// The place of the first byte that rustls did not consume in `bytes`.
+    fn start(&self) -> usize {
+        usize::try_from(self.consumed - self.base).expect("the consumed bytes are in the buffer")
+    }
 }
 
 impl TlsInputBuffer for Receive {
     fn slice_mut(&mut self) -> &mut [u8] {
-        let start = usize::try_from(self.consumed - self.base).expect("the consumed bytes are in the buffer");
-        let end = start + self.ordered();
-        &mut self.bytes[start..end]
+        let (start, len) = (self.start(), self.visible());
+        &mut self.bytes[start..][..len]
     }
 
     fn discard(&mut self, len: usize) {

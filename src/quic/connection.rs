@@ -11,6 +11,11 @@
 //! while they give one. Also call `drive` after the last `transmit`: it gives the events of the
 //! packets that went out, and the next deadline.
 //!
+//! A client that resumes a session can open a stream before the handshake completes, with
+//! [`Connection::open_early`]. Its first bytes are early data: they leave in 0-RTT packets, and a
+//! server with [`EndpointLimits::early_bytes_max`](super::EndpointLimits::early_bytes_max) takes
+//! them. When the server refuses the early data, the engine sends it again after the handshake.
+//!
 //! Each packet number space keeps its received ranges and outstanding packets. The spaces share
 //! the round-trip estimate, congestion window, and pacer of the path.
 //!
@@ -43,7 +48,7 @@ use rustls::{ClientSide, ServerSide};
 use super::attached::Channels;
 use super::cid::{CONNECTION_IDS_MAX, Id, Ids};
 use super::crypto;
-use super::endpoint::{self, Issuer};
+use super::endpoint::{self, Admission, Issuer};
 use super::frame::{Ack, Direction, Frame, STREAMS_MAX};
 use super::packet::ProtectionVersion::V1;
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
@@ -51,13 +56,13 @@ use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, Preferred
 use super::path::{Path, Probe, Validation, Wait};
 use super::reassembly::Refused;
 use super::recovery::{self, DataRange, History, Output, PathState, Paths, Received, Record, RecoveryStats, Sent};
-use super::stream::{self, Event, Priority, Stop, StreamId, Streams};
+use super::stream::{self, Event, Priority, Segment, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
 use crate::diagnostic::capture::Datagram;
-use crate::diagnostic::qlog::{self, Initiator, PacketType, Trace};
+use crate::diagnostic::qlog::{self, Initiator, Trace};
 use crate::diagnostic::{Capture, Sink, Sinks};
 use crate::drive::{Blocked, Ecn, Error, Kind, Progress, Turn, TurnLimits, Work};
-use crate::tls::memory::{self, ClientStore, Cost, Held, Own, Owns};
+use crate::tls::memory::{self, ClientStore, Cost, Held, Own, Owns, Promised};
 use crate::tls::{self, Facts, Negotiated};
 
 mod handshake;
@@ -189,6 +194,19 @@ impl Limits {
         },
         server_address: ServerAddress::Preferred,
     };
+
+    /// The limits that a client remembers for its early data: a server that accepts early data
+    /// lowers none of them (RFC 9000, section 7.4.1, and RFC 9221, section 3).
+    fn promised(&self) -> Promised {
+        [
+            u64::from(self.connection_ids_max),
+            self.data_bytes_max,
+            self.stream_bytes_max,
+            self.streams_bidi_max,
+            self.streams_uni_max,
+            u64::from(self.unreliable_bytes_max.is_some()),
+        ]
+    }
 }
 
 impl Default for Limits {
@@ -223,6 +241,8 @@ const KEYS_BYTES: u64 = 2 * memory::RECORD_KEY + 2 * memory::HEADER_KEY;
 /// and Handshake levels, and for the data space the keys of this phase, the keys of the next
 /// one, the secrets, and a previous key. So no key that rustls gives arrives with no charge.
 const LEVEL_KEYS: [u64; 3] = [KEYS_BYTES, KEYS_BYTES, 3 * KEYS_BYTES];
+/// The 0-RTT keys of one end: one packet key and one header key.
+const EARLY_KEYS: u64 = memory::RECORD_KEY + memory::HEADER_KEY;
 /// The events of one rustls call that the engine keeps room for: a flight of the server, its key
 /// changes, and its session tickets.
 const EVENTS: usize = 16;
@@ -246,21 +266,21 @@ enum Level {
 impl Level {
     const ALL: [Self; 3] = [Self::Initial, Self::Handshake, Self::Data];
 
-    const fn of(kind: PacketKind) -> Option<Self> {
+    /// The level of a packet of `kind`. The 0-RTT and the 1-RTT packets share one space.
+    const fn of(kind: PacketKind) -> Self {
         match kind {
-            PacketKind::Initial => Some(Self::Initial),
-            PacketKind::Handshake => Some(Self::Handshake),
-            PacketKind::OneRtt => Some(Self::Data),
-            // 0-RTT is off: no level reads it.
-            PacketKind::ZeroRtt => None,
+            PacketKind::Initial => Self::Initial,
+            PacketKind::Handshake => Self::Handshake,
+            PacketKind::ZeroRtt | PacketKind::OneRtt => Self::Data,
         }
     }
 
-    const fn packet_type(self) -> PacketType {
+    /// The kind of the packets of the level after the handshake keys.
+    const fn kind(self) -> PacketKind {
         match self {
-            Self::Initial => PacketType::Initial,
-            Self::Handshake => PacketType::Handshake,
-            Self::Data => PacketType::OneRtt,
+            Self::Initial => PacketKind::Initial,
+            Self::Handshake => PacketKind::Handshake,
+            Self::Data => PacketKind::OneRtt,
         }
     }
 }
@@ -276,21 +296,22 @@ enum Alarm {
 /// The one resend of the Initial data of a connection before its probe timeout (RFC 9002, section
 /// 6.2.3): a sign that the peer did not get that data makes it due, and the next turn sends it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Early {
+enum Hurry {
     Unused,
     Due,
     Spent,
 }
 
 /// The packets that arrive ahead of their keys and wait for them (RFC 9001, sections 4.1.4 and
-/// 5.7): the client data after its Finished message, and the Handshake data before the
-/// ServerHello. The peer sends a packet past the limit again.
+/// 5.7): the client data after its Finished message, the Handshake data before the ServerHello,
+/// and the early data before the rest of the ClientHello. The peer sends a packet past the limit
+/// again.
 const AHEAD_MAX: usize = 4;
 
 /// A copy of a packet that arrived ahead of its keys, charged to the budget.
 struct Ahead {
     bytes: Vec<u8>,
-    level: Level,
+    kind: PacketKind,
     path: Path,
     ecn: Ecn,
     _storage: Permit,
@@ -508,6 +529,24 @@ impl OneRtt {
     }
 }
 
+/// The early data that a client sends, until its 1-RTT keys come (RFC 9001, section 4.9.3).
+struct EarlyOut {
+    keys: DirectionalKeys,
+    _storage: Permit,
+}
+
+/// The early data that a server takes, from its start to the end of its keys.
+struct EarlyIn {
+    /// The keys, after rustls accepted the early data.
+    keys: Option<DirectionalKeys>,
+    /// The bytes of 0-RTT packets that the server still takes.
+    left: u64,
+    /// The end of the keys: three probe timeouts after the first 1-RTT packet of the client, for
+    /// the 0-RTT packets that arrive late (RFC 9001, section 4.9.3).
+    until: Option<Instant>,
+    _storage: Permit,
+}
+
 /// The rustls state of the handshake.
 enum Tls {
     Client(ClientHandshake),
@@ -555,6 +594,9 @@ enum End {
         /// After the move to the preferred address: the path of the handshake, which the server
         /// sends on until it validates its preferred address (RFC 9000, section 9.6.2).
         left: Option<Path>,
+        early: Option<EarlyOut>,
+        /// The 0-RTT packets that the client sent: the packets of the data space below this number.
+        early_sent: u64,
     },
     Server {
         config: Arc<rustls::ServerConfig>,
@@ -566,6 +608,8 @@ enum End {
         /// largest number of a packet that is not a probe at the move. A packet with a higher
         /// number that arrives at the address that the server left drops (RFC 9000, section 9.6.2).
         left: Option<(SocketAddr, u64)>,
+        /// `None` when the caller or rustls refuses early data, and after its keys ended.
+        early: Option<EarlyIn>,
     },
 }
 
@@ -840,7 +884,7 @@ pub struct Connection {
     /// A PING frame waits for the next 1-RTT packet.
     ping: bool,
     /// The one resend of the Initial data before its probe timeout (RFC 9002, section 6.2.3).
-    early: Early,
+    hurry: Hurry,
     /// The packets that wait for their keys, in the order of their arrival.
     ahead: Vec<Ahead>,
     /// The interval of the keep-alive, and the time of its last PING.
@@ -883,7 +927,7 @@ struct Reading {
     path: Path,
     /// Each frame so far only probes a path (RFC 9000, section 9.1).
     probing: bool,
-    level: Level,
+    kind: PacketKind,
     payload: Lease,
     at: usize,
     number: u64,
@@ -907,6 +951,7 @@ impl fmt::Debug for Connection {
 
 const KEYS_REFUSED: Error = Error::new(Kind::Overload, "the budget refused the keys of a QUIC level");
 const OUTPUT_REFUSED: Error = Error::new(Kind::Overload, "the budget refused the QUIC handshake output");
+const NOT_COMPLETE: Error = Error::new(Kind::Misuse, "the QUIC handshake is not complete");
 pub(super) const CLOCK: Error = Error::new(
     Kind::Misuse,
     "the time of the call is not on the clock of the QUIC connection",
@@ -1070,6 +1115,8 @@ impl Connection {
                     service: rscrypto::Sha256::digest(input_name.as_bytes()),
                     preferred: None,
                     left: None,
+                    early: None,
+                    early_sent: 0,
                 },
                 Tls::Failed,
                 config.report.clone(),
@@ -1087,20 +1134,45 @@ impl Connection {
         let name = name.to_owned();
         let started = connection.call(|events| {
             config
-                .config
+                .quic
                 .connect(name)
                 .start_quic_handshake(V1, parameters, events)
                 .map(|needs| Tls::Client(ClientHandshake::NeedsInput(needs)))
         });
         connection.tls = started.map_err(|failure| failure.error)?;
+        connection.start_early();
         connection.diagnose(&config.diagnostics, now);
         Ok(connection)
+    }
+
+    /// Starts the early data of a client whose session permits it: with the 0-RTT keys, and the
+    /// limits that the server gave with the session (RFC 9000, section 7.4.1). With no room for
+    /// the keys, the client sends no early data.
+    fn start_early(&mut self) {
+        let (Tls::Client(ClientHandshake::NeedsInput(needs)), End::Client { early, .. }) = (&self.tls, &mut self.end)
+        else {
+            return;
+        };
+        let remembered = needs
+            .quic_transport_parameters()
+            .and_then(|parameters| Parameters::parse(parameters, Sender::Server).ok());
+        if let Some(remembered) = remembered
+            && let Ok(storage) = self.budget.reserve(EARLY_KEYS)
+            && let Some(keys) = needs.zero_rtt_keys()
+            && self.streams.peer(&remembered)
+        {
+            *early = Some(EarlyOut {
+                keys,
+                _storage: storage,
+            });
+        }
     }
 
     /// Makes the server end of the connection that the client starts on `path` with the Initial
     /// packet of `initial`, the header of its first packet. Give that packet to
     /// [`receive`](Self::receive) next. Use [`super::Endpoint`] for a listener with shared routing,
-    /// address proofs, stateless reset, and handshake admission. This constructor serves one externally routed connection.
+    /// address proofs, stateless reset, handshake admission, and early data. This constructor serves
+    /// one externally routed connection, which refuses early data.
     ///
     /// Refuses with [`Kind::Misuse`] when `initial` is not the header of an Initial packet,
     /// `config` accepts no ALPN name, or `limits` cannot work, and with [`Kind::Overload`] when
@@ -1119,7 +1191,7 @@ impl Connection {
     pub(super) fn server_admitted(
         config: &tls::ServerConfig,
         initial: &Header,
-        admission: Option<(Issuer, Option<endpoint::Proof>, [Option<SocketAddr>; 2])>,
+        admission: Option<Admission>,
         path: Path,
         limits: Limits,
         budget: &Budget,
@@ -1144,11 +1216,23 @@ impl Connection {
         let stream = config.entropy.stream(QUIC);
         let random = config.config.provider().secure_random;
         let local_cid = tls::scoped(stream.as_ref(), || match &admission {
-            Some((issuer, ..)) => issuer.issue(random),
+            Some(admission) => admission.issuer.issue(random),
             None => random_cid(random, limits.cid_bytes),
         })?;
         let own = config.own.get();
-        let held = Held::new(budget, &config.cost, 0, &own)?;
+        let mut held = Held::new(budget, &config.cost, 0, &own)?;
+        let early = match admission.as_ref().map_or(0, |admission| admission.early_bytes_max) {
+            0 => None,
+            left => {
+                held.promised = Some(limits.promised());
+                Some(EarlyIn {
+                    keys: None,
+                    left,
+                    until: None,
+                    _storage: budget.reserve(EARLY_KEYS).map_err(|_| KEYS_REFUSED)?,
+                })
+            }
+        };
         let mut connection = Self::new(
             (
                 End::Server {
@@ -1156,6 +1240,7 @@ impl Connection {
                     parameters: None,
                     preferred: [None; 2],
                     left: None,
+                    early,
                 },
                 Tls::Server(ServerHandshake::NeedsInput(ServerHandshake::start(V1))),
                 config.report.clone(),
@@ -1168,7 +1253,13 @@ impl Connection {
             now,
         )?;
         let mut offered = None;
-        if let Some((issuer, proof, preferred)) = admission {
+        if let Some(Admission {
+            issuer,
+            proof,
+            preferred,
+            ..
+        }) = admission
+        {
             connection.issuer = Some(issuer);
             if proof.is_some() {
                 connection.paths.active.amplification_credit = None;
@@ -1277,7 +1368,7 @@ impl Connection {
             handshake_deadline: Some(after(now, limits.handshake_timeout)?),
             received: false,
             non_probing: None,
-            early: Early::Unused,
+            hurry: Hurry::Unused,
             ahead: Vec::new(),
             confirmed: false,
             handshake_done: false,
@@ -2025,7 +2116,8 @@ impl Connection {
         self.sides.close(flow, &mut self.paths)
     }
 
-    /// The transport parameters of the peer, after the handshake completed.
+    /// The transport parameters of the peer, after the handshake completed. A server that accepted
+    /// early data gives them from then.
     pub const fn peer_parameters(&self) -> Option<&Parameters> {
         self.peer.as_ref()
     }
@@ -2115,12 +2207,43 @@ impl Connection {
         }
     }
 
-    /// Opens the next stream of `direction` of this end. Gives `None` when the stream limit of
-    /// the peer allows no new stream: [`Event::Openable`] tells when it does.
+    /// Refuses a call that needs the parameters of the peer before they came.
+    fn peer_known(&self) -> Result<(), Error> {
+        self.live()?;
+        self.peer.map_or(Err(NOT_COMPLETE), |_| Ok(()))
+    }
+
+    /// Opens the next stream of `direction` of this end. No byte of the stream is early data.
+    /// Gives `None` when the stream limit of the peer allows no new stream: [`Event::Openable`]
+    /// tells when it does.
     ///
     /// Refuses with [`Kind::Misuse`] before the handshake completes, with [`Kind::Overload`] when
-    /// the budget cannot pay for the stream, and with the error of a connection that ended.
+    /// the budget cannot pay for the stream, and with the error of a connection that ended. A
+    /// server that accepted early data opens streams from then.
     pub fn open(&mut self, direction: Direction) -> Result<Option<StreamId>, Error> {
+        self.peer_known()?;
+        self.streams.open(direction)
+    }
+
+    /// Opens the next stream of `direction` of this end, also before the handshake completes. The
+    /// bytes that a client sends on it before then are early data: they save one round trip, and
+    /// **an attacker can replay them**. The server can then get them more than one time, so send
+    /// only what the server can take again with no harm, for example a read (RFC 9001, section
+    /// 9.2).
+    ///
+    /// Only a client that resumes a session of a server that permits early data can send it. Its
+    /// configuration has [`Resumption::Process`](tls::Resumption::Process) and one ALPN name, and
+    /// an earlier QUIC connection of that configuration gave the session. When the server then
+    /// refuses the early data, the connection sends each byte again after the handshake. A stream
+    /// above the new stream limit waits for a higher one, with its data.
+    ///
+    /// Gives `None` when no early data can go, and when the stream limit of the peer allows no new
+    /// stream. [`Event::Openable`] tells when a stream can open, at the latest after the handshake.
+    /// Then this call opens the same streams as [`open`](Self::open).
+    ///
+    /// Refuses with [`Kind::Overload`] when the budget cannot pay for the stream, and with the
+    /// error of a connection that ended.
+    pub fn open_early(&mut self, direction: Direction) -> Result<Option<StreamId>, Error> {
         self.live()?;
         self.streams.open(direction)
     }
@@ -2276,10 +2399,11 @@ impl Connection {
         }
     }
 
-    /// The bytes of the largest unreliable datagram (RFC 9221) that goes out now, or `None` when
-    /// the peer takes none or [`Limits::unreliable_bytes_max`] has them off.
+    /// The bytes of the largest unreliable datagram (RFC 9221) that goes out now, or `None` before
+    /// the handshake completes, when the peer takes none, and when
+    /// [`Limits::unreliable_bytes_max`] has them off.
     pub fn unreliable_room(&self) -> Option<usize> {
-        self.streams.unreliable_room(self.frame_room())
+        self.peer.and_then(|_| self.streams.unreliable_room(self.frame_room()))
     }
 
     /// Queued unreliable datagrams dropped because a longer destination ID or a smaller datagram
@@ -2289,15 +2413,17 @@ impl Connection {
     }
 
     /// Queues `data` as one unreliable datagram (RFC 9221), with no copy. It goes out one time, in
-    /// one packet, before the data of the streams, and no loss sends it again.
+    /// one packet, before the data of the streams, and no loss sends it again. It is never early
+    /// data.
     ///
-    /// Refuses with [`Kind::Unsupported`] when the peer takes no unreliable datagram or this end
+    /// Refuses with [`Kind::Misuse`] before the handshake completes, with
+    /// [`Kind::Unsupported`] when the peer takes no unreliable datagram or this end
     /// has them off, and with [`Kind::Overload`] when `data` is larger than
     /// [`unreliable_room`](Self::unreliable_room), when the queue holds
     /// [`Limits::unreliable_bytes_max`] bytes, and when the budget cannot pay. A refusal queues
     /// nothing: no datagram drops with no report.
     pub fn send_unreliable(&mut self, data: Lease) -> Result<(), Error> {
-        self.live()?;
+        self.peer_known()?;
         self.streams.unreliable(data, self.frame_room())
     }
 
