@@ -13,10 +13,11 @@ use std::assert_matches;
 use std::sync::Arc;
 use std::task::Wake;
 
+use rsnetwork::body::Part;
 use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Ecn, Endpoint, Error, Received, TurnLimits};
+use rsnetwork::drive::{Ecn, Endpoint, Error, Kind, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::host::shared::{Interest, Registration, Shared, Step, Transport, Turn, Waits, waking};
@@ -447,12 +448,12 @@ fn a_call_that_needs_an_earlier_deadline_wakes_the_driver_and_a_later_one_does_n
 
 /// With one stream at a time, two handles wait for a place in their order. The stream ends in two
 /// turns of the driver: one moves the bytes of the response, and one changes the stream. Each move
-/// wakes the first handle that still waits, and no other. The first handle then takes the place,
-/// and the second one waits again, first in the order.
+/// wakes the first handle that still waits, and no other. The caller of the stream reads its end.
+/// The first handle then takes the place, and the second one waits again, first in the order.
 #[test]
 fn handles_that_wait_for_a_place_wake_in_their_order_one_for_each_move() {
     let mut shared = Shared::new(Memory::new(1));
-    send(&mut shared, later());
+    let open = send(&mut shared, later());
     let mut driver = Handle::new(&mut shared, Waits::Connection);
     let mut drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
     assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
@@ -475,6 +476,9 @@ fn handles_that_wait_for_a_place_wake_in_their_order_one_for_each_move() {
         (1, 1),
         "the end of the stream wakes the next handle"
     );
+    let Memory { client, now, .. } = shared.transport_mut();
+    assert_matches!(client.response(open, *now), Ok(Some(_)));
+    assert_matches!(client.next(open, *now), Ok(Some(Part::End(_))));
     assert_matches!(poll(&mut shared, p, request), Polled::Ready(Some(_)));
     assert_eq!(poll(&mut shared, q, request), Polled::Waits);
     assert_eq!(
@@ -588,6 +592,30 @@ fn a_call_that_drops_after_its_wake_gives_the_place_to_the_next_one() {
     assert_eq!((dropped.wakes(), next.wakes()), (1, 0));
     waking(|wakes| shared.leave(&dropped.registration, wakes));
     assert_eq!(next.wakes(), 1);
+    assert_matches!(poll(&mut shared, &mut next, request), Polled::Ready(Some(_)));
+}
+
+/// The server resets the only stream while its caller and a new request wait. The place is free
+/// when the caller learned the error, and then the new request goes out.
+#[test]
+fn a_call_that_learns_the_error_of_its_stream_gives_its_place_to_a_new_request() {
+    let mut shared = Shared::new(Memory::new(1));
+    let failed = send(&mut shared, later());
+    let mut driver = Handle::new(&mut shared, Waits::Connection);
+    let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
+    assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
+    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    let mut reader = Handle::new(&mut shared, Waits::Stream(failed));
+    let mut next = Handle::new(&mut shared, Waits::Place(None));
+    assert_eq!(poll(&mut shared, &mut reader, response(failed)), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut next, request), Polled::Waits);
+    let memory = shared.transport_mut();
+    memory.server.close(memory.requests[0]);
+    assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
+    assert_eq!(poll(&mut shared, &mut next, request), Polled::Waits);
+    let before = next.wakes();
+    assert_matches!(once(&mut shared, &mut reader, &mut response(failed)), Step::Ready(Err(error)) if error.kind() == Kind::Uncertain);
+    assert_eq!(next.wakes(), before + 1);
     assert_matches!(poll(&mut shared, &mut next, request), Polled::Ready(Some(_)));
 }
 

@@ -1354,6 +1354,56 @@ fn a_waiting_http2_request_keeps_its_lifetime_and_a_stream_keeps_its_own_idle_li
     });
 }
 
+/// The client has one place for a stream, and each caller keeps its exchange. The request that
+/// waits goes out when the caller before it reads the end of its response, or its error.
+#[test]
+fn a_waiting_http2_request_goes_out_when_the_caller_before_it_reads_its_end() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let server = serve(Transport::Plain, listener, |mut exchange: Exchange| async move {
+            // An exchange that drops with no response resets its stream.
+            if exchange.head().target().as_bytes() == b"/reset" {
+                return Ok(());
+            }
+            exchange.respond(&ok(Some(0))).await
+        });
+        let mut limits = support::CLIENT;
+        limits.h2.settings.max_concurrent_streams = 1;
+        let mem = support::budget();
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let core = rsnetwork::client::Http2::plain(limits, Clock.domain(), &mem).unwrap();
+        let client = rsnetwork_tokio::client::Http2::new(core, stream, support::pools(&mem)).unwrap();
+        for target in [b"/empty", b"/reset"] {
+            let send = |target| {
+                let client = client.clone();
+                async move {
+                    client
+                        .send(&request(target, Some(0)), Clock.deadline(PATIENCE))
+                        .await
+                        .unwrap()
+                }
+            };
+            let mut first = within(send(target)).await;
+            let next = tokio::spawn(send(b"/next!"));
+            // The answer to the first request arrives, and nobody reads it.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!next.is_finished());
+            match within(first.response()).await {
+                Ok(_) => assert!(matches!(
+                    within(collect(&mut first)).await,
+                    (Collect::Complete(None), _)
+                )),
+                Err(error) => assert_eq!((target, error.kind()), (b"/reset", Kind::Uncertain)),
+            }
+            let mut next = within(next).await.unwrap();
+            assert_eq!(within(next.response()).await.unwrap().status().code(), 200);
+            drop((first, next));
+        }
+        drop(client);
+        within(server.close(Clock.deadline(PATIENCE))).await;
+    });
+}
+
 /// Serves the gRPC calls of the next connection of `listener` until its client closes. Each held
 /// call gives the end of its request body to `report`.
 #[cfg(feature = "grpc")]

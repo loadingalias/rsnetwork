@@ -51,6 +51,8 @@ struct Exchange {
     inflow: Inflow,
     /// Why the exchange ended before its response.
     error: Option<Error>,
+    /// A read gave the error to the application.
+    told: bool,
     /// A frame of the stream waits for QUIC.
     chunk: bool,
     /// The client resets the stream at the next drive.
@@ -376,10 +378,13 @@ impl Http3 {
         self.live(now)?;
         self.pump(q, now)?;
         let index = self.expire(stream, now)?;
-        let exchange = &self.exchanges[index];
+        let exchange = &mut self.exchanges[index];
         match (&exchange.head, exchange.error) {
             (Some(head), _) => Ok(Some(head.clone())),
-            (None, Some(error)) => Err(error),
+            (None, Some(error)) => {
+                exchange.told = true;
+                Err(error)
+            }
             (None, None) => Ok(None),
         }
     }
@@ -399,7 +404,10 @@ impl Http3 {
         let exchange = &mut self.exchanges[index];
         match (exchange.hints.next(), exchange.error) {
             (Some(next), _) => Ok(Some(next)),
-            (None, Some(error)) if exchange.head.is_none() => Err(error),
+            (None, Some(error)) if exchange.head.is_none() => {
+                exchange.told = true;
+                Err(error)
+            }
             (None, _) => Ok(None),
         }
     }
@@ -560,7 +568,10 @@ impl Http3 {
         let exchange = &mut self.exchanges[index];
         exchange.lapse(now)?;
         match exchange.error {
-            Some(error) if error.kind() == Kind::Deadline => Err(error),
+            Some(error) if error.kind() == Kind::Deadline => {
+                exchange.told = true;
+                Err(error)
+            }
             _ => Ok(index),
         }
     }
@@ -595,6 +606,7 @@ impl Http3 {
         let index = self.expire(stream, now)?;
         let exchange = &mut self.exchanges[index];
         if exchange.head.is_none() {
+            exchange.told = exchange.error.is_some();
             return Err(exchange.error.unwrap_or(misuse("read the response head first")));
         }
         exchange.inflow.feed();
@@ -604,13 +616,11 @@ impl Http3 {
         self.expire(stream, now)
     }
 
-    /// Frees the place of the oldest exchange whose end the application read, for a new request.
-    /// Gives whether it freed one.
+    /// Frees the place of each exchange that ended and whose end the application read, for a new
+    /// request. After an early response, the request goes on. Gives whether it freed one.
     fn evict(&mut self, q: &mut quic::Connection) -> Result<bool, Error> {
         for exchange in &mut self.exchanges {
-            if exchange.error.is_some() || exchange.inflow.consumer().outcome().is_some() {
-                exchange.left = true;
-            }
+            exchange.left |= exchange.told || exchange.out.ended && exchange.inflow.consumer().given();
         }
         let before = self.exchanges.len();
         self.settle(q)?;
@@ -811,6 +821,7 @@ fn exchange(id: StreamId, deadline: ResponseDeadline, length: Option<u64>, metho
         bodiless: method == Method::HEAD,
         inflow: Inflow::default(),
         error: None,
+        told: false,
         chunk: true,
         cancel: false,
         left: false,

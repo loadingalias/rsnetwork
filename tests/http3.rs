@@ -41,12 +41,16 @@ struct Duo {
 
 impl Duo {
     fn new() -> Self {
+        Self::of(h3::Limits::default())
+    }
+
+    /// A pair whose client has the limits `limits`.
+    fn of(limits: h3::Limits) -> Self {
         let pair = Pair::build(Setup::default(), usize::MAX, b"h3");
         let clock = ms(0).domain();
-        let limits = h3::Limits::default();
         let mut duo = Self {
             client: client::Http3::new(&pair.client, limits, BODY_BYTES, clock, &budget()).unwrap(),
-            server: Http3::new(&pair.server, limits, BODY_BYTES, clock, &budget()).unwrap(),
+            server: Http3::new(&pair.server, h3::Limits::default(), BODY_BYTES, clock, &budget()).unwrap(),
             cq: pair.client,
             sq: pair.server,
         };
@@ -538,6 +542,58 @@ fn the_cancel_of_one_stream_resets_it_and_the_connection_carries_the_others() {
     duo.answer(stream, b"three", ms(0));
     duo.response(c, ms(0)).unwrap();
     assert_matches!(duo.collect(c, ms(0)), (body, Collect::Complete(None)) if body == b"three");
+}
+
+/// The client has one place for a request. An exchange that ended keeps its place until its caller
+/// reads the end. Thus a new request never removes a response, the end of a body, or an error that
+/// nobody read, and it never ends an upload that goes on after its response.
+#[test]
+fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_end() {
+    let mut duo = Duo::of(h3::Limits {
+        requests: 1,
+        ..h3::Limits::default()
+    });
+    let full = |duo: &mut Duo| {
+        let sent = duo.client.send(&mut duo.cq, &get(b"/"), later(), ms(0));
+        sent.unwrap().is_none()
+    };
+    // A response with no body, before the end of the upload.
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/")
+    };
+    let upload = duo.send(&post, later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    duo.answer(stream, b"", ms(0));
+    duo.transport(ms(0));
+    assert!(full(&mut duo), "the response waits for its caller");
+    assert_eq!(duo.response(upload, ms(0)).unwrap().status().code(), 200);
+    assert_matches!(duo.collect(upload, ms(0)), (_, Collect::Complete(None)));
+    assert!(full(&mut duo), "the upload goes on");
+    duo.client.finish(&mut duo.cq, upload, ms(0)).unwrap();
+    duo.transport(ms(0));
+    // The last bytes of a body, and then its end.
+    let body = duo.send(&get(b"/"), later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    duo.answer(stream, b"body", ms(0));
+    duo.transport(ms(0));
+    duo.response(body, ms(0)).unwrap();
+    assert_matches!(duo.client.next(&mut duo.cq, body, ms(0)), Ok(Some(Part::Data(data))) if data.bytes() == b"body");
+    assert!(full(&mut duo), "the end waits for its caller");
+    assert_matches!(
+        duo.client.next(&mut duo.cq, body, ms(0)),
+        Ok(Some(Part::End(Outcome::Complete(None))))
+    );
+    // The server ends the stream with no response.
+    let reset = duo.send(&get(b"/"), later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    duo.server.cancel(stream);
+    duo.server.close(stream);
+    duo.transport(ms(0));
+    assert!(full(&mut duo), "the error waits for its caller");
+    assert_eq!(duo.response(reset, ms(0)).unwrap_err().kind(), Kind::Uncertain);
+    assert!(!full(&mut duo), "each caller read its end");
 }
 
 /// RFC 9114, section 4.1.1: a client can reset a request at any time. The server here holds the

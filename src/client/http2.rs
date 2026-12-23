@@ -67,6 +67,8 @@ struct Exchange {
     inflow: Inflow,
     /// Why the exchange ended before its response.
     error: Option<Error>,
+    /// A read gave the error to the application.
+    told: bool,
     /// A reset of the client that waits for room in the output queue.
     reset: Option<ErrorCode>,
     /// The stream ended in the engine.
@@ -369,6 +371,7 @@ impl Http2 {
             declared: None,
             inflow: Inflow::default(),
             error: None,
+            told: false,
             reset: None,
             ended: false,
             left: false,
@@ -493,11 +496,12 @@ impl Http2 {
         self.live(now)?;
         loop {
             let index = self.expire(stream, now)?;
-            let exchange = &self.exchanges[index];
+            let exchange = &mut self.exchanges[index];
             if let Some(head) = &exchange.head {
                 return Ok(Some(head.clone()));
             }
             if let Some(error) = exchange.error {
+                exchange.told = true;
                 return Err(error);
             }
             if !self.pump(now)? {
@@ -521,6 +525,7 @@ impl Http2 {
                 return Ok(None);
             }
             if let Some(error) = exchange.error {
+                exchange.told = true;
                 return Err(error);
             }
             if !self.pump(now)? {
@@ -724,6 +729,7 @@ impl Http2 {
         if let Some(error) = exchange.error
             && error.kind() == Kind::Deadline
         {
+            exchange.told = true;
             return Err(error);
         }
         Ok(index)
@@ -766,11 +772,10 @@ impl Http2 {
     fn fill(&mut self, stream: Stream, now: Instant) -> Result<usize, Error> {
         self.live(now)?;
         let mut index = self.expire(stream, now)?;
-        if self.exchanges[index].head.is_none() {
-            if let Some(error) = self.exchanges[index].error {
-                return Err(error);
-            }
-            return Err(misuse("read the response head first"));
+        let exchange = &mut self.exchanges[index];
+        if exchange.head.is_none() {
+            exchange.told = exchange.error.is_some();
+            return Err(exchange.error.unwrap_or(misuse("read the response head first")));
         }
         self.exchanges[index].inflow.feed();
         // Each drive can remove an exchange that the application left, so the place of this
@@ -825,9 +830,11 @@ impl Http2 {
     /// Frees the place of the oldest stream whose exchange ended and whose end the application
     /// read, for a new request. Gives whether it freed one.
     fn evict(&mut self) -> Result<bool, Error> {
-        let Some(index) = self.exchanges.iter_mut().position(|exchange| {
-            exchange.ended && (exchange.error.is_some() || exchange.inflow.consumer().outcome().is_some())
-        }) else {
+        let Some(index) = self
+            .exchanges
+            .iter_mut()
+            .position(|exchange| exchange.ended && (exchange.told || exchange.inflow.consumer().given()))
+        else {
             return Ok(false);
         };
         self.remove(index)

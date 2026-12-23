@@ -311,29 +311,20 @@ impl<T: Transport> Shared<T> {
         if !self.driver.as_ref().is_some_and(|driver| driver.owner) {
             return None;
         }
-        let result = call(self.transport.connection_mut());
+        let result = call(self.transport.connection_mut()).transpose();
         if self.defers() {
-            return result.transpose();
+            return result;
         }
         // No registration has the key 0.
         let changed = self.changes(0, wakes);
-        match result {
-            Ok(None) => {
-                if changed {
-                    self.moved(None, wakes);
-                }
-                self.rearm(None, wakes);
-                None
-            }
-            Ok(Some(value)) => {
-                if waits != Waits::Connection {
-                    self.wake_place(None, wakes);
-                }
-                self.rearm(None, wakes);
-                Some(Ok(value))
-            }
-            Err(error) => Some(Err(error)),
+        if result.is_none() && changed {
+            self.moved(None, wakes);
+        } else if result.is_some() && waits != Waits::Connection {
+            // The end of an exchange, or its error, can free its place.
+            self.wake_place(None, wakes);
         }
+        self.rearm(None, wakes);
+        result
     }
 
     /// One turn of the call of `registration`: `turn` calls the connection and moves its bytes.
@@ -353,6 +344,9 @@ impl<T: Transport> Shared<T> {
             Err(error) => {
                 // A transport can move bytes before it refuses.
                 self.owes_wake = true;
+                // The error can end the exchange, and free its place.
+                self.wake_place(Some(key), wakes);
+                registration.queued = false;
                 self.leave(registration, wakes);
                 Step::Ready(Err(error))
             }

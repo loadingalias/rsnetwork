@@ -98,6 +98,8 @@ pub struct Consumer {
     /// The part whose bytes wait for a read.
     waiting: Option<Lease>,
     outcome: Option<Outcome>,
+    /// A read gave the outcome.
+    given: bool,
     /// The body bytes that the consumer copied or gave so far.
     delivered: u64,
 }
@@ -147,6 +149,7 @@ impl Consumer {
         Self {
             waiting: None,
             outcome: None,
+            given: false,
             delivered: 0,
         }
     }
@@ -187,6 +190,7 @@ impl Consumer {
             self.delivered += copied as u64;
             return Read::Bytes(copied);
         }
+        self.given = self.outcome.is_some();
         match &self.outcome {
             Some(outcome) => Read::Done(outcome),
             None => Read::Wait,
@@ -252,8 +256,16 @@ impl Consumer {
     pub(crate) fn next_at_most(&mut self, max: usize) -> Option<Part> {
         match self.take_at_most(max) {
             Some(data) => Some(Part::Data(data)),
-            None => self.outcome().cloned().map(Part::End),
+            None => {
+                self.given = self.outcome.is_some();
+                self.outcome().cloned().map(Part::End)
+            }
         }
+    }
+
+    /// Whether a read gave the outcome to the application.
+    pub(crate) fn given(&self) -> bool {
+        self.given
     }
 
     /// The body bytes that the consumer copied or gave so far.

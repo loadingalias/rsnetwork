@@ -992,6 +992,50 @@ fn a_connection_with_no_stream_for_the_head_timeout_closes_with_goaway() {
     assert_matches!(pair.client.send(&get(b"/"), later(), at(5_000)), Err(error) if error.kind() == Kind::Misuse);
 }
 
+/// The client has one place for a stream. An exchange that ended keeps its place until its caller
+/// reads the end. Thus a new request never removes a response, the end of a body, or an error that
+/// nobody read.
+#[test]
+fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_end() {
+    let mut limits = CLIENT_LIMITS;
+    limits.h2.settings.max_concurrent_streams = 1;
+    let mut pair = Pair {
+        client: client::Http2::plain(limits, clock(), &budget()).unwrap(),
+        ..Pair::plain()
+    };
+    let full = |pair: &mut Pair| pair.client.send(&get(b"/"), later(), at(0)).unwrap().is_none();
+    // A response with no body.
+    let empty = pair.send(&get(b"/"), later(), at(0));
+    let (stream, _) = pair.request(at(0));
+    pair.answer(stream, b"", at(0));
+    pair.transport(at(0));
+    assert!(full(&mut pair), "the response waits for its caller");
+    assert_eq!(pair.response(empty, at(0)).unwrap().status().code(), 200);
+    assert!(full(&mut pair), "the end waits for its caller");
+    assert_matches!(pair.collect(empty, at(0)), (_, Collect::Complete(None)));
+    // The last bytes of a body, and then its end.
+    let body = pair.send(&get(b"/"), later(), at(0));
+    let (stream, _) = pair.request(at(0));
+    pair.answer(stream, b"body", at(0));
+    pair.transport(at(0));
+    pair.response(body, at(0)).unwrap();
+    assert_matches!(pair.client.next(body, at(0)), Ok(Some(Part::Data(data))) if data.bytes() == b"body");
+    assert!(full(&mut pair), "the end waits for its caller");
+    assert_matches!(
+        pair.client.next(body, at(0)),
+        Ok(Some(Part::End(Outcome::Complete(None))))
+    );
+    // The server ends the stream with no response.
+    let reset = pair.send(&get(b"/"), later(), at(0));
+    let (stream, _) = pair.request(at(0));
+    pair.server.close(stream);
+    assert!(pair.server.request(at(0)).unwrap().is_none());
+    pair.transport(at(0));
+    assert!(full(&mut pair), "the error waits for its caller");
+    assert_eq!(pair.response(reset, at(0)).unwrap_err().kind(), Kind::Uncertain);
+    assert!(!full(&mut pair), "each caller read its end");
+}
+
 /// RFC 7541, section 6.2.3: a field that the caller marks goes as a literal that no table keeps,
 /// also when its value comes again on the connection. A received field keeps the mark of its
 /// line, so a server that sends the field on keeps the mark.
