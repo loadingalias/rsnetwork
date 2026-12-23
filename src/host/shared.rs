@@ -131,6 +131,9 @@ pub struct Shared<T: Transport> {
     places: [VecDeque<(u64, Waker)>; 2],
     /// The waits for a change of the connection.
     watchers: Vec<(u64, Waker)>,
+    /// The connection moved, and the calls that wait for it did not wake: the next turn that waits
+    /// wakes them.
+    owes_wake: bool,
     /// The connection ended, and each wait woke.
     ended: bool,
 }
@@ -156,6 +159,7 @@ impl<T: Transport> Shared<T> {
             streams: Vec::new(),
             places: [VecDeque::new(), VecDeque::new()],
             watchers: Vec::new(),
+            owes_wake: false,
             ended: false,
         }
     }
@@ -218,6 +222,28 @@ impl<T: Transport> Shared<T> {
             && self.streams.iter().all(|&(_, waiter, _)| mine(waiter))
             && self.places.iter().flatten().all(|&(waiter, _)| mine(waiter))
             && self.watchers.iter().all(|&(waiter, _)| mine(waiter))
+    }
+
+    /// Takes what the call of `registration` waits for since its last turn, when it drives and no
+    /// other call woke it.
+    pub(crate) fn take_interest(&mut self, registration: &Registration) -> Option<T::Interest> {
+        let driver = self.driver.as_mut()?;
+        driver.armed.take_if(|_| driver.key == registration.key)
+    }
+
+    /// An event of the transport came for the call that drives, so it turns again now. The event
+    /// can have moved the connection, as [`owe_wake`](Self::owe_wake) says.
+    pub(crate) fn event(&mut self) {
+        self.owe_wake();
+        if let Some(driver) = &mut self.driver {
+            driver.armed = None;
+        }
+    }
+
+    /// Records that the transport moved the connection outside a turn, for example with the bytes
+    /// that it received. The next turn that waits wakes the calls that wait for the connection.
+    pub(crate) fn owe_wake(&mut self) {
+        self.owes_wake = true;
     }
 
     /// Runs `change`, a call that changes the connection with no wait, such as a cancel, a close,
@@ -314,14 +340,21 @@ impl<T: Transport> Shared<T> {
         let changed = self.changes(key, wakes);
         match turn {
             Err(error) => {
+                // A transport can move bytes before it refuses.
+                self.owes_wake = true;
                 self.leave(registration, wakes);
                 Step::Ready(Err(error))
             }
             Ok(Turn::Done(value, after)) => {
                 // A place that a handle took can leave room for the next, and a stream that ended
-                // can free a place.
-                if value.is_some() && waits != Waits::Connection {
-                    self.wake_place(Some(key), wakes);
+                // can free a place. A request takes no place, but its turn can bring room that the
+                // transport gave back. The next requests come first, and then the wake.
+                if value.is_some() {
+                    if waits == Waits::Connection {
+                        self.owes_wake = true;
+                    } else {
+                        self.wake_place(Some(key), wakes);
+                    }
                 }
                 if registration.owner {
                     // The owner turns again soon, and its next turn moves the bytes of each call
@@ -348,7 +381,7 @@ impl<T: Transport> Shared<T> {
                 Step::Now
             }
             Ok(Turn::Wait(interest)) => {
-                if changed {
+                if changed || self.owes_wake {
                     self.moved(Some(key), wakes);
                 }
                 self.enter(registration, waker, wakes);
@@ -428,6 +461,7 @@ impl<T: Transport> Shared<T> {
     /// The connection moved: wakes each handle that waits for the connection, and the first one
     /// of each order that waits for a place, other than `key`.
     fn moved(&mut self, key: Option<u64>, wakes: &mut Vec<Waker>) {
+        self.owes_wake = false;
         wakes.extend(
             self.watchers
                 .extract_if(.., |&mut (waiter, _)| Some(waiter) != key)

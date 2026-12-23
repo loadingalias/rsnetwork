@@ -491,10 +491,11 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// How much of the response the transport accepted, or `None` before the response.
     pub fn delivery(&self) -> Option<Delivery> {
         B::with(&self.handle.0, |state| {
-            let socket = &mut state.transport_mut().socket;
             // A connection that waits only for input takes no wake for the output that went.
-            socket.settle();
-            socket.connection().delivery(self.stream)
+            if state.transport_mut().socket.settle() {
+                state.owe_wake();
+            }
+            state.transport().socket.connection().delivery(self.stream)
         })
     }
 

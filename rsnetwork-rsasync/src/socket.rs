@@ -17,7 +17,8 @@
 //! [`Transport`] and [`Share`]. A call is a loop of two steps. [`Transport::turn`] calls the
 //! connection and moves its bytes, with no waker, so each handle of a shared connection can take
 //! it. [`Transport::ready`] makes one task wake at the events that the connection waits for: the
-//! stream and its send queue keep one waker.
+//! stream and its send queue keep one waker. After a wake, it gives the connection the buffer that
+//! came, and then the call turns.
 
 use core::num::{NonZeroU16, NonZeroUsize};
 use core::pin::{Pin, pin};
@@ -93,8 +94,6 @@ pub(crate) struct Link {
     pools: Pools,
     /// A received buffer that the connection did not take yet. The next turn gives it first.
     held: Option<Backing>,
-    /// What the receive gave to the task that waited for it. The next turn gives it on.
-    received: Option<Received>,
     /// The offset after the last byte that the send queue took, from its first byte.
     admitted: u64,
     /// The bytes that the kernel took, as the connection knows them.
@@ -107,15 +106,6 @@ pub(crate) struct Link {
     failed: bool,
     /// The write side of the stream is shut down.
     shut: bool,
-}
-
-/// What a selected receive gave.
-#[derive(Debug)]
-enum Received {
-    Region(Backing),
-    End,
-    /// The stream failed, for example with a reset of the peer.
-    Failed,
 }
 
 /// What a connection waits for: input of the stream (`input`), room in the send queue for an
@@ -272,8 +262,9 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
         link.turn(stream, connection, (call, kept), hold, now)
     }
 
-    /// The stream and its send queue keep the waker of the latest poll. Refuses when the driver
-    /// refuses the receive or has no free timer.
+    /// The stream and its send queue keep the waker of the latest poll. The connection takes what
+    /// the receive gave at once, so a call that ends now takes no bytes with it. Refuses when the
+    /// driver refuses the receive or has no free timer.
     fn ready<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -281,22 +272,31 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
         timer: Pin<&mut Armed>,
         _: &mut Option<T>,
     ) -> Result<bool, Error> {
-        let Some(stream) = self.stream.as_mut() else {
+        let Self {
+            connection,
+            stream,
+            link,
+        } = self;
+        let Some(stream) = stream else {
             // The stream closed after the turn: the next turn gives the end of the call.
             return Ok(true);
         };
         if interest.input
             && let Poll::Ready(received) = stream.poll_recv_selected(cx)
         {
-            // The result stays with the transport, so a call that ends now takes no bytes with it.
-            self.link.received = Some(match received {
-                Ok(Ok(region)) if region.initialized() == 0 => Received::End,
-                Ok(Ok(region)) => Received::Region(region),
-                Ok(Err(_)) => Received::Failed,
+            // The peer can answer bytes that the connection does not know as taken.
+            link.progress(stream, connection);
+            match received {
+                Ok(Ok(region)) if region.initialized() == 0 => {
+                    link.reading = false;
+                    connection.end_input();
+                }
+                Ok(Ok(region)) => link.give(connection, region),
+                Ok(Err(_)) => link.fail(connection),
                 // No task polls a local stream on another worker, so its driver ended.
                 Err(refused) if refused.reason() == Reason::Resource => return Err(ENDED),
                 Err(refused) => return Err(refusal(refused.reason())),
-            });
+            }
             return Ok(true);
         }
         // The next turn reads the result of the queue, also its error.
@@ -314,10 +314,10 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             .map_or(Ok(false), |deadline| expired(cx, deadline, timer.get_mut()))
     }
 
-    fn settle(&mut self) {
-        if let Some(stream) = &self.stream {
-            self.link.progress(stream, &mut self.connection);
-        }
+    fn settle(&mut self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|stream| self.link.progress(stream, &mut self.connection))
     }
 
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Armed>) -> Result<bool, Error> {
@@ -491,7 +491,6 @@ impl Link {
             endpoint,
             pools,
             held: None,
-            received: None,
             admitted: 0,
             accepted: 0,
             full: None,
@@ -519,17 +518,6 @@ impl Link {
         if let Some(region) = self.held.take() {
             self.give(connection, region);
             moved |= self.held.is_none();
-        }
-        if let Some(received) = self.received.take() {
-            moved = true;
-            match received {
-                Received::Region(region) => self.give(connection, region),
-                Received::End => {
-                    self.reading = false;
-                    connection.end_input();
-                }
-                Received::Failed => self.fail(connection),
-            }
         }
         // A value that waited gives no second call: the connection drives with no call, for
         // example through the TLS handshake that its plaintext waits for. A call that queued

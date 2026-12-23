@@ -1021,6 +1021,108 @@ each_mode! {
         });
     }
 
+    /// Two responses hold both head regions of the connection, so a third one waits for a region.
+    /// The kernel takes the two heads, and other bytes of the client arrive, before the connection
+    /// turns again. The third response goes then: a request with a slow handler and a frame with no
+    /// answer do not hold it back.
+    #[test]
+    fn a_response_that_waits_for_a_head_region_goes_when_the_region_and_other_bytes_come_together() {
+        for bytes in [frame(1, 5, 7, C31), frame(8, 0, 0, &1_u32.to_be_bytes())] {
+            mode::run(|| async move {
+                let (mut listener, address) = mode::listener().await;
+                let mut peer = TcpStream::connect(address).unwrap();
+                let get = |stream| frame(1, 5, stream, C31);
+                peer.write_all(&[preface(), get(1), get(3), get(5)].concat()).unwrap();
+                let mut server = mode::h2_server(Transport::Plain, &mut listener).await;
+                server.own_io();
+                let mut exchanges = Vec::new();
+                for _ in 0..3 {
+                    exchanges.push(within(server.request()).await.unwrap().expect("a request"));
+                }
+                let mut last = exchanges.pop().unwrap();
+                // The loop of the server. The handler of a fourth request never responds.
+                let mut serving = pin!(async {
+                    let _slow = server.request().await.unwrap();
+                    server.request().await.unwrap()
+                });
+                assert!(once(serving.as_mut()).await.is_none(), "the client sent three requests");
+                for exchange in &mut exchanges {
+                    exchange.respond(&ok(Some(0))).await.unwrap();
+                }
+                let waits = Count::new();
+                let waiting = mode::spawn({
+                    let waits = Arc::clone(&waits);
+                    async move {
+                        let response = ok(Some(0));
+                        let mut respond = pin!(last.respond(&response));
+                        assert!(once(respond.as_mut()).await.is_none(), "two heads hold both regions");
+                        waits.raise();
+                        respond.await
+                    }
+                });
+                within(waits.reach(1)).await;
+                // One turn sends the two heads. In the pause, the kernel takes them and the bytes come.
+                assert!(once(serving.as_mut()).await.is_none(), "the client keeps the connection");
+                peer.write_all(&bytes).unwrap();
+                let pause = rsasync::task::timer(Clock.deadline(Duration::from_millis(50)));
+                pause.unwrap().await.unwrap();
+                let mut waiting = pin!(join(waiting));
+                let responded = within(core::future::poll_fn(|cx| {
+                    assert!(serving.as_mut().poll(cx).is_pending(), "the client keeps the connection");
+                    waiting.as_mut().poll(cx)
+                }));
+                assert_eq!(responded.await, Ok(()));
+            });
+        }
+    }
+
+    /// The loop of a server waits in one task, and then the same wait goes on in another task. The
+    /// response of a handler wakes the task that has the loop now: the first task sends nothing.
+    #[test]
+    fn a_request_loop_that_moves_to_another_task_sends_the_next_response_there() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let client = mode::h2_client(Transport::Plain, address).await;
+            let calls = mode::spawn(async move {
+                for target in [&b"/first"[..], b"/second"] {
+                    let mut exchange = client.send(&request(target), Clock.deadline(PATIENCE)).await.unwrap();
+                    assert_eq!(exchange.response().await.unwrap().status().code(), 200);
+                }
+                client.close().await.unwrap();
+            });
+            // The first exchange brings each frame of the start, and the server has no timeout. So
+            // only the response of the second exchange can wake the loop.
+            let limits = server::Limits {
+                head_timeout: None,
+                cleartext: server::Cleartext::Http2,
+                ..support::server_limits()
+            };
+            let core = server::Http::plain(limits, Clock.domain(), &support::budget()).unwrap();
+            let mut server = Http::new(core, mode::accept(&mut listener).await, support::pools()).unwrap();
+            server.own_io();
+            let mut first = within(server.request()).await.unwrap().expect("a request");
+            first.respond(&ok(Some(0))).await.unwrap();
+            drop(first);
+            let mut second = within(server.request()).await.unwrap().expect("a request");
+            let mut serving = Box::pin(async move { server.request().await.unwrap().is_none() });
+            assert!(once(serving.as_mut()).await.is_none(), "the client waits for the response");
+            let moved = Count::new();
+            let serving = mode::spawn({
+                let moved = Arc::clone(&moved);
+                async move {
+                    assert!(once(serving.as_mut()).await.is_none(), "the client waits for the response");
+                    moved.raise();
+                    serving.await
+                }
+            });
+            within(moved.reach(1)).await;
+            second.respond(&ok(Some(0))).await.unwrap();
+            drop(second);
+            within(join(calls)).await;
+            assert!(within(join(serving)).await, "the client closed the connection");
+        });
+    }
+
     #[cfg(feature = "grpc")]
     #[test]
     fn a_unary_and_a_bidirectional_grpc_call_get_their_messages_and_their_status() {

@@ -225,7 +225,8 @@ impl<C: Io> Transport for Socket<C> {
         })
     }
 
-    /// Refuses when the thread has no pool.
+    /// A socket that is ready moves its bytes at once. Refuses when the thread has no pool, and as
+    /// [`turn`](Self::turn) does for the bytes that it moves.
     fn ready<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -238,12 +239,13 @@ impl<C: Io> Transport for Socket<C> {
         timer: Pin<&mut Option<Sleep>>,
         slot: &mut SlotWait,
     ) -> Result<bool, Error> {
-        let Some(tcp) = self.tcp.as_ref() else {
+        let Some(tcp) = self.tcp.as_mut() else {
             // The socket closed after the turn: the next turn gives the end of the call.
             return Ok(true);
         };
         let stream = &tcp.socket().0;
         if (read && stream.poll_read_ready(cx).is_ready()) || (write && stream.poll_write_ready(cx).is_ready()) {
+            self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool))??;
             return Ok(true);
         }
         if !pool {

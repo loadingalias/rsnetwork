@@ -554,6 +554,25 @@ fn a_full_response_head_pool_does_not_wake_the_whole_queue() {
     assert_eq!(next.wakes(), 1, "the next head can now make progress");
 }
 
+/// The turn that gives a request can also bring room, for example because the transport took the
+/// heads before it. The first call that waits for room wakes at the next wait of the owner, so it
+/// does not wait for the handler of that request. With no new room, it wakes no more.
+#[test]
+fn a_request_that_comes_with_room_does_not_hold_back_the_call_that_waits_for_room() {
+    let mut shared = Shared::new(Memory::new(8));
+    let stream = send(&mut shared, later());
+    let mut owner = Handle::owner(&mut shared);
+    assert_eq!(poll(&mut shared, &mut owner, stalled), Polled::Drives);
+    let mut head = Handle::new(&mut shared, Waits::Head(stream));
+    assert_eq!(poll(&mut shared, &mut head, stalled), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Ready(Some(())));
+    assert_eq!(poll(&mut shared, &mut owner, stalled), Polled::Drives);
+    assert_eq!(head.wakes(), 1, "the turn of the request can bring room");
+    assert_eq!(poll(&mut shared, &mut head, stalled), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut owner, stalled), Polled::Drives);
+    assert_eq!(head.wakes(), 1, "no room came");
+}
+
 /// At the stream limit, a call for a new stream waits first. A call of an open stream waits for a
 /// place behind it, such as a head region. One move of the connection wakes both: the stream
 /// limit does not hold back a call of an open stream.

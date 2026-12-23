@@ -144,9 +144,13 @@ pub trait Transport: Sized {
     }
 
     /// Makes `cx` wake at each event of `interest`, with `timer` for its deadline. Gives whether
-    /// one of them is ready now: then the call turns again. Only one call of a connection waits
-    /// for its transport at a time. Refuses when the transport cannot wait, for example with no
-    /// free timer.
+    /// one of them is ready now: then the call turns again. It gives the connection the bytes that
+    /// came, so that turn has them.
+    ///
+    /// Only one call of a connection waits for its transport at a time. It asks after a turn that
+    /// waits, and again after each wake, before the next turn. `interest` is always that of its
+    /// last turn, and no event was ready since that turn. Refuses when the transport cannot wait,
+    /// for example with no free timer.
     fn ready<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -155,9 +159,11 @@ pub trait Transport: Sized {
         state: &mut Self::Call<T>,
     ) -> Result<bool, Error>;
 
-    /// Gives the connection the bytes that the transport took since the last turn, with no wait.
-    /// A transport that learns them in its turn does nothing.
-    fn settle(&mut self) {}
+    /// Tells the connection which bytes the transport took since the last turn, with no wait, and
+    /// gives whether it took one. A transport that learns them in its turn does nothing.
+    fn settle(&mut self) -> bool {
+        false
+    }
 
     /// Whether `deadline` came: else `cx` wakes at it, through `timer`. Refuses as
     /// [`ready`](Self::ready) does.
@@ -236,13 +242,20 @@ pub async fn until<B: Transport, T>(
 ) -> Result<Option<T>, Error> {
     let mut timer = pin!(B::Timer::default());
     let mut state = B::Call::default();
+    let mut waits = None;
     poll_fn(|cx| {
+        // After a wake, the connection first takes the bytes that came, so the first turn has them.
+        // A refusal comes again when the call waits.
+        if let Some(interest) = waits.take() {
+            let _asked = transport.ready(cx, interest, timer.as_mut(), &mut state);
+        }
         for _ in 0..TURNS_PER_POLL {
             match transport.turn(&mut call, &mut state, Hold::Output)? {
                 Turn::Done(value, _) => return Poll::Ready(Ok(value)),
                 Turn::Now => ready!(B::proceed(cx)),
                 Turn::Wait(interest) => {
                     if !transport.ready(cx, interest, timer.as_mut(), &mut state)? {
+                        waits = Some(interest);
                         return Poll::Pending;
                     }
                 }
@@ -426,7 +439,7 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
         mut timer: Pin<&mut B::Timer>,
     ) -> Poll<Result<Option<T>, Error>> {
         let mut now = None;
-        for _ in 0..TURNS_PER_POLL {
+        for count in 0..TURNS_PER_POLL {
             let next = waking(|wakes| {
                 B::with(&self.0, |shared| {
                     // A transport that started a call can hold its value. Never call the core twice.
@@ -435,6 +448,14 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
                     {
                         step
                     } else {
+                        // After a wake, the connection first takes the bytes that came, so the first
+                        // turn has them. That turn always runs: the wake can also come from another
+                        // call. A refusal comes again when the call waits.
+                        if count == 0
+                            && let Some(interest) = shared.take_interest(registration)
+                        {
+                            let _asked = Self::ready(shared, cx, interest, timer.as_mut(), state);
+                        }
                         // The owner asks for the next request at once. Move the output and
                         // compute the wait when it runs out of requests.
                         let owner = registration.owner;
@@ -462,21 +483,14 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
                         Step::Ready(result) => Next::Ready(result),
                         Step::Now => Next::Now,
                         Step::Pending => Next::Pending,
-                        Step::Drive(interest) => {
-                            match shared.transport_mut().socket.ready(
-                                cx,
-                                interest,
-                                timer.as_mut(),
-                                state.get_or_insert_default(),
-                            ) {
-                                Ok(true) => Next::Again,
-                                Ok(false) => Next::Pending,
-                                Err(error) => {
-                                    shared.leave(registration, wakes);
-                                    Next::Ready(Err(error))
-                                }
+                        Step::Drive(interest) => match Self::ready(shared, cx, interest, timer.as_mut(), state) {
+                            Ok(true) => Next::Again,
+                            Ok(false) => Next::Pending,
+                            Err(error) => {
+                                shared.leave(registration, wakes);
+                                Next::Ready(Err(error))
                             }
-                        }
+                        },
                     }
                 })
             });
@@ -489,6 +503,23 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
         }
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+
+    /// Asks the transport for the call that drives, as [`Transport::ready`] does.
+    fn ready<T>(
+        shared: &mut State<B, A>,
+        cx: &mut Context<'_>,
+        interest: B::Interest,
+        timer: Pin<&mut B::Timer>,
+        state: &mut Option<B::Call<T>>,
+    ) -> Result<bool, Error> {
+        let socket = &mut shared.transport_mut().socket;
+        let ready = socket.ready(cx, interest, timer, state.get_or_insert_default());
+        // A transport can move bytes before it refuses.
+        if ready != Ok(false) {
+            shared.event();
+        }
+        ready
     }
 
     /// Closes the transport, as [`Transport::close`] does. A call after it gives what a call after
