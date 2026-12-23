@@ -97,10 +97,12 @@ mod run {
     const KEY_LOG_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024).expect("not zero");
     const QLOG_BYTES: NonZeroUsize = NonZeroUsize::new(8 * 1024 * 1024).expect("not zero");
 
-    /// The limits of each connection: a handshake has 30 s, because the loss cases drop 30% of
-    /// its datagrams.
+    /// The limits of each connection: a handshake has 120 s. The loss cases drop 30% of the
+    /// datagrams in each direction, and a ClientHello takes two, so 1 of 800 handshakes gets no
+    /// answer in 30 s.
     const LIMITS: Limits = Limits {
-        handshake_timeout: Duration::from_secs(30),
+        handshake_timeout: Duration::from_secs(120),
+        idle_timeout: Some(Duration::from_secs(120)),
         ..Limits::DEFAULT
     };
 
