@@ -948,10 +948,11 @@ impl Http {
         Ok((index, out))
     }
 
-    /// Waits for the `Event::Sent` of the chunk before, with one drive. Gives `None` while it
-    /// waits.
-    fn h2_chunk_sent(&mut self, stream: Stream, now: Instant) -> Result<Option<usize>, Error> {
-        let (index, out) = self.h2_body(stream)?;
+    /// Waits for the `Event::Sent` of the chunk before, with one drive. `body` is what
+    /// [`h2_body`](Self::h2_body) gave for `stream`. Gives the index of the exchange, or `None`
+    /// while the chunk waits.
+    fn h2_chunk_sent(&mut self, stream: Stream, body: (usize, Out), now: Instant) -> Result<Option<usize>, Error> {
+        let (index, out) = body;
         if !out.flow.chunk {
             return Ok(Some(index));
         }
@@ -962,7 +963,8 @@ impl Http {
 
     pub(super) fn h2_write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         let len = data.initialized() as u64;
-        let (_, out) = self.h2_body(stream)?;
+        let body = self.h2_body(stream)?;
+        let (_, out) = body;
         if len == 0 {
             return Ok(());
         }
@@ -971,7 +973,7 @@ impl Http {
         }
         // The DATA frame of the last declared byte ends the stream.
         let last = out.end == BodyEnd::Length && out.flow.length == Some(out.flow.written + len);
-        let Some(index) = self.h2_chunk_sent(stream, now)? else {
+        let Some(index) = self.h2_chunk_sent(stream, body, now)? else {
             self.h2_blocked(stream);
             return Err(CHUNK_WAITS);
         };
@@ -1033,7 +1035,8 @@ impl Http {
         trailers: &[Field<'_>],
         now: Instant,
     ) -> Result<bool, Error> {
-        let (_, out) = self.h2_body(stream)?;
+        let body = self.h2_body(stream)?;
+        let (_, out) = body;
         if out.flow.short() {
             return Err(SHORT);
         }
@@ -1044,7 +1047,7 @@ impl Http {
         }
         message::sendable(trailers)?;
         // The trailers go after the chunk before, which can still wait for the output.
-        let Some(index) = self.h2_chunk_sent(stream, now)? else {
+        let Some(index) = self.h2_chunk_sent(stream, body, now)? else {
             self.h2_blocked(stream);
             return Ok(false);
         };

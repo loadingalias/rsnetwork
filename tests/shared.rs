@@ -535,6 +535,42 @@ fn a_call_of_a_stream_that_cannot_take_its_place_wakes_the_next_one() {
     assert_eq!(held.wakes(), 1, "the wake goes on in the order, never back");
 }
 
+/// Two streams end before the owner of the I/O runs. Each end can free a place, so each one wakes
+/// one call that waits, and the next turn of the owner can move the bytes of both calls.
+#[test]
+fn each_change_before_the_owner_runs_wakes_one_call_that_waits_for_a_place() {
+    let mut shared = Shared::new(Memory::new(8));
+    let (first, second) = (send(&mut shared, later()), send(&mut shared, later()));
+    let mut owner = Handle::owner(&mut shared);
+    let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
+    assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Drives);
+    let mut held = Handle::new(&mut shared, Waits::Place(Some(first)));
+    let mut next = Handle::new(&mut shared, Waits::Place(Some(second)));
+    assert_eq!(poll(&mut shared, &mut held, stalled), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut next, stalled), Polled::Waits);
+    for _ in 0..2 {
+        waking(|wakes| shared.change(|_| (), wakes));
+    }
+    assert_eq!((held.wakes(), next.wakes()), (1, 1));
+}
+
+/// The deadline of a new request wakes the owner of the I/O, and a change comes before the owner
+/// runs. The next wait of the owner wakes the handle that waits for the connection.
+#[test]
+fn a_change_before_the_owner_runs_reaches_the_handle_that_waits_for_the_connection() {
+    let mut shared = Shared::new(Memory::new(8));
+    let mut owner = Handle::owner(&mut shared);
+    let mut watch = Handle::new(&mut shared, Waits::Connection);
+    let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
+    assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Drives);
+    assert_eq!(poll(&mut shared, &mut watch, drive), Polled::Waits);
+    send(&mut shared, later());
+    assert_eq!((owner.wakes(), watch.wakes()), (1, 0));
+    waking(|wakes| shared.change(|_| (), wakes));
+    assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Drives);
+    assert_eq!(watch.wakes(), 1);
+}
+
 #[test]
 fn a_full_response_head_pool_does_not_wake_the_whole_queue() {
     let mut shared = Shared::new(Memory::new(8));

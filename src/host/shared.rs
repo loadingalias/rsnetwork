@@ -9,7 +9,8 @@
 //! give the connection an earlier deadline or output for the transport. Then the driver wakes and
 //! checks which events to wait for. A connection can have an owner of its I/O ([`Shared::own`]),
 //! such as the request loop of a server: it keeps the drive while it runs, so the calls of the
-//! other handles move no bytes. A handle that waits for a place of the connection waits in its
+//! other handles move no bytes. Its next turn moves them, and wakes the handles of the streams that
+//! those calls changed. A handle that waits for a place of the connection waits in its
 //! order: one order for a new stream, and one for the calls of a stream, such as room for a head.
 //! When the connection moves, only the first handle of each order wakes. A call of a stream that
 //! cannot take its place gives the wake to the next one, because its stream can hold it back while
@@ -250,9 +251,14 @@ impl<T: Transport> Shared<T> {
     /// Runs `change`, a call that changes the connection with no wait, such as a cancel, a close,
     /// or a shutdown. Then it puts in `wakes` the handle of each stream that changed, each handle
     /// that waits for the connection, the first one of each order that waits for a place, and the
-    /// driver: the change can leave work for the transport, for example a reset to send.
+    /// driver: the change can leave work for the transport, for example a reset to send. While the
+    /// owner of the I/O runs and no handle waits for a place, its next turn does all of this.
     pub fn change<R>(&mut self, change: impl FnOnce(&mut T::Connection) -> R, wakes: &mut Vec<Waker>) -> R {
         let result = change(self.transport.connection_mut());
+        if self.defers() {
+            self.owes_wake = true;
+            return result;
+        }
         // No registration has the key 0.
         self.changes(0, wakes);
         self.moved(None, wakes);
@@ -305,6 +311,9 @@ impl<T: Transport> Shared<T> {
             return None;
         }
         let result = call(self.transport.connection_mut());
+        if self.defers() {
+            return result.transpose();
+        }
         // No registration has the key 0.
         let changed = self.changes(0, wakes);
         match result {
@@ -426,6 +435,17 @@ impl<T: Transport> Shared<T> {
         if had || drove {
             self.vacate(wakes);
         }
+    }
+
+    /// Whether a call of another handle can leave each wake to the owner of the I/O. The owner runs,
+    /// or woke and runs next, and its next turn wakes the handle of each stream that changed. No
+    /// handle waits for a place: else each call that can free one wakes one handle, so the requests
+    /// that end before that turn start as many others.
+    fn defers(&self) -> bool {
+        self.driver
+            .as_ref()
+            .is_some_and(|driver| driver.owner && driver.armed.is_none())
+            && self.places.iter().all(VecDeque::is_empty)
     }
 
     /// The count of the waits in each list.
@@ -573,7 +593,10 @@ pub fn waking<R>(collect: impl FnOnce(&mut Vec<Waker>) -> R) -> R {
     // A thread that exits has no list: it takes a new one.
     let mut wakes = WAKES.try_with(Cell::take).unwrap_or_default();
     let result = collect(&mut wakes);
-    wakes.drain(..).for_each(Waker::wake);
+    // Most turns wake no handle.
+    if !wakes.is_empty() {
+        wakes.drain(..).for_each(Waker::wake);
+    }
     // A waker that ran a turn of its own put its list back: this one takes its place.
     let _replaced = WAKES.try_with(|list| list.set(wakes));
     result
