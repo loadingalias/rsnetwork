@@ -2,8 +2,7 @@
 # Runs the HTTP/3 cells of an independent client against the endpoint of the interop runs
 # (`tests/h2/interop.rs`), which serves HTTP/3 on the UDP port of its TCP port (N409). CURL names
 # a curl with HTTP/3, for example `CURL=/opt/homebrew/opt/curl/bin/curl` on macOS.
-# Use `run.sh qpack` for the independent QPACK client. Both h3spec modes run the full suite.
-# N405 uses `h3spec-no-early-data`. The N4 exit requires `h3spec` with no pending case.
+# Use `run.sh qpack` for the independent QPACK client, and `run.sh h3spec` for each case of h3spec.
 set -uo pipefail
 CURL=${CURL:-curl}
 ROOT=$(git rev-parse --show-toplevel)
@@ -33,7 +32,7 @@ case ${1:-curl} in
 		"$OUT/peer/bin/pip" install --disable-pip-version-check --only-binary=:all: -q aioquic==1.9.3 pylsqpack==1.1.3 || exit 1
 		"$OUT/peer/bin/python" -I "$ROOT/rsnetwork-tokio/tests/h3/qpack.py" "$PORT" "$OUT/ca.pem"
 		exit $? ;;
-	h3spec|h3spec-no-early-data)
+	h3spec)
 		case $(uname -sm) in
 			"Linux x86_64") target=linux-x86_64; sha=c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830 ;;
 			"Darwin arm64") target=mac-arm64; sha=a8ca5692abd82ffe09c9f8595b91b87a1700acd6900617b81d8434558006ac32 ;;
@@ -45,14 +44,10 @@ case ${1:-curl} in
 		# The test certificate names server.test. Only this loopback probe omits validation.
 		"$OUT/h3spec" -n 127.0.0.1 "$PORT" | tee "$OUT/result" || exit 1
 		# Hspec returns success even when a case stays pending.
-		grep -qx '86 examples, 0 failures' "$OUT/result" && exit 0
-		[ "$1" = h3spec-no-early-data ] || exit 1
-		grep -qx '86 examples, 0 failures, 1 pending' "$OUT/result" || exit 1
-		grep -Fq 'PENDING: 0-RTT is not possible.' "$OUT/result" || exit 1
-		echo "N413 still requires the 0-RTT case for the N4 exit."
-		exit 0 ;;
+		grep -qx '86 examples, 0 failures' "$OUT/result"
+		exit $? ;;
 	curl) ;;
-	*) echo "Usage: $0 [curl|qpack|h3spec|h3spec-no-early-data]" >&2; exit 1 ;;
+	*) echo "Usage: $0 [curl|qpack|h3spec]" >&2; exit 1 ;;
 esac
 if ! "$CURL" -q --version | grep -q HTTP3; then
 	echo "CELL curl http3 FAIL $CURL has no HTTP/3"

@@ -104,6 +104,10 @@ const URGENCY_BYTES: usize = 16 << 20;
 const URGENCY_PART: usize = 1 << 20;
 /// The body of each `/1k` response.
 static KIB: [u8; 1024] = [b'k'; 1024];
+/// The sessions that the server keeps, and the bytes of 0-RTT packets that a QUIC connection of it
+/// takes: the 0-RTT case of h3spec needs both. Each handler can run two times with no harm.
+const SESSIONS: NonZeroUsize = NonZeroUsize::new(64).expect("not zero");
+const EARLY_BYTES: u64 = 64 * 1024;
 /// The time of each exchange of the client cases.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -179,7 +183,7 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         },
         client_roots: None,
         protocols: &[b"h2", b"http/1.1", b"h3"],
-        resumption: Resumption::Off,
+        resumption: Resumption::Process(SESSIONS),
         budget: &budget(),
         clock: Arc::new(DefaultTimeProvider),
         entropy: Entropy::System,
@@ -251,7 +255,10 @@ fn http3(config: &ServerConfig, address: SocketAddr) -> Result<rsnetwork_tokio::
         config,
         keys,
         0,
-        EndpointLimits::default(),
+        EndpointLimits {
+            early_bytes_max: EARLY_BYTES,
+            ..EndpointLimits::default()
+        },
         quic::Limits::DEFAULT,
         &budget(),
     )?;
