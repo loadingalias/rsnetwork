@@ -19,8 +19,8 @@
 //!   `zerortt` the requests of that connection are early data. In the case
 //!   `keyupdate` it updates its keys each 400 packets. A client moves to the preferred address
 //!   of a server that gives one of its address family.
-//! - A case that this endpoint does not run exits with 127, as the runner asks: `chacha20` (the
-//!   TLS configuration selects no cipher suite) and `v2` (N309).
+//! - In the case `chacha20` each end permits only that cipher suite.
+//! - A case that this endpoint does not run exits with 127, as the runner asks: `v2` (N309).
 //!
 //! `SSLKEYLOGFILE` names the key log file, and `QLOGDIR` the directory of the qlog. `WWW`,
 //! `DOWNLOADS`, `CERTS`, and `PORT` replace the paths and the port of the runner for a local run.
@@ -54,8 +54,8 @@ mod run {
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork::server::Response;
     use rsnetwork::tls::{
-        CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Handshake, Identity, PemObject as _,
-        PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
+        CertificateDer, CipherSuite, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Handshake, Identity,
+        PemObject as _, PrivateKeyDer, Profile, Resumption, ServerConfig, ServerOptions, Trust,
     };
     use rsnetwork::value::{Authority, Method, Status, Target};
     use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream, Settings};
@@ -67,6 +67,13 @@ mod run {
 
     fn protocols(case: &str) -> &'static [&'static [u8]] {
         if case == "http3" { &[b"h3"] } else { &[b"hq-interop"] }
+    }
+
+    fn profile(case: &str) -> Profile<'static> {
+        Profile {
+            cipher_suites: (case == "chacha20").then_some(&[CipherSuite::CHACHA20_POLY1305_SHA256]),
+            ..Profile::default()
+        }
     }
 
     fn http3() -> Settings {
@@ -117,6 +124,7 @@ mod run {
                 case.as_str(),
                 "handshake"
                     | "transfer"
+                    | "chacha20"
                     | "retry"
                     | "resumption"
                     | "zerortt"
@@ -129,6 +137,7 @@ mod run {
                 case.as_str(),
                 "handshake"
                     | "transfer"
+                    | "chacha20"
                     | "retry"
                     | "resumption"
                     | "zerortt"
@@ -352,7 +361,7 @@ mod run {
         let chain =
             CertificateDer::pem_file_iter(certs.join("cert.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
         let config = ServerConfig::new(ServerOptions {
-            profile: Default::default(),
+            profile: profile(case),
             identity: Identity {
                 chain,
                 key: PrivateKeyDer::from_pem_file(certs.join("priv.key"))?,
@@ -556,7 +565,7 @@ mod run {
         let roots =
             CertificateDer::pem_file_iter(certs.join("ca.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
         let config = ClientConfig::new(ClientOptions {
-            profile: Default::default(),
+            profile: profile(case),
             trust: Trust::Roots(&roots),
             identity: None,
             protocols: protocols(case),
