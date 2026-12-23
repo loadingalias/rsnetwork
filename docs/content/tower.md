@@ -151,8 +151,7 @@ Head conversions have their own allocation costs. [HTTP types and framing](http-
 
 ## Compatibility
 
-An application runs unchanged on a binding only when a test runs it there. The tests run on macOS
-with axum 0.8.9.
+An application runs unchanged on a binding only when a test runs it there. The tests use axum 0.8.9.
 
 | Binding | Protocols with a tested axum router |
 | --- | --- |

@@ -126,8 +126,7 @@ async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
   or `rsasync::movable::UdpSocket`, with `rsnetwork_rsasync::Clock`. Call `lookup` in a task of a
   worker, or in the root of `Runtime::block_on`.
 
-The lookups of a binding have run evidence on macOS aarch64, on Tokio and on rsasync with kqueue,
-with the tests of `rsnetwork-tokio/tests/dns.rs` and `rsnetwork-rsasync/tests/dns.rs`.
+`rsnetwork-tokio/tests/dns.rs` and `rsnetwork-rsasync/tests/dns.rs` test these lookups.
 
 ## Run a lookup on your own loop
 

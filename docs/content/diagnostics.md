@@ -9,11 +9,11 @@ rsnetwork can write three diagnostic streams of the connections of one TLS confi
 None is on by default, and none writes a file. Each stream goes to a bounded sink that you make.
 You read the sink, and you write its bytes where you want.
 
-rsnetwork is in development and has no release. The sinks have run evidence on the caller-driven
-host in memory and on the Tokio binding over loopback, on macOS (aarch64). On Linux (x86_64,
-Ubuntu 26.04), tshark 4.6.4 decrypted the QUIC capture of the Tokio example, and a tcpdump capture
-of its TLS stream over TCP, with its key log, and found good IP and UDP checksums in the capture.
-The JSON parser of Python read each record of its qlog.
+rsnetwork is in development and has no release. The tests run the sinks on the caller-driven host in
+memory and on the Tokio binding over loopback. On Linux (x86_64, Ubuntu 26.04), tshark 4.6.4
+decrypted the QUIC capture of the Tokio example, and a tcpdump capture of its TLS stream over TCP,
+with its key log, and found good IP and UDP checksums in the capture. The JSON parser of Python read
+each record of its qlog.
 
 ## Prerequisites
 

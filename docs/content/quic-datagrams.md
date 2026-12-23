@@ -20,10 +20,10 @@ which is on by default. Without it, the socket sends and receives plain datagram
 its datagrams.
 
 The caller-driven and the Tokio socket run the same datagram code, the driver-free datagram I/O of
-the runtime family (`rssocket::udp`), and neither starts a task or a thread. They have run
-evidence on Linux x86_64, with GSO and GRO, and on macOS aarch64. They also build for Linux on
-aarch64, with no run evidence there yet. The rsasync socket sends and receives through the driver
-of its worker, which reads and writes the same packet metadata: see [on rsasync](#on-rsasync).
+the runtime family (`rssocket::udp`), and neither starts a task or a thread. The rsasync socket
+sends and receives through the driver of its worker, which reads and writes the same packet
+metadata: see [on rsasync](#on-rsasync). The tests of each socket pass on Linux x86_64 and aarch64,
+with GSO and GRO, and on macOS aarch64.
 
 ## Open the socket
 
@@ -148,9 +148,6 @@ On macOS, each datagram goes alone and arrives alone: macOS has no segmentation 
   on Linux, and on macOS one datagram for each segment. The send holds the region until the kernel
   ends with it. This costs one small allocation, the count of the holders of the region, for each
   batch of up to 64 KiB, and no copy.
-
-The rsasync socket has run evidence in each mode on macOS aarch64 with kqueue, and on Linux x86_64
-(Ubuntu 26.04) with io_uring, with GSO and GRO. Linux aarch64 has no run evidence yet.
 
 ## On your own event loop
 

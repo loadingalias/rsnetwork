@@ -184,7 +184,7 @@ Compare the error with the constants in `rsnetwork::client::proxy` and `rsnetwor
 
 ## Run the loopback examples
 
-From the repository root on macOS (aarch64), run the caller-driven and Tokio proxy tests.
+From the repository root, run the caller-driven and Tokio proxy tests.
 The tests start their own peers. They need no external proxy or credentials.
 
 ```sh

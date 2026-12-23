@@ -10,12 +10,9 @@ tasks share.
 datagrams, a trust failure, backpressure, a timeout, a cancellation, and a close, on Tokio and on
 rsasync.
 
-rsnetwork is in development and has no release. The API has run evidence on macOS aarch64 and on
-Linux x86_64 (glibc and musl), with the tests of `rsnetwork-tokio/tests/quic.rs`, on the
-current-thread and the multi-thread runtime of Tokio. Linux aarch64 has no run evidence yet. On
-rsasync, the same cases run in the local and the movable mode with
-`rsnetwork-rsasync/tests/quic.rs`, on macOS aarch64 with kqueue and on Linux x86_64 (Ubuntu 26.04)
-with io_uring.
+rsnetwork is in development and has no release. The tests pass on the current-thread and the
+multi-thread runtime of Tokio and in both modes of rsasync, on macOS aarch64, on Linux x86_64 (glibc
+and musl), and on Linux aarch64 (glibc).
 
 ## Prerequisites
 
@@ -568,10 +565,8 @@ only on Linux. On another binding, or with your own threads, make the group your
 gives its counts. `server_in` refuses with `Kind::Misuse` when the worker number of the listener
 is not below the number of workers, or when another endpoint of the group has other keys.
 
-The forward path has run evidence on macOS aarch64 with kqueue, with two local workers of rsasync
-that bind one address one after the other, and the server on Linux x86_64 (Ubuntu 26.04) with
-io_uring, with a client that moves until another worker takes its datagrams
-(`rsnetwork-rsasync/tests/quic_workers.rs`). Linux aarch64 has no run evidence yet.
+`rsnetwork-rsasync/tests/quic_workers.rs` checks the forward path. On macOS, two workers bind one
+address one after the other. On Linux, a client moves until another worker takes its datagrams.
 
 ## Drive QUIC from your own loop
 

@@ -9,11 +9,8 @@ A derivation is not authorization, and it is not freshness. It proves only that 
 the secrets of this connection. Give each proof a fresh context, such as an authentication
 instance that the verifier names, and check the authorization of the peer on its own.
 
-rsnetwork is in development and has no release. The exporter has run evidence over TLS 1.3 on
-macOS (aarch64): on the caller-driven host in memory, and on the Tokio binding over loopback, for
-HTTP/1.1, HTTP/2, and TLS streams. On the rsasync binding over loopback, it has run evidence there
-for the same three, on the local workers and on the movable pool. On a QUIC connection, it has
-run evidence on the caller-driven host in memory.
+rsnetwork is in development and has no release. The tests check the exporter over TLS 1.3 with
+HTTP/1.1, HTTP/2, and TLS streams on each host, and with a QUIC connection on the caller-driven host.
 
 ## Prerequisites
 

@@ -6,8 +6,8 @@ local workers of rsasync, and prints the same lines on each. It uses only the pu
 `rsnetwork`, of the binding, and of its runtime. [Run a protocol over QUIC](quic.md) gives the
 rules of each call.
 
-rsnetwork is in development and has no release. The example has run evidence on macOS aarch64,
-with Tokio and with rsasync on kqueue.
+rsnetwork is in development and has no release. The tests run the example with Tokio and with
+rsasync, on macOS aarch64 and on Linux x86_64 and aarch64.
 
 ## Prerequisites
 

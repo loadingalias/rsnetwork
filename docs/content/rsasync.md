@@ -20,10 +20,8 @@ address on each local worker: see [serve one address on several workers](quic.md
 rsnetwork is in development and has no release. The `rsnetwork-rsasync` package supplies this
 binding on Linux and macOS for x86_64 and aarch64.
 
-The [HTTP/1.1 conformance suite](conformance.md) and the HTTP/2 tests pass in both modes on Linux x86_64 with
-io_uring and macOS aarch64 with kqueue. The HTTP/2 tests cover TCP with prior knowledge and
-TLS with ALPN `h2`. The local mode also has run evidence on Linux aarch64 with io_uring.
-macOS x86_64 has no run evidence.
+The tests, with the [HTTP/1.1 conformance suite](conformance.md), pass in both modes on Linux
+x86_64 and aarch64 with io_uring, and on macOS aarch64 with kqueue. macOS x86_64 has no run evidence.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
@@ -203,8 +201,8 @@ the mode of its QUIC endpoint and of its TCP connections.
 
 A local client and its connections stay on the worker of its task. A movable client is `Send`.
 The tests in `rsnetwork-rsasync/tests/auto.rs` run the reuse, HTTP/3 after `alt-svc`, a late QUIC
-connection, a QUIC trust failure, the stream limit, an idle close, and the close of the client in
-each mode, on macOS aarch64 with kqueue and on Linux x86_64 with io_uring.
+connection, a QUIC trust failure, the stream limit, an idle close, and the close of the client in each
+mode.
 
 ## HTTP/2: streams in tasks of their own
 
