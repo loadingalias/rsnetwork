@@ -18,9 +18,9 @@ $distrust = 'a_distrusted_system_root_verifies_no_chain'
 $missed = 0
 
 # Builds the tests of the tree $Tree in the target directory $Target, blocks the outbound connections
-# of the test binary, and gives its path.
+# of the test binary, and gives its path. The default features hold the reader and each test.
 function Get-Binary([string]$Tree, [string]$Target) {
-    $messages = cargo test --locked --all-features --test trust --no-run --target-dir $Target `
+    $messages = cargo test --locked --test trust --no-run --target-dir $Target `
         --manifest-path "$Tree/Cargo.toml" --message-format json-render-diagnostics
     if ($LASTEXITCODE) { throw "the build of $Tree failed" }
     $built = $messages | ConvertFrom-Json | Where-Object { $_.executable -and $_.target.name -eq 'trust' }
