@@ -10,7 +10,7 @@ profiles completed the state search and final temporal check within their origin
 caps. The [state view](#state-view) merges retired sender-ledger histories and omits
 [payload distinctions](#retired-payloads) and [ACK identities](#retired-ack-history) that cannot
 affect a later step. Ordinary actions, weak fairness, properties, and bounds stay unchanged.
-The [evidence record](#current-evidence) keeps the complete results and earlier incomplete attempts.
+The [evidence record](#current-evidence) gives the results of each profile.
 
 ## Promise
 
@@ -592,23 +592,21 @@ form and state view together. They do not measure the effect of the recurrence c
 
 ## Current evidence
 
-The checked source is signed-off commit `e8a44d6cca08edf84f436416178e3fa6276b4e82`, with
-model digest `sha256:c2f66810c5ab151205b2027bf795c0c4f267e4f324a24ab8ca9b54f16fbc14e2`
-(45 files). Both modules passed SANY in 1.602129 seconds on that exact source and the pinned
-tools. Independent source review cleared the transition, property, and fairness correspondence.
-The ordinary actions and `WF_vars` clauses match the sender-ledger revision; only the exact
-history views change its state representation.
+The checked source is commit `e8a44d6cca08edf84f436416178e3fa6276b4e82`, with model digest
+`sha256:c2f66810c5ab151205b2027bf795c0c4f267e4f324a24ab8ca9b54f16fbc14e2` (45 files). Both modules
+passed SANY on that source. An independent source review cleared the transition, property, and
+fairness correspondence.
 
-Native run `20261112T053138Z-90307` kept the source fixed. It used one 16-vCPU, 32-GiB host
-with an 80-GB disk, a 20-GiB Java heap, and 4-GiB fingerprint storage. The tools were JRE
-`21.0.13+9`, TLC `1.8.0+d8fb231de4e4`, and Apalache `0.62.4`; TLC ran each profile.
-All 33 known-bad and reachability profiles gave their required named violations once, in
-29.061521 seconds of native checker time and 45.224359 seconds for the batch. The independent
-review retained their traces, including both reused-number cycles and the `NoAckLoss` constraint.
+Native run `20261112T053138Z-90307` used one 16-vCPU, 32-GiB host with a 20-GiB Java heap and
+4-GiB fingerprint storage. The tools were JRE `21.0.13+9`, TLC `1.8.0+d8fb231de4e4`, and
+Apalache `0.62.4`. TLC ran each profile one time, and no source or bound changed during the run.
 
-All ten positives completed safety and final liveness, with no violation, an empty queue, and
-native and supervisor exit 0. Each kept its original 3,600-second cap. The table includes final
-temporal checking in the native time; the last column also shows that phase separately.
+All 33 known-bad and reachability profiles gave their required named violations. The review
+checked their traces, with both reused-number cycles and the `NoAckLoss` constraint.
+
+All ten positive profiles completed safety and final liveness inside their cap of 3,600 seconds,
+with no violation, an empty queue, and exit 0. The native time includes the final temporal check,
+which the last column also gives alone.
 
 | Profile | Native seconds | Distinct states | Final temporal check |
 | --- | ---: | ---: | ---: |
@@ -623,272 +621,13 @@ temporal checking in the native time; the last column also shows that phase sepa
 | `Cap3` | 871.090663 | 7,597,569 | 1 min 51 s |
 | `Range3` | 580.792171 | 4,867,377 | 1 min 15 s |
 
-The 43 native checks took 11,815.906385 seconds in total. This is a complete bounded model
-result, with the assumptions and reductions above; it proves no Rust implementation.
-The positive searches ran once, sequentially. No source or bound changed during the matrix.
-The same-run sizing records keep the initial estimates and the decisions to continue. In the
-combined raised profile, the estimates exceeded the actual search time; its original cap stayed
-in force through the complete temporal verdict.
+This is a complete bounded model result, with the assumptions and reductions above. It proves no
+Rust implementation.
 
-`target/model/attached-datagram-evidence-index.json` records all 43 profile identities,
-configurations, source closures, tool hashes, native verdicts and times, and required trace hashes.
-The adjacent `attached-datagram-evidence-status.tsv` is its compact table. Exact commands, source
-copies, checker output, GC logs, and lifecycle records are in
-`target/model/remote-n000-20261112T053138Z-90307/`. Its native archive has SHA-256
-`75fc67a09cee2d44c1773a82ff49eac5bba89e3e19f50bbf4b71baed4de781b3`.
-Collection and teardown returned 0. No checker was left running at completion, and the native
-status command confirmed no AWS instance or EBS volume. The final index links that cleanup record.
-
-The durable final archive is
-`~/.local/state/model-evidence/rsnetwork/N000/20261112-retired-history-network-model-evidence.tar.gz`.
-Its adjacent `.sha256`, `.inventory.json`, and `.receipt.json` files record the archive checksum,
-payload hashes, final source commit, and verified copies. The worktree-relative evidence paths
-above survive under `worktree-target-model/` in that archive. Its `source/` directory contains
-all 66 files of the reviewed final source.
-
-This was the third and last cause-based implementation attempt in this continuation.
-The earlier two attempts below remain incomplete at their own source closures. Their records,
-source, CPU sample, reviews, and cleanup evidence remain retained with the completed matrix.
-
-### Retained enabledness result
-
-The second attempt is commit `590d09946da461e757d2c294147ac5fce3bceb19`, model digest
-`sha256:e3c18e38323b6ef78f91c4377b8e2cdea96a147556ea30bf899fca3b68f0d3fc` (45 files).
-It derived exact enabled-state predicates beside the actions and used an equivalent weak-fairness
-formula. Independent review cleared the action, fairness, and pinned-tool correspondence.
-The initial formula failed SANY's action syntax rule; the corrected recurrence form passed both
-modules in 0.561904 seconds. Both syntax records are retained.
-
-Native run `20261112T045122Z-74483` kept that corrected source fixed. All 33 bad/reach profiles
-gave their required violations once: 28.129050 seconds of native checker time, 43.556868 seconds
-for the batch, exit 0. Independent review checked all required progress/stall traces, the
-unconstrained and `NoAckLoss` reused-number cycles, and `NoTagSquat`.
-
-The ordinary `FaultySender` command began at 04:59:55 UTC with its original one-hour cap.
-No standalone diagnostic was repeated. At 05:10:12, ten minutes into the checker, it had
-60,004,992 generated states, 9,611,071 distinct states, 2,280,898 queued states, and depth 21.
-Recent processing was 694,427 states per minute, only 1.68% above the first attempt. Two
-graph-only fits gave 63.9 and 85.8 minutes; the shortest fitting window had no future drain root.
-This did not support graph search plus final temporal checking within the cap.
-
-The owned supervisor received SIGINT at 05:11:10.845 and exited 137 after its 30-second grace.
-The last record at 05:11:12 has 65,595,698 generated states, 10,363,751 distinct states,
-2,320,903 queued states, and depth 21. The native manifest remains `state=started`, with no
-violation, OOM, full GC, or final temporal verdict. The other nine positives did not start.
-The small measured gain did not justify the added enabledness code and proof obligations.
-The current source restores the ordinary actions and `WF_vars` clauses from the first attempt.
-The signed commit and its complete evidence remain retained.
-
-Collection and teardown returned 0, and native status confirmed no instance or EBS volume.
-The archive `~/.local/state/model-evidence/rsnetwork/N000/20261112-enabled-attempt2-evidence.tar.gz`
-has SHA-256 `ee49060c2f61f5faa2d86263b5c536ec1ee88aab08a412a262062c502081afe8`.
-Its 137 payloads retain the native output, exact source, syntax records, review, recipes,
-sizing, and the next quotient argument. Both archive copies were hash-checked.
-
-### Retained sender-ledger result
-
-The first attempt in this continuation is commit `61ed5c0372aaaf90c74de0b81e40d9b11fc9367c`,
-model digest `sha256:2d3ce4efd05a946b964df0b287822de0c8c516d23b34abdc9ae0f6a416ba702a`
-(45 files). Native run `20261112T040532Z-98087` kept those inputs fixed. Local SANY passed for
-both modules in 0.502338 seconds. The independent reviewer ran all 33 bad/reach profiles once:
-each gave its required violation, with 27.355 seconds of native checker time and 43.570 seconds
-for the batch. The reviewer checked the four progress cycles and the `NoTagSquat` fault.
-
-A separate 150-second diagnostic ran the same `FaultySender` obligations with coverage counters
-and a 120-second CPU recording. It stopped with native status 130 after 150.264 seconds, with
-no final verdict. Coverage counts evaluations, not CPU time. Of 55,158 Java samples, 13,779
-(24.98%) have a visible `LNStateEnabled` caller; 522 of those overlap coverage bookkeeping.
-The samples show successor construction, unchanged-variable checks, and context lookup under
-that caller. They do not identify an individual fair action. Some stacks are truncated, the
-instrumentation adds cost, and no final temporal-cycle check occurred. This supports the
-enabledness correction tried in the second attempt; it does not establish its speedup or a positive result.
-
-The ordinary command began at 04:19:22 UTC, without diagnostic flags. At ten minutes it had
-9,473,224 distinct states and 2,257,864 queued states. At the next sizing decision, the
-13-minute record had 11,740,706 distinct states and 2,567,135 queued states; recent processing
-was 653,781 states per minute. Queue fits estimated 62.6–70.9 minutes for graph search alone.
-These estimates were unstable but did not support the one-hour cap including final temporal
-checking. The owned supervisor received SIGINT at 04:34:11 and exited 137 after its existing
-30-second grace. This was an early stop, not a completed search or a native verdict.
-
-The last TLC record, during that grace at 04:34:39, has 85,203,034 generated states,
-13,137,938 distinct states, 2,635,208 queued states, and depth 22. The native manifest remains
-`state=started`. No full GC, OOM, violation, or final temporal verdict appears. The other nine
-positives did not start. All ten positive obligations remain open.
-
-The host, memory sizes, worker count, runner, and pinned tools are the same as the retained
-state-view run below. Collection and teardown both returned 0; native status confirmed no
-instance or EBS volume. The archive
-`~/.local/state/model-evidence/rsnetwork/N000/20261112-ledger-attempt1-evidence.tar.gz`
-has SHA-256 `f330cd7bba069e0a7bcfff35bb04aaee25bbec36cc84cb02e9ad9712ce85db8e`.
-It retains the native archive, source commit, SANY, independent review, CPU recording and
-attribution, recipes, sizing, and the proposed correction. Its 68 payloads and the copy under
-`target/model/` were hash-checked. The preceding durable archives remain unchanged.
-
-### Retained state-view result
-
-Native run `20261112T012118Z-28397` checked the final state view at model digest
-`sha256:d4103a23e1a548792ac2d74c34353257614a5ef3dbbb60327c50a772c6584b82` (45 files).
-`AttachedDatagram.tla` has SHA-256
-`2516e452767add30b7d10dbe744af3c5579d17c24662526b1784cdcbc004d654`. Source files stayed fixed
-throughout the checks. All times in this record are UTC.
-
-| Check | Result | Exit and duration |
-| --- | --- | --- |
-| SANY: both modules | Pass | 0; 0.264140 seconds |
-| All 33 `_bad` and `_reach` profiles | Required named violation or target reached | Each 12 or 13; 30.012546 seconds total |
-| `FaultySender` | Incomplete; no native final verdict | Supervisor 137 after the 3,600-second cap and 30-second kill grace |
-| Other nine positive profiles | Not started | No result |
-
-The open profiles are the base, `NoOnPath`, `FaultySender`, `MaxPN7`, `Cap3Range3Window3`,
-`Bytes5`, `Paths3`, `Excess2`, `Cap3`, and `Range3`. The 33 small checks ran once in one
-selection and completed in 45.507219 seconds including command setup. Independent review
-confirmed that the four progress counterexamples are literal source behaviors and satisfy
-their fairness conditions. In the `OldPacketReuse` cycle, the ACK is empty, so `NoAckLoss`
-excludes no step. The retained notes and exact traces are in
-`target/model/reviewer-network-traces-d4103a23/`.
-
-The positive command began at 01:27:20 with the original 3,600-second cap. Its ten-minute
-sample had 10,656,126 distinct states and 2,931,696 queued states. Queue estimates still
-permitted completion near the cap, so the same run continued. They were estimates, not
-acceptance. The last checkpoint, during the kill grace at 02:27:37, had 316,477,807 generated
-states, 44,063,457 distinct states, 3,260,892 queued states, and depth 28. Its manifest remains
-`state=started`, without a native final exit or verdict. Supervisor exit 137 is not a checker
-verdict. The time cap ended this third and last implementation attempt; no further tuning or
-checker run followed.
-
-The dedicated c8g.4xlarge host had 16 vCPUs and 32 GiB, Linux 7.0.0-1016-aws arm64. The command
-used `--tlc-heap-mib=20480 --tlc-fp-mib=4096`, 16 TLC workers, `OffHeapDiskFPSet`, and
-`DiskStateQueue`. It kept Temurin 21.0.13+9, TLC 1.8.0+d8fb231de4e4, and the runner executable
-SHA-256 `db6b85d5c3fd036a6e8707fd34d9f506946580b8046068068981a0dd4eb35913`. Apalache 0.62.4
-was present but not used. The GC log has no OOM diagnostic; its one full collection had cause
-`Ergonomics`, lasted 815.549 ms, and reduced the used heap from 15899M to 1041M. Memory
-exhaustion did not end this run.
-
-All 34 native run records and their frozen source remain in
-`target/model/remote-n000-20261112T012118Z-28397/`. Its native archive has SHA-256
-`750b46fad87d092771a1b4fb092d60959a0bdd61449010c63ba3c66bd670b6ff`. Collection and teardown
-both returned 0; fresh native status confirmed no instance or EBS volume. The combined archive
-at `~/.local/state/model-evidence/rsnetwork/N000/20261112-state-view-network-model-evidence.tar.gz`
-retains all three attempts, their recipes and sizing records, all three independent
-review directories, final source, and the preceding durable archive. Its adjacent `.sha256`
-receipt identifies the archive. Only TLC state caches are omitted.
-
-### Earlier state-view attempts
-
-The first view, which still kept accepted non-flight entries inside the replay floor, passed
-all 33 small profiles at digest `sha256:798b64d7e22b4969f73803b335c45024663c1fe45ccd8775330b76f925c5a1b4`.
-Native run `20261112T001204Z-37209` sampled `FaultySender` with unchanged bounds and resources.
-At 00:28:32 UTC, after ten minutes, it had 8,854,385 distinct states, 2,692,942 queued states,
-and depth 19. The queue still grew; there was no complete-size or positive verdict. The lead
-selected the additional exact omission above before the full matrix. The owned supervisor
-received SIGINT at 00:29:04 UTC and exited 137 after its 30-second grace. Its native manifest
-has no final checker verdict. Collection and teardown both returned 0; no instance or EBS
-volume remains. The 34 run records, source, and logs remain in
-`target/model/remote-n000-20261112T001204Z-37209/`; its native archive has SHA-256
-`6d95eba95b106821ed5465c2baed892fb0f0f01bfa75108c2854f362d15b5014`. These results do not qualify
-the final view. Independent notes retain the four progress counterexamples and their fairness
-interpretation in `target/model/reviewer-network-traces-798b64d7/`.
-
-The accepted-packet refinement passed all 33 small profiles at digest
-`sha256:7de1eab46265965d55836672342db32fbf8161500a4a0358b123f8e53a0d6923` in native run
-`20261112T003311Z-8667`. At its 35-minute checkpoint (01:14:22 UTC), `FaultySender` had
-25,026,075 distinct states and 4,952,428 queued states, at depth 24. Its last progress before
-the stop had 25,603,384 distinct states and 4,989,293 queued states. The lead selected removal
-of the repeated open-view type calculation as the third and last implementation attempt in
-this continuation. The owned supervisor received SIGINT at 01:16:19 UTC and exited 137 after
-its 30-second grace; the native manifest has no final checker verdict. The 3,600-second cap
-was unchanged and was not exhausted. This is an incomplete search, not a positive pass.
-Collection and teardown both returned 0; no instance or EBS volume remains. Its 34 records
-and exact source remain in `target/model/remote-n000-20261112T003311Z-8667/`, whose native
-archive has SHA-256 `fb67210a584fd3e7b29cda2f44bb6c01720d8c89134b5d18c58b00fb611411f0`.
-Independent notes are in `target/model/reviewer-network-traces-7de1eab4/`. These results do
-not qualify the revision that omits `TypeOK` from `OpenView`.
-
-### Retained result before the state view
-
-Native run `20261111T175227Z-47948` used the source before the state view. SANY parsed both
-modules. All 33 small profiles reported their required named violations; their checker times
-sum to 25.418382 seconds. The first positive profile, `FaultySender`, reached the command cap.
-No further experiment is part of this attempt.
-
-| Check | Result | Exit and duration |
-| --- | --- | --- |
-| SANY: both modules | Pass | 0; 0.264015 seconds |
-| All 33 `_bad` and `_reach` profiles | Required violation or target reached | Each 12 or 13; 25.418382 seconds total |
-| `FaultySender` | Incomplete; no native final verdict | Supervisor 137 after the 3,600-second cap and 30-second kill grace |
-| Other nine positive profiles | Not started | No result |
-
-The open profiles are the base, `NoOnPath`, `FaultySender`, `MaxPN7`, `Cap3Range3Window3`,
-`Bytes5`, `Paths3`, `Excess2`, `Cap3`, and `Range3`. The retained `FaultySender` manifest ends at
-`state=started`: it has no native final exit or verdict. Supervisor exit 137 is not a checker
-verdict. Its last checkpoint, at 19:02:36 UTC, reported 1,100,132,530 generated states,
-308,276,384 distinct states, 11,736,258 queued states, and depth 31. The queue was not empty.
-
-The host was a dedicated c8g.4xlarge with 16 vCPUs and 32 GiB, Linux 7.0.0-1016-aws arm64.
-The native command used `--tlc-heap-mib=20480 --tlc-fp-mib=4096`, 16 TLC workers,
-`OffHeapDiskFPSet`, and `DiskStateQueue`. Every TLC invocation included
-`-XX:+UseParallelGC -XX:+ExitOnOutOfMemoryError -Xmx20480m -XX:MaxDirectMemorySize=4096m`
-and retained its full `gc.log`. The complete faulty-sender GC log has no OOM or `System.gc()`
-marker; its two full collections have cause `Ergonomics`, lasting 549.568 and 273.066 ms.
-The time cap, not an observed allocation failure, ended this attempt.
-
-The fixed OOM exit option prevents the pinned
-[liveness index](https://raw.githubusercontent.com/tlaplus/tlaplus/d8fb231de4e4/tlatools/org.lamport.tlatools/src/tlc2/tool/liveness/NodePtrTable.java)
-from retrying with mismatched key and pointer arrays after its second allocation fails. The
-selected JDK exits with status 3 before that Java handler can recover. Such an exit is incomplete.
-
-- Model digest: `sha256:1c1362c59b0ca8d652c6c0a4cdde37392672e60799ef5e6fab639ebe8dd41728`
-  (45 files). The source is based on `6d996d9` with the recurrence and payload projections.
-- `AttachedDatagram.tla` SHA-256:
-  `705f4aa368c3a9eaab8cb10951a8c5586d0892860eac5153b01c9755771b7352`.
-- Runner source SHA-256: `xtask/src/main.rs`
-  `0374968811a54c712a00764bb5e6b06ba52481b17703834540116d19ad3f9cab`;
-  `xtask/src/evidence.rs` `fe7b5c908f856a568fce731b9c8ae14d503004c64add7f734906b20054de0960`.
-  Native executable digest: `db6b85d5c3fd036a6e8707fd34d9f506946580b8046068068981a0dd4eb35913`.
-- Tools: Temurin 21.0.13+9, TLC 1.8.0+d8fb231de4e4. Each `run.txt` retains the tool identities,
-  exact JVM command, source closure, and output. Apalache 0.62.4 was present but not used.
-- The runner passed scoped fix/check and all 13 tests, with 0 skipped, before the native run.
-  Nextest run: `c6981ba7-6d75-43dc-9a94-c8df65211f06`.
-
-All 34 retained native profile closures match that revision's inputs. The exact per-profile
-closure, named property, original exit, duration, and result are in
-`target/model/attached-datagram-evidence-index.json` and `attached-datagram-evidence-status.tsv`.
-SANY is in `target/model/attached-datagram/sany/1794419733-15824/`; the incomplete profile is in
-`target/model/attached-datagram/AttachedDatagram.FaultySender.cfg/1794420213041422967-21107/`.
-
-Its `OldPacketReuse.Spread_bad` run is `1794420198936226333-20932`. Its cycle resends
-PN 1, discards it because `1 + Range = rHigh = 3`, and declares it lost. `ack = {}` throughout,
-so `NoAckLoss` excludes no cycle step. The original fair actions recur or are disabled; `Read`
-is disabled at the missing byte. The path stays stable and both endpoints stay open. Thus the
-trace is also an unconstrained `ReuseSpec` behavior that violates `Progress`. Its run retains
-the independently checked `fairness-audit.txt` and trace.
-
-The native archive is
-`target/model/remote-n000-20261111T175227Z-47948/node-1-artifacts.tar.gz`, SHA-256
-`c221eda73d730aee609fa14bde09acddcd81c9655abaaf9192642c0d86cd4253`.
-Collection and teardown both exited 0; fresh native status confirmed no instance or EBS volume.
-
-## Retained history
-
-The maintainer retains every prior result and stopped attempt. Each native archive below is
-`target/model/remote-n000-<run>/node-1-artifacts.tar.gz`; earlier positive results do not qualify
-the current module.
-
-| Earlier native run | Boundary | Archive SHA-256 |
-| --- | --- | --- |
-| `20261111T084109Z-31147` | Earlier base and `NoOnPath` passed; default-memory `FaultySender` interrupted | `a8164f1cad11507cf17bccac7dc98b2a1941c8e8c506228a418fbfbed430f753` |
-| `20261111T101323Z-27234` | 8 GiB heap / 8 GiB fingerprints; resource stall repeated | `f5c5c2b2c3fc0f7c11f083d90533992be4fa771ece49323790e915d9d16f91d8` |
-| `20261111T165647Z-12282` | Recurrence form; stopped before the next index allocation exceeded the 8 GiB heap | `d068828ac4a7cc15ce07e5509426d3d1a6c994df199c7e9c6b4854a56adbe105` |
-
-The combined closeout archive is
-`~/.local/state/model-evidence/rsnetwork/N000/20261111-final-network-model-evidence.tar.gz`,
-with a duplicate in the maintainer checkout's `target/model/` and an adjacent `.sha256` receipt.
-It retains both checkouts' model evidence, exact source copies, native recipes and audits, the
-prior durable archive, and `final-review-20261111.md`. Only TLC state caches are omitted.
-The complete earlier README, including failed-attempt narratives and old verdict tables, is at
-`worktree-target-model/n000-closeout-2026-11-11/before-closeout/models/attached-datagram/README.md`
-inside that archive. These records preserve history without turning an incomplete run into a pass.
+The source, the commands, the checker output, and the traces are in the archive
+`20261112-retired-history-network-model-evidence.tar.gz`, SHA-256
+`7dc14f4ea2468811175ce22050d1c946ad259c6fbf822dab169b01c36423f33d`. The maintainer keeps it in
+`~/.local/state/model-evidence/rsnetwork/N000/`.
 
 ## Decisions
 

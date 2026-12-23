@@ -108,8 +108,7 @@ offsets where old payload distinctions cannot affect a later step, and retains f
 evidence in the forgery variants. The [retired ACK view](../../models/attached-datagram/README.md#retired-ack-history)
 also omits obsolete acceptance identities while it keeps live loss/ACK membership and the
 passed-window observation. Four identity-sensitive variants keep full ACK sets. Ordinary
-actions, fairness, properties, and bounds stay unchanged. The evidence retains the exact inputs,
-commands, verdicts, traces, earlier incomplete attempts, and completed host cleanup.
+actions, fairness, properties, and bounds stay unchanged.
 
 An edit that lets omitted payload or ACK history affect a guard, receive result, checked
 observation, or fair action requires a new view correspondence argument and all profile checks. The original
