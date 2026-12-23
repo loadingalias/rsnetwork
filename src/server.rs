@@ -796,6 +796,15 @@ impl Http {
         }
     }
 
+    /// The record of a shared connection woke the call that takes the requests. The calls of the
+    /// other streams wait for their own events, so [`wait`](Io::wait) asks for no more turns for a
+    /// request that waits.
+    pub(crate) fn woke(&mut self) {
+        if let Protocol::H2(_, h2) = self.link.engine().0 {
+            h2.woke = true;
+        }
+    }
+
     /// What the TLS handshake negotiated, or `None` before it completed and over TCP.
     #[cfg(feature = "tls")]
     pub fn negotiated(&mut self) -> Option<Negotiated<'_>> {
@@ -1106,10 +1115,12 @@ impl Io for Http {
                 deadline: lingering.deadline,
             };
         }
-        // The transport can return the last head slot after the reader asked for input.
-        if self.ready()
-            || matches!(self.link.engine_ref(), Protocol::H2(_, h2) if h2.output_full && self.link.outstanding().is_empty())
-        {
+        let now = match self.link.engine_ref() {
+            // The transport can return the last head slot after the reader asked for input.
+            Protocol::H2(_, h2) => h2.ready() && !h2.woke || h2.output_full && self.link.outstanding().is_empty(),
+            _ => self.ready(),
+        };
+        if now {
             return Wait::Now;
         }
         let deadline = earliest(earliest(self.shutdown, self.handshake), self.version_deadline());

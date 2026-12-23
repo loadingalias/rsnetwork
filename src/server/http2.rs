@@ -172,6 +172,8 @@ pub(crate) struct H2 {
     changes: Vec<u32>,
     /// The next entry of `order` to check for a new request.
     next: usize,
+    /// The record of a shared connection woke the call that takes the requests that wait.
+    pub(super) woke: bool,
     _charges: [Permit; 4],
     /// The deadline of the connection while it has no stream.
     pub(super) idle: Option<Deadline>,
@@ -207,6 +209,7 @@ impl H2 {
             settle: VecDeque::from(settle),
             changes,
             next: 0,
+            woke: false,
             _charges: [table, ordered, settled, changed],
             idle: None,
             now: None,
@@ -417,6 +420,7 @@ impl H2 {
                     "the identifier of each new stream is larger than each before"
                 );
                 self.idle = None;
+                self.woke = false;
                 let index = self.exchanges.len();
                 self.order.push((exchange.id, index));
                 self.exchanges.push(exchange);

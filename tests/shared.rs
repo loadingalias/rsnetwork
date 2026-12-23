@@ -593,3 +593,74 @@ fn a_call_for_a_new_stream_does_not_hold_back_a_call_of_an_open_stream() {
     assert_eq!(poll(&mut shared, &mut new, request), Polled::Waits);
     assert_eq!(poll(&mut shared, &mut of_open, placed), Polled::Ready(Some(())));
 }
+
+/// A server as the shared connection: the test gives it the bytes of its client.
+struct Served(Http);
+
+impl Transport for Served {
+    type Connection = Http;
+    type Interest = Until;
+
+    fn connection_mut(&mut self) -> &mut Http {
+        &mut self.0
+    }
+}
+
+/// Turns the call of `handle` on a shared server as a binding does, until it gives its value
+/// (`true`) or waits.
+fn serve(shared: &mut Shared<Served>, handle: &mut Handle, mut call: impl FnMut(&mut Http) -> bool) -> bool {
+    for _ in 0..TURNS {
+        let turn = |served: &mut Served| {
+            Ok(match (call(&mut served.0), served.0.wait()) {
+                (true, _) => Turn::Done(Some(()), None),
+                (false, Wait::Now) => Turn::Now,
+                (false, _) => Turn::Wait(Until(None)),
+            })
+        };
+        let step = waking(|wakes| shared.turn(&mut handle.registration, &handle.waker, turn, wakes));
+        if !matches!(step, Step::Now) {
+            return matches!(step, Step::Ready(_));
+        }
+    }
+    panic!("the call made no progress in {TURNS} turns");
+}
+
+/// One turn brings a part of a body and a new request, and the handler of the body takes its part.
+/// The next handler that drives wakes the loop of the server. Then it waits: the request that the
+/// loop did not take yet costs it no turn.
+#[test]
+fn a_request_wakes_the_loop_of_the_server_and_keeps_no_handler_awake() {
+    let Memory {
+        mut client,
+        server,
+        now,
+        ..
+    } = Memory::new(8);
+    let mut shared = Shared::new(Served(server));
+    let request = |server: &mut Http| server.request(now).unwrap().is_some();
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get()
+    };
+    let bodies = [(); 2].map(|()| client.send(&post, later(), now).unwrap().unwrap());
+    give(&mut shared.transport_mut().0, take(&mut client));
+    for _ in bodies {
+        let mut taker = Handle::of(shared.register(Waits::Connection));
+        assert!(serve(&mut shared, &mut taker, request));
+    }
+    let [first, second] = bodies.map(|stream| move |server: &mut Http| server.next(stream, now).unwrap().is_some());
+    let [mut reader, mut other] = bodies.map(|stream| Handle::of(shared.register(Waits::Stream(stream))));
+    assert!(!serve(&mut shared, &mut reader, first));
+    assert!(!serve(&mut shared, &mut other, second));
+    let mut requests = Handle::of(shared.register(Waits::Connection));
+    assert!(!serve(&mut shared, &mut requests, request));
+
+    client.write(bodies[0], &Lease::from(&b"part"[..]), now).unwrap();
+    client.send(&get(), later(), now).unwrap().unwrap();
+    give(&mut shared.transport_mut().0, take(&mut client));
+    assert!(serve(&mut shared, &mut reader, first), "the part of the first body");
+    assert!(!serve(&mut shared, &mut other, second), "no part of the second body");
+    assert_eq!(requests.wakes(), 1, "the loop of the server waits for the request");
+    assert!(serve(&mut shared, &mut requests, request));
+}

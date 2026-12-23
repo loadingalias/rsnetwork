@@ -4,15 +4,16 @@
 //! [`Shared`] holds the transport of a binding with its connection, and a record of each handle
 //! that waits: for a change of its stream, for a place, or for a change of the connection. One of
 //! the handles that wait, the driver, also waits for the transport and the clock. After each turn,
-//! only handles of streams that changed wake. Another handle can give the connection an earlier
-//! deadline or output for the transport. Then the driver wakes and checks which events to wait for.
-//! A connection can have an owner
-//! of its I/O ([`Shared::own`]), such as the request loop of a server: it keeps the drive while it
-//! runs, so the calls of the other handles move no bytes. A handle that waits for a
-//! place of the connection waits in its order: one order for a new stream, and one for the calls
-//! of a stream, such as room for a head. When the connection moves, only the first handle of each
-//! order wakes. A call of a stream that cannot take its place gives the wake to the next one,
-//! because its stream can hold it back while the place is free.
+//! only handles of streams that changed wake. A new request of a server wakes its request loop one
+//! time. Until the loop takes the request, it costs the other handles no turn. Another handle can
+//! give the connection an earlier deadline or output for the transport. Then the driver wakes and
+//! checks which events to wait for. A connection can have an owner of its I/O ([`Shared::own`]),
+//! such as the request loop of a server: it keeps the drive while it runs, so the calls of the
+//! other handles move no bytes. A handle that waits for a place of the connection waits in its
+//! order: one order for a new stream, and one for the calls of a stream, such as room for a head.
+//! When the connection moves, only the first handle of each order wakes. A call of a stream that
+//! cannot take its place gives the wake to the next one, because its stream can hold it back while
+//! the place is free.
 //!
 //! A binding keeps a [`Shared`] under its lock: none when the handles stay on one thread, or a
 //! mutex when they run on several threads. Each call of a handle turns the connection under the
@@ -462,6 +463,7 @@ impl<T: Transport> Shared<T> {
     /// of each order that waits for a place, other than `key`.
     fn moved(&mut self, key: Option<u64>, wakes: &mut Vec<Waker>) {
         self.owes_wake = false;
+        self.transport.connection_mut().woke();
         wakes.extend(
             self.watchers
                 .extract_if(.., |&mut (waiter, _)| Some(waiter) != key)
@@ -609,6 +611,9 @@ mod sealed {
         fn wake_time(&self, _waits: super::Waits) -> Option<Instant> {
             None
         }
+
+        /// The record woke each call that waits for the connection.
+        fn woke(&mut self) {}
     }
 
     impl Sealed for crate::client::Http2 {}
@@ -618,6 +623,10 @@ mod sealed {
         fn wake_time(&self, waits: super::Waits) -> Option<Instant> {
             self.h2_time()
                 .filter(|_| waits != super::Waits::Connection || self.ready())
+        }
+
+        fn woke(&mut self) {
+            Self::woke(self);
         }
     }
 }

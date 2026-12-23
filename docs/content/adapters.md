@@ -172,9 +172,10 @@ An HTTP/2 connection carries many streams, and a binding can give each stream a 
 in a task of its own. Then only one handle at a time, the driver, waits for the socket.
 `rsnetwork::host::shared::Shared` holds the connection with the transport of the binding, and a
 record of each handle that waits. After each turn, it wakes only the handles that the turn
-concerns: the handle of each stream that changed, the first handle that waits for a place, and a
-new driver when the driver ends. A wake of each handle at each event costs work for each stream at
-each turn. A wake of only the driver stalls the others.
+concerns: the handle of each stream that changed, the request loop of a server for a new request,
+the first handle that waits for a place, and a new driver when the driver ends. A request that the
+loop did not take yet costs the other handles no turn. A wake of each handle at each event costs
+work for each stream at each turn. A wake of only the driver stalls the others.
 
 Call `own_io` if your server loop takes the next request immediately and starts a task for each HTTP/2 handler.
 The Tokio and rsasync servers use this mode. The loop moves the bytes of all streams.
