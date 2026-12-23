@@ -56,11 +56,12 @@ pub struct EndpointLimits {
     /// attacker arrives first, the client makes a full handshake and sends the same data again. A
     /// limit above zero is thus a promise of the caller: until the handshake completes, the
     /// application acts only on early data that it can take two times with no harm (RFC 9001,
-    /// section 9.2). [`Event::Stream`](super::Event::Stream) marks early data.
+    /// section 9.2). [`Event::Stream`](super::Event::Stream) marks early data, and
+    /// [`RequestHead::is_early`](crate::message::RequestHead::is_early) marks an HTTP/3 request.
     ///
     /// The configuration must have [`Resumption::Process`](tls::Resumption::Process). A session
-    /// whose connection had a higher limit of data, streams, or connection IDs than this endpoint
-    /// gives does not resume: its client makes a full handshake.
+    /// whose connection had a higher limit of data, streams, connection IDs, or HTTP/3 than this
+    /// endpoint gives does not resume: its client makes a full handshake.
     pub early_bytes_max: u64,
 }
 

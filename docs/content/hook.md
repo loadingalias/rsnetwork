@@ -73,7 +73,8 @@ These rules hold for each connection:
   `End::Cancelled` when the body did not end before. An exchange that the application leaves
   unread, with no cancel, gives no `Ended`.
 - A client can open an exchange before its connection is established: over TLS, a request waits
-  for the end of the handshake.
+  for the end of the handshake. An exchange in [early data](http3.md#send-a-request-as-early-data)
+  starts before `Established` at both ends.
 
 ## What an event does not show
 

@@ -16,10 +16,13 @@ for you.
 2. Before each connection, call `admits(&addresses)` with the addresses of the authority. It
    applies your egress policy.
 3. Send `follow.request()` to `follow.scheme()` and its authority. Send the body when
-   `sends_body()` gives `true`.
+   `sends_body()` gives `true`. Send the request as
+   [early data](http3.md#send-a-request-as-early-data) only while `replay()` gives `Replay::Early`.
 4. At the response head, call `response(head.status(), head.fields(), &mut operation, now)`.
    - `Next::Done`: the response is the result.
    - `Next::Redirect`: leave the body of the response unread, and go to step 2.
+   - `Next::Again`: the server answered `425 (Too Early)`. Leave the body of the response unread,
+     and go to step 3 after the handshake.
 5. When an attempt fails before its response head, call `again(error, &mut operation, now)`.
    `Ok(())` means: send the request again on another connection. Else give the error to the
    caller.
@@ -72,6 +75,10 @@ example `rsnetwork_tokio::client::Client`. The client then does steps 2 to 5 for
   One more region refuses with `Kind::Overload`. `Sent` drops them at the final head.
 - A body that ended with `finish_with_trailers` does not go again: the client keeps no copy of
   the trailers. A redirect that needs it refuses with `Kind::Unsupported`.
+- With `Replay::Early`, a request with no body goes as early data when a new QUIC connection
+  resumes a session. The TLS configuration needs `Resumption::Process(n)`, and `h3` as its only
+  protocol. With `KeyExchange::Hybrid` in the policy, the request waits for the handshake, because
+  the keys of early data come from the key exchange of an earlier connection.
 
 The tests in `rsnetwork-tokio/tests/auto/redirects.rs` run each rule over loopback on Tokio:
 the credentials that a redirect drops on the wire, a stream that a server refused at its
@@ -145,15 +152,23 @@ of the attempt gave the error, so two attempts of one request never run at one t
 | --- | --- |
 | `client::UNPROCESSED`: the server reset the stream with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` | The body can go again |
 | `client::UNPROCESSED_AFTER_GOAWAY`: a GOAWAY named a stream below the request | The body can go again. Use a new connection |
-| `Kind::Uncertain`: the connection ended, or the stream reset, before the response head | `Replay::Safe`, and the body can go again |
+| `Kind::Uncertain`: the connection ended, or the stream reset, before the response head | `Replay::Safe` or `Replay::Early`, and the body can go again |
 | Each other failure | Never |
+
+`response` gives `Next::Again` for a `425` answer to a request with `Replay::Early`, when the body
+can go again. The request then goes one more time, and never again as early data.
 
 The body can go again when it is `Body::Retained`, or when the request has no body. A
 `Body::OneShot` body never goes again: the client does not keep a copy to make a retry possible.
 Each attempt spends one work unit of the operation. With no work left, `again` gives the failure.
 
-Mark a request `Replay::Safe` only when the server can process it two times with no harm, for
-example a GET, or a PUT of the same value. No request goes in 0-RTT.
+Choose the mark by the harm of a second copy:
+
+| Mark | Permits | Example |
+| --- | --- | --- |
+| `Replay::Never` | No second copy | A POST that makes an order |
+| `Replay::Safe` | A second copy from the client, before the call ends | A PUT of the same value |
+| `Replay::Early` | Also early data, which **an attacker can replay at any later time** | A GET |
 
 ## Errors
 

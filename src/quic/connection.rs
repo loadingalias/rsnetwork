@@ -198,14 +198,17 @@ impl Limits {
     /// The limits that a client remembers for its early data: a server that accepts early data
     /// lowers none of them (RFC 9000, section 7.4.1, and RFC 9221, section 3).
     fn promised(&self) -> Promised {
-        [
-            u64::from(self.connection_ids_max),
-            self.data_bytes_max,
-            self.stream_bytes_max,
-            self.streams_bidi_max,
-            self.streams_uni_max,
-            u64::from(self.unreliable_bytes_max.is_some()),
-        ]
+        Promised {
+            transport: [
+                u64::from(self.connection_ids_max),
+                self.data_bytes_max,
+                self.stream_bytes_max,
+                self.streams_bidi_max,
+                self.streams_uni_max,
+                u64::from(self.unreliable_bytes_max.is_some()),
+            ],
+            http3: None,
+        }
     }
 }
 
@@ -532,6 +535,8 @@ impl OneRtt {
 /// The early data that a client sends, until its 1-RTT keys come (RFC 9001, section 4.9.3).
 struct EarlyOut {
     keys: DirectionalKeys,
+    /// The configuration, whose one ALPN name is the protocol of the early data.
+    config: Arc<rustls::ClientConfig>,
     _storage: Permit,
 }
 
@@ -1140,7 +1145,7 @@ impl Connection {
                 .map(|needs| Tls::Client(ClientHandshake::NeedsInput(needs)))
         });
         connection.tls = started.map_err(|failure| failure.error)?;
-        connection.start_early();
+        connection.start_early(&config.quic);
         connection.diagnose(&config.diagnostics, now);
         Ok(connection)
     }
@@ -1148,7 +1153,7 @@ impl Connection {
     /// Starts the early data of a client whose session permits it: with the 0-RTT keys, and the
     /// limits that the server gave with the session (RFC 9000, section 7.4.1). With no room for
     /// the keys, the client sends no early data.
-    fn start_early(&mut self) {
+    fn start_early(&mut self, config: &Arc<rustls::ClientConfig>) {
         let (Tls::Client(ClientHandshake::NeedsInput(needs)), End::Client { early, .. }) = (&self.tls, &mut self.end)
         else {
             return;
@@ -1163,6 +1168,7 @@ impl Connection {
         {
             *early = Some(EarlyOut {
                 keys,
+                config: Arc::clone(config),
                 _storage: storage,
             });
         }
@@ -2015,6 +2021,34 @@ impl Connection {
         self.facts.as_ref().map(Facts::negotiated)
     }
 
+    /// The ALPN name of the stream data that goes now: before the handshake completes, the name
+    /// of the early data.
+    pub(crate) fn protocol(&self) -> Option<&[u8]> {
+        match (&self.facts, &self.tls, &self.end) {
+            (Some(facts), ..) => facts.negotiated().protocol,
+            (None, Tls::Server(ServerHandshake::NeedsInput(needs)), _) => needs.alpn_protocol().map(AsRef::as_ref),
+            (None, _, End::Client { early: Some(early), .. }) => early.config.alpn_protocols.first().map(AsRef::as_ref),
+            _ => None,
+        }
+    }
+
+    /// Adds `settings`, the limits of the HTTP/3 SETTINGS of this end, to the limits that a
+    /// server keeps beside each session. Refuses with [`Kind::Misuse`] after the first datagram of
+    /// a server that permits early data, because the ClientHello chooses its session with them.
+    pub(crate) fn promise_http3(&mut self, settings: [u64; 3]) -> Result<(), Error> {
+        let Some(promised) = &mut self.held.promised else {
+            return Ok(());
+        };
+        if self.traffic.received_datagrams != 0 {
+            return Err(Error::new(
+                Kind::Misuse,
+                "a QUIC server that permits early data needs its HTTP/3 state before its first datagram",
+            ));
+        }
+        promised.http3 = Some(settings);
+        Ok(())
+    }
+
     /// Derives `output.len()` bytes of keying material with `label` and `context` from the
     /// regular exporter of the completed handshake (RFC 8446, section 7.5), never from the early
     /// exporter, with the limits and the rules of [`Tls::export`](tls::Tls::export). Both ends of
@@ -2269,6 +2303,12 @@ impl Connection {
             End::Client { .. } => Side::Client,
             End::Server { .. } => Side::Server,
         }
+    }
+
+    /// The streams of `direction` that the peer lets this end open now. A client that can send
+    /// early data has the limit of its session before the handshake completes.
+    pub(crate) fn streams_left(&self, direction: Direction) -> u64 {
+        self.streams.left(direction)
     }
 
     pub(crate) fn connection_credit(&self) -> u64 {

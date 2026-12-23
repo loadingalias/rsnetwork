@@ -1433,6 +1433,12 @@ impl Streams {
         Ok(Some(id))
     }
 
+    /// The streams of `direction` that this end can open under the limit of the peer.
+    pub(super) fn left(&self, direction: Direction) -> u64 {
+        let local = &self.local[direction as usize];
+        local.limit.saturating_sub(local.next)
+    }
+
     /// Remaining peer connection credit after all queued stream offsets.
     pub(super) fn connection_credit(&self) -> u64 {
         (self.send_max - self.send_used).saturating_sub(self.send_queued)

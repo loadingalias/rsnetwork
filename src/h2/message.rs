@@ -92,6 +92,8 @@ pub(crate) struct Request {
     scheme: Option<Span>,
     fields: Span,
     length: Option<u64>,
+    /// A part of the head came as QUIC early data.
+    pub(crate) early: bool,
 }
 
 impl Request {
@@ -484,6 +486,7 @@ impl Head {
             scheme,
             fields: Span::new(self.fields.unwrap_or(self.len), self.len),
             length: self.length,
+            early: false,
             bytes: self.lease()?,
         })
     }

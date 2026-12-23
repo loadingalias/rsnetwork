@@ -52,6 +52,7 @@ pub trait Hook: Sync {
 #[non_exhaustive]
 pub enum Event {
     /// The connection can carry exchanges: its TLS or QUIC handshake completed, or it has no TLS.
+    /// An exchange in QUIC early data starts before this event.
     Established {
         /// The connection.
         connection: ConnectionId,

@@ -57,7 +57,8 @@ impl Adapter {
     }
 
     /// Converts a received head and transfers `body` unchanged. HTTP/2 and HTTP/3 expose their URI pseudo-fields.
-    /// An [`OriginalTarget`] extension keeps an HTTP/1 target whose spelling the URI changes.
+    /// An [`OriginalTarget`] extension keeps an HTTP/1 target whose spelling the URI changes. An
+    /// [`EarlyData`] extension marks a request that came as early data.
     pub fn request<B>(&self, head: &RequestHead, body: B) -> Result<Request<B>, Error> {
         let target = head.target();
         let multiplexed = matches!(head.version(), message::Version::Http2 | message::Version::Http3);
@@ -107,6 +108,9 @@ impl Adapter {
         };
         *request.uri_mut() = uri;
         *request.headers_mut() = self.map(head.fields(), size, Some(&backing))?;
+        if head.is_early() {
+            request.extensions_mut().insert(EarlyData);
+        }
         Ok(request)
     }
 
@@ -185,6 +189,12 @@ impl Adapter {
         Ok(())
     }
 }
+
+/// The extension of a request that came as QUIC early data, so **it can be the replay of an
+/// attacker**, as [`RequestHead::is_early`] says. Answer `425 (Too Early)` to a request that is not
+/// safe to process two times: the client then sends it again after its handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyData;
 
 /// The exact HTTP/1 target when an ecosystem URI normalizes its spelling. The bytes share the received backing.
 #[derive(Clone)]

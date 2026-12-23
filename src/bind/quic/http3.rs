@@ -123,23 +123,23 @@ pub(super) struct Layer {
 
 impl Layer {
     pub(super) fn server(
-        transport: &quic::Connection,
+        transport: &mut quic::Connection,
         settings: Settings,
         clock: ClockDomain,
     ) -> Result<Box<Self>, Error> {
-        let budget = transport.budget();
-        let server = server::Http3::new(transport, settings.limits, settings.body_bytes, clock, budget)?;
-        Self::boxed(Core::Server(server), budget)
+        let budget = transport.budget().clone();
+        let server = server::Http3::new(transport, settings.limits, settings.body_bytes, clock, &budget)?;
+        Self::boxed(Core::Server(server), &budget)
     }
 
     pub(super) fn client(
-        transport: &quic::Connection,
+        transport: &mut quic::Connection,
         settings: Settings,
         clock: ClockDomain,
     ) -> Result<Box<Self>, Error> {
-        let budget = transport.budget();
-        let client = client::Http3::new(transport, settings.limits, settings.body_bytes, clock, budget)?;
-        Self::boxed(Core::Client(client), budget)
+        let budget = transport.budget().clone();
+        let client = client::Http3::new(transport, settings.limits, settings.body_bytes, clock, &budget)?;
+        Self::boxed(Core::Client(client), &budget)
     }
 
     fn boxed(core: Core, budget: &Budget) -> Result<Box<Self>, Error> {
@@ -304,7 +304,7 @@ impl<S: Socket> Connection<S> {
 impl<S: Socket> Endpoint<S> {
     /// A server endpoint on `socket` with `listener`, as [`server`](Self::server) gives, whose
     /// connections carry HTTP/3 with `settings`: [`accept_http3`](Self::accept_http3) gives each
-    /// one after its handshake. Offer the ALPN name `h3` in the TLS configuration of `listener`.
+    /// one. Offer the ALPN name `h3` in the TLS configuration of `listener`.
     ///
     /// Refuses as [`server`](Self::server) does.
     pub fn http3_server(
@@ -331,8 +331,9 @@ impl<S: Socket> Endpoint<S> {
         Self::grouped(socket, listener, workers, pools, Some(settings))
     }
 
-    /// Waits for the next HTTP/3 connection whose handshake completed, as
-    /// [`accept`](Self::accept) does.
+    /// Waits for the next HTTP/3 connection, as [`accept`](Self::accept) does. A listener with
+    /// [`early_bytes_max`](quic::EndpointLimits::early_bytes_max) gives a connection as soon as it
+    /// accepts its early data: [`RequestHead::is_early`] marks each request that came with it.
     ///
     /// Returns [`Kind::Misuse`] unless the endpoint is an HTTP/3 server.
     /// Other errors are the same as for [`accept`](Self::accept).
@@ -346,9 +347,39 @@ impl<S: Socket> Endpoint<S> {
     /// HTTP/3 limits of `settings`, and waits until its handshake completes, as
     /// [`connect`](Self::connect) does.
     pub async fn connect_http3(&self, connection: quic::Connection, settings: Settings) -> Result<Client<S>, Error> {
-        Ok(Client {
-            connection: self.connect_with(connection, Some(settings)).await?,
-        })
+        let client = self.connect_http3_early(connection, settings)?;
+        client.connection.established().await?;
+        Ok(client)
+    }
+
+    /// Starts `connection`, as [`connect_http3`](Self::connect_http3) does, and gives its client at
+    /// once, so [`Client::send_early`] can send early data.
+    pub fn connect_http3_early(&self, connection: quic::Connection, settings: Settings) -> Result<Client<S>, Error> {
+        self.start_http3(connection, settings, None).map(|(client, _)| client)
+    }
+
+    /// Starts `connection`, as [`connect_http3_early`](Self::connect_http3_early) does, with the
+    /// request of `early` in its first flight. Gives no request when it cannot go as early data.
+    pub(crate) fn start_http3(
+        &self,
+        mut connection: quic::Connection,
+        settings: Settings,
+        early: Option<(Request<'_>, ResponseDeadline)>,
+    ) -> Result<(Client<S>, Option<Sent<S>>), Error> {
+        let mut layer = Layer::client(&mut connection, settings, S::now().domain())?;
+        let stream = match early {
+            Some((request, deadline)) => {
+                let client = layer.core.client()?;
+                let sent = client.send_early(&mut connection, &request, deadline, S::now());
+                sent.ok().flatten()
+            }
+            None => None,
+        };
+        let client = Client {
+            connection: self.open(connection, Some(layer))?,
+        };
+        let sent = stream.map(|stream| client.sent(stream));
+        Ok((client, sent))
     }
 }
 
@@ -458,6 +489,14 @@ impl<S: Socket> Exchange<S> {
     /// The head of the request.
     pub fn head(&self) -> &RequestHead {
         &self.head
+    }
+
+    /// Waits until the handshake of the connection completes. Then the request is not the replay
+    /// of an attacker, also when it is [early](RequestHead::is_early).
+    ///
+    /// Refuses with the error of a connection that ended before: the copy of an attacker ends so.
+    pub async fn established(&self) -> Result<(), Error> {
+        self.connection.established().await
     }
 
     /// Accepts the request body before the response head, as [`server::Http3::accept`] does.
@@ -761,18 +800,6 @@ impl<S: Socket> fmt::Debug for Client<S> {
 }
 
 impl<S: Socket> Client<S> {
-    /// Starts `connection`, a client connection of the core with the ALPN name `h3`, and gives its
-    /// client at once: [`established`](Self::established) gives the end of its handshake.
-    pub(crate) fn start(
-        endpoint: &Endpoint<S>,
-        connection: quic::Connection,
-        settings: Settings,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            connection: endpoint.open(connection, Some(settings))?,
-        })
-    }
-
     /// The time at which the handshake completed, or `Pending` before it.
     pub(crate) fn established(&self, cx: &Context<'_>) -> Poll<Result<Instant, Error>> {
         self.connection.poll_established(cx)
@@ -790,11 +817,30 @@ impl<S: Socket> Client<S> {
         let send = |core: &mut Core, transport: &mut quic::Connection, now| {
             core.client()?.send(transport, request, deadline, now)
         };
-        Ok(Sent {
-            stream: self.connection.http(None, send).await?,
+        Ok(self.sent(self.connection.http(None, send).await?))
+    }
+
+    /// Sends `request` as [`send`](Self::send) does, also before the handshake completes, as
+    /// [`client::Http3::send_early`] says: the request is then early data, and **an attacker can
+    /// replay it**. When no early data can go, the call waits for the handshake.
+    pub async fn send_early(
+        &self,
+        request: &Request<'_>,
+        deadline: impl Into<ResponseDeadline>,
+    ) -> Result<Sent<S>, Error> {
+        let deadline = deadline.into();
+        let send = |core: &mut Core, transport: &mut quic::Connection, now| {
+            core.client()?.send_early(transport, request, deadline, now)
+        };
+        Ok(self.sent(self.connection.http(None, send).await?))
+    }
+
+    fn sent(&self, stream: Stream) -> Sent<S> {
+        Sent {
             connection: self.connection.clone(),
+            stream,
             end: None,
-        })
+        }
     }
 
     /// Gives `read` what the TLS handshake of the connection negotiated, and gives what `read`
@@ -1017,6 +1063,15 @@ impl<B: Share<Connection = server::Http>, S: Socket> Any<B, S> {
     /// The head of the request.
     pub fn head(&self) -> &RequestHead {
         each!(self, exchange => exchange.head())
+    }
+
+    /// Waits until the request cannot be the replay of an attacker, as [`Exchange::established`]
+    /// does on HTTP/3. HTTP/1.1 and HTTP/2 take no early data, so they do not wait.
+    pub async fn established(&self) -> Result<(), Error> {
+        match self {
+            Self::Stream(_) => Ok(()),
+            Self::Quic(exchange) => exchange.established().await,
+        }
     }
 
     /// Accepts the request body before the response head: a request that waits for

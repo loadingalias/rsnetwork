@@ -8,6 +8,8 @@
 ))]
 #![feature(tcp_linger)]
 
+#[path = "../../tests/binding/early.rs"]
+mod early;
 #[expect(dead_code, reason = "these cases use the runtimes, TLS fixtures and limits")]
 #[macro_use]
 mod support;
@@ -249,6 +251,32 @@ each_mode! {
             client.close(Clock.deadline(PATIENCE)).await.unwrap();
             server.close(Clock.deadline(PATIENCE)).await;
         });
+        assert!(!runtime.shutdown().expired());
+    }
+
+    #[test]
+    fn a_marked_request_goes_as_early_data_and_after_a_425_again() {
+        let (tls, config) = early::configs();
+        let taken = early::Taken::default();
+        let (runtime, server) = {
+            let taken = taken.clone();
+            let http3 = Http3Listener::new(settings(), support::datagrams::pools(), early::listeners(config));
+            mode::serve_all(http3, move |exchange| early::answer(exchange, taken.clone()))
+        };
+        let blocking = blocking(&runtime);
+        mode::on(&runtime, within(async move {
+            let start = |config| {
+                let blocking = blocking.clone();
+                async move {
+                    let socket = bound::<mode::Udp>().await;
+                    let endpoint = Endpoint::client(socket, support::datagrams::pools()).unwrap();
+                    Client::new(Dialer::new(blocking, Some(endpoint)), config, pools()).unwrap()
+                }
+            };
+            let port = server.local_addr().port();
+            early::a_marked_request_goes_as_early_data_and_after_a_425_again(start, tls, port, &taken).await;
+            server.close(Clock.deadline(PATIENCE)).await;
+        }));
         assert!(!runtime.shutdown().expired());
     }
 

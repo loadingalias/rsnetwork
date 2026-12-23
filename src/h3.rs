@@ -3,6 +3,7 @@
 //! With the default `tls` feature, `h3::Connection` exchanges requests and responses over one QUIC connection.
 //! Drive the engine with each QUIC event. It reports informational heads, the final head, body regions, and the terminal outcome.
 //! The host supplies time and drives QUIC datagrams. The frame decoder also works without TLS.
+//! A request goes as early data only with `h3::Connection::open_early`, because an attacker can replay it.
 //!
 //! Each request, push, and control stream has its own [frame decoder](frame::Decoder).
 //! A unidirectional stream starts with a [stream type](frame::StreamType).

@@ -5,6 +5,8 @@
 //! accepted streams and refuses new ones, and the cancel of one stream ends only that stream.
 #![cfg(feature = "os-entropy")]
 
+#[path = "http3/early.rs"]
+mod early;
 #[cfg(feature = "hook")]
 mod events;
 #[expect(dead_code, reason = "the QUIC suites share the path and its impairment profiles")]
@@ -46,11 +48,11 @@ impl Duo {
 
     /// A pair whose client has the limits `limits`.
     fn of(limits: h3::Limits) -> Self {
-        let pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+        let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
         let clock = ms(0).domain();
         let mut duo = Self {
-            client: client::Http3::new(&pair.client, limits, BODY_BYTES, clock, &budget()).unwrap(),
-            server: Http3::new(&pair.server, h3::Limits::default(), BODY_BYTES, clock, &budget()).unwrap(),
+            client: client::Http3::new(&mut pair.client, limits, BODY_BYTES, clock, &budget()).unwrap(),
+            server: Http3::new(&mut pair.server, h3::Limits::default(), BODY_BYTES, clock, &budget()).unwrap(),
             cq: pair.client,
             sq: pair.server,
         };
@@ -764,10 +766,10 @@ fn an_upload_and_a_streamed_response_end_with_their_trailers_and_each_trailer_ke
 /// informational head.
 #[test]
 fn each_early_hint_comes_in_order_before_the_final_head() {
-    let pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+    let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
     let limits = h3::Limits::default();
-    let mut client = client::Http3::new(&pair.client, limits, BODY_BYTES, ms(0).domain(), &budget()).unwrap();
-    let mut server = h3::Connection::new(&pair.server, limits, &budget()).unwrap();
+    let mut client = client::Http3::new(&mut pair.client, limits, BODY_BYTES, ms(0).domain(), &budget()).unwrap();
+    let mut server = h3::Connection::new(&mut pair.server, limits, &budget()).unwrap();
     let (mut cq, mut sq) = (pair.client, pair.server);
     let mut requests = Vec::new();
     let transport = |(cq, sq): (&mut quic::Connection, &mut quic::Connection),

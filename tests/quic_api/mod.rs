@@ -21,6 +21,7 @@ use rsnetwork::body::{Collect, Outcome};
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::drive::{Ecn, Endpoint as Addresses, Error, Kind};
 use rsnetwork::host::udp::{Arrival, Udp};
+use rsnetwork::quic::packet::{Header, Kind as PacketKind, ProtectionVersion};
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
@@ -228,6 +229,22 @@ fn initial(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((scid.to_vec(), token.to_vec()))
 }
 
+/// Whether `datagram` of a client has a Handshake or a 1-RTT packet, which the client sends only
+/// after the first answer of the server.
+fn answers(mut datagram: &[u8]) -> bool {
+    while let Ok(header) = Header::parse(ProtectionVersion::V1, datagram, 0) {
+        if let Header::Protected {
+            kind: PacketKind::Handshake | PacketKind::OneRtt,
+            ..
+        } = header
+        {
+            return true;
+        }
+        datagram = &datagram[header.end()..];
+    }
+    false
+}
+
 /// What a relay does to the datagrams that it moves.
 #[derive(Clone, Debug)]
 pub(crate) struct Faults {
@@ -239,6 +256,8 @@ pub(crate) struct Faults {
     pub(crate) mark: usize,
     /// The relay puts each client Initial here.
     pub(crate) initials: Option<Initials>,
+    /// While it is true, the server gets only the first flight of the client: its handshake waits.
+    pub(crate) hold: Arc<AtomicBool>,
 }
 
 impl Default for Faults {
@@ -248,6 +267,7 @@ impl Default for Faults {
             drop: 0,
             mark: usize::MAX,
             initials: None,
+            hold: Arc::default(),
         }
     }
 }
@@ -315,12 +335,12 @@ fn relay(mut udp: Udp, server: SocketAddr, faults: &Faults, stop: &AtomicBool) {
         } else {
             client = Some(from);
             up += 1;
+            let size = received.endpoint.segment.map_or(usize::MAX, NonZeroUsize::get);
+            let mut datagrams = region.filled().chunks(size);
             if let Some(initials) = &faults.initials {
-                let size = received.endpoint.segment.map_or(usize::MAX, NonZeroUsize::get);
-                let seen = region.filled().chunks(size).filter_map(initial);
-                initials.lock().unwrap().extend(seen);
+                initials.lock().unwrap().extend(datagrams.clone().filter_map(initial));
             }
-            if faults.lost.contains(&up) {
+            if faults.lost.contains(&up) || faults.hold.load(Ordering::Relaxed) && datagrams.any(answers) {
                 continue;
             }
             (Some(server), received.endpoint.ecn)
@@ -567,13 +587,12 @@ pub(crate) async fn a_marked_stream_of_a_resumed_client_carries_early_data_and_n
     };
     let server = B::server(listener_with(&server_config, Limits::DEFAULT, admission)).await;
     let client = B::client().await;
-    let address = server.local_addr();
-    let start = || {
+    let start = |address| {
         let path = client.path(address).unwrap();
         quic::Connection::client(&client_config, NAME, path, Limits::DEFAULT, &budget(), B::now()).unwrap()
     };
     // With no session, a marked stream waits for the handshake.
-    let first = client.connect_early(start()).unwrap();
+    let first = client.connect_early(start(server.local_addr())).unwrap();
     let (mut send, _reply) = B::within(first.open_early_bi()).await.unwrap();
     B::within(first.established()).await.unwrap();
     send.write(&Lease::from(b"first".to_vec())).await.unwrap();
@@ -583,8 +602,15 @@ pub(crate) async fn a_marked_stream_of_a_resumed_client_carries_early_data_and_n
     // The session tickets arrive before the bytes of this reply.
     echo::<B>(&first, &at_server, b"ping", 5).await;
 
+    // The server gets no packet of the client after the first flight.
+    let faults = Faults {
+        hold: Arc::new(AtomicBool::new(true)),
+        ..Faults::default()
+    };
+    let hold = Arc::clone(&faults.hold);
+    let relay = Relay::start(server.local_addr(), faults);
     // The callback holds the state of the server, so no answer comes before the request is queued.
-    let core = start();
+    let core = start(relay.address());
     let (resumed, mut recv) = at_server
         .negotiated(|_| {
             let resumed = client.connect_early(core).unwrap();
@@ -600,11 +626,14 @@ pub(crate) async fn a_marked_stream_of_a_resumed_client_carries_early_data_and_n
     let (received, collected) = collect::<B>(&mut request, 64).await;
     assert!(matches!(collected, Collect::Complete(None)) && received == b"early");
     assert!(request.is_early());
-    B::within(at_server.established()).await.unwrap();
+    // The answer comes in the first round trip, before the server completes the handshake.
     answer.write(&Lease::from(b"answer".to_vec())).await.unwrap();
     answer.finish().await.unwrap();
     let (received, collected) = collect::<B>(&mut recv, 64).await;
     assert!(matches!(collected, Collect::Complete(None)) && received == b"answer");
+    assert!(ready(at_server.established()).is_none());
+    hold.store(false, Ordering::Relaxed);
+    B::within(at_server.established()).await.unwrap();
     drop((first, resumed, at_server));
     assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
 }

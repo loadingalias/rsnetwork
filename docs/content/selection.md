@@ -26,9 +26,10 @@ connection, the protocol, and the reason of each case.
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
    With the `dns` feature, add a [stub resolver](dns.md) with `Dialer::with_resolver(resolver)`:
    then the HTTPS records of a name can give HTTP/3 on its first connection.
-2. Make a `bind::auto::Config` with `Config::new(tls, budget)`: the TLS configuration with `h3` in
-   its protocols, and the [default limits](limits.md#default-limits). To change the policy, the
-   partition, or a limit, write it and take the rest with `..Config::new(tls, budget)`.
+2. Make a `bind::auto::Config` with `Config::new(tls, budget)`: the TLS configuration with `h3` as
+   its only protocol, and the [default limits](limits.md#default-limits). TCP offers `h2` and
+   `http/1.1` with no entry in the list. To change the policy, the partition, or a limit, write it
+   and take the rest with `..Config::new(tls, budget)`.
 3. Make the client with `Client::new(dialer, config, pools)`. Clones share it.
 4. For each request, make a [`Follow`](redirects.md) with its rules and marks, and call
    `send(follow, &mut operation)`. It gives a `Sent` with the calls of each client: `write`,
@@ -168,7 +169,7 @@ The selector keeps its learned state for each `Origin`, and shares none between 
 | Field of `Policy` | Rule |
 | --- | --- |
 | `versions` | The versions that the request can use. `Versions::ALL` allows each one. `Versions::only(Version::Http3)` requires one. `Versions::ALL.without(Version::Http2)` forbids one |
-| `need` | The least key exchange that the request takes from a pooled connection, as in the [pool](pool.md#what-a-connection-must-have) |
+| `need` | The least key exchange that the request takes from a pooled connection, as in the [pool](pool.md#what-a-connection-must-have). With `KeyExchange::Hybrid`, no request goes as [early data](redirects.md#on-the-automatic-client) |
 
 The TLS configuration sets the trust roots, client identity, key exchange and [cipher suites](tls.md#choose-cipher-suites).
 Use one selector and one pool per configuration.

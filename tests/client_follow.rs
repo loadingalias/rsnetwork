@@ -274,6 +274,37 @@ fn a_downgrade_a_refused_destination_and_a_loop_each_refuse() {
 }
 
 #[test]
+fn a_425_answer_sends_only_an_early_request_again_one_time_and_not_as_early_data() {
+    let budget = budget();
+    let get = request(Method::GET, b"/", &[], Some(0));
+    let query = request(Method::POST, b"/query", &[], Some(5));
+    let answer = |follow: &mut Follow<'_>, operation: &mut Operation| {
+        follow.response(Status::new(425).unwrap(), [], operation, at(1))
+    };
+    for (request, body, replay, again) in [
+        (&get, Body::OneShot, Replay::Early, true),
+        (&query, Body::Retained, Replay::Early, true),
+        (&query, Body::OneShot, Replay::Early, false),
+        (&get, Body::Retained, Replay::Safe, false),
+        (&get, Body::Retained, Replay::Never, false),
+    ] {
+        let mut follow = Follow::new(Rules::default(), Scheme::HTTPS, request, (body, replay), &budget).unwrap();
+        let (mut work, first) = (operation(2), if again { Next::Again } else { Next::Done });
+        assert_eq!(answer(&mut follow, &mut work), Ok(first), "{body:?} {replay:?}");
+        assert_eq!(follow.replay(), if again { Replay::Safe } else { replay });
+        // The new attempt spends a work unit, and a second 425 is the result.
+        assert_eq!(work.remaining(), if again { 1 } else { 2 });
+        assert_eq!(answer(&mut follow, &mut work), Ok(Next::Done));
+    }
+    // With no work left, the answer is the result.
+    let marked = (Body::Retained, Replay::Early);
+    let mut follow = Follow::new(Rules::default(), Scheme::HTTPS, &get, marked, &budget).unwrap();
+    let mut spent = operation(1);
+    drop(spent.attempt(at(1)).unwrap());
+    assert_eq!(answer(&mut follow, &mut spent), Ok(Next::Done));
+}
+
+#[test]
 fn a_request_that_the_server_did_not_process_goes_again_with_no_mark_and_never_with_a_one_shot_body() {
     let budget = budget();
     let post = request(Method::POST, b"/orders", &[], Some(5));
@@ -288,6 +319,7 @@ fn a_request_that_the_server_did_not_process_goes_again_with_no_mark_and_never_w
         (UNPROCESSED, &empty, Body::OneShot, Replay::Never, true),
         (uncertain, &post, Body::Retained, Replay::Never, false),
         (uncertain, &post, Body::Retained, Replay::Safe, true),
+        (uncertain, &post, Body::Retained, Replay::Early, true),
         (uncertain, &post, Body::OneShot, Replay::Safe, false),
         (malformed, &post, Body::Retained, Replay::Safe, false),
     ];

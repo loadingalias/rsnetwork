@@ -262,9 +262,30 @@ pub(crate) fn chain_bytes(identity: Option<&VerifiedIdentity<'_>>) -> u64 {
 }
 
 /// The limits that a QUIC server gave to its client with a session. A client that sends early data
-/// uses them before it knows the new ones, so a server that accepts early data lowers none of them
-/// (RFC 9000, section 7.4.1).
-pub(crate) type Promised = [u64; 6];
+/// uses them before it knows the new ones, so a server that accepts early data keeps each of them.
+#[derive(Clone, Copy)]
+pub(crate) struct Promised {
+    /// The limits of the transport (RFC 9000, section 7.4.1).
+    pub(crate) transport: [u64; 6],
+    /// The capacity of the QPACK table, the largest field section, and the blocked streams of the
+    /// HTTP/3 SETTINGS (RFC 9114, section 7.2.4.2), or `None` for a connection with no HTTP/3.
+    pub(crate) http3: Option<[u64; 3]>,
+}
+
+impl Promised {
+    /// Whether a server with the limits `now` keeps this promise: no limit fell, and the capacity
+    /// of a QPACK table that the client can already use is the same (RFC 9204, section 3.2.3).
+    fn kept_by(&self, now: &Self) -> bool {
+        self.transport.iter().zip(&now.transport).all(|(then, now)| then <= now)
+            && match (&self.http3, &now.http3) {
+                (None, None) => true,
+                (Some(then), Some(now)) => {
+                    then.iter().zip(now).all(|(then, now)| then <= now) && (then[0] == 0 || then[0] == now[0])
+                }
+                _ => false,
+            }
+    }
+}
 
 /// The charge of the rustls memory of one connection: the state of its handshake, and after the
 /// hand-off the state of its kernel connection.
@@ -284,7 +305,7 @@ pub(crate) struct Held {
     /// The transport parameters of a QUIC peer, which rustls keeps until the connection ends.
     parameters: u64,
     /// The limits of a QUIC server that can accept early data. The store keeps them with each
-    /// session of the connection, and gives no session of higher ones.
+    /// session of the connection, and gives no session whose promise they break.
     pub(crate) promised: Option<Promised>,
 }
 
@@ -660,9 +681,9 @@ impl StoresServerSessions for ServerStore {
                 ..
             }) => {
                 // A full handshake follows: it refuses the early data of a client that remembers
-                // a higher limit.
-                if let (Some(then), Some(now)) = (session.promised, *promised)
-                    && then.iter().zip(now).any(|(&then, now)| then > now)
+                // limits that this server does not keep.
+                if let (Some(then), Some(now)) = (&session.promised, promised)
+                    && !then.kept_by(now)
                 {
                     return None;
                 }

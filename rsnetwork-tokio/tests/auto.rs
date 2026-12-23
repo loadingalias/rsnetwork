@@ -9,6 +9,8 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 
+#[path = "../../tests/binding/early.rs"]
+mod early;
 #[path = "auto/environment.rs"]
 mod environment;
 #[path = "auto/proxy.rs"]
@@ -364,6 +366,26 @@ fn a_warm_connection_serves_with_no_handshake_and_a_new_one_takes_http3_after_al
             let report = accepted(origin).await;
             assert_eq!((report.accepted, report.failed, report.aborted), (2, 0, 0));
         }
+    });
+}
+
+#[test]
+fn a_marked_request_goes_as_early_data_and_after_a_425_again() {
+    on_each_runtime(|| async {
+        let (tls, config) = early::configs();
+        let taken = early::Taken::default();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let h3 = Endpoint::http3_server(socket, early::listeners(config)(0).unwrap(), SETTINGS, pools()).unwrap();
+        let port = h3.local_addr().port();
+        let handler = {
+            let taken = taken.clone();
+            move |exchange| early::answer(exchange, taken.clone())
+        };
+        let mut server = serve_plain(support::listener().await.0);
+        server.serve_http3(h3, Duration::from_secs(60), handler);
+        let start = |config| core::future::ready(start(config, true));
+        early::a_marked_request_goes_as_early_data_and_after_a_425_again(start, tls, port, &taken).await;
+        server.close(Clock.deadline(PATIENCE)).await;
     });
 }
 

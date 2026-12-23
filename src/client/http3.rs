@@ -157,7 +157,7 @@ impl Http3 {
     /// whose clock is `clock`. A response body has at most `body_bytes`. Each part is charged to
     /// `budget`. Refuses as [`h3::Connection::new`] does.
     pub fn new(
-        transport: &quic::Connection,
+        transport: &mut quic::Connection,
         limits: h3::Limits,
         body_bytes: u64,
         clock: ClockDomain,
@@ -221,7 +221,7 @@ impl Http3 {
 
     /// Sends `request` on a new stream, with `deadline` for its exchange, at `now`, and gives the
     /// stream, as [`Http2::send`](super::Http2::send) does. Gives `None` while each stream is in
-    /// use, before the critical streams started, and while the server allows no new stream.
+    /// use, before the handshake completes, and while the server allows no new stream.
     pub fn send(
         &mut self,
         q: &mut quic::Connection,
@@ -229,7 +229,38 @@ impl Http3 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
-        let deadline = deadline.into();
+        self.send_on(h3::Connection::open, q, request, deadline.into(), now)
+    }
+
+    /// Sends `request` as [`send`](Self::send) does, also before the handshake completes. What
+    /// goes before then, also of the body, is early data (RFC 8470): it saves one round trip, and
+    /// **an attacker can replay it**. The server can then process the request two times, so send
+    /// only a request whose copy does no harm at any later time, for example a read.
+    ///
+    /// [`quic::Connection::open_early`] says which connection can send early data. Each other one
+    /// gives `None` until the handshake completes. When the server refuses the early data, QUIC
+    /// sends the request again after the handshake. After a `425 (Too Early)` answer, send the
+    /// request again with [`send`](Self::send).
+    pub fn send_early(
+        &mut self,
+        q: &mut quic::Connection,
+        request: &Request<'_>,
+        deadline: impl Into<ResponseDeadline>,
+        now: Instant,
+    ) -> Result<Option<Stream>, Error> {
+        self.h3.start_early();
+        self.send_on(h3::Connection::open_early, q, request, deadline.into(), now)
+    }
+
+    /// Sends `request` on the stream that `open` gives.
+    fn send_on(
+        &mut self,
+        open: fn(&mut h3::Connection, &mut quic::Connection) -> Result<Option<StreamId>, h3::Error>,
+        q: &mut quic::Connection,
+        request: &Request<'_>,
+        deadline: ResponseDeadline,
+        now: Instant,
+    ) -> Result<Option<Stream>, Error> {
         self.live(now)?;
         if deadline.lifetime().instant().domain() != self.clock {
             return Err(misuse("the deadline is not on the clock of the client"));
@@ -261,7 +292,7 @@ impl Http3 {
         if self.exchanges.len() == self.exchanges.capacity() && !self.evict(q)? {
             return Ok(None);
         }
-        let Some(id) = self.h3.open(q)? else {
+        let Some(id) = open(&mut self.h3, q)? else {
             return Ok(None);
         };
         let mut digits = [0; 20];

@@ -33,10 +33,10 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(quic: quic::Connection, limits: Option<h3::Limits>) -> Self {
+    fn new(mut quic: quic::Connection, limits: Option<h3::Limits>) -> Self {
         let budget = budget();
         Self {
-            http: limits.map(|limits| h3::Connection::new(&quic, limits, &budget).unwrap()),
+            http: limits.map(|limits| h3::Connection::new(&mut quic, limits, &budget).unwrap()),
             budget,
             quic,
             events: Vec::new(),
@@ -589,8 +589,8 @@ fn h3_checks_stream_credit_before_either_handshake_consumes_a_budget() {
         streams_uni_max: 2,
         ..quic::Limits::DEFAULT
     };
-    let connection = quic::Connection::client(&raw, "server.test", path, two, &budget(), now()).unwrap();
-    assert_matches!(h3::Connection::new(&connection,h3::Limits::default(),&small),Err(h3::Error::Host(e)) if e.kind()==Kind::Misuse);
+    let mut connection = quic::Connection::client(&raw, "server.test", path, two, &budget(), now()).unwrap();
+    assert_matches!(h3::Connection::new(&mut connection,h3::Limits::default(),&small),Err(h3::Error::Host(e)) if e.kind()==Kind::Misuse);
 }
 
 #[test]

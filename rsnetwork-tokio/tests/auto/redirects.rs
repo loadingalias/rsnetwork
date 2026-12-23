@@ -135,7 +135,7 @@ fn a_request_whose_stream_the_server_refused_goes_again_on_its_own() {
 #[test]
 fn a_post_after_the_server_closed_gives_uncertain_and_goes_again_only_with_the_mark() {
     on_each_runtime(|| async {
-        for (replay, attempts) in [(Replay::Never, 1), (Replay::Safe, 2)] {
+        for (replay, attempts, answer) in [(Replay::Never, 1, Err(Kind::Uncertain)), (Replay::Safe, 2, Ok(200))] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(AtomicUsize::new(0));
@@ -181,10 +181,7 @@ fn a_post_after_the_server_closed_gives_uncertain_and_goes_again_only_with_the_m
             sent.write(&Lease::from(&b"order"[..])).await.unwrap();
             sent.finish().await.unwrap();
             let head = sent.response().await.map(|head| head.status().code());
-            match replay {
-                Replay::Never => assert_eq!(head.map_err(|error| error.kind()), Err(Kind::Uncertain)),
-                Replay::Safe => assert_eq!(head, Ok(200)),
-            }
+            assert_eq!(head.map_err(|error| error.kind()), answer);
             drop(sent);
             assert_eq!(seen.load(Ordering::Relaxed), attempts, "{replay:?}");
             client.close(Clock.deadline(PATIENCE)).await.unwrap();

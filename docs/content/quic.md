@@ -248,8 +248,8 @@ if recv.is_early() && !can_run_twice(&request) {
 ```
 
 A server takes the early data of a session one time. It refuses early data when its `quic::Limits`
-are below the ones of the session, and the handshake is then full. Unreliable datagrams and HTTP/3
-requests are never early data.
+are below the ones of the session, and the handshake is then full. Unreliable datagrams are never
+early data. HTTP/3 has [its own calls](http3.md#send-a-request-as-early-data).
 
 ## Send and receive on streams
 

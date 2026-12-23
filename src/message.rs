@@ -250,6 +250,20 @@ impl RequestHead {
         }
     }
 
+    /// Whether a part of the head came as QUIC early data, so **the request can be a replay** by an
+    /// attacker (RFC 8470). Only an HTTP/3 server whose endpoint permits early data gives such a
+    /// request, and the mark stays after the handshake.
+    ///
+    /// Act at once on a request that is safe to process more than one time, for example a read.
+    /// For each other one, wait for the end of the handshake, or answer `425 (Too Early)`: the
+    /// client then sends the request again after its handshake.
+    pub fn is_early(&self) -> bool {
+        match &self.0 {
+            RequestForm::H1(_) => false,
+            RequestForm::Multiplexed(head, _) => head.early,
+        }
+    }
+
     /// The HTTP/1.1 head, with the facts that only HTTP/1.1 has, or `None` on HTTP/2 and HTTP/3.
     pub fn h1(&self) -> Option<h1::RequestHead<'_>> {
         match &self.0 {

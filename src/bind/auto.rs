@@ -26,10 +26,10 @@ use crate::body::{Collect, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::client::establish::{ConnectError, Dial, Operation, Step, Transport as Way};
-use crate::client::follow::{Follow, Next as Follows};
+use crate::client::follow::{Follow, Next as Follows, Replay};
 use crate::client::pool::{self, Id, KeyExchange, Pool};
 use crate::client::select::{self, Origin, Policy, Report, Selected, Selector, Service, Versions};
-use crate::client::{self, Informational, Request, proxy};
+use crate::client::{self, Informational, Request, ResponseDeadline, proxy};
 #[cfg(feature = "dns")]
 use crate::dns::{self, Resolution, wire::NameBuf};
 use crate::drive::{Error, Kind, misuse, storage};
@@ -126,8 +126,8 @@ pub trait Dialer: Clone {
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The TLS configuration sets the trust roots, client identity, key exchange and cipher suites.
-    /// List `h3` in its protocols for HTTP/3: QUIC offers them, and TCP offers `h2` and
-    /// `http/1.1` as the policy allows.
+    /// List only `h3` in its protocols for HTTP/3: QUIC offers them, and TCP offers `h2` and
+    /// `http/1.1` as the policy allows. With a second protocol, no request goes as early data.
     pub tls: ClientConfig,
     /// The limits of each HTTP/1.1 and HTTP/2 connection.
     pub limits: client::Limits,
@@ -442,13 +442,17 @@ fn exchange(negotiated: Option<tls::Negotiated<'_>>) -> KeyExchange {
 /// One attempt of a race: a TCP connect with its TLS handshake, or a QUIC handshake.
 enum Attempt<T, D: Dialer> {
     Tcp { future: Pin<Box<T>>, _charge: Permit },
-    Quic(Http3<D::Udp>),
+    Quic(Http3<D::Udp>, Early<D>),
 }
+
+/// The request of a race that went as early data on a QUIC attempt. It resets its stream when the
+/// attempt does not win.
+type Early<D> = Option<Http3Sent<<D as Dialer>::Udp>>;
 
 /// The connection that won a race. A TCP connection has the time of its connect.
 enum Won<D: Dialer> {
     Tcp(Version<D::Tcp>, Duration),
-    Quic(Http3<D::Udp>),
+    Quic(Http3<D::Udp>, Early<D>),
 }
 
 impl<D: Dialer> Client<D> {
@@ -506,6 +510,12 @@ impl<D: Dialer> Client<D> {
     /// The request follows the rules of `follow`: [`Sent::response`] follows each redirect, and
     /// a failure before the response head sends the request again when
     /// [`Follow::again`] allows it.
+    ///
+    /// With [`Replay::Early`], a request with no body that starts a QUIC attempt goes as early data
+    /// when a session of the origin permits it. When a TCP candidate wins the race, the request
+    /// goes again on it. A request with a body goes after the handshake, because the caller writes
+    /// its body then. A policy that needs [`KeyExchange::Hybrid`] sends no early data, because the
+    /// keys of early data come from the key exchange of an earlier connection.
     ///
     /// Refuses with [`Kind::Misuse`] for a scheme other than `http` and `https` and after the
     /// close, with [`Kind::Deadline`] at the deadline of `operation`, with [`Kind::Trust`] when a
@@ -565,8 +575,8 @@ impl<D: Dialer> Client<D> {
                 }
             })
             .await?;
-            let (id, mut conn, report) = match next {
-                Next::Take(id, conn, report) => (id, conn, report),
+            let ((id, mut conn, report), early) = match next {
+                Next::Take(id, conn, report) => ((id, conn, report), None),
                 Next::Race(racing) => {
                     let done = DropGuard::new(racing, |racing| {
                         self.with(|inner| {
@@ -599,7 +609,10 @@ impl<D: Dialer> Client<D> {
             }
             // A request that drops before its start gives its place back.
             let placed = DropGuard::new(id, |id| self.with(|inner| inner.give_back(id, None, D::Tcp::now())));
-            let leg = self.start(conn, &request, operation).await;
+            let leg = match early {
+                Some(sent) => Ok(Leg::Http3(sent)),
+                None => self.start(conn, &request, operation).await,
+            };
             let id = DropGuard::dismiss(placed);
             let leg = match leg {
                 Ok(leg) => leg,
@@ -765,6 +778,7 @@ impl<D: Dialer> Client<D> {
     }
 
     /// Makes a connection to the origin, and puts it in the pool with the exchange of the request.
+    /// Gives the request too when it went as early data on that connection.
     async fn race(
         &self,
         https: bool,
@@ -772,7 +786,7 @@ impl<D: Dialer> Client<D> {
         route: Option<&proxy::Proxy>,
         follow: &Follow<'_>,
         operation: &mut Operation,
-    ) -> Result<(Id, Conn<D>, Report), Error> {
+    ) -> Result<((Id, Conn<D>, Report), Early<D>), Error> {
         let proxy_id = route.map(proxy::Proxy::id);
         let endpoint = route.map_or(authority, proxy::Proxy::endpoint);
         let port = |authority: Authority<'_>| authority.port().unwrap_or(if https { 443 } else { 80 });
@@ -834,7 +848,7 @@ impl<D: Dialer> Client<D> {
         follow.admits(&destinations)?;
         // An HTTP/2 or HTTP/3 connection of another name of the same server can serve the request.
         if let Some(taken) = self.with(|inner| inner.pooled(https, authority, proxy_id, &addresses, D::Tcp::now())) {
-            return Ok(taken);
+            return Ok((taken, None));
         }
         let now = D::Tcp::now();
         let (plan, budget, config) = self.with(|inner| {
@@ -855,6 +869,9 @@ impl<D: Dialer> Client<D> {
         let name = proxy::server_name(authority)?;
         let name = name.as_ref();
         let deadline = operation.deadline();
+        let early =
+            (follow.replay() == Replay::Early && !follow.sends_body() && config.policy.need == KeyExchange::Classical)
+                .then(|| (follow.request(), ResponseDeadline::from(&*operation)));
         let mut race = plan.race(operation, now, &budget).map_err(plain)?;
         let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
         let tcp = |peer: SocketAddr| {
@@ -903,7 +920,8 @@ impl<D: Dialer> Client<D> {
                 .map_err(|_| Error::new(Kind::Unsupported, "the host has no route to the peer"))?;
             let connection =
                 quic::Connection::client(&config.tls, name, path, config.quic_limits, &budget, D::Tcp::now())?;
-            Http3::start(endpoint, connection, config.http3)
+            let (client, sent) = endpoint.start_http3(connection, config.http3, early)?;
+            Ok::<_, Error>(Attempt::Quic(client, sent))
         };
         let won = poll_fn(|cx| {
             loop {
@@ -922,13 +940,13 @@ impl<D: Dialer> Client<D> {
                                 place,
                             ))
                         }
-                        Way::Quic => Ok((Attempt::Quic(quic(candidate.address)?), place)),
+                        Way::Quic => Ok((quic(candidate.address)?, place)),
                     },
                     |(attempt, _)| match attempt {
                         Attempt::Tcp { future, .. } => (future.as_mut().poll(cx))
                             .map(|won| won.map(|(version, connect)| Won::<D>::Tcp(version, connect))),
-                        Attempt::Quic(client) => client.established(cx).map(|end| {
-                            end.map(|_| Won::<D>::Quic(client.clone()))
+                        Attempt::Quic(client, sent) => client.established(cx).map(|end| {
+                            end.map(|_| Won::<D>::Quic(client.clone(), sent.take()))
                                 .map_err(ConnectError::Operation)
                         }),
                     },
@@ -946,6 +964,7 @@ impl<D: Dialer> Client<D> {
         })
         .await;
         let won = won.map_err(plain)?;
+        let mut sent = None;
         let (conn, version, exchange, connect) = match won {
             Won::Tcp(Version::Http1(mut client), connect) => {
                 let exchange = exchange(client.negotiated());
@@ -955,7 +974,8 @@ impl<D: Dialer> Client<D> {
                 let exchange = client.negotiated(exchange);
                 (Conn::Http2(client), Protocol::Http2, exchange, Some(connect))
             }
-            Won::Quic(client) => {
+            Won::Quic(client, early) => {
+                sent = early;
                 let exchange = client.negotiated(exchange);
                 (Conn::Http3(client), Protocol::Http3, exchange, None)
             }
@@ -969,7 +989,7 @@ impl<D: Dialer> Client<D> {
                 inner.selector.measured(&origin, Way::Tcp, connect, (0, 0), now);
             }
             if let Some(late) = late
-                && let Attempt::Quic(client) = late.attempt.0
+                && let Attempt::Quic(client, _) = late.attempt.0
                 && inner.late.len() < inner.late.capacity()
             {
                 let peer = report
@@ -1004,7 +1024,7 @@ impl<D: Dialer> Client<D> {
                 .insert(&origin.key(version), peer, exchange, capacity, held, now)
                 .map_err(|(error, _)| error)?;
             inner.wake();
-            Ok((id, conn, report))
+            Ok(((id, conn, report), sent))
         })
     }
 
@@ -1189,9 +1209,10 @@ impl<D: Dialer> Sent<'_, D> {
         }
     }
 
-    /// Gives the final response head, after the redirects that the rules of the request follow.
-    /// Its `alt-svc` field teaches the client the HTTP/3 endpoint of the origin. After a 421
-    /// answer, the connection serves no other name.
+    /// Gives the final response head, after the redirects that the rules of the request follow, and
+    /// after the new attempt that follows a `425 (Too Early)`. Its `alt-svc` field teaches the
+    /// client the HTTP/3 endpoint of the origin. After a 421 answer, the connection serves no other
+    /// name.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
         loop {
             let read = each!(&mut self.leased.leg, client => client.response().await);
@@ -1225,7 +1246,7 @@ impl<D: Dialer> Sent<'_, D> {
                     self.body = None;
                     return Ok(head);
                 }
-                Follows::Redirect => {
+                Follows::Redirect | Follows::Again => {
                     let sent = self.resend().await;
                     self.recover(sent).await?;
                 }

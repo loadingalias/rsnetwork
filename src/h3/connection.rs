@@ -17,7 +17,7 @@ use crate::time::{Deadline, Instant};
 use crate::value::Method;
 
 use super::frame::{self, Integer, Kind as Frame, Part, Stream, StreamType};
-use super::send::{CONTROL, DECODER, ENCODER, Output, integer};
+use super::send::{CONTROL, CRITICAL_STREAMS, DECODER, ENCODER, Output, integer};
 
 /// Local limits for an HTTP/3 connection. QUIC owns stream and connection flow control.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +54,17 @@ impl Limits {
             sections: 100,
         },
     };
+
+    /// Each setting that this end sends, with its identifier: the capacity of the QPACK table, the
+    /// largest decoded field section, and the blocked streams.
+    pub(super) fn settings(&self) -> [(u64, u64); 3] {
+        let decoder = &self.decoder;
+        [
+            (1, decoder.table_bytes as u64),
+            (6, decoder.list_bytes as u64),
+            (7, decoder.blocked_streams as u64),
+        ]
+    }
 }
 
 impl Default for Limits {
@@ -321,6 +332,8 @@ pub(super) struct Request {
     pub(super) recv: Phase,
     pub(super) queued: bool,
     pub(super) settled: bool,
+    /// A part of the head of a request came as early data.
+    early: bool,
     decoder: frame::Decoder,
     section_len: usize,
     join: Option<Scratch>,
@@ -345,6 +358,7 @@ impl Request {
             recv: Phase::Head,
             queued: false,
             settled: false,
+            early: false,
             decoder: frame::Decoder::new(if side == Side::Client {
                 Stream::Response
             } else {
@@ -405,6 +419,8 @@ struct Input {
     bytes: Lease,
     at: usize,
     fin: bool,
+    /// The bytes came as early data.
+    early: bool,
 }
 
 /// The HTTP state of one QUIC connection. The host owns QUIC and its datagram path.
@@ -448,6 +464,8 @@ pub struct Connection {
     /// first drive that found no open request, while the encoder holds lines.
     rest: Option<Deadline>,
     pub(super) failed: Option<Error>,
+    /// A client has a request for early data: the critical streams start with the early data.
+    pub(super) early: bool,
     /// The code that closes the connection at its next turn: a call with no QUIC connection left
     /// the QPACK encoder out of step with the streams.
     pub(super) closing: Option<Code>,
@@ -468,7 +486,15 @@ impl fmt::Debug for Connection {
 }
 impl Connection {
     /// Makes the HTTP state for this transport. Offer the ALPN name `h3` in its TLS configuration.
-    pub fn new(transport: &quic::Connection, mut limits: Limits, budget: &Budget) -> Result<Self, Error> {
+    ///
+    /// Make the state of a server that permits early data before the first datagram of its
+    /// connection. The connection then keeps the SETTINGS of `limits` beside each session. A
+    /// later connection with a lower limit makes a full handshake, which refuses the early data
+    /// (RFC 9114, section 7.2.4.2).
+    ///
+    /// Refuses with [`Kind::Misuse`] after that datagram, and when `limits` cannot work, and with
+    /// [`Kind::Overload`] when `budget` cannot pay.
+    pub fn new(transport: &mut quic::Connection, mut limits: Limits, budget: &Budget) -> Result<Self, Error> {
         super::check_transport(transport.local_limits())?;
         if limits.requests == 0
             || limits.control_bytes < 64
@@ -503,6 +529,7 @@ impl Connection {
             Side::Client => 0,
         };
         let (retained, retained_charge) = storage(retained_max, budget).ok_or(ROOM)?;
+        transport.promise_http3(limits.settings().map(|(_, value)| value))?;
         Ok(Self {
             side,
             limits,
@@ -542,6 +569,7 @@ impl Connection {
                 .unwrap_or(usize::MAX)
                 .max(1),
             failed: None,
+            early: false,
             closing: None,
             trace: transport.trace().cloned(),
             clock: None,
@@ -665,7 +693,9 @@ impl Connection {
             return Err(code.into());
         }
         if !self.out.started() {
-            if q.negotiated().is_none() {
+            // QUIC gives no event before the parameters of the peer, so no input waits here.
+            let early = self.early && q.streams_left(Direction::Unidirectional) >= CRITICAL_STREAMS;
+            if q.peer_parameters().is_none() && !early {
                 return Ok(Step::Wait);
             }
             self.start(q)?;
@@ -713,7 +743,13 @@ impl Connection {
                     let Some(bytes) = r.suffix.take().map_or_else(|| Some(empty()), Scratch::lease) else {
                         return Ok(self.refuse(q, i, Code::ExcessiveLoad)?.map_or(Step::Again, Step::Event));
                     };
-                    self.input = Some(Input { id, bytes, at: 0, fin });
+                    self.input = Some(Input {
+                        id,
+                        bytes,
+                        at: 0,
+                        fin,
+                        early: false,
+                    });
                 }
             }
             return Ok(next.map_or(Step::Again, Step::Event));
@@ -728,12 +764,18 @@ impl Connection {
         };
         self.out.wake();
         let event = match event {
-            quic::Event::Stream { stream, data, end, .. } => {
+            quic::Event::Stream {
+                stream,
+                data,
+                end,
+                early,
+            } => {
                 self.input = Some(Input {
                     id: stream,
                     bytes: data,
                     at: 0,
                     fin: end,
+                    early,
                 });
                 None
             }
@@ -826,6 +868,7 @@ impl Connection {
             self.discard_input(q, r)?;
             return Ok(None);
         }
+        self.requests[i].early |= r.early;
         if self.requests[i].blocked.is_some() {
             let data = &r.bytes.bytes()[r.at..];
             let n = data.len().min(self.byte_turn);
@@ -1004,7 +1047,8 @@ impl Connection {
             }
             self.predicted[0] = head.len();
             if self.side == Side::Server {
-                let head = head.request()?;
+                let mut head = head.request()?;
+                head.early = r.early;
                 r.method = MethodKind::of(head.method().as_bytes());
                 r.recv = Phase::Body(head.length());
                 Ok(Some(Event::Request(id, RequestHead::multiplexed(head, Version::Http3))))

@@ -67,6 +67,7 @@ Each DATA event keeps its QUIC flow-control credit until the consumer releases i
 An HTTP/1 request keeps its target form. When the URI normalizes the spelling, the request stores an `OriginalTarget` extension.
 For example, its `target()` returns the exact bytes of `HTTP://Example.test`. Reverse conversion restores those bytes while the presented URI has the same spelling.
 Changing the URI makes the replacement authoritative. Removing the extension discards the original spelling.
+A request that came as QUIC early data has an `EarlyData` extension. Answer `425` when a replay of it can do harm. [Early data](http3.md#send-a-request-as-early-data)
 HTTP/2 and HTTP/3 expose the scheme, authority, and path in the ecosystem URI. Reverse conversion uses the path and query, or the CONNECT authority.
 Select a native connection that serves the URI's authority and scheme. [URI components](https://docs.rs/http/1.5.0/http/uri/struct.Uri.html)
 

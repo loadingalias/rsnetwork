@@ -160,9 +160,10 @@ pub struct Http3 {
 impl Http3 {
     /// Makes the server of `transport`, a QUIC server connection with the ALPN name `h3`, for a
     /// host whose clock is `clock`. A request body has at most `body_bytes`. Each part is charged
-    /// to `budget`. Refuses as [`h3::Connection::new`] does.
+    /// to `budget`. Make it before the first datagram of the connection when the endpoint permits
+    /// early data. Refuses as [`h3::Connection::new`] does.
     pub fn new(
-        transport: &quic::Connection,
+        transport: &mut quic::Connection,
         limits: h3::Limits,
         body_bytes: u64,
         clock: ClockDomain,

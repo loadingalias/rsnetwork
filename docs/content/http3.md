@@ -228,13 +228,53 @@ stream of the request resets, with `H3_REQUEST_CANCELLED`. A request that drops 
 resets its stream in the same way, and the connection goes on. `close` sends GOAWAY, waits for the
 streams to drain, and closes QUIC with `H3_NO_ERROR`.
 
+## Send a request as early data
+
+A client that resumes a session can send a request with its ClientHello (0-RTT). The answer comes
+one round trip earlier. **An attacker can replay that request at any later time** (RFC 8470), so
+send only a request whose copy does no harm, for example a read.
+
+Configure both ends as for [early data on QUIC](quic.md#send-early-data). Then:
+
+1. On the client, call `connect_http3_early` and `send_early` in place of `connect_http3` and
+   `send`. With no session, or when the server refuses the early data, the request goes after the
+   handshake. A request of `send` is never early data.
+
+```rust
+let client = endpoint.connect_http3_early(core, settings)?;
+let mut sent = client.send_early(&request, deadline).await?;
+```
+
+2. On the server, ask `is_early` before an action that must not run two times, and wait for the
+   handshake. After `established`, the request is not a replay:
+
+```rust
+if exchange.head().is_early() && !can_run_twice(exchange.head()) {
+    exchange.established().await?;
+}
+```
+
+A server can also answer `425 (Too Early)`. The client then sends the request again with `send`.
+A [handler with `http` types](http-conversions.md) gets the mark as the `rsnetwork::http::EarlyData`
+extension of the request. The [automatic client](redirects.md#send-a-request-again) does each step
+of the client for a request with `Replay::Early`.
+
+Until the handshake completes:
+
+- `negotiated` gives `None`, and `export` refuses. Wait before you check a client certificate.
+- The address of the client is not proved. Do not use it to permit a request.
+- A gateway that forwards the request adds `Early-Data: 1` (RFC 8470, section 5.1).
+
+A server refuses the early data of a session whose `h3::Limits` were higher than its limits now.
+
 ## Serve and send from your own event loop
 
 `server::Http3` and `client::Http3` are the server and the client with no I/O, for a
 [caller-driven host](caller-driven.md). They have the calls of `server::Http` and
 `client::Http2`, and each call also takes the `quic::Connection`, because the QUIC listener of a
-server owns its connections. Make each one with `new(&quic, limits, body_bytes, clock, &budget)`,
-where `limits` is an `h3::Limits`. Then, in each turn of your loop:
+server owns its connections. Make each one with `new(&mut quic, limits, body_bytes, clock,
+&budget)` before the first datagram of its connection. `limits` is an `h3::Limits`. Then, in each
+turn of your loop:
 
 1. Give each event of `quic.receive` and `quic.drive` to `event(&mut quic, event, now)`, in the
    order of QUIC. You can give each event at once, or collect the events of a datagram first.
@@ -271,18 +311,18 @@ message order, the control streams, and both QPACK tables.
 
 1. Offer the ALPN name `h3` in the client and server TLS configurations.
 2. Set `quic::Limits` before creating the QUIC connection. Allow at least three unidirectional streams and positive stream, connection, and send byte limits.
-3. Create the engine with `h3::Connection::new(&quic, limits, &budget)`. Use this QUIC connection for every operation on the engine.
+3. Create the engine with `h3::Connection::new(&mut quic, limits, &budget)` before the first datagram of the connection. Use this QUIC connection for every operation on the engine.
 4. Call `drive(&mut quic, &mut input, now)` with each event from QUIC, in the order of QUIC. Drive with `None` after transport progress or an application write. A credit grant can arrive without a QUIC event.
 5. On `Step::Again`, drive again. On `Step::Event`, handle the event and resume. On `Step::Wait`, resume at the next transport or application event.
 6. Continue to service QUIC transmission and its deadlines. On `Event::Closed`, finish pending exchanges with the transport outcome.
 7. When `deadline()` gives a time, drive with `None` at that time, also if nothing arrives. It is the rest of the QPACK encoder: while the peer gives no table capacity, the encoder keeps the bytes of its literal lines, and the engine frees them when no request was open for `hpack::REST_DELAY`, 1 second. A request that opens ends the delay. The next request keeps lines again, and its bytes are the same. See [QPACK](qpack.md#limits).
 
-After negotiation, each endpoint opens a control stream and two QPACK streams. SETTINGS is the first control frame.
+After negotiation, or with its early data, each endpoint opens a control stream and two QPACK streams. SETTINGS is the first control frame.
 Reserve these streams for the engine. It can receive a request before the peer’s SETTINGS arrives. [RFC 9114, section 6](https://www.rfc-editor.org/rfc/rfc9114.html#section-6)
 
 ## Send and receive a message
 
-A client calls `open` for a request stream. A server receives its identifier in `Event::Request`.
+A client calls `open` for a request stream, or `open_early` for a [request in early data](#send-a-request-as-early-data). A server receives its identifier in `Event::Request`.
 The optional `http` feature connects this event to an ecosystem handler. [Mount an HTTP-typed handler](http-conversions.md#mount-the-handler)
 Pass the pseudo-header fields first in `headers`. For example, an HTTPS GET uses `:method`, `:scheme`, `:authority`, and `:path`.
 Use `data` to admit a body region. Set the last frame’s `end` flag, or call `finish` after the last frame advances.

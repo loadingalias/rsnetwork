@@ -6,10 +6,13 @@
 //! clients:
 //!
 //! 1. At the response head, [`response`](Follow::response) gives [`Next::Redirect`] for a redirect
-//!    that the rules follow. Leave the body of the response unread, and send the new request.
-//!    Else the response is the result.
+//!    that the rules follow, and [`Next::Again`] when the server refused early data. Leave the
+//!    body of the response unread, and send the request. Else the response is the result.
 //! 2. When an attempt fails before its response head, [`again`](Follow::again) gives `Ok` when
 //!    the request can go again on another connection, or the error to give the caller.
+//!
+//! The request can go as early data only while [`replay`](Follow::replay) gives
+//! [`Replay::Early`].
 //!
 //! ```
 //! use core::num::{NonZeroU64, NonZeroUsize};
@@ -143,6 +146,11 @@ pub enum Replay {
     /// The caller marks the request safe to process two times: it goes again after a failure
     /// that leaves its processing unknown.
     Safe,
+    /// As `Safe`, and the caller lets the request go as early data (RFC 8470), which **an attacker
+    /// can replay** at any later time. Mark so only a request whose late copy does no harm, for
+    /// example a read. A PUT of the same value is `Safe`, but its late copy overwrites a newer
+    /// value.
+    Early,
 }
 
 /// What the host does after a response head.
@@ -153,6 +161,10 @@ pub enum Next {
     /// Leave the body of the response unread, and send [`Follow::request`] on a connection to
     /// its origin. Send the body again when [`Follow::sends_body`] says so.
     Redirect,
+    /// The server refused to process early data: leave the body of the response unread, and send
+    /// the same request again after the handshake, also on the same connection. Send the body
+    /// again when [`Follow::sends_body`] says so.
+    Again,
 }
 
 /// One request across its redirects and its attempts. See the [module](self).
@@ -294,6 +306,17 @@ impl<'a> Follow<'a> {
         self.length != Some(0)
     }
 
+    /// Whether the request can go again: it has no body, or the caller keeps the body.
+    fn resends(&self) -> bool {
+        self.retains() || !self.sends_body()
+    }
+
+    /// The replay mark of the request now. Send the request as early data only with
+    /// [`Replay::Early`]. After [`Next::Again`], the mark is [`Replay::Safe`].
+    pub fn replay(&self) -> Replay {
+        self.replay
+    }
+
     /// Checks the destination of the request now against the egress policy, with `addresses`, the
     /// addresses of its authority. Call it before each connection. Refuses with [`Kind::Trust`].
     pub fn admits(&self, addresses: &[SocketAddr]) -> Result<(), Error> {
@@ -306,6 +329,11 @@ impl<'a> Follow<'a> {
     /// Reads the response head of the request now, its `status` and its `fields`, and gives
     /// [`Next::Redirect`] for a redirect that the rules follow. Then [`request`](Self::request)
     /// is the new request. Give `head.status()` and `head.fields()` of a client.
+    ///
+    /// Gives [`Next::Again`] for a `425 (Too Early)` response to a request with
+    /// [`Replay::Early`] whose body can go again. It spends a work unit of `operation`, and the
+    /// request never goes as early data again (RFC 8470, section 5.2). So a second `425`, or one
+    /// with no work left, is the result.
     ///
     /// A 301, 302, 303, 307, or 308 response with a `location` field is a redirect, as the Fetch
     /// standard says. 301 and 302 change POST to GET, 303 changes each method but GET and HEAD to
@@ -333,12 +361,16 @@ impl<'a> Follow<'a> {
             301 | 302 => self.method == Method::POST,
             303 => self.method != Method::GET && self.method != Method::HEAD,
             307 | 308 => false,
+            425 if self.replay == Replay::Early && self.resends() && operation.attempt(now).is_ok() => {
+                self.replay = Replay::Safe;
+                return Ok(Next::Again);
+            }
             _ => return Ok(Next::Done),
         };
         let location = fields
             .into_iter()
             .find(|field| field.name().eq_ignore_ascii_case(b"location"));
-        let resends = get || self.body == Body::Retained || !self.sends_body();
+        let resends = get || self.resends();
         let Some(location) = location.filter(|_| resends && self.rules.redirects_max > 0) else {
             return Ok(Next::Done);
         };
@@ -433,14 +465,13 @@ impl<'a> Follow<'a> {
     ///   [`UNPROCESSED_AFTER_GOAWAY`]) goes again with no mark (RFC 9113, section 8.7, and RFC
     ///   9114, section 4.1.1).
     /// - A request whose processing is not known ([`Kind::Uncertain`]) goes again only with
-    ///   [`Replay::Safe`].
+    ///   [`Replay::Safe`] or [`Replay::Early`].
     /// - A request with a [`Body::OneShot`] body never goes again, and each other failure goes to
     ///   the caller.
     pub fn again(&self, error: Error, operation: &mut Operation, now: Instant) -> Result<(), Error> {
         let unprocessed = error == UNPROCESSED || error == UNPROCESSED_AFTER_GOAWAY;
-        let replay = error.kind() == Kind::Uncertain && self.replay == Replay::Safe;
-        let body = self.body == Body::Retained || !self.sends_body();
-        if (unprocessed || replay) && body && operation.attempt(now).is_ok() {
+        let replay = error.kind() == Kind::Uncertain && self.replay != Replay::Never;
+        if (unprocessed || replay) && self.resends() && operation.attempt(now).is_ok() {
             return Ok(());
         }
         Err(error)

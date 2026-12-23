@@ -9,8 +9,9 @@
 //!
 //! An endpoint that [`Endpoint::http3_server`] makes carries HTTP/3 on each connection:
 //! [`Endpoint::accept_http3`] gives each one as an [`Http3`] server, and
-//! [`Endpoint::connect_http3`] starts an [`Http3Client`]. [`Server::serve_http3`] serves the
-//! requests of each connection with the handler of a server.
+//! [`Endpoint::connect_http3`] starts an [`Http3Client`]. [`Endpoint::connect_http3_early`] gives
+//! one that can send early data. [`Server::serve_http3`] serves the requests of each connection
+//! with the handler of a server.
 //!
 //! [`Server::serve_http3`]: crate::server::Server::serve_http3
 //!
@@ -160,8 +161,7 @@ impl Endpoint {
         self.inner.accept().await.map(Connection)
     }
 
-    /// Waits for the next HTTP/3 connection whose handshake completed, as
-    /// [`bind::Endpoint::accept_http3`] does.
+    /// Waits for the next HTTP/3 connection, as [`bind::Endpoint::accept_http3`] does.
     pub async fn accept_http3(&self) -> Result<Http3, Error> {
         self.inner.accept_http3().await
     }
@@ -170,6 +170,12 @@ impl Endpoint {
     /// HTTP/3 limits of `settings`, as [`bind::Endpoint::connect_http3`] does.
     pub async fn connect_http3(&self, connection: quic::Connection, settings: Settings) -> Result<Http3Client, Error> {
         self.inner.connect_http3(connection, settings).await
+    }
+
+    /// Starts `connection`, as [`connect_http3`](Self::connect_http3) does, and gives its client at
+    /// once, so it can send early data, as [`bind::Endpoint::connect_http3_early`] says.
+    pub fn connect_http3_early(&self, connection: quic::Connection, settings: Settings) -> Result<Http3Client, Error> {
+        self.inner.connect_http3_early(connection, settings)
     }
 
     /// Adds `socket`, a bound UDP socket, to a server endpoint, as [`bind::Endpoint::add_socket`]

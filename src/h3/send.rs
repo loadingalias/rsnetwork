@@ -22,6 +22,8 @@ use crate::varint;
 pub(super) const CONTROL: usize = 0;
 pub(super) const ENCODER: usize = 1;
 pub(super) const DECODER: usize = 2;
+/// The unidirectional streams that each end opens first (RFC 9114, section 6.2).
+pub(super) const CRITICAL_STREAMS: u64 = 3;
 const PREFIX_ROOM: usize = HEADER + 22;
 /// The room of the header of a frame: its type and its length, two variable-length integers.
 const HEADER: usize = 16;
@@ -151,17 +153,17 @@ impl Output {
 
 impl Connection {
     pub(super) fn start(&mut self, q: &mut quic::Connection) -> Result<(), Error> {
-        if q.negotiated().and_then(|n| n.protocol) != Some(b"h3") {
+        if q.protocol() != Some(b"h3") {
             return Err(misuse("HTTP/3 requires the negotiated ALPN name h3"));
         }
-        if q.peer_parameters().is_none_or(|p| p.streams_uni_initial < 3) {
+        if q.streams_left(Direction::Unidirectional) < CRITICAL_STREAMS {
             return Err(Code::StreamCreation.into());
         }
         let limit = usize::try_from(q.local_limits().send_bytes_max).unwrap_or(usize::MAX);
         self.out.app_max = limit;
         self.out.storage_reserve = (limit / 4).max(usize::from(limit >= 2)).min(self.limits.control_bytes);
         for (k, prefix) in [(CONTROL, 0), (ENCODER, 2), (DECODER, 3)] {
-            let stream = q.open(Direction::Unidirectional)?.ok_or(Code::StreamCreation)?;
+            let stream = q.open_early(Direction::Unidirectional)?.ok_or(Code::StreamCreation)?;
             q.set_priority(
                 stream,
                 quic::Priority {
@@ -174,12 +176,11 @@ impl Connection {
             self.log(|trace, now| trace.h3_stream(now, Initiator::Local, stream.get(), u64::from(prefix)));
         }
         self.out.encoder_pending = 1; // The encoder stream starts with its type.
-        let d = self.limits.decoder;
         let mut payload = [0; 48];
         let mut len = 0;
-        for (id, v) in [(1, d.table_bytes), (6, d.list_bytes), (7, d.blocked_streams)] {
+        for (id, value) in self.limits.settings() {
             len += integer(&mut payload[len..], id);
-            len += integer(&mut payload[len..], v as u64);
+            len += integer(&mut payload[len..], value);
         }
         let settings = &payload[..len];
         self.log(|trace, now| trace.h3_parameters(now, Initiator::Local, settings));
@@ -255,8 +256,38 @@ impl Connection {
         )
     }
 
-    /// Opens a client request after the critical streams start. A limit or GOAWAY gives `None`.
+    /// Opens a client request after the handshake and the start of the critical streams. A limit
+    /// or GOAWAY gives `None`. No byte of the request is early data.
     pub fn open(&mut self, q: &mut quic::Connection) -> Result<Option<StreamId>, Error> {
+        if self.side == Side::Client && q.peer_parameters().is_none() {
+            return self.live().map(|()| None);
+        }
+        self.open_request(q)
+    }
+
+    /// Opens a client request as [`open`](Self::open) does, also before the handshake completes.
+    /// The frames that go before then are early data (RFC 8470). They save one round trip, and
+    /// **an attacker can replay them**: the server can then process the request more than one
+    /// time, at any later time. Send only a request that the server can take again with no harm.
+    ///
+    /// The rules of [`quic::Connection::open_early`] say which connection can send early data. The
+    /// next drive after this call starts its critical streams, so the first call gives `None`:
+    /// drive, and call again. With no early data, the call gives `None` until the handshake
+    /// completes.
+    ///
+    /// The request uses no setting of an earlier connection, so it is valid also when the server
+    /// refuses the early data. QUIC then sends it again after the handshake.
+    pub fn open_early(&mut self, q: &mut quic::Connection) -> Result<Option<StreamId>, Error> {
+        self.start_early();
+        self.open_request(q)
+    }
+
+    /// Lets the next drive start the critical streams with the early data of a client.
+    pub(crate) fn start_early(&mut self) {
+        self.early = true;
+    }
+
+    fn open_request(&mut self, q: &mut quic::Connection) -> Result<Option<StreamId>, Error> {
         self.live()?;
         if self.side != Side::Client {
             return Err(misuse("only an HTTP/3 client opens requests"));
@@ -268,7 +299,7 @@ impl Connection {
         {
             return Ok(None);
         }
-        if let Some(id) = q.open(Direction::Bidirectional)? {
+        if let Some(id) = q.open_early(Direction::Bidirectional)? {
             if let Err(error) = q.set_priority(id, REQUEST_PRIORITY) {
                 q.abort_stream(id, Code::RequestCancelled as u64)?;
                 q.close_stream(id)?;

@@ -913,8 +913,8 @@ impl<S: Socket> State<S> {
 
     /// One step of the connection of `key`: `call` on its core connection, and its event. Gives
     /// whether an event came, and the turn, or `None` when the core connection left. The step that
-    /// completes the handshake, or that accepts the early data, gives the connection to the calls
-    /// that wait for it.
+    /// gives the limits of the peer, at its early data or at the end of the handshake, gives the
+    /// connection to the calls that wait for it.
     fn step(
         &mut self,
         key: Key,
@@ -929,17 +929,11 @@ impl<S: Socket> State<S> {
             if let Some(event) = event {
                 conn.event(event, connection, now, wakes);
             }
-            let complete = conn.established.is_none() && connection.negotiated().is_some();
-            if complete {
+            if conn.established.is_none() && connection.negotiated().is_some() {
                 conn.established = Some(now);
                 conn.watchers.wake(wakes);
             }
-            // The requests of an HTTP/3 connection have no mark of early data, so it waits for the
-            // handshake.
-            let ready = match conn.http {
-                Some(_) => complete,
-                None => !known && connection.peer_parameters().is_some(),
-            };
+            let ready = !known && connection.peer_parameters().is_some();
             conn.peer_close = conn.peer_close.or_else(|| connection.peer_close());
             conn.local = connection.path().local;
             if matches!(turn.progress, Progress::Terminal(_)) {
@@ -1687,7 +1681,9 @@ impl<S: Socket> Endpoint<S> {
     /// [`Kind::Cancelled`] after the close of the endpoint. Drop the future to give up the
     /// connection: it closes.
     pub async fn connect(&self, connection: quic::Connection) -> Result<Connection<S>, Error> {
-        self.connect_with(connection, None).await
+        let connection = self.connect_early(connection)?;
+        connection.established().await?;
+        Ok(connection)
     }
 
     /// Starts `connection`, as [`connect`](Self::connect) does, and gives it at once, so it can
@@ -1697,24 +1693,9 @@ impl<S: Socket> Endpoint<S> {
         self.open(connection, None)
     }
 
-    /// Starts `connection`, as [`connect`](Self::connect) does, with the HTTP/3 layer of `http`.
-    async fn connect_with(
-        &self,
-        connection: quic::Connection,
-        http: Option<http3::Settings>,
-    ) -> Result<Connection<S>, Error> {
-        let connection = self.open(connection, http)?;
-        poll_fn(|cx| connection.poll_established(cx)).await?;
-        Ok(connection)
-    }
-
-    /// Starts `connection` with the HTTP/3 layer of `http`, and gives its handle at once: the
-    /// driver runs its handshake.
-    pub(crate) fn open(
-        &self,
-        connection: quic::Connection,
-        http: Option<http3::Settings>,
-    ) -> Result<Connection<S>, Error> {
+    /// Starts `connection` with its HTTP/3 layer `http`, and gives its handle at once: the driver
+    /// runs its handshake.
+    fn open(&self, connection: quic::Connection, http: Option<Box<http3::Layer>>) -> Result<Connection<S>, Error> {
         let key = locked::<S, _>(&self.shared, |state, wakes| {
             if !matches!(state.end, End::Client(_)) {
                 return Err(NOT_CLIENT);
@@ -1730,9 +1711,7 @@ impl<S: Socket> Endpoint<S> {
                 return Err(CID_BYTES);
             }
             let mut conn = Conn::new(&connection)?;
-            if let Some(settings) = http {
-                conn.http = Some(http3::Layer::client(&connection, settings, S::now().domain())?);
-            }
+            conn.http = http;
             conn.holders = 1;
             // The box of the connection, and its slot.
             let bytes = size_of::<quic::Connection>() + size_of::<Slot>();

@@ -255,13 +255,15 @@ pub(crate) fn configs(seed: Option<u64>) -> (ClientConfig, ServerConfig) {
 }
 
 pub(crate) fn configs_for(seed: Option<u64>, protocol: &[u8]) -> (ClientConfig, ServerConfig) {
-    configs_with(seed, protocol, Default::default())
+    configs_with(seed, protocol, Resumption::Off, Default::default())
 }
 
-/// The configurations of [`configs_for`], with the diagnostic sinks of the client and the server.
+/// The configurations of [`configs_for`], with `resumption` and with the diagnostic sinks of the
+/// client and the server.
 pub(crate) fn configs_with(
     seed: Option<u64>,
     protocol: &[u8],
+    resumption: Resumption,
     [client, server]: [Sinks; 2],
 ) -> (ClientConfig, ServerConfig) {
     let entropy = |label: &[u8; 8]| seed.map_or(Entropy::System, |seed| Entropy::Seeded(root(seed).child(label, 0)));
@@ -270,7 +272,7 @@ pub(crate) fn configs_with(
         trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
         identity: None,
         protocols: &[protocol],
-        resumption: Resumption::Off,
+        resumption,
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: entropy(b"client\0\0"),
@@ -285,7 +287,7 @@ pub(crate) fn configs_with(
         },
         client_roots: None,
         protocols: &[protocol],
-        resumption: Resumption::Off,
+        resumption,
         budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: entropy(b"server\0\0"),
@@ -543,7 +545,7 @@ impl Pair {
     }
 
     pub(crate) fn build(setup: Setup, path_bytes: usize, protocol: &[u8]) -> Self {
-        let (client_config, server_config) = configs_with(setup.seed, protocol, setup.sinks.clone());
+        let (client_config, server_config) = configs_with(setup.seed, protocol, Resumption::Off, setup.sinks.clone());
         let route = Path {
             local: client_address(4301),
             peer: SERVER_ADDRESS,
