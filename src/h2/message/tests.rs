@@ -37,12 +37,12 @@ fn block(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
 }
 
 /// Decodes `lines` into the head of a `section`, and ends the head with `end`.
-fn checked<T>(lines: &[(&[u8], &[u8])], section: Section, end: impl FnOnce(Head) -> T) -> T {
+fn checked<T>(lines: &[(&[u8], &[u8])], section: Section, end: impl FnOnce(&mut Head) -> T) -> T {
     let budget = budget();
     let mut decoder = Decoder::new(LIMITS, &budget).unwrap();
     let mut head = Head::new(section, 0, LIMITS.list_bytes, &budget).unwrap();
     decoder.decode(&block(lines), &mut head).unwrap();
-    end(head)
+    end(&mut head)
 }
 
 /// The request pseudo-header fields of RFC 9113, section 8.3.1, and then `fields`.

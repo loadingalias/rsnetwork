@@ -991,7 +991,7 @@ impl Connection {
             q.set_priority(id, send_priority(head.priority()))?;
         }
         let result: Result<Option<Event>, Refusal> = (|| {
-            let head = head?;
+            let head = head.as_mut().map_err(|refusal| *refusal)?;
             if kind == Section::Trailers {
                 r.recv.finish().map_err(|_| Refusal::Malformed)?;
                 self.predicted[1] = head.len();

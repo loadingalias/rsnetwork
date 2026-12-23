@@ -3,6 +3,7 @@
 //! Tower service.
 
 use core::fmt;
+#[cfg(feature = "http")]
 use core::future::poll_fn;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
@@ -71,16 +72,16 @@ struct Place<F> {
     _charge: Permit,
 }
 
-/// What the first poll of a handler gave.
-pub enum Polled<F: Future> {
+/// What the first poll of a handler gave. `E` is its exchange.
+pub enum Polled<F: Future, E> {
     /// The handler completed with this output.
     Done(F::Output),
     /// The handler panicked. It dropped, as the task of a handler that panics drops it.
     Panicked,
     /// The handler waits: give it a task.
     Waiting(Waiting<F>),
-    /// The budget or the allocator refused the place. The handler did not run.
-    Refused(F),
+    /// The budget or the allocator refused the place. No handler took the exchange.
+    Refused(E),
 }
 
 /// A handler that waits after its first poll, in its pinned place.
@@ -101,7 +102,7 @@ impl<F> fmt::Debug for Waiting<F> {
     }
 }
 
-impl<F: Future> fmt::Debug for Polled<F> {
+impl<F: Future, E> fmt::Debug for Polled<F, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Done(_) => "Done",
@@ -128,41 +129,38 @@ impl<F: Future> First<F> {
         }
     }
 
-    /// Polls `handler` one time in the task of the caller, and gives what the poll gave. After
-    /// each 32 polls, it lets the other tasks of the thread run first. A handler that panics is
-    /// contained here, as a task contains it.
-    pub async fn poll(&mut self, handler: F) -> Polled<F> {
+    /// Lets the other tasks of the thread run after each 32 first polls: then it gives
+    /// [`Poll::Pending`] one time, and wakes the task of `cx`. Call it before each request.
+    pub fn pace(&mut self, cx: &Context<'_>) -> Poll<()> {
+        if self.polls < FIRST_POLLS_MAX {
+            return Poll::Ready(());
+        }
+        self.polls = 0;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    /// Starts `handler` with `exchange` and polls it one time, in the task of the caller, and gives
+    /// what the poll gave. A handler that panics is contained here, as a task contains it.
+    pub fn poll<E>(&mut self, cx: &mut Context<'_>, handler: &mut impl FnMut(E) -> F, exchange: E) -> Polled<F, E> {
         let place = self.place.take().or_else(|| {
             let charge = self.budget.reserve(size_of::<Option<F>>() as u64).ok()?;
-            let handler = Box::into_pin(Box::try_new(None).ok()?);
+            // `Box::try_new(None)` copies the whole size of a handler.
+            let place = Box::try_new_uninit().ok()?;
             Some(Place {
-                handler,
+                handler: Box::into_pin(Box::write(place, None)),
                 _charge: charge,
             })
         });
         let Some(mut place) = place else {
-            return Polled::Refused(handler);
+            return Polled::Refused(exchange);
         };
-        place.handler.set(Some(handler));
-        if self.polls == FIRST_POLLS_MAX {
-            self.polls = 0;
-            let mut yielded = false;
-            poll_fn(|cx| {
-                if core::mem::replace(&mut yielded, true) {
-                    return Poll::Ready(());
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            })
-            .await;
-        }
         self.polls += 1;
-        let polled = poll_fn(|cx| {
+        let polled = catch_unwind(AssertUnwindSafe(|| {
+            place.handler.set(Some(handler(exchange)));
             let handler = place.handler.as_mut().as_pin_mut();
-            let handler = handler.expect("the place holds the handler");
-            Poll::Ready(catch_unwind(AssertUnwindSafe(|| handler.poll(cx))))
-        })
-        .await;
+            handler.expect("the place holds the handler").poll(cx)
+        }));
         if matches!(polled, Ok(Poll::Pending)) {
             return Polled::Waiting(Waiting(place));
         }
@@ -260,21 +258,19 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// Dropping a pending request releases the drive so a waiting handler can finish.
     /// Refuses as [`server::Http::request`] does.
     pub async fn request(&mut self) -> Result<Option<Exchange<B>>, Error> {
+        // The request goes straight to its place here, so the layers of the call move no head.
+        let mut request = None;
         let call = |server: &mut server::Http, now| {
-            Ok(match server.request(now)? {
-                Some(request) => Some(Some(request)),
-                None if server.ended() => Some(None),
-                None => None,
-            })
+            request = server.request(now)?;
+            Ok((request.is_some() || server.ended()).then_some(()))
         };
-        let request = match &mut self.owner {
+        match &mut self.owner {
             Some(owner) => {
                 let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
                 self.handle.until_owned(owner, timer, call).await
             }
             None => self.handle.until(Waits::Connection, call).await,
-        };
-        let request = request?.flatten();
+        }?;
         // A handler of HTTP/1.1 runs in this task, and the drain waits for the handlers: then the
         // calls of the other handles drive.
         if request

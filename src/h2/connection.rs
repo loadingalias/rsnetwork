@@ -1355,9 +1355,9 @@ impl Connection {
                         self.block = None;
                         self.read = Read::Head;
                         let bytes = inbound.front().map_or(&[][..], |front| front.region.bytes());
-                        let decoded = self.decode(stream, end_stream, &bytes[..left as usize]);
+                        let next = self.section(stream, end_stream, &bytes[..left as usize]);
                         consume(inbound, rest, work)?;
-                        return self.decoded(stream, end_stream, decoded);
+                        return next;
                     }
                     if left == 0 {
                         self.read = Read::Padding(head, fixed, padding);
@@ -1475,8 +1475,7 @@ impl Connection {
                         Fixed::Headers { .. } | Fixed::Continuation if head.flags & END_HEADERS != 0 => {
                             let assembly = self.block.take().ok_or(internal())?;
                             let bytes = assembly.join.as_ref().map_or(&[][..], |join| &join.bytes[..]);
-                            let decoded = self.decode(assembly.stream, assembly.end_stream, bytes);
-                            return self.decoded(assembly.stream, assembly.end_stream, decoded);
+                            return self.section(assembly.stream, assembly.end_stream, bytes);
                         }
                         _ => {}
                     }
@@ -1645,36 +1644,31 @@ impl Connection {
     /// response, or the trailer section of a stream that receives its body. A block that no
     /// section can take, and a head that the budget cannot pay for, take no line: the block still
     /// keeps the HPACK state in step.
-    fn decode(
-        &mut self,
-        stream: u32,
-        end_stream: bool,
-        block: &[u8],
-    ) -> (Result<(), DecodeError>, Result<message::Head, Refusal>) {
+    ///
+    /// Gives the event of the section, or `Next::Limit` when no event goes up: one header block
+    /// decodes in each drive.
+    fn section(&mut self, stream: u32, end_stream: bool, block: &[u8]) -> Result<Next, Fault> {
         let section = match (self.streams.expects(stream, end_stream), self.role) {
-            (Section::Trailers, _) => message::Section::Trailers,
-            (Section::Head, Role::Server) => message::Section::Request,
-            (Section::Head, Role::Client) => message::Section::Response,
-            // No event goes up, so the refusal is never read.
-            _ => return (self.decoder.decode(block, &mut Discard), Err(Refusal::Malformed)),
+            (Section::Trailers, _) => Some(message::Section::Trailers),
+            (Section::Head, Role::Server) => Some(message::Section::Request),
+            (Section::Head, Role::Client) => Some(message::Section::Response),
+            _ => None,
         };
-        let predicted = self.predicted[usize::from(section == message::Section::Trailers)];
-        match message::Head::new(section, predicted, self.header.list_bytes, &self.budget) {
-            Ok(mut head) => (self.decoder.decode(block, &mut head), Ok(head)),
-            Err(refusal) => (self.decoder.decode(block, &mut Discard), Err(refusal)),
-        }
-    }
-
-    /// The event of a decoded header block, or `Next::Limit` when no event goes up: one header
-    /// block decodes in each drive.
-    fn decoded(
-        &mut self,
-        stream: u32,
-        end_stream: bool,
-        (decoded, head): (Result<(), DecodeError>, Result<message::Head, Refusal>),
-    ) -> Result<Next, Fault> {
+        // The head has one place from its first line to its event.
+        let mut head = match section {
+            Some(section) => {
+                let predicted = self.predicted[usize::from(section == message::Section::Trailers)];
+                message::Head::new(section, predicted, self.header.list_bytes, &self.budget)
+            }
+            // No event goes up, so the refusal is never read.
+            None => Err(Refusal::Malformed),
+        };
+        let decoded = match &mut head {
+            Ok(head) => self.decoder.decode(block, head),
+            Err(_) => self.decoder.decode(block, &mut Discard),
+        };
         let head = match decoded {
-            Ok(()) => head,
+            Ok(()) => head.as_mut().map_err(|refusal| *refusal),
             Err(DecodeError::TooLarge) => Err(Refusal::TooLarge),
             Err(DecodeError::Malformed) => {
                 return Err(Fault::peer(
@@ -1697,7 +1691,7 @@ impl Connection {
                 });
             }
         };
-        let interim = head.as_ref().is_ok_and(message::Head::interim);
+        let interim = head.as_ref().is_ok_and(|head| head.interim());
         // The priority of a request (RFC 9218, section 5), which a new stream of a server takes.
         let priority = match (&head, self.role) {
             (Ok(head), Role::Server) => head.priority(),

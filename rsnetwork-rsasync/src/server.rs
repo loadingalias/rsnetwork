@@ -8,7 +8,7 @@ use core::future::poll_fn;
 use core::mem::DropGuard;
 use core::num::NonZeroUsize;
 use core::pin::pin;
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll, Waker, ready};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rsasync::task::{CancelHandle, JoinHandle, Outcome};
@@ -632,12 +632,24 @@ fn shutdown<'a, S: Tcp>(
     }
 }
 
+/// What a server connection does next.
+enum Next<F: Future, E> {
+    /// The server closes, with this deadline.
+    Close(Deadline),
+    /// The handler of a request of HTTP/2 or HTTP/3 had its first poll.
+    Polled(Polled<F, E>),
+    /// A request of HTTP/1.1.
+    Request(E),
+    /// The connection takes no more requests: it ended, or it failed.
+    End { failed: bool },
+}
+
 /// Serves `connection`: it runs `handler` for each request, as [`run`] says, and then drives the
 /// rest of the connection. The close of the server, which `close` gives, starts its shutdown.
 /// Gives whether the connection and each handler ended with no error.
 async fn serve<S, C, H, F, P, R>(
     mut connection: C,
-    (handler, spawn): (H, P),
+    (mut handler, spawn): (H, P),
     close: &CloseRc<S>,
     handlers: &HandlersRc<S>,
 ) -> bool
@@ -653,80 +665,82 @@ where
     let mut first = First::new(&connection.budget());
     loop {
         // The wait for a request ends at the close of the server, which starts the shutdown.
-        let request = {
+        let next = {
             let mut request = pin!(connection.next());
             poll_fn(|cx| {
                 if !closing && let Some(deadline) = poll_close::<S>(close, cx) {
-                    return Poll::Ready(Err(deadline));
+                    return Poll::Ready(Next::Close(deadline));
                 }
-                let request = request.as_mut().poll(cx);
-                // A connection that waits holds no place for a handler.
-                if request.is_pending() {
-                    first.rest();
-                }
-                request.map(Ok)
+                ready!(first.pace(cx));
+                Poll::Ready(match request.as_mut().poll(cx) {
+                    Poll::Ready(Ok(Some((Version::Http2 | Version::Http3, exchange)))) => {
+                        Next::Polled(first.poll(cx, &mut handler, exchange))
+                    }
+                    Poll::Ready(Ok(Some((_, exchange)))) => Next::Request(exchange),
+                    Poll::Ready(Ok(None)) => Next::End { failed: false },
+                    Poll::Ready(Err(_)) => Next::End { failed: true },
+                    Poll::Pending => {
+                        // A connection that waits holds no place for a handler.
+                        first.rest();
+                        return Poll::Pending;
+                    }
+                })
             })
             .await
         };
-        let (version, exchange) = match request {
-            Err(deadline) => {
+        let exchange = match next {
+            Next::Close(deadline) => {
                 closing = true;
                 // A connection that ended refuses the shutdown, and its next request gives the end.
                 let _refused = connection.shutdown(deadline);
                 continue;
             }
-            Ok(Ok(Some(exchange))) => exchange,
-            Ok(Ok(None)) => break,
-            Ok(Err(_)) => {
-                failed = true;
+            Next::End { failed: ended } => {
+                failed |= ended;
                 break;
             }
-        };
-        if matches!(version, Version::Http10 | Version::Http11) {
-            let handled = until_close(handler(exchange), &mut shutdown::<S>(&connection, close, &mut closing)).await;
-            failed |= handled.is_err();
-            continue;
-        }
-        // A handler that completes in its first poll needs no task and no place.
-        let waiting = match first.poll(handler(exchange)).await {
-            Polled::Done(handled) => {
+            // A handler that completes in its first poll needs no task and no place.
+            Next::Polled(Polled::Done(handled)) => {
                 failed |= handled.is_err();
                 continue;
             }
-            Polled::Panicked => {
+            Next::Polled(Polled::Panicked) => {
                 failed = true;
                 continue;
             }
-            Polled::Waiting(waiting) => waiting,
-            // With no place, the handler runs here, and moves its own bytes.
-            Polled::Refused(handler) => {
-                connection.yield_drive();
-                let handled = until_close(handler, &mut shutdown::<S>(&connection, close, &mut closing)).await;
-                failed |= handled.is_err();
+            Next::Polled(Polled::Waiting(waiting)) => {
+                let Some(token) = Token::<S>::new(handlers) else {
+                    connection.yield_drive();
+                    let handled = until_close(waiting, &mut shutdown::<S>(&connection, close, &mut closing)).await;
+                    failed |= handled.is_err();
+                    continue;
+                };
+                let place = token.place;
+                match spawn(waiting, token) {
+                    // A task that ended already left its place.
+                    Ok(task) => S::with(handlers, |handlers| {
+                        if let Some(held) = &mut handlers.places[place] {
+                            *held = Some(task);
+                        }
+                    }),
+                    // With no free task, the handler runs here, and moves its own bytes. The next
+                    // request comes after it.
+                    Err(handling) => {
+                        connection.yield_drive();
+                        until_close(handling, &mut shutdown::<S>(&connection, close, &mut closing)).await;
+                    }
+                }
                 continue;
             }
-        };
-        let Some(token) = Token::<S>::new(handlers) else {
-            connection.yield_drive();
-            let handled = until_close(waiting, &mut shutdown::<S>(&connection, close, &mut closing)).await;
-            failed |= handled.is_err();
-            continue;
-        };
-        let place = token.place;
-        match spawn(waiting, token) {
-            // A task that ended already left its place.
-            Ok(task) => S::with(handlers, |handlers| {
-                if let Some(held) = &mut handlers.places[place] {
-                    *held = Some(task);
-                }
-            }),
-            // With no free task, the handler runs here, and moves its own bytes. The next request
-            // comes after it.
-            Err(handling) => {
+            // With no place, the handler runs here, and moves its own bytes.
+            Next::Polled(Polled::Refused(exchange)) => {
                 connection.yield_drive();
-                until_close(handling, &mut shutdown::<S>(&connection, close, &mut closing)).await;
+                exchange
             }
-        }
+            Next::Request(exchange) => exchange,
+        };
+        let handled = until_close(handler(exchange), &mut shutdown::<S>(&connection, close, &mut closing)).await;
+        failed |= handled.is_err();
     }
     // The connection takes no more requests: each handler ends, and then the connection releases.
     let drained = poll_fn(|cx| drained::<S>(handlers, cx));

@@ -706,6 +706,28 @@ fn a_joined_header_block_is_charged_before_its_copy() {
     assert_eq!(server.run(), (vec![Seen::Headers(1, true, lines(&C31_LINES))], WAIT));
 }
 
+/// A head keeps the charge of the memory that it holds, its region and its lease, until it drops.
+/// Its decode charges the header list limit and gives back the rest. So the budget bounds the heads
+/// that a peer makes an application hold, and a small head does not hold the charge of a large one.
+#[test]
+fn a_head_keeps_the_charge_of_its_own_bytes_until_it_drops() {
+    let mut server = Peer::server();
+    server.receive(&plain_request(1, true));
+    let idle = server.budget.available();
+    // Owner 1 owns each allocation of the drive.
+    let live = || counting::LIVE.get()[1];
+    let before = live();
+    counting::OWNER.set(1);
+    let (event, _) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
+    counting::OWNER.set(0);
+    assert_matches!(event, Some(Event::Headers { message: Ok(_), .. }));
+    let held = live() - before;
+    assert!(held > 0, "the drive allocates the head");
+    assert_eq!(idle - server.budget.available(), held);
+    drop(event);
+    assert_eq!((server.budget.available(), live()), (idle, before));
+}
+
 /// A header block split over HEADERS and CONTINUATION frames decodes as one block (RFC 9113,
 /// section 4.3), with the lines of RFC 7541, C.3.1. The HEADERS frame has padding and the
 /// deprecated priority fields, which the connection skips. The input arrives in one region and

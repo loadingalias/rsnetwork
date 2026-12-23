@@ -13,6 +13,8 @@
 //! in place of the space. The region starts at the size of the last
 //! section of its connection, grows in quarter steps, and keeps the size of its bytes at the end.
 
+use core::ops::Range;
+
 use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 
@@ -55,11 +57,28 @@ const CONNECTION_FIELDS: [&[u8]; 5] = [
     b"upgrade",
 ];
 
-/// A place in the bytes of a head.
+/// A place in the bytes of a head. Its offsets are `u32`, because a request moves from its decode
+/// to its handler, and each move copies its places.
 #[derive(Clone, Copy, Debug)]
 struct Span {
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    const EMPTY: Self = Self { start: 0, end: 0 };
+
+    fn new(start: usize, end: usize) -> Self {
+        let offset = |at: usize| u32::try_from(at).expect("a head is at most u32::MAX bytes");
+        Self {
+            start: offset(start),
+            end: offset(end),
+        }
+    }
+
+    const fn range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
 }
 
 /// A received request head: its pseudo-header values and fields, in one charged region.
@@ -77,7 +96,7 @@ pub(crate) struct Request {
 
 impl Request {
     fn part(&self, span: Span) -> &[u8] {
-        &self.bytes.bytes()[span.start..span.end]
+        &self.bytes.bytes()[span.range()]
     }
 
     pub(crate) fn method(&self) -> Method<'_> {
@@ -394,12 +413,12 @@ impl Head {
     /// bytes, the size of the last head of its connection. Refuses with [`Refusal::Capacity`]
     /// when the budget cannot pay for `max` bytes, or the memory for the room is not available.
     pub(crate) fn new(section: Section, predicted: usize, max: usize, budget: &Budget) -> Result<Self, Refusal> {
+        let max = max.min(u32::MAX as usize);
         let charge = lease_charge(max, budget).ok_or(Refusal::Capacity)?;
         let room = quarter(predicted.max(FIRST)).min(max);
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(room).map_err(|_| Refusal::Capacity)?;
         bytes.resize(room, 0);
-        let none = Span { start: 0, end: 0 };
         Ok(Self {
             section,
             bytes,
@@ -407,7 +426,7 @@ impl Head {
             max,
             charge,
             pseudo: None,
-            name: none,
+            name: Span::EMPTY,
             pseudos: [None; 4],
             status: None,
             fields: None,
@@ -433,7 +452,7 @@ impl Head {
 
     /// The priority that the `priority` fields of a request give (RFC 9218, section 5).
     pub(crate) fn priority(&self) -> Priority {
-        let part = |span: Span| &self.bytes[span.start..span.end];
+        let part = |span: Span| &self.bytes[span.range()];
         match (self.priority, self.priorities) {
             (None, _) => Priority::DEFAULT,
             (Some(span), false) => Priority::of_lines([part(span)]),
@@ -448,30 +467,29 @@ impl Head {
         }
     }
 
-    /// The checked request (RFC 9113, section 8.3.1).
-    pub(crate) fn request(self) -> Result<Request, Refusal> {
-        let part = |span: Option<Span>| span.map(|span| &self.bytes[span.start..span.end]);
+    /// Takes the checked request (RFC 9113, section 8.3.1).
+    pub(crate) fn request(&mut self) -> Result<Request, Refusal> {
+        let part = |span: Option<Span>| span.map(|span| &self.bytes[span.range()]);
         let [method, scheme, authority, path] = self.pseudos;
         if self.refusal.is_none() {
             let method = part(method).ok_or(Refusal::Malformed)?;
             request(method, part(scheme), part(authority), part(path), part(self.host))?;
         }
-        let (fields, length, end) = (self.fields.unwrap_or(self.len), self.length, self.len);
-        let method = method.unwrap_or(Span { start: 0, end: 0 });
+        let method = method.unwrap_or(Span::EMPTY);
         let authority = authority.or(self.host);
         Ok(Request {
             method,
             target: path.or(authority).unwrap_or(method),
             authority,
             scheme,
-            fields: Span { start: fields, end },
-            length,
+            fields: Span::new(self.fields.unwrap_or(self.len), self.len),
+            length: self.length,
             bytes: self.lease()?,
         })
     }
 
-    /// The checked response, interim or final (RFC 9113, section 8.3.2).
-    pub(crate) fn response(self) -> Result<Response, Refusal> {
+    /// Takes the checked response, interim or final (RFC 9113, section 8.3.2).
+    pub(crate) fn response(&mut self) -> Result<Response, Refusal> {
         let (status, length) = match self.refusal {
             Some(refusal) => return Err(refusal),
             None => response(self.status, self.length)?,
@@ -483,30 +501,26 @@ impl Head {
         })
     }
 
-    /// The checked trailer section, as `name: value` and CR LF (RFC 9113, section 8.1).
-    pub(crate) fn trailers(self) -> Result<Lease, Refusal> {
+    /// Takes the checked trailer section, as `name: value` and CR LF (RFC 9113, section 8.1).
+    pub(crate) fn trailers(&mut self) -> Result<Lease, Refusal> {
         self.lease()
     }
 
-    /// The bytes of the head as one lease, which keeps the charge of its capacity.
-    fn lease(self) -> Result<Lease, Refusal> {
+    /// Takes the bytes of the head as one lease, which keeps the charge of its capacity. The rest
+    /// of the charge goes with the head.
+    fn lease(&mut self) -> Result<Lease, Refusal> {
         if let Some(refusal) = self.refusal {
             return Err(refusal);
         }
-        let Self {
-            mut bytes,
-            len,
-            mut charge,
-            ..
-        } = self;
-        bytes.truncate(len);
-        if bytes.capacity() > quarter(len.max(FIRST)) {
-            bytes.shrink_to(quarter(len.max(FIRST)));
+        let mut bytes = core::mem::take(&mut self.bytes);
+        bytes.truncate(self.len);
+        let room = quarter(self.len.max(FIRST));
+        if bytes.capacity() > room {
+            bytes.shrink_to(room);
         }
         let kept = lease_size(bytes.capacity()).ok_or(Refusal::Capacity)? as u64;
-        if let Some(rest) = charge.amount().checked_sub(kept).filter(|&rest| rest > 0) {
-            drop(charge.split(rest));
-        }
+        let kept = kept.min(self.charge.amount());
+        let charge = self.charge.split(kept).map_err(|_| Refusal::Capacity)?;
         charged(bytes, charge).ok_or(Refusal::Capacity)
     }
 
@@ -555,13 +569,13 @@ impl Head {
             }
             Text::Room(len) => self.len += len,
         }
-        Some(Span { start, end: self.len })
+        Some(Span::new(start, self.len))
     }
 
     /// Checks the field whose value is at `value`, after its name, and ends its line.
     fn field(&mut self, value: Span) -> Result<(), Refusal> {
-        let name = &self.bytes[self.name.start..self.name.end];
-        let bytes = &self.bytes[value.start..value.end];
+        let name = &self.bytes[self.name.range()];
+        let bytes = &self.bytes[value.range()];
         checked(name, bytes)?;
         match name {
             b"content-length" => length(&mut self.length, bytes)?,
@@ -594,7 +608,7 @@ impl Sink for Head {
         let Some(span) = self.put(name) else {
             return self.refuse(Refusal::Capacity);
         };
-        if let Some(pseudo) = self.bytes[span.start..span.end].strip_prefix(b":") {
+        if let Some(pseudo) = self.bytes[span.range()].strip_prefix(b":") {
             // Each pseudo-header field comes before the fields, and only its message has it.
             let pseudo = match (self.section, pseudo) {
                 _ if self.fields.is_some() => return self.refuse(Refusal::Malformed),
@@ -606,11 +620,11 @@ impl Sink for Head {
                 _ => return self.refuse(Refusal::Malformed),
             };
             // The name of a pseudo-header field stays out of the head.
-            self.len = span.start;
+            self.len = span.start as usize;
             self.pseudo = Some(pseudo);
             return Flow::Next;
         }
-        self.fields.get_or_insert(span.start);
+        self.fields.get_or_insert(span.start as usize);
         (self.pseudo, self.name) = (None, span);
         if !self.reserve(2) {
             return self.refuse(Refusal::Capacity);
@@ -632,10 +646,10 @@ impl Sink for Head {
         let checked = match self.pseudo.take() {
             Some(Pseudo::Status) => {
                 // A response keeps only its fields: its status goes into its head as a number.
-                let value = &self.bytes[span.start..span.end];
+                let value = &self.bytes[span.range()];
                 self.interim = first && value.len() == 3 && value[0] == b'1';
                 let status = Status::parse(value);
-                self.len = span.start;
+                self.len = span.start as usize;
                 match status {
                     Some(status) if self.status.replace(status).is_none() => Ok(()),
                     _ => Err(Refusal::Malformed),
@@ -648,7 +662,7 @@ impl Sink for Head {
             None => {
                 // The byte after the colon of a field with the mark is an HTAB, which `Fields` reads.
                 if never_indexed {
-                    self.bytes[self.name.end + 1] = b'\t';
+                    self.bytes[self.name.end as usize + 1] = b'\t';
                 }
                 self.field(span)
             }

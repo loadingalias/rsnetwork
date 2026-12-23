@@ -105,11 +105,11 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn new(id: u32, stage: Stage) -> Self {
+    fn new(id: u32) -> Self {
         Self {
             id,
             waits: Waits::new(),
-            stage,
+            stage: Stage::Given,
             inflow: Inflow::default(),
             declared: None,
             head: false,
@@ -260,26 +260,33 @@ impl H2 {
 
     /// Removes the exchange at `index`, and its stream from the lists.
     fn remove(&mut self, index: usize) {
-        let exchange = self.exchanges.swap_remove(index);
+        let exchange = &self.exchanges[index];
+        let (id, changed, settle) = (exchange.id, exchange.changed, exchange.settle);
         let at = |order: &[(u32, usize)], id| {
             order
                 .binary_search_by_key(&id, |&(id, _)| id)
                 .expect("each exchange is in the order")
         };
-        let position = at(&self.order, exchange.id);
+        let position = at(&self.order, id);
         self.order.remove(position);
         if position < self.next {
             self.next -= 1;
         }
-        if let Some(moved) = self.exchanges.get(index) {
-            let moved = at(&self.order, moved.id);
+        if changed {
+            self.changes.retain(|&other| other != id);
+        }
+        if settle {
+            self.settle.retain(|&other| other != id);
+        }
+        // The last exchange, which is the only one of a client with one request at a time, drops in
+        // its place.
+        let last = self.exchanges.len() - 1;
+        if index == last {
+            self.exchanges.truncate(last);
+        } else {
+            self.exchanges.swap_remove(index);
+            let moved = at(&self.order, self.exchanges[index].id);
             self.order[moved].1 = index;
-        }
-        if exchange.changed {
-            self.changes.retain(|&id| id != exchange.id);
-        }
-        if exchange.settle {
-            self.settle.retain(|&id| id != exchange.id);
         }
     }
 
@@ -384,7 +391,21 @@ impl H2 {
                 end_stream,
                 head,
             } => {
-                let mut exchange = Exchange::new(stream, Stage::Given);
+                assert!(
+                    self.exchanges.len() < self.exchanges.capacity(),
+                    "the engine carries at most as many streams as the table holds"
+                );
+                assert!(
+                    self.order.last().is_none_or(|&(last, _)| last < stream),
+                    "the identifier of each new stream is larger than each before"
+                );
+                self.idle = None;
+                self.woke = false;
+                let index = self.exchanges.len();
+                self.order.push((stream, index));
+                // It is made in its place: a push copies its whole size.
+                self.exchanges.resize_with(index + 1, || Exchange::new(stream));
+                let exchange = &mut self.exchanges[index];
                 exchange.stage = match head {
                     // A section larger than the list limit gets its status before it goes up.
                     Err(Refusal::TooLarge) => Stage::Answer(Status(431)),
@@ -411,21 +432,9 @@ impl H2 {
                     Stage::Fresh(_) if end_stream => exchange.inflow.end(Outcome::Complete(None)),
                     _ => {}
                 }
-                assert!(
-                    self.exchanges.len() < self.exchanges.capacity(),
-                    "the engine carries at most as many streams as the table holds"
-                );
-                assert!(
-                    self.order.last().is_none_or(|&(last, _)| last < exchange.id),
-                    "the identifier of each new stream is larger than each before"
-                );
-                self.idle = None;
-                self.woke = false;
-                let index = self.exchanges.len();
-                self.order.push((exchange.id, index));
-                self.exchanges.push(exchange);
+                let fresh = matches!(exchange.stage, Stage::Fresh(_));
                 self.touch(index);
-                if !matches!(self.exchanges[index].stage, Stage::Fresh(_)) {
+                if !fresh {
                     self.mark(index);
                 }
             }

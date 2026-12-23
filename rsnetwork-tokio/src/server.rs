@@ -6,7 +6,7 @@
 use core::future::poll_fn;
 use core::num::NonZeroUsize;
 use core::pin::pin;
-use core::task::Poll;
+use core::task::{Poll, ready};
 use core::time::Duration;
 use std::io;
 use std::panic;
@@ -394,11 +394,10 @@ where
 }
 
 /// What the task of a connection waits for.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "each request moves one time from its poll to its handler, and a box would add an allocation to each request"
-)]
-enum Next {
+enum Next<F: Future> {
+    /// The handler of a request of HTTP/2 or HTTP/3 had its first poll.
+    Polled(Polled<F, Exchange>),
+    /// A request of HTTP/1.1, or the end of the requests.
     Request(Result<Option<Exchange>, Error>),
     /// The signal changed: the deadline of the close, or `None` when its server dropped.
     Close(Option<Deadline>),
@@ -511,12 +510,20 @@ where
                     }
                     return Poll::Ready(Next::Advert(changed.flatten()));
                 }
-                let request = request.as_mut().poll(cx);
-                // A connection that waits holds no place for a handler.
-                if request.is_pending() {
-                    first.rest();
-                }
-                request.map(Next::Request)
+                ready!(first.pace(cx));
+                Poll::Ready(match request.as_mut().poll(cx) {
+                    Poll::Ready(Ok(Some(exchange)))
+                        if !matches!(exchange.head().version(), Version::Http10 | Version::Http11) =>
+                    {
+                        Next::Polled(first.poll(cx, &mut &*handler, exchange))
+                    }
+                    Poll::Ready(request) => Next::Request(request),
+                    Poll::Pending => {
+                        // A connection that waits holds no place for a handler.
+                        first.rest();
+                        return Poll::Pending;
+                    }
+                })
             })
             .await
         };
@@ -526,18 +533,12 @@ where
                 shutdown(&connection, deadline);
             }
             Next::Advert(alt_svc) => connection.advertise(alt_svc),
-            Next::Request(Ok(Some(exchange)))
-                if !matches!(exchange.head().version(), Version::Http10 | Version::Http11) =>
-            {
-                // A handler that completes in its first poll needs no task.
-                match first.poll(handler(exchange)).await {
-                    Polled::Done(handled) => failed |= handled.is_err(),
-                    Polled::Panicked => failed = true,
-                    Polled::Waiting(waiting) => drop(handlers.spawn(waiting)),
-                    // With no place, the handler starts in its task.
-                    Polled::Refused(handler) => drop(handlers.spawn(handler)),
-                }
-            }
+            // A handler that completes in its first poll needs no task.
+            Next::Polled(Polled::Done(handled)) => failed |= handled.is_err(),
+            Next::Polled(Polled::Panicked) => failed = true,
+            Next::Polled(Polled::Waiting(waiting)) => drop(handlers.spawn(waiting)),
+            // With no place, the handler starts in its task.
+            Next::Polled(Polled::Refused(exchange)) => drop(handlers.spawn(handler(exchange))),
             Next::Request(Ok(Some(exchange))) => {
                 // An HTTP/1.1 handler runs in this task, and the close of the server reaches it.
                 let mut handled = pin!(handler(exchange));
