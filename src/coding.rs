@@ -609,14 +609,7 @@ impl Encoder {
             Encode::Gzip(codec, _) => codec.encode(input, output, flush),
             Encode::Deflate(codec, _) => codec.encode(input, output, flush),
             #[cfg(feature = "brotli")]
-            Encode::Brotli(codec) => {
-                let flush = match flush {
-                    Flush::None => brotli::Flush::None,
-                    Flush::Sync => brotli::Flush::Sync,
-                    Flush::Finish => brotli::Flush::Finish,
-                };
-                codec.encode(input, output, flush)
-            }
+            Encode::Brotli(codec) => codec.encode(input, output, flush),
         }
     }
 

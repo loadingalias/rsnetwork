@@ -4,10 +4,10 @@
 TLS, deadline, flow control, and outcomes as each other request on the connection. It sends
 messages, reads the reply messages as they arrive, and ends with one final status or one error.
 
-A message is bytes. Your codec, for example Protocol Buffers, encodes and decodes them. rscodec,
-the codec library of the family, has no Protocol Buffers codec yet. The call takes only the
-`identity` encoding. The client runs over HTTP/2 only. rsnetwork has no gRPC server, no gRPC over
-HTTP/3, and no gRPC-Web.
+A message is bytes. Your codec, for example Protocol Buffers, encodes and decodes them. The
+`protobuf` feature of [rscodec](https://docs.rs/rscodec), the codec library of the family, reads
+and writes Protocol Buffers from release 0.3.0. The call takes only the `identity` encoding. The
+client runs over HTTP/2 only. rsnetwork has no gRPC server, no gRPC over HTTP/3, and no gRPC-Web.
 
 rsnetwork is in development and has no release. The gRPC client has run evidence on macOS aarch64
 and on Linux x86_64 with glibc and musl, on Tokio and on both modes of rsasync. Over TCP with prior
