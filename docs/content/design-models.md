@@ -17,9 +17,10 @@ when you change one of its rules or the wire format that the rules constrain.
   and that the release of each backing runs once, when its last obligation ends. It also checks
   that a partial acceptance keeps the suffix of each backing with its writer, and that a
   repeated or unknown acknowledgement changes no ownership. Its stream path checks the output of
-  a TCP stream to an ordered driver: the driver admits consecutive outputs before the kernel
-  accepts a byte, and one report of the kernel can end inside a later output. The driver owns each
-  output from its admission, and the report only counts bytes. The
+  a TCP stream to an ordered driver. The driver owns each output from its admission, and sends the
+  admitted bytes with one send at a time. The kernel can take a part of a region, and each send can
+  have its own notice, so a region is released at its last notice. The count of the accepted bytes
+  changes no ownership. The
   [boundary assumptions](#backing-release-boundary-assumptions) below state what it takes from
   the runtime.
 
@@ -140,6 +141,8 @@ driver side from rsasync's terminal-release contract, which the rsasync model
 - A zero-copy send has a send result and, when the kernel armed one, a later notice. Without a
   notice, the result is terminal. A copying send is that second case.
 - Notices, send results, and the peer's acknowledgements come in any order.
+- An ordered driver of a stream has one send in the kernel at a time. The next send starts at the
+  first byte that the kernel did not take. A close drops the rest after the result of the last send.
 - Cancellation, a request deadline, and close prove no kernel release. Each kernel use keeps its
   view until its own terminal event.
 - The model checks safety only. The rsasync model checks that each terminal event comes.
@@ -147,7 +150,7 @@ driver side from rsasync's terminal-release contract, which the rsasync model
 The model checks one writer region of two slices, in each layout of those slices in one or two
 backings, and two datagram copies of each slice. One datagram can gather slices of two backings.
 The `Slices3` and `Copies3` profiles raise each of the two argued bounds by one. `Slices3` has
-25,161,615 distinct states and took 335 seconds on one 16-vCPU host, so run it on such a host.
+25,161,615 distinct states and took 404 seconds on one 16-vCPU host, so run it on such a host.
 If a protocol or runtime change breaks one of these facts, change the model first, and run all
 of its profiles.
 
