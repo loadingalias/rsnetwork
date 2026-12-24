@@ -89,7 +89,8 @@ fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
 4. On Windows, it reads the current user's `Disallowed` and `ROOT` stores, including machine
    certificates. It excludes denied certificates and roots whose key uses exclude TLS server
    authentication. Windows can download roots on demand. The reader uses only local certificates,
-   so a root may be missing. The supported target is Windows Server 2025 x86_64.
+   so a root may be missing. The supported targets are Windows Server 2025 on x86_64 and
+   Windows 11 on aarch64.
 5. On another target, it returns `Kind::Unsupported`. Supply `Trust::Roots` or set `SSL_CERT_FILE`.
 
 `Trust::Roots(&roots)` trusts only `roots`. They replace the anchors of the system: a chain to a
