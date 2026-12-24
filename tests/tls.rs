@@ -8,6 +8,7 @@
 use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::assert_matches;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -30,8 +31,8 @@ use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     Authentication, ChaCha20Rng, CipherSuite, ClassicalSelection, ClientConfig, ClientOptions, Closure, Copies,
-    Entropy, Group, Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Profile, Resumption, ServerConfig,
-    ServerOptions, Tls, Trust,
+    Entropy, Group, Handshake, Identity, KeyExchangeProfile, Limits, PrivateKeyDer, Profile, RECORD_BYTES_MAX,
+    Resumption, ServerConfig, ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -366,7 +367,12 @@ fn give<B: Engine>(to: &mut Connection<B>, mut bytes: &[u8], receive: Receive) {
     match receive {
         Receive::Lent => {
             while !bytes.is_empty() {
-                let mut loan = WriteLoan::new(to.region(&mut own_regions()).unwrap().unwrap());
+                let region = to.region(&mut own_regions()).unwrap().unwrap_or_else(|| {
+                    // A full region first gives its complete records to the engine.
+                    drive(to, |_, _| panic!("the helper gives no event to the test"));
+                    to.region(&mut own_regions()).unwrap().unwrap()
+                });
+                let mut loan = WriteLoan::new(region);
                 let added = loan.fill_from(bytes);
                 to.received(loan.into_inner(), ENDPOINT, 1 << 20).unwrap();
                 bytes = &bytes[added..];
@@ -1070,11 +1076,14 @@ fn peer_config(suite: &'static Tls13CipherSuite, fragment: Option<usize>) -> Arc
         tls13_cipher_suites: Cow::Owned(vec![suite]),
         ..rscrypto_rustls::default_provider()
     };
-    peer_with(provider, fragment)
+    peer_with(provider, fragment, 0)
 }
 
-fn peer_with(provider: CryptoProvider, fragment: Option<usize>) -> Arc<rustls::ServerConfig> {
-    let chain = Arc::new(Chain::from_cert_chain(vec![certificate(SERVER.0)]).unwrap());
+/// The peer sends `roots` copies of its root after its certificate.
+fn peer_with(provider: CryptoProvider, fragment: Option<usize>, roots: usize) -> Arc<rustls::ServerConfig> {
+    let mut chain = vec![certificate(SERVER.0)];
+    chain.extend((0..roots).map(|_| certificate(CA)));
+    let chain = Arc::new(Chain::from_cert_chain(chain).unwrap());
     let key = PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap();
     let mut config = rustls::ServerConfig::builder_with_details(Arc::new(provider), Arc::new(At(VALID)))
         .with_no_client_auth()
@@ -1178,6 +1187,7 @@ fn a_p256_only_server_can_request_a_share_on_both_full_and_resumed_handshakes() 
             ..rscrypto_rustls::default_provider()
         },
         None,
+        0,
     );
     let entropy = Entropy::Seeded(ChaCha20Rng::from_seed([1; ChaCha20Rng::SEED_SIZE]));
     let config = profile_client(Profile::default(), entropy, SESSIONS).unwrap();
@@ -1193,6 +1203,38 @@ fn a_p256_only_server_can_request_a_share_on_both_full_and_resumed_handshakes() 
             (Group::SECP256R1, Some(ClassicalSelection::PeerSelected), handshake)
         );
     }
+}
+
+#[test]
+fn a_certificate_chain_that_fills_its_input_region_moves_to_a_new_one_and_a_larger_one_refuses() {
+    let config = client_config(CA, None, VALID, Resumption::Off);
+    let limits = Limits {
+        input_bytes: RECORD_BYTES_MAX,
+        ..LIMITS
+    };
+    // The client receives the flight of the peer in records and regions of 1 KiB.
+    let receive = |roots, receive| {
+        let mut peer = Peer::new(&peer_with(rscrypto_rustls::default_provider(), Some(1024), roots));
+        let mut client = client(&config, "server.test", limits);
+        drive(&mut client, |_, _| {});
+        let mut hello = VecDeque::new();
+        take(&mut client, &mut hello, 1);
+        for part in peer.receive(&hello[0]).chunks(1024) {
+            if matches!(client.wait(), Wait::Ended(_)) {
+                break;
+            }
+            give(&mut client, part, receive);
+            drive(&mut client, |_, _| {});
+        }
+        client
+    };
+    // The message is smaller than a region, but it does not fit after the ServerHello. So the
+    // region is full while rustls keeps the complete records of a part of the message.
+    for form in [Receive::Lent, Receive::Host, Receive::Queued] {
+        assert!(receive(39, form).parts().0.negotiated().is_some(), "{form:?}");
+    }
+    let refused = receive(60, Receive::Host).wait();
+    assert_matches!(refused, Wait::Ended(Err(error)) if error.kind() == Kind::Overload);
 }
 
 #[test]

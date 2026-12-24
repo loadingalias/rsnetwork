@@ -1385,6 +1385,15 @@ impl Region {
         self.backing.bytes().get(self.start..).unwrap_or_default()
     }
 
+    /// The pending bytes that no reader took. They start at a record header. During the handshake,
+    /// rustls keeps the records before them until it has the rest of their message.
+    fn unread(&self) -> &[u8] {
+        self.backing
+            .bytes()
+            .get(self.start.max(self.seen)..)
+            .unwrap_or_default()
+    }
+
     /// The capacity after the received bytes.
     fn room(&self) -> usize {
         self.backing.capacity() - self.backing.initialized()
@@ -1409,6 +1418,7 @@ impl Region {
             .expect("the opened records are received bytes");
         self.backing = rest;
         self.start -= range.end;
+        self.seen = self.seen.saturating_sub(range.end);
         lease
     }
 }
@@ -1863,8 +1873,8 @@ impl<E: Engine> Tls<E> {
             if !self.has_input() {
                 break false;
             }
-            self.complete_from_next()?;
             self.handshake(inbound.ended() && inbound.front().is_none(), &mut work)?;
+            self.complete_from_next()?;
             let stopped = self.open(&mut work)?;
             // A region with no pending byte is done: an idle connection keeps no input region.
             if self.region.as_ref().is_some_and(|region| region.pending().is_empty()) {
@@ -1933,11 +1943,18 @@ impl<E: Engine> Tls<E> {
         }
         self.flush(outbound);
         let deadline = inner.and_then(|turn| turn.deadline);
+        // The next turn opens the records that waited for a place, or reads the queued bytes that
+        // the full input region had no room for.
+        let more = if stopped {
+            self.inbound.free() > 0
+        } else {
+            inbound.front().is_some() && self.lent.is_none()
+        };
         let progress = if let Some(end) = self.end {
             self.ending(end)
         } else if let Some(units) = self.wait {
             Progress::Blocked(Blocked::Capacity(units))
-        } else if work.reached(&self.limits.turn) || (stopped && self.inbound.free() > 0) {
+        } else if more || work.reached(&self.limits.turn) {
             Progress::Pending
         } else if waiting(&self.host, &self.written) > 0 {
             Progress::Blocked(Blocked::Output)
@@ -1985,7 +2002,7 @@ impl<E: Engine> Tls<E> {
                 Some(region) if region.room() > 0 => region,
                 // The complete records of a full region open first, and then only the rest of a
                 // partial record moves.
-                Some(region) if region.pending().len() >= record_end(region.pending(), &[]) => break,
+                Some(region) if region.unread().len() >= record_end(region.unread(), &[]) => break,
                 Some(_) => {
                     self.relocate(None)?;
                     let Some(region) = &mut self.region else { break };
@@ -2032,20 +2049,20 @@ impl<E: Engine> Tls<E> {
         Ok(())
     }
 
-    /// Copies from the waiting region of the host the bytes that complete the pending record.
-    /// After the handshake, a record that ends in that region opens across both, with no copy.
+    /// Copies from the waiting region of the host the bytes that complete the next record. After
+    /// the handshake, a record that ends in that region opens across both, with no copy.
     fn complete_from_next(&mut self) -> Result<(), Error> {
         let records = matches!(self.phase, Phase::Records(_));
         loop {
             let (Some(region), Some(next)) = (&self.region, &self.next) else {
                 return Ok(());
             };
-            let (pending, rest) = (region.pending(), next.bytes());
-            let end = record_end(pending, rest);
-            if records && pending.len() + rest.len() >= end {
+            let (unread, rest) = (region.unread(), next.bytes());
+            let end = record_end(unread, rest);
+            if records && unread.len() + rest.len() >= end {
                 return Ok(());
             }
-            let need = end.saturating_sub(pending.len());
+            let need = end.saturating_sub(unread.len());
             let take = need.min(rest.len());
             if take == 0 {
                 return Ok(());
@@ -2074,11 +2091,15 @@ impl<E: Engine> Tls<E> {
     /// change (RFC 8446, section 5.1).
     fn handshake(&mut self, ended: bool, work: &mut Work) -> Result<(), Error> {
         loop {
+            if !matches!(self.phase, Phase::Handshake(_)) {
+                return Ok(());
+            }
+            self.complete_from_next()?;
             let (Phase::Handshake(session), Some(region)) = (&mut self.phase, &mut self.region) else {
                 return Ok(());
             };
             region.seen = region.seen.max(region.start);
-            let unread = region.backing.bytes().get(region.seen..).unwrap_or_default();
+            let unread = region.unread();
             let next = match unread {
                 // rustls refuses a header that is longer than a record, with its alert.
                 [_, _, _, high, low, ..] if usize::from(u16::from_be_bytes([*high, *low])) > PROTECTED_MAX => HEADER,
@@ -2591,15 +2612,15 @@ impl<E: Engine> Engine for Tls<E> {
             return Ok(None);
         }
         if let Some(region) = &self.region {
-            let pending = region.pending();
-            let end = record_end(pending, &[]);
-            if region.room() < end.saturating_sub(pending.len()).max(1) {
+            let unread = region.unread();
+            let end = record_end(unread, &[]);
+            if region.room() < end.saturating_sub(unread.len()).max(1) {
                 // A complete record that waits for a place in the inbound queue opens first, as
                 // in `take_queued`: the bytes after it go into a region of the host. Only the rest
                 // of a partial record moves. After the handshake, a record that its header bounds
                 // to a slot moves into a free slot. A connection that holds a slot never waits for
                 // another one: with no free slot, the rest moves into a region of its own.
-                if pending.len() >= end {
+                if unread.len() >= end {
                     return Ok(None);
                 }
                 let slot = matches!(self.phase, Phase::Records(_)) && end <= RECORD_BYTES_MAX;
