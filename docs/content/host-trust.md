@@ -21,6 +21,7 @@ Only your configuration selects host trust. No failure of another profile leads 
 | --- | --- |
 | macOS on aarch64 | `SecurityFramework` |
 | Windows Server 2025 on x86_64 | `CryptoApi` |
+| Windows 11 on aarch64 | `CryptoApi` |
 
 ## Select host trust
 
