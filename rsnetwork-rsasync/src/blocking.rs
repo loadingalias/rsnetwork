@@ -4,8 +4,9 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use std::io;
 
-use rsasync::blocking::{Failed, Reason, Submitter};
+use rsasync::blocking::{Failed, Reason, Submitter, Waiter};
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::tls::HostTrust;
 
 /// The refusal of a job when each job slot of the service is in use.
 const FULL: Error = Error::new(Kind::Overload, "each job slot of the blocking service is in use");
@@ -44,15 +45,22 @@ impl Blocking {
     /// nothing, when each job slot is in use or the budget cannot hold the job, and with
     /// [`Kind::Cancelled`] when the service stopped or the job panicked.
     pub async fn run<T: Send + 'static>(&self, job: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
-        let mut waiter = self.submitter.submit(job).map_err(|refused| match refused.reason {
-            Reason::Full => FULL,
-            Reason::Budget(_) => BUDGET,
-            _ => ENDED,
-        })?;
+        let mut waiter = submit(&self.submitter, job)?;
         waiter.wait().await.map_err(|failed| match failed {
             Failed::Panicked => PANICKED,
             _ => ENDED,
         })
+    }
+
+    /// The explicit host trust profile, whose evaluations are jobs here, for
+    /// [`Trust::Host`](rsnetwork::tls::Trust::Host). When the service has no free slot, a
+    /// handshake ends with [`Kind::Overload`]. An evaluation keeps its slot until the operating
+    /// system returns, also when its connection ends first. Refuses with [`Kind::Unsupported`] on
+    /// a target with no trust service.
+    pub fn host_trust(&self) -> Result<HostTrust, Error> {
+        let submitter = self.submitter.clone();
+        // The evaluation gives its verdict to the connection, so nothing waits for the job.
+        HostTrust::new(move |evaluation| submit(&submitter, move || evaluation.run()).map(drop))
     }
 
     /// Looks up the addresses of `host` with the resolver of the system, as one blocking job.
@@ -87,4 +95,15 @@ impl Blocking {
         self.run(move || rsnetwork::host::addresses((name.as_str(), port), addresses_max).map(|found| (found, held)))
             .await
     }
+}
+
+fn submit<T: Send + 'static>(
+    submitter: &Submitter,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<Waiter<T>, Error> {
+    submitter.submit(job).map_err(|refused| match refused.reason {
+        Reason::Full => FULL,
+        Reason::Budget(_) => BUDGET,
+        _ => ENDED,
+    })
 }

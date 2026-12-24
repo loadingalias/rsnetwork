@@ -45,6 +45,7 @@
 
 mod anchors;
 pub(crate) mod export;
+pub(crate) mod host_trust;
 pub(crate) mod memory;
 mod peer;
 mod profile;
@@ -54,20 +55,24 @@ pub(crate) mod stream;
 mod tunnel;
 
 use core::alloc::Layout;
+use core::error::Error as _;
 use core::fmt;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::{Context, Poll};
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use host_trust::{Pending, Signatures, Verdict, verified};
 use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
 use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Violation};
 use rscrypto_rustls::kx_group::{P256Group, X25519Group, X25519MlKem768Group};
 use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
-use rustls::client::{ClientSessionStore, verify_server_name};
+use rustls::client::danger::ServerVerifier;
+use rustls::client::{ClientHandshake, ClientSessionStore, verify_server_name};
 use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{Credentials, Identity as Chain, SelectedCredential, SingleCredential};
 use rustls::crypto::{CryptoProvider, TicketProducer, TicketerFactory};
@@ -81,12 +86,14 @@ use rustls::server::{
 };
 use rustls::{
     ClientSide, CommonState, ConnectionTrafficSecrets, ExtractedSecrets, HandshakeKind, KeyingMaterialExporter,
-    MessageHandler, RootCertStore, ServerSide, SideData, SupportedCipherSuite, Tcp, TlsInputBuffer,
+    MessageHandler, RootCertStore, ServerSide, SideData, SupportedCipherSuite, Tcp, TlsInputBuffer, Transport,
+    VerifyPeerIdentity,
 };
 use sent::Sent;
 
 pub use anchors::{ANCHOR_BYTES_MAX, Anchors, DIRECTORY_ENTRIES_MAX, Source};
 pub use export::{EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX, ExportError, RESERVED_LABEL_PREFIX};
+pub use host_trust::{Evaluation, HostService, HostTrust};
 pub use profile::{CipherSuite, ClassicalSelection, KeyExchangeProfile, Profile};
 pub use rscrypto::ChaCha20Rng;
 pub use rustls::pki_types::pem::PemObject;
@@ -135,15 +142,18 @@ pub enum Resumption {
     Process(NonZeroUsize),
 }
 
-/// The anchors that the chain of a server must reach. rscrypto verifies each chain, with no
-/// network request.
+/// The trust profile of a client: what verifies the chain of a server, and to which anchors.
 #[derive(Clone, Copy, Debug)]
 pub enum Trust<'a> {
     /// The anchors of the operating system, which [`Anchors::system`] read: the default trust
-    /// profile.
+    /// profile. rscrypto verifies each chain, with no network request.
     System(&'a Anchors),
-    /// Only these roots. They replace the anchors of the operating system.
+    /// Only these roots. They replace the anchors of the operating system. rscrypto verifies each
+    /// chain, with no network request.
     Roots(&'a [CertificateDer<'a>]),
+    /// The trust service of the operating system verifies each chain, and rscrypto does not: the
+    /// explicit host trust profile.
+    Host(&'a HostTrust),
 }
 
 /// The choices of a TLS client.
@@ -151,7 +161,7 @@ pub enum Trust<'a> {
 pub struct ClientOptions<'a> {
     /// The key exchange and cipher suites to offer.
     pub profile: Profile<'a>,
-    /// The anchors that the chain of the server must reach.
+    /// What verifies the chain of the server.
     pub trust: Trust<'a>,
     /// The identity of the client, for a server that asks for one (mTLS), or `None`.
     pub identity: Option<Identity>,
@@ -368,6 +378,7 @@ impl ClientConfig {
 
     /// Prepares the trust anchors and the caller's certificate revocation lists once for TLS and QUIC.
     /// A malformed list refuses configuration. With lists present, the verifier checks each issuer in the chain.
+    /// The trust service of [`Trust::Host`] takes no list, so a list then gives [`Kind::Misuse`].
     pub fn with_crls(
         options: ClientOptions<'_>,
         crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
@@ -385,17 +396,25 @@ impl ClientConfig {
             Resumption::Off => None,
             Resumption::Process(sessions) => Some(Arc::new(ClientStore::new(options.budget, sessions.get())?)),
         };
-        let (roots, anchors) = match options.trust {
-            Trust::System(anchors) => (Arc::clone(&anchors.roots), Some(Arc::clone(&anchors.source))),
-            Trust::Roots(list) => (roots(list)?, None),
+        let (verifier, trust): (Arc<dyn ServerVerifier>, _) = match options.trust {
+            Trust::System(anchors) => (
+                prepared(Arc::clone(&anchors.roots), crls)?,
+                Profiled::System(Arc::clone(&anchors.source)),
+            ),
+            Trust::Roots(list) => (prepared(roots(list)?, crls)?, Profiled::Roots),
+            Trust::Host(trust) => {
+                if crls.into_iter().next().is_some() {
+                    return Err(Error::new(
+                        Kind::Misuse,
+                        "the host trust service takes no revocation list of the caller",
+                    ));
+                }
+                (Arc::new(Signatures), Profiled::Host(trust.clone()))
+            }
         };
-        let verifier = rscrypto_rustls::verify::PreparedServerVerifier::builder(roots)
-            .with_crls(crls)
-            .build()
-            .map_err(|_| Error::new(Kind::Misuse, "the TLS verifier refused the revocation lists"))?;
         let builder = rustls::ClientConfig::builder_with_details(provider, options.clock)
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier));
+            .with_custom_certificate_verifier(verifier);
         let mut config = match options.identity {
             None => builder.with_no_client_auth(),
             Some(identity) => {
@@ -428,7 +447,7 @@ impl ClientConfig {
                     .profile
                     .key_exchange
                     .if_classical(ClassicalSelection::PeerSelected),
-                anchors,
+                trust,
             },
             cost: Cost::client(options.protocols, identity),
             own: Arc::new(Owns::new(own)),
@@ -521,7 +540,7 @@ impl ServerConfig {
                     .profile
                     .key_exchange
                     .if_classical(ClassicalSelection::NoHybridOffer),
-                anchors: None,
+                trust: Profiled::Roots,
             },
             cost: Cost::server(options.client_roots),
             own: Arc::new(Owns::new(own)),
@@ -595,6 +614,18 @@ fn roots(roots: &[CertificateDer<'_>]) -> Result<Arc<RootCertStore>, Error> {
             .map_err(|_| Error::new(Kind::Misuse, "a trust root is not a valid certificate"))?;
     }
     Ok(Arc::new(store))
+}
+
+/// The verifier of the chains to `roots`, with the revocation lists `crls`.
+fn prepared(
+    roots: Arc<RootCertStore>,
+    crls: impl IntoIterator<Item = CertificateRevocationListDer<'static>>,
+) -> Result<Arc<dyn ServerVerifier>, Error> {
+    let verifier = rscrypto_rustls::verify::PreparedServerVerifier::builder(roots)
+        .with_crls(crls)
+        .build()
+        .map_err(|_| Error::new(Kind::Misuse, "the TLS verifier refused the revocation lists"))?;
+    Ok(Arc::new(verifier))
 }
 
 /// The certificate chain of an identity. Refuses an empty chain.
@@ -740,7 +771,7 @@ pub struct Negotiated<'a> {
     pub peer: Option<Peer<'a>>,
 }
 
-/// How the peer of a connection authenticated: the certificate that the trust anchors verified.
+/// How the peer of a connection authenticated: the certificate that the trust profile verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer<'a> {
     /// The DER of the end-entity certificate of the peer.
@@ -751,36 +782,78 @@ pub struct Peer<'a> {
     pub trust: Verifier<'a>,
 }
 
-/// The trust profile that verified a chain. rscrypto verified each signature of the chain.
+/// The trust profile that verified a chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verifier<'a> {
     /// The roots of the configuration: [`Trust::Roots`] of a client, or the client roots of a
-    /// server.
+    /// server. rscrypto verified each signature of the chain.
     Roots,
-    /// The anchors of the operating system, from this source: [`Trust::System`]. The policy that
-    /// a platform applies only in its own verifier does not apply, for example certificate
-    /// transparency and a distrust after a date.
+    /// The anchors of the operating system, from this source: [`Trust::System`]. rscrypto verified
+    /// each signature of the chain. The policy that a platform applies only in its own verifier
+    /// does not apply, for example certificate transparency and a distrust after a date.
     System(&'a Source),
+    /// This trust service of the operating system, with its own cryptography: [`Trust::Host`].
+    /// rscrypto did not verify the chain, only the signature of the handshake.
+    Host(HostService),
+}
+
+/// The trust profile of a configuration: the owned form of [`Verifier`].
+#[derive(Clone, Debug)]
+enum Profiled {
+    Roots,
+    System(Arc<Source>),
+    Host(HostTrust),
 }
 
 /// What a configuration adds to the facts of each of its handshakes.
 #[derive(Clone, Debug)]
 pub(crate) struct Report {
     pub(crate) if_classical: Option<ClassicalSelection>,
-    /// The source of the anchors of the system, or `None` for the roots of the configuration.
-    anchors: Option<Arc<Source>>,
+    trust: Profiled,
+}
+
+impl Report {
+    /// Whether the trust profile has a deadline, which needs the clock of the host.
+    fn timed(&self) -> bool {
+        matches!(&self.trust, Profiled::Host(trust) if trust.timed())
+    }
+
+    /// The verdict of the host trust service on the chain in `state`, or `None` in a profile
+    /// whose own verifier checks the chain. The first call submits the chain, and `pending` keeps
+    /// the wait until the caller gave the verdict to rustls.
+    pub(crate) fn verdict<T: Transport>(
+        &self,
+        state: &VerifyPeerIdentity<ClientSide, T>,
+        pending: &mut Option<Pending>,
+        budget: &Budget,
+        now: Option<Instant>,
+    ) -> Poll<Option<Verdict>> {
+        let Profiled::Host(trust) = &self.trust else {
+            return Poll::Ready(None);
+        };
+        let waits = match pending {
+            Some(waits) => waits,
+            None => match trust.ask(state, budget, now) {
+                Ok(asked) => pending.insert(asked),
+                Err(refusal) => return Poll::Ready(Some(Err(refusal))),
+            },
+        };
+        waits.verdict(now).map(Some)
+    }
 }
 
 impl Peer<'_> {
     /// Whether the certificate is valid for `name`, a DNS name or an IP address, by its subject
     /// alternative names. A pool asks before a connection serves another name of its server
     /// ([`Pool::coalesce`](crate::client::pool::Pool::coalesce)): the handshake checked the chain
-    /// of the certificate, and this checks only the name.
+    /// of the certificate, and this checks only the name. A chain that the host trust service
+    /// verified gives `false`: the policy of the service can depend on the name that it checked.
     pub fn covers(&self, name: &str) -> bool {
         let certificate = CertificateDer::from(self.certificate);
-        ServerName::try_from(name).is_ok_and(|name| {
-            ParsedCertificate::try_from(&certificate).is_ok_and(|parsed| verify_server_name(&parsed, &name).is_ok())
-        })
+        !matches!(self.trust, Verifier::Host(_))
+            && ServerName::try_from(name).is_ok_and(|name| {
+                ParsedCertificate::try_from(&certificate).is_ok_and(|parsed| verify_server_name(&parsed, &name).is_ok())
+            })
     }
 }
 
@@ -818,32 +891,70 @@ pub enum Closure {
     Reset,
 }
 
-/// The rustls connection of one end during the handshake.
+/// The rustls handshake of one end.
 enum Session {
-    Client(rustls::Connection<ClientSide, Tcp>),
+    Client(ClientHandshake),
     Server(rustls::Connection<ServerSide, Tcp>),
 }
 
 impl Session {
-    fn common(&self) -> &CommonState {
+    /// The state of a client that waits for the check of the identity of its server.
+    fn check(&self) -> Option<&VerifyPeerIdentity<ClientSide, Tcp>> {
         match self {
-            Self::Client(connection) => connection,
-            Self::Server(connection) => connection,
+            Self::Client(ClientHandshake::VerifyServerIdentity(state)) => Some(state),
+            _ => None,
         }
     }
 
-    /// Reads the records that `input` shows, and writes the handshake output into `output`.
-    fn read(&mut self, input: &mut View<'_>, output: &mut Vec<u8>) -> Result<(), Error> {
+    /// The connection, when the handshake completed.
+    fn completed(&self) -> Option<&CommonState> {
         match self {
-            Self::Client(connection) => read(connection.read_tls(input, output)),
-            Self::Server(connection) => read(connection.read_tls(input, output)),
+            Self::Client(ClientHandshake::Complete(connection)) => Some(connection),
+            Self::Server(connection) if !connection.is_handshaking() => Some(connection),
+            _ => None,
         }
+    }
+
+    /// Reads the records that `input` shows, and writes the handshake output into `output`. A
+    /// client that waits for the check of its server takes `verdict` first, or asks the verifier
+    /// of the configuration when it is `None`.
+    fn read(self, input: &mut View<'_>, output: &mut Vec<u8>, verdict: Option<Verdict>) -> Result<Self, Error> {
+        match self {
+            Self::Client(state) => read_client(state, input, output, verdict)
+                .map(Self::Client)
+                .map_err(|error| refused(&error)),
+            Self::Server(mut connection) => {
+                read_server(connection.read_tls(input, output))?;
+                Ok(Self::Server(connection))
+            }
+        }
+    }
+}
+
+fn read_client(
+    mut state: ClientHandshake,
+    input: &mut View<'_>,
+    output: &mut Vec<u8>,
+    verdict: Option<Verdict>,
+) -> Result<ClientHandshake, rustls::Error> {
+    if let ClientHandshake::VerifyServerIdentity(check) = state {
+        state = match verdict {
+            Some(verdict) => {
+                let verified = verified(&check, verdict);
+                check.continue_with(verified, output)
+            }
+            None => check.with_config(output),
+        }?;
+    }
+    match state {
+        ClientHandshake::NeedsInput(needs) => needs.process(input, output),
+        state => Ok(state),
     }
 }
 
 /// Runs the handler of the records of one read. The handshake gives no application data: 0-RTT
 /// is off, and the input ends at the record that completes the handshake.
-fn read<S: SideData>(mut handler: MessageHandler<'_, '_, S>) -> Result<(), Error> {
+fn read_server(mut handler: MessageHandler<'_, '_, ServerSide>) -> Result<(), Error> {
     match handler.next_payload() {
         None => Ok(()),
         Some(Err(error)) => Err(refused(&error)),
@@ -865,12 +976,13 @@ impl Kernel {
     /// The connection after the handshake of `session`, its traffic keys, and its exporter.
     fn new(session: Session) -> Result<(Self, ExtractedSecrets, KeyingMaterialExporter), Error> {
         match session {
-            Session::Client(connection) => {
+            Session::Client(ClientHandshake::Complete(connection)) => {
                 keys(connection).map(|(secrets, kernel, exporter)| (Self::Client(kernel), secrets, exporter))
             }
             Session::Server(connection) => {
                 keys(connection).map(|(secrets, kernel, exporter)| (Self::Server(kernel), secrets, exporter))
             }
+            Session::Client(_) => Err(no_keys()),
         }
     }
 
@@ -1212,7 +1324,7 @@ enum Phase {
     Handshake(Session),
     /// The record layer of the core protects each record.
     Records(Records),
-    /// rustls did not give the traffic keys, so the connection ended.
+    /// rustls refused, or did not give the traffic keys, so the connection ended.
     Failed,
 }
 
@@ -1246,7 +1358,7 @@ pub(crate) struct Facts {
     protocol: Option<Protocol>,
     handshake: Handshake,
     peer: Option<Evidence>,
-    anchors: Option<Arc<Source>>,
+    trust: Profiled,
 }
 
 /// The authentication of the peer, which the connection keeps: a copy of its end-entity
@@ -1268,7 +1380,11 @@ impl Facts {
             peer: self.peer.as_ref().map(|evidence| Peer {
                 certificate: &evidence.certificate,
                 authentication: evidence.authentication,
-                trust: self.anchors.as_deref().map_or(Verifier::Roots, Verifier::System),
+                trust: match &self.trust {
+                    Profiled::Roots => Verifier::Roots,
+                    Profiled::System(source) => Verifier::System(source),
+                    Profiled::Host(trust) => Verifier::Host(trust.service()),
+                },
             }),
         }
     }
@@ -1335,7 +1451,7 @@ impl Facts {
                 _ => return Err(Error::new(Kind::Unsupported, "unknown TLS handshake kind")),
             },
             peer,
-            anchors: report.anchors.clone(),
+            trust: report.trust.clone(),
         }))
     }
 }
@@ -1423,22 +1539,26 @@ impl Region {
     }
 }
 
-/// The view of an input region that rustls reads: the bytes after the ones that it discarded, up
-/// to the end of the records that it can see.
+/// The view of the input region that rustls reads: the bytes after the ones that it discarded, up
+/// to the end of the records that it can see. With no region, it shows no byte.
 struct View<'a> {
-    region: &'a mut Region,
+    region: Option<&'a mut Region>,
     notified: &'a mut bool,
     ended: bool,
 }
 
 impl TlsInputBuffer for View<'_> {
     fn slice_mut(&mut self) -> &mut [u8] {
-        let Region { backing, start, seen } = &mut *self.region;
+        let Some(Region { backing, start, seen }) = self.region.as_deref_mut() else {
+            return &mut [];
+        };
         backing.bytes_mut().get_mut(*start..*seen).unwrap_or_default()
     }
 
     fn discard(&mut self, len: usize) {
-        self.region.start = self.region.start.saturating_add(len).min(self.region.seen);
+        if let Some(region) = self.region.as_deref_mut() {
+            region.start = region.start.saturating_add(len).min(region.seen);
+        }
     }
 
     fn received_close_notify(&mut self) {
@@ -1611,8 +1731,10 @@ pub struct Tls<E> {
     own: Arc<Owns>,
     /// The store of the session tickets of a client, until the hand-off.
     tickets: Option<Arc<ClientStore>>,
-    /// The capacity that the next rustls call waits for.
-    wait: Option<u64>,
+    /// What the next rustls call waits for: capacity, or the verdict on the server.
+    wait: Option<Blocked>,
+    /// The evaluation of the host trust service, until rustls took its verdict.
+    pending: Option<Pending>,
     budget: Budget,
     limits: Limits,
     /// The region that the engine reads, or `None` when no received byte is pending.
@@ -1705,12 +1827,12 @@ impl<E: Engine> Tls<E> {
                     Some(offer) => builder.with_alpn(offer),
                     None => builder,
                 }
-                .build(bytes)
+                .start_handshake(bytes)
             })
         });
         written.settle(OUTPUT_REFUSED)?;
         held.after(0, &own);
-        let session = session.map_err(|error| refused(&error))?;
+        let session = ClientHandshake::NeedsInput(session.map_err(|error| refused(&error))?);
         Ok(Self::new(
             (Session::Client(session), stream, config.report.clone()),
             (held, config.cost, Arc::clone(&config.own), config.store.clone()),
@@ -1780,6 +1902,7 @@ impl<E: Engine> Tls<E> {
             own,
             tickets,
             wait: None,
+            pending: None,
             budget: budget.clone(),
             limits,
             region: None,
@@ -1814,6 +1937,11 @@ impl<E: Engine> Tls<E> {
     /// A receive can put bytes directly in the TLS region, outside the host queue.
     pub(crate) fn has_input(&self) -> bool {
         self.region.is_some() || self.next.is_some() || self.unqueued.is_some() || self.inbound.front().is_some()
+    }
+
+    /// Whether the handshake waits for the check of the server, which needs no more input.
+    fn checks(&self) -> bool {
+        matches!(&self.phase, Phase::Handshake(session) if session.check().is_some())
     }
 
     /// The connection with `engine` in place of its inner engine, with each other part.
@@ -1864,18 +1992,19 @@ impl<E: Engine> Tls<E> {
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
+        now: Option<Instant>,
         drive: impl FnOnce(&mut E, &mut Inbound, &mut Outbound) -> (Option<T>, Turn),
     ) -> Result<(Option<T>, Turn), Fault> {
         let mut work = Work::default();
         self.wait = None;
         self.take_queued(inbound)?;
         let stopped = loop {
-            if !self.has_input() {
+            if !self.has_input() && !self.checks() {
                 break false;
             }
-            self.handshake(inbound.ended() && inbound.front().is_none(), &mut work)?;
+            let limited = self.handshake(inbound.ended() && inbound.front().is_none(), &mut work, now)?;
             self.complete_from_next()?;
-            let stopped = self.open(&mut work)?;
+            let stopped = self.open(&mut work)? || limited;
             // A region with no pending byte is done: an idle connection keeps no input region.
             if self.region.as_ref().is_some_and(|region| region.pending().is_empty()) {
                 self.region = None;
@@ -1896,18 +2025,20 @@ impl<E: Engine> Tls<E> {
             self.closure = Some(Closure::Notified);
             self.inbound.end();
         }
-        let input_ended = inbound.ended() && inbound.front().is_none() && self.next.is_none();
+        // The input ends after the work on the bytes before its end. Plaintext that waits for a
+        // place stops the open, so it is a part of that work.
+        let input_ended =
+            inbound.ended() && inbound.front().is_none() && self.next.is_none() && !stopped && self.wait.is_none();
         // After a reset, the rest of a record never comes, and its first bytes had no
         // authentication: the reset drops them, and ends the input as a reset.
-        if input_ended && inbound.is_reset() && !stopped && self.wait.is_none() {
+        if input_ended && inbound.is_reset() {
             self.region = None;
         }
-        // Plaintext that waits for a place stops the open, so it is not the end of the input.
         let partial = self.region.is_some() || self.unqueued.is_some();
-        if input_ended && partial && !stopped && self.wait.is_none() {
+        if input_ended && partial {
             return Err(Error::new(Kind::Partial, "the transport ended inside a TLS record").into());
         }
-        if input_ended && !partial && !self.inbound.ended() {
+        if input_ended && !self.inbound.ended() {
             if handshaking {
                 let error = if inbound.is_reset() {
                     crate::drive::HANDSHAKE_RESET
@@ -1942,7 +2073,10 @@ impl<E: Engine> Tls<E> {
             self.end = Some(end);
         }
         self.flush(outbound);
-        let deadline = inner.and_then(|turn| turn.deadline);
+        let deadline = match inner {
+            Some(turn) => turn.deadline,
+            None => self.pending.as_ref().and_then(|pending| pending.deadline),
+        };
         // The next turn opens the records that waited for a place, or reads the queued bytes that
         // the full input region had no room for.
         let more = if stopped {
@@ -1952,8 +2086,8 @@ impl<E: Engine> Tls<E> {
         };
         let progress = if let Some(end) = self.end {
             self.ending(end)
-        } else if let Some(units) = self.wait {
-            Progress::Blocked(Blocked::Capacity(units))
+        } else if let Some(blocked) = self.wait {
+            Progress::Blocked(blocked)
         } else if more || work.reached(&self.limits.turn) {
             Progress::Pending
         } else if waiting(&self.host, &self.written) > 0 {
@@ -2085,63 +2219,91 @@ impl<E: Engine> Tls<E> {
         }
     }
 
-    /// Runs the handshake on the complete records of the input region, one record at a time.
+    /// Runs the handshake on the complete records of the input region, one record at a time. A
+    /// client checks the identity of its server between two records. Gives whether a limit of the
+    /// turn left work.
+    ///
     /// When the handshake completes, it gives the traffic keys to the record layer. rustls then
     /// holds no part of a message, because the record that completes the handshake ends at a key
     /// change (RFC 8446, section 5.1).
-    fn handshake(&mut self, ended: bool, work: &mut Work) -> Result<(), Error> {
+    fn handshake(&mut self, ended: bool, work: &mut Work, now: Option<Instant>) -> Result<bool, Error> {
         loop {
-            if !matches!(self.phase, Phase::Handshake(_)) {
-                return Ok(());
-            }
-            self.complete_from_next()?;
-            let (Phase::Handshake(session), Some(region)) = (&mut self.phase, &mut self.region) else {
-                return Ok(());
+            let Phase::Handshake(session) = &self.phase else {
+                return Ok(false);
             };
-            region.seen = region.seen.max(region.start);
-            let unread = region.unread();
-            let next = match unread {
-                // rustls refuses a header that is longer than a record, with its alert.
-                [_, _, _, high, low, ..] if usize::from(u16::from_be_bytes([*high, *low])) > PROTECTED_MAX => HEADER,
-                _ => record_end(unread, &[]),
+            // The check reads no new record: the ones that rustls keeps can hold the next message.
+            let (verdict, next) = if let Some(state) = session.check() {
+                match self.report.verdict(state, &mut self.pending, &self.budget, now) {
+                    Poll::Ready(verdict) => (verdict, 0),
+                    Poll::Pending => {
+                        self.wait = Some(Blocked::Verdict);
+                        return Ok(false);
+                    }
+                }
+            } else {
+                self.complete_from_next()?;
+                let Some(region) = &self.region else {
+                    return Ok(false);
+                };
+                let unread = region.unread();
+                let next = match unread {
+                    // rustls refuses a header that is longer than a record, with its alert.
+                    [_, _, _, high, low, ..] if usize::from(u16::from_be_bytes([*high, *low])) > PROTECTED_MAX => {
+                        HEADER
+                    }
+                    _ => record_end(unread, &[]),
+                };
+                if next > unread.len() {
+                    return Ok(false);
+                }
+                (None, next)
             };
-            if next > unread.len() || work.reached(&self.limits.turn) {
-                return Ok(());
+            if work.reached(&self.limits.turn) {
+                return Ok(true);
             }
             // rustls can read each byte that it did not discard, up to the end of this record. A
             // call that the budget cannot pay for waits.
-            let visible = region.seen + next - region.start;
+            let visible = self.region.as_ref().map_or(0, |region| region.seen - region.start) + next;
             let own = self.own.get();
             if let Err(units) = self.held.charge(own.work(self.cost.read, visible)) {
-                self.wait = Some(units);
-                return Ok(());
+                self.wait = Some(Blocked::Capacity(units));
+                return Ok(false);
             }
             if let Err(units) = self.written.room(own.flight()) {
                 self.held.after(0, &own);
-                self.wait = Some(units);
-                return Ok(());
+                self.wait = Some(Blocked::Capacity(units));
+                return Ok(false);
             }
-            region.seen += next;
+            if let Some(region) = &mut self.region {
+                region.seen += next;
+            }
             work.add(next, 1);
+            let Phase::Handshake(session) = core::mem::replace(&mut self.phase, Phase::Failed) else {
+                return Ok(false);
+            };
             let mut view = View {
-                region,
+                region: self.region.as_mut(),
                 notified: &mut self.notified,
                 ended,
             };
             let stream = self.stream.as_ref();
             let Bytes { bytes, charge, .. } = &mut self.written;
             let read = memory::handshake(&mut self.held, charge, || {
-                scoped(stream, || session.read(&mut view, bytes))
+                scoped(stream, || session.read(&mut view, bytes, verdict))
             });
+            self.pending = None;
             self.written.settle(OUTPUT_REFUSED)?;
             self.held.after(visible, &own);
-            read?;
-            if !session.common().is_handshaking() {
-                let identity = session.common().peer_identity();
-                let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
-                self.held.finished(peer, evidence, &own);
-                return self.hand_off(peer, evidence);
-            }
+            let session = read?;
+            let Some(connection) = session.completed() else {
+                self.phase = Phase::Handshake(session);
+                continue;
+            };
+            let identity = connection.peer_identity();
+            let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
+            self.held.finished(peer, evidence, &own);
+            let facts = Facts::of(connection, &self.report)?;
+            return self.hand_off(session, facts, (peer, evidence)).map(|()| false);
         }
     }
 
@@ -2149,17 +2311,14 @@ impl<E: Engine> Tls<E> {
     /// numbers of rustls. A client keeps one copy of the `peer` bytes of the chain of the server
     /// for its tickets, and each end keeps the `evidence` bytes of the end-entity certificate of
     /// its peer.
-    fn hand_off(&mut self, peer: u64, evidence: u64) -> Result<(), Error> {
+    fn hand_off(&mut self, session: Session, facts: Option<Facts>, (peer, evidence): (u64, u64)) -> Result<(), Error> {
         if self.region.as_ref().is_some_and(|region| region.start < region.seen) {
             return Err(Error::new(
                 Kind::Unsupported,
                 "rustls kept a part of the handshake when it completed",
             ));
         }
-        let Phase::Handshake(session) = core::mem::replace(&mut self.phase, Phase::Failed) else {
-            return Ok(());
-        };
-        self.facts = Facts::of(session.common(), &self.report)?;
+        self.facts = facts;
         let (kernel, secrets, exporter) = Kernel::new(session)?;
         let kept = match kernel {
             Kernel::Client(_) => peer,
@@ -2504,7 +2663,7 @@ impl<E: Engine> Tls<E> {
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<E::Event>, Turn) {
-        self.run(inbound, outbound, |engine, input, output| {
+        self.run(inbound, outbound, now, |engine, input, output| {
             let (event, mut turn) = engine.drive(input, output, now);
             // Sealing can acknowledge the application's last output. An inner TLS layer can
             // still need Io::output for close_notify even when its output queue is empty.
@@ -2520,11 +2679,12 @@ impl<E: Engine> Tls<E> {
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
+        now: Option<Instant>,
         drive: impl FnOnce(&mut E, &mut Inbound, &mut Outbound) -> (Option<T>, Turn),
     ) -> (Option<T>, Turn) {
         let end = match self.end {
             Some(end) => end,
-            None => match self.turn(inbound, outbound, drive) {
+            None => match self.turn(inbound, outbound, now, drive) {
                 Ok(result) => return result,
                 Err(fault) => {
                     let error = self.fail(fault);
@@ -2593,7 +2753,17 @@ impl<E: Engine> Engine for Tls<E> {
     }
 
     fn timed(&self) -> bool {
-        self.engine.timed()
+        self.engine.timed() || self.report.timed()
+    }
+
+    /// The outer TLS of a tunnel waits first, because the handshake with the origin runs in it.
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let outer = self.tunnel.as_ref().and_then(|tunnel| tunnel.outer.as_ref());
+        match (&self.pending, outer) {
+            (Some(pending), _) => pending.poll(cx),
+            (None, Some(outer)) => outer.poll_verdict(cx),
+            (None, None) => Poll::Ready(()),
+        }
     }
 
     fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
@@ -2741,6 +2911,12 @@ impl<E: fmt::Debug> fmt::Debug for Tls<E> {
 /// The error that ends a connection, from the error of rustls. It keeps no text of the peer.
 pub(crate) fn refused(error: &rustls::Error) -> Error {
     match error {
+        // An evaluation of the host trust service that gave no decision on the chain.
+        rustls::Error::InvalidCertificate(CertificateError::Other(other))
+            if let Some(error) = other.source().and_then(<dyn core::error::Error>::downcast_ref::<Error>) =>
+        {
+            *error
+        }
         rustls::Error::InvalidCertificate(certificate) => Error::new(
             Kind::Trust,
             match certificate {

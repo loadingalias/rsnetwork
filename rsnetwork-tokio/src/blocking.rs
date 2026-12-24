@@ -7,7 +7,10 @@ use std::panic;
 
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host;
+use rsnetwork::tls::HostTrust;
 use tokio::runtime::Handle;
+
+const NO_RUNTIME: Error = Error::new(Kind::Unsupported, "no Tokio runtime is active");
 
 /// The refusal of a job that the runtime dropped before it ran, at its shutdown.
 const DROPPED: Error = Error::new(Kind::Cancelled, "the runtime shut down before the blocking job ended");
@@ -59,6 +62,25 @@ impl Blocking {
             .map(|(addresses, ())| addresses))
     }
 
+    /// The explicit host trust profile, whose evaluations are jobs here, for
+    /// [`Trust::Host`](rsnetwork::tls::Trust::Host). When each place is in use, a handshake ends
+    /// with [`Kind::Overload`]. An evaluation keeps its place until the operating system returns,
+    /// also when its connection ends first. Refuses with [`Kind::Unsupported`] on a target with no
+    /// trust service.
+    pub fn host_trust(&self) -> Result<HostTrust, Error> {
+        let service = self.service.clone();
+        HostTrust::new(move |evaluation| {
+            let place = service.reserve()?;
+            let runtime = Handle::try_current().map_err(|_| NO_RUNTIME)?;
+            // The evaluation gives its verdict to the connection, so no task joins the job.
+            drop(runtime.spawn_blocking(move || {
+                let _place = place;
+                evaluation.run();
+            }));
+            Ok(())
+        })
+    }
+
     /// Keeps the caller's admission with the worker and then its result, also after cancellation.
     pub(crate) async fn lookup_with<T: Send + 'static>(
         &self,
@@ -79,7 +101,7 @@ impl Blocking {
 }
 
 async fn run<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
-    let runtime = Handle::try_current().map_err(|_| Error::new(Kind::Unsupported, "no Tokio runtime is active"))?;
+    let runtime = Handle::try_current().map_err(|_| NO_RUNTIME)?;
     match runtime.spawn_blocking(job).await {
         Ok(result) => Ok(result),
         Err(error) if error.is_panic() => panic::resume_unwind(error.into_panic()),

@@ -17,7 +17,7 @@ use tokio::time::Sleep;
 use crate::Clock;
 use crate::stream::Stream;
 
-/// The refusal of a wait that no event of the socket, the pool, or the clock can end.
+/// The refusal of a wait that no event can end.
 const CAPACITY: Error = Error::new(
     Kind::Overload,
     "the connection waits for capacity: drop the views of its received bytes, and call again",
@@ -45,12 +45,13 @@ pub struct Socket<C: Io> {
 }
 
 /// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
-/// to the pool of the thread (`slot`), or `deadline`.
+/// to the pool of the thread (`slot`), the host trust service decides (`verdict`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
 pub struct Interest {
     read: bool,
     write: bool,
     slot: bool,
+    verdict: bool,
     deadline: Option<Deadline>,
 }
 
@@ -60,6 +61,7 @@ impl shared::Interest for Interest {
         (self.read || !other.read)
             && (self.write || !other.write)
             && (self.slot || !other.slot)
+            && (self.verdict || !other.verdict)
             && other
                 .deadline
                 .is_none_or(|other| self.deadline.is_some_and(|deadline| at(deadline) <= at(other)))
@@ -73,11 +75,13 @@ fn interest(next: Next) -> Option<Interest> {
             read,
             write,
             slot,
+            verdict,
             deadline,
         } => Some(Interest {
             read,
             write,
             slot,
+            verdict,
             deadline,
         }),
         Next::Now | Next::Released => None,
@@ -217,6 +221,7 @@ impl<C: Io> Transport for Socket<C> {
                 read: false,
                 write: false,
                 slot: false,
+                verdict: false,
                 deadline: None,
             }) => return Err(CAPACITY),
             Some(interest) => Turn::Wait(interest),
@@ -234,6 +239,7 @@ impl<C: Io> Transport for Socket<C> {
             read,
             write,
             slot: pool,
+            verdict,
             deadline,
         }: Interest,
         timer: Pin<&mut Option<Sleep>>,
@@ -246,6 +252,9 @@ impl<C: Io> Transport for Socket<C> {
         let stream = &tcp.socket().0;
         if (read && stream.poll_read_ready(cx).is_ready()) || (write && stream.poll_write_ready(cx).is_ready()) {
             self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool))??;
+            return Ok(true);
+        }
+        if verdict && self.connection.poll_verdict(cx).is_ready() {
             return Ok(true);
         }
         if !pool {

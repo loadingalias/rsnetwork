@@ -13,13 +13,13 @@ use super::{Anchors, Error, Source};
 
 // wincrypt.h. Only the first three fields of CERT_CONTEXT are read.
 #[repr(C)]
-struct Context {
+pub(in crate::tls) struct Context {
     encoding: u32,
     encoded: *const u8,
     len: u32,
 }
 
-type Store = *mut c_void;
+pub(in crate::tls) type Store = *mut c_void;
 const SYSTEM_W: *const c_char = ptr::without_provenance(10);
 const CURRENT_USER: u32 = 0x10000;
 const READ_ONLY: u32 = 0x8000;
@@ -29,10 +29,16 @@ const NO_MORE_FILES: i32 = 18;
 
 #[link(name = "crypt32")]
 unsafe extern "system" {
-    fn CertOpenStore(provider: *const c_char, encoding: u32, crypt: usize, flags: u32, name: *const u16) -> Store;
-    fn CertCloseStore(store: Store, flags: u32) -> i32;
+    pub(in crate::tls) fn CertOpenStore(
+        provider: *const c_char,
+        encoding: u32,
+        crypt: usize,
+        flags: u32,
+        name: *const u16,
+    ) -> Store;
+    pub(in crate::tls) fn CertCloseStore(store: Store, flags: u32) -> i32;
     fn CertEnumCertificatesInStore(store: Store, previous: *const Context) -> *const Context;
-    fn CertFreeCertificateContext(cert: *const Context) -> i32;
+    pub(in crate::tls) fn CertFreeCertificateContext(cert: *const Context) -> i32;
     fn CertGetValidUsages(
         count: u32,
         certs: *const *const Context,

@@ -18,8 +18,8 @@ use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimi
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Handshake, Identity, Limits, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Tls, Trust,
+    CertificateDer, ClientConfig, ClientOptions, Entropy, Handshake, HostTrust, Identity, Limits, PrivateKeyDer,
+    Resumption, ServerConfig, ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -31,6 +31,10 @@ use counting::allocations;
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
+#[cfg(target_os = "macos")]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+#[path = "fixtures/host_trust.rs"]
+mod host;
 use fixtures::{At, certificate};
 use fixtures::{clock, own_regions};
 
@@ -122,6 +126,8 @@ struct Profile {
     server: ((&'static [u8], &'static [u8]), &'static [u8]),
     /// The certificates after the leaf of the server.
     server_chain: Vec<CertificateDer<'static>>,
+    /// The trust service of the host in place of the root, or `None`.
+    host: Option<HostTrust>,
     /// The certificates after the leaf of the client, for mTLS, or `None`.
     client_chain: Option<Vec<CertificateDer<'static>>>,
     resumption: Resumption,
@@ -140,6 +146,7 @@ impl Profile {
             name,
             server: (SERVER, CA),
             server_chain: Vec::new(),
+            host: None,
             client_chain: None,
             resumption: Resumption::Off,
             connections: 1,
@@ -153,9 +160,10 @@ impl Profile {
 /// The configurations of a profile, each with its own budget for its stored sessions.
 fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     let (client_budget, server_budget) = (budget(CLIENT_END, 1 << 24), budget(SERVER_END, 1 << 24));
+    let roots = [certificate(profile.server.1)];
     let client = ClientConfig::new(ClientOptions {
         profile: Default::default(),
-        trust: Trust::Roots(&[certificate(profile.server.1)]),
+        trust: profile.host.as_ref().map_or(Trust::Roots(&roots), Trust::Host),
         identity: profile.client_chain.clone().map(|chain| identity(CLIENT, chain)),
         protocols: &[b"h2", b"http/1.1"],
         resumption: profile.resumption,
@@ -413,6 +421,14 @@ fn the_heap_of_each_end_stays_within_its_charges_in_each_profile() {
         Profile {
             server_chain: (0..60).map(|_| certificate(CA)).collect(),
             ..Profile::new("a chain larger than one record")
+        },
+        // The evaluation keeps its own copy of the chain.
+        #[cfg(target_os = "macos")]
+        Profile {
+            server: (host::SERVER, CA),
+            server_chain: [host::INTERMEDIATE; 60].map(certificate).to_vec(),
+            host: Some(host::immediate()),
+            ..Profile::new("host trust with a chain larger than one record")
         },
         // 2^11 + 1 entries: the list of entries that rustls decodes has twice their capacity.
         Profile {

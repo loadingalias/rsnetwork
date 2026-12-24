@@ -237,6 +237,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
                     None => inbound.end(),
                 },
                 Progress::Blocked(Blocked::Capacity(units)) => panic!("the budget refused {units} units"),
+                Progress::Blocked(Blocked::Verdict) => panic!("a connection with no TLS waits for a verdict"),
                 Progress::Blocked(Blocked::Streams) => {
                     let stream = consumer.reset.pop_first().expect("a reset holds the slot");
                     tracked(|| connection.close(stream)).expect("the slot of the stream is held");

@@ -752,6 +752,11 @@ pub enum Blocked {
     /// closes a stream that a reset ended, with
     /// [`h2::Connection::close`](crate::h2::Connection::close).
     Streams,
+    /// The verdict of the host trust service on the chain of the server, which a client with the
+    /// host trust profile (`tls::Trust::Host`) asks for in its handshake.
+    /// [`Io::poll_verdict`](crate::host::Io::poll_verdict) wakes a task when it comes. A
+    /// connection over TCP reads no byte before it. A QUIC connection goes on with its datagrams.
+    Verdict,
 }
 
 impl Blocked {
@@ -760,12 +765,13 @@ impl Blocked {
         matches!(self, Self::Input | Self::InputOrOutput)
     }
 
-    /// This cause for an engine with other work that waits for output to go.
+    /// This cause for an engine with other work that waits for output to go. No output helps a
+    /// handshake that waits for its verdict.
     pub(crate) const fn or_output(self) -> Self {
-        if self.reads() {
-            Self::InputOrOutput
-        } else {
-            Self::Output
+        match self {
+            Self::Verdict => Self::Verdict,
+            _ if self.reads() => Self::InputOrOutput,
+            _ => Self::Output,
         }
     }
 }

@@ -10,7 +10,7 @@ use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Pool, WriteLoan};
 use rstypes::time::Deadline;
 
 use super::{Io, Wait};
-use crate::drive::{Ecn, Endpoint, Error, Outstanding, Received};
+use crate::drive::{Blocked, Ecn, Endpoint, Error, Outstanding, Received};
 
 /// The calls of a nonblocking TCP socket that [`Tcp`] makes. A std [`TcpStream`] has them. A
 /// binding implements them for the socket of its runtime, for example a runtime that must see
@@ -193,9 +193,9 @@ pub enum Next {
     /// Call the connection now, and then pump: bytes moved, or the connection has more work.
     Now,
     /// Call the connection, and then pump, when the socket can read (`read`) or write (`write`),
-    /// when a slot returns to the pool (`slot`), or at `deadline`. With none of the three, no
-    /// event of the socket or the pool can help: the connection waits for capacity, for example
-    /// for your code to drop the views of received bytes. Call again after that.
+    /// when a slot returns to the pool (`slot`), when a verdict comes (`verdict`), or at
+    /// `deadline`. With none of the four, no event can help: the connection waits for capacity,
+    /// for example for your code to drop the views of received bytes. Call again after that.
     Wait {
         /// Wait until the socket can read.
         read: bool,
@@ -205,6 +205,9 @@ pub enum Next {
         /// is in use. [`Pool::arm`] wakes the loop at the next return. The connection holds no
         /// slot while it waits.
         slot: bool,
+        /// Wait until the host trust service decided on the server: [`Io::poll_verdict`] is
+        /// ready then. Only a TLS client with `tls::Trust::Host` waits so.
+        verdict: bool,
         /// The next deadline of the connection, or `None` when it has none.
         deadline: Option<Deadline>,
     },
@@ -297,11 +300,11 @@ impl<S: Socket> Tcp<S> {
         };
         moved |= wrote;
         let wait = connection.wait();
-        let (input, deadline) = match wait {
+        let (input, verdict, deadline) = match wait {
             Wait::Now => return Ok(Next::Now),
-            Wait::Until { blocked, deadline } => (blocked.reads(), deadline),
-            Wait::Linger { deadline } => (true, Some(deadline)),
-            Wait::Ended(_) => (false, None),
+            Wait::Until { blocked, deadline } => (blocked.reads(), blocked == Blocked::Verdict, deadline),
+            Wait::Linger { deadline } => (true, false, Some(deadline)),
+            Wait::Ended(_) => (false, false, None),
         };
         let input = input && self.reading && self.held.is_none();
         let mut starved = false;
@@ -326,6 +329,7 @@ impl<S: Socket> Tcp<S> {
             read: input && !starved,
             write: self.short,
             slot: input && starved,
+            verdict,
             deadline,
         })
     }

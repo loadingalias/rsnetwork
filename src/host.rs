@@ -80,6 +80,7 @@
 
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use core::task::{Context, Poll};
 
 use rstypes::buffer::{Backing, Lease, Pool};
 
@@ -186,6 +187,12 @@ pub trait Engine: sealed::Sealed {
     fn unqueued_bytes(&self) -> u64 {
         0
     }
+
+    /// Ready when the verdict that the engine waits for came ([`Io::poll_verdict`]). The default
+    /// waits for none: only the TLS engine of a client asks the host trust service.
+    fn poll_verdict(&self, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
 }
 
 /// Freezes a received region of the host and queues it in `inbound`, with no copy. Gives it back
@@ -273,6 +280,7 @@ pub enum Wait {
     /// - [`Blocked::InputOrOutput`]: at the first of these two. Go on receiving.
     /// - [`Blocked::Capacity`]: when that much capacity is free again.
     /// - [`Blocked::Streams`]: when the application closes an HTTP/2 stream that a reset ended.
+    /// - [`Blocked::Verdict`]: when [`Io::poll_verdict`] is ready.
     ///
     /// A host that waits only for this cause does not wake for an event that cannot help, for
     /// example a socket that can take output while the engine waits for input. Send each
@@ -366,6 +374,11 @@ pub trait Io: sealed::Sealed {
 
     /// The output that the transport has not accepted.
     fn outstanding(&self) -> Outstanding;
+
+    /// Ready when the connection waits for no verdict ([`Blocked::Verdict`]), or when the verdict
+    /// came: drive the connection again. Else the task of `cx` wakes when it comes. The
+    /// connection keeps the waker of the latest poll.
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()>;
 
     /// Gives the end of the connection when it can drop, and `None` before that: drive on, and
     /// send the output.
@@ -603,6 +616,10 @@ impl<E: Engine> Io for Connection<E> {
             outstanding.unqueued_bytes = self.engine.unqueued_bytes();
         }
         outstanding
+    }
+
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.engine.poll_verdict(cx)
     }
 
     /// Gives the end after the terminal turn, when the transport accepted each output, or after a

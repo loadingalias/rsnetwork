@@ -36,7 +36,7 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{Endpoint as Addresses, Error, Kind, Progress, Turn};
+use crate::drive::{Blocked, Endpoint as Addresses, Error, Kind, Progress, Turn};
 use crate::host::shared::{BodyStep, waking};
 use crate::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received};
 use crate::host::{Pools, SlotWait};
@@ -431,6 +431,8 @@ struct Conn {
     local: SocketAddr,
     /// The connection has work for the driver: a datagram, a call, or more events.
     dirty: bool,
+    /// The handshake waits for the verdict of the host trust service.
+    verdict: bool,
     /// The handles that the application holds: the connection and the halves of its streams.
     holders: usize,
     /// A listener gave the connection, and it waits for an accept.
@@ -593,6 +595,7 @@ impl Conn {
             deadline: None,
             local: connection.path().local,
             dirty: true,
+            verdict: false,
             holders: 0,
             queued: false,
             http: None,
@@ -936,6 +939,7 @@ impl<S: Socket> State<S> {
             let ready = !known && connection.peer_parameters().is_some();
             conn.peer_close = conn.peer_close.or_else(|| connection.peer_close());
             conn.local = connection.path().local;
+            conn.verdict = turn.progress == Progress::Blocked(Blocked::Verdict);
             if matches!(turn.progress, Progress::Terminal(_)) {
                 conn.last = Some((connection.traffic(), connection.recovery()));
             }
@@ -1229,6 +1233,17 @@ impl<S: Socket> State<S> {
             .min_by_key(|at| at.as_nanos())
     }
 
+    /// Gives work to each connection whose verdict came. Else the task of `cx` wakes when it comes.
+    fn poll_verdicts(&mut self, cx: &mut Context<'_>) {
+        for slot in &mut self.slots {
+            if let Some((Place::Client { connection, .. }, conn)) = slot.entry.as_deref_mut()
+                && conn.verdict
+            {
+                conn.dirty |= connection.poll_verdict(cx).is_ready();
+            }
+        }
+    }
+
     /// Whether a connection whose socket is in `free` has work now.
     fn dirty(&self, free: &[bool]) -> bool {
         self.sending(free).any(|conn| conn.dirty && !conn.terminal)
@@ -1400,6 +1415,7 @@ impl<S: Socket> Driver<S> {
                     for (port, free) in ports.iter().zip(&mut free) {
                         *free = port.out.is_empty();
                     }
+                    state.poll_verdicts(cx);
                     moved |= state.dirty(&free);
                     let done = state.closing.is_some() && state.drained();
                     (state.deadline(&free), answer, done)

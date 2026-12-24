@@ -5,7 +5,8 @@ moves only ciphertext. rustls runs the handshake. When the handshake completes, 
 traffic keys to the record layer of `rsnetwork`. The record layer decrypts each record in place, in
 the region that its bytes arrived in, and the engine reads its plaintext as views of that region.
 It encrypts the output of the engine straight into the ciphertext output. All cryptography comes
-from rscrypto: the handshake through the `rscrypto-rustls` provider, and each record directly.
+from rscrypto: the handshake through the `rscrypto-rustls` provider, and each record directly. Only
+[host trust](host-trust.md) verifies a certificate chain outside rscrypto.
 
 rsnetwork is in development and has no release. TLS uses rustls `0.24.0-dev.3`, a development
 release of rustls, until rustls 0.24.0 is released.
@@ -101,7 +102,7 @@ Know these limits of the anchors of the system:
 - A root that the administrator distrusts is not in the bundle: the tools of the distribution,
   `update-ca-certificates` on Debian and `update-ca-trust` on Fedora, remove it.
 - The policy that a platform applies only in its own verifier does not apply. Examples are
-  certificate transparency and a distrust after a date.
+  certificate transparency and a distrust after a date. [Host trust](host-trust.md) applies it.
 - Revocation uses only the lists that you give `ClientConfig::with_crls`.
 - A read takes at most `ANCHOR_BYTES_MAX` (4 MiB) of files or certificate data.
   It checks at most `DIRECTORY_ENTRIES_MAX` (4,096) entries per directory.
@@ -140,7 +141,7 @@ and rustls 0.24 has no default provider of the process.
 | `ClientOptions` field | Meaning |
 | --- | --- |
 | `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to offer |
-| `trust` | `Trust::System(&anchors)`: the anchors of the system. `Trust::Roots(&roots)`: only these roots, at least one |
+| `trust` | `Trust::System(&anchors)`: the anchors of the system. `Trust::Roots(&roots)`: only these roots, at least one. `Trust::Host(&host)`: the [trust service of the operating system](host-trust.md) |
 | `identity` | The certificate chain and key of the client, for a server that asks for one (mTLS), or `None` |
 | `protocols` | The ALPN names to offer, the most preferred first. Empty offers none |
 | `resumption` | `Resumption::Off`, or `Resumption::Process(n)` (see [Resumption](#resumption)) |
@@ -392,7 +393,7 @@ pool has each slot back, and the budget has each other byte back.
 | `classical_selection` | [Why this end negotiated a classical group](pq-profiles.md#read-the-result), or `None` for hybrid key exchange |
 | `protocol` | The ALPN name that the server selected, or `None` |
 | `handshake` | Without a HelloRetryRequest, `Handshake::Full` or `Handshake::Resumed`. With one, `Handshake::Retried` or `Handshake::ResumedWithRetry`. |
-| `peer` | `Some(Peer { certificate, authentication, trust })`: the DER of the end-entity certificate of the peer that your anchors verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `trust` is `Verifier::System(source)` for the anchors of the system, and `Verifier::Roots` for the roots of the configuration. `None` for a client with no certificate |
+| `peer` | `Some(Peer { certificate, authentication, trust })`: the DER of the end-entity certificate of the peer that your trust profile verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `trust` is `Verifier::System(source)` for the anchors of the system, `Verifier::Roots` for the roots of the configuration, and `Verifier::Host(service)` for [host trust](host-trust.md). `None` for a client with no certificate |
 
 ECDSA, Ed25519, and RSA are classical signatures. ML-DSA (FIPS 204, with the identifiers of RFC
 9881) is a post-quantum signature. Post-quantum key exchange and post-quantum authentication are

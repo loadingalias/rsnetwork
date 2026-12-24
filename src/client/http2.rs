@@ -1,5 +1,7 @@
 //! The HTTP/2 client: many requests at a time on one connection.
 
+use core::task::{Context, Poll};
+
 use super::ResponseDeadline;
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
@@ -1129,6 +1131,10 @@ impl Io for Http2 {
 
     fn outstanding(&self) -> Outstanding {
         self.link.outstanding()
+    }
+
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.link.poll_verdict(cx)
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted

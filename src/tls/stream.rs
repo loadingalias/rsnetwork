@@ -3,6 +3,7 @@
 //! exchange, record layer, close, and backing rules, and no second record path.
 
 use core::num::NonZeroUsize;
+use core::task::{Context, Poll};
 use core::time::Duration;
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
@@ -397,6 +398,10 @@ impl Io for Stream {
 
     fn outstanding(&self) -> Outstanding {
         self.connection.outstanding()
+    }
+
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.connection.poll_verdict(cx)
     }
 
     /// Gives the end of the stream when it can drop: after its end, when the transport accepted

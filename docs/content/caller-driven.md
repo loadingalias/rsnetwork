@@ -42,6 +42,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 | `Blocked::InputOrOutput` | The first of these two: for example, HTTP/2 DATA waits for room while the engine reads on. Go on reading, because a peer can wait for that before it reads itself. `blocked.reads()` tells it for both waits |
 | `Blocked::Capacity(n)` | `n` more bytes of capacity, for example after your code consumes a body |
 | `Blocked::Streams` | HTTP/2 only: a free stream slot. Your code closes a stream when its handler ends: with `server::Http::close`, or with `h2::Connection::close` after a reset. The HTTP/1.1 engines never give it |
+| `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself), which wakes the task of `Io::poll_verdict`. Only a client with host trust gives it |
 
 Wait only for the cause that `blocked` names. A socket can almost always take output, so a loop
 that also waits for that while the engine waits for input wakes at once, again and again. Write

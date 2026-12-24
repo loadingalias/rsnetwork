@@ -113,7 +113,7 @@ The pool gives a connection only with each of these items:
 - The peer address of the connection is one of `addresses`, the addresses that the name of the
   request resolves to.
 - Your check gives `true`. Check that the certificate of the connection is valid for the name of
-  the request, with `tls::Peer::covers`.
+  the request, with `tls::Peer::covers`. With [host trust](host-trust.md), it gives `false`.
 
 When a server answers 421 (Misdirected Request), call `alone`. The connection then serves only its
 own name. Send the request again on another connection.

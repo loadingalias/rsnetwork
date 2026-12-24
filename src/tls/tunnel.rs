@@ -166,7 +166,7 @@ impl Tunnel {
         let Some(outer) = &mut self.outer else {
             return inside(inbound, outbound);
         };
-        let (event, mut turn) = outer.run(inbound, outbound, |_, input, output| inside(input, output));
+        let (event, mut turn) = outer.run(inbound, outbound, now, |_, input, output| inside(input, output));
         if outer.negotiated().is_none()
             && let Progress::Terminal(Err(error)) = turn.progress
             && error.kind() == Kind::Trust

@@ -93,6 +93,7 @@ Wait only for the cause that `Until` names:
 | `Blocked::InputOrOutput` | The first of these two. Go on receiving: a peer can wait for that before it receives itself |
 | `Blocked::Capacity(n)` | `n` more bytes of capacity are free. A budget from `Budget::with_listener` calls your code after each release |
 | `Blocked::Streams` | HTTP/2 only: your code closes a stream that a reset ended |
+| `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself) on the server came: `Io::poll_verdict` is ready |
 
 Also wake it at `deadline`. A socket can almost always take output, so a binding that waits for
 that while the engine waits for input wakes again and again with no work.
@@ -246,7 +247,7 @@ it keeps between its polls.
 | `Stream`, `new(connection, stream, pools)` | What the binding makes its socket from, for example a connected TCP stream of the runtime. `new` sets up the socket, and refuses with its `io::Error` |
 | `connection()`, `connection_mut()` | The connection, for the calls that do not wait |
 | `turn(call, state, hold)` | One turn with no wait and no waker. Give the connection the received bytes that it does not have yet, call `call(&mut connection, now)`, and move the output on the I/O path of the binding. Give `Turn::Done(value, interest)`, `Turn::Now` when bytes moved, or `Turn::Wait(interest)`. After the close of the socket, give `Done` with what `call` gives |
-| `Interest` | What the connection waits for: the events of the socket, and a deadline. Its `host::shared::Interest::covers(other)` tells whether a wait for it wakes at each event of `other`, or before it |
+| `Interest` | What the connection waits for: the events of the socket, `Blocked::Verdict`, and a deadline. Its `host::shared::Interest::covers(other)` tells whether a wait for it wakes at each event of `other`, or before it |
 | `ready(cx, interest, timer, state)` | Make `cx` wake at each event of `interest`. When one is ready now, give the connection the bytes that came, and give `true`: the call then turns with them. Only one call of a connection waits for the socket at a time. It asks after a turn that waits, and again after each wake, before its next turn. `interest` is always that of its last turn, and no event was ready since that turn |
 | `Call<T>` | The state of one call between its polls, for example a wait for a slot of the pool. Its `Default` is the state of a new call |
 | `settle()` | Tell the connection which bytes the socket took since the last turn, with no wait, and give whether it took one. The default gives `false`, for a socket that learns them in its turn. `Exchange::delivery` calls it first |

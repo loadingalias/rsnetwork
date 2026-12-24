@@ -53,6 +53,7 @@ mod http3;
 
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -1235,6 +1236,10 @@ impl Io for Http {
 
     fn outstanding(&self) -> Outstanding {
         self.link.outstanding()
+    }
+
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.link.poll_verdict(cx)
     }
 
     /// Gives the end of the connection when it can drop: after the protocol closed, the transport

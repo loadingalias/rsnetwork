@@ -114,7 +114,8 @@ fn sent(client: &mut Connection<Tls<Client>>) -> Vec<u8> {
 }
 
 /// Replays the recorded handshake under `trust`: the source of the anchors that verified the
-/// chain (`None` for the roots of the configuration), or the kind and the reason of the refusal.
+/// chain (`None` for the roots of the configuration), or the kind and the reason of the refusal. No
+/// profile here is host trust, and no failure selects it.
 fn replay(trust: Trust<'_>) -> Result<Option<Source>, (Kind, &'static str)> {
     let mut client = client(trust, RECORDED);
     assert_eq!(
@@ -133,6 +134,7 @@ fn replay(trust: Trust<'_>) -> Result<Option<Source>, (Kind, &'static str)> {
     Ok(match negotiated.peer.expect("the server authenticated").trust {
         Verifier::Roots => None,
         Verifier::System(source) => Some(source.clone()),
+        Verifier::Host(service) => panic!("{service:?} verified a chain that it was not selected for"),
     })
 }
 

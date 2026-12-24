@@ -38,6 +38,9 @@ use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "tls/host_trust.rs"]
+mod host_trust;
 #[path = "fixtures/suites.rs"]
 mod suites;
 use fixtures::{At, certificate};
@@ -131,9 +134,13 @@ fn profile_server(
 }
 
 fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: Resumption) -> ClientConfig {
+    client_trust(Trust::Roots(&[certificate(root)]), identity, now, resumption)
+}
+
+fn client_trust(trust: Trust<'_>, identity: Option<Identity>, now: u64, resumption: Resumption) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         profile: Default::default(),
-        trust: Trust::Roots(&[certificate(root)]),
+        trust,
         identity,
         protocols: &[b"h2", b"http/1.1"],
         resumption,
@@ -821,6 +828,31 @@ fn the_end_of_input_tells_a_close_notify_from_a_transport_end_without_one() {
         (error.kind(), error.reason()),
         (Kind::Partial, "the transport ended inside a TLS record")
     );
+}
+
+/// The server sends its flight and closes its transport. A turn of the client reads one record.
+#[test]
+fn the_end_of_the_transport_waits_for_the_records_that_a_turn_limit_left() {
+    let config = client_config(CA, None, VALID, Resumption::Off);
+    let mut pair = Pair::new(&config, "server.test", &server_config(None, Resumption::Off));
+    let one = TurnLimits { frames: 1, ..TURN };
+    pair.client = client(&config, "server.test", Limits { turn: one, ..LIMITS });
+    drive(&mut pair.client, |_, _| {});
+    let mut hello = VecDeque::new();
+    take(&mut pair.client, &mut hello, 1);
+    for part in hello {
+        give(&mut pair.server, &part, Receive::Lent);
+    }
+    drive(&mut pair.server, |_, _| {});
+    let mut flight = VecDeque::new();
+    take(&mut pair.server, &mut flight, 1);
+    for part in flight {
+        give(&mut pair.client, &part, Receive::Lent);
+    }
+    pair.client.end_input();
+    drive(&mut pair.client, |_, _| {});
+    assert_eq!(pair.client_error(), None);
+    assert_eq!(pair.client.parts().0.closure(), Some(Closure::Unnotified));
 }
 
 /// The contract of `Io::reset`: output that waits can never go, so the release does not wait for

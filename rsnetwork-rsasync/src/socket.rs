@@ -109,10 +109,12 @@ pub(crate) struct Link {
 }
 
 /// What a connection waits for: input of the stream (`input`), room in the send queue for an
-/// output of `room` bytes, the kernel to take the byte before the offset `settled`, or `deadline`.
+/// output of `room` bytes, the kernel to take the byte before the offset `settled`, the decision
+/// of the host trust service (`verdict`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
 pub struct Interest {
     input: bool,
+    verdict: bool,
     room: Option<usize>,
     settled: Option<u64>,
     deadline: Option<Deadline>,
@@ -126,6 +128,7 @@ impl shared::Interest for Interest {
         }
         let at = |deadline: Deadline| deadline.instant().as_nanos();
         (self.input || !other.input)
+            && (self.verdict || !other.verdict)
             && first(self.room, other.room)
             && first(self.settled, other.settled)
             && first(self.deadline.map(at), other.deadline.map(at))
@@ -307,6 +310,9 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
                 .settled
                 .is_some_and(|end| pin!(stream.settled(end)).poll(cx).is_ready())
         {
+            return Ok(true);
+        }
+        if interest.verdict && connection.poll_verdict(cx).is_ready() {
             return Ok(true);
         }
         interest
@@ -576,6 +582,7 @@ impl Link {
             None => Ok(Turn::Now),
             Some(Interest {
                 input: false,
+                verdict: false,
                 room: None,
                 settled: None,
                 deadline: None,
@@ -587,14 +594,15 @@ impl Link {
     /// What the transport waits for, or `None` when the connection has work now. With `settles`,
     /// it also waits for the kernel to take the next byte.
     fn interest(&self, wait: Wait, settles: bool) -> Option<Interest> {
-        let (input, deadline) = match wait {
+        let (input, verdict, deadline) = match wait {
             Wait::Now => return None,
-            Wait::Until { blocked, deadline } => (blocked.reads(), deadline),
-            Wait::Linger { deadline } => (true, Some(deadline)),
-            Wait::Ended(_) => (false, None),
+            Wait::Until { blocked, deadline } => (blocked.reads(), blocked == Blocked::Verdict, deadline),
+            Wait::Linger { deadline } => (true, false, Some(deadline)),
+            Wait::Ended(_) => (false, false, None),
         };
         Some(Interest {
             input: input && self.reading && self.held.is_none(),
+            verdict,
             room: self.full,
             // The next byte that the kernel takes moves the connection.
             settled: (settles && self.accepted < self.admitted).then(|| self.accepted + 1),

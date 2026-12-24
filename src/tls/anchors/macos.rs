@@ -15,7 +15,7 @@ const USER: u32 = 0;
 const ADMIN: u32 = 1;
 const SYSTEM: u32 = 2;
 const NO_TRUST_SETTINGS: i32 = -25263;
-type Object = *const c_void;
+pub(in crate::tls) type Object = *const c_void;
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
@@ -44,10 +44,10 @@ unsafe extern "C" {
     static kCFBooleanFalse: Object;
 }
 
-struct Owned(Object);
+pub(in crate::tls) struct Owned(pub(in crate::tls) Object);
 
 impl Owned {
-    fn new(object: Object) -> Result<Self, Error> {
+    pub(in crate::tls) fn new(object: Object) -> Result<Self, Error> {
         (!object.is_null()).then_some(object).map(Self).ok_or(UNREADABLE)
     }
 }

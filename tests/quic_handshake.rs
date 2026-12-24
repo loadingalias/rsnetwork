@@ -12,6 +12,9 @@ use std::sync::Arc;
 mod early;
 #[path = "quic/endpoint.rs"]
 mod endpoint;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "quic/host_trust.rs"]
+mod host_trust;
 
 use rsnetwork::buffer::Backing;
 use rsnetwork::drive::{Error, Kind, Progress};
@@ -74,9 +77,13 @@ fn client_config(root: &[u8], resumption: Resumption) -> ClientConfig {
 }
 
 fn client_profile(root: &[u8], resumption: Resumption, profile: Profile<'_>) -> ClientConfig {
+    client_trust(Trust::Roots(&[certificate(root)]), resumption, profile)
+}
+
+fn client_trust(trust: Trust<'_>, resumption: Resumption, profile: Profile<'_>) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         profile,
-        trust: Trust::Roots(&[certificate(root)]),
+        trust,
         identity: None,
         protocols: &[ALPN],
         resumption,

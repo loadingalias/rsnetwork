@@ -407,6 +407,8 @@ threads and its jobs, and charges each job to the budget of the runtime:
 - `blocking.lookup(host, port, addresses_max).await` looks up `host` with the resolver of the
   system as one job. The outer result is the admission. The inner result is the answer of the
   resolver, as an `io::Result` with at most `addresses_max` addresses, each with `port`.
+- `blocking.host_trust()` gives a client the [trust service of the host](host-trust.md). Each full
+  handshake is one job.
 - A job keeps its slot until it returns, also when its caller drops the future. The service
   cannot stop a job, so a lookup that its caller abandoned stays occupied until the resolver
   answers. A lookup has no timeout of its own.

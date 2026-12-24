@@ -394,6 +394,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                 }
                 Progress::Blocked(Blocked::Streams) => panic!("a slot waits, and each reset closed its stream"),
                 Progress::Blocked(Blocked::Capacity(units)) => panic!("the budget refused {units} units"),
+                Progress::Blocked(Blocked::Verdict) => panic!("a connection with no TLS waits for a verdict"),
                 Progress::Terminal(_) => break,
             }
         }

@@ -31,6 +31,7 @@ use core::fmt;
 use core::mem::size_of;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use core::task::{Context, Poll};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -62,6 +63,7 @@ use crate::diagnostic::capture::Datagram;
 use crate::diagnostic::qlog::{self, Initiator, Trace};
 use crate::diagnostic::{Capture, Sink, Sinks};
 use crate::drive::{Blocked, Ecn, Error, Kind, Progress, Turn, TurnLimits, Work};
+use crate::tls::host_trust::{Pending, Verdict, verified};
 use crate::tls::memory::{self, ClientStore, Cost, Held, Own, Owns, Promised};
 use crate::tls::{self, Facts, Negotiated};
 
@@ -900,8 +902,10 @@ pub struct Connection {
     outcome: Option<Result<(), Error>>,
     /// The packets of the peer that failed authentication, across each key.
     failures: u64,
-    /// The capacity that the next rustls call waits for.
-    wait: Option<u64>,
+    /// What the next rustls call waits for: capacity, or the verdict on the server.
+    wait: Option<Blocked>,
+    /// The evaluation of the host trust service, until rustls took its verdict.
+    pending: Option<Pending>,
     /// Work waits for the next call: a limit of a turn stopped it, or the call gave an event.
     more: bool,
     /// The time of the last run of the timers in a receive.
@@ -1386,6 +1390,7 @@ impl Connection {
             outcome: None,
             failures: 0,
             wait: None,
+            pending: None,
             more: false,
             timed: None,
             stall: None,
@@ -2014,6 +2019,15 @@ impl Connection {
 
     pub(super) fn ended(&self) -> bool {
         self.outcome.is_some()
+    }
+
+    /// Ready when the handshake waits for no verdict ([`Blocked::Verdict`]), or when the verdict
+    /// came: drive the connection again. Else the task of `cx` wakes when it comes. The connection
+    /// keeps the waker of the latest poll.
+    pub fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.pending
+            .as_ref()
+            .map_or(Poll::Ready(()), |pending| pending.poll(cx))
     }
 
     /// What the handshake negotiated, or `None` before it completed.

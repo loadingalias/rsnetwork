@@ -7,7 +7,6 @@ impl Connection {
     /// Runs rustls on the CRYPTO data in order, one level at a time, until it needs more, a limit
     /// of the turn stops it, or the budget cannot pay for the next call.
     pub(super) fn advance(&mut self, work: &mut Work, now: Instant) -> Result<(), Failure> {
-        self.wait = None;
         loop {
             if matches!(self.tls, Tls::Failed) || self.ending.is_some() || self.outcome.is_some() {
                 return Ok(());
@@ -18,6 +17,18 @@ impl Connection {
             if !ready && (visible == 0 || self.stall == Some((level, visible, true))) {
                 return Ok(());
             }
+            let verdict = match &self.tls {
+                Tls::Client(ClientHandshake::VerifyServerIdentity(state)) => {
+                    match self.report.verdict(state, &mut self.pending, &self.budget, Some(now)) {
+                        Poll::Ready(verdict) => verdict,
+                        Poll::Pending => {
+                            self.wait = Some(Blocked::Verdict);
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => None,
+            };
             if work.reached(&self.limits.turn) {
                 self.more = true;
                 return Ok(());
@@ -26,12 +37,12 @@ impl Connection {
             // A call in a state that holds a message works on that message too.
             let bytes = if ready { visible.max(self.message) } else { visible };
             if let Err(units) = self.held.charge(own.work(self.cost.read, bytes)) {
-                self.wait = Some(units);
+                self.wait = Some(Blocked::Capacity(units));
                 return Ok(());
             }
             if let Err(units) = self.output.charge(output(&own)).map_err(|_| output(&own)) {
                 self.held.after(0, &own);
-                self.wait = Some(units);
+                self.wait = Some(Blocked::Capacity(units));
                 return Ok(());
             }
             work.add(visible, 1);
@@ -43,7 +54,7 @@ impl Connection {
                 End::Server { config, parameters, .. } => Some((&*config, parameters)),
                 End::Client { .. } => None,
             };
-            let step = Self::step(tls, input, config, &mut self.events);
+            let step = Self::step(tls, input, verdict, config, &mut self.events);
             let (held, output, stream) = (&mut self.held, &mut self.output, self.stream.as_ref());
             // A read that can give a session ticket runs with the charge of the ticket; each other
             // call with the charges of the handshake. One call context runs at a time.
@@ -55,6 +66,7 @@ impl Connection {
             // or had it before: the keys from the start, the messages from the output charge, and
             // the transport parameters of the peer from the working memory. So no charge can fail
             // after rustls ran.
+            self.pending = None;
             let events = self.events.len();
             let taken = self.take_events();
             self.settle_output()?;
@@ -110,16 +122,25 @@ impl Connection {
         store.charge(visible, chain)
     }
 
-    /// One rustls call on `input` in the state `tls`, which gives the next state.
+    /// One rustls call on `input` in the state `tls`, which gives the next state. The check of a
+    /// server takes `verdict`, or asks the verifier of the configuration when it is `None`.
     fn step<'a>(
         tls: Tls,
         input: &'a mut crypto::Receive,
+        verdict: Option<Verdict>,
         config: Option<(&'a Arc<rustls::ServerConfig>, &'a mut Option<Vec<u8>>)>,
         events: &'a mut Vec<QuicEvent>,
     ) -> impl FnOnce() -> Result<Tls, rustls::Error> + 'a {
         move || match tls {
             Tls::Client(ClientHandshake::NeedsInput(needs)) => needs.process(input, events).map(Tls::Client),
-            Tls::Client(ClientHandshake::VerifyServerIdentity(verify)) => verify.with_config(events).map(Tls::Client),
+            Tls::Client(ClientHandshake::VerifyServerIdentity(verify)) => match verdict {
+                Some(verdict) => {
+                    let verified = verified(&verify, verdict);
+                    verify.continue_with(verified, events)
+                }
+                None => verify.with_config(events),
+            }
+            .map(Tls::Client),
             Tls::Server(ServerHandshake::NeedsInput(needs)) => needs.process(input, events).map(Tls::Server),
             Tls::Server(ServerHandshake::Accepted(accepted)) => {
                 let (config, parameters) = config.expect("a server has its configuration");

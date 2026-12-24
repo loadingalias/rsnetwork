@@ -145,6 +145,7 @@ impl Connection {
     /// and then the events of the frames of the packet that the engine reads. Else runs the
     /// handshake.
     fn next_event(&mut self, work: &mut Work, now: Instant) -> Option<Event> {
+        self.wait = None;
         for _ in 0..2 {
             if let Some(ending) = &mut self.ending
                 && self.outcome.is_none()
@@ -185,11 +186,10 @@ impl Connection {
     /// The result of a call, with no deadline: only a drive computes the timers, so a packet
     /// does not pay for them.
     fn turn(&self) -> Turn {
-        let progress = match (self.outcome, self.wait) {
-            (Some(outcome), _) => Progress::Terminal(outcome),
-            (None, Some(units)) => Progress::Blocked(Blocked::Capacity(units)),
-            (None, None) if self.more => Progress::Pending,
-            (None, None) => Progress::Blocked(Blocked::Input),
+        let progress = match self.outcome {
+            Some(outcome) => Progress::Terminal(outcome),
+            None if self.more => Progress::Pending,
+            None => Progress::Blocked(self.wait.unwrap_or(Blocked::Input)),
         };
         Turn {
             progress,
@@ -214,12 +214,14 @@ impl Connection {
             _ => None,
         };
         let handshake = if self.confirmed { None } else { self.handshake_deadline };
+        let verdict = self.pending.as_ref().and_then(|pending| pending.deadline);
         let validation = self.paths.validation.as_ref().map(|validation| validation.until);
         let probe = self.paths.probe.as_ref();
         Ok([
             self.idle_deadline()?,
             self.keep_alive_at()?,
             handshake,
+            verdict.map(Deadline::instant),
             validation,
             probe.and_then(Probe::challenge_at),
             probe.map(|probe| probe.until),

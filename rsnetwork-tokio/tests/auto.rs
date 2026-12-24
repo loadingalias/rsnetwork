@@ -466,6 +466,35 @@ fn a_quic_trust_failure_does_not_fall_back_to_tcp() {
     });
 }
 
+/// The root of the fixtures is no anchor of macOS, so its service refuses each chain, in a blocking
+/// job. A binding that misses the verdict ends the request at a deadline.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_request_with_host_trust_ends_with_the_verdict_of_the_service_or_with_its_overload() {
+    on_each_runtime(|| async {
+        let h3 = endpoint(SERVER);
+        let udp = h3.local_addr().port();
+        let origin = serve(Some(h3), None).await;
+        let (free, full) = (Blocking::new(NonZeroUsize::MIN), Blocking::new(NonZeroUsize::MIN));
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        let mut held = core::pin::pin!(full.run(move || released.recv()));
+        let first = core::future::poll_fn(|cx| core::task::Poll::Ready(held.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the job holds the one place of its service");
+        for (versions, port) in [(Versions::TCP, origin.port), (Versions::only(Version::Http3), udp)] {
+            for (blocking, kind) in [(&free, Kind::Trust), (&full, Kind::Overload)] {
+                let trust = blocking.host_trust().unwrap();
+                let mut config = config(versions, LONG, PATIENCE);
+                config.tls = support::client_trust(tls::Trust::Host(&trust), &[b"h3"], Default::default());
+                let client = start(config, true);
+                let refused = get(&client, port, b"/").await.map_err(|error| error.kind());
+                assert_eq!(refused, Err(kind), "{versions:?}");
+                client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            }
+        }
+        accepted(origin).await;
+    });
+}
+
 #[test]
 fn a_client_that_requires_http3_gets_a_typed_refusal_when_udp_is_blocked() {
     on_each_runtime(|| async {

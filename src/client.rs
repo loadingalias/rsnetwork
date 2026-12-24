@@ -48,6 +48,7 @@ pub use establish::{Operation, ResponseDeadline};
 
 use core::mem;
 use core::num::{NonZeroU32, NonZeroUsize};
+use core::task::{Context, Poll};
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
@@ -836,6 +837,10 @@ impl Io for Http1 {
 
     fn outstanding(&self) -> Outstanding {
         self.link.outstanding()
+    }
+
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.link.poll_verdict(cx)
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted

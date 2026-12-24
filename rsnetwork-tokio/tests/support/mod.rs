@@ -66,12 +66,16 @@ pub(crate) fn client_config() -> ClientConfig {
 }
 
 pub(crate) fn client_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ClientConfig {
+    client_trust(Trust::Roots(&[CertificateDer::from(CA.to_vec())]), protocols, profile)
+}
+
+pub(crate) fn client_trust(trust: Trust<'_>, protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         profile: tls::Profile {
             key_exchange: profile,
             ..Default::default()
         },
-        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
+        trust,
         identity: None,
         protocols,
         resumption: Resumption::Off,

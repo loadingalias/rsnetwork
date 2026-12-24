@@ -110,9 +110,13 @@ pub(crate) fn client_config() -> ClientConfig {
 }
 
 pub(crate) fn client_with(protocols: &[&[u8]]) -> ClientConfig {
+    client_trust(Trust::Roots(&[CertificateDer::from(CA.to_vec())]), protocols)
+}
+
+pub(crate) fn client_trust(trust: Trust<'_>, protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
+        trust,
         identity: None,
         protocols,
         resumption: Resumption::Off,

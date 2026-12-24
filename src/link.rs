@@ -4,6 +4,7 @@
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
+use core::task::{Context, Poll};
 
 use rstypes::buffer::{Backing, Pool, PoolRefused};
 use rstypes::capacity::Budget;
@@ -157,6 +158,10 @@ impl<E: Engine> Link<E> {
 
     pub(crate) fn outstanding(&self) -> Outstanding {
         each!(self, connection => connection.outstanding())
+    }
+
+    pub(crate) fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        each!(self, connection => connection.poll_verdict(cx))
     }
 
     pub(crate) fn release(&self) -> Option<Result<(), Error>> {

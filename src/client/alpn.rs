@@ -2,6 +2,7 @@
 
 use core::net::IpAddr;
 use core::num::NonZeroU32;
+use core::task::{Context, Poll};
 
 use rstypes::buffer::{Backing, Pool};
 use rstypes::capacity::Budget;
@@ -450,6 +451,14 @@ impl Io for Http {
             State::Handshake(handshake) => handshake.as_ref().expect(HELD).connection.outstanding(),
             State::Http1(client) => client.outstanding(),
             State::Http2(client) => client.outstanding(),
+        }
+    }
+
+    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
+        match &self.0 {
+            State::Handshake(handshake) => handshake.as_ref().expect(HELD).connection.poll_verdict(cx),
+            State::Http1(client) => client.poll_verdict(cx),
+            State::Http2(client) => client.poll_verdict(cx),
         }
     }
 

@@ -33,6 +33,7 @@ use rsnetwork::client::select::{self, Policy, Reason, Selected, Versions};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::message::Version;
 use rsnetwork::quic;
+use rsnetwork::tls::ClientConfig;
 use rsnetwork::value::{Authority, Field, Scheme, Target};
 use rsnetwork_rsasync::client::{Client, Dialer};
 use rsnetwork_rsasync::quic::{Endpoint, Settings};
@@ -134,6 +135,18 @@ async fn client<S: Udp>(
     idle: Duration,
     patience: Duration,
 ) -> Client<S> {
+    client_tls(runtime, support::client_with(&[b"h3"]), versions, quic, idle, patience).await
+}
+
+/// A client with `tls`, as [`client`] says.
+async fn client_tls<S: Udp>(
+    runtime: Blocking,
+    tls: ClientConfig,
+    versions: Versions,
+    quic: bool,
+    idle: Duration,
+    patience: Duration,
+) -> Client<S> {
     let endpoint = if quic {
         Some(Endpoint::client(bound::<S>().await, support::datagrams::pools()).unwrap())
     } else {
@@ -142,7 +155,7 @@ async fn client<S: Udp>(
     let mut limits = support::CLIENT;
     limits.h2.settings.max_concurrent_streams = if versions == Versions::TCP { 1 } else { 100 };
     let config = Config {
-        tls: support::client_with(&[b"h3"]),
+        tls,
         limits,
         tls_limits: support::TLS,
         quic_limits: quic::Limits {
@@ -300,6 +313,28 @@ each_mode! {
         assert!(!runtime.shutdown().expired());
         // Only the first request reached the server.
         assert_eq!(script.served.count.load(Ordering::SeqCst), 1);
+    }
+
+    /// The root of the fixtures is no anchor of macOS, so its service refuses each chain, in a
+    /// blocking job. A binding that misses the verdict ends the request at a deadline.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_request_with_host_trust_ends_with_the_verdict_of_the_service() {
+        let (runtime, server) = serve(SERVER, &script(None));
+        let blocking = blocking(&runtime);
+        mode::on(&runtime, within(async move {
+            let trust = blocking.host_trust().unwrap();
+            let tls = support::client_trust(rsnetwork::tls::Trust::Host(&trust), &[b"h3"]);
+            for versions in [Versions::TCP, Versions::only(Version::Http3)] {
+                let client =
+                    client_tls::<mode::Udp>(blocking.clone(), tls.clone(), versions, true, LONG, PATIENCE).await;
+                let refused = get(&client, server.local_addr().port(), b"/").await;
+                assert_eq!(refused.map_err(|error| error.kind()), Err(Kind::Trust), "{versions:?}");
+                client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            }
+            server.close(Clock.deadline(PATIENCE)).await;
+        }));
+        assert!(!runtime.shutdown().expired());
     }
 
     #[test]

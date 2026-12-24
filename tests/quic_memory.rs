@@ -29,12 +29,16 @@ use rsnetwork::quic::{
 };
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    ClientConfig, ClientOptions, Entropy, Handshake, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
-    TimeProvider, Trust, UnixTime,
+    ClientConfig, ClientOptions, Entropy, Handshake, HostTrust, Identity, PrivateKeyDer, Resumption, ServerConfig,
+    ServerOptions, TimeProvider, Trust, UnixTime,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
+#[cfg(target_os = "macos")]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+#[path = "fixtures/host_trust.rs"]
+mod host;
 use fixtures::{At, certificate};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
@@ -59,6 +63,8 @@ struct Profile {
     chain: Vec<&'static [u8]>,
     /// The root that the client trusts.
     root: &'static [u8],
+    /// The trust service of the host in place of the root, or `None`.
+    host: Option<HostTrust>,
     resumption: Resumption,
     /// The connections in a row: each later one resumes when the profile has resumption.
     connections: usize,
@@ -84,6 +90,7 @@ impl Profile {
             leaf: SERVER,
             chain: Vec::new(),
             root: CA,
+            host: None,
             resumption: Resumption::Off,
             connections: 1,
             reversed: false,
@@ -172,10 +179,11 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig) {
         .collect();
     let mut protocols: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
     protocols.push(b"h3");
+    let roots = [certificate(root)];
     let client_config = {
         ClientConfig::new(ClientOptions {
             profile: Default::default(),
-            trust: Trust::Roots(&[certificate(root)]),
+            trust: profile.host.as_ref().map_or(Trust::Roots(&roots), Trust::Host),
             identity: None,
             protocols: &protocols,
             resumption: profile.resumption,
@@ -332,6 +340,14 @@ fn the_heap_of_each_end_of_a_quic_connection_stays_within_its_charges() {
             root: MLDSA_CA,
             reversed: true,
             ..Profile::new("a large chain out of order")
+        },
+        // The evaluation keeps its own copy of the chain.
+        #[cfg(target_os = "macos")]
+        Profile {
+            leaf: host::SERVER,
+            chain: vec![host::INTERMEDIATE; 60],
+            host: Some(host::immediate()),
+            ..Profile::new("host trust with a large chain")
         },
         Profile {
             resumption: sessions,

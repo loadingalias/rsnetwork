@@ -13,11 +13,11 @@ use rustls::pki_types::pem::PemObject as _;
 use crate::drive::{Error, Kind};
 
 #[cfg(target_os = "macos")]
-mod macos;
+pub(super) mod macos;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native;
 #[cfg(target_os = "windows")]
-mod windows;
+pub(super) mod windows;
 #[cfg(target_os = "macos")]
 use macos::system;
 #[cfg(target_os = "windows")]
