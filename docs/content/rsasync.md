@@ -422,7 +422,8 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 
 | Kind | Reason | Recovery |
 | --- | --- | --- |
-| `Overload` | `the connection waits for capacity: drop the views of its received bytes, and call again` | Drop the views of received bytes, and call again |
+| `Overload` | `the TLS handshake waits for capacity: release capacity of its budget, and call again` | The budget cannot pay for the next step of the handshake, and the handshake has no deadline. A release [does not wake it](limits.md#wait-for-capacity) |
+| `Overload` | `reset streams hold each stream slot: close one of them, and call again` | One task owns the HTTP/2 connection through a `Socket`. Close each stream whose handler ended: see [handler slots](http2.md#handler-slots) |
 | `Overload` | `the worker has no room for the operation of the stream: call again` | Call again after other operations of the worker ended |
 | `Overload` | `the worker has no free timer` | Give the runtime more timers |
 | `Partial` | `the transport failed: the connection sends no more bytes` | The output did not go. Make a new connection |

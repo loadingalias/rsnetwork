@@ -146,7 +146,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 
 | Call | Result |
 | --- | --- |
-| `request(now)` | The next request head and its stream, or `None` when none is ready. It drives the connection, also during a close |
+| `request(now)` | The next request head and its stream, or `None` when none is ready. It drives the connection, also during a close. On HTTP/2, it does not give a request that the client reset before the call took it, and that request holds no place |
 | `read_into(stream, now, &mut region)` | Copies the next bytes of the request body into the free capacity of the region, or gives `Read::Done(outcome)` after the last byte |
 | `next(stream, now)` | `body::Part::Data(view)`: the next body bytes as a view of the received region, with no copy. `Part::End(outcome)` at the end |
 | `collect(stream, now, &mut region)` | Collects the whole body into one region, whose free capacity bounds it: `Collect::Complete(trailers)`, `Collect::TooLarge`, `Collect::Interrupted(outcome)`, or `Collect::More` while bytes are still to come |

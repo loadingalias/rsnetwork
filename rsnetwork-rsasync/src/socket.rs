@@ -38,12 +38,6 @@ use rsnetwork::time::{Deadline, Instant};
 use crate::Clock;
 use crate::tcp::Tcp;
 
-/// The refusal of a wait that no event of the stream or the clock can end.
-const CAPACITY: Error = Error::new(
-    Kind::Overload,
-    "the connection waits for capacity: drop the views of its received bytes, and call again",
-);
-
 /// The refusal of a call whose output did not go into the send queue before the stream failed.
 const FAILED: Error = Error::new(
     Kind::Partial,
@@ -111,7 +105,7 @@ pub(crate) struct Link {
 /// What a connection waits for: input of the stream (`input`), room in the send queue for an
 /// output of `room` bytes, the kernel to take the byte before the offset `settled`, the decision
 /// of the host trust service (`verdict`), capacity of the budget (`capacity`), or `deadline`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Interest {
     input: bool,
     verdict: bool,
@@ -174,9 +168,9 @@ impl<S: Tcp, C: Io> Socket<S, C> {
     ///
     /// After the call that gives the value, its output goes into the send queue of the stream,
     /// with no wait. After 32 turns in one poll, it lets the other tasks of the worker run.
-    /// Refuses with the error of `call` or of the stream, and with [`Kind::Overload`] when the
-    /// connection waits only for capacity, which no event of the stream gives back: drop the
-    /// views of its received bytes, and call again.
+    /// Refuses with the error of `call` or of the stream, and as [`bind::until`] does when only
+    /// your code can end the wait: release capacity for a TLS handshake, or close an HTTP/2 stream
+    /// that a reset ended. Then call again.
     ///
     /// Drop the future to stop waiting: the connection keeps its state, and the next call goes
     /// on from it.
@@ -583,18 +577,7 @@ impl Link {
             ) if !matches!(wait, Wait::Ended(_)) && self.in_queue(connection) => (before, false),
             _ => (wait, true),
         };
-        match self.interest(connection, wait, settles) {
-            None => Ok(Turn::Now),
-            Some(Interest {
-                input: false,
-                verdict: false,
-                capacity: false,
-                room: None,
-                settled: None,
-                deadline: None,
-            }) => Err(CAPACITY),
-            Some(interest) => Ok(Turn::Wait(interest)),
-        }
+        Ok(self.interest(connection, wait, settles).map_or(Turn::Now, Turn::Wait))
     }
 
     /// What the transport waits for, or `None` when the connection has work now. With `settles`,

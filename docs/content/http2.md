@@ -279,6 +279,11 @@ ended, and drive again. The connection refuses nothing, because the peer closed 
 and is within its limit. Its input waits for your handlers, as the TCP window makes the peer
 wait. The other frames of the connection wait too, so end the handler of a reset stream soon.
 
+`server::Http` closes a stream itself when a reset ends it before `request` gave it, so no handler
+starts for it. On Tokio and rsasync, a connection whose handlers share it waits until one of them
+ends. When one task owns the connection through a `Socket`, only that task can close a stream. So
+its call refuses with `Kind::Overload` when reset streams hold each slot.
+
 A stream that ends with END_STREAM in both directions, or with your `reset`, frees its slot at
 once. When your END_STREAM is on a chunk, the slot frees at the `Sent` event of that chunk. A client holds the slots of reset streams too: `open` refuses with `Kind::Overload` until
 you close one.

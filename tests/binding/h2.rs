@@ -1,5 +1,5 @@
-//! The loopback HTTP/2 peer for both runtime bindings, and the case of a server that waits for its
-//! budget, on HTTP/1.1 and on HTTP/2.
+//! The loopback HTTP/2 peer for both runtime bindings, and the cases of a server that waits for its
+//! budget, on HTTP/1.1, on HTTP/2 and in a TLS handshake, or for a stream slot.
 
 use core::net::SocketAddr;
 use core::pin::pin;
@@ -10,13 +10,14 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::Instant;
 
-use rsnetwork::bind::Share;
 use rsnetwork::bind::server::Http;
+use rsnetwork::bind::{self, Share, Transport};
 use rsnetwork::buffer::Lease;
+use rsnetwork::drive::Kind;
 use rsnetwork::server::{self, Cleartext};
 
 use super::Clock;
-use super::support::{PATIENCE, budget, ok, server_limits};
+use super::support::{H2, PATIENCE, TLS, budget, core_h2_server, ok, server_config, server_limits};
 
 /// Encodes a frame header and its payload (RFC 9113, section 4.1).
 pub(super) fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -52,6 +53,48 @@ pub(super) fn raw(address: SocketAddr, frames: Vec<u8>) -> thread::JoinHandle<Ve
 
 /// A GET of `/` at `www.example.com` (RFC 7541, C.3.1).
 pub(super) const C31: &[u8] = b"\x82\x86\x84\x41\x0fwww.example.com";
+
+/// The stream limit of the servers of the tests.
+pub(super) const STREAMS: usize = H2.settings.max_concurrent_streams as usize;
+
+/// The bytes of a client that opens [`STREAMS`] requests, and that then resets each one and opens as
+/// many again (CVE-2023-44487). Send the second part when the server took each request of the first
+/// one. The client acknowledges SETTINGS, so no deadline of the server runs while a slot is in use.
+pub(super) fn rapid_reset() -> [Vec<u8>; 2] {
+    let streams = |from: usize| (from..from + STREAMS).map(|index| u32::try_from(2 * index + 1).unwrap());
+    let open = |from| streams(from).flat_map(|stream| frame(0x1, 0x5, stream, C31));
+    let resets = streams(0).flat_map(|stream| frame(0x3, 0, stream, &8_u32.to_be_bytes()));
+    [
+        preface()
+            .into_iter()
+            .chain(frame(0x4, 0x1, 0, b""))
+            .chain(open(0))
+            .collect(),
+        resets.chain(open(STREAMS)).collect(),
+    ]
+}
+
+/// One task owns the server that `bind` makes, and the client reset each stream that the task has.
+/// Only the task can free a slot, so its call for the next request refuses. After it closed a
+/// stream, the call gives the request.
+pub(super) async fn hold_each_slot<B: Transport<Connection = server::Http>>(
+    mut client: TcpStream,
+    bind: impl FnOnce(server::Http) -> B,
+) {
+    let mut server = bind(core_h2_server(super::support::Transport::Plain));
+    let [first, second] = rapid_reset();
+    client.write_all(&first).unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..STREAMS {
+        let (stream, _) = bind::until(&mut server, server::Http::request).await.unwrap().unwrap();
+        taken.push(stream);
+    }
+    client.write_all(&second).unwrap();
+    let refused = bind::until(&mut server, server::Http::request).await.unwrap_err();
+    assert_eq!(refused.kind(), Kind::Overload);
+    server.connection_mut().close(taken[0]);
+    assert!(bind::until(&mut server, server::Http::request).await.unwrap().is_some());
+}
 
 /// Dropping an exchange can send RST_STREAM before TCP resets. This peer resets TCP only.
 pub(super) fn reset_peer(address: SocketAddr, frames: &[u8]) -> TcpStream {
@@ -139,4 +182,28 @@ pub(super) async fn starve<B: Share<Connection = server::Http>>(
     // The connection sends the rest of the response, and ends when the client closes.
     drop(server.request().await);
     peer.join().unwrap();
+}
+
+/// The TLS handshake of the server that `bind` makes has no deadline, and no release of its budget
+/// wakes it. So its call refuses when the budget cannot pay for the next step. The slots of the
+/// server hold a whole record each, so no input region meets the full budget first.
+pub(super) async fn starve_a_handshake<B: Share<Connection = server::Http>>(
+    mut client: TcpStream,
+    bind: impl FnOnce(server::Http) -> Http<B>,
+) {
+    let limits = server::Limits {
+        head_timeout: None,
+        ..server_limits()
+    };
+    let memory = budget();
+    let mut server = bind(server::Http::tls(&server_config(), (limits, TLS), Clock.domain(), &memory).unwrap());
+    let _held = memory.reserve(memory.available()).unwrap();
+    // One complete record.
+    client.write_all(b"\x16\x03\x01\x00\x01\x01").unwrap();
+    let refused = server.request().await.err().unwrap().to_string();
+    // Each refusal of a full budget has this kind, so the text tells which one it is.
+    assert!(
+        refused.starts_with("overload: the TLS handshake waits for capacity"),
+        "{refused}"
+    );
 }

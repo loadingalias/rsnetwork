@@ -313,8 +313,9 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// Ends the connection, and drives it until its release: the delivery of each response, the
     /// close, and the linger. The client learns which later requests the server did not process,
     /// as [`shutdown`](Self::shutdown) says. The drain waits for each exchange in flight, so drop
-    /// or finish them first. The delivery and the linger bound the close, and a close of a server
-    /// adds its deadline. Then it closes the transport. Gives the end of the connection.
+    /// or finish them first. It also waits for the client, which can read slowly, or, on HTTP/2,
+    /// never answer the PING of the close. To bound that wait, call [`shutdown`](Self::shutdown)
+    /// with a deadline first. Then it closes the transport. Gives the end of the connection.
     pub async fn close(self) -> Result<Closed, Error> {
         let now = B::now();
         let never = Deadline::at(Instant::new(now.domain(), u64::MAX));

@@ -89,7 +89,7 @@ fn own_regions() -> Pool {
 }
 
 /// The deadline that the driver waits for, in nanoseconds, or none.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Until(Option<u64>);
 
 impl Interest for Until {

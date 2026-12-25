@@ -34,7 +34,7 @@ enum Stage {
     Fresh(RequestHead),
     /// The application has it.
     Given,
-    /// The server resets the stream with this code before it goes up.
+    /// It never goes up: the client or the server resets its stream with this code.
     Refused(ErrorCode),
     /// The server answers with this status and no body before it goes up: 413 or 431.
     Answer(Status),
@@ -485,6 +485,10 @@ impl H2 {
                 if let Some(exchange) = self.changed_exchange(stream) {
                     exchange.ended = true;
                     exchange.reset = None;
+                    // The application did not take the request, so no handler starts for it.
+                    if matches!(exchange.stage, Stage::Fresh(_)) {
+                        exchange.stage = Stage::Refused(code);
+                    }
                     exchange.end(
                         Outcome::Reset(Some(u64::from(code.0))),
                         Error::new(Kind::Partial, "the client reset the stream"),

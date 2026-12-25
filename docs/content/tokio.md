@@ -333,7 +333,8 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 
 | Kind | Reason | Recovery |
 | --- | --- | --- |
-| `Overload` | `the connection waits for capacity: drop the views of its received bytes, and call again` | The connection waits for capacity that no event of the socket gives back. Drop the views of received bytes, for example the parts of a body, and call again |
+| `Overload` | `the TLS handshake waits for capacity: release capacity of its budget, and call again` | The budget cannot pay for the next step of the handshake, and the handshake has no deadline. A release [does not wake it](limits.md#wait-for-capacity) |
+| `Overload` | `reset streams hold each stream slot: close one of them, and call again` | One task owns the HTTP/2 connection through a `Socket`. Close each stream whose handler ended: see [handler slots](http2.md#handler-slots) |
 | `Overload` | `the budget cannot charge the pool of this thread` or `the allocator refused the pool of this thread` | The thread could not make its pool at its first use. Release capacity, and call again |
 | `Misuse` | `the slot layout of the pools makes no pool` | Give `Pools::new` a slot with a size other than zero |
 | `Overload` | `each place for a blocking job is in use` | Retry the job later, or give `Blocking` more places |
@@ -349,9 +350,7 @@ See [errors](errors.md) for each kind.
 clock. `socket.until(call)` calls `call(&mut connection, now)` until it gives a value. After each
 call that gives `None`, it moves the bytes with the rules of `host::Tcp`, and waits until the
 socket can read or write what the connection waits for, until a slot returns to the pool of its
-thread, or until its next deadline. Each turn that does not wait takes from the cooperative
-budget of the task. After 32 turns in one poll, the call lets the other tasks of its thread run.
-Use it to drive a `host::Connection` of your own engine: call
+thread, or until its next deadline. Use it to drive a `host::Connection` of your own engine: call
 `connection.drive(now)` in `call`. `socket.close()` closes the socket and gives the output that did
 not go, as `host::Tcp::close` does.
 

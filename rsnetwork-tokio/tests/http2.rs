@@ -12,10 +12,11 @@
 mod peer;
 #[expect(dead_code, reason = "the HTTP/2 cases use only the HTTP/2 helpers and the proxy")]
 mod support;
-use peer::{C31, STARVED, frame, preface, raw, starve};
+use peer::{C31, STARVED, STREAMS, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake};
 
+use core::alloc::Layout;
 use core::future::poll_fn;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -35,17 +36,15 @@ use rsnetwork::h2;
 use rsnetwork::h2::frame::ErrorCode;
 use rsnetwork::priority::{Priority, Urgency};
 use rsnetwork::server::{Closed, Delivery};
+use rsnetwork::tls::RECORD_BYTES_MAX;
 use rsnetwork::value::{Authority, Field, Method, Target};
-use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::server::{Exchange, Http, Report, Server};
+use rsnetwork_tokio::{Clock, Pools, Socket};
 use support::{ALERT_RECORD, Held, Last, PATIENCE, Proxy, Transport, ok, on_each_runtime};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 /// The deadline of the exchanges whose peer stops.
 const DEADLINE: Duration = Duration::from_millis(300);
-
-/// The stream limit of the servers of the tests.
-const STREAMS: usize = support::H2.settings.max_concurrent_streams as usize;
 
 fn request(target: &'static [u8], length: Option<u64>) -> Request<'static> {
     Request {
@@ -365,6 +364,7 @@ fn a_stream_that_ends_with_no_call_resets_while_another_stream_waits() {
                 move |mut exchange: Exchange| {
                     let (started, seen, release) = (started.clone(), seen.clone(), Arc::clone(&release));
                     async move {
+                        started.send(()).unwrap();
                         if exchange.head().target().as_bytes() == b"/late" {
                             // The request body waits for the client, until the client resets the
                             // stream.
@@ -375,7 +375,6 @@ fn a_stream_that_ends_with_no_call_resets_while_another_stream_waits() {
                                 }
                             }
                         }
-                        started.send(()).unwrap();
                         release.notified().await;
                         exchange.respond(&ok(Some(2))).await?;
                         exchange.write(&Lease::from(&b"ok"[..])).await?;
@@ -405,6 +404,8 @@ fn a_stream_that_ends_with_no_call_resets_while_another_stream_waits() {
                 let started = Instant::now();
                 let mut late = client.send(&request(b"/late", None), deadline).await.unwrap();
                 late.write(&Lease::from(&b"late"[..])).await.unwrap();
+                // A handler that did not start never sees the request that the client resets.
+                within(starts.recv()).await.unwrap();
                 let late = match ending {
                     Ending::Deadline => Some(late),
                     Ending::Drop => {
@@ -900,7 +901,6 @@ fn frames(mut bytes: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
 #[test]
 fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     on_each_runtime(|| async {
-        const PAIRS: usize = 100;
         let (listener, address) = support::listener().await;
         let (in_flight, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let gate = Arc::new(Semaphore::new(0));
@@ -926,30 +926,34 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
             }
         };
         let server = serve(Transport::Plain, listener, handler);
-        // Each stream opens with a request, and resets at once (CVE-2023-44487).
-        let flood: Vec<u8> = (0..PAIRS)
-            .flat_map(|index| {
-                let stream = u32::try_from(2 * index + 1).unwrap();
-                [
-                    frame(0x1, 0x5, stream, C31),
-                    frame(0x3, 0, stream, &8_u32.to_be_bytes()),
-                ]
-                .concat()
-            })
-            .collect();
-        let client = raw(address, flood);
-        // A handler goes only after the stream limit of handlers started, so each later start
-        // waits for a stream that a handler closed.
-        for start in 0..PAIRS {
+        let mut client = TcpStream::connect(address).unwrap();
+        let [first, second] = rapid_reset();
+        client.write_all(&first).unwrap();
+        for _ in 0..STREAMS {
             within(starts.recv()).await.unwrap();
-            if start + 1 >= STREAMS {
-                gate.add_permits(1);
-            }
+        }
+        // The handlers of the reset streams still run, so each later start waits for the end of one.
+        client.write_all(&second).unwrap();
+        for _ in 0..STREAMS {
+            gate.add_permits(1);
+            within(starts.recv()).await.unwrap();
         }
         gate.add_permits(STREAMS);
         assert_eq!(most.load(Ordering::Acquire), STREAMS);
+        // The client answers no PING of a graceful close.
+        drop(client);
         within(server.close(Clock.deadline(PATIENCE))).await;
-        drop(client.join().unwrap());
+    });
+}
+
+#[test]
+fn a_call_of_the_one_owner_refuses_while_reset_streams_hold_each_slot() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let client = TcpStream::connect(address).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let bind = |core| Socket::new(core, stream, support::pools(&support::budget())).unwrap();
+        within(hold_each_slot(client, bind)).await;
     });
 }
 
@@ -981,6 +985,19 @@ fn a_head_that_meets_a_full_budget_gets_its_response_after_a_release() {
             let bind = |core| Http::new(core, stream, support::pools(&support::budget())).unwrap();
             within(starve(case, client, bind)).await;
         }
+    });
+}
+
+#[test]
+fn a_handshake_with_no_deadline_refuses_while_its_budget_is_full() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let client = TcpStream::connect(address).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let slot = Layout::array::<u8>(RECORD_BYTES_MAX).unwrap();
+        let pools = Pools::new(&support::budget(), NonZeroU32::MIN, slot);
+        let bind = |core| Http::new(core, stream, pools).unwrap();
+        within(starve_a_handshake(client, bind)).await;
     });
 }
 

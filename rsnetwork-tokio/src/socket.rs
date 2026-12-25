@@ -6,7 +6,7 @@ use std::io;
 use std::sync::{self, Arc, Mutex};
 
 use rsnetwork::bind::{self, Hold, Share, Transport};
-use rsnetwork::drive::{Error, Kind, Outstanding};
+use rsnetwork::drive::{Error, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Next, Pools, SlotWait, Tcp};
 use rsnetwork::time::{Deadline, Instant};
@@ -16,12 +16,6 @@ use tokio::time::Sleep;
 
 use crate::Clock;
 use crate::stream::Stream;
-
-/// The refusal of a wait that no event can end.
-const CAPACITY: Error = Error::new(
-    Kind::Overload,
-    "the connection waits for capacity: drop the views of its received bytes, and call again",
-);
 
 /// One connection of the core on one Tokio TCP socket, with the [`Clock`]: the step of each call
 /// of the binding.
@@ -47,7 +41,7 @@ pub struct Socket<C: Io> {
 /// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
 /// to the pool of the thread (`slot`), the host trust service decides (`verdict`), the budget gives
 /// capacity (`capacity`), or `deadline`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Interest {
     read: bool,
     write: bool,
@@ -128,9 +122,9 @@ impl<C: Io> Socket<C> {
     /// After the call that gives the value, it writes the output of that call, with no wait.
     /// Each turn that does not wait takes from the cooperative budget of the task. After 32 turns
     /// in one poll, the call lets the other tasks of its thread run. Refuses with the error of
-    /// `call` or of the socket, and with [`Kind::Overload`] when the connection waits only for
-    /// capacity, which no event of the socket gives back: drop the views of its received bytes,
-    /// and call again.
+    /// `call` or of the socket, and as [`bind::until`] does when only your code can end the wait:
+    /// release capacity for a TLS handshake, or close an HTTP/2 stream that a reset ended. Then call
+    /// again.
     ///
     /// Drop the future to stop waiting: the connection keeps its state, and the next call goes
     /// on from it.
@@ -223,14 +217,6 @@ impl<C: Io> Transport for Socket<C> {
         }
         let next = self.pools.pump(slot, |pool| tcp.pump(&mut self.connection, pool))??;
         Ok(match interest(next) {
-            Some(Interest {
-                read: false,
-                write: false,
-                slot: false,
-                verdict: false,
-                capacity: false,
-                deadline: None,
-            }) => return Err(CAPACITY),
             Some(interest) => Turn::Wait(interest),
             None if next == Next::Now => Turn::Now,
             None => Turn::Done(call(&mut self.connection, now)?, None),

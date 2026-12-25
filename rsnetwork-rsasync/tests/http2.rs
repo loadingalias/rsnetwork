@@ -20,7 +20,7 @@
 mod support;
 #[path = "../../tests/binding/h2.rs"]
 mod peer;
-use peer::{C31, STARVED, frame, preface, raw, starve};
+use peer::{C31, STARVED, STREAMS, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake};
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
@@ -43,7 +43,7 @@ use rsnetwork::server::{self, Closed, Delivery};
 use rsnetwork::tls::RECORD_BYTES_MAX;
 use rsnetwork::value::{Method, Target};
 use rsnetwork_rsasync::server::{Exchange, Http, Report};
-use rsnetwork_rsasync::{Clock, Tcp, client};
+use rsnetwork_rsasync::{Clock, Socket, Tcp, client};
 use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, join, ok, once, region, within};
 
 /// The deadline of the exchanges whose peer stops.
@@ -115,9 +115,6 @@ fn bodies(bytes: &[u8]) -> Vec<Vec<u8>> {
     }
     bodies.into_iter().map(|(_, body)| body).collect()
 }
-
-/// The stream limit of the servers of the cases.
-const STREAMS: usize = support::H2.settings.max_concurrent_streams as usize;
 
 /// The connections that `report` counts: accepted, refused, failed, and aborted.
 fn counts(report: Report) -> (u64, u64, u64, u64) {
@@ -507,7 +504,6 @@ each_mode! {
 
     #[test]
     fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
-        const PAIRS: usize = 100;
         let runtime = mode::runtime();
         let (in_flight, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (started, gate) = (Count::new(), Count::new());
@@ -537,34 +533,26 @@ each_mode! {
         };
         let make = || Ok(support::core_h2_server(Transport::Plain));
         let server = mode::serve_with(&runtime, CONNECTIONS, make, handler);
-        // Each stream opens with a request, and resets at once (CVE-2023-44487).
-        let flood: Vec<u8> = (0..PAIRS)
-            .flat_map(|index| {
-                let stream = u32::try_from(2 * index + 1).unwrap();
-                [
-                    frame(0x1, 0x5, stream, C31),
-                    frame(0x3, 0, stream, &8_u32.to_be_bytes()),
-                ]
-                .concat()
-            })
-            .collect();
-        let client = raw(server.local_addr(), flood);
+        let mut client = TcpStream::connect(server.local_addr()).unwrap();
         mode::on(&runtime, async move {
-            // A handler goes only after the stream limit of handlers started, so each later start
-            // waits for a stream that a handler closed.
-            for start in 1..=PAIRS {
-                within(started.reach(start)).await;
-                if start >= STREAMS {
-                    gate.raise();
-                }
+            let [first, second] = rapid_reset();
+            client.write_all(&first).unwrap();
+            within(started.reach(STREAMS)).await;
+            // The handlers of the reset streams still run, so each later start waits for the end of
+            // one.
+            client.write_all(&second).unwrap();
+            for start in 1..=STREAMS {
+                gate.raise();
+                within(started.reach(STREAMS + start)).await;
             }
             for _ in 0..STREAMS {
                 gate.raise();
             }
             assert_eq!(most.load(Ordering::Acquire), STREAMS);
+            // The client answers no PING of a graceful close.
+            drop(client);
             within(server.close(Clock.deadline(PATIENCE))).await;
         });
-        drop(client.join().unwrap());
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
@@ -591,6 +579,17 @@ each_mode! {
     }
 
     #[test]
+    fn a_call_of_the_one_owner_refuses_while_reset_streams_hold_each_slot() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let client = TcpStream::connect(address).unwrap();
+            let stream = mode::accept(&mut listener).await;
+            let bind = |core| Socket::new(core, stream, support::pools()).unwrap();
+            within(hold_each_slot(client, bind)).await;
+        });
+    }
+
+    #[test]
     fn a_head_that_meets_a_full_budget_gets_its_response_after_a_release() {
         mode::run(|| async {
             for case in STARVED {
@@ -600,6 +599,17 @@ each_mode! {
                 let bind = |core| Http::new(core, stream, support::pools()).unwrap();
                 within(starve(case, client, bind)).await;
             }
+        });
+    }
+
+    #[test]
+    fn a_handshake_with_no_deadline_refuses_while_its_budget_is_full() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let client = TcpStream::connect(address).unwrap();
+            let stream = mode::accept(&mut listener).await;
+            let bind = |core| Http::new(core, stream, support::pools()).unwrap();
+            within(starve_a_handshake(client, bind)).await;
         });
     }
 

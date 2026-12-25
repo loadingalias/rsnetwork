@@ -1435,24 +1435,28 @@ fn goaway_with_the_last_refused_request_needs_no_more_input_to_close() {
     assert_matches!(server.wait(), Wait::Linger { .. });
 }
 
+/// The client resets a request that the server answers itself with 413, and a request that the
+/// application did not take. Neither goes up, and each one frees the only slot.
 #[test]
-fn a_reset_before_the_error_response_frees_the_only_slot_for_the_next_request() {
+fn a_reset_before_a_request_goes_up_frees_the_only_slot_for_the_next_request() {
     let mut limits = SERVER_LIMITS;
     limits.h2.settings.max_concurrent_streams = 1;
-    let mut server = Http::plain(limits, clock(), &budget()).unwrap();
-    let mut raw = Raw::new(Role::Client);
-    let first = raw.open(&request(&[(b"content-length", b"2000000")]), false);
-    raw.connection
-        .reset(&mut raw.outbound, first, ErrorCode::CANCEL)
-        .unwrap();
-    let next = raw.open(&request(&[]), true);
-    give(&mut server, raw.output());
-    let (stream, _) = server
-        .request(at(0))
-        .unwrap()
-        .expect("the next request needs no more input");
-    assert_eq!(stream.id(), u64::from(next));
-    assert!(raw.input(take(&mut server)).is_empty());
+    for length in [&b"2000000"[..], b"5"] {
+        let mut server = Http::plain(limits, clock(), &budget()).unwrap();
+        let mut raw = Raw::new(Role::Client);
+        let first = raw.open(&request(&[(b"content-length", length)]), false);
+        raw.connection
+            .reset(&mut raw.outbound, first, ErrorCode::CANCEL)
+            .unwrap();
+        let next = raw.open(&request(&[]), true);
+        give(&mut server, raw.output());
+        let (stream, _) = server
+            .request(at(0))
+            .unwrap()
+            .expect("the next request needs no more input");
+        assert_eq!(stream.id(), u64::from(next));
+        assert!(raw.input(take(&mut server)).is_empty());
+    }
 }
 
 #[test]

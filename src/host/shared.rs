@@ -44,8 +44,9 @@ pub trait Streams: sealed::Sealed {
     fn ended(&self) -> bool;
 }
 
-/// What the driver waits for: the events of the transport of a binding, and a deadline.
-pub trait Interest: Copy {
+/// What the driver waits for: the events of the transport of a binding, and a deadline. The default
+/// has no event.
+pub trait Interest: Copy + Default {
     /// Whether a wait for `self` wakes at each event of `other`, or before it.
     fn covers(self, other: Self) -> bool;
 }

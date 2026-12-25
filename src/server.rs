@@ -508,6 +508,7 @@ impl Http {
 
     /// Gives the next request head and its stream at `now`, or `None` when none is ready: wait as
     /// [`wait`](Self::wait) says, and call again. It drives the connection, also while it closes.
+    /// On HTTP/2, it never gives a request that the client reset before this call took it.
     ///
     /// On HTTP/1.1, a request comes after the handler closed the stream before it and the
     /// transport accepted each byte of its response, so [`delivery`](Self::delivery) always
