@@ -1817,6 +1817,37 @@ fn a_client_over_a_transport_that_the_caller_secured_sends_the_https_scheme() {
     }
 }
 
+/// The contract of `Io::reset`: output that waits can never go, so no call waits for it. The
+/// transport takes no byte of the client, so its answers to the PINGs of the server fill the
+/// output queue.
+#[test]
+fn a_reset_ends_a_client_whose_answers_wait_for_room() {
+    let limits = client::Limits {
+        queue: NonZeroUsize::new(4).unwrap(),
+        ..CLIENT_LIMITS
+    };
+    let mut client = client::Http2::plain(limits, clock(), &budget()).unwrap();
+    let mut raw = Raw::new(Role::Server);
+    let stream = client.send(&get(b"/"), later(), at(0)).unwrap().unwrap();
+    raw.input(take(&mut client));
+    for _ in 0..5 {
+        raw.connection.ping(&mut raw.outbound, [0; 8]).unwrap();
+    }
+    give(&mut client, raw.output());
+    client.drive(at(0)).unwrap();
+    assert_matches!(
+        client.wait(),
+        Wait::Until {
+            blocked: Blocked::Output,
+            ..
+        }
+    );
+    client.reset();
+    client.drive(at(0)).unwrap();
+    assert!(client.release().is_some());
+    client.response(stream, at(0)).unwrap_err();
+}
+
 #[test]
 fn each_early_hint_of_a_stream_comes_in_order_before_its_final_head() {
     let mut raw = Raw::new(Role::Server);

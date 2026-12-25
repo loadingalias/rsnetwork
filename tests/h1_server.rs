@@ -359,6 +359,27 @@ fn a_refused_request_gets_its_error_response_and_the_connection_ends() {
     }
 }
 
+/// A reset of the transport ends a connection whose error response waits for room in the output
+/// queue: the response can never go.
+#[test]
+fn a_reset_ends_a_connection_whose_error_response_waits_for_room() {
+    let mut host = Host::new(BODY);
+    host.receive(
+        &[
+            b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n".repeat(4),
+            b"GET /a HTTP/1.1\r\n\r\n".to_vec(),
+        ]
+        .concat(),
+    );
+    for _ in 0..4 {
+        host.drive();
+        host.respond(200, &[], Framing::Length(1), b"a");
+    }
+    assert_eq!(host.drive(), (Vec::new(), Progress::Blocked(Blocked::Output)));
+    host.inbound.reset();
+    assert_matches!(host.drive(), (_, Progress::Terminal(Err(error))) if error.kind() == Kind::Malformed);
+}
+
 /// After a refusal, the error response is the last output: a response of the application then
 /// refuses as misuse and queues nothing. A response head after the 400 would reach a pipelined
 /// client as the response to its next request.

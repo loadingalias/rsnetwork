@@ -206,17 +206,17 @@ impl Server {
         now: Option<Instant>,
     ) -> (Option<ServerEvent>, Turn) {
         self.expire(inbound, now);
-        self.flush(outbound);
+        self.flush(inbound, outbound);
         let (event, progress) = match self.step(inbound) {
             Ok(event) => {
                 let progress = match self.failure.take() {
-                    Some(refusal) => self.refuse(refusal, outbound),
+                    Some(refusal) => self.refuse(refusal, inbound, outbound),
                     None if event.is_some() => Progress::Pending,
                     None => self.progress(),
                 };
                 (event, progress)
             }
-            Err(refusal) => (None, self.refuse(refusal, outbound)),
+            Err(refusal) => (None, self.refuse(refusal, inbound, outbound)),
         };
         self.arm(now);
         (
@@ -503,19 +503,20 @@ impl Server {
 
     /// Ends the connection after a refusal. When no response head is out, it queues the error
     /// response that the refusal names, when the output queue has room, or later.
-    fn refuse(&mut self, refusal: ParseError, outbound: &mut Outbound) -> Progress {
+    fn refuse(&mut self, refusal: ParseError, inbound: &Inbound, outbound: &mut Outbound) -> Progress {
         if matches!(self.write, Write::Idle | Write::Waiting) {
             self.owed = Some(error_response(refusal));
-            self.flush(outbound);
+            self.flush(inbound, outbound);
         }
         self.end = Some(Err(Error::from(refusal)));
         self.progress()
     }
 
-    /// Queues the error response that waits, when the output queue has room.
-    fn flush(&mut self, outbound: &mut Outbound) {
+    /// Queues the error response that waits, when the output queue has room. After a reset of the
+    /// transport, no byte can go, so none waits.
+    fn flush(&mut self, inbound: &Inbound, outbound: &mut Outbound) {
         if let Some(response) = self.owed
-            && outbound.push(Lease::from(response)).is_ok()
+            && (inbound.is_reset() || outbound.push(Lease::from(response)).is_ok())
         {
             self.owed = None;
         }

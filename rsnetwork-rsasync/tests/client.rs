@@ -396,6 +396,24 @@ each_mode! {
     }
 
     #[test]
+    fn a_reset_before_the_response_ends_the_call_at_once_and_not_at_its_deadline() {
+        mode::run(|| async {
+            for transport in [Transport::Plain, Transport::Tls] {
+                let (mut listener, address) = mode::listener().await;
+                mode::spawn(async move {
+                    let mut server = mode::server(transport, &mut listener).await;
+                    // The drop of a connection with a request in flight resets the stream.
+                    drop(server.request().await.unwrap().expect("a request"));
+                });
+                let mut client = mode::client(transport, address).await;
+                client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+                let error = client.response().await.unwrap_err();
+                assert_eq!(error.kind(), Kind::Uncertain, "{transport:?}: {error:?}");
+            }
+        });
+    }
+
+    #[test]
     fn a_trailer_section_larger_than_the_head_region_refuses_at_once_and_does_not_wait() {
         mode::run(|| async {
             // The peer accepts the connection and reads nothing: the refusal needs no byte of it.

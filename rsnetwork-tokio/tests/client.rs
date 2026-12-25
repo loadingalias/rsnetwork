@@ -362,6 +362,24 @@ fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
 }
 
 #[test]
+fn a_reset_before_the_response_ends_the_call_at_once_and_not_at_its_deadline() {
+    on_each_runtime(|| async {
+        for transport in [Transport::Plain, Transport::Tls] {
+            let (listener, address) = support::listener().await;
+            tokio::spawn(async move {
+                let mut server = support::server(transport, &listener).await;
+                // The drop of a connection with a request in flight resets the stream.
+                drop(server.request().await.unwrap().expect("a request"));
+            });
+            let mut client = support::client(transport, address).await;
+            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            let error = client.response().await.unwrap_err();
+            assert_eq!(error.kind(), Kind::Uncertain, "{transport:?}: {error:?}");
+        }
+    });
+}
+
+#[test]
 fn a_trailer_section_larger_than_the_head_region_refuses_at_once_and_does_not_wait() {
     on_each_runtime(|| async {
         // The peer accepts the connection and reads nothing: the refusal needs no byte of it.

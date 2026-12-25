@@ -856,10 +856,10 @@ fn the_end_of_the_transport_waits_for_the_records_that_a_turn_limit_left() {
 }
 
 /// The contract of `Io::reset`: output that waits can never go, so the release does not wait for
-/// it. The transport of the server fails before the connection sealed its `close_notify`, as a
-/// host sees when the peer resets before the first turn after a close.
+/// it. A host has no event to wait for after a reset, so it drives only while the connection has
+/// work.
 #[test]
-fn a_connection_that_ended_releases_after_a_reset_with_no_wait_for_its_close_notify() {
+fn a_connection_releases_after_a_reset_with_no_wait_for_its_close_notify() {
     let (client, server) = (
         client_config(CA, None, VALID, Resumption::Off),
         server_config(None, Resumption::Off),
@@ -875,6 +875,20 @@ fn a_connection_that_ended_releases_after_a_reset_with_no_wait_for_its_close_not
     give(&mut pair.server, &request[0], Receive::Lent);
     drive(&mut pair.server, answer);
     assert!(pair.server.release().is_none(), "the response and close_notify wait");
+    // The peer resets before the first turn after the close.
+    pair.server.reset();
+    drive(&mut pair.server, |_, _| {});
+    assert!(pair.server.release().is_some());
+
+    // The peer resets a connection that did not end: a client whose response did not come, and an
+    // idle server.
+    let mut pair = Pair::new(&client, "server.test", &server);
+    pair.request(&[]);
+    pair.run();
+    pair.request(&[]);
+    pair.client.reset();
+    drive(&mut pair.client, |_, _| {});
+    assert!(pair.client.release().is_some());
     pair.server.reset();
     drive(&mut pair.server, |_, _| {});
     assert!(pair.server.release().is_some());

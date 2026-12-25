@@ -579,7 +579,7 @@ impl Connection {
                 break Progress::Pending;
             }
             if !self.streams.active() && self.streams.draining() {
-                if self.flush(outbound) {
+                if self.answered(inbound, outbound) {
                     self.finish();
                 }
                 break Progress::Blocked(Blocked::Output);
@@ -628,7 +628,7 @@ impl Connection {
             && let Some(end) = self.end
         {
             // The GOAWAY of a connection error goes out before the end.
-            progress = if self.flush(outbound) {
+            progress = if self.answered(inbound, outbound) {
                 Progress::Terminal(end)
             } else {
                 Progress::Blocked(Blocked::Output)
@@ -1210,6 +1210,12 @@ impl Connection {
         true
     }
 
+    /// Whether the reader can go on, after a [`flush`](Self::flush): no answer waits for room. After
+    /// a reset of the transport, no frame can go, so none waits.
+    fn answered(&mut self, inbound: &Inbound, outbound: &mut Outbound) -> bool {
+        self.flush(outbound) || inbound.is_reset()
+    }
+
     /// Ends the connection with `fault`: a GOAWAY with its code waits for the output queue.
     fn fail(&mut self, fault: Fault) {
         self.owed = Some(Owed::GoAway(fault.code, self.streams.last_stream));
@@ -1259,7 +1265,7 @@ impl Connection {
     /// Reads frames from `inbound` until an event, a wait, or a limit of the turn.
     fn step(&mut self, inbound: &mut Inbound, outbound: &mut Outbound, work: &mut Work) -> Result<Next, Fault> {
         loop {
-            if !self.flush(outbound) {
+            if !self.answered(inbound, outbound) {
                 return Ok(Next::Wait(Blocked::Output));
             }
             match self.read {

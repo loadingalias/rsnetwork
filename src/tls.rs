@@ -2085,7 +2085,7 @@ impl<E: Engine> Tls<E> {
             inbound.front().is_some() && self.lent.is_none()
         };
         let progress = if let Some(end) = self.end {
-            self.ending(end)
+            self.ending(inbound, end)
         } else if let Some(blocked) = self.wait {
             Progress::Blocked(blocked)
         } else if more || work.reached(&self.limits.turn) {
@@ -2102,13 +2102,19 @@ impl<E: Engine> Tls<E> {
         Ok((event, Turn { progress, deadline }))
     }
 
-    /// The progress of an engine that ended: it waits until its last bytes are in the queue.
-    fn ending(&self, end: Result<(), Error>) -> Progress {
-        if waiting(&self.host, &self.written) == 0 && !self.notify {
+    /// The progress of an engine that ended: it waits until its last bytes are in the queue. After
+    /// a reset of the transport, no byte can go, so it waits for none.
+    fn ending(&self, inbound: &Inbound, end: Result<(), Error>) -> Progress {
+        if inbound.is_reset() || self.queued() {
             Progress::Terminal(end)
         } else {
             Progress::Blocked(Blocked::Output)
         }
+    }
+
+    /// Whether the last bytes of an engine that ended are in the queue.
+    fn queued(&self) -> bool {
+        waiting(&self.host, &self.written) == 0 && !self.notify
     }
 
     /// The error of `fault`. When the fault names an alert and the record layer has its keys,
@@ -2697,16 +2703,10 @@ impl<E: Engine> Tls<E> {
         };
         self.flush(outbound);
         let end = self.end.unwrap_or(end);
-        // After a reset of the transport, no byte can go, so the end waits for none.
-        let progress = if inbound.is_reset() {
-            Progress::Terminal(end)
-        } else {
-            self.ending(end)
-        };
         (
             None,
             Turn {
-                progress,
+                progress: self.ending(inbound, end),
                 deadline: None,
             },
         )
@@ -2727,7 +2727,7 @@ impl<E: Engine> Tls<E> {
         // A slot that holds no record goes back to its pool at once.
         drop(self.host.take_if(|host| host.loan.filled().is_empty()));
         match self.end {
-            Some(end) => Some(self.ending(end)).filter(|progress| matches!(progress, Progress::Terminal(_))),
+            Some(end) => self.queued().then_some(Progress::Terminal(end)),
             None => (self.copies.encrypted > encrypted).then_some(Progress::Pending),
         }
     }
