@@ -1029,9 +1029,18 @@ each_mode! {
                     let mut request = pin!(server.request());
                     assert!(once(request.as_mut()).await.is_none(), "the client sends no other request");
                     collected.reach(1).await;
+                    // The home worker of a movable stream can report the bytes that the kernel took
+                    // after the client read them. A read of the delivery turns no connection.
+                    core::future::poll_fn(|cx| {
+                        if exchange.delivery() == Some(Delivery::Complete { accepted: 5 }) {
+                            return core::task::Poll::Ready(());
+                        }
+                        cx.waker().wake_by_ref();
+                        core::task::Poll::Pending
+                    })
+                    .await;
                     // The local worker of the connection sealed the records in the slot of this thread.
-                    let free = pools.with(|pool| pool.acquire().is_ok()).unwrap();
-                    (exchange.delivery(), free)
+                    pools.with(|pool| pool.acquire().is_ok()).unwrap()
                 }
             });
             let client = mode::h2_client(Transport::Tls, address).await;
@@ -1039,9 +1048,10 @@ each_mode! {
             exchange.response().await.unwrap();
             assert_eq!(collect(&mut exchange).await.1, b"hello");
             collected.raise();
-            let (delivery, free) = within(join(serving)).await;
-            assert_eq!(delivery, Some(Delivery::Complete { accepted: 5 }));
-            assert!(free, "the connection holds the slot of its records after the kernel took them");
+            assert!(
+                within(join(serving)).await,
+                "the connection holds the slot of its records after the kernel took them"
+            );
         });
     }
 
