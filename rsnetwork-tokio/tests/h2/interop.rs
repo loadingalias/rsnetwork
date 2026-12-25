@@ -104,10 +104,9 @@ const TLS: tls::Limits = tls::Limits {
 const URGENCY_BYTES: usize = 16 << 20;
 /// The body of each `/1k` response.
 static KIB: [u8; 1024] = [b'k'; 1024];
-/// The sessions that the server keeps, and the bytes of 0-RTT packets that a QUIC connection of it
-/// takes: the 0-RTT case of h3spec needs both. Each handler can run two times with no harm.
+/// The sessions that the server keeps: the 0-RTT case of h3spec needs them. Each handler can run two
+/// times with no harm.
 const SESSIONS: NonZeroUsize = NonZeroUsize::new(64).expect("not zero");
-const EARLY_BYTES: u64 = 64 * 1024;
 /// The time of each exchange of the client cases.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -250,13 +249,16 @@ fn http3(config: &ServerConfig, address: SocketAddr) -> Result<rsnetwork_tokio::
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork_tokio::quic::{Endpoint, Settings};
 
+    /// The bytes of 0-RTT packets that a connection takes: the 0-RTT case of h3spec needs them.
+    const EARLY_BYTES_MAX: u64 = 64 * 1024;
+
     let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT)?);
     let listener = quic::Endpoint::new(
         config,
         keys,
         0,
         EndpointLimits {
-            early_bytes_max: EARLY_BYTES,
+            early_bytes_max: EARLY_BYTES_MAX,
             ..EndpointLimits::default()
         },
         quic::Limits::DEFAULT,
