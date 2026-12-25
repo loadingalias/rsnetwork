@@ -6,14 +6,13 @@ local workers of rsasync, and prints the same lines on each. It uses only the pu
 `rsnetwork`, of the binding, and of its runtime. [Run a protocol over QUIC](quic.md) gives the
 rules of each call.
 
-rsnetwork is in development. The tests run the example with Tokio and with
-rsasync, on macOS aarch64 and on Linux x86_64 and aarch64.
+rsnetwork is in development.
 
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
-- Linux on x86_64 or aarch64, or macOS on aarch64: the targets of the QUIC endpoint of each
-  binding. On another target, the example stops with an error that names these targets.
+- A [supported platform](platforms.md). On another target, the example stops with an error that names
+  them.
 - A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
   root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
   which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the

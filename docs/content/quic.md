@@ -10,9 +10,7 @@ tasks share.
 datagrams, a trust failure, backpressure, a timeout, a cancellation, and a close, on Tokio and on
 rsasync.
 
-rsnetwork is in development. The tests pass on the current-thread and the
-multi-thread runtime of Tokio and in both modes of rsasync, on macOS aarch64, on Linux x86_64 (glibc
-and musl), and on Linux aarch64 (glibc).
+rsnetwork is in development. See the [supported platforms](platforms.md).
 
 ## Prerequisites
 

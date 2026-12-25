@@ -4,8 +4,8 @@ The QUIC conformance suite checks the QUIC engines under the faults of a network
 reordering, delay, a path that drops large datagrams, cleared ECN marks, a shared bottleneck, and
 a flood of new handshakes. It runs the client and server engines of the core in memory, with no
 socket and no runtime. The test gives each call its time, so a run takes no wall-clock time to
-wait. The cells on a pair also run through the UDP sockets of the caller-driven host and of the
-Tokio binding: see [use the suite in a binding](#use-the-suite-in-a-binding).
+wait. The cells on a pair also run through the UDP sockets of the caller-driven host and of each
+binding: see [use the suite in a binding](#use-the-suite-in-a-binding).
 
 rsnetwork is in development.
 

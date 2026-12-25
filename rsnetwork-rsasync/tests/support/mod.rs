@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+#[cfg(target_os = "linux")]
+use rsasync::driver::Backend;
 use rsasync::driver::TcpOptions;
 use rsasync::event::Event;
 use rsasync::runtime::{Builder, ReceiveBuffers, Runtime};
@@ -59,6 +61,16 @@ impl<B> rsnetwork::tower::Service<rsnetwork::http::Request<B>> for Echo {
 
     fn call(&mut self, request: rsnetwork::http::Request<B>) -> Self::Future {
         core::future::ready(Ok(Self::Response::new(request.into_body())))
+    }
+}
+
+/// The backend that the kernel of this host permits: io_uring, or epoll where the setting
+/// `kernel.io_uring_disabled` turns io_uring off.
+#[cfg(target_os = "linux")]
+pub(crate) fn permitted_backend() -> Backend {
+    match std::fs::read_to_string("/proc/sys/kernel/io_uring_disabled") {
+        Ok(setting) if setting.trim() == "2" => Backend::Epoll,
+        _ => Backend::IoUring,
     }
 }
 

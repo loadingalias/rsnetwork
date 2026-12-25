@@ -13,8 +13,7 @@ rsnetwork is in development.
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins.
-- Linux or macOS, on x86_64 or aarch64: the binding has items only there. See the
-  [platforms of the binding](rsasync.md) for the run evidence of each one.
+- A [supported platform](platforms.md).
 - A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
   root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
   which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the

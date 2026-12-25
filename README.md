@@ -16,4 +16,4 @@ The protocol core does no I/O. You supply the runtime or drive the connection yo
 - [Call a gRPC service over HTTP/2](docs/content/grpc.md) with the `grpc` feature.
 - [Use a TLS stream](docs/content/tls-stream.md) or [run a protocol over QUIC](docs/content/quic.md).
 
-[Resource limits](docs/content/limits.md) · [Errors](docs/content/errors.md) · [Apache-2.0 license](LICENSE)
+[Supported platforms](docs/content/platforms.md) · [Resource limits](docs/content/limits.md) · [Errors](docs/content/errors.md) · [Apache-2.0 license](LICENSE)

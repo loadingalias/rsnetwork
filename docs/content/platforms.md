@@ -1,0 +1,86 @@
+# Supported platforms
+
+rsnetwork supports a platform only after its tests ran and passed there. This page names these
+platforms, what each one gives, and the last runs.
+
+rsnetwork is in development.
+
+| Platform | [Tokio](tokio.md) | [rsasync](rsasync.md), both modes | [Your own event loop](caller-driven.md) |
+| --- | --- | --- | --- |
+| Linux on x86_64 and aarch64, with glibc or musl | Yes | Yes, on io_uring or epoll | Yes |
+| macOS on aarch64 | Yes | Yes, on kqueue | Yes |
+
+"Yes" means each protocol: HTTP/1.1, HTTP/2, HTTP/3, QUIC, and TLS streams.
+
+**Other targets:**
+
+- **Windows on x86_64 and aarch64.** `rsnetwork` and `rsnetwork-tokio` build there with no QUIC and
+  no HTTP/3, and `rsnetwork-rsasync` is empty. Only [host trust](host-trust.md) and the
+  [anchors of the system](tls.md#trust-the-anchors-of-the-system) have run there.
+- **WebAssembly.** The protocol core builds, and
+  [its QUIC tests run in Wasmtime](quic-conformance.md#run-the-quic-tests-on-webassembly).
+- **macOS on x86_64, iOS, Android, and the BSDs.** No test has run there.
+
+## What each platform gives
+
+| | Linux | macOS |
+| --- | --- | --- |
+| QUIC sends | Up to 64 datagrams in one segmented send (GSO) | Each datagram is a send of its own |
+| QUIC receives | Many datagrams in one receive (GRO) | Each datagram is a receive of its own |
+| ECN marks, the local address of a datagram, and path MTU discovery | Yes | Yes |
+| The TCP connections of a server on several local workers of rsasync | One listener for each worker, and the kernel selects the worker | One listener, which gives each connection to the worker with the fewest |
+| The QUIC connections of a server on several local workers of rsasync | One socket for each worker, and the kernel selects the worker | One worker gets each connection |
+| [Host trust](host-trust.md) | No | Yes |
+
+[The report of a UDP socket](quic-datagrams.md#the-report) counts what its datagram path did.
+
+## io_uring or epoll
+
+On Linux, rsasync runs on io_uring, and on epoll when the kernel refuses io_uring. You change no code.
+Two causes are usual:
+
+- The [default seccomp profile of Docker](https://docs.docker.com/engine/security/seccomp/) blocks
+  io_uring in a container.
+- An administrator sets
+  [`kernel.io_uring_disabled`](https://www.kernel.org/doc/html/latest/admin-guide/sysctl/kernel.html#io-uring-disabled).
+
+The report of your runtime names the backend of each worker. When the kernel refused io_uring, it also
+gives the error number, for example 1 (`EPERM`):
+
+```rust
+use rsasync::runtime::Runtime;
+
+fn print_backends(runtime: &Runtime) {
+    for worker in runtime.report().workers() {
+        let driver = worker.driver();
+        println!("{:?}", driver.backend());
+        if let Some(error) = driver.fallback() {
+            println!("the kernel refused io_uring with error {error}");
+        }
+    }
+}
+```
+
+## The last runs
+
+These runs are of 2026-12-25, on the library code of commit `164eae1`. Each one is
+`cargo xtask test`: the tests and the examples of the three packages, and the doctests on glibc and
+macOS. On epoll, only the tests of `rsnetwork-rsasync` ran, the package that runs on rsasync.
+
+| Host | Kernel | C library | Backend of rsasync | Passed |
+| --- | --- | --- | --- | --- |
+| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | io_uring | 1,234 tests, 23 doctests |
+| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | epoll | 280 tests |
+| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | musl | io_uring | 1,234 tests |
+| Linux x86_64, Debian 12 | `6.1.0-59-cloud-amd64` | glibc 2.36 | io_uring | 1,234 tests, 23 doctests |
+| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | io_uring | 1,234 tests, 23 doctests |
+| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | epoll | 280 tests |
+| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | musl | io_uring | 1,234 tests |
+| Linux aarch64, Debian 12 | `6.1.0-59-cloud-arm64` | glibc 2.36 | io_uring | 1,234 tests, 23 doctests |
+| macOS aarch64, 27.2.1 (`26B131`) | Darwin 27.2.0 | libSystem | kqueue | 1,249 tests, 23 doctests |
+
+The Linux hosts were EC2 instances: c8i.xlarge (Intel Xeon 6975P-C) and c8g.xlarge (Neoverse V2). The
+Mac has an Apple M1 Pro. On each push to `main`, CI runs the suite on Linux x86_64 with glibc and with
+musl.
+
+To check a host of your own, run `cargo xtask test` in a clone of the repository.

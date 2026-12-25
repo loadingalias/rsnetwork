@@ -6,9 +6,8 @@ per connection and joins it at close. Each stream has a handle that can move to 
 HTTP/1.1 clients and TLS streams move bytes in your calls. A server owns and joins each connection
 task and each HTTP/2 handler task.
 
-rsnetwork is in development. `rsnetwork-tokio` is a package of the rsnetwork
-repository. Its tests pass on the current-thread and the multi-thread runtime of Tokio, on macOS
-aarch64 and on Linux x86_64 and aarch64.
+rsnetwork is in development. `rsnetwork-tokio` is a package of the rsnetwork repository. It runs on
+the current-thread and the multi-thread runtime of Tokio, on the [supported platforms](platforms.md).
 
 To let the client select the connection and the version of each request, with a pool, use
 `rsnetwork_tokio::client::Client`. See [the automatic client](selection.md#the-automatic-client) and [proxies](proxies.md).

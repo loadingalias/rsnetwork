@@ -17,11 +17,8 @@ The raw QUIC API runs in both modes too, on the UDP sockets of rsasync: see
 [run QUIC on rsasync](quic.md#run-quic-on-rsasync). On Linux, `quic::Server` serves one QUIC
 address on each local worker: see [serve one address on several workers](quic.md#serve-one-address-on-several-workers).
 
-rsnetwork is in development. The `rsnetwork-rsasync` package supplies this
-binding on Linux and macOS for x86_64 and aarch64.
-
-The tests, with the [HTTP/1.1 conformance suite](conformance.md), pass in both modes on Linux
-x86_64 and aarch64 with io_uring, and on macOS aarch64 with kqueue. macOS x86_64 has no run evidence.
+rsnetwork is in development. Both modes run on the [supported platforms](platforms.md): on
+[io_uring or epoll](platforms.md#io_uring-or-epoll) on Linux, and on kqueue on macOS.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
@@ -140,7 +137,7 @@ workers in this way.
 
 ## Serve all three HTTP versions
 
-Use `serve_all` on Linux x86_64 or aarch64, or on macOS aarch64. It binds TCP and UDP on the same port.
+`serve_all` binds TCP and UDP on the same port.
 Use TLS with `h2` and `http/1.1` on TCP. Offer `h3` on QUIC.
 Give UDP separate [receive pools](quic.md#prerequisites) with 64 KiB slots.
 
@@ -182,7 +179,6 @@ cargo xtask test -p rsnetwork-rsasync -E 'binary(=http3)'
 ```
 
 The cases check all three versions on one port, streaming, trailers, resets, delivery and shutdown.
-The Linux cases require io_uring. The macOS aarch64 cases use kqueue.
 
 ## The automatic client
 

@@ -7,14 +7,13 @@ failure, and the close of the client. It runs the same cases on the Tokio bindin
 workers of rsasync, and prints the same lines on each. It uses only the public API of
 `rsnetwork`, of the binding, and of its runtime.
 
-rsnetwork is in development. The tests run the example with Tokio and with
-rsasync, on macOS aarch64 and on Linux x86_64 and aarch64.
+rsnetwork is in development.
 
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
-- Linux on x86_64 or aarch64, or macOS on aarch64: the targets of the automatic client. On another
-  target, the example stops with an error that names these targets.
+- A [supported platform](platforms.md). On another target, the example stops with an error that names
+  them.
 - A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
   root `ca.der`, the certificate of `server.test` that it signs, and the certificate of
   `rotated.test`. The example checks them with the clock of the system (`DefaultTimeProvider`).

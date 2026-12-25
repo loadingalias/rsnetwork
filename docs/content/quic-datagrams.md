@@ -22,8 +22,8 @@ its datagrams.
 The caller-driven and the Tokio socket run the same datagram code, the driver-free datagram I/O of
 the runtime family (`rssocket::udp`), and neither starts a task or a thread. The rsasync socket
 sends and receives through the driver of its worker, which reads and writes the same packet
-metadata: see [on rsasync](#on-rsasync). The tests of each socket pass on Linux x86_64 and aarch64,
-with GSO and GRO, and on macOS aarch64.
+metadata: see [on rsasync](#on-rsasync). On Linux, each socket uses GSO and GRO: see
+[what each platform gives](platforms.md#what-each-platform-gives).
 
 ## Open the socket
 

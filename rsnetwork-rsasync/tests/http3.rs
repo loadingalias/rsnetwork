@@ -213,7 +213,7 @@ each_mode! {
         let (runtime, server) = mode::serve_all(listener(), answer::<mode::Tcp>);
         #[cfg(target_os = "linux")]
         for worker in runtime.report().workers() {
-            assert_eq!(worker.driver().backend(), rsasync::driver::Backend::IoUring);
+            assert_eq!(worker.driver().backend(), support::permitted_backend());
         }
         mode::on(&runtime, within(async move {
             let address = server.local_addr();

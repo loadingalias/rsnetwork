@@ -82,8 +82,7 @@ println!("{:?} because {:?}", sent.report().version, sent.report().reason);
   The handshake time that the client learns ends when the handshake completed, not at that call.
 - `Config::resolve` gives fixed addresses for names, as `curl --resolve` does. A name with fixed
   addresses gets no HTTPS records. A name with no fixed addresses goes to the resolver of the host.
-- The client is on Linux (x86_64 and aarch64) and macOS (aarch64), the targets of the QUIC
-  endpoint.
+- The client is on the [supported platforms](platforms.md) only, as the QUIC endpoint is.
 
 Not yet: the loss counts of TCP, which the bindings do not read, and a request that goes again
 after a 421 answer. The client follows redirects and sends requests again as

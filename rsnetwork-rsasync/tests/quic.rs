@@ -102,14 +102,15 @@ impl<S: Mode> quic_api::Binding for Rsasync<S> {
     }
 }
 
-/// The Linux runs of the QUIC cases of this binding are the io_uring evidence of N319: rsasync
-/// falls back to epoll on a kernel with no io_uring, and these cases then prove nothing of it.
+/// [NET Supported Targets]: a run of this binding is evidence only for the backend that its workers
+/// report. So the report names io_uring, or epoll where the host turned io_uring off.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_runtime_of_the_quic_cases_drives_its_sockets_with_io_uring_on_linux() {
-    let runtime = rsasync::runtime::Runtime::builder().local_workers(1).build().unwrap();
-    let backend = runtime.report().workers()[0].driver().backend();
-    assert_eq!(backend, rsasync::driver::Backend::IoUring);
+fn the_report_of_the_runtime_names_the_backend_that_the_kernel_permits() {
+    let runtime = rsasync::runtime::Runtime::builder().local_workers(1).movable_workers(1);
+    for worker in runtime.build().unwrap().report().workers() {
+        assert_eq!(worker.driver().backend(), support::permitted_backend());
+    }
 }
 
 mod local {

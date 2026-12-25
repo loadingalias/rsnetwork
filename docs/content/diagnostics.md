@@ -111,8 +111,7 @@ TCP 51974
 DROPPED key log 0, capture 0, qlog 0
 ```
 
-The ports change at each run. The QUIC part runs only on the targets of the QUIC binding: Linux on
-x86_64 and aarch64, and macOS on aarch64.
+The ports change at each run. The QUIC part runs only on the [supported platforms](platforms.md).
 
 ## Read the files with Wireshark
 

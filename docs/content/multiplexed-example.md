@@ -45,9 +45,8 @@ h3 idle: the rest of /idle came after its release, and the client kept its 8 byt
 shutdown: the close waited for /drain of each connection and refused a new request, the clients released, and the report counts 3 accepted, 1 failed, 0 aborted
 ```
 
-The `h3` lines need a target where QUIC has a binding: Linux (x86_64 and aarch64) and macOS
-(aarch64). On another target, the example runs the `h2` lines and the last line, with
-`2 accepted`.
+The `h3` lines need a [supported platform](platforms.md). On another target, the example runs the
+`h2` lines and the last line, with `2 accepted`.
 
 `cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
 

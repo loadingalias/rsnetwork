@@ -3,9 +3,9 @@
 HTTP/3 carries [requests](client.md) and [responses](server.md) over QUIC.
 On [rsasync](#serve-http3-on-rsasync) and [Tokio](#serve-http3-on-tokio), one handler can serve HTTP/1.1, HTTP/2 and HTTP/3.
 Both bindings advertise HTTP/3 in TCP responses while the QUIC listener accepts connections.
+[Your own event loop](#serve-and-send-from-your-own-event-loop) can also serve and send HTTP/3.
 
-rsnetwork is in development. The loopback tests cover both rsasync modes, both Tokio runtimes and
-[your own event loop](#serve-and-send-from-your-own-event-loop), on macOS aarch64 and on Linux x86_64 and aarch64.
+rsnetwork is in development. See the [supported platforms](platforms.md).
 
 ## Prerequisites
 
