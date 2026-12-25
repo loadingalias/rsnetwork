@@ -13,8 +13,8 @@ use super::join::{Join, Section, Step, join};
 use super::write::write_response;
 use super::{Framing, RequestParser, RetainedRequest};
 use crate::body::Outcome;
-use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work, misuse};
-use crate::message::{LEASE_REFUSED, Version};
+use crate::drive::{Blocked, CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work, misuse};
+use crate::message::Version;
 use crate::value::{Field, Method, Status};
 
 /// The default head timeout of a [`Server`]: 30 seconds. It is the default header read timeout of
@@ -43,11 +43,11 @@ pub struct Server {
     parser: RequestParser,
     body: BodyLimits,
     writer: BodyWriter,
-    /// The budget that pays for the pool and for each join.
-    budget: Budget,
     /// The join of a request head that continues in the next region.
     join: Option<Join>,
-    /// The capacity that a join waits for.
+    /// Pays for each join, or waits until the budget can pay.
+    wait: CapacityWait,
+    /// The capacity that a join of this turn waits for.
     capacity: Option<u64>,
     /// The limits of each turn.
     turn: TurnLimits,
@@ -170,8 +170,8 @@ impl Server {
             parser: RequestParser::new(limits),
             body,
             writer: BodyWriter::new(outbound, budget)?,
-            budget: budget.clone(),
             join: None,
+            wait: CapacityWait::new(budget)?,
             capacity: None,
             turn,
             head_timeout: Some(HEAD_TIMEOUT),
@@ -234,6 +234,12 @@ impl Server {
     pub fn head_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.head_timeout = timeout;
         self
+    }
+
+    /// The wait for the capacity of a join, as
+    /// [`Io::capacity_wait`](crate::host::Io::capacity_wait) lends it.
+    pub fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.wait.waiting()
     }
 
     /// Whether the engine has a timer, which needs the time of the host.
@@ -336,7 +342,7 @@ impl Server {
                 ReadState::Body(reader) => reader,
             };
             let draining = reader.draining();
-            let read = match reader.read(inbound, &self.budget, &mut work) {
+            let read = match reader.read(inbound, &mut self.wait, &mut work) {
                 Ok(read) => read,
                 // A body that breaks its framing ends as malformed. Then the drive refuses the
                 // request.
@@ -372,8 +378,8 @@ impl Server {
                     self.capacity = Some(units);
                     return Ok(None);
                 }
-                Read::Refused => {
-                    self.end = Some(Err(LEASE_REFUSED));
+                Read::Refused(refused) => {
+                    self.end = Some(Err(refused));
                     return Ok(None);
                 }
             }
@@ -400,7 +406,7 @@ impl Server {
         }
         let step = join(
             &mut self.join,
-            &self.budget,
+            &mut self.wait,
             Section::Partial(self.parser.limits.head_bytes),
             inbound,
             |bytes| self.parser.joined(bytes),
@@ -412,8 +418,8 @@ impl Server {
                 self.capacity = Some(units);
                 Ok(None)
             }
-            Step::Refused => {
-                self.end = Some(Err(LEASE_REFUSED));
+            Step::Refused(refused) => {
+                self.end = Some(Err(refused));
                 Ok(None)
             }
         }
@@ -491,7 +497,11 @@ impl Server {
 
     /// The progress of the engine when it gives no event.
     fn progress(&mut self) -> Progress {
-        match (self.end, self.capacity.take(), core::mem::take(&mut self.more)) {
+        let capacity = self.capacity.take();
+        if capacity.is_none() || self.end.is_some() {
+            self.wait.stop();
+        }
+        match (self.end, capacity, core::mem::take(&mut self.more)) {
             // The connection ends after its error response, which waits for room in the queue.
             (Some(_), _, _) if self.owed.is_some() => Progress::Blocked(Blocked::Output),
             (Some(end), _, _) => Progress::Terminal(end),

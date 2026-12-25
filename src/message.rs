@@ -399,6 +399,7 @@ pub(crate) fn lease_charge(len: usize, budget: &Budget) -> Option<Permit> {
 }
 
 /// An empty buffer with space for `len` bytes, and the charge of its lease.
+#[cfg(any(feature = "tls", feature = "tower"))]
 pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
     let charge = lease_charge(len, budget)?;
     let mut bytes = Vec::new();

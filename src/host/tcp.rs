@@ -193,9 +193,10 @@ pub enum Next {
     /// Call the connection now, and then pump: bytes moved, or the connection has more work.
     Now,
     /// Call the connection, and then pump, when the socket can read (`read`) or write (`write`),
-    /// when a slot returns to the pool (`slot`), when a verdict comes (`verdict`), or at
-    /// `deadline`. With none of the four, no event can help: the connection waits for capacity,
-    /// for example for your code to drop the views of received bytes. Call again after that.
+    /// when a slot returns to the pool (`slot`), when a verdict comes (`verdict`), when the budget
+    /// gives capacity (`capacity`), or at `deadline`. With none of these, the connection waits for
+    /// your code: to release capacity in a TLS handshake, or to close an HTTP/2 stream that a reset
+    /// ended. Call again after that.
     Wait {
         /// Wait until the socket can read.
         read: bool,
@@ -208,6 +209,9 @@ pub enum Next {
         /// Wait until the host trust service decided on the server: [`Io::poll_verdict`] is
         /// ready then. Only a TLS client with `tls::Trust::Host` waits so.
         verdict: bool,
+        /// Wait until the budget gives the capacity that the connection needs: the wait of
+        /// [`Io::capacity_wait`] is ready then.
+        capacity: bool,
         /// The next deadline of the connection, or `None` when it has none.
         deadline: Option<Deadline>,
     },
@@ -330,6 +334,7 @@ impl<S: Socket> Tcp<S> {
             write: self.short,
             slot: input && starved,
             verdict,
+            capacity: connection.capacity_wait().is_some(),
             deadline,
         })
     }

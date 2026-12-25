@@ -13,8 +13,7 @@ use super::write::write_request_head;
 use super::{Framing, ResponseParser, RetainedResponse};
 use crate::body::Outcome;
 use crate::drive::misuse;
-use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
-use crate::message::LEASE_REFUSED;
+use crate::drive::{Blocked, CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
 use crate::value::{Authority, Field, Method, Target};
 
 /// The client side of one HTTP/1.1 connection, with no I/O.
@@ -37,11 +36,13 @@ pub struct Client {
     limits: Limits,
     body: BodyLimits,
     writer: BodyWriter,
-    /// The budget that pays for the pool and for each join.
+    /// The budget that pays for the pool and for each request head with a credential.
     budget: Budget,
     /// The join of a response head that continues in the next region.
     join: Option<Join>,
-    /// The capacity that a join waits for.
+    /// Pays for each join, or waits until the budget can pay.
+    wait: CapacityWait,
+    /// The capacity that a join of this turn waits for.
     capacity: Option<u64>,
     /// The limits of each turn.
     turn: TurnLimits,
@@ -146,6 +147,7 @@ impl Client {
             writer: BodyWriter::new(outbound, budget)?,
             budget: budget.clone(),
             join: None,
+            wait: CapacityWait::new(budget)?,
             capacity: None,
             turn,
             more: false,
@@ -316,6 +318,12 @@ impl Client {
         self.end.get_or_insert(Ok(()));
     }
 
+    /// The wait for the capacity of a join, as
+    /// [`Io::capacity_wait`](crate::host::Io::capacity_wait) lends it.
+    pub fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.wait.waiting()
+    }
+
     /// Holds the response body when `hold` is true: a drive then gives no event of the body, and
     /// its bytes wait in the queue. Hold the body while the application cannot take a part of it,
     /// so that a drive for output gives no part that nothing can take. The drain of a cancelled
@@ -355,15 +363,19 @@ impl Client {
     pub fn drive(&mut self, inbound: &mut Inbound) -> (Option<ClientEvent>, Turn) {
         let (event, progress) = match self.step(inbound) {
             Ok(Some(event)) => (Some(event), Progress::Pending),
-            Ok(None) => (
-                None,
-                match (self.end, self.capacity.take(), core::mem::take(&mut self.more)) {
+            Ok(None) => {
+                let capacity = self.capacity.take();
+                if capacity.is_none() || self.end.is_some() {
+                    self.wait.stop();
+                }
+                let progress = match (self.end, capacity, core::mem::take(&mut self.more)) {
                     (Some(end), _, _) => Progress::Terminal(end),
                     (None, Some(units), _) => Progress::Blocked(Blocked::Capacity(units)),
                     (None, None, true) => Progress::Pending,
                     (None, None, false) => Progress::Blocked(Blocked::Input),
-                },
-            ),
+                };
+                (None, progress)
+            }
             Err(refusal) => {
                 let error = Error::from(refusal);
                 self.end = Some(Err(error));
@@ -419,7 +431,7 @@ impl Client {
                 ReadState::Body(reader) => reader,
             };
             let draining = reader.draining();
-            let read = match reader.read(inbound, &self.budget, &mut work) {
+            let read = match reader.read(inbound, &mut self.wait, &mut work) {
                 Ok(read) => read,
                 // A body that breaks its framing ends as malformed, and then the connection ends.
                 Err(refusal) => {
@@ -458,8 +470,8 @@ impl Client {
                     self.capacity = Some(units);
                     return Ok(None);
                 }
-                Read::Refused => {
-                    self.end = Some(Err(LEASE_REFUSED));
+                Read::Refused(refused) => {
+                    self.end = Some(Err(refused));
                     return Ok(None);
                 }
             }
@@ -510,7 +522,7 @@ impl Client {
                 Err(refusal) => return Err(refusal),
             }
         }
-        let step = join(&mut self.join, &self.budget, section, inbound, |bytes| {
+        let step = join(&mut self.join, &mut self.wait, section, inbound, |bytes| {
             let check = |input: &[u8]| super::response::check(input, &self.limits, self.method).map(|head| head.layout);
             match check(bytes) {
                 Err(ParseError::Malformed) if unfold(bytes) => check(bytes),
@@ -531,8 +543,8 @@ impl Client {
                 self.capacity = Some(units);
                 Ok(None)
             }
-            Step::Refused => {
-                self.end = Some(Err(LEASE_REFUSED));
+            Step::Refused(refused) => {
+                self.end = Some(Err(refused));
                 Ok(None)
             }
         }

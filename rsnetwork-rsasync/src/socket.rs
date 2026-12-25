@@ -110,11 +110,12 @@ pub(crate) struct Link {
 
 /// What a connection waits for: input of the stream (`input`), room in the send queue for an
 /// output of `room` bytes, the kernel to take the byte before the offset `settled`, the decision
-/// of the host trust service (`verdict`), or `deadline`.
+/// of the host trust service (`verdict`), capacity of the budget (`capacity`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
 pub struct Interest {
     input: bool,
     verdict: bool,
+    capacity: bool,
     room: Option<usize>,
     settled: Option<u64>,
     deadline: Option<Deadline>,
@@ -129,6 +130,7 @@ impl shared::Interest for Interest {
         let at = |deadline: Deadline| deadline.instant().as_nanos();
         (self.input || !other.input)
             && (self.verdict || !other.verdict)
+            && (self.capacity || !other.capacity)
             && first(self.room, other.room)
             && first(self.settled, other.settled)
             && first(self.deadline.map(at), other.deadline.map(at))
@@ -166,9 +168,9 @@ impl<S: Tcp, C: Io> Socket<S, C> {
 
     /// Calls `call` with the time now until it gives a value, and gives that value. After each
     /// call that gives `None`, it moves the bytes of the connection and waits as they say: until
-    /// the stream received bytes, the kernel took output that the connection waits for, or the
-    /// next deadline. Gives `None` when the connection released, and a call after the release
-    /// gave `None` too.
+    /// the stream received bytes, the kernel took output that the connection waits for, the budget
+    /// gives the capacity of a join, or the next deadline comes. Gives `None` when the connection
+    /// released, and a call after the release gave `None` too.
     ///
     /// After the call that gives the value, its output goes into the send queue of the stream,
     /// with no wait. After 32 turns in one poll, it lets the other tasks of the worker run.
@@ -313,6 +315,9 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             return Ok(true);
         }
         if interest.verdict && connection.poll_verdict(cx).is_ready() {
+            return Ok(true);
+        }
+        if interest.capacity && connection.capacity_wait().is_none_or(|wait| wait.poll(cx).is_ready()) {
             return Ok(true);
         }
         interest
@@ -550,7 +555,7 @@ impl Link {
         let wait = connection.wait();
         if let Some((value, owes)) = given {
             if !owes || self.in_queue(connection) {
-                return Ok(Turn::Done(Some(value), self.interest(wait, true)));
+                return Ok(Turn::Done(Some(value), self.interest(connection, wait, true)));
             }
             // The output of the call cannot go: the call gives the failure, not its value.
             if self.failed {
@@ -578,11 +583,12 @@ impl Link {
             ) if !matches!(wait, Wait::Ended(_)) && self.in_queue(connection) => (before, false),
             _ => (wait, true),
         };
-        match self.interest(wait, settles) {
+        match self.interest(connection, wait, settles) {
             None => Ok(Turn::Now),
             Some(Interest {
                 input: false,
                 verdict: false,
+                capacity: false,
                 room: None,
                 settled: None,
                 deadline: None,
@@ -593,7 +599,7 @@ impl Link {
 
     /// What the transport waits for, or `None` when the connection has work now. With `settles`,
     /// it also waits for the kernel to take the next byte.
-    fn interest(&self, wait: Wait, settles: bool) -> Option<Interest> {
+    fn interest<C: Io>(&self, connection: &mut C, wait: Wait, settles: bool) -> Option<Interest> {
         let (input, verdict, deadline) = match wait {
             Wait::Now => return None,
             Wait::Until { blocked, deadline } => (blocked.reads(), blocked == Blocked::Verdict, deadline),
@@ -603,6 +609,7 @@ impl Link {
         Some(Interest {
             input: input && self.reading && self.held.is_none(),
             verdict,
+            capacity: connection.capacity_wait().is_some(),
             room: self.full,
             // The next byte that the kernel takes moves the connection.
             settled: (settles && self.accepted < self.admitted).then(|| self.accepted + 1),

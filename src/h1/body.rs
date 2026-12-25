@@ -12,7 +12,7 @@ use super::join::{Join, Section, Step, join};
 use super::write::{begin_chunk, last_chunk};
 use super::{ChunkDecoder, ChunkStep, Framing, WriteError};
 use crate::body::{Outcome, Trailers};
-use crate::drive::{Error, Inbound, Kind, Outbound, Work, misuse};
+use crate::drive::{CapacityWait, Error, Inbound, Kind, Outbound, Work, misuse};
 use crate::message::Marks;
 use crate::value::Field;
 
@@ -36,8 +36,8 @@ pub(super) enum Read {
     /// A trailer section continues in the next region, and the budget cannot pay for its join of
     /// this many bytes now.
     Capacity(u64),
-    /// The allocator refused the lease of the trailer section: the connection ends.
-    Refused,
+    /// The join of the trailer section refused for good: the connection ends.
+    Refused(Error),
 }
 
 /// The outcome of a body whose input ended before the end of the body. After a reset of the
@@ -120,15 +120,20 @@ impl BodyReader {
     }
 
     /// Reads the next part of the body at the front of `inbound`. A trailer section that
-    /// continues in the next region joins into one region, charged to `budget`.
+    /// continues in the next region joins into one region, which `capacity` gives.
     ///
     /// It counts the bytes that it reads and the chunks that it decodes in `work`.
-    pub(super) fn read(&mut self, inbound: &mut Inbound, budget: &Budget, work: &mut Work) -> Result<Read, ParseError> {
+    pub(super) fn read(
+        &mut self,
+        inbound: &mut Inbound,
+        capacity: &mut CapacityWait,
+        work: &mut Work,
+    ) -> Result<Read, ParseError> {
         if matches!(self.state, State::Done) {
             return Ok(Read::Wait);
         }
         if self.join.is_some() {
-            return self.trailers(inbound, budget);
+            return self.trailers(inbound, capacity);
         }
         if matches!(self.state, State::Close) && self.draining() {
             return Ok(Read::Overdrawn);
@@ -165,7 +170,7 @@ impl BodyReader {
             }
             State::Chunked(decoder) => match decoder.decode(region.bytes())? {
                 // The trailer section continues in the next region.
-                ChunkStep::More => self.trailers(inbound, budget),
+                ChunkStep::More => self.trailers(inbound, capacity),
                 ChunkStep::Data { framing, data } => {
                     work.add(framing + data, usize::from(data > 0));
                     let view = (data != 0).then(|| region.view(framing..framing + data)).flatten();
@@ -190,13 +195,13 @@ impl BodyReader {
     }
 
     /// Joins the trailer section at the front of `inbound`, which continues in the next region.
-    fn trailers(&mut self, inbound: &mut Inbound, budget: &Budget) -> Result<Read, ParseError> {
+    fn trailers(&mut self, inbound: &mut Inbound, capacity: &mut CapacityWait) -> Result<Read, ParseError> {
         let State::Chunked(decoder) = &mut self.state else {
             return Ok(Read::Wait);
         };
         let step = join(
             &mut self.join,
-            budget,
+            capacity,
             Section::Partial(self.trailer_bytes),
             inbound,
             |bytes| decoder.check_trailers(bytes),
@@ -212,7 +217,7 @@ impl BodyReader {
             Step::Wait if inbound.ended() => Read::Truncated,
             Step::Wait => Read::Wait,
             Step::Capacity(units) => Read::Capacity(units),
-            Step::Refused => Read::Refused,
+            Step::Refused(refused) => Read::Refused(refused),
         })
     }
 

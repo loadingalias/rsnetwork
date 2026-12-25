@@ -26,6 +26,7 @@ use rsnetwork::value::{Field, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
 #[cfg(feature = "os-entropy")]
 use {
+    core::task::{Context, Waker},
     rsnetwork::client,
     rsnetwork::drive::{Inbound, Outbound},
     rsnetwork::h1::Framing,
@@ -923,6 +924,56 @@ fn over_tls_the_head_timeout_bounds_the_handshake() {
     assert!(server.release().is_none());
     assert!(server.request(at(5_000)).unwrap().is_none());
     assert_matches!(server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Deadline);
+}
+
+/// Over TLS, a head comes in two records while another owner holds the budget. The connection lends
+/// the wait of its HTTP engine, and a turn after the release goes on with no new input.
+#[cfg(feature = "os-entropy")]
+#[test]
+fn over_tls_a_head_in_two_records_waits_for_a_full_budget_and_goes_on_after_a_release() {
+    let memory = budget();
+    let config = server_config(&[b"http/1.1"]);
+    let mut server = Http::tls(&config, (LIMITS, TLS), clock(), &memory).unwrap();
+    let limits = rsnetwork::tls::StreamLimits {
+        tls: TLS,
+        queue: LIMITS.queue,
+        handshake_timeout: None,
+    };
+    let config = client_config(&[b"http/1.1"]);
+    let mut client = rsnetwork::tls::Stream::connect(&config, "server.test", limits, clock(), &budget()).unwrap();
+    // Moves the records each way until neither end has one. The host pays for the received regions,
+    // as each binding does, so TLS opens a record in place.
+    let run = |client: &mut rsnetwork::tls::Stream, server: &mut Http| loop {
+        client.drive(at(0)).unwrap();
+        while let Some(output) = client.output(&mut own_regions()) {
+            let region = Backing::from(output.region.bytes().to_vec());
+            server.received(region, ENDPOINT, 1 << 20).unwrap();
+            client.ack(output.id, output.region.initialized()).unwrap();
+        }
+        let request = server.request(at(0)).unwrap();
+        let bytes = take(server);
+        if bytes.is_empty() {
+            return request;
+        }
+        let received = Received {
+            region: Lease::from(bytes),
+            endpoint: ENDPOINT,
+            capacity: 1 << 20,
+        };
+        assert!(client.receive(received).is_ok(), "the client takes the bytes");
+    };
+    assert!(run(&mut client, &mut server).is_none());
+    let held = memory.reserve(memory.available()).unwrap();
+    for part in [&b"GET / HTTP/1.1\r\n"[..], b"Host: server.test\r\n\r\n"] {
+        client.write(&Lease::from(part), at(0)).unwrap();
+        assert!(run(&mut client, &mut server).is_none());
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let wait = server.capacity_wait().expect("the head waits for capacity");
+    assert!(wait.poll(&mut cx).is_pending());
+    drop(held);
+    assert!(wait.poll(&mut cx).is_ready());
+    assert!(server.request(at(0)).unwrap().is_some());
 }
 
 #[cfg(feature = "os-entropy")]

@@ -66,6 +66,7 @@ with `use rsnetwork::host::Io as _;`.
 | Time | The `ClockDomain` of `Connection::new`, and an `Instant` at each drive | A monotonic clock. A host with no clock gives `None` |
 | Transport failure | `Io::reset()` | A reset or a failed write: no byte comes or goes after it. A body that did not end ends `Outcome::Reset(None)`, and `release()` does not wait for the output |
 | Wait and wake | `Io::wait()` | `Now`, `Until { blocked, deadline }`, `Linger { deadline }`, or `Ended(result)`, from the last turn |
+| Wait for capacity | `Io::capacity_wait()` | The wait of the connection for its budget, or `None` when no poll can help. Its first poll takes a place in the [order of the budget](limits.md#wait-for-capacity). Poll it in each wait, whatever `wait()` names: output that waits can hide `Blocked::Capacity`. When the poll is ready, drive the connection |
 | Drive with no call | `Io::advance(now)` | One turn with no call of your code: the connection takes the bytes that came, moves the TLS handshake and the close, and keeps each event for the next call. Use it while a call that made its effect waits for its output to go. It refuses as the calls of the connection do |
 | Output that did not go | `Io::outstanding()` | The regions of the output queue, and `unqueued_bytes`: over TLS, the plaintext that waits for its seal and the records that wait for a place in the queue. `is_empty()` is `true` only when the transport accepted each byte |
 | Half-close | `Wait::Linger { deadline }` | Only the [server](server.md#linger) gives it, after its last output: shut down the write side of the transport once, give each received byte, and call again at `deadline` |
@@ -91,7 +92,7 @@ Wait only for the cause that `Until` names:
 | `Blocked::Input` | Bytes arrive, or the input ends |
 | `Blocked::Output` | The transport accepts output |
 | `Blocked::InputOrOutput` | The first of these two. Go on receiving: a peer can wait for that before it receives itself |
-| `Blocked::Capacity(n)` | `n` more bytes of capacity are free. `Budget::acquirer` makes a wait for them: when it gives its permit, drop the permit and drive the connection |
+| `Blocked::Capacity(n)` | The poll of the wait that `Io::capacity_wait()` lends is ready: the budget gave `n` units to the connection. A TLS handshake lends no wait: wake the connection after your code released capacity |
 | `Blocked::Streams` | HTTP/2 only: your code closes a stream that a reset ended |
 | `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself) on the server came: `Io::poll_verdict` is ready |
 
@@ -247,7 +248,7 @@ it keeps between its polls.
 | `Stream`, `new(connection, stream, pools)` | What the binding makes its socket from, for example a connected TCP stream of the runtime. `new` sets up the socket, and refuses with its `io::Error` |
 | `connection()`, `connection_mut()` | The connection, for the calls that do not wait |
 | `turn(call, state, hold)` | One turn with no wait and no waker. Give the connection the received bytes that it does not have yet, call `call(&mut connection, now)`, and move the output on the I/O path of the binding. Give `Turn::Done(value, interest)`, `Turn::Now` when bytes moved, or `Turn::Wait(interest)`. After the close of the socket, give `Done` with what `call` gives |
-| `Interest` | What the connection waits for: the events of the socket, `Blocked::Verdict`, and a deadline. Its `host::shared::Interest::covers(other)` tells whether a wait for it wakes at each event of `other`, or before it |
+| `Interest` | What the connection waits for: the events of the socket, `Blocked::Verdict`, the wait of `Io::capacity_wait()`, and a deadline. Its `host::shared::Interest::covers(other)` tells whether a wait for it wakes at each event of `other`, or before it |
 | `ready(cx, interest, timer, state)` | Make `cx` wake at each event of `interest`. When one is ready now, give the connection the bytes that came, and give `true`: the call then turns with them. Only one call of a connection waits for the socket at a time. It asks after a turn that waits, and again after each wake, before its next turn. `interest` is always that of its last turn, and no event was ready since that turn |
 | `Call<T>` | The state of one call between its polls, for example a wait for a slot of the pool. Its `Default` is the state of a new call |
 | `settle()` | Tell the connection which bytes the socket took since the last turn, with no wait, and give whether it took one. The default gives `false`, for a socket that learns them in its turn. `Exchange::delivery` calls it first |

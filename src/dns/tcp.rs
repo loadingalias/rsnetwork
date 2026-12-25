@@ -7,7 +7,7 @@
 
 use crate::buffer::{Buffer as _, Lease};
 use crate::capacity::{Budget, Permit};
-use crate::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Turn};
+use crate::drive::{Blocked, CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn};
 use crate::host::Engine;
 use crate::time::Instant;
 
@@ -155,5 +155,9 @@ impl Engine for Exchange {
 
     fn timed(&self) -> bool {
         false
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        None
     }
 }

@@ -1,6 +1,7 @@
 //! HTTP/2 on the rsasync binding (N209): the streams of one connection in tasks of their own, on
 //! the local workers and on the movable pool. The client owns its driver and joins it at close.
-//! The server joins each handler task. Includes stream deadlines, shutdown and the N203 floods.
+//! The server joins each handler task. Includes stream deadlines, shutdown, the N203 floods, and the
+//! wait of a server for its budget (N716), on HTTP/1.1 and on HTTP/2.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -19,7 +20,7 @@
 mod support;
 #[path = "../../tests/binding/h2.rs"]
 mod peer;
-use peer::{C31, frame, preface, raw};
+use peer::{C31, STARVED, frame, preface, raw, starve};
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
@@ -587,6 +588,19 @@ each_mode! {
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
         );
+    }
+
+    #[test]
+    fn a_head_that_meets_a_full_budget_gets_its_response_after_a_release() {
+        mode::run(|| async {
+            for case in STARVED {
+                let (mut listener, address) = mode::listener().await;
+                let client = TcpStream::connect(address).unwrap();
+                let stream = mode::accept(&mut listener).await;
+                let bind = |core| Http::new(core, stream, support::pools()).unwrap();
+                within(starve(case, client, bind)).await;
+            }
+        });
     }
 
     #[test]

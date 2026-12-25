@@ -105,7 +105,8 @@ pub use stream::{Stream, StreamLimits};
 
 use crate::diagnostic::{Keys, Side, Sinks};
 use crate::drive::{
-    Accepted, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, Turn, TurnLimits, Work,
+    Accepted, Blocked, CapacityWait, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, Turn, TurnLimits,
+    Work,
 };
 use crate::host::{Engine, try_copy};
 use crate::time::Instant;
@@ -2763,6 +2764,15 @@ impl<E: Engine> Engine for Tls<E> {
             (Some(pending), _) => pending.poll(cx),
             (None, Some(outer)) => outer.poll_verdict(cx),
             (None, None) => Poll::Ready(()),
+        }
+    }
+
+    /// The exchange with a proxy comes before the engine, which waits for nothing until the
+    /// handshake ends.
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        match self.tunnel.as_mut().and_then(|tunnel| tunnel.connect.as_mut()) {
+            Some(tunnel::Connect::Http(connect)) => connect.capacity_wait(),
+            _ => self.engine.capacity_wait(),
         }
     }
 

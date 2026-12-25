@@ -543,7 +543,8 @@ budget of the connection. The memory of rustls is charged too, before rustls can
   handshake`, or `the budget refused the TLS output`), and they allocate nothing.
 - Each rustls call of the handshake charges its working memory while it runs. When the budget
   cannot pay, the turn is `Progress::Blocked(Blocked::Capacity(n))`, and the handshake goes on in a
-  later drive. The working memory of a call is large for its input, so size the budget for it: see
+  later drive. A release of the budget [does not wake it](limits.md#wait-for-capacity). The working
+  memory of a call is large for its input, so size the budget for it: see
   [limits](limits.md#tls-handshakes).
 - After the handshake, the connection keeps the charge of the key schedule of rustls and of its
   exporter, and on a client one copy of the chain of the server.

@@ -20,7 +20,8 @@ use super::stream::{self, Drain, Flow, INITIAL_WINDOW, PREFIX, Prefix, Section, 
 use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
 use crate::body::Trailers;
 use crate::drive::{
-    Blocked, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Turn, TurnLimits, Work, storage,
+    Blocked, CapacityWait, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Turn, TurnLimits, Work,
+    storage,
 };
 use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
 use crate::message::{RequestHead, ResponseHead, Version};
@@ -103,6 +104,8 @@ pub struct Connection {
     turn: TurnLimits,
     pool: Pool,
     budget: Budget,
+    /// Pays for the join of each header block, or waits until the budget can pay.
+    capacity: CapacityWait,
     read: Read,
     /// The bytes of a frame header or of fixed fields that cross two regions.
     carry: Carry,
@@ -476,6 +479,7 @@ impl Connection {
             turn,
             pool,
             budget: budget.clone(),
+            capacity: CapacityWait::new(budget)?,
             read: match role {
                 Role::Client => Read::Head,
                 Role::Server => Read::Preface(0),
@@ -538,6 +542,12 @@ impl Connection {
     pub fn settings_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.settings_timeout = timeout;
         self
+    }
+
+    /// The wait for the capacity of the join of a header block, as
+    /// [`Io::capacity_wait`](crate::host::Io::capacity_wait) lends it.
+    pub fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.capacity.waiting()
     }
 
     /// The settings of the peer that the connection applies: their initial values until the
@@ -627,6 +637,7 @@ impl Connection {
         if event.is_none()
             && let Some(end) = self.end
         {
+            self.capacity.stop();
             // The GOAWAY of a connection error goes out before the end.
             progress = if self.answered(inbound, outbound) {
                 Progress::Terminal(end)
@@ -1376,13 +1387,14 @@ impl Connection {
                         } else {
                             self.header.work
                         };
-                        let Ok(permit) = self.budget.reserve(units as u64) else {
+                        let joined = self.capacity.buffer(units, units as u64).map_err(|refused| Fault {
+                            code: ErrorCode::INTERNAL_ERROR,
+                            kind: refused.kind(),
+                            reason: refused.reason(),
+                        })?;
+                        let Some((bytes, permit)) = joined else {
                             return Ok(Next::Wait(Blocked::Capacity(units as u64)));
                         };
-                        let mut bytes = Vec::new();
-                        if bytes.try_reserve_exact(units).is_err() {
-                            return Ok(Next::Wait(Blocked::Capacity(units as u64)));
-                        }
                         assembly.join = Some(Join { bytes, _permit: permit });
                     }
                     let join = assembly.join.as_mut().ok_or(internal())?;

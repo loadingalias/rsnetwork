@@ -63,8 +63,8 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use crate::body::{Collect, Part, Read};
 use crate::drive::{
-    AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, NOT_OPEN, Outbound, Output, Outstanding, Received,
-    Turn, TurnLimits, misuse, queued,
+    AckError, ActionId, Blocked, CapacityWait, Endpoint, Error, Inbound, Kind, NOT_OPEN, Outbound, Output, Outstanding,
+    Received, Turn, TurnLimits, misuse, queued,
 };
 use crate::h1::{self, BodyLimits, ServerEvent};
 use crate::h2::session::Session;
@@ -383,6 +383,14 @@ impl Engine for Protocol {
 
     fn timed(&self) -> bool {
         true
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        match self {
+            Self::Pending => None,
+            Self::H1(server, _) => server.capacity_wait(),
+            Self::H2(session, _) => session.connection().capacity_wait(),
+        }
     }
 }
 
@@ -1240,6 +1248,10 @@ impl Io for Http {
 
     fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
         self.link.poll_verdict(cx)
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.link.capacity_wait()
     }
 
     /// Gives the end of the connection when it can drop: after the protocol closed, the transport

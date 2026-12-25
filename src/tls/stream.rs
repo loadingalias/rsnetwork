@@ -13,8 +13,8 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 use super::{ClientConfig, Closure, ExportError, Limits, Negotiated, ServerConfig, Tls};
 use crate::body::{Consumer, Outcome, Part, Read};
 use crate::drive::{
-    AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress, Received,
-    Turn, misuse,
+    AckError, ActionId, Blocked, CapacityWait, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress,
+    Received, Turn, misuse,
 };
 use crate::host::{Connection, Engine, Io, Wait};
 use crate::link::{earliest, queues};
@@ -404,6 +404,10 @@ impl Io for Stream {
         self.connection.poll_verdict(cx)
     }
 
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.connection.capacity_wait()
+    }
+
     /// Gives the end of the stream when it can drop: after its end, when the transport accepted
     /// each output. At the deadline of the handshake, it does not wait for the output. Gives
     /// `None` before that.
@@ -471,5 +475,9 @@ impl Engine for Raw {
 
     fn timed(&self) -> bool {
         false
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        None
     }
 }

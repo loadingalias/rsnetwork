@@ -5,11 +5,15 @@
 use core::assert_matches;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::Wake;
 
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Framing, Limits, RequestParser, Server, ServerEvent};
+use rsnetwork::h1::{BodyLimits, Framing, HEAD_TIMEOUT, Limits, RequestParser, Server, ServerEvent};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Field, Status};
 use rstypes::capacity::{Budget, Permit};
@@ -638,8 +642,8 @@ fn an_upgrade_or_a_tunnel_hands_off_exactly_the_bytes_after_the_request() {
 /// request. Its body keeps its address in the last region, because the join copies only the bytes
 /// of the head. The join is charged to the budget while a view of the head lives, and the charge
 /// returns after the last view. A head of one byte in each region costs one join buffer, which a
-/// copy for each region or a buffer that grows would pass, and one charge. A budget that cannot
-/// pay for a join blocks on capacity.
+/// copy for each region or a buffer that grows would pass, and one charge. No release can pay for
+/// a join that is larger than the budget, so that connection ends.
 #[test]
 fn a_head_across_regions_joins_with_a_charge_and_no_copy_of_its_body() {
     const REQUEST: &[u8] = b"POST /notes HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello";
@@ -727,19 +731,114 @@ fn a_head_across_regions_joins_with_a_charge_and_no_copy_of_its_body() {
     drop(events);
     assert_eq!((budget.available(), live()), (idle, before));
 
-    // The pool takes 8 slots of 16 bytes, and the join of a 1024-byte head does not fit after it:
-    // the turn waits for the head limit and the lease of the join.
-    let budget = Budget::new(NonZeroU64::new(8 * 16 + 512).unwrap());
-    let mut host = Host::with(BODY, &budget);
+    // The budget pays for the engine, but it is smaller than the join of a 1024-byte head.
+    let mut host = Host::with(BODY, &Budget::new(NonZeroU64::new(LIMITS.head_bytes as u64).unwrap()));
     host.receive(&REQUEST[..10]);
-    let (events, Progress::Blocked(Blocked::Capacity(units))) = host.drive() else {
-        panic!("the join does not wait for capacity");
-    };
+    let (events, progress) = host.drive();
     assert!(events.is_empty());
-    assert!(
-        units > LIMITS.head_bytes as u64 && units > budget.available(),
-        "{units}"
+    assert_matches!(progress, Progress::Terminal(Err(error)) if error.kind() == Kind::Overload);
+}
+
+/// Counts the wakes of the task of one connection.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Two connections that wait for one budget, in their order. Each has a waker of its own.
+struct Queue {
+    hosts: [Host; 2],
+    wakes: [Arc<Wakes>; 2],
+    /// The units that each connection waits for.
+    needs: [u64; 2],
+    /// All other units of the budget.
+    held: Permit,
+}
+
+impl Queue {
+    /// Each of `starts` ends inside a head or a trailer section.
+    fn new(starts: [&[u8]; 2]) -> Self {
+        let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+        let hosts = [(); 2].map(|()| Host::with(BODY, &budget));
+        let mut queue = Self {
+            hosts,
+            wakes: Default::default(),
+            needs: [0; 2],
+            held: budget.reserve(budget.available()).unwrap(),
+        };
+        for (index, start) in starts.into_iter().enumerate() {
+            queue.hosts[index].receive(start);
+            let (_, Progress::Blocked(Blocked::Capacity(units))) = queue.hosts[index].drive() else {
+                panic!("connection {index} does not wait for capacity");
+            };
+            queue.needs[index] = units;
+            assert!(queue.poll(index).is_pending());
+        }
+        queue
+    }
+
+    fn poll(&mut self, index: usize) -> Poll<()> {
+        let waker = Waker::from(Arc::clone(&self.wakes[index]));
+        let wait = self.hosts[index].server.capacity_wait().expect("the connection waits");
+        wait.poll(&mut Context::from_waker(&waker))
+    }
+
+    /// Releases `units`, and gives the wakes of each connection until now.
+    fn release(&mut self, units: u64) -> [usize; 2] {
+        drop(self.held.split(units).unwrap());
+        self.woken()
+    }
+
+    fn woken(&self) -> [usize; 2] {
+        self.wakes.each_ref().map(|wakes| wakes.0.load(Ordering::Relaxed))
+    }
+}
+
+/// The first connection waits for the join of a head, and the second one for the smaller join of a
+/// trailer section. A release that is enough only for the second one wakes nobody, and a turn of
+/// the second one does not take the units. Then each release wakes only the next connection.
+#[test]
+fn connections_that_wait_for_one_budget_go_on_in_the_order_of_their_waits() {
+    let mut queue = Queue::new([
+        b"GET / HTTP/1.1\r\nHost",
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Sum",
+    ]);
+    let [head, trailers] = queue.needs;
+    assert!(trailers < head, "{trailers} {head}");
+    assert_eq!(queue.release(trailers), [0, 0]);
+    assert_eq!(
+        queue.hosts[1].drive(),
+        (Vec::new(), Progress::Blocked(Blocked::Capacity(trailers)))
     );
+    assert!(queue.poll(1).is_pending());
+
+    assert_eq!(queue.release(head - trailers), [1, 0]);
+    assert!(queue.poll(0).is_ready());
+    queue.hosts[0].receive(b": a\r\n\r\n");
+    // The host drops the head, whose join gives its units back.
+    assert_eq!(queue.hosts[0].drive().0, [request(b"GET", b"/"), Seen::End(Vec::new())]);
+    assert_eq!(queue.woken(), [1, 1]);
+    assert!(queue.poll(1).is_ready());
+    queue.hosts[1].receive(b": 1\r\n\r\n");
+    assert_eq!(queue.hosts[1].drive().0, [Seen::End(b"X-Sum: 1\r\n".to_vec())]);
+}
+
+/// A connection that ends while it waits, here at its head timeout, can stay for its linger. It
+/// gives up its place, so the units of the next release go to the connection behind it.
+#[test]
+fn a_connection_that_ends_while_it_waits_for_capacity_holds_back_no_other_one() {
+    let mut queue = Queue::new([b"GET / HTTP/1.1\r\n"; 2]);
+    let first = &mut queue.hosts[0];
+    let late = NOW.unwrap().checked_add(HEAD_TIMEOUT).unwrap();
+    let (_, turn) = first.server.drive(&mut first.inbound, &mut first.outbound, Some(late));
+    assert_matches!(turn.progress, Progress::Terminal(Err(_)));
+    assert!(first.sent().starts_with(b"HTTP/1.1 408 "));
+    assert_eq!(queue.release(queue.needs[1]), [0, 1]);
+    assert!(queue.poll(1).is_ready());
 }
 
 /// A request head across regions whose lease the allocator refuses ends the connection with

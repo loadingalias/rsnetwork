@@ -85,8 +85,8 @@ use core::task::{Context, Poll};
 use rstypes::buffer::{Backing, Lease, Pool};
 
 use crate::drive::{
-    AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress, Received,
-    Turn,
+    AckError, ActionId, Blocked, CapacityWait, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress,
+    Received, Turn,
 };
 use crate::h1::{Client, ClientEvent, Server, ServerEvent};
 use crate::time::{ClockDomain, Deadline, Instant};
@@ -193,6 +193,10 @@ pub trait Engine: sealed::Sealed {
     fn poll_verdict(&self, _cx: &mut Context<'_>) -> Poll<()> {
         Poll::Ready(())
     }
+
+    /// The wait of the engine for capacity ([`Io::capacity_wait`]), or `None` when it has none. It
+    /// has no default: a layer that forgets the wait of its engine leaves the connection asleep.
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait>;
 }
 
 /// Freezes a received region of the host and queues it in `inbound`, with no copy. Gives it back
@@ -254,6 +258,10 @@ impl Engine for Server {
     fn timed(&self) -> bool {
         self.has_timer()
     }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        Self::capacity_wait(self)
+    }
 }
 
 impl Engine for Client {
@@ -265,6 +273,10 @@ impl Engine for Client {
 
     fn timed(&self) -> bool {
         false
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        Self::capacity_wait(self)
     }
 }
 
@@ -278,7 +290,8 @@ pub enum Wait {
     /// - [`Blocked::Input`]: when bytes arrive, or the peer closes its side.
     /// - [`Blocked::Output`]: when the transport accepts output.
     /// - [`Blocked::InputOrOutput`]: at the first of these two. Go on receiving.
-    /// - [`Blocked::Capacity`]: when that much capacity is free again.
+    /// - [`Blocked::Capacity`]: when the wait of [`Io::capacity_wait`] is ready, or when that much
+    ///   capacity is free again.
     /// - [`Blocked::Streams`]: when the application closes an HTTP/2 stream that a reset ended.
     /// - [`Blocked::Verdict`]: when [`Io::poll_verdict`] is ready.
     ///
@@ -379,6 +392,12 @@ pub trait Io: sealed::Sealed {
     /// came: drive the connection again. Else the task of `cx` wakes when it comes. The
     /// connection keeps the waker of the latest poll.
     fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()>;
+
+    /// The wait of the connection for capacity of its budget, or `None` when no poll can end its
+    /// wait. Poll it in each wait of the connection, whatever [`wait`](Self::wait) names: output
+    /// that waits can hide [`Blocked::Capacity`]. A TLS handshake that waits for capacity lends
+    /// none: only a release that the host sees, or its deadline, ends that wait.
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait>;
 
     /// Gives the end of the connection when it can drop, and `None` before that: drive on, and
     /// send the output.
@@ -620,6 +639,10 @@ impl<E: Engine> Io for Connection<E> {
 
     fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
         self.engine.poll_verdict(cx)
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.engine.capacity_wait()
     }
 
     /// Gives the end after the terminal turn, when the transport accepted each output, or after a

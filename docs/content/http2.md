@@ -219,8 +219,8 @@ frame that passes it. Thus empty CONTINUATION frames cannot continue a block for
 A block in one HEADERS frame inside one received region decodes in place, with no copy. Another
 block joins into one buffer, because the HPACK decoder reads one contiguous block: a block in one
 frame joins its own bytes, and a block that continues reserves `limits.work` bytes. The budget pays
-for the join until the decode. When the budget cannot pay, the turn is
-`Blocked(Blocked::Capacity(n))`, and the connection tries again in a later drive.
+for the join until the decode. When the budget cannot pay, the connection
+[waits for capacity](limits.md#wait-for-capacity).
 
 ## Streams
 

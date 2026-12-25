@@ -40,7 +40,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 | `Blocked::Input` | Received bytes, or the end of the input |
 | `Blocked::Output` | The socket to accept output: the engine has output that must go first |
 | `Blocked::InputOrOutput` | The first of these two: for example, HTTP/2 DATA waits for room while the engine reads on. Go on reading, because a peer can wait for that before it reads itself. `blocked.reads()` tells it for both waits |
-| `Blocked::Capacity(n)` | `n` more bytes of capacity, for example after your code consumes a body |
+| `Blocked::Capacity(n)` | `n` more bytes of capacity, for example after your code consumes a body. The wait of `Io::capacity_wait` wakes your loop in the [order of the budget](limits.md#wait-for-capacity). You can also drive again after a release, with no poll of that wait |
 | `Blocked::Streams` | HTTP/2 only: a free stream slot. Your code closes a stream when its handler ends: with `server::Http::close`, or with `h2::Connection::close` after a reset. The HTTP/1.1 engines never give it |
 | `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself), which wakes the task of `Io::poll_verdict`. Only a client with host trust gives it |
 
@@ -181,8 +181,19 @@ To run a connection over the socket:
 | `Next` | Next action |
 | --- | --- |
 | `Now` | Call the connection again, and pump again: bytes moved, or the connection has more work |
-| `Wait { read, write, slot, deadline }` | Wait in your poller until the socket can read (`read`) or write (`write`), until a slot returns to the pool (`slot`), or until `deadline`. For `slot`, `pool.arm(&waker)` wakes `waker` at the next return of a slot, also from another thread. With none of the three, no event of the socket or the pool can help: the connection waits for capacity, for example for your code to drop the views of received bytes. Call it again after that |
+| `Wait { read, write, slot, verdict, capacity, deadline }` | Wait for the first event of the next table |
 | `Released` | The connection can drop: close the socket |
+
+| Field of `Wait` | The event, and how your loop learns of it |
+| --- | --- |
+| `read`, `write` | The socket can read or write: your poller tells |
+| `slot` | A slot returns to the pool: `pool.arm(&waker)` wakes `waker`, also from another thread |
+| `verdict` | The [trust service of the host](host-trust.md#drive-the-connection-yourself) decided: `connection.poll_verdict(cx)` is ready |
+| `capacity` | The budget gave the connection its units: the poll of `connection.capacity_wait()` is ready |
+| `deadline` | The clock of the connection reaches it |
+
+A `Wait` with none of these fields waits for your code. In a TLS handshake, release capacity. On
+HTTP/2, close a stream that a reset ended. Then call the connection again.
 
 Register `tcp.socket()` with your poller. Do not read or write it yourself.
 

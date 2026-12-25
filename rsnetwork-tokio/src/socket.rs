@@ -45,13 +45,15 @@ pub struct Socket<C: Io> {
 }
 
 /// What a connection waits for: the socket can read (`read`) or write (`write`), a slot returns
-/// to the pool of the thread (`slot`), the host trust service decides (`verdict`), or `deadline`.
+/// to the pool of the thread (`slot`), the host trust service decides (`verdict`), the budget gives
+/// capacity (`capacity`), or `deadline`.
 #[derive(Clone, Copy, Debug)]
 pub struct Interest {
     read: bool,
     write: bool,
     slot: bool,
     verdict: bool,
+    capacity: bool,
     deadline: Option<Deadline>,
 }
 
@@ -62,6 +64,7 @@ impl shared::Interest for Interest {
             && (self.write || !other.write)
             && (self.slot || !other.slot)
             && (self.verdict || !other.verdict)
+            && (self.capacity || !other.capacity)
             && other
                 .deadline
                 .is_none_or(|other| self.deadline.is_some_and(|deadline| at(deadline) <= at(other)))
@@ -76,12 +79,14 @@ fn interest(next: Next) -> Option<Interest> {
             write,
             slot,
             verdict,
+            capacity,
             deadline,
         } => Some(Interest {
             read,
             write,
             slot,
             verdict,
+            capacity,
             deadline,
         }),
         Next::Now | Next::Released => None,
@@ -116,7 +121,8 @@ impl<C: Io> Socket<C> {
     /// Calls `call` with the time now until it gives a value, and gives that value. After each
     /// call that gives `None`, it moves the bytes of the connection and waits as they say: until
     /// the socket can read or write what the connection waits for, until a slot returns to the
-    /// pool of the thread, or until its next deadline.
+    /// pool of the thread, until the budget gives the capacity of a join, or until its next
+    /// deadline.
     /// Gives `None` when the connection released, and a call after the release gave `None` too.
     ///
     /// After the call that gives the value, it writes the output of that call, with no wait.
@@ -222,6 +228,7 @@ impl<C: Io> Transport for Socket<C> {
                 write: false,
                 slot: false,
                 verdict: false,
+                capacity: false,
                 deadline: None,
             }) => return Err(CAPACITY),
             Some(interest) => Turn::Wait(interest),
@@ -240,6 +247,7 @@ impl<C: Io> Transport for Socket<C> {
             write,
             slot: pool,
             verdict,
+            capacity,
             deadline,
         }: Interest,
         timer: Pin<&mut Option<Sleep>>,
@@ -255,6 +263,14 @@ impl<C: Io> Transport for Socket<C> {
             return Ok(true);
         }
         if verdict && self.connection.poll_verdict(cx).is_ready() {
+            return Ok(true);
+        }
+        if capacity
+            && self
+                .connection
+                .capacity_wait()
+                .is_none_or(|wait| wait.poll(cx).is_ready())
+        {
             return Ok(true);
         }
         if !pool {

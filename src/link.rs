@@ -11,8 +11,8 @@ use rstypes::capacity::Budget;
 use rstypes::time::{Deadline, Instant};
 
 use crate::drive::{
-    Accepted, AckError, ActionId, Blocked, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Received,
-    misuse,
+    Accepted, AckError, ActionId, Blocked, CapacityWait, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding,
+    Received, misuse,
 };
 use crate::host::{Connection, Engine, Io, Wait};
 #[cfg(feature = "tls")]
@@ -162,6 +162,10 @@ impl<E: Engine> Link<E> {
 
     pub(crate) fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
         each!(self, connection => connection.poll_verdict(cx))
+    }
+
+    pub(crate) fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        each!(self, connection => connection.capacity_wait())
     }
 
     pub(crate) fn release(&self) -> Option<Result<(), Error>> {

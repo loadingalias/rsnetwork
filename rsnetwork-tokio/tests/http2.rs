@@ -1,7 +1,8 @@
 //! HTTP/2 on the Tokio binding (N213): streams of one connection in tasks of their own, the N103
 //! and N104 cases whose result depends on the socket, the timer, or the tasks, the close of a
-//! server, which joins each handler task, and the N203 floods. Each case runs on a current-thread
-//! and on a multi-thread runtime.
+//! server, which joins each handler task, and the N203 floods. It also has the wait of a server for
+//! its budget (N716), on HTTP/1.1 and on HTTP/2. Each case runs on a current-thread and on a
+//! multi-thread runtime.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -11,7 +12,7 @@
 mod peer;
 #[expect(dead_code, reason = "the HTTP/2 cases use only the HTTP/2 helpers and the proxy")]
 mod support;
-use peer::{C31, frame, preface, raw};
+use peer::{C31, STARVED, frame, preface, raw, starve};
 
 use core::future::poll_fn;
 use core::num::NonZeroUsize;
@@ -36,7 +37,7 @@ use rsnetwork::priority::{Priority, Urgency};
 use rsnetwork::server::{Closed, Delivery};
 use rsnetwork::value::{Authority, Field, Method, Target};
 use rsnetwork_tokio::Clock;
-use rsnetwork_tokio::server::{Exchange, Report, Server};
+use rsnetwork_tokio::server::{Exchange, Http, Report, Server};
 use support::{ALERT_RECORD, Held, Last, PATIENCE, Proxy, Transport, ok, on_each_runtime};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
@@ -967,6 +968,19 @@ fn a_continuation_flood_ends_the_connection_with_compression_error() {
         assert_eq!(goaway, Some((0x7, 0, [0, 0, 0, 0, 0, 0, 0, 9].to_vec())));
         let report = within(server.close(Clock.deadline(PATIENCE))).await;
         assert_eq!((report.accepted, report.failed), (1, 1));
+    });
+}
+
+#[test]
+fn a_head_that_meets_a_full_budget_gets_its_response_after_a_release() {
+    on_each_runtime(|| async {
+        for case in STARVED {
+            let (listener, address) = support::listener().await;
+            let client = TcpStream::connect(address).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let bind = |core| Http::new(core, stream, support::pools(&support::budget())).unwrap();
+            within(starve(case, client, bind)).await;
+        }
     });
 }
 

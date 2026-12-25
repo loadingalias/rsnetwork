@@ -63,10 +63,12 @@ use core::alloc::Layout;
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, Lease, PoolRefused};
-use rstypes::capacity::{Budget, Permit};
+use rstypes::capacity::{Acquirer, Budget, Permit};
 use rstypes::time::Deadline;
 
 /// The Explicit Congestion Notification (ECN) codepoint of an IP datagram (RFC 3168, section 5).
@@ -747,6 +749,8 @@ pub enum Blocked {
     /// because the peer can wait for that before it receives itself.
     InputOrOutput,
     /// This many more bytes of capacity.
+    /// [`Io::capacity_wait`](crate::host::Io::capacity_wait) lends the wait that wakes a task when
+    /// the budget gives them. A TLS handshake lends none: drive it again after a release.
     Capacity(u64),
     /// A free stream slot: the engine reads no new stream of the peer until the application
     /// closes a stream that a reset ended, with
@@ -772,6 +776,115 @@ impl Blocked {
             Self::Verdict => Self::Verdict,
             _ if self.reads() => Self::InputOrOutput,
             _ => Self::Output,
+        }
+    }
+}
+
+/// The wait of a connection for capacity of its budget, which starts when the budget cannot pay for
+/// a head, a trailer section, or a header block. [`Io::capacity_wait`](crate::host::Io::capacity_wait)
+/// lends it.
+///
+/// The connections that wait for one budget go on in the order of their first polls. A release gives
+/// its units to the first one, then to the next one while they are enough, and wakes only the tasks
+/// of these.
+#[derive(Debug)]
+pub struct CapacityWait {
+    budget: Budget,
+    /// The place in the order of the budget. The connection pays for it at its start, because the
+    /// budget is full when a wait starts.
+    acquirer: Pin<Box<Acquirer>>,
+    need: Need,
+    _charge: Permit,
+}
+
+/// The units that a connection needs before it can go on.
+#[derive(Debug)]
+enum Need {
+    None,
+    /// The budget refused these units. After a poll `placed` the connection in the order, only a
+    /// poll gives them: no connection passes one that waits longer.
+    Units {
+        units: u64,
+        placed: bool,
+    },
+    /// The budget gave the units, and the next turn takes them.
+    Given(Permit),
+}
+
+impl CapacityWait {
+    /// Makes the wait of one connection, with no need. Refuses with [`Kind::Overload`].
+    pub(crate) fn new(budget: &Budget) -> Result<Self, Error> {
+        const REFUSED: Error = Error::new(Kind::Overload, "the budget or the memory refused the wait for capacity");
+        let charge = budget.reserve(size_of::<Acquirer>() as u64).map_err(|_| REFUSED)?;
+        let acquirer = Box::try_new(budget.acquirer()).map_err(|_| REFUSED)?;
+        Ok(Self {
+            budget: budget.clone(),
+            acquirer: Box::into_pin(acquirer),
+            need: Need::None,
+            _charge: charge,
+        })
+    }
+
+    /// An empty buffer with space for `len` bytes, and its charge of `units`. Gives `None` when the
+    /// budget cannot pay now: the connection then waits for the units. Refuses when no wait can
+    /// give the buffer.
+    pub(crate) fn buffer(&mut self, len: usize, units: u64) -> Result<Option<(Vec<u8>, Permit)>, Error> {
+        if units > self.budget.bound() {
+            return Err(Error::new(
+                Kind::Overload,
+                "the budget is smaller than the join of one head, trailer section, or header block",
+            ));
+        }
+        let charge = match core::mem::replace(&mut self.need, Need::None) {
+            Need::Given(permit) if permit.amount() == units => permit,
+            Need::Units { placed: true, .. } => {
+                self.need = Need::Units { units, placed: true };
+                return Ok(None);
+            }
+            _ => match self.budget.reserve(units) {
+                Ok(permit) => permit,
+                Err(_) => {
+                    self.need = Need::Units { units, placed: false };
+                    return Ok(None);
+                }
+            },
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| {
+            Error::new(
+                Kind::Overload,
+                "the allocator refused the join of a head, a trailer section, or a header block",
+            )
+        })?;
+        Ok(Some((bytes, charge)))
+    }
+
+    /// Ready when the budget gave the capacity: drive the connection, which takes it. Else the task
+    /// of the latest poll wakes when the budget gives it. The first poll takes the place of the
+    /// connection in the order. From then on, a drive goes on only after a poll that is ready.
+    pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Need::Units { units, placed } = &mut self.need {
+            let Poll::Ready(given) = self.acquirer.as_mut().poll_acquire(cx, *units) else {
+                *placed = true;
+                return Poll::Pending;
+            };
+            // `buffer` refused a need above the bound, so each wait that ends has its units.
+            self.need = given.map_or(Need::None, Need::Given);
+        }
+        Poll::Ready(())
+    }
+
+    /// The wait, while the budget did not give what the connection needs.
+    pub(crate) fn waiting(&mut self) -> Option<&mut Self> {
+        matches!(self.need, Need::Units { .. }).then_some(self)
+    }
+
+    /// Ends the wait of a connection that needs no capacity now: its place in the order goes, and
+    /// the units that the budget gave go back.
+    pub(crate) fn stop(&mut self) {
+        if !matches!(self.need, Need::None) {
+            self.need = Need::None;
+            self.acquirer.as_mut().stop();
         }
     }
 }

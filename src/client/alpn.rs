@@ -12,7 +12,8 @@ use super::proxy::{self, Proxy, Route};
 use super::select::Versions;
 use super::{Http1, Http2, Limits};
 use crate::drive::{
-    AckError, ActionId, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress, Received, Turn, misuse,
+    AckError, ActionId, CapacityWait, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress,
+    Received, Turn, misuse,
 };
 use crate::h1;
 use crate::h2::Role;
@@ -45,6 +46,10 @@ impl Engine for Idle {
 
     fn timed(&self) -> bool {
         true
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        None
     }
 }
 
@@ -460,6 +465,10 @@ impl Io for Http {
             State::Http1(client) => client.poll_verdict(cx),
             State::Http2(client) => client.poll_verdict(cx),
         }
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        each!(&mut self.0, connection => connection.capacity_wait())
     }
 
     /// Gives the end of the connection when it can drop. A handshake that failed releases when

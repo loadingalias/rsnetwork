@@ -1,11 +1,11 @@
 //! The join of a head or a trailer section that continues across received regions.
 
 use rstypes::buffer::{Buffer as _, Lease};
-use rstypes::capacity::{Budget, Permit};
+use rstypes::capacity::Permit;
 
 use super::head::{ParseError, find_end};
-use crate::drive::Inbound;
-use crate::message::{Owned, charged, region};
+use crate::drive::{CapacityWait, Error, Inbound};
+use crate::message::{LEASE_REFUSED, Owned, charged};
 
 /// The joined bytes of one head or trailer section, and the charge that pays for them.
 ///
@@ -32,15 +32,16 @@ pub(super) enum Step<T> {
     Wait,
     /// The budget cannot pay for a join of this many bytes now.
     Capacity(u64),
-    /// The allocator refused the lease of the section, so its bytes are gone: the connection ends.
-    Refused,
+    /// No wait can give the join, or the allocator refused the lease of the section, so its bytes
+    /// are gone: the connection ends.
+    Refused(Error),
 }
 
 /// Copy only through the empty line. Validate the complete section before consuming the last
 /// input bytes. Keep the checked positions with the lease so the engine need not parse it again.
 pub(super) fn join<T>(
     slot: &mut Option<Join>,
-    budget: &Budget,
+    capacity: &mut CapacityWait,
     section: Section,
     inbound: &mut Inbound,
     check: impl FnOnce(&mut [u8]) -> Result<T, ParseError>,
@@ -55,10 +56,11 @@ pub(super) fn join<T>(
             None => {
                 // The section, and the one allocation of the lease that it becomes.
                 let units = limit as u64 + Lease::owner_layout::<Owned>().size() as u64;
-                let Some((bytes, permit)) = region(limit, budget) else {
-                    return Ok(Step::Capacity(units));
-                };
-                slot.insert(Join { bytes, permit })
+                match capacity.buffer(limit, units) {
+                    Ok(Some((bytes, permit))) => slot.insert(Join { bytes, permit }),
+                    Ok(None) => return Ok(Step::Capacity(units)),
+                    Err(refused) => return Ok(Step::Refused(refused)),
+                }
             }
         };
         let take = front.region.initialized().min(limit - join.bytes.len());
@@ -73,7 +75,10 @@ pub(super) fn join<T>(
             let checked = check(&mut join.bytes)?;
             inbound.consume(used).map_err(|_| ParseError::Malformed)?;
             let Join { bytes, permit } = slot.take().ok_or(ParseError::Malformed)?;
-            return Ok(charged(bytes, permit).map_or(Step::Refused, |region| Step::Complete(region, checked)));
+            return Ok(match charged(bytes, permit) {
+                Some(region) => Step::Complete(region, checked),
+                None => Step::Refused(LEASE_REFUSED),
+            });
         }
         if join.bytes.len() >= limit {
             return Err(ParseError::HeadTooLarge);

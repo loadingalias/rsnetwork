@@ -56,7 +56,7 @@ use rstypes::time::{ClockDomain, Instant};
 
 use crate::body::{Collect, Consumer, Outcome, Part, Read};
 use crate::drive::{
-    AckError, ActionId, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits, misuse, storage,
+    AckError, ActionId, CapacityWait, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits, misuse, storage,
 };
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
@@ -841,6 +841,10 @@ impl Io for Http1 {
 
     fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
         self.link.poll_verdict(cx)
+    }
+
+    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.link.capacity_wait()
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted
