@@ -760,8 +760,13 @@ fn the_alternative_of_an_alt_svc_field_stays_for_its_lifetime_and_only_for_its_o
     assert!(host.selector.alternative(&origin, at(6)).is_some());
 }
 
-#[cfg(feature = "dns")]
+#[cfg(all(feature = "dns", feature = "tls"))]
+#[path = "fixtures/ech.rs"]
+mod ech;
+
+#[cfg(all(feature = "dns", feature = "tls"))]
 mod https_records {
+    use super::ech::ech_list;
     use rsnetwork::client::select::{Records, Versions, records};
     use rsnetwork::dns::wire::{Data, Message, NameBuf};
     use rsnetwork::message::Version;
@@ -804,12 +809,21 @@ mod https_records {
 
     #[test]
     fn https_records_give_the_endpoints_that_the_client_can_use_in_the_order_of_their_priority() {
+        let list = ech_list([9; 32], "public.example", 0);
+        let len = u8::try_from(list.len()).unwrap();
         let bytes = response(&[
+            // Priority 4, the owner, `mandatory=ech`, `alpn=h2`, and a list that the client can use.
+            &[
+                b"\x00\x04\x00\x00\x00\x00\x02\x00\x05\x00\x01\x00\x03\x02h2\x00\x05\x00",
+                &[len][..],
+                &list,
+            ]
+            .concat(),
             // Priority 3, the owner, `alpn=h3` with no default protocol.
             b"\x00\x03\x00\x00\x01\x00\x03\x02h3\x00\x02\x00\x00",
             // Priority 2, the target `svc.example`, `alpn=h2`.
             b"\x00\x02\x03svc\x07example\x00\x00\x01\x00\x03\x02h2",
-            // Priority 1, the owner, `mandatory=ech`, which this client does not have.
+            // Priority 1, the owner, `mandatory=ech`, and a list with nothing that the client can use.
             b"\x00\x01\x00\x00\x00\x00\x02\x00\x05\x00\x01\x00\x03\x02h3\x00\x05\x00\x04\xfe\x0d\x00\x00",
             // Priority 1, the owner, `alpn=h3,h2` and `port=8443`.
             b"\x00\x01\x00\x00\x01\x00\x06\x02h3\x02h2\x00\x03\x00\x02\x20\xfb",
@@ -825,14 +839,15 @@ mod https_records {
             .flatten()
             .map(|endpoint| {
                 let target = endpoint.target.map(|target| target.eq_ignore_case(&svc));
-                (target, endpoint.port, endpoint.versions)
+                (target, endpoint.port, endpoint.versions, endpoint.ech)
             })
             .collect();
         let expected = [
-            (None, Some(8443), Versions::ALL),
-            (Some(true), None, Versions::TCP),
-            (None, None, Versions::TCP),
-            (None, None, Versions::only(Version::Http3)),
+            (None, Some(8443), Versions::ALL, None),
+            (Some(true), None, Versions::TCP, None),
+            (None, None, Versions::TCP, None),
+            (None, None, Versions::only(Version::Http3), None),
+            (None, None, Versions::TCP, Some(&list[..])),
         ];
         assert_eq!(read, expected);
     }
@@ -885,6 +900,9 @@ fn a_plan_keeps_the_most_preferred_addresses_of_each_transport_up_to_its_limit()
     let plan = selector
         .plan(&origin("example.com", b"n1"), ANY, &services, &dial, at(0), &budget)
         .unwrap();
-    let started: Vec<_> = plan.candidates().map(|candidate| candidate.address).collect();
-    assert_eq!(started, [address(1), address(2), address(3)]);
+    // A shared address belongs to the first service.
+    let started: Vec<_> = (plan.candidates())
+        .map(|candidate| (candidate.address, candidate.service))
+        .collect();
+    assert_eq!(started, [(address(1), 0), (address(2), 0), (address(3), 1)]);
 }

@@ -218,6 +218,9 @@ pub struct Candidate {
     /// The time from the start of this candidate to the start of the next one, while this one
     /// has no result.
     pub delay: Duration,
+    /// The index of its service in the services of `Selector::plan`, for example to take the TLS
+    /// configuration of that service. A race of one address list gives 0.
+    pub service: usize,
 }
 
 /// What became of a candidate in its race.
@@ -299,17 +302,17 @@ impl Dial {
             return Err(LIST.into());
         }
         let (mut candidates, charge) = storage(addresses.len(), memory).ok_or(ROOM)?;
-        interleave(addresses, Transport::Tcp, self.delay, &mut candidates);
+        interleave(addresses, (Transport::Tcp, 0), self.delay, &mut candidates);
         Race::new(candidates, charge, operation, now, memory)
     }
 }
 
-/// Adds each address of `addresses` that `candidates` does not hold for `transport`, with `delay`:
-/// one of the family of the first address, then one of the other family, in turns, each family
-/// in its order (RFC 8305, section 4). The caller gives room for each address.
+/// Adds each address of `addresses`, the addresses of `service`, that `candidates` does not hold for
+/// `transport`, with `delay`: one of the family of the first address, then one of the other family,
+/// in turns, each family in its order (RFC 8305, section 4). The caller gives room for each address.
 pub(super) fn interleave(
     addresses: &[SocketAddr],
-    transport: Transport,
+    (transport, service): (Transport, usize),
     delay: Duration,
     candidates: &mut Vec<(Candidate, Outcome)>,
 ) {
@@ -330,6 +333,7 @@ pub(super) fn interleave(
                         transport,
                         address: *address,
                         delay,
+                        service,
                     };
                     candidates.push((candidate, Outcome::Unstarted));
                     break;

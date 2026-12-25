@@ -39,9 +39,6 @@ const BACKOFF_MAX: u8 = 16;
 /// section 4.2): a connection needs the addresses, and the records only improve it.
 const RESOLUTION_DELAY: Duration = Duration::from_millis(50);
 
-/// The questions of a lookup, in the order of their queries.
-const QUESTIONS: [Type; 3] = [Type::AAAA, Type::A, Type::HTTPS];
-
 /// The bounds of a resolver. Each bounds memory or work.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -90,9 +87,14 @@ impl Limits {
 pub enum Records {
     /// The IPv6 and the IPv4 addresses.
     Addresses,
-    /// The addresses and the HTTPS records (RFC 9460). After the addresses came, the HTTPS answer
-    /// has at most 50 ms, as in Happy Eyeballs version 3: then the lookup ends without it.
-    AddressesAndHttps,
+    /// The addresses, and the HTTPS records of the `https` origin of the name at `port`: the records
+    /// of the name itself for port 443, and of `_8443._https.<name>` for port 8443 (RFC 9460, section
+    /// 9.1). After the addresses came, the HTTPS answer has at most 50 ms, as in Happy Eyeballs
+    /// version 3: then the lookup ends without it.
+    AddressesAndHttps {
+        /// The port of the origin. For the target of an alias, give 443.
+        port: u16,
+    },
 }
 
 /// The configuration of a resolver.
@@ -571,16 +573,22 @@ impl Resolver {
             expires: None,
             _charge: charge,
         };
-        let asked = match records {
-            Records::Addresses => &QUESTIONS[..2],
-            Records::AddressesAndHttps => &QUESTIONS[..],
+        let https_owner = match records {
+            Records::Addresses => None,
+            Records::AddressesAndHttps { port } => name.https_owner(port),
         };
-        for (place, kind) in lookup.questions.iter_mut().zip(asked) {
-            if let Some((answer, expires)) = self.cache.get(name, *kind, now) {
+        // AAAA goes first, so the cached addresses stay in family order.
+        let asked = [
+            (Type::AAAA, Some(name)),
+            (Type::A, Some(name)),
+            (Type::HTTPS, https_owner.as_ref()),
+        ];
+        for (place, (kind, name)) in lookup.questions.iter_mut().zip(asked) {
+            let Some(name) = name else { continue };
+            if let Some((answer, expires)) = self.cache.get(name, kind, now) {
                 lookup.expires = Some(earlier(lookup.expires, expires));
                 match answer {
                     Answer::Addresses(addresses) => {
-                        // QUESTIONS visits AAAA first, so the addresses stay in family order.
                         let room = lookup.addresses.capacity() - lookup.addresses.len();
                         lookup
                             .addresses
@@ -589,22 +597,22 @@ impl Resolver {
                     Answer::Records(stored) => {
                         let message = Message::parse(stored)
                             .map_err(|_| Error::new(Kind::Malformed, "a cached DNS answer does not parse"))?;
-                        let taken = take(&message, name, *kind, self.limits.chain, |data| {
+                        let taken = take(&message, name, kind, self.limits.chain, |data| {
                             keep(&mut lookup.addresses, data);
                         });
-                        if *kind == Type::HTTPS
+                        if kind == Type::HTTPS
                             && let Taken::Records { owner, .. } = taken
                         {
                             lookup.https = https(&self.budget, stored, owner);
                         }
                     }
                     Answer::NoData => {}
-                    Answer::NoName => lookup.exists = false,
+                    Answer::NoName => lookup.exists &= kind == Type::HTTPS,
                 }
                 continue;
             }
             *place = Some(Question {
-                kind: *kind,
+                kind,
                 name: name.clone(),
                 chain: 0,
                 id: draw_id(&mut self.entropy)?,
@@ -997,7 +1005,8 @@ impl Resolver {
                     cache.insert(&question.name, question.kind, Stored::NoName, expires, now);
                     found.expires = Some(earlier(found.expires, expires));
                 }
-                if question.chain == 0 {
+                // The HTTPS records can have an owner that is not the name of the lookup.
+                if question.chain == 0 && question.kind != Type::HTTPS {
                     found.exists = false;
                 }
                 question.state = State::Answered;

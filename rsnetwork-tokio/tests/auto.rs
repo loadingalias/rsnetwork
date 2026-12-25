@@ -11,6 +11,9 @@
 
 #[path = "../../tests/binding/early.rs"]
 mod early;
+#[cfg(feature = "dns")]
+#[path = "../../tests/fixtures/ech.rs"]
+mod ech;
 #[path = "auto/environment.rs"]
 mod environment;
 #[path = "auto/proxy.rs"]
@@ -300,6 +303,22 @@ async fn fetch<D: rsnetwork::bind::auto::Dialer>(
     authority: &str,
     target: &[u8],
 ) -> Result<(Version, Reason, bool), Error> {
+    ask(client, authority, target, |sent| {
+        let report = sent.report();
+        let pooled = matches!(report.selected, Selected::Pooled(_));
+        (report.version, report.reason, pooled)
+    })
+    .await
+}
+
+/// A GET of `target` to `authority`, whose response has `ok`: what `read` gives for the request in
+/// flight.
+async fn ask<D: rsnetwork::bind::auto::Dialer, T>(
+    client: &rsnetwork::bind::auto::Client<D>,
+    authority: &str,
+    target: &[u8],
+    read: impl FnOnce(&mut rsnetwork::bind::auto::Sent<'_, D>) -> T,
+) -> Result<T, Error> {
     let request = Request {
         authority: Authority::new(authority.as_bytes()).unwrap(),
         target: rsnetwork::value::Target::new(target).unwrap(),
@@ -307,12 +326,7 @@ async fn fetch<D: rsnetwork::bind::auto::Dialer>(
     };
     let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(16).unwrap());
     let mut sent = client.send(follow(Scheme::HTTPS, &request), &mut operation).await?;
-    let report = sent.report();
-    let found = (
-        report.version,
-        report.reason,
-        matches!(report.selected, Selected::Pooled(_)),
-    );
+    let found = read(&mut sent);
     sent.response().await?;
     let mut region = WriteLoan::new(Vec::with_capacity(16));
     assert!(matches!(sent.collect(&mut region).await?, Collect::Complete(None)));

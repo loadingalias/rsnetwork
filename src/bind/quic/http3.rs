@@ -996,6 +996,12 @@ impl<S: Socket> Sent<S> {
             .unwrap_or(0)
     }
 
+    /// Gives `read` what the TLS handshake of the connection negotiated, as
+    /// [`Client::negotiated`] does.
+    pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
+        self.connection.negotiated_or_none(read)
+    }
+
     /// The smoothed round-trip time of the connection, with the datagrams that it sent and the
     /// packets that it lost, or `None` before its first round-trip sample.
     pub(crate) fn path(&self) -> Option<(core::time::Duration, (u64, u64))> {

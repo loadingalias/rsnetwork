@@ -247,7 +247,7 @@ pub(crate) async fn lookups_at_once_give_their_records_and_a_second_lookup_comes
     let resolver = resolver::<B>(&server, Limits::DEFAULT);
     let (example, plain) = B::within(async {
         join!(
-            lookup::<B>(&resolver, "example.test", Records::AddressesAndHttps),
+            lookup::<B>(&resolver, "example.test", Records::AddressesAndHttps { port: 443 }),
             lookup::<B>(&resolver, "plain.test", Records::Addresses),
         )
         .await
@@ -258,7 +258,12 @@ pub(crate) async fn lookups_at_once_give_their_records_and_a_second_lookup_comes
     assert_eq!(plain.addresses(), [IpAddr::V4(PLAIN_V4)]);
     assert_eq!(server.seen().ports.len(), 5, "three questions and two questions");
 
-    let again = B::within(lookup::<B>(&resolver, "example.test", Records::AddressesAndHttps)).await;
+    let again = B::within(lookup::<B>(
+        &resolver,
+        "example.test",
+        Records::AddressesAndHttps { port: 443 },
+    ))
+    .await;
     assert_eq!(again.addresses(), example.addresses());
     assert_eq!(protocols(&again), protocols(&example));
     assert_eq!(server.seen().ports.len(), 5, "the cache answered each question");

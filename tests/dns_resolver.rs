@@ -164,7 +164,7 @@ fn a_lookup_asks_each_question_from_a_drawn_port_and_gives_the_addresses_and_the
     let lookup = resolver
         .lookup(
             &name("example.com"),
-            Records::AddressesAndHttps,
+            Records::AddressesAndHttps { port: 443 },
             Deadline::at(at(10_000)),
             at(0),
         )
@@ -237,6 +237,47 @@ fn a_lookup_asks_each_question_from_a_drawn_port_and_gives_the_addresses_and_the
     };
     assert_eq!(alpn.clone().collect::<Vec<_>>(), [b"h3".as_slice(), b"h2"]);
     assert_eq!(*ech, [0xfe, 0x0d, 0, 0]);
+}
+
+#[test]
+fn the_https_records_of_another_port_have_their_own_name_which_says_nothing_about_the_host() {
+    let budget = budget();
+    let mut resolver = resolver(&[FIRST], Limits::DEFAULT, &budget);
+    // The cache answers the second lookup.
+    for sends in [3, 0] {
+        resolver
+            .lookup(
+                &name("example.com"),
+                Records::AddressesAndHttps { port: 8443 },
+                Deadline::at(at(10_000)),
+                at(0),
+            )
+            .unwrap();
+        let mut run_of = run(&mut resolver, at(0));
+        assert_eq!(run_of.sends.len(), sends);
+        for (socket, peer, query) in core::mem::take(&mut run_of.sends) {
+            let (_, kind, owner) = asked(&query);
+            // RFC 9460, section 9.1.
+            let expected = if kind == Type::HTTPS {
+                "_8443._https.example.com"
+            } else {
+                "example.com"
+            };
+            assert_eq!(owner, name(expected));
+            let answer = match kind {
+                Type::A => respond(&query, 0, false, &[rr(1, 60, &[192, 0, 2, 7])], &[]),
+                Type::HTTPS => respond(&query, 3, false, &[], &[soa(60, 60)]),
+                _ => respond(&query, 0, false, &[], &[soa(60, 60)]),
+            };
+            resolver.receive(socket, peer, &answer, at(1));
+        }
+        run_of.done.extend(run(&mut resolver, at(1)).done);
+        let [(_, Ok(resolution))] = &run_of.done[..] else {
+            panic!("the lookup ended");
+        };
+        assert!(resolution.exists());
+        assert_eq!(resolution.addresses(), [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))]);
+    }
 }
 
 #[test]
@@ -694,7 +735,7 @@ fn a_https_record_set_with_a_record_that_is_not_valid_gives_no_binding() {
     resolver
         .lookup(
             &name("example.com"),
-            Records::AddressesAndHttps,
+            Records::AddressesAndHttps { port: 443 },
             Deadline::at(at(10_000)),
             at(0),
         )
@@ -729,7 +770,12 @@ fn the_https_answer_has_50_ms_after_the_addresses_and_then_the_lookup_ends_witho
     let mut resolver = resolver(&[FIRST], Limits::DEFAULT, &budget);
     let deadline = Deadline::at(at(60_000));
     resolver
-        .lookup(&name("example.com"), Records::AddressesAndHttps, deadline, at(0))
+        .lookup(
+            &name("example.com"),
+            Records::AddressesAndHttps { port: 443 },
+            deadline,
+            at(0),
+        )
         .unwrap();
     let sent = run(&mut resolver, at(0));
     let v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets();

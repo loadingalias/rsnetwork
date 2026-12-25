@@ -32,6 +32,8 @@
 //! - **Randomness.** Each configuration takes its randomness explicitly: the system, or a seeded
 //!   generator whose child streams replay a run byte for byte ([`Entropy`]).
 //! - **Resumption.** Sessions resume only in the process that made them ([`Resumption`]).
+//! - **Encrypted Client Hello.** A client encrypts its ClientHello, with the name of the server, for the
+//!   configurations that the server published ([`ClientConfig::with_ech`], RFC 9849).
 //! - **0-RTT.** Off on TCP: neither end sends or accepts early data. On QUIC, each caller selects it:
 //!   a server with [`early_bytes_max`](crate::quic::EndpointLimits::early_bytes_max), and a client with
 //!   [`open_early`](crate::quic::Connection::open_early).
@@ -44,6 +46,7 @@
 //!   lost.
 
 mod anchors;
+pub(crate) mod ech;
 pub(crate) mod export;
 pub(crate) mod host_trust;
 pub(crate) mod memory;
@@ -72,7 +75,7 @@ use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
 use rustls::client::danger::ServerVerifier;
-use rustls::client::{ClientHandshake, ClientSessionStore, verify_server_name};
+use rustls::client::{ClientHandshake, ClientSessionStore, EchStatus, verify_server_name};
 use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{Credentials, Identity as Chain, SelectedCredential, SingleCredential};
 use rustls::crypto::{CryptoProvider, TicketProducer, TicketerFactory};
@@ -86,8 +89,7 @@ use rustls::server::{
 };
 use rustls::{
     ClientSide, CommonState, ConnectionTrafficSecrets, ExtractedSecrets, HandshakeKind, KeyingMaterialExporter,
-    MessageHandler, RootCertStore, ServerSide, SideData, SupportedCipherSuite, Tcp, TlsInputBuffer, Transport,
-    VerifyPeerIdentity,
+    RootCertStore, ServerSide, SideData, SupportedCipherSuite, Tcp, TlsInputBuffer, Transport, VerifyPeerIdentity,
 };
 use sent::Sent;
 
@@ -97,7 +99,9 @@ pub use host_trust::{Evaluation, HostService, HostTrust};
 pub use profile::{CipherSuite, ClassicalSelection, KeyExchangeProfile, Profile};
 pub use rscrypto::ChaCha20Rng;
 pub use rustls::pki_types::pem::PemObject;
-pub use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, UnixTime};
+pub use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, EchConfigListBytes, PrivateKeyDer, UnixTime,
+};
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub use rustls::time_provider::DefaultTimeProvider;
 pub use rustls::time_provider::TimeProvider;
@@ -366,6 +370,7 @@ pub struct ClientConfig {
     pub(crate) own: Arc<Owns>,
     /// The store of the sessions, or `None` when they do not resume.
     pub(crate) store: Option<Arc<ClientStore>>,
+    clock: Arc<dyn TimeProvider>,
     /// The capture and the qlog of each QUIC connection. rustls holds the key log.
     pub(crate) diagnostics: Sinks,
 }
@@ -413,7 +418,7 @@ impl ClientConfig {
                 (Arc::new(Signatures), Profiled::Host(trust.clone()))
             }
         };
-        let builder = rustls::ClientConfig::builder_with_details(provider, options.clock)
+        let builder = rustls::ClientConfig::builder_with_details(provider, Arc::clone(&options.clock))
             .dangerous()
             .with_custom_certificate_verifier(verifier);
         let mut config = match options.identity {
@@ -449,10 +454,12 @@ impl ClientConfig {
                     .key_exchange
                     .if_classical(ClassicalSelection::PeerSelected),
                 trust,
+                ech: None,
             },
             cost: Cost::client(options.protocols, identity),
             own: Arc::new(Owns::new(own)),
             store,
+            clock: options.clock,
             diagnostics,
         })
     }
@@ -542,6 +549,7 @@ impl ServerConfig {
                     .key_exchange
                     .if_classical(ClassicalSelection::NoHybridOffer),
                 trust: Profiled::Roots,
+                ech: None,
             },
             cost: Cost::server(options.client_roots),
             own: Arc::new(Owns::new(own)),
@@ -770,6 +778,10 @@ pub struct Negotiated<'a> {
     pub handshake: Handshake,
     /// How the peer authenticated, or `None` when it did not: a client with no certificate.
     pub peer: Option<Peer<'a>>,
+    /// Whether the server accepted Encrypted Client Hello ([`ClientConfig::with_ech`]). Then the
+    /// ClientHello showed the network the public name of the ECH configuration and not the name of
+    /// the server. A server has no Encrypted Client Hello, so it gives `false`.
+    pub ech_accepted: bool,
 }
 
 /// How the peer of a connection authenticated: the certificate that the trust profile verified.
@@ -807,16 +819,28 @@ enum Profiled {
 }
 
 /// What a configuration adds to the facts of each of its handshakes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Report {
     pub(crate) if_classical: Option<ClassicalSelection>,
     trust: Profiled,
+    /// The Encrypted Client Hello offer of a client.
+    ech: Option<Arc<ech::Offer>>,
 }
 
 impl Report {
     /// Whether the trust profile has a deadline, which needs the clock of the host.
     fn timed(&self) -> bool {
         matches!(&self.trust, Profiled::Host(trust) if trust.timed())
+    }
+
+    /// The error that ends a connection, from the error of rustls. When the server rejected the ECH
+    /// offer, the configuration keeps the answer of the server for
+    /// [`ClientConfig::ech_retry`], charged to `budget`.
+    pub(crate) fn refused(&self, error: &rustls::Error, budget: &Budget) -> Error {
+        if let (rustls::Error::RejectedEch(rejected), Some(offer)) = (error, &self.ech) {
+            offer.rejected(rejected, budget);
+        }
+        refused(error)
     }
 
     /// The verdict of the host trust service on the chain in `state`, or `None` in a profile
@@ -916,17 +940,24 @@ impl Session {
         }
     }
 
+    /// Whether the server of a client accepted its Encrypted Client Hello, when the handshake
+    /// completed.
+    fn ech_accepted(&self) -> bool {
+        matches!(self, Self::Client(ClientHandshake::Complete(connection)) if connection.side().ech_status() == EchStatus::Accepted)
+    }
+
     /// Reads the records that `input` shows, and writes the handshake output into `output`. A
     /// client that waits for the check of its server takes `verdict` first, or asks the verifier
     /// of the configuration when it is `None`.
-    fn read(self, input: &mut View<'_>, output: &mut Vec<u8>, verdict: Option<Verdict>) -> Result<Self, Error> {
+    fn read(self, input: &mut View<'_>, output: &mut Vec<u8>, verdict: Option<Verdict>) -> Result<Self, rustls::Error> {
         match self {
-            Self::Client(state) => read_client(state, input, output, verdict)
-                .map(Self::Client)
-                .map_err(|error| refused(&error)),
+            Self::Client(state) => read_client(state, input, output, verdict).map(Self::Client),
             Self::Server(mut connection) => {
-                read_server(connection.read_tls(input, output))?;
-                Ok(Self::Server(connection))
+                // The handshake gives no application data: 0-RTT is off, and the input ends at the
+                // record that completes the handshake.
+                let refused = (connection.read_tls(input, output).next_payload())
+                    .map(|payload| payload.err().unwrap_or(rustls::Error::HandshakeNotComplete));
+                refused.map_or(Ok(Self::Server(connection)), Err)
             }
         }
     }
@@ -950,19 +981,6 @@ fn read_client(
     match state {
         ClientHandshake::NeedsInput(needs) => needs.process(input, output),
         state => Ok(state),
-    }
-}
-
-/// Runs the handler of the records of one read. The handshake gives no application data: 0-RTT
-/// is off, and the input ends at the record that completes the handshake.
-fn read_server(mut handler: MessageHandler<'_, '_, ServerSide>) -> Result<(), Error> {
-    match handler.next_payload() {
-        None => Ok(()),
-        Some(Err(error)) => Err(refused(&error)),
-        Some(Ok(_)) => Err(Error::new(
-            Kind::Malformed,
-            "the peer sent application data before the TLS handshake completed",
-        )),
     }
 }
 
@@ -1360,6 +1378,7 @@ pub(crate) struct Facts {
     handshake: Handshake,
     peer: Option<Evidence>,
     trust: Profiled,
+    ech_accepted: bool,
 }
 
 /// The authentication of the peer, which the connection keeps: a copy of its end-entity
@@ -1387,12 +1406,13 @@ impl Facts {
                     Profiled::Host(trust) => Verifier::Host(trust.service()),
                 },
             }),
+            ech_accepted: self.ech_accepted,
         }
     }
 
     /// The facts of a completed handshake, or `None` when rustls lacks one of them. Refuses with
     /// [`Kind::Overload`] when the memory for the certificate of the peer is not available.
-    pub(crate) fn of(common: &CommonState, report: &Report) -> Result<Option<Self>, Error> {
+    pub(crate) fn of(common: &CommonState, ech_accepted: bool, report: &Report) -> Result<Option<Self>, Error> {
         let peer = match common.peer_identity().map(|identity| identity.identity()) {
             Some(Chain::X509(chain)) => {
                 let der = chain.end_entity.as_ref();
@@ -1453,6 +1473,7 @@ impl Facts {
             },
             peer,
             trust: report.trust.clone(),
+            ech_accepted,
         }))
     }
 }
@@ -2301,7 +2322,7 @@ impl<E: Engine> Tls<E> {
             self.pending = None;
             self.written.settle(OUTPUT_REFUSED)?;
             self.held.after(visible, &own);
-            let session = read?;
+            let session = read.map_err(|error| self.report.refused(&error, &self.budget))?;
             let Some(connection) = session.completed() else {
                 self.phase = Phase::Handshake(session);
                 continue;
@@ -2309,7 +2330,7 @@ impl<E: Engine> Tls<E> {
             let identity = connection.peer_identity();
             let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
             self.held.finished(peer, evidence, &own);
-            let facts = Facts::of(connection, &self.report)?;
+            let facts = Facts::of(connection, session.ech_accepted(), &self.report)?;
             return self.hand_off(session, facts, (peer, evidence)).map(|()| false);
         }
     }
@@ -2945,6 +2966,8 @@ pub(crate) fn refused(error: &rustls::Error) -> Error {
         rustls::Error::PeerMisbehaved(PeerMisbehaved::NoCertificatesPresented) => {
             Error::new(Kind::Trust, "the peer showed no certificate")
         }
+        // The certificate of the server is valid only for the public name of the ECH configuration.
+        rustls::Error::RejectedEch(_) => Error::new(Kind::Trust, "the server rejected Encrypted Client Hello"),
         rustls::Error::AlertReceived(alert) => match *alert {
             AlertDescription::BadCertificate
             | AlertDescription::UnsupportedCertificate

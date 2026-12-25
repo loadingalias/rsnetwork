@@ -4,7 +4,8 @@
 //! [`Client::send`] takes a connection of its pool, or makes one: it resolves the name, plans the
 //! candidates with the selection policy of the core, races QUIC and TCP with TLS, and puts the
 //! winner in the pool. With a stub resolver of the dialer, the HTTPS records of the name (RFC 9460)
-//! give the endpoints of the origin, so its first connection can use HTTP/3. Each step is a policy
+//! give the endpoints of the origin, so its first connection can use HTTP/3, and their Encrypted
+//! Client Hello configurations, so the network does not see the name. Each step is a policy
 //! of the core: the [`Pool`], the [`Selector`], and the race of [`client::establish`]. This module
 //! adds the effects of the binding, through its [`Dialer`], and one [`Sent`] type for the request
 //! in flight. Each pooled HTTP/2 connection owns one driver task.
@@ -20,12 +21,12 @@ use std::sync::Arc;
 
 use super::client::{Http as Tls, Http1, Http2, Selected as Version};
 use super::quic::http3::{self, Client as Http3, Sent as Http3Sent};
-use super::quic::{Endpoint, Socket as Udp};
+use super::quic::{Endpoint as Quic, Socket as Udp};
 use super::{Share, Transport};
 use crate::body::{Collect, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
-use crate::client::establish::{ConnectError, Dial, Operation, Step, Transport as Way};
+use crate::client::establish::{Candidate, ConnectError, Dial, Operation, Step, Transport as Way};
 use crate::client::follow::{Follow, Next as Follows, Replay};
 use crate::client::pool::{self, Id, KeyExchange, Pool};
 use crate::client::select::{self, Origin, Policy, Report, Selected, Selector, Service, Versions};
@@ -63,11 +64,26 @@ const RETAINED_MAX: usize = 64;
 /// that needs more than 8 aliases.
 #[cfg(feature = "dns")]
 const ALIASES_MAX: usize = 8;
-#[cfg(feature = "dns")]
-const ALIASES: Error = Error::new(Kind::Malformed, "the HTTPS alias chain is longer than its bound");
 
-/// The addresses of a name, and the endpoints of its HTTPS records, the most preferred first.
-type Found = (Vec<SocketAddr>, Vec<(Versions, Vec<SocketAddr>)>);
+/// What the lookup of a name found.
+#[derive(Default)]
+struct Found {
+    /// The addresses of the name.
+    addresses: Vec<SocketAddr>,
+    /// The endpoints of its HTTPS records, the most preferred first.
+    endpoints: Vec<Endpoint>,
+    /// Whether each endpoint has Encrypted Client Hello configurations. Then no connection goes to
+    /// another address, where the network could see the name (RFC 9848, section 5.1).
+    reliant: bool,
+}
+
+/// One endpoint of the HTTPS records of a name.
+struct Endpoint {
+    versions: Versions,
+    addresses: Vec<SocketAddr>,
+    /// The TLS configuration of an endpoint with Encrypted Client Hello configurations.
+    tls: Option<ClientConfig>,
+}
 
 /// The effects of a binding that the automatic client needs, beside the transport of its TCP
 /// connections. A binding implements it one time, and gives the client its own name.
@@ -106,7 +122,7 @@ pub trait Dialer: Clone {
     }
 
     /// The QUIC endpoint of the client, or `None` for a client with no HTTP/3.
-    fn endpoint(&self) -> Option<&Endpoint<Self::Udp>>;
+    fn endpoint(&self) -> Option<&Quic<Self::Udp>>;
 
     /// The lookup of `name` for `records` on the stub resolver of the binding, which ends by
     /// `deadline`, or `None` with no stub resolver: then the client calls [`lookup`](Self::lookup).
@@ -659,8 +675,12 @@ impl<D: Dialer> Client<D> {
     /// lookup of the dialer. With `https` and a stub resolver, also the endpoints of the HTTPS
     /// records of the name.
     async fn lookup(&self, host: Host<'_>, port: u16, https: bool, operation: &mut Operation) -> Result<Found, Error> {
+        let found = |addresses| Found {
+            addresses,
+            ..Found::default()
+        };
         let name = match host {
-            Host::Ip(address) => return Ok((vec![SocketAddr::new(address, port)], Vec::new())),
+            Host::Ip(address) => return Ok(found(vec![SocketAddr::new(address, port)])),
             Host::Name(name) => name,
         };
         let (fixed, dial) = self.with(|inner| {
@@ -678,7 +698,7 @@ impl<D: Dialer> Client<D> {
             (fixed, inner.config.dial)
         });
         if let Some(addresses) = fixed {
-            return Ok((addresses, Vec::new()));
+            return Ok(found(addresses));
         }
         #[cfg(feature = "dns")]
         if let Some(found) = self.resolve(name, port, https, &dial, operation).await? {
@@ -699,7 +719,7 @@ impl<D: Dialer> Client<D> {
             },
         });
         match looked.await? {
-            Ok(addresses) => Ok((addresses, Vec::new())),
+            Ok(addresses) => Ok(found(addresses)),
             Err(ConnectError::Operation(error)) => Err(error),
             Err(ConnectError::Io(_)) => Err(Error::new(
                 Kind::Unsupported,
@@ -710,7 +730,9 @@ impl<D: Dialer> Client<D> {
 
     /// Looks up `name` on the stub resolver of the dialer, or gives `None` when it has none. With
     /// `https`, it follows the aliases of the HTTPS records of the name, and gives the endpoints of
-    /// their services (RFC 9460, section 3). A record that names no service has no endpoint.
+    /// their services, then the last alias itself (RFC 9460, section 3). A record that names no
+    /// service has no endpoint. After too many aliases, the name has only its addresses
+    /// (section 3.1).
     #[cfg(feature = "dns")]
     async fn resolve(
         &self,
@@ -720,11 +742,6 @@ impl<D: Dialer> Client<D> {
         dial: &Dial,
         operation: &mut Operation,
     ) -> Result<Option<Found>, Error> {
-        let records = if https {
-            dns::Records::AddressesAndHttps
-        } else {
-            dns::Records::Addresses
-        };
         let at = |resolution: &Resolution, port| {
             let addresses = resolution.addresses().iter().take(dial.addresses_max.get());
             addresses
@@ -732,12 +749,19 @@ impl<D: Dialer> Client<D> {
                 .collect::<Vec<_>>()
         };
         let mut name = NameBuf::from_ascii(name).map_err(|_| misuse("a host name is a DNS name"))?;
-        let mut origin = None;
-        for _ in 0..=ALIASES_MAX {
+        let mut found = Found::default();
+        for aliases in 0..=ALIASES_MAX {
+            let records = match (https, aliases) {
+                (false, _) => dns::Records::Addresses,
+                (true, 0) => dns::Records::AddressesAndHttps { port },
+                (true, _) => dns::Records::AddressesAndHttps { port: 443 },
+            };
             let Some(resolution) = self.query(&name, records, operation).await? else {
                 return Ok(None);
             };
-            let origin = origin.get_or_insert_with(|| at(&resolution, port));
+            if aliases == 0 {
+                found.addresses = at(&resolution, port);
+            }
             let endpoints = match select::records(resolution.services()) {
                 select::Records::Alias(target) if target.labels().next().is_some() => {
                     name = target.to_buf();
@@ -746,7 +770,6 @@ impl<D: Dialer> Client<D> {
                 select::Records::Alias(_) => [None; select::ENDPOINTS_MAX],
                 select::Records::Endpoints(endpoints) => endpoints,
             };
-            let mut services = Vec::new();
             for endpoint in endpoints.into_iter().flatten() {
                 let port = endpoint.port.unwrap_or(port);
                 let addresses = match endpoint.target {
@@ -754,11 +777,30 @@ impl<D: Dialer> Client<D> {
                     Some(target) => (self.query(&target.to_buf(), dns::Records::Addresses, operation).await?)
                         .map_or_else(Vec::new, |target| at(&target, port)),
                 };
-                services.push((endpoint.versions, addresses));
+                // With no configuration that the client can use, the handshake shows the name (RFC 9849,
+                // section 6.2.1).
+                let tls = endpoint.ech.map(|list| {
+                    let tls = self.with(|inner| inner.config.tls.clone());
+                    tls.with_ech(list).unwrap_or(tls)
+                });
+                found.endpoints.push(Endpoint {
+                    versions: endpoint.versions,
+                    addresses,
+                    tls,
+                });
             }
-            return Ok(Some((core::mem::take(origin), services)));
+            found.reliant =
+                !found.endpoints.is_empty() && found.endpoints.iter().all(|endpoint| endpoint.tls.is_some());
+            if aliases > 0 && !found.reliant {
+                found.endpoints.push(Endpoint {
+                    versions: Versions::TCP,
+                    addresses: at(&resolution, port),
+                    tls: None,
+                });
+            }
+            break;
         }
-        Err(ALIASES)
+        Ok(Some(found))
     }
 
     /// One lookup on the stub resolver of the dialer, which spends one work unit of `operation`,
@@ -790,18 +832,21 @@ impl<D: Dialer> Client<D> {
         let proxy_id = route.map(proxy::Proxy::id);
         let endpoint = route.map_or(authority, proxy::Proxy::endpoint);
         let port = |authority: Authority<'_>| authority.port().unwrap_or(if https { 443 } else { 80 });
-        let (addresses, endpoints) =
-            (self.lookup(endpoint.host(), port(endpoint), route.is_none() && https, operation)).await?;
+        let Found {
+            addresses,
+            mut endpoints,
+            reliant,
+        } = (self.lookup(endpoint.host(), port(endpoint), route.is_none() && https, operation)).await?;
         let mut each = addresses
             .iter()
-            .chain(endpoints.iter().flat_map(|(_, addresses)| addresses));
+            .chain(endpoints.iter().flat_map(|endpoint| &endpoint.addresses));
         let first = *each.next().ok_or(NO_ADDRESS)?;
         // Only local resolution looks up the origin name on a proxy route. The proxy receives the
         // first address.
         let address = match (route.map(proxy::Proxy::resolution), authority.host()) {
             (Some(proxy::Resolution::Local), host @ Host::Name(_)) => {
-                let (origin, _) = self.lookup(host, port(authority), false, operation).await?;
-                Some(origin.first().ok_or(NO_ADDRESS)?.ip())
+                let origin = self.lookup(host, port(authority), false, operation).await?;
+                Some(origin.addresses.first().ok_or(NO_ADDRESS)?.ip())
             }
             _ => None,
         };
@@ -821,24 +866,39 @@ impl<D: Dialer> Client<D> {
                 alternative.port,
             ))
         });
-        let alternative = match alternative {
+        let alternative = match alternative.filter(|_| !reliant) {
             None => Vec::new(),
             Some((None, port)) => addresses
                 .iter()
                 .map(|address| SocketAddr::new(address.ip(), port))
                 .collect(),
             Some((Some(Err(address)), port)) => vec![SocketAddr::new(address, port)],
-            Some((Some(Ok(name)), port)) => self.lookup(Host::Name(&name), port, false, operation).await?.0,
+            Some((Some(Ok(name)), port)) => (self.lookup(Host::Name(&name), port, false, operation).await?).addresses,
         };
         // The endpoints of the HTTPS records, then the alternative of `alt-svc`, then the origin.
-        let services = (endpoints.iter())
-            .map(|(versions, addresses)| (*versions, addresses))
-            .chain([
-                (Versions::only(Protocol::Http3), &alternative),
-                (Versions::TCP, &addresses),
-            ])
-            .map(|(versions, addresses)| Service { versions, addresses })
-            .collect::<Vec<_>>();
+        if !reliant {
+            let others = [
+                (Versions::only(Protocol::Http3), alternative),
+                (Versions::TCP, addresses),
+            ];
+            endpoints.extend(others.map(|(versions, addresses)| Endpoint {
+                versions,
+                addresses,
+                tls: None,
+            }));
+        }
+        let (services, mut offers): (Vec<_>, Vec<_>) = (endpoints.iter_mut())
+            .map(
+                |Endpoint {
+                     versions,
+                     addresses,
+                     tls,
+                 }| {
+                    let versions = *versions;
+                    (Service { versions, addresses }, tls.take())
+                },
+            )
+            .unzip();
         // The egress policy of the request sees each address that a connection can go to.
         let destinations: Vec<_> = match (address, route) {
             (Some(address), _) => vec![SocketAddr::new(address, port(authority))],
@@ -847,123 +907,131 @@ impl<D: Dialer> Client<D> {
         };
         follow.admits(&destinations)?;
         // An HTTP/2 or HTTP/3 connection of another name of the same server can serve the request.
-        if let Some(taken) = self.with(|inner| inner.pooled(https, authority, proxy_id, &addresses, D::Tcp::now())) {
+        if let Some(taken) = self.with(|inner| inner.pooled(https, authority, proxy_id, &destinations, D::Tcp::now())) {
             return Ok((taken, None));
         }
-        let now = D::Tcp::now();
-        let (plan, budget, config) = self.with(|inner| {
-            let origin = origin(https, authority, proxy_id, &inner.config.partition, &inner.network);
-            let budget = inner.config.budget.clone();
-            let plan = inner.selector.plan(
-                &origin,
-                inner.config.policy,
-                &services,
-                &inner.config.dial,
-                now,
-                &budget,
-            );
-            (plan, budget, inner.config.clone())
-        });
-        let plan = plan?;
-        let reason = plan.reason();
+        let mut config = self.with(|inner| inner.config.clone());
+        let budget = config.budget.clone();
         let name = proxy::server_name(authority)?;
         let name = name.as_ref();
         let deadline = operation.deadline();
         let early =
             (follow.replay() == Replay::Early && !follow.sends_body() && config.policy.need == KeyExchange::Classical)
                 .then(|| (follow.request(), ResponseDeadline::from(&*operation)));
-        let mut race = plan.race(operation, now, &budget).map_err(plain)?;
-        let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
-        let tcp = |peer: SocketAddr| {
-            let dialer = self.dialer.clone();
-            let (config, pools, budget) = (&config, self.pools.clone(), budget.clone());
-            async move {
-                let limits = (config.limits, config.tls_limits);
-                let core = if let Some(proxy) = route {
-                    let scheme = if https { Scheme::HTTPS } else { Scheme::HTTP };
-                    proxy.http(
-                        (scheme, authority, address),
-                        &config.tls,
-                        config.policy.versions,
-                        limits,
-                        deadline,
-                        &budget,
-                    )?
-                } else if https {
-                    client::Http::tls(
-                        &config.tls,
-                        name,
-                        config.policy.versions,
-                        limits,
-                        deadline,
-                        D::Tcp::now().domain(),
-                        &budget,
-                    )?
-                } else {
-                    client::Http::from(client::Http1::plain(config.limits, D::Tcp::now().domain(), &budget)?)
-                };
-                let started = D::Tcp::now();
-                let stream = dialer
-                    .connect(peer)
-                    .await
-                    .map_err(|error| ConnectError::Io(error.kind()))?;
-                let connect = D::Tcp::now().duration_since(started).unwrap_or_default();
-                let pending =
-                    Tls::<D::Tcp>::new(core, stream, pools).map_err(|error| ConnectError::Io(error.kind()))?;
-                Ok::<_, ConnectError>((pending.select().await?, connect))
-            }
-        };
-        let quic = |peer: SocketAddr| {
-            let endpoint = self.dialer.endpoint().ok_or(NO_QUIC)?;
-            let path = endpoint
-                .path(peer)
-                .map_err(|_| Error::new(Kind::Unsupported, "the host has no route to the peer"))?;
-            let connection =
-                quic::Connection::client(&config.tls, name, path, config.quic_limits, &budget, D::Tcp::now())?;
-            let (client, sent) = endpoint.start_http3(connection, config.http3, early)?;
-            Ok::<_, Error>(Attempt::Quic(client, sent))
-        };
-        let won = poll_fn(|cx| {
-            loop {
-                let step = race.advance(
-                    D::Tcp::now(),
-                    |candidate, place| match candidate.transport {
-                        Way::Tcp => {
-                            let future = tcp(candidate.address);
-                            let charge = budget.reserve(size_of_val(&future) as u64).map_err(|_| ROOM)?;
-                            let future = Box::try_new(future).map_err(|_| ROOM)?;
-                            Ok((
-                                Attempt::<_, D>::Tcp {
-                                    future: Box::into_pin(future),
-                                    _charge: charge,
-                                },
-                                place,
-                            ))
-                        }
-                        Way::Quic => Ok((quic(candidate.address)?, place)),
-                    },
-                    |(attempt, _)| match attempt {
-                        Attempt::Tcp { future, .. } => (future.as_mut().poll(cx))
-                            .map(|won| won.map(|(version, connect)| Won::<D>::Tcp(version, connect))),
-                        Attempt::Quic(client, sent) => client.established(cx).map(|end| {
-                            end.map(|_| Won::<D>::Quic(client.clone(), sent.take()))
-                                .map_err(ConnectError::Operation)
-                        }),
-                    },
-                );
-                match step {
-                    Ok(Step::Connected(won)) => return Poll::Ready(Ok(won)),
-                    Err(error) => return Poll::Ready(Err(error)),
-                    Ok(Step::Wait(at)) => match D::Tcp::expired(cx, at, timer.as_mut()) {
-                        Ok(true) => {}
-                        Ok(false) => return Poll::Pending,
-                        Err(error) => return Poll::Ready(Err(error.into())),
-                    },
+        let (race, reason, won) = loop {
+            let now = D::Tcp::now();
+            let plan = self.with(|inner| {
+                let origin = origin(https, authority, proxy_id, &config.partition, &inner.network);
+                (inner.selector).plan(&origin, config.policy, &services, &config.dial, now, &budget)
+            })?;
+            let reason = plan.reason();
+            let mut race = plan.race(operation, now, &budget).map_err(plain)?;
+            let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
+            let tls = |candidate: &Candidate| {
+                let offer = offers.get(candidate.service).and_then(Option::as_ref);
+                offer.unwrap_or(&config.tls)
+            };
+            let tcp = |candidate: &Candidate| {
+                let (dialer, peer) = (self.dialer.clone(), candidate.address);
+                let (tls, config, pools, budget) = (tls(candidate), &config, self.pools.clone(), budget.clone());
+                async move {
+                    let limits = (config.limits, config.tls_limits);
+                    let core = if let Some(proxy) = route {
+                        let scheme = if https { Scheme::HTTPS } else { Scheme::HTTP };
+                        proxy.http(
+                            (scheme, authority, address),
+                            tls,
+                            config.policy.versions,
+                            limits,
+                            deadline,
+                            &budget,
+                        )?
+                    } else if https {
+                        client::Http::tls(
+                            tls,
+                            name,
+                            config.policy.versions,
+                            limits,
+                            deadline,
+                            D::Tcp::now().domain(),
+                            &budget,
+                        )?
+                    } else {
+                        client::Http::from(client::Http1::plain(config.limits, D::Tcp::now().domain(), &budget)?)
+                    };
+                    let started = D::Tcp::now();
+                    let stream = dialer
+                        .connect(peer)
+                        .await
+                        .map_err(|error| ConnectError::Io(error.kind()))?;
+                    let connect = D::Tcp::now().duration_since(started).unwrap_or_default();
+                    let pending =
+                        Tls::<D::Tcp>::new(core, stream, pools).map_err(|error| ConnectError::Io(error.kind()))?;
+                    Ok::<_, ConnectError>((pending.select().await?, connect))
+                }
+            };
+            let quic = |candidate: &Candidate| {
+                let endpoint = self.dialer.endpoint().ok_or(NO_QUIC)?;
+                let path = endpoint
+                    .path(candidate.address)
+                    .map_err(|_| Error::new(Kind::Unsupported, "the host has no route to the peer"))?;
+                let (limits, now) = (config.quic_limits, D::Tcp::now());
+                let connection = quic::Connection::client(tls(candidate), name, path, limits, &budget, now)?;
+                let (client, sent) = endpoint.start_http3(connection, config.http3, early)?;
+                Ok::<_, Error>(Attempt::Quic(client, sent))
+            };
+            let won = poll_fn(|cx| {
+                loop {
+                    let step = race.advance(
+                        D::Tcp::now(),
+                        |candidate, place| match candidate.transport {
+                            Way::Tcp => {
+                                let future = tcp(candidate);
+                                let charge = budget.reserve(size_of_val(&future) as u64).map_err(|_| ROOM)?;
+                                let future = Box::try_new(future).map_err(|_| ROOM)?;
+                                Ok((
+                                    Attempt::<_, D>::Tcp {
+                                        future: Box::into_pin(future),
+                                        _charge: charge,
+                                    },
+                                    place,
+                                ))
+                            }
+                            Way::Quic => Ok((quic(candidate)?, place)),
+                        },
+                        |(attempt, _)| match attempt {
+                            Attempt::Tcp { future, .. } => (future.as_mut().poll(cx))
+                                .map(|won| won.map(|(version, connect)| Won::<D>::Tcp(version, connect))),
+                            Attempt::Quic(client, sent) => client.established(cx).map(|end| {
+                                end.map(|_| Won::<D>::Quic(client.clone(), sent.take()))
+                                    .map_err(ConnectError::Operation)
+                            }),
+                        },
+                    );
+                    match step {
+                        Ok(Step::Connected(won)) => return Poll::Ready(Ok(won)),
+                        Err(error) => return Poll::Ready(Err(error)),
+                        Ok(Step::Wait(at)) => match D::Tcp::expired(cx, at, timer.as_mut()) {
+                            Ok(true) => {}
+                            Ok(false) => return Poll::Pending,
+                            Err(error) => return Poll::Ready(Err(error.into())),
+                        },
+                    }
+                }
+            })
+            .await;
+            match won {
+                Ok(won) => break (race, reason, won),
+                Err(error) => {
+                    drop(race);
+                    // A server that rejected an offer gave the configuration of the next attempt, on
+                    // the same addresses (RFC 9849, section 6.1.6).
+                    let mut offers = offers.iter_mut().flatten().chain([&mut config.tls]);
+                    let retry = offers.find_map(|tls| tls.ech_retry().map(|next| *tls = next));
+                    retry.ok_or_else(|| plain(error))?;
                 }
             }
-        })
-        .await;
-        let won = won.map_err(plain)?;
+        };
         let mut sent = None;
         let (conn, version, exchange, connect) = match won {
             Won::Tcp(Version::Http1(mut client), connect) => {
@@ -1304,5 +1372,16 @@ impl<D: Dialer> Sent<'_, D> {
     /// The bytes of the response body that the request gave so far.
     pub fn delivered(&mut self) -> u64 {
         each!(&mut self.leased.leg, client => client.delivered())
+    }
+
+    /// Gives `read` what the TLS handshake of the connection of the last attempt negotiated, and
+    /// gives what `read` gives. It gets `None` for an `http` origin and after the end of the
+    /// connection. `read` runs under the lock of the connection, so it must not call the client.
+    pub fn negotiated<T>(&mut self, read: impl FnOnce(Option<tls::Negotiated<'_>>) -> T) -> T {
+        match &mut self.leased.leg {
+            Leg::Http1(client) => read(client.as_mut().and_then(Http1::negotiated)),
+            Leg::Http2(exchange) => exchange.negotiated(read),
+            Leg::Http3(sent) => sent.negotiated(read),
+        }
     }
 }

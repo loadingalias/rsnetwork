@@ -75,7 +75,7 @@ impl Connection {
                 self.message = if tls.ready() { bytes } else { 0 };
             }
             self.held.after(bytes, &own);
-            self.tls = next.map_err(|error| Failure::tls(&error))?;
+            self.tls = next.map_err(|error| Failure::tls(&error, &self.report, &self.budget))?;
             taken?;
             self.answered(now)?;
             self.completed(now)?;
@@ -178,7 +178,7 @@ impl Connection {
         let taken = self.take_events();
         self.settle_output()?;
         self.held.after(0, &own);
-        let started = started.map_err(|error| Failure::tls(&error))?;
+        let started = started.map_err(|error| Failure::tls(&error, &self.report, &self.budget))?;
         taken.map(|()| started)
     }
 
@@ -282,13 +282,16 @@ impl Connection {
             _ => return Ok(()),
         };
         let parameters = parameters(encoded, sender)?;
-        let refused = match &self.tls {
-            Tls::ClientDone(connection) => !connection.side().is_early_data_accepted(),
-            _ => false,
+        let (refused, ech_accepted) = match &self.tls {
+            Tls::ClientDone(connection) => (
+                !connection.side().is_early_data_accepted(),
+                connection.side().ech_status() == EchStatus::Accepted,
+            ),
+            _ => (false, false),
         };
         let identity = common.peer_identity();
         let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
-        let facts = Facts::of(common, &self.report)?.ok_or(Error::new(
+        let facts = Facts::of(common, ech_accepted, &self.report)?.ok_or(Error::new(
             Kind::Unsupported,
             "rustls did not give the facts of the QUIC handshake",
         ))?;

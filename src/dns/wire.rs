@@ -627,6 +627,24 @@ impl NameBuf {
         Ok(buf)
     }
 
+    /// The owner of the HTTPS records of the `https` origin with this host and `port` (RFC 9460, section
+    /// 9.1), or `None` when that name is too long.
+    pub(super) fn https_owner(&self, port: u16) -> Option<Self> {
+        if port == 443 {
+            return Some(self.clone());
+        }
+        let port = format!("_{port}");
+        // The two labels, each with its length octet.
+        if usize::from(self.len) + 1 + port.len() + 1 + "_https".len() > NAME_BYTES_MAX {
+            return None;
+        }
+        let mut owner = Self::ROOT;
+        for label in [port.as_bytes(), b"_https"].into_iter().chain(self.labels()) {
+            owner.push(label);
+        }
+        Some(owner)
+    }
+
     /// Appends `label` in lower case before the root label. The caller checks that it fits.
     fn push(&mut self, label: &[u8]) {
         let end = usize::from(self.len) - 1;

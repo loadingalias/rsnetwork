@@ -677,6 +677,13 @@ impl<B: Spawn> Exchange<B> {
         self.handle.look(|client| client.carried().delivered(self.stream))
     }
 
+    /// Gives `read` what the TLS handshake of the connection negotiated, as
+    /// [`Http2::negotiated`] does.
+    #[cfg(feature = "tls")]
+    pub fn negotiated<T>(&self, read: impl FnOnce(Option<Negotiated<'_>>) -> T) -> T {
+        self.handle.look(|client| read(client.carried().negotiated()))
+    }
+
     /// Asks the server to send the response with `priority`, as [`client::Http2::prioritize`]
     /// does. It waits while the output has no room.
     pub async fn prioritize(&mut self, priority: Priority) -> Result<(), Error> {

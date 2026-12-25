@@ -3,11 +3,14 @@
 //! allocation of an end, the live heap of that end must stay at or below the charges of its
 //! budgets: the budget of each of its connections, and the budget of its configuration, which pays
 //! for the stored sessions. The profiles are the shapes that make rustls allocate the most: a
-//! chain of many one-byte certificates, a chain larger than a record, mTLS, and resumption.
+//! chain of many one-byte certificates, a chain larger than a record, mTLS, resumption, a large
+//! ticket, and an offer of Encrypted Client Hello.
 #![cfg(feature = "os-entropy")]
 
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
+use core::time::Duration;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -22,6 +25,8 @@ use rsnetwork::tls::{
     Resumption, ServerConfig, ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
+use rustls::crypto::{self, CryptoProvider, TicketProducer};
+use rustls::{ServerSide, Tcp, VecInput};
 
 mod charges;
 mod counting;
@@ -29,14 +34,16 @@ mod counting;
 use charges::{CLIENT_END, EXCESS, SERVER_END, budget, check, owned};
 use counting::allocations;
 
+#[path = "fixtures/ech.rs"]
+mod ech;
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
 #[cfg(target_os = "macos")]
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 #[path = "fixtures/host_trust.rs"]
 mod host;
-use fixtures::{At, certificate};
-use fixtures::{clock, own_regions};
+use ech::ech_list;
+use fixtures::{At, certificate, clock, own_regions};
 
 const CA: &[u8] = include_bytes!("tls/ca.der");
 const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
@@ -201,29 +208,25 @@ struct Pair {
     ended: usize,
 }
 
+/// A connection of a client to `server.test`, which charges `budget`.
+fn client(config: &ClientConfig, budget: &Budget, limits: Limits) -> Connection<Tls<Client>> {
+    owned(CLIENT_END, || {
+        let (inbound, outbound) = queues(budget);
+        let engine = Client::new(HEAD, BODY_LIMITS, TURN, &outbound, budget).unwrap();
+        let tls = Tls::client(config, "server.test", engine, (inbound, outbound), limits, budget).unwrap();
+        let (inbound, outbound) = queues(budget);
+        Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
+    })
+}
+
 impl Pair {
     /// A pair whose connections charge `client_budget` and `server_budget`.
     fn new(
-        (client, server): (&ClientConfig, &ServerConfig),
+        (config, server): (&ClientConfig, &ServerConfig),
         (client_budget, server_budget): (&Budget, &Budget),
         limits: Limits,
         parts: usize,
     ) -> Self {
-        let client = owned(CLIENT_END, || {
-            let (inbound, outbound) = queues(client_budget);
-            let engine = Client::new(HEAD, BODY_LIMITS, TURN, &outbound, client_budget).unwrap();
-            let tls = Tls::client(
-                client,
-                "server.test",
-                engine,
-                (inbound, outbound),
-                limits,
-                client_budget,
-            )
-            .unwrap();
-            let (inbound, outbound) = queues(client_budget);
-            Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
-        });
         let server = owned(SERVER_END, || {
             let (inbound, outbound) = queues(server_budget);
             let engine = Server::new(HEAD, BODY_LIMITS, TURN, &outbound, server_budget).unwrap();
@@ -232,7 +235,7 @@ impl Pair {
             Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
         });
         Self {
-            client,
+            client: client(config, client_budget, limits),
             server,
             parts,
             to_client: VecDeque::new(),
@@ -497,6 +500,103 @@ fn the_heap_of_each_end_stays_within_its_charges_in_each_profile() {
             assert_eq!(handshake, Some(expected), "{}: connection {connection}", profile.name);
         }
     }
+}
+
+/// Tickets of rustls with this many bytes of padding.
+#[derive(Debug)]
+struct Padded(usize);
+
+impl TicketProducer for Padded {
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        Some([plain, &vec![0; self.0]].concat())
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        cipher.get(..cipher.len().checked_sub(self.0)?).map(<[u8]>::to_vec)
+    }
+
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(3600)
+    }
+}
+
+/// A rustls server that asks for a P-256 share, sends large tickets, and ignores Encrypted Client
+/// Hello. The server of this crate sends no large ticket.
+fn padded(ticket: usize) -> Arc<rustls::ServerConfig> {
+    let provider = CryptoProvider {
+        kx_groups: Cow::Owned(vec![rscrypto_rustls::kx_group::SECP256R1]),
+        ..rscrypto_rustls::default_provider()
+    };
+    let Identity { chain, key } = identity(SERVER, Vec::new());
+    let chain = Arc::new(crypto::Identity::from_cert_chain(chain).unwrap());
+    let mut config = rustls::ServerConfig::builder_with_details(Arc::new(provider), Arc::new(At(VALID)))
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    config.ticketer = Some(Arc::new(Padded(ticket)));
+    Arc::new(config)
+}
+
+/// Runs a connection of `config` with `server` until the client sends nothing more or fails.
+fn meet(config: &ClientConfig, server: &Arc<rustls::ServerConfig>) -> Result<Handshake, Kind> {
+    // An input region that holds the two tickets of a server.
+    let limits = Limits {
+        input_bytes: 128 * 1024,
+        ..LIMITS
+    };
+    let mut client = client(config, &budget(CLIENT_END, 1 << 30), limits);
+    let mut server = rustls::Connection::<ServerSide, Tcp>::new(Arc::clone(server)).unwrap();
+    let mut input = VecInput::default();
+    let result = loop {
+        drive(CLIENT_END, &mut client, |_, _| {});
+        let mut sent = VecDeque::new();
+        take(CLIENT_END, &mut client, &mut sent, 1);
+        if sent.is_empty() {
+            break match client.wait() {
+                Wait::Ended(Err(error)) => Err(error.kind()),
+                _ => Ok(client.parts().0.negotiated().unwrap().handshake),
+            };
+        }
+        for part in sent {
+            let mut part = &part[..];
+            while !part.is_empty() {
+                input.read(&mut part).unwrap();
+            }
+        }
+        let mut answer = Vec::new();
+        // The client sends no data. Its alert ends the connection.
+        let _alert = server.read_tls(&mut input, &mut answer).next_payload();
+        give(CLIENT_END, &mut client, &answer);
+    };
+    owned(CLIENT_END, || drop(client));
+    result
+}
+
+#[test]
+fn the_heap_of_a_client_with_a_large_ticket_and_an_ech_offer_stays_within_its_charges() {
+    counting::CHECK.set(Some(check));
+    // The certificate is not valid for the longest public name, so that connection fails there.
+    let longest = "a.".repeat(126) + "a";
+    // The client keeps no ticket above 16 KiB. A ClientHello with an offer holds its ticket twice, and
+    // it has no room for this one.
+    for (ticket, second) in [(15_800, Handshake::ResumedWithRetry), (40_000, Handshake::Retried)] {
+        let server = padded(ticket);
+        let (client, ..) = configs(&Profile {
+            resumption: Resumption::Process(NonZeroUsize::new(8).unwrap()),
+            ..Profile::new("large tickets")
+        });
+        let [offer, long] =
+            ["server.test", &longest].map(|name| client.with_ech(ech_list([9; 32], name, 255)).unwrap());
+        for (config, expected) in [
+            (&client, Ok(Handshake::Retried)),
+            (&client, Ok(second)),
+            (&offer, Err(Kind::Trust)),
+            (&long, Err(Kind::Trust)),
+        ] {
+            assert_eq!(meet(config, &server), expected);
+        }
+    }
+    assert_eq!(EXCESS.get(), [0, 0]);
 }
 
 #[test]

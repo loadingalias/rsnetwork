@@ -2,7 +2,7 @@
 
 The stub resolver asks recursive DNS servers that you choose for the addresses of a name and for
 its HTTPS records (RFC 9460). An HTTPS record names the protocols of the origin (`alpn`), its port,
-address hints, and its ECH configuration. Each answer has a TTL, and a bounded cache keeps it until
+address hints, and its [ECH configurations](ech.md). Each answer has a TTL, and a bounded cache keeps it until
 the TTL ends. The resolver is an engine with no socket and no clock. On Tokio and on rsasync, the binding
 gives it sockets and time, so one call looks up a name: see
 [look up a name on Tokio or rsasync](#look-up-a-name-on-tokio-or-rsasync). On another host, your
@@ -101,7 +101,8 @@ async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
     let resolver = Resolver::new(config, pools)?;
     let name = NameBuf::from_ascii(b"example.com")?;
     let deadline = Clock.deadline(Duration::from_secs(5));
-    let resolution = resolver.lookup(&name, Records::AddressesAndHttps, deadline).await?;
+    let records = Records::AddressesAndHttps { port: 443 };
+    let resolution = resolver.lookup(&name, records, deadline).await?;
     for address in resolution.addresses() {
         println!("{address}");
     }
@@ -132,9 +133,11 @@ async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
 
 1. Call `resolver.lookup(&name, records, deadline, now)`. `name` is a `dns::wire::NameBuf`, for
    example `NameBuf::from_ascii(b"example.com")?`. `records` is `Records::Addresses` or
-   `Records::AddressesAndHttps`. The cache answers each question that it holds, and the others go
-   to the servers. After the addresses come, the HTTPS answer has at most 50 ms, as Happy Eyeballs
-   version 3 (section 4.2) recommends. Then the lookup ends with the addresses and no HTTPS record.
+   `Records::AddressesAndHttps { port }`, with the port of the origin: the records of port 8443 are at
+   `_8443._https.example.com`, and only those of port 443 are at the name itself (RFC 9460, section
+   9.1). The cache answers each question that it holds, and the others go to the servers. After the
+   addresses come, the HTTPS answer has at most 50 ms, as Happy Eyeballs version 3 (section 4.2)
+   recommends. Then the lookup ends with the addresses and no HTTPS record.
 2. Call `resolver.poll(now)` and do the action that it gives. Repeat until it gives `Wait`.
 3. Give each datagram that a query socket receives to `resolver.receive(socket, peer, bytes, now)`,
    and poll again. At the deadline of `Wait`, poll again.
@@ -167,7 +170,8 @@ answer through `dns::Exchange` on `host::Tcp`.
 A record set of HTTPS records with one record that is not valid gives no record at all, and the
 addresses still resolve (RFC 9460, section 2.2). The parameters of an AliasMode record are not
 read (section 2.4.2). The resolver gives an AliasMode record as it is: to use it, look up its
-target. `client::select::records` reads the records as the endpoints of an origin: see
+target with `port: 443`, because the target has no prefix for a port. `client::select::records`
+reads the records as the endpoints of an origin: see
 [HTTPS records](selection.md#https-records).
 
 ## What the resolver checks

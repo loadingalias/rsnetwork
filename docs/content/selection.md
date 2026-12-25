@@ -65,8 +65,11 @@ println!("{:?} because {:?}", sent.report().version, sent.report().reason);
   no second one. HTTP/1.1 opens a connection for each request in flight, up to the pool.
 - With a stub resolver, each lookup of the client goes to it. On a direct `https` route, the
   HTTPS records of the name give the endpoints of the origin, as [HTTPS records](#https-records)
-  says. The client follows at most 8 aliases in AliasMode (RFC 9460, section 10.2). A longer
-  chain refuses with `Kind::Malformed`. An alias to `.` gives no endpoint.
+  says. When they have configurations for Encrypted Client Hello, the client
+  [hides the name of the server](ech.md) from the network.
+- The client follows at most 8 aliases in AliasMode (RFC 9460, section 10.2). The last name of the
+  chain is an endpoint over TCP, after the endpoints of its records. After a longer chain, the
+  client uses the addresses of the origin name. An alias to `.` gives no endpoint.
 - The client learns HTTP/3 endpoints from `alt-svc` on direct HTTPS connections.
 - The candidates come from the endpoints of the HTTPS records, the alternative of `alt-svc`, and
   then the addresses of the origin name over TCP, in this order of preference.
@@ -184,6 +187,10 @@ On a direct route, give the services in the order of your preference.
 | An HTTPS record of the name (RFC 9460) | The versions, the port, and the target that `select::records` reads, with the addresses of the target |
 | The alternative from `Selector::alternative` | `Versions::only(Version::Http3)`, with the addresses of its host and its port |
 
+When each HTTPS record has configurations for [Encrypted Client Hello](ech.md), give only the services
+of the records (RFC 9848, section 5.1). `Candidate::service` is the index of the service of a
+candidate, so that you can take the TLS configuration of that service.
+
 On a direct `https` route, QUIC needs HTTP/3 in the policy and a service that offers HTTP/3.
 A policy that requires HTTP/3 makes each direct `https` service a QUIC candidate.
 The handshake must authenticate the origin even when a record points to a different server.
@@ -293,6 +300,10 @@ A trust failure never makes another candidate the selection. When an attempt fai
 attempt drops. The selector learns nothing from it, so the next request tries the same order
 again.
 
+A server that rejects Encrypted Client Hello also gives `Kind::Trust`. Only this failure can have a
+next attempt, [with the configuration that the server gave](ech.md#use-your-own-connections). The
+automatic client makes it for you.
+
 ## Alternatives from `alt-svc`
 
 `advertise` reads the values of the `alt-svc` field lines of one response head (RFC 7838). Call it
@@ -321,10 +332,11 @@ With the `dns` feature, `select::records` reads the HTTPS records of a name, for
 | `Records::Endpoints(list)` | The endpoints of the records in ServiceMode that the client can use, the lowest priority first, at most 8 |
 
 Each `Endpoint` has its `target` (`None` for the name of the record), its `port` (`None` for the
-port of the origin), and its `versions`. A TCP protocol in the record gives `Versions::TCP`,
-because TLS selects between HTTP/1.1 and HTTP/2. A record with a mandatory key that the client
-does not have, for example `ech`, gives no endpoint. The address hints have no effect: the
-addresses come from the lookup of the target.
+port of the origin), its `versions`, and its `ech`, the configurations for
+[Encrypted Client Hello](ech.md#use-your-own-connections). A TCP protocol in the record gives
+`Versions::TCP`, because TLS selects between HTTP/1.1 and HTTP/2. A record with a mandatory key that
+the client does not know, or a mandatory `ech` that it cannot use, gives no endpoint. The address
+hints have no effect: the addresses come from the lookup of the target.
 
 ## Limits
 

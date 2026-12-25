@@ -37,6 +37,8 @@ fn identity(chain_pem: &[u8], key_pem: &[u8]) -> Result<(Vec<CertificateDer<'sta
 
 `CertificateDer::pem_file_iter` and `PrivateKeyDer::from_pem_file` read a file.
 
+To hide the name of the server from the network, use [Encrypted Client Hello](ech.md).
+
 To check certificate revocation, use `ClientConfig::with_crls(options, crls)`.
 Supply the trust anchors in `options` and the signed DER lists from their issuers in `crls`.
 The client prepares the lists once. TLS and QUIC connections that share the configuration use the same verifier.
@@ -394,6 +396,7 @@ pool has each slot back, and the budget has each other byte back.
 | `protocol` | The ALPN name that the server selected, or `None` |
 | `handshake` | Without a HelloRetryRequest, `Handshake::Full` or `Handshake::Resumed`. With one, `Handshake::Retried` or `Handshake::ResumedWithRetry`. |
 | `peer` | `Some(Peer { certificate, authentication, trust })`: the DER of the end-entity certificate of the peer that your trust profile verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `trust` is `Verifier::System(source)` for the anchors of the system, `Verifier::Roots` for the roots of the configuration, and `Verifier::Host(service)` for [host trust](host-trust.md). `None` for a client with no certificate |
+| `ech_accepted` | `true` when the server accepted the [Encrypted Client Hello](ech.md) of the client |
 
 ECDSA, Ed25519, and RSA are classical signatures. ML-DSA (FIPS 204, with the identifiers of RFC
 9881) is a post-quantum signature. Post-quantum key exchange and post-quantum authentication are
@@ -430,7 +433,8 @@ Each stored session is charged to the `budget` of its configuration. When the st
 oldest session goes. A session that the budget cannot pay for is not kept: a server then sends no
 ticket for it, and a client drops the ticket. Each connection works as before, and the next one
 runs a full handshake. When a handshake takes a session, its charge moves to the budget of the
-connection. When that budget cannot pay for it, the handshake is full.
+connection. When that budget cannot pay for it, the handshake is full. A client also drops a
+ticket above 16 KiB.
 
 ## Replay a run
 

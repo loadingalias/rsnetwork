@@ -188,7 +188,7 @@ fn the_resolver_gives_the_alpn_and_the_ech_of_a_recorded_https_answer() {
     let deadline = Deadline::at(Instant::new(now.domain(), 10_000_000_000));
     let name = NameBuf::from_ascii(b"crypto.cloudflare.com").unwrap();
     resolver
-        .lookup(&name, Records::AddressesAndHttps, deadline, now)
+        .lookup(&name, Records::AddressesAndHttps { port: 443 }, deadline, now)
         .unwrap();
     let mut queries = Vec::new();
     loop {

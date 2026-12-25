@@ -21,6 +21,7 @@ use rsnetwork_tokio::udp::Udp;
 use rsnetwork_tokio::{Blocking, Clock, Socket};
 use tokio::net::TcpStream;
 
+use super::ech::ech_list;
 use super::{IDLE, PATIENCE, accepted, budget, config, endpoint, get, on_each_runtime, pools, relay, serve};
 
 /// A DNS server over UDP on loopback that answers each question with the records of `zone` of its
@@ -60,11 +61,21 @@ fn loopback(name: &str) -> (String, Type, Vec<u8>) {
     (name.to_owned(), Type::A, Ipv4Addr::LOCALHOST.octets().to_vec())
 }
 
+/// A port of loopback with no listener.
+const CLOSED: u16 = 1;
+
+/// The name that has the HTTPS records of `server.test` at `port` (RFC 9460, section 9.1).
+fn owner(port: u16) -> String {
+    format!("_{port}._https.server.test")
+}
+
 /// An HTTPS record of `name` in ServiceMode (RFC 9460): `priority`, the name itself as the target,
-/// the protocols `alpn` with no default protocol, and `port`.
-fn service(name: &str, priority: u16, alpn: &[u8], port: u16) -> (String, Type, Vec<u8>) {
+/// the protocols `alpn` with no default protocol, `port`, and the ECH configurations `ech`, if any.
+fn service(name: &str, priority: u16, alpn: &[u8], port: u16, ech: &[u8]) -> (String, Type, Vec<u8>) {
     let mut data = [&priority.to_be_bytes()[..], &[0]].concat();
-    for (key, value) in [(1_u16, alpn), (2, &[]), (3, &port.to_be_bytes())] {
+    let port = port.to_be_bytes();
+    let params = [(1_u16, alpn), (2, &[]), (3, &port), (5, ech)];
+    for (key, value) in &params[..if ech.is_empty() { 3 } else { 4 }] {
         data.extend_from_slice(&key.to_be_bytes());
         data.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
         data.extend_from_slice(value);
@@ -78,12 +89,12 @@ fn alias(name: &str, target: &str) -> (String, Type, Vec<u8>) {
     (name.to_owned(), Type::HTTPS, [&[0, 0], target.as_wire()].concat())
 }
 
-/// The records of `server.test`: HTTP/3 at `udp`, then HTTP/2 at `tcp`.
+/// The records of `server.test` at the port `tcp`: HTTP/3 at `udp`, then HTTP/2 at `tcp`.
 fn offers(udp: u16, tcp: u16) -> Vec<(String, Type, Vec<u8>)> {
     vec![
         loopback("server.test"),
-        service("server.test", 1, b"\x02h3", udp),
-        service("server.test", 2, b"\x02h2", tcp),
+        service(&owner(tcp), 1, b"\x02h3", udp, &[]),
+        service(&owner(tcp), 2, b"\x02h2", tcp, &[]),
     ]
 }
 
@@ -179,26 +190,83 @@ fn an_origin_whose_https_record_offers_h3_gets_http3_on_its_first_connection() {
 }
 
 #[test]
-fn an_alias_chain_resolves_up_to_8_aliases_and_refuses_beyond_them() {
+fn an_alias_gives_the_endpoints_of_its_last_name_and_a_chain_above_8_aliases_the_origin() {
     on_each_runtime(|| async {
         let h3 = endpoint(super::SERVER);
         let udp = h3.local_addr().port();
         let origin = serve(Some(h3), None).await;
-        // `server.test` has 8 aliases to `alias8.test`, which offers HTTP/3, and `long.test` has 9.
-        let mut zone = vec![loopback("server.test"), loopback("long.test"), loopback("alias8.test")];
-        zone.extend((0..8).map(|at| alias(&format!("alias{at}.test"), &format!("alias{}.test", at + 1))));
-        zone.push(alias("server.test", "alias1.test"));
-        zone.push(alias("long.test", "alias0.test"));
-        zone.push(service("alias8.test", 1, b"\x02h3", udp));
-        let client = client(dns(zone).await, PATIENCE, &network(1));
-        assert_eq!(
-            get(&client, origin.port, b"/").await,
-            Ok((Version::Http3, Reason::Unmeasured, false))
-        );
-        let refused = super::fetch(&client, &format!("long.test:{}", origin.port), b"/").await;
-        assert_eq!(refused.map_err(|error| error.kind()), Err(Kind::Malformed));
-        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        // `count` aliases from the origin to the last name, which has an address.
+        let chain = |count: usize| {
+            let mut zone = vec![alias(&owner(origin.port), "alias1.test")];
+            zone.extend((1..count).map(|at| alias(&format!("alias{at}.test"), &format!("alias{}.test", at + 1))));
+            zone.push(loopback(&format!("alias{count}.test")));
+            zone
+        };
+        let [mut longest, mut beyond, bare] = [8, 9, 1].map(chain);
+        longest.push(service("alias8.test", 1, b"\x02h3", udp, &[]));
+        // The client reads no record after 8 aliases (RFC 9460, section 3.1).
+        beyond.push(service("alias9.test", 1, b"\x02h3", udp, &[]));
+        beyond.push(loopback("server.test"));
+        for (zone, expected) in [
+            (longest, (Version::Http3, Reason::Unmeasured, false)),
+            (beyond, (Version::Http2, Reason::Only, false)),
+            // The last name has no HTTPS record, and the origin has no address (section 3).
+            (bare, (Version::Http2, Reason::Only, false)),
+        ] {
+            let client = client(dns(zone).await, PATIENCE, &network(1));
+            assert_eq!(get(&client, origin.port, b"/").await, Ok(expected));
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        }
         accepted(origin).await;
+    });
+}
+
+#[test]
+fn a_server_that_rejects_an_ech_offer_gets_a_connection_with_no_offer_when_it_proves_the_public_name() {
+    on_each_runtime(|| async {
+        let h3 = endpoint(super::SERVER);
+        let udp = h3.local_addr().port();
+        let origin = serve(Some(h3), None).await;
+        for (alpn, port, version) in [
+            (b"\x02h3", udp, Version::Http3),
+            (b"\x02h2", origin.port, Version::Http2),
+        ] {
+            let ok = Ok((version, Reason::Only, false));
+            for (list, expected) in [
+                (ech_list([9; 32], "server.test", 0), ok),
+                // The certificate is not valid for this public name, so the rejection proves nothing.
+                (ech_list([9; 32], "other.test", 0), Err(Kind::Trust)),
+                // A list with no version that the client knows gives no offer.
+                (vec![0, 4, 0xfe, 0x0e, 0, 0], ok),
+            ] {
+                let zone = vec![loopback("server.test"), service(&owner(CLOSED), 1, alpn, port, &list)];
+                let client = client(dns(zone).await, PATIENCE, &network(1));
+                let result = get(&client, CLOSED, b"/").await;
+                assert_eq!(result.map_err(|error| error.kind()), expected);
+                client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            }
+        }
+        // Over TCP, two connections for the first list and one for each other list. Over QUIC, one for
+        // each response: a rejected handshake gives the server no connection.
+        assert_eq!(accepted(origin).await.accepted, 4 + 2);
+    });
+}
+
+#[test]
+fn an_origin_whose_records_all_have_ech_gets_no_connection_that_they_do_not_name() {
+    on_each_runtime(|| async {
+        let origin = serve(None, None).await;
+        let list = ech_list([9; 32], "server.test", 0);
+        for (ech, connects) in [(&list[..], false), (&[], true)] {
+            let zone = vec![
+                loopback("server.test"),
+                service(&owner(origin.port), 1, b"\x02h2", CLOSED, ech),
+            ];
+            let client = client(dns(zone).await, PATIENCE, &network(1));
+            assert_eq!(get(&client, origin.port, b"/").await.is_ok(), connects);
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        }
+        assert_eq!(accepted(origin).await.accepted, 1);
     });
 }
 
@@ -258,5 +326,28 @@ fn a_path_where_quic_is_slower_starts_tcp_first_and_learns_the_handshake_time_no
         assert!(tcp < quic && quic < wait, "{quic:?} {tcp:?}");
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
         accepted(origin).await;
+    });
+}
+
+#[test]
+#[ignore = "run ech.sh, which starts h2o"]
+fn h2o_accepts_an_ech_offer_and_the_retry_of_a_stale_one_over_http3_and_http2() {
+    on_each_runtime(|| async {
+        let directory = std::path::PathBuf::from(std::env::var("ECH").unwrap());
+        // h2o has the first key only. It rejects an offer to the second one, and gives the first.
+        for key in ["present", "stale"] {
+            let key = std::fs::read(directory.join(key)).unwrap().try_into().unwrap();
+            let list = ech_list(key, "server.test", 64);
+            for (alpn, version) in [(b"\x02h3", Version::Http3), (b"\x02h2", Version::Http2)] {
+                let zone = vec![loopback("server.test"), service(&owner(CLOSED), 1, alpn, 8443, &list)];
+                let client = client(dns(zone).await, PATIENCE, &network(1));
+                let accepted = super::ask(&client, "server.test:1", b"/ok", |sent| {
+                    let accepted = sent.negotiated(|facts| facts.unwrap().ech_accepted);
+                    (sent.report().version, accepted)
+                });
+                assert_eq!(accepted.await, Ok((version, true)));
+                client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            }
+        }
     });
 }

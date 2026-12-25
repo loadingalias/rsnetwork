@@ -51,11 +51,14 @@ const KEPT: u64 = 3 * 25 / 6 + 2 * 2 + 1;
 /// and its check, and the key schedule.
 const CALL: u64 = 16 * 1024;
 /// The client handshake state covers the largest key share (X25519MLKEM768), the transcript,
-/// and the key schedule. A P-256 share replaces the hybrid share on HelloRetryRequest.
+/// and the key schedule. A P-256 share replaces the hybrid share on HelloRetryRequest. It also
+/// covers an offer of Encrypted Client Hello: the HPKE context, and the inner ClientHello with its
+/// transcript.
 const CLIENT_STATE: u64 = 20 * 1024;
-/// The state of a client handshake for each ALPN name that it offers, and for each byte of a name.
-const PROTOCOL: u64 = 96;
-const PROTOCOL_BYTE: u64 = 4;
+/// The state of a client handshake for each ALPN name that it offers, and for each byte of a name,
+/// in the outer and in the inner ClientHello.
+const PROTOCOL: u64 = 128;
+const PROTOCOL_BYTE: u64 = 5;
 /// The state of a server handshake besides its record keys.
 const SERVER_STATE: u64 = 4 * 1024;
 /// The record keys that rustls holds between the calls of a handshake: one for each direction.
@@ -104,6 +107,16 @@ const EXPORTER: u64 = 128;
 /// A ticket in the client store besides its chain and its ticket: the shared parts, the secret,
 /// the server name, and the ALPN name.
 const TICKET: u64 = 1024;
+/// The largest ticket message that a client keeps. With an offer of Encrypted Client Hello, a
+/// ClientHello holds its ticket twice, in extensions of at most 2^16 - 1 bytes.
+const TICKET_MESSAGE_MAX: usize = 16 * 1024;
+/// The copies of a ticket in the state of a ClientHello that offers Encrypted Client Hello, and in
+/// its output. The state holds the PSK identity of the inner ClientHello and its transcript, a random
+/// identity of the same length and its copy for a HelloRetryRequest, the encrypted inner ClientHello
+/// and its copy, and both in the encoding of the outer ClientHello and in its transcript. A list that
+/// grows can have twice its length.
+const TICKET_STATE: u64 = 11;
+const TICKET_OUTPUT: u64 = 4;
 /// A session in the server store besides its encoded value.
 const SESSION: u64 = 256;
 
@@ -519,9 +532,10 @@ impl ClientStore {
         })
     }
 
-    /// The charge of a ticket for this store, as [`Ticket::new`] computes it.
+    /// The charge of a ticket for this store, as [`Ticket::new`] computes it, or `None` when the
+    /// ticket is too large to keep.
     pub(crate) fn charge(&self, message: usize, chain: u64) -> Option<Ticket> {
-        Ticket::new(&self.budget, message, chain)
+        (message <= TICKET_MESSAGE_MAX).then(|| Ticket::new(&self.budget, message, chain))?
     }
 }
 
@@ -575,11 +589,8 @@ impl ClientSessionStore for ClientStore {
         let at = tickets.iter().rposition(|stored| stored.key == *key)?;
         let stored = tickets.get(at)?;
         // The connection keeps the ticket and two copies of its chain for the resumed handshake.
-        // The ClientHello holds the ticket in its PSK identity, in the encoding for its binder, and
-        // in its transcript, the last two in lists whose capacity can be twice their length, and
-        // it writes the ticket to the output.
-        let work = stored.charge.amount() + 2 * stored.chain + 5 * stored.message;
-        let output = 2 * stored.message;
+        let work = stored.charge.amount() + 2 * stored.chain + TICKET_STATE * stored.message;
+        let output = TICKET_OUTPUT * stored.message;
         let paid = RUNNING.with_borrow_mut(|call| match call {
             Some(Call::Handshake {
                 credit,

@@ -684,8 +684,10 @@ impl Selector {
                 estimate(transport).map_or(dial.delay, Estimate::delay),
                 candidates.len(),
             );
-            for service in services.iter().filter(|service| offers(service, transport)) {
-                interleave(service.addresses, transport, delay, &mut candidates);
+            for (at, service) in services.iter().enumerate() {
+                if offers(service, transport) {
+                    interleave(service.addresses, (transport, at), delay, &mut candidates);
+                }
             }
             candidates.truncate(start + dial.addresses_max.get());
         }
@@ -896,16 +898,17 @@ mod records {
         /// The versions that the endpoint offers. A TCP protocol in the record gives
         /// [`Versions::TCP`], because TLS selects between HTTP/1.1 and HTTP/2.
         pub versions: Versions,
+        /// The Encrypted Client Hello configurations of the endpoint, for `ClientConfig::with_ech` of
+        /// the `tls` module, or `None`. When each endpoint of the records has some, connect only to
+        /// those endpoints, and to no other address of the origin (RFC 9848, section 5.1).
+        pub ech: Option<&'a [u8]>,
     }
 
     /// What the HTTPS records of a name say.
     #[derive(Clone, Copy, Debug)]
-    #[cfg_attr(
-        target_pointer_width = "64",
-        expect(
-            clippy::large_enum_variant,
-            reason = "one value goes to its host for each lookup, so a box would add an allocation and save nothing"
-        )
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "one value goes to its host for each lookup, so a box would add an allocation and save nothing"
     )]
     pub enum Records<'a> {
         /// A record in AliasMode: ask for the HTTPS records and the addresses of this name
@@ -913,7 +916,8 @@ mod records {
         Alias(Name<'a>),
         /// The endpoints of the records in ServiceMode that the client can use, the lowest
         /// priority first: at most [`ENDPOINTS_MAX`]. When each one fails, or with none, use the
-        /// addresses of the name itself, with [`Versions::TCP`].
+        /// addresses of the name itself, with [`Versions::TCP`], but not when each one has
+        /// [`ech`](Endpoint::ech).
         Endpoints([Option<Endpoint<'a>>; ENDPOINTS_MAX]),
     }
 
@@ -922,8 +926,9 @@ mod records {
     ///
     /// A record set with a record in AliasMode gives that alias, and its other records have no
     /// effect (RFC 9460, section 2.4.2). A record with a mandatory key that this client does
-    /// not have, for example `ech`, gives no endpoint (section 8). The address hints have no
-    /// effect: the addresses come from the lookup of the target.
+    /// not know, or a mandatory `ech` with no configuration that it can use, gives no endpoint
+    /// (section 8). The address hints have no effect: the addresses come from the lookup of the
+    /// target.
     pub fn records<'a>(services: impl Iterator<Item = Service<'a>>) -> Records<'a> {
         let mut endpoints: [Option<(u16, Endpoint<'a>)>; ENDPOINTS_MAX] = [None; ENDPOINTS_MAX];
         for service in services {
@@ -951,10 +956,19 @@ mod records {
     fn endpoint<'a>(service: &Service<'a>) -> Option<Endpoint<'a>> {
         // The default protocol of an HTTPS record is HTTP/1.1 (RFC 9460, section 9.1).
         let (mut versions, mut default, mut port) = (Versions(0), true, None);
+        let (mut ech, mut encrypts) = (None, false);
         for param in service.params() {
             match param {
                 Param::Mandatory(mut keys) => {
-                    let known = [Key::ALPN, Key::NO_DEFAULT_ALPN, Key::PORT, Key::IPV4HINT, Key::IPV6HINT];
+                    encrypts = keys.clone().any(|key| key == Key::ECH);
+                    let known = [
+                        Key::ALPN,
+                        Key::NO_DEFAULT_ALPN,
+                        Key::PORT,
+                        Key::IPV4HINT,
+                        Key::ECH,
+                        Key::IPV6HINT,
+                    ];
                     if !keys.all(|key| known.contains(&key)) {
                         return None;
                     }
@@ -970,6 +984,7 @@ mod records {
                 }
                 Param::NoDefaultAlpn => default = false,
                 Param::Port(number) => port = Some(number),
+                Param::Ech(list) => ech = Some(list),
                 _ => {}
             }
         }
@@ -980,7 +995,19 @@ mod records {
             target: service.target.labels().next().map(|_| service.target),
             port,
             versions,
+            ech,
         })
-        .filter(|endpoint| endpoint.versions != Versions(0))
+        .filter(|endpoint| endpoint.versions != Versions(0) && (!encrypts || ech.is_some_and(is_usable)))
+    }
+
+    /// Whether this client can use a configuration of `list`, an ECHConfigList.
+    fn is_usable(list: &[u8]) -> bool {
+        cfg_select! {
+            feature = "tls" => crate::tls::ech::is_usable(list),
+            _ => {
+                let _unused = list;
+                false
+            }
+        }
     }
 }
