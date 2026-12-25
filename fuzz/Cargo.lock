@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "rsnetwork"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "rscodec",
  "rscrypto",
@@ -132,7 +132,7 @@ dependencies = [
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#a5e4f4ad4efe2b50dc4aca1501d420bc77e985cd"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#521d463fec1685a34bd07e067414bffb8a3d99a8"
 
 [[package]]
 name = "rustls"

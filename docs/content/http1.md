@@ -3,7 +3,7 @@
 The `rsnetwork::h1` module runs HTTP/1.1 connections for servers and clients, also with HTTP/1.0
 peers. It does no I/O and starts nothing, so any runtime, or your own event loop, can drive it.
 
-rsnetwork is in development and has no release. The buffer, capacity, and time types come from
+rsnetwork is in development. The buffer, capacity, and time types come from
 the runtime family: `rsnetwork::buffer` is the same module as `rsasync::buffer`. The method,
 target, authority, field, and status types are the [checked values](values.md).
 

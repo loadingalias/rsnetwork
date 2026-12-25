@@ -5,7 +5,7 @@ other than HTTP, for example a database wire protocol. It uses the TLS path of H
 trust roots, key exchange, record layer, and backing rules. Its end tells a clean close apart from
 a cut connection, and a write that ends early reports the bytes that went.
 
-rsnetwork is in development and has no release. `Stream` does no I/O. A binding, or your own event
+rsnetwork is in development. `Stream` does no I/O. A binding, or your own event
 loop, moves the ciphertext of the socket: see [drive a connection from your own event loop](caller-driven.md).
 
 To reach a server through an HTTP or SOCKS5 proxy, [open a tunnel with `Proxy::stream`](proxies.md#connect-a-tls-stream).

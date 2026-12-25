@@ -9,7 +9,7 @@ A derivation is not authorization, and it is not freshness. It proves only that 
 the secrets of this connection. Give each proof a fresh context, such as an authentication
 instance that the verifier names, and check the authorization of the peer on its own.
 
-rsnetwork is in development and has no release. The tests check the exporter over TLS 1.3 with
+rsnetwork is in development. The tests check the exporter over TLS 1.3 with
 HTTP/1.1, HTTP/2, and TLS streams on each host, and with a QUIC connection on the caller-driven host.
 
 ## Prerequisites

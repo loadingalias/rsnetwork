@@ -101,7 +101,7 @@ fn submit<T: Send + 'static>(
     submitter: &Submitter,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Waiter<T>, Error> {
-    submitter.submit(job).map_err(|refused| match refused.reason {
+    submitter.submit(job).map_err(|refused| match refused.reason() {
         Reason::Full => FULL,
         Reason::Budget(_) => BUDGET,
         _ => ENDED,

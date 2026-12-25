@@ -12,7 +12,7 @@ The handler code is the same for each version. Over TLS, ALPN selects the versio
 
 The optional `http` feature accepts handlers that use Rust's ecosystem request and response types. [Mount an HTTP-typed handler](http-conversions.md)
 
-rsnetwork is in development and has no release. `Http` does no I/O. A binding, or your own event
+rsnetwork is in development. `Http` does no I/O. A binding, or your own event
 loop, moves the bytes of the socket: see [drive a connection from your own event loop](caller-driven.md).
 The engines under it are `h1::Server`, on the [HTTP/1.1 page](http1.md#serve-requests), and
 `h2::Connection`, on the [HTTP/2 page](http2.md): use them when you drive the queues yourself.

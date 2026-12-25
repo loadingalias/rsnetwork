@@ -4,7 +4,7 @@ The `rsnetwork::host` module is the caller-driven host: one connection that your
 drives from its own event loop, with no runtime. Your loop owns the socket, or any other byte
 source, and the clock. The connection spawns no task, starts no thread, and does not need `Send`.
 
-rsnetwork is in development and has no release. To move the bytes of a std TCP socket, use
+rsnetwork is in development. To move the bytes of a std TCP socket, use
 [`host::Tcp`](#bind-a-tcp-socket). To move the datagrams of a QUIC connection through a std UDP
 socket, see [move QUIC datagrams through a UDP socket](quic-datagrams.md). To run the engines on Tokio, see
 [run the engines on Tokio](tokio.md). To connect them to another runtime, see

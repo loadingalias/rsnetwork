@@ -1,15 +1,18 @@
 [package]
 name = "rsnetwork"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 description = "Sans-I/O HTTP/1.1, HTTP/2, HTTP/3, and QUIC for clients and servers, with optional runtime bindings."
 repository = "https://github.com/loadingalias/rsnetwork"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 # The crate is at the workspace root: the package holds only its sources, its license, and its
 # README. The vendored test data, the models, and the docs stay in the repository.
 include = ["/src", "/LICENSE", "/README.md"]
+
+# Each optional feature adds public modules, so docs.rs builds all of them.
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 # Shared views of received heads for the optional ecosystem types.
@@ -152,8 +155,6 @@ axum = { version = "0.8.9", default-features = false }
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.101"
-# No crates.io release yet. The user releases an alpha when a consumer needs one.
-publish = false
 
 [workspace.lints.cargo]
 unknown_lints = "deny"

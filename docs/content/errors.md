@@ -5,7 +5,7 @@ names the recovery, and a reason, which is fixed text of the code that refused. 
 holds peer text, a credential, or a body. Its `Display` output is `<kind>: <reason>`, and its
 `Debug` output shows the same two facts.
 
-rsnetwork is in development and has no release.
+rsnetwork is in development.
 
 ## Kinds
 

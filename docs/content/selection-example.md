@@ -7,7 +7,7 @@ failure, and the close of the client. It runs the same cases on the Tokio bindin
 workers of rsasync, and prints the same lines on each. It uses only the public API of
 `rsnetwork`, of the binding, and of its runtime.
 
-rsnetwork is in development and has no release. The tests run the example with Tokio and with
+rsnetwork is in development. The tests run the example with Tokio and with
 rsasync, on macOS aarch64 and on Linux x86_64 and aarch64.
 
 ## Prerequisites

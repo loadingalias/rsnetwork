@@ -9,7 +9,7 @@ A message is bytes. Your codec, for example Protocol Buffers, encodes and decode
 and writes Protocol Buffers from release 0.3.0. The call takes only the `identity` encoding. The
 client runs over HTTP/2 only. rsnetwork has no gRPC server, no gRPC over HTTP/3, and no gRPC-Web.
 
-rsnetwork is in development and has no release. The gRPC client has run evidence on macOS aarch64
+rsnetwork is in development. The gRPC client has run evidence on macOS aarch64
 and on Linux x86_64 with glibc and musl, on Tokio and on both modes of rsasync. Over TCP with prior
 knowledge and over TLS with ALPN `h2`, it ran against the HTTP/2 server of rsnetwork. No run against
 an independent gRPC server exists yet.

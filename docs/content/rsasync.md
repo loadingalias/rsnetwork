@@ -17,7 +17,7 @@ The raw QUIC API runs in both modes too, on the UDP sockets of rsasync: see
 [run QUIC on rsasync](quic.md#run-quic-on-rsasync). On Linux, `quic::Server` serves one QUIC
 address on each local worker: see [serve one address on several workers](quic.md#serve-one-address-on-several-workers).
 
-rsnetwork is in development and has no release. The `rsnetwork-rsasync` package supplies this
+rsnetwork is in development. The `rsnetwork-rsasync` package supplies this
 binding on Linux and macOS for x86_64 and aarch64.
 
 The tests, with the [HTTP/1.1 conformance suite](conformance.md), pass in both modes on Linux

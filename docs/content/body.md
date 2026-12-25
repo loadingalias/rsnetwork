@@ -4,7 +4,7 @@ The `rsnetwork::body` module is the body model that each protocol of the core sh
 outcome of a body, its trailers, a consumer that reads a body into regions of the caller, bounded
 collection, and the bodies that a sender gives.
 
-rsnetwork is in development and has no release. Today the [HTTP/1.1 engines](http1.md) give and
+rsnetwork is in development. Today the [HTTP/1.1 engines](http1.md) give and
 take bodies with this model. To decode or encode a gzip or `deflate` body,
 see [decode and encode coded bodies](content-coding.md).
 

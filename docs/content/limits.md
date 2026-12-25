@@ -4,7 +4,7 @@ The core bounds the memory of each connection with charges to a budget that you 
 of each drive call with turn limits. A slow or hostile peer cannot make an engine keep uncharged
 state or do unbounded work in one call.
 
-rsnetwork is in development and has no release. The budget is the `Budget` of
+rsnetwork is in development. The budget is the `Budget` of
 `rsnetwork::capacity`, the same type as in the rsasync runtime. Give clones of one budget to the
 runtime, to networking, and to your own code, so that one total contains each charge.
 

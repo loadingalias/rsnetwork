@@ -9,7 +9,7 @@ final size, the reset, and the read point of the channel.
 only sealed payloads on it. A channel is never selected for you, and rsnetwork never reports it as
 encrypted transport.
 
-rsnetwork is in development and has no release. The tests run the channel on the caller-driven host
+rsnetwork is in development. The tests run the channel on the caller-driven host
 in memory. rsnetwork has no path of a form yet: your code moves the bytes in order between `output`
 and `input`. The Tokio and rsasync bindings have no channel type. The wire format on this page is
 provisional.

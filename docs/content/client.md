@@ -10,7 +10,7 @@ server select HTTP/1.1 or HTTP/2: see [let the server select the version](#let-t
 `client::Http3` sends the same requests over QUIC.
 See the HTTP/3 examples for [rsasync](http3.md#send-http3-requests-on-rsasync) and [Tokio](http3.md#send-http3-requests-on-tokio).
 
-rsnetwork is in development and has no release. The clients do no I/O. A binding, or your own event
+rsnetwork is in development. The clients do no I/O. A binding, or your own event
 loop, moves the bytes of the socket: see [drive a connection from your own event loop](caller-driven.md).
 The engine under it, `h1::Client`, is on the [HTTP/1.1 page](http1.md#send-requests): use it when
 you drive the queues yourself.

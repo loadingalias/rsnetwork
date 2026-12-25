@@ -10,7 +10,7 @@ directly, and no dispatch layer is between the two.
 An async binding supplies the runtime effects. `rsnetwork::bind` supplies the awaited calls,
 such as `send`, `response`, and `collect`. See [write an async binding](#write-an-async-binding).
 
-rsnetwork is in development and has no release.
+rsnetwork is in development.
 It has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket (see
 [bind a TCP socket](caller-driven.md#bind-a-tcp-socket)), the package `rsnetwork-tokio` runs the
 connections on Tokio (see [run the engines on Tokio](tokio.md)), and the package
@@ -91,7 +91,7 @@ Wait only for the cause that `Until` names:
 | `Blocked::Input` | Bytes arrive, or the input ends |
 | `Blocked::Output` | The transport accepts output |
 | `Blocked::InputOrOutput` | The first of these two. Go on receiving: a peer can wait for that before it receives itself |
-| `Blocked::Capacity(n)` | `n` more bytes of capacity are free. A budget from `Budget::with_listener` calls your code after each release |
+| `Blocked::Capacity(n)` | `n` more bytes of capacity are free. `Budget::acquirer` makes a wait for them: when it gives its permit, drop the permit and drive the connection |
 | `Blocked::Streams` | HTTP/2 only: your code closes a stream that a reset ended |
 | `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself) on the server came: `Io::poll_verdict` is ready |
 

@@ -6,7 +6,7 @@ its own. A client sends one request at a time on its connection, and reads each 
 it comes. The example uses only the public API of `rsnetwork`, `rsnetwork-tokio`, and `tokio`.
 [Run the engines on Tokio](tokio.md) gives each call that it uses.
 
-rsnetwork is in development and has no release.
+rsnetwork is in development.
 
 ## Prerequisites
 

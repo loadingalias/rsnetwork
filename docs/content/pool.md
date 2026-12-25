@@ -3,7 +3,7 @@
 `rsnetwork::client::pool::Pool` decides which connection carries a request. It has no I/O. Your host
 makes and closes each connection, and the pool holds the connections as values of your type.
 
-rsnetwork is in development and has no release. The pool is a policy of the core, with its tests in
+rsnetwork is in development. The pool is a policy of the core, with its tests in
 `tests/client_pool.rs`. The automatic client of a binding holds one:
 see [the automatic client](selection.md#the-automatic-client). To select between the pooled
 connections of several versions and a new connection, see

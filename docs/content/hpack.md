@@ -5,7 +5,7 @@ The `rsnetwork::hpack` module is HPACK (RFC 7541), the header compression of HTT
 reads a header block and gives its field lines. Each is the one owner of its dynamic table: the
 table of recent field lines that a block can name with one small index.
 
-rsnetwork is in development and has no release. The [HTTP/2 engine](http2.md) owns one
+rsnetwork is in development. The [HTTP/2 engine](http2.md) owns one
 encoder and one decoder for each connection and calls them for you. Call them yourself when you
 need HPACK alone.
 

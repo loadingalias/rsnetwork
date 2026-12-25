@@ -4,7 +4,7 @@
 such as a tracing or a telemetry library. The consumer makes its own spans and metrics from them.
 rsnetwork has no dependency on a telemetry library, and it sends no telemetry.
 
-rsnetwork is in development and has no release. Enable the `hook` feature, which is off by
+rsnetwork is in development. Enable the `hook` feature, which is off by
 default, in `rsnetwork`, `rsnetwork-tokio`, or `rsnetwork-rsasync`. A build without the feature has
 no `rsnetwork::hook` module, and each point that gives an event is empty.
 

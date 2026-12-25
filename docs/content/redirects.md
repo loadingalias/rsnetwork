@@ -5,7 +5,7 @@ decides which redirect to follow, what the next request is, and when a failed re
 again. It has no I/O: your host, or a binding, sends each request with the HTTP/1.1, HTTP/2, or
 HTTP/3 client, under one `client::Operation`.
 
-rsnetwork is in development and has no release. The rules are a policy of the core, with their
+rsnetwork is in development. The rules are a policy of the core, with their
 tests in `tests/client_follow.rs`. The [automatic client](#on-the-automatic-client) applies them
 for you.
 

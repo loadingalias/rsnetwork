@@ -4,7 +4,7 @@ The `rsnetwork::drive` module is the interface that each protocol engine of the 
 host, such as a runtime binding or your own event loop, gives the engine its received bytes and
 takes its output bytes. The engine does no I/O and keeps no socket or timer.
 
-rsnetwork is in development and has no release. This module has the vocabulary and the queues of
+rsnetwork is in development. This module has the vocabulary and the queues of
 the interface. The protocol engines that use it come in later releases.
 
 ## The model

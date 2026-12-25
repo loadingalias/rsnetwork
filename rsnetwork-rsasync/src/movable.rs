@@ -217,7 +217,7 @@ where
 {
     spawn_movable(server::handle(handler, token))
         .map(|task| task.cancel_handle())
-        .map_err(SpawnRefused::into_future)
+        .map_err(SpawnRefused::into_inner)
 }
 
 /// What the accept task waits for.

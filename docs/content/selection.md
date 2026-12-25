@@ -5,7 +5,7 @@ on the connection that is expected to serve it soonest, among the candidates tha
 allows. No protocol order is fixed. The selector has no I/O: your host makes the lookups and the
 connections, and the selector tells it which candidates to start, and when.
 
-rsnetwork is in development and has no release. The selector is a policy of the core, with its
+rsnetwork is in development. The selector is a policy of the core, with its
 tests in `tests/client_select.rs`. The automatic client of a binding does each step below for you:
 see [the automatic client](#the-automatic-client). To use one version only, see
 [choose a dedicated client](#choose-a-dedicated-client).

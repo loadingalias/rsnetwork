@@ -8,7 +8,7 @@ It encrypts the output of the engine straight into the ciphertext output. All cr
 from rscrypto: the handshake through the `rscrypto-rustls` provider, and each record directly. Only
 [host trust](host-trust.md) verifies a certificate chain outside rscrypto.
 
-rsnetwork is in development and has no release. TLS uses rustls `0.24.0-dev.3`, a development
+rsnetwork is in development. TLS uses rustls `0.24.0-dev.3`, a development
 release of rustls, until rustls 0.24.0 is released.
 
 ## Prerequisites

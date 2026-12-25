@@ -8,7 +8,7 @@ gives it sockets and time, so one call looks up a name: see
 [look up a name on Tokio or rsasync](#look-up-a-name-on-tokio-or-rsasync). On another host, your
 host opens its sockets, moves its datagrams, and gives it the time.
 
-rsnetwork is in development and has no release. The resolver does no DNSSEC validation: trust the
+rsnetwork is in development. The resolver does no DNSSEC validation: trust the
 servers that you configure, and the path to them.
 
 To get addresses only, from the resolver of the operating system, see

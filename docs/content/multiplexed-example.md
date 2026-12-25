@@ -8,7 +8,7 @@ server with one handler serves both versions. One thread runs the server, the cl
 stream, and each deadline: a current-thread runtime. The example uses only the public API of `rsnetwork`,
 `rsnetwork-tokio`, and `tokio`. [Run the engines on Tokio](tokio.md) gives each call that it uses.
 
-rsnetwork is in development and has no release.
+rsnetwork is in development.
 
 ## Prerequisites
 

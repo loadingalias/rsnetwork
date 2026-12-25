@@ -7,7 +7,7 @@ socket and no runtime. The test gives each call its time, so a run takes no wall
 wait. The cells on a pair also run through the UDP sockets of the caller-driven host and of the
 Tokio binding: see [use the suite in a binding](#use-the-suite-in-a-binding).
 
-rsnetwork is in development and has no release.
+rsnetwork is in development.
 
 ## Run the suite
 
