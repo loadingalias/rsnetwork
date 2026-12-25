@@ -4,14 +4,13 @@
 TLS, deadline, flow control, and outcomes as each other request on the connection. It sends
 messages, reads the reply messages as they arrive, and ends with one final status or one error.
 
-A message is bytes. Your codec, for example Protocol Buffers, encodes and decodes them. The
-`protobuf` feature of [rscodec](https://docs.rs/rscodec), the codec library of the family, reads
-and writes Protocol Buffers from release 0.3.0. The call takes only the `identity` encoding. The
-client runs over HTTP/2 only. rsnetwork has no gRPC server, no gRPC over HTTP/3, and no gRPC-Web.
+A message is bytes. Your codec, for example Protocol Buffers, encodes and decodes them. The call
+takes only the `identity` encoding. The client runs over HTTP/2 only. rsnetwork has no gRPC server,
+no gRPC over HTTP/3, and no gRPC-Web.
 
 rsnetwork is in development. The client runs on Tokio and on both modes of rsasync, on the
-[supported platforms](platforms.md). Over TCP with prior knowledge and over TLS with ALPN `h2`, it ran
-against the HTTP/2 server of rsnetwork. No run against an independent gRPC server exists yet.
+[supported platforms](platforms.md). [Two independent servers](#the-runs-against-independent-servers)
+answered it.
 
 ## Prerequisites
 
@@ -19,19 +18,20 @@ against the HTTP/2 server of rsnetwork. No run against an independent gRPC serve
   `grpc` feature of `rsnetwork`.
 - An HTTP/2 client of the binding: see [Tokio](tokio.md) or [rsasync](rsasync.md). Over TLS, the
   server must select ALPN `h2`. Over TCP, make the client of the core with `client::Http2::plain`.
-- A codec for the messages of the service.
+- A codec for the messages of the service. The example uses the `protobuf` feature of
+  [rscodec](https://docs.rs/rscodec), the codec library of the family, from release 0.3.0.
 
-## Make a unary call and read replies in parts
+## Make a unary call, and read a blob in parts
 
-`unary` sends one message and collects one reply message. `stream` gives each part of each reply
-message to `part` as it arrives, for example for a ByteStream `Read`. The documentation of
-`rsnetwork_tokio::client::GrpcCall` runs both functions as a test, against a loopback server that
-sends each request message back. On rsasync, the client is `rsnetwork_rsasync::client::Http2<S>`,
-with the same calls.
+`unary` sends one message and collects one reply message. `read` makes a ByteStream `Read`, and gives
+each part of the blob to `take` as it arrives. It holds no message, so a large blob needs no buffer.
+The documentation of `rsnetwork_tokio::client::GrpcCall` runs both functions as a test, against a
+loopback server. On rsasync, the client is `rsnetwork_rsasync::client::Http2<S>`, with the same calls.
 
 ```rust
 use core::time::Duration;
 
+use rscodec::protobuf::{self, Session};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::grpc::{self, Code, Piece, Reply, Status};
 use rsnetwork::value::{Authority, Target};
@@ -67,25 +67,37 @@ async fn unary(client: &Http2, method: &[u8], request: Vec<u8>) -> Result<Vec<u8
     }
 }
 
-// Gives each part of each reply message of `method` to `part`, as it arrives.
-async fn stream(
-    client: &Http2,
-    method: &[u8],
-    request: Vec<u8>,
-    mut part: impl FnMut(&[u8], u32),
-) -> Result<(), Failure> {
+// Reads the resource `name` of a ByteStream service, and gives each part of it to `take`, as it arrives.
+async fn read(client: &Http2, name: &str, mut take: impl FnMut(&[u8])) -> Result<(), Failure> {
     let call = grpc::Request {
         authority: Authority::new(b"cache.example")?,
-        method: Target::new(method)?,
+        method: Target::new(b"/google.bytestream.ByteStream/Read")?,
         metadata: &[],
         message_bytes: 4 << 20,
     };
     let mut call = client.call(&call, Clock.deadline(Duration::from_secs(60))).await?;
+    // `ReadRequest { string resource_name = 1; }`
+    let mut request = vec![0; 1024];
+    let length = protobuf::write(&mut request, |out| out.string(1, name))?;
+    request.truncate(length);
     call.send_last(&Lease::from(request)).await?;
+    // Each reply is a `ReadResponse { bytes data = 10; }`. The session reads it piece by piece.
+    let mut session = None;
     loop {
         match call.next().await? {
-            // A view of a received region, with no copy. `rest` bytes of the message follow.
-            Piece::Message { bytes, rest } => part(bytes.bytes(), rest),
+            Piece::Message { bytes, rest } => {
+                // A view of a received region, with no copy. `rest` bytes of the message follow.
+                let mut piece = bytes.bytes();
+                let message = session.get_or_insert_with(|| Session::new(piece.len() + rest as usize));
+                while let Some(part) = message.next(&mut piece)? {
+                    if part.number() == 10 {
+                        take(part.bytes()?);
+                    }
+                }
+                if rest == 0 {
+                    session = None;
+                }
+            }
             Piece::End(status) if status.code() == Code::OK => return Ok(()),
             Piece::End(status) => return Err(failed(&status)),
         }
@@ -125,6 +137,10 @@ Each message goes out with its 5-byte prefix in one DATA frame, with no copy of 
 stream window smaller than the prefix splits the frame, and keeps each byte. A call holds one
 message at a time for the output, so `send` waits while the message before waits. A message has at
 most 4,294,967,295 bytes.
+
+A server can answer before your last message. For example, a cache stops an upload of a blob that it
+has. Then `send` or `finish` gives an error of `Kind::Partial`. Send no more messages, and read: the
+call still gives the replies and the status.
 
 ## Read the replies
 
@@ -176,3 +192,19 @@ now)` starts it on a `client::Http2`, and each later call takes the client and `
 gives `None` waits: drive the connection as its `wait` says, and call again. After a `collect` that
 gave `None`, collect again into the same region, because it holds the first bytes of the message.
 `Call::cancel(client)` leaves the call. [Drive a connection from your own event loop](caller-driven.md)
+
+## The runs against independent servers
+
+On 2026-12-25, the client ran against the two servers that `tests/grpc/run.sh` starts. It ran on Linux
+x86_64 and on macOS arm64, on Tokio and on both modes of rsasync, over TCP and over TLS:
+
+- **The interop service of gRPC 1.86.1**, on its C core. These cases of the
+  [interop suite](https://github.com/grpc/grpc/blob/v1.86.1/doc/interop-test-descriptions.md) passed:
+  `empty_unary`, `large_unary`, `client_streaming`, `server_streaming`, `ping_pong`,
+  `cancel_after_begin`, `cancel_after_first_response`, `timeout_on_sleeping_server`,
+  `status_code_and_message`, `special_status_message`, `unimplemented_method`, and `custom_metadata`.
+- **bazel-remote 2.6.1**, a cache for the Bazel Remote Execution API, on gRPC-Go. The capabilities, the
+  action cache, the batch calls of the content store, and the ByteStream calls passed. While the
+  caller of a `Read` took no byte, the server sent one stream window and stopped.
+
+The script needs Ubuntu 26.04 on x86_64. It downloads the servers, and checks the SHA-256 of each file.

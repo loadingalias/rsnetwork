@@ -663,6 +663,8 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "axum",
  "rsasync",
+ "rscodec",
+ "rscrypto",
  "rsnetwork",
 ]
 
@@ -672,6 +674,8 @@ version = "0.1.0-alpha.2"
 dependencies = [
  "axum",
  "futures-io",
+ "rscodec",
+ "rscrypto",
  "rsnetwork",
  "socket2",
  "tokio",

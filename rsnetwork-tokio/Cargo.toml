@@ -43,6 +43,9 @@ tower = ["http", "rsnetwork/tower"]
 [dev-dependencies]
 # `ws` gives the extractors whose refusal behind this server the tests check.
 axum = { workspace = true, features = ["ws"] }
+# The messages and the digests of the runs against independent gRPC servers (`tests/grpc/run.sh`).
+rscodec = { workspace = true, features = ["protobuf"] }
+rscrypto = { workspace = true, features = ["sha2"] }
 # The tests run each case on a current-thread and on a multi-thread runtime.
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
 

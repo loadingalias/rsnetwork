@@ -342,7 +342,8 @@ impl Call {
 
     /// Queues `message` as the next message, with its prefix, in one chunk and with no copy.
     /// Refuses as [`Http2::write`] does, and with [`Kind::Misuse`] for a message longer than
-    /// `u32::MAX` bytes.
+    /// `u32::MAX` bytes. A server can answer before the last message: then it refuses with
+    /// [`Kind::Partial`], and [`next`](Self::next) still gives the replies and the status.
     pub fn send(&mut self, client: &mut Http2, message: &Lease, now: Instant) -> Result<(), Error> {
         self.write(client, message, false, now)
     }

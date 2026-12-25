@@ -65,12 +65,13 @@ pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::
 /// A call that drops leaves its stream: when the stream did not end, it resets with `CANCEL`, and
 /// the connection goes on.
 ///
-/// A unary call, and a call whose reply messages come in parts. The example runs them against a
-/// loopback server that sends each request message back:
+/// A unary call, and a ByteStream read whose blob comes in parts. The example runs them against a
+/// loopback server that answers each call with one message:
 ///
 /// ```
 /// use core::time::Duration;
 ///
+/// use rscodec::protobuf::{self, Session};
 /// use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 /// use rsnetwork::grpc::{self, Code, Piece, Reply, Status};
 /// use rsnetwork::value::{Authority, Target};
@@ -106,25 +107,37 @@ pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::
 ///     }
 /// }
 ///
-/// // Gives each part of each reply message of `method` to `part`, as it arrives.
-/// async fn stream(
-///     client: &Http2,
-///     method: &[u8],
-///     request: Vec<u8>,
-///     mut part: impl FnMut(&[u8], u32),
-/// ) -> Result<(), Failure> {
+/// // Reads the resource `name` of a ByteStream service, and gives each part of it to `take`, as it arrives.
+/// async fn read(client: &Http2, name: &str, mut take: impl FnMut(&[u8])) -> Result<(), Failure> {
 ///     let call = grpc::Request {
 ///         authority: Authority::new(b"cache.example")?,
-///         method: Target::new(method)?,
+///         method: Target::new(b"/google.bytestream.ByteStream/Read")?,
 ///         metadata: &[],
 ///         message_bytes: 4 << 20,
 ///     };
 ///     let mut call = client.call(&call, Clock.deadline(Duration::from_secs(60))).await?;
+///     // `ReadRequest { string resource_name = 1; }`
+///     let mut request = vec![0; 1024];
+///     let length = protobuf::write(&mut request, |out| out.string(1, name))?;
+///     request.truncate(length);
 ///     call.send_last(&Lease::from(request)).await?;
+///     // Each reply is a `ReadResponse { bytes data = 10; }`. The session reads it piece by piece.
+///     let mut session = None;
 ///     loop {
 ///         match call.next().await? {
-///             // A view of a received region, with no copy. `rest` bytes of the message follow.
-///             Piece::Message { bytes, rest } => part(bytes.bytes(), rest),
+///             Piece::Message { bytes, rest } => {
+///                 // A view of a received region, with no copy. `rest` bytes of the message follow.
+///                 let mut piece = bytes.bytes();
+///                 let message = session.get_or_insert_with(|| Session::new(piece.len() + rest as usize));
+///                 while let Some(part) = message.next(&mut piece)? {
+///                     if part.number() == 10 {
+///                         take(part.bytes()?);
+///                     }
+///                 }
+///                 if rest == 0 {
+///                     session = None;
+///                 }
+///             }
 ///             Piece::End(status) if status.code() == Code::OK => return Ok(()),
 ///             Piece::End(status) => return Err(failed(&status)),
 ///         }
@@ -132,7 +145,7 @@ pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::
 /// }
 /// # use core::alloc::Layout;
 /// # use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-/// # use rsnetwork::body::{Outcome, Part};
+/// # use rsnetwork::body::Part;
 /// # use rsnetwork::capacity::Budget;
 /// # use rsnetwork::client;
 /// # use rsnetwork::server::{self, Response};
@@ -149,26 +162,21 @@ pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::
 /// # let limits = server::Limits { cleartext: server::Cleartext::Http2, ..server::Limits::DEFAULT };
 /// # let make = { let budget = budget.clone(); move || server::Http::plain(limits, Clock.domain(), &budget) };
 /// # let connections = NonZeroUsize::new(16).expect("not zero");
-/// # // The server sends each request byte back, so each message comes back with its prefix.
+/// # // The server answers each call with the message `ReadResponse { data: "blob" }`.
 /// # let server = Server::serve(listener, connections, pools.clone(), make, |mut exchange| async move {
 /// #     let typed = [Field::new(b"content-type", b"application/grpc").expect("valid")];
 /// #     let status = value::Status::new(200).expect("valid");
 /// #     exchange.respond_streaming(&Response { status, fields: &typed, length: None }).await?;
-/// #     loop {
-/// #         match exchange.next().await? {
-/// #             Part::Data(data) => exchange.write(&data).await?,
-/// #             Part::End(Outcome::Complete(_)) => break,
-/// #             Part::End(_) => return Ok(()),
-/// #         }
-/// #     }
+/// #     while let Part::Data(_) = exchange.next().await? {}
+/// #     exchange.write(&Lease::from(&b"\0\0\0\0\x06\x52\x04blob"[..])).await?;
 /// #     exchange.finish_with_trailers(&[Field::new(b"grpc-status", b"0").expect("valid")]).await
 /// # });
 /// # let core = client::Http2::plain(client::Limits::DEFAULT, Clock.domain(), &budget)?;
 /// # let client = Http2::new(core, tokio::net::TcpStream::connect(address).await?, pools)?;
-/// # assert_eq!(unary(&client, b"/pkg.Echo/Echo", b"ping".to_vec()).await?, b"ping");
-/// # let mut parts = Vec::new();
-/// # stream(&client, b"/pkg.Echo/Echo", b"pong".to_vec(), |bytes, _| parts.extend_from_slice(bytes)).await?;
-/// # assert_eq!(parts, b"pong");
+/// # assert_eq!(unary(&client, b"/pkg.Blobs/Get", b"name".to_vec()).await?, b"\x52\x04blob");
+/// # let mut blob = Vec::new();
+/// # read(&client, "blobs/1/4", |part| blob.extend_from_slice(part)).await?;
+/// # assert_eq!(blob, b"blob");
 /// # client.close().await?;
 /// # let report = server.close(Clock.deadline(Duration::from_secs(5))).await;
 /// # assert_eq!((report.accepted, report.failed, report.aborted), (1, 0, 0));

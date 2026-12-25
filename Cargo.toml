@@ -29,9 +29,9 @@ rscrypto-rustls = { version = "0.3.0", default-features = false, features = ["sh
 # The hash of the indexes of the HPACK and QPACK encoders (N221), in every build. With `tls`, also
 # the seeded generator of a replayable run (`tls::Entropy::Seeded`), and the ciphers of the record
 # layer of the core: the three suites of the provider.
-rscrypto = { version = "0.15.0", default-features = false, features = ["rapidhash"] }
+rscrypto = { workspace = true, features = ["rapidhash"] }
 # Basic proxy authentication uses secret Base64. The std feature enables detection of DIT on Arm.
-rscodec = { version = "=0.3.0", default-features = false, features = ["base64", "std"] }
+rscodec = { workspace = true, features = ["base64", "std"] }
 # The rustls that the provider builds against. Move it to 0.24.0 when the provider does.
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["webpki"], optional = true }
 
@@ -147,6 +147,9 @@ members = [".", "rsnetwork-rsasync", "rsnetwork-tokio", "xtask"]
 [workspace.dependencies]
 # The independent router in the adapter tests. Its server and runtime features are off.
 axum = { version = "0.8.9", default-features = false }
+# The codecs and the cryptography of the family. Each package selects its leaf features.
+rscodec = { version = "=0.3.0", default-features = false }
+rscrypto = { version = "0.15.0", default-features = false }
 
 # `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
 # refuses an older toolchain with one message. A crate that turns on an unstable feature also needs

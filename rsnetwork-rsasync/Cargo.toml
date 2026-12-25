@@ -35,6 +35,9 @@ tower = ["http", "rsnetwork/tower"]
 [dev-dependencies]
 # The router of the axum example. Its server and runtime features are off.
 axum.workspace = true
+# The messages and the digests of the runs against independent gRPC servers (`tests/grpc/run.sh`).
+rscodec = { workspace = true, features = ["protobuf"] }
+rscrypto = { workspace = true, features = ["sha2"] }
 
 # The endpoint of the HTTP/1.1 interop runs with independent peers (`tests/h1/run.sh` of the
 # repository), in each mode.
