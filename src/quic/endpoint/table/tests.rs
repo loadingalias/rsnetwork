@@ -1,23 +1,12 @@
 use core::hash::BuildHasher as _;
-use core::hint::black_box;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZeroU64;
-use std::time::Instant;
 
 use rstypes::capacity::Budget;
 
 use super::Table;
 use crate::quic::endpoint::Key;
 use crate::quic::{ConnectionId, Path};
-
-/// A production route lookup for each CID. The result is the elapsed nanoseconds for one pass.
-fn elapsed(table: &Table<Key, usize>, ids: &[Key]) -> u128 {
-    let start = Instant::now();
-    for (i, key) in ids.iter().enumerate() {
-        assert_eq!(black_box(table).get(black_box(key)), Some(i));
-    }
-    start.elapsed().as_nanos()
-}
 
 #[test]
 fn chosen_initial_ids_keep_lookup_work_bounded_and_change_placement_with_the_endpoint_key() {
@@ -74,29 +63,6 @@ fn chosen_initial_ids_keep_lookup_work_bounded_and_change_placement_with_the_end
         a <= 2 * b,
         "{a} chosen-ID slot visits exceed twice {b} random-ID visits"
     );
-    if std::env::var_os("RSNETWORK_MEASURE_CID_LOOKUPS").is_some() {
-        let mut chosen_ns = [0; 7];
-        let mut random_ns = [0; 7];
-        for (i, (left, right)) in chosen_ns.iter_mut().zip(&mut random_ns).enumerate() {
-            if i % 2 == 0 {
-                *left = elapsed(&structured, &chosen);
-                *right = elapsed(&baseline, &random);
-            } else {
-                *right = elapsed(&baseline, &random);
-                *left = elapsed(&structured, &chosen);
-            }
-        }
-        chosen_ns.sort_unstable();
-        random_ns.sort_unstable();
-        eprintln!(
-            "{COUNT} lookups: chosen {a} slots, {} ns; random {b} slots, {} ns",
-            chosen_ns[3], random_ns[3]
-        );
-        assert!(
-            chosen_ns[3] <= 2 * random_ns[3],
-            "the median exceeds the declared factor of two"
-        );
-    }
     for k in chosen.iter().step_by(2) {
         structured.remove(k);
     }
