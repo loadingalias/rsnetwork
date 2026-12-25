@@ -34,6 +34,7 @@ use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream};
 use rsnetwork_tokio::udp::Udp;
 use rsnetwork_tokio::{Clock, Pools};
 use support::{CA, PATIENCE, budget, on_each_runtime};
+use tokio::net::TcpStream;
 
 /// The Tokio binding, for the cases that each binding shares.
 struct Tokio;
@@ -58,6 +59,11 @@ impl quic_api::Binding for Tokio {
     }
     async fn close(endpoint: &Endpoint) -> Result<(), Error> {
         endpoint.close(0).await
+    }
+    async fn tcp() -> [TcpStream; 2] {
+        let (listener, address) = support::listener().await;
+        let connected = TcpStream::connect(address).await.unwrap();
+        [connected, listener.accept().await.unwrap().0]
     }
     async fn sleep(duration: Duration) {
         tokio::time::sleep(duration).await;

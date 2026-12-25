@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use rstypes::buffer::{Backing, Buffer as _, Lease};
 use rstypes::capacity::{Budget, Credit, Permit};
-use rstypes::time::{Deadline, Instant};
+use rstypes::time::{ClockDomain, Deadline, Instant};
 use rustls::error::AlertDescription;
 use rustls::pki_types::ServerName;
 use rustls::quic::{
@@ -2231,6 +2231,36 @@ impl Connection {
     /// The identity of this connection as the parent of its attached channels.
     pub(super) const fn channel_key(&self) -> Option<u64> {
         self.channels.identity()
+    }
+
+    /// The connection ID of the peer that the packets of this end carry now.
+    pub(super) const fn remote_cid(&self) -> ConnectionId {
+        self.paths.active.remote_cid
+    }
+
+    /// The clock of the host.
+    pub(super) const fn clock(&self) -> ClockDomain {
+        self.last_activity.domain()
+    }
+
+    /// Derives `proof` from the regular exporter, with a label that no application can use.
+    pub(super) fn attest(&self, label: &[u8], context: &[u8], proof: &mut [u8]) -> Result<(), Error> {
+        let exporter = self.exporter.as_ref().ok_or(NOT_COMPLETE)?;
+        tls::export::derive(exporter, label, context, proof);
+        Ok(())
+    }
+
+    /// Whether the TCP stream of channel `id` of the peer can still attach
+    /// ([`attach`](crate::host::Connection::attach)). An application that waits for the stream of a
+    /// channel asks this first, and then waits for the stream or for [`Event::ChannelEnded`]: the
+    /// peer can end the channel before its stream comes.
+    ///
+    /// Refuses with [`Kind::Partial`] when the channel ended or has its stream, and for a channel of
+    /// this end. Refuses with [`Kind::Unsupported`] when the connection negotiated no attached
+    /// channels, and with [`Kind::Cancelled`] after [`retire`](Self::retire).
+    pub fn expects_channel(&self, id: super::attached::ChannelId) -> Result<(), Error> {
+        self.live()?;
+        self.channels.waiting(id).map(drop)
     }
 
     /// Retires the connection as a parent of [attached channels](super::attached): each channel

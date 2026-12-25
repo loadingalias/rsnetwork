@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Kind, Progress, TurnLimits};
-use rsnetwork::quic::attached::{Channel, ChannelId, Form, Outcome, PayloadsSealed, Update};
+use rsnetwork::drive::{Blocked, Kind, Progress, Received, TurnLimits};
+use rsnetwork::host::Io as _;
+use rsnetwork::quic::attached::{Channel, Outcome, Part, PayloadsSealed};
 use rsnetwork::quic::frame::{Direction, Frame};
 use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Keys, Kind as PacketKind, Outgoing, Side};
@@ -31,7 +32,7 @@ use rsnetwork::quic::{
     CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, Endpoint, EndpointKeys, EndpointLimits, ErrorCode, Event,
     Handle, Limits, Path, REDEEMED_BYTES_DEFAULT, Route,
 };
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Entropy, Group, Handshake, Identity, PrivateKeyDer, Resumption,
     ServerConfig, ServerOptions, Trust,
@@ -708,44 +709,74 @@ fn a_channel_frame_that_breaks_a_rule_closes_the_connection_with_its_code() {
     );
 }
 
-/// [NET Resource and Progress Bounds]: the frames of a peer make state for no more channels than
-/// this end offered. A packet past the offer is not received, so it leaves no state, and the
-/// channel gets its place when another one ends. A read point above the bytes that this end sent
-/// comes from a faulty peer, and ends the channel with the integrity outcome.
+/// [NET Resource and Progress Bounds]: the frames of a peer make state for at most two times the
+/// channels that this end offered: the open ones, and the ones whose last acknowledgement did not
+/// come. A packet past that is not received, so it leaves no state, and the channel gets its place
+/// when another one ends. The peer attaches a TCP stream with the layout of the guide, which this
+/// test writes with its own exporter. A read point above the bytes that this end sent comes from a
+/// faulty peer, and ends the channel with the integrity outcome.
 #[test]
-fn the_frames_of_a_peer_make_state_for_no_more_channels_than_this_end_offered() {
+fn the_frames_of_a_peer_make_state_for_at_most_two_times_the_offer() {
     let (mut server, mut rogue) = channels(1);
     let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
-    let accept = |server: &mut Connection, id: u64| {
-        let (id, queue) = (ChannelId::new(id).unwrap(), NonZeroUsize::new(4).unwrap());
-        Channel::accept(server, id, PayloadsSealed, Form::Tcp, queue, &budget)
+    let exporter = rogue.done.as_mut().unwrap().exporter().unwrap();
+    let cid = rogue.remote_cid;
+    let attach = |server: &mut Connection, id: u64| {
+        // The connection ID after its length, with zeros up to 20 bytes, and the channel.
+        let mut bytes = vec![u8::try_from(cid.as_bytes().len()).unwrap()];
+        bytes.extend_from_slice(cid.as_bytes());
+        bytes.resize(21, 0);
+        bytes.extend_from_slice(&id.to_be_bytes());
+        let label = b"EXPERIMENTAL-rsnetwork-attached-tcp";
+        let proof = exporter.derive(label, Some(&bytes), [0; 32]).unwrap();
+        bytes.extend_from_slice(&proof);
+        let mut stream = Channel::accept(Deadline::at(now()), &budget).unwrap();
+        let received = Received {
+            region: Lease::from(bytes),
+            endpoint: rsnetwork::drive::Endpoint {
+                peer: path(4301).peer,
+                local: path(4301).local,
+                ecn: rsnetwork::drive::Ecn::NotEct,
+                segment: None,
+            },
+            capacity: 0,
+        };
+        stream.receive(received).unwrap();
+        stream.advance(now()).unwrap();
+        let queue = NonZeroUsize::new(4).unwrap();
+        stream.attach(server, PayloadsSealed, queue, &budget).map(|_| stream)
     };
-    assert!(attack(&mut server, &mut rogue, &[final_size(0, 5)]).is_empty());
-    assert!(attack(&mut server, &mut rogue, &[final_size(2, 9)]).is_empty());
-    assert_matches!(accept(&mut server, 2), Err(error) if error.kind() == Kind::Overload);
-    // The first channel ends, and gives its place back.
+    for (channel, size) in [(0, 5), (2, 9), (4, 7)] {
+        assert!(attack(&mut server, &mut rogue, &[final_size(channel, size)]).is_empty());
+    }
+    // The first channel ends, and gives its place back when the peer acknowledges the answer.
     let reset = Frame::ChannelReset {
         channel: 0,
         outcome: Outcome::Reset(1),
     };
-    assert!(attack(&mut server, &mut rogue, &[reset]).is_empty());
-    let mut second = accept(&mut server, 2).unwrap();
-    // The packet that was not received told nothing: its frame comes again.
-    let events = attack(&mut server, &mut rogue, &[final_size(2, 9)]);
     assert_matches!(
-        &events[..],
-        [Event::Channel {
-            update: Update::FinalSize(9),
+        attack(&mut server, &mut rogue, &[reset])[..],
+        [Event::ChannelEnded {
+            outcome: Outcome::Reset(1),
             ..
         }]
     );
-    let read_point = Frame::ChannelReadPoint { channel: 2, offset: 5 };
-    let events = attack(&mut server, &mut rogue, &[read_point]);
-    let [Event::Channel { update, .. }] = &events[..] else {
-        panic!("{events:?}")
-    };
-    second.update(*update);
-    assert_eq!(second.delivery(), Some(Outcome::Integrity));
+    assert_matches!(attach(&mut server, 4), Err(error) if error.kind() == Kind::Overload);
+    for datagram in sent(&mut server) {
+        rogue.receive(&datagram);
+    }
+    let last = u8::try_from(rogue.expected[DATA] - 1).unwrap();
+    let ack = [0x02, last, 0, 0, 0];
+    let ack = Frame::parse(&ack).unwrap().0;
+    assert!(attack(&mut server, &mut rogue, &[ack]).is_empty());
+    let mut stream = attach(&mut server, 4).unwrap();
+    // The packet that was not received told nothing, so the final size can be another one.
+    assert!(attack(&mut server, &mut rogue, &[final_size(4, 0)]).is_empty());
+    let read_point = Frame::ChannelReadPoint { channel: 4, offset: 5 };
+    assert!(attack(&mut server, &mut rogue, &[read_point]).is_empty());
+    stream.advance(now()).unwrap();
+    assert_matches!(stream.read(), Some(Part::End(Outcome::Integrity)));
+    assert_eq!(stream.delivery(), Some(Outcome::Integrity));
 }
 
 /// The bytes of each [`Event::Stream`] in `events`, in order.

@@ -812,7 +812,7 @@ impl Connection {
             | quic::Event::SideProbe(_)
             | quic::Event::Unreliable(_)
             | quic::Event::SpareId
-            | quic::Event::Channel { .. } => None,
+            | quic::Event::ChannelEnded { .. } => None,
         };
         Ok(event.map_or(Step::Again, Step::Event))
     }

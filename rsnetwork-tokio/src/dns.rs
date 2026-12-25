@@ -6,11 +6,8 @@ use core::net::SocketAddr;
 use std::io;
 
 use rsnetwork::bind::dns;
-use rsnetwork::dns::Exchange;
-use rsnetwork::host::Connection;
 use tokio::net::TcpStream;
 
-use crate::Socket;
 use crate::udp::Udp;
 
 /// The stub resolver on Tokio, which the tasks of the runtime share with its cache. Clones share
@@ -19,8 +16,6 @@ use crate::udp::Udp;
 pub type Resolver = dns::Resolver<Udp>;
 
 impl dns::Socket for Udp {
-    type Tcp = Socket<Connection<Exchange>>;
-
     async fn bind(local: SocketAddr) -> io::Result<Self> {
         Self::new(std::net::UdpSocket::bind(local)?)
     }

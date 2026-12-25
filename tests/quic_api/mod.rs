@@ -31,6 +31,8 @@ use rsnetwork::tls::{
 
 use crate::support::{At, CA, SERVER, budget};
 
+pub(crate) mod attached;
+
 /// The application protocol of the cases.
 pub(crate) const ALPN: &[u8] = b"echo";
 
@@ -44,8 +46,8 @@ pub(crate) type Chain = (&'static [u8], (&'static [u8], &'static [u8]), &'static
 /// The ECDSA P-256 chain of the TLS fixtures.
 pub(crate) const CLASSICAL: Chain = (CA, SERVER, &[]);
 
-/// What a case needs of a binding: its endpoints on loopback, their close, and its time.
-pub(crate) trait Binding {
+/// What a case needs of a binding: its endpoints and TCP streams on loopback, and its time.
+pub(crate) trait Binding: Sized {
     type Socket: Socket;
     /// An endpoint of the binding, with the calls of the endpoint of the core.
     type Endpoint: Deref<Target = Endpoint<Self::Socket>>;
@@ -60,6 +62,8 @@ pub(crate) trait Binding {
     fn rebind(client: &Self::Endpoint, socket: Self::Bound) -> Result<SocketAddr, Error>;
     /// Closes `endpoint` with the code 0, and joins its driver.
     async fn close(endpoint: &Self::Endpoint) -> Result<(), Error>;
+    /// A TCP connection over loopback: the end that connected, and the end that accepted.
+    async fn tcp() -> [attached::Tcp<Self>; 2];
     async fn sleep(duration: Duration);
     /// The output of `future`, which must come before the patience of the support.
     async fn within<F: Future>(future: F) -> F::Output;
@@ -676,6 +680,22 @@ macro_rules! cases {
         #[test]
         fn a_marked_stream_of_a_resumed_client_carries_early_data_and_no_other_stream_does() {
             $run(quic_api::a_marked_stream_of_a_resumed_client_carries_early_data_and_no_other_stream_does::<$binding>);
+        }
+        #[test]
+        fn a_channel_completes_when_the_peer_read_each_byte_and_then_carries_the_reply() {
+            $run(quic_api::attached::a_channel_completes_when_the_peer_read_each_byte_and_then_carries_the_reply::<$binding>);
+        }
+        #[test]
+        fn an_accept_waits_for_the_tcp_stream_of_its_channel_and_learns_an_early_end() {
+            $run(quic_api::attached::an_accept_waits_for_the_tcp_stream_of_its_channel_and_learns_an_early_end::<$binding>);
+        }
+        #[test]
+        fn an_early_end_reaches_the_peer_that_waits_with_its_cause() {
+            $run(quic_api::attached::an_early_end_reaches_the_peer_that_waits_with_its_cause::<$binding>);
+        }
+        #[test]
+        fn a_tcp_stream_that_proves_no_channel_of_the_endpoint_is_refused_and_its_opener_learns_it() {
+            $run(quic_api::attached::a_tcp_stream_that_proves_no_channel_of_the_endpoint_is_refused_and_its_opener_learns_it::<$binding>);
         }
     };
 }

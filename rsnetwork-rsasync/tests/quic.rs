@@ -27,6 +27,7 @@ use core::marker::PhantomData;
 use core::net::SocketAddr;
 use core::time::Duration;
 
+use quic_api::attached::Tcp;
 use rsnetwork::bind::quic::Socket as _;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Lease, WriteLoan};
@@ -45,7 +46,28 @@ struct Rsasync<S>(PhantomData<S>);
 type Local = Rsasync<rsasync::local::UdpSocket>;
 type Movable = Rsasync<rsasync::movable::UdpSocket>;
 
-impl<S: Udp> quic_api::Binding for Rsasync<S> {
+/// The TCP streams of a mode.
+trait Mode: Udp {
+    async fn tcp() -> [Tcp<Rsasync<Self>>; 2];
+}
+
+impl Mode for rsasync::local::UdpSocket {
+    async fn tcp() -> [rsasync::local::TcpStream; 2] {
+        let (mut listener, address) = support::local::listener().await;
+        let connected = support::local::connect(address).await;
+        [connected, support::local::accept(&mut listener).await]
+    }
+}
+
+impl Mode for rsasync::movable::UdpSocket {
+    async fn tcp() -> [rsasync::movable::TcpStream; 2] {
+        let (mut listener, address) = support::movable::listener().await;
+        let connected = support::movable::connect(address).await;
+        [connected, support::movable::accept(&mut listener).await]
+    }
+}
+
+impl<S: Mode> quic_api::Binding for Rsasync<S> {
     type Socket = Socket<S>;
     type Endpoint = Endpoint<S>;
 
@@ -65,6 +87,9 @@ impl<S: Udp> quic_api::Binding for Rsasync<S> {
     }
     async fn close(endpoint: &Endpoint<S>) -> Result<(), Error> {
         endpoint.close(0).await
+    }
+    async fn tcp() -> [Tcp<Self>; 2] {
+        S::tcp().await
     }
     async fn sleep(duration: Duration) {
         rsasync::task::timer(Clock.deadline(duration)).unwrap().await.unwrap();

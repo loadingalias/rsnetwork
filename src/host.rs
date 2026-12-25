@@ -234,6 +234,8 @@ mod sealed {
     impl Sealed for crate::client::alpn::Idle {}
     #[cfg(feature = "tls")]
     impl Sealed for crate::client::Http {}
+    #[cfg(feature = "tls")]
+    impl Sealed for crate::quic::attached::Channel {}
 
     impl<E: super::Engine> Sealed for super::Connection<E> {}
     impl Sealed for crate::client::Http1 {}
@@ -294,6 +296,8 @@ pub enum Wait {
     ///   capacity is free again.
     /// - [`Blocked::Streams`]: when the application closes an HTTP/2 stream that a reset ended.
     /// - [`Blocked::Verdict`]: when [`Io::poll_verdict`] is ready.
+    /// - [`Blocked::Parent`]: at the first of [`Io::poll_verdict`], received bytes while it reads,
+    ///   and accepted output.
     ///
     /// A host that waits only for this cause does not wake for an event that cannot help, for
     /// example a socket that can take output while the engine waits for input. Send each
@@ -390,7 +394,8 @@ pub trait Io: sealed::Sealed {
 
     /// Ready when the connection waits for no verdict ([`Blocked::Verdict`]), or when the verdict
     /// came: drive the connection again. Else the task of `cx` wakes when it comes. The
-    /// connection keeps the waker of the latest poll.
+    /// connection keeps the waker of the latest poll. An attached channel waits so for its parent
+    /// ([`Blocked::Parent`]).
     fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()>;
 
     /// The wait of the connection for capacity of its budget, or `None` when no poll can end its
@@ -533,6 +538,12 @@ impl<E: Engine> Connection<E> {
             kept: Kept(None),
             ..self
         }
+    }
+
+    /// The engine and its two queues, for the calls of the application that read a queue.
+    #[cfg(feature = "tls")]
+    pub(crate) fn queues(&mut self) -> (&mut E, &mut Inbound, &mut Outbound) {
+        (&mut self.engine, &mut self.inbound, &mut self.outbound)
     }
 
     /// The output queue, for a look at its state.

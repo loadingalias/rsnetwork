@@ -8,7 +8,7 @@
 use core::net::IpAddr;
 use core::num::NonZeroU32;
 
-use rstypes::buffer::{Buffer as _, Lease, WriteLoan};
+use rstypes::buffer::{Lease, WriteLoan};
 use rstypes::capacity::Budget;
 
 use super::{Destination, Proxy, Resolution};
@@ -205,8 +205,12 @@ impl Handshake {
                     _ => return Err(ADDRESS),
                 },
             };
-            if !self.fill(inbound, need)? {
-                return Ok(Some(Blocked::Input));
+            if !inbound.gather(&mut self.reply[..need], &mut self.have) {
+                return if inbound.ended() {
+                    Err(CLOSED)
+                } else {
+                    Ok(Some(Blocked::Input))
+                };
             }
             let [version, code] = [self.reply[0], self.reply[1]];
             let (next, request) = match self.stage {
@@ -233,21 +237,6 @@ impl Handshake {
             self.waiting = if request { self.request.take() } else { login };
             (self.stage, self.have) = (next, 0);
         }
-    }
-
-    /// Copies bytes of `inbound` until the reply has `need` bytes. Gives whether it has them.
-    fn fill(&mut self, inbound: &mut Inbound, need: usize) -> Result<bool, Error> {
-        while self.have < need {
-            let Some(front) = inbound.front() else {
-                return if inbound.ended() { Err(CLOSED) } else { Ok(false) };
-            };
-            let bytes = front.region.bytes();
-            let n = bytes.len().min(need - self.have);
-            self.reply[self.have..self.have + n].copy_from_slice(&bytes[..n]);
-            self.have += n;
-            inbound.consume(n).expect("the front region holds these bytes");
-        }
-        Ok(true)
     }
 }
 

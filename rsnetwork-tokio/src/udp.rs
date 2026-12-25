@@ -10,8 +10,8 @@ use std::{io, net::UdpSocket};
 use rsnetwork::bind::quic::{Outgoing, Socket};
 use rsnetwork::buffer::{Backing, BufferMut, WriteLoan};
 use rsnetwork::drive::Error;
-use rsnetwork::host::udp;
 pub use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received, Report};
+use rsnetwork::host::{Io, udp};
 use rsnetwork::time::{Deadline, Instant};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::time::Sleep;
@@ -63,6 +63,7 @@ impl Udp {
 impl Socket for Udp {
     type Shared<X> = Arc<Mutex<X>>;
     type Timer = Option<Sleep>;
+    type Tcp<C: Io> = crate::Socket<C>;
 
     fn share<X>(value: X) -> Arc<Mutex<X>> {
         Arc::new(Mutex::new(value))

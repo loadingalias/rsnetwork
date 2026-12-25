@@ -33,8 +33,8 @@ use rsasync::udp::{BATCH, Refused as Kernel};
 pub use rsnetwork::bind::quic::http3::Settings;
 use rsnetwork::bind::quic::{self as bind, Outgoing};
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::host::Pools;
 use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Report, SEGMENTS_MAX};
+use rsnetwork::host::{Io, Pools};
 use rsnetwork::quic;
 use rsnetwork::time::{Deadline, Instant};
 
@@ -186,6 +186,7 @@ impl<S: Udp> Socket<S> {
 impl<S: Udp> bind::Socket for Socket<S> {
     type Shared<X> = S::Shared<X>;
     type Timer = Armed;
+    type Tcp<C: Io> = crate::Socket<S::Stream, C>;
 
     fn share<X>(value: X) -> Self::Shared<X> {
         S::share(value)
@@ -454,3 +455,6 @@ pub type SendStream<S> = bind::SendStream<Socket<S>>;
 
 /// The receive direction of one stream, with the calls of [`bind::RecvStream`].
 pub type RecvStream<S> = bind::RecvStream<Socket<S>>;
+
+/// One end of an attached channel, with the calls of [`bind::Channel`].
+pub type Channel<S> = bind::Channel<Socket<S>>;

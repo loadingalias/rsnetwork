@@ -606,6 +606,8 @@ fn each_frame_writes_and_parses_back_to_itself() {
         Outcome::Integrity,
         Outcome::ParentEnd,
         Outcome::Refused,
+        Outcome::Partial,
+        Outcome::PathFailed,
     ]
     .map(|outcome| Frame::ChannelReset { channel: 4, outcome });
     let mut out = [0; 128];
@@ -620,13 +622,12 @@ fn each_frame_writes_and_parses_back_to_itself() {
     };
     let len = final_size.write(&mut out).unwrap();
     assert_eq!(out[..len], [0x9b, 0x9e, 0xa9, 0xc8, 5, 0xc0, 0, 1, 0, 0, 0, 0, 0]);
-    // A completion and a partial delivery have no reset frame.
-    for outcome in [Outcome::Complete, Outcome::Partial] {
-        assert_eq!(
-            Frame::ChannelReset { channel: 4, outcome }.write(&mut out),
-            Err(rsnetwork::quic::frame::WriteError::Value)
-        );
-    }
+    // A completion has no reset frame.
+    let complete = Frame::ChannelReset {
+        channel: 4,
+        outcome: Outcome::Complete,
+    };
+    assert_eq!(complete.write(&mut out), Err(rsnetwork::quic::frame::WriteError::Value));
     // A frame that has no room writes nothing.
     Frame::Datagram { data: b"unreliable" }
         .write(&mut out[..5])

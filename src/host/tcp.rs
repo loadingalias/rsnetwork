@@ -10,7 +10,7 @@ use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Pool, WriteLoan};
 use rstypes::time::Deadline;
 
 use super::{Io, Wait};
-use crate::drive::{Blocked, Ecn, Endpoint, Error, Outstanding, Received};
+use crate::drive::{Ecn, Endpoint, Error, Outstanding, Received};
 
 /// The calls of a nonblocking TCP socket that [`Tcp`] makes. A std [`TcpStream`] has them. A
 /// binding implements them for the socket of its runtime, for example a runtime that must see
@@ -206,8 +206,9 @@ pub enum Next {
         /// is in use. [`Pool::arm`] wakes the loop at the next return. The connection holds no
         /// slot while it waits.
         slot: bool,
-        /// Wait until the host trust service decided on the server: [`Io::poll_verdict`] is
-        /// ready then. Only a TLS client with `tls::Trust::Host` waits so.
+        /// Wait until [`Io::poll_verdict`] is ready: the host trust service decided on the server
+        /// of a TLS client with `tls::Trust::Host`, or the parent of an attached channel told it
+        /// something.
         verdict: bool,
         /// Wait until the budget gives the capacity that the connection needs: the wait of
         /// [`Io::capacity_wait`] is ready then.
@@ -306,7 +307,7 @@ impl<S: Socket> Tcp<S> {
         let wait = connection.wait();
         let (input, verdict, deadline) = match wait {
             Wait::Now => return Ok(Next::Now),
-            Wait::Until { blocked, deadline } => (blocked.reads(), blocked == Blocked::Verdict, deadline),
+            Wait::Until { blocked, deadline } => (blocked.reads(), blocked.polls(), deadline),
             Wait::Linger { deadline } => (true, false, Some(deadline)),
             Wait::Ended(_) => (false, false, None),
         };

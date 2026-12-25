@@ -237,9 +237,8 @@ pub enum Frame<'a> {
     ChannelReset {
         /// The channel.
         channel: u64,
-        /// The outcome of the end that sends the frame. `Complete` and `Partial` have no frame: a
-        /// direction completes at its read point, and only the end that sent the bytes knows that
-        /// its delivery is partial.
+        /// The outcome of the end that sends the frame. `Complete` has no frame: a direction
+        /// completes at its read point.
         outcome: Outcome,
     },
     /// The read point of an attached channel: the bytes of the channel that the consumer of the
@@ -416,6 +415,8 @@ impl<'a> Frame<'a> {
                     1 => Outcome::Integrity,
                     2 => Outcome::ParentEnd,
                     3 => Outcome::Refused,
+                    4 => Outcome::Partial,
+                    5 => Outcome::PathFailed,
                     _ => return None,
                 };
                 Self::ChannelReset { channel, outcome }
@@ -496,7 +497,7 @@ impl<'a> Frame<'a> {
             } => retire_prior_to <= sequence && !id.as_bytes().is_empty(),
             Self::NewToken { token } => !token.is_empty(),
             Self::Padding { len } => len > 0,
-            Self::ChannelReset { outcome, .. } => !matches!(outcome, Outcome::Complete | Outcome::Partial),
+            Self::ChannelReset { outcome, .. } => outcome != Outcome::Complete,
             _ => true,
         };
         if fits { Ok(()) } else { Err(WriteError::Value) }
@@ -683,8 +684,10 @@ impl<'a> Frame<'a> {
                     Outcome::Integrity => writer.varint(1),
                     Outcome::ParentEnd => writer.varint(2),
                     Outcome::Refused => writer.varint(3),
-                    // `check` refuses these outcomes before.
-                    Outcome::Complete | Outcome::Partial => None,
+                    Outcome::Partial => writer.varint(4),
+                    Outcome::PathFailed => writer.varint(5),
+                    // `check` refuses this outcome before.
+                    Outcome::Complete => None,
                 }
             }
         }

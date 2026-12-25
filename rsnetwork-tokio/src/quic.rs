@@ -238,6 +238,9 @@ pub type Http3Client = bind::http3::Client<Udp>;
 /// One request of an [`Http3Client`] in flight, with the calls of [`bind::http3::Sent`].
 pub type Http3Request = bind::http3::Sent<Udp>;
 
+/// One end of an attached channel, with the calls of [`bind::Channel`].
+pub type Channel = bind::Channel<Udp>;
+
 /// The error of a socket that the binding cannot set up.
 fn socket_error(_: io::Error) -> Error {
     Error::new(

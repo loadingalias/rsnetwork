@@ -43,6 +43,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 | `Blocked::Capacity(n)` | `n` more bytes of capacity, for example after your code consumes a body. The wait of `Io::capacity_wait` wakes your loop in the [order of the budget](limits.md#wait-for-capacity). You can also drive again after a release, with no poll of that wait |
 | `Blocked::Streams` | HTTP/2 only: a free stream slot. Your code closes a stream when its handler ends: with `server::Http::close`, or with `h2::Connection::close` after a reset. The HTTP/1.1 engines never give it |
 | `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself), which wakes the task of `Io::poll_verdict`. Only a client with host trust gives it |
+| `Blocked::Parent { reads }` | A frame of its parent, which wakes the task of `Io::poll_verdict`. Go on writing, and go on reading while `reads` is `true`. Only an [attached channel](attached-channels.md#drive-a-channel-yourself) gives it |
 
 Wait only for the cause that `blocked` names. A socket can almost always take output, so a loop
 that also waits for that while the engine waits for input wakes at once, again and again. Write
@@ -188,7 +189,7 @@ To run a connection over the socket:
 | --- | --- |
 | `read`, `write` | The socket can read or write: your poller tells |
 | `slot` | A slot returns to the pool: `pool.arm(&waker)` wakes `waker`, also from another thread |
-| `verdict` | The [trust service of the host](host-trust.md#drive-the-connection-yourself) decided: `connection.poll_verdict(cx)` is ready |
+| `verdict` | The [trust service of the host](host-trust.md#drive-the-connection-yourself) decided, or the parent of an attached channel told it something: `connection.poll_verdict(cx)` is ready |
 | `capacity` | The budget gave the connection its units: the poll of `connection.capacity_wait()` is ready |
 | `deadline` | The clock of the connection reaches it |
 

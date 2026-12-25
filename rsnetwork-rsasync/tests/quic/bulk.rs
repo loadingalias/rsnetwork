@@ -56,8 +56,8 @@ mod probe {
     use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
     use rsnetwork::capacity::Budget;
     use rsnetwork::drive::Error;
-    use rsnetwork::host::Pools;
     use rsnetwork::host::udp::{Arrival, Report};
+    use rsnetwork::host::{Io, Pools};
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork::time::{Deadline, Instant};
     use rsnetwork::tls::{
@@ -311,6 +311,7 @@ mod probe {
     impl bind::Socket for Counted {
         type Shared<X> = <Socket<UdpSocket> as bind::Socket>::Shared<X>;
         type Timer = <Socket<UdpSocket> as bind::Socket>::Timer;
+        type Tcp<C: Io> = <Socket<UdpSocket> as bind::Socket>::Tcp<C>;
 
         fn share<X>(value: X) -> Self::Shared<X> {
             Socket::<UdpSocket>::share(value)

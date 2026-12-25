@@ -45,18 +45,18 @@ const QUEUE: NonZeroUsize = NonZeroUsize::new(8).expect("not zero");
 const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused the TCP exchange of a DNS lookup");
 const CONNECT: Error = Error::new(Kind::Unsupported, "the TCP connection to the DNS server failed");
 
-/// The UDP socket of a binding for the queries of a resolver, with the TCP connection of the
-/// binding for a cut answer.
-pub trait Socket: quic::Socket {
-    /// The TCP connection of the binding that carries the exchange of a cut answer.
-    type Tcp: Transport<Connection = host::Connection<Exchange>>;
+/// The TCP connection of a binding that carries the exchange of a cut answer.
+type Tcp<S> = <S as quic::Socket>::Tcp<host::Connection<Exchange>>;
 
+/// The UDP socket of a binding for the queries of a resolver, with the TCP connect of the binding
+/// for a cut answer.
+pub trait Socket: quic::Socket {
     /// A UDP socket of the binding bound to `local`. Refuses with the error of the system:
     /// [`io::ErrorKind::AddrInUse`] when another socket holds the port.
     fn bind(local: SocketAddr) -> impl Future<Output = io::Result<Self>>;
 
     /// A TCP stream of the binding connected to `peer`.
-    fn connect(peer: SocketAddr) -> impl Future<Output = io::Result<<Self::Tcp as Transport>::Stream>>;
+    fn connect(peer: SocketAddr) -> impl Future<Output = io::Result<<Tcp<Self> as Transport>::Stream>>;
 }
 
 /// The stub resolver on a binding: [`dns::Resolver`] with its cache, which the tasks of the
@@ -355,7 +355,7 @@ async fn exchange<S: Socket>(resolver: Resolver<S>, stream: StreamId, peer: Sock
         let inbound = Inbound::new(QUEUE, &resolver.budget)?;
         let outbound = Outbound::new(QUEUE, &resolver.budget)?;
         let connection = host::Connection::new(exchange, inbound, outbound, None)?;
-        let mut transport = S::Tcp::new(connection, tcp, resolver.pools.clone()).map_err(|_| CONNECT)?;
+        let mut transport = Tcp::<S>::new(connection, tcp, resolver.pools.clone()).map_err(|_| CONNECT)?;
         until(&mut transport, |connection, _| {
             Ok(connection.drive(None)?.map(|Event::Answer| ()))
         })

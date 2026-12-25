@@ -124,6 +124,9 @@ impl Connection {
             self.outcome = Some(Err(error));
         }
         let event = self.next_event(&mut work, now);
+        if self.live().is_err() {
+            self.channels.retire();
+        }
         // A scan that a limit of the turn stopped goes on in the next turn, and so does a packet
         // whose keys came.
         self.more |= work.reached(&self.limits.turn) || (event.is_none() && self.reopen(&mut work, now));
@@ -1159,9 +1162,11 @@ impl Connection {
                 // The credit of the peer follows the consumer of this end: these frames change
                 // nothing.
                 Frame::DataBlocked { .. } | Frame::StreamsBlocked { .. } => Ok(None),
-                Frame::ChannelFinalSize { channel, final_size } => self.channels.final_in(channel, final_size),
+                Frame::ChannelFinalSize { channel, final_size } => {
+                    self.channels.final_in(channel, final_size).map(|()| None)
+                }
                 Frame::ChannelReset { channel, outcome } => self.channels.reset_in(channel, outcome),
-                Frame::ChannelReadPoint { channel, offset } => self.channels.read_in(channel, offset),
+                Frame::ChannelReadPoint { channel, offset } => self.channels.read_in(channel, offset).map(|()| None),
             };
             match taken {
                 Ok(None) => {}

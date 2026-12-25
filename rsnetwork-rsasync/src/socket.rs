@@ -585,7 +585,7 @@ impl Link {
     fn interest<C: Io>(&self, connection: &mut C, wait: Wait, settles: bool) -> Option<Interest> {
         let (input, verdict, deadline) = match wait {
             Wait::Now => return None,
-            Wait::Until { blocked, deadline } => (blocked.reads(), blocked == Blocked::Verdict, deadline),
+            Wait::Until { blocked, deadline } => (blocked.reads(), blocked.polls(), deadline),
             Wait::Linger { deadline } => (true, false, Some(deadline)),
             Wait::Ended(_) => (false, false, None),
         };

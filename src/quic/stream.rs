@@ -182,13 +182,13 @@ pub enum Event {
     /// one arrived. Thus [`Connection::migrate`](super::Connection::migrate), which gave false,
     /// can move the client now.
     SpareId,
-    /// A frame of the peer changed an attached channel that the application of this end has.
-    /// Give the update to [`Channel::update`](super::attached::Channel::update).
-    Channel {
+    /// The peer ended an attached channel before its TCP stream attached here: no stream can
+    /// attach to it now ([`Connection::expects_channel`](super::Connection::expects_channel)).
+    ChannelEnded {
         /// The channel.
         channel: super::attached::ChannelId,
-        /// What changed.
-        update: super::attached::Update,
+        /// How the peer ended it.
+        outcome: super::attached::Outcome,
     },
 }
 
@@ -230,10 +230,10 @@ impl fmt::Debug for Event {
             Self::Openable(direction) => f.debug_tuple("Openable").field(direction).finish(),
             Self::Unreliable(data) => f.debug_tuple("Unreliable").field(&data.initialized()).finish(),
             Self::SpareId => f.write_str("SpareId"),
-            Self::Channel { channel, update } => f
-                .debug_struct("Channel")
+            Self::ChannelEnded { channel, outcome } => f
+                .debug_struct("ChannelEnded")
                 .field("channel", channel)
-                .field("update", update)
+                .field("outcome", outcome)
                 .finish(),
         }
     }

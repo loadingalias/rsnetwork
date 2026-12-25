@@ -290,6 +290,12 @@ impl Endpoint {
         Ok(())
     }
 
+    /// The connection that has the connection ID `cid` of this end, for example the parent that the
+    /// attachment of a TCP stream names ([`attached`](super::attached)).
+    pub fn holder(&self, cid: ConnectionId) -> Option<Handle> {
+        self.routes.get(&Key::Local(cid))
+    }
+
     /// The worker number of another endpoint of these keys whose connection `datagram` is of, as
     /// [`Route::Forward`] gives it, with no change of this listener: a datagram that is not an
     /// Initial packet, whose destination connection ID this listener does not route, and whose

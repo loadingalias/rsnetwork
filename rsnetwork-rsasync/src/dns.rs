@@ -8,8 +8,6 @@ use std::io;
 
 use rsasync::driver::UdpOptions;
 use rsnetwork::bind::dns;
-use rsnetwork::dns::Exchange;
-use rsnetwork::host::Connection;
 
 use crate::quic::Socket;
 use crate::udp::Udp;
@@ -20,8 +18,6 @@ use crate::udp::Udp;
 pub type Resolver<S> = dns::Resolver<Socket<S>>;
 
 impl<S: Udp> dns::Socket for Socket<S> {
-    type Tcp = crate::Socket<S::Stream, Connection<Exchange>>;
-
     /// Binds with the packet metadata, which a socket of the unspecified address needs to learn
     /// the local address of each answer, and with no coalesced receive.
     async fn bind(local: SocketAddr) -> io::Result<Self> {

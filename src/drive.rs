@@ -233,6 +233,22 @@ impl Inbound {
         Ok(())
     }
 
+    /// Moves the next bytes of the queue into `bytes` from `have` on, until `bytes` is full. Gives
+    /// whether it is.
+    pub(crate) fn gather(&mut self, bytes: &mut [u8], have: &mut usize) -> bool {
+        while *have < bytes.len() {
+            let Some(front) = self.front() else {
+                return false;
+            };
+            let region = front.region.bytes();
+            let len = region.len().min(bytes.len() - *have);
+            bytes[*have..*have + len].copy_from_slice(&region[..len]);
+            *have += len;
+            self.consume(len).expect("the front region holds these bytes");
+        }
+        true
+    }
+
     /// Removes the front region and gives it, with exactly the bytes that no drive consumed. Use
     /// it to give the bytes after an upgrade or a CONNECT head to their new owner.
     pub fn take_front(&mut self) -> Option<Received> {
@@ -761,12 +777,25 @@ pub enum Blocked {
     /// [`Io::poll_verdict`](crate::host::Io::poll_verdict) wakes a task when it comes. A
     /// connection over TCP reads no byte before it. A QUIC connection goes on with its datagrams.
     Verdict,
+    /// What the parent connection of an attached channel (`quic::attached`) tells it.
+    /// [`Io::poll_verdict`](crate::host::Io::poll_verdict) wakes a task when it comes. Until then,
+    /// the TCP stream of the channel goes on.
+    Parent {
+        /// Go on receiving. Without it, the consumer reads the bytes that wait first.
+        reads: bool,
+    },
 }
 
 impl Blocked {
     /// Whether more received bytes can help, so the host goes on receiving.
     pub const fn reads(self) -> bool {
-        matches!(self, Self::Input | Self::InputOrOutput)
+        matches!(self, Self::Input | Self::InputOrOutput | Self::Parent { reads: true })
+    }
+
+    /// Whether [`Io::poll_verdict`](crate::host::Io::poll_verdict) wakes a task when the cause
+    /// ends.
+    pub const fn polls(self) -> bool {
+        matches!(self, Self::Verdict | Self::Parent { .. })
     }
 
     /// This cause for an engine with other work that waits for output to go. No output helps a

@@ -324,11 +324,10 @@ most 4 of them are views of their received regions at one time, and the others a
 
 ## Send sealed bytes on an attached channel
 
-A QUIC connection of the core can be the parent of attached channels: byte streams for payloads
-that your application sealed before, with no second encryption pass and no transport
-confidentiality. Both ends set `Limits::attached_channels_max`. See
-[send sealed bytes on an attached channel](attached-channels.md). The bindings have no channel
-type yet.
+A connection can be the parent of attached channels: byte streams on TCP for payloads that your
+application sealed before. rsnetwork does not encrypt their bytes a second time, so they have no
+transport confidentiality and no transport integrity. Both ends set `Limits::attached_channels_max`.
+See [send sealed bytes on an attached channel](attached-channels.md).
 
 ## Close a connection
 
@@ -572,11 +571,13 @@ address one after the other. On Linux, a client moves until another worker takes
 
 The endpoint of each binding is the driver of `rsnetwork::bind::quic` on the UDP socket of the
 binding. A runtime binding implements `bind::quic::Socket` for its UDP socket, runs `Driver::run`
-in one task, and gets each call of this page. The socket owns each region for the time of its
-operation: a receive takes a region of the pools and gives it back with its datagrams, and a send
-holds the output region, an `Outgoing`, until it ends. So a readiness socket, which receives and
-sends in its call, and a completion socket, whose kernel works on the region later, keep one
-contract with no copy. Without a runtime, drive a `quic::Connection` from your own loop:
+in one task, and gets each call of this page. `Socket::Tcp<C>` names the TCP stream of the binding,
+a [`bind::Transport`](adapters.md), which carries the attached channels. The socket owns each region
+for the time of its operation: a receive takes a region of the pools and gives it back with its
+datagrams, and a send holds the output region, an `Outgoing`, until it ends. So a readiness socket,
+which receives and sends in its call, and a completion socket, whose kernel works on the region
+later, keep one contract with no copy. Without a runtime, drive a `quic::Connection` from your own
+loop:
 see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
 of one coalesced receive to several connections splits the walk with `Datagrams::split`, and gives
 each datagram to its connection. `quic::Endpoint::route` gives `Route::Forward(worker)` for a
