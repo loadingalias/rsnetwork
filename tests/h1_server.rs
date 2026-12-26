@@ -464,6 +464,30 @@ fn a_body_that_expects_100_waits_for_the_application() {
     );
 }
 
+/// A 103 goes out before the final response, with no framing field (RFC 9110, section 8.6). An
+/// HTTP/1.0 client gets none (section 15.2): it would take the 103 as the final response.
+#[test]
+fn an_informational_response_goes_before_the_final_one_and_never_to_an_http_1_0_client() {
+    let link = [Field::new(b"link", b"</a.css>").unwrap()];
+    for (request, sent) in [
+        (
+            &b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+            &b"HTTP/1.1 103 \r\nlink: </a.css>\r\n\r\nHTTP/1.1 204 \r\n\r\n"[..],
+        ),
+        (b"GET / HTTP/1.0\r\n\r\n", b"HTTP/1.1 204 \r\nconnection: close\r\n\r\n"),
+    ] {
+        let mut host = Host::new(BODY);
+        host.receive(request);
+        host.drive();
+        let head = Backing::from(Vec::with_capacity(256));
+        host.server
+            .inform(&mut host.outbound, Status::new(103).unwrap(), &link, head)
+            .unwrap();
+        host.respond(204, &[], Framing::Length(0), b"");
+        assert_eq!(host.sent(), sent);
+    }
+}
+
 /// A cancelled response stops with no end of its body: no last chunk, and fewer bytes than its
 /// Content-Length. The client then sees an incomplete response, never a complete one, and the
 /// connection ends (RFC 9112, section 9).
