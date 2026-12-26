@@ -1666,6 +1666,8 @@ fn data_waits_for_both_windows() {
     let lengths = payloads(&client.sent(), stream);
     assert!(lengths.iter().all(|&len| len <= 16_384), "{lengths:?}");
     assert_eq!(lengths.iter().sum::<usize>(), 65_535, "the initial windows");
+    // The queue shows the progress of the chunk before its `Sent` event.
+    assert_eq!(client.outbound.accepted().payload, 65_535);
     // Credit on the stream alone sends nothing: the connection window is empty.
     client.receive(&window_update(stream, 10_000));
     assert_eq!(client.run(), (vec![], WAIT));
@@ -1686,6 +1688,7 @@ fn data_waits_for_both_windows() {
     // An empty DATA frame with END_STREAM needs no credit (section 6.9.1).
     assert_eq!(client.send(stream, b"", true), Ok(()));
     assert_eq!(client.sent(), data(stream, true, b""));
+    assert_eq!(client.outbound.accepted().payload, 75_536, "no frame header counts");
 }
 
 /// A larger `SETTINGS_INITIAL_WINDOW_SIZE` adds the difference to each stream window (RFC 9113,

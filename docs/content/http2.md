@@ -193,7 +193,7 @@ header block that gives no event ends the turn as `Pending`: drive again with no
 | `Data { stream, data, end_stream }` | A DATA frame | `data` is a view of a received region, with no padding. A frame gives one event for each region that holds its bytes. `end_stream` is on the last event of the frame that ends the body. Call `release` when the consumer is done with the bytes |
 | `Reset { stream, code }` | RST_STREAM of the peer | The stream ended. End its body with `Outcome::Reset`. Call `close(stream)` when its handler ends: see [handler slots](#handler-slots) |
 | `StreamError { stream, code }` | A frame that is a stream error | The connection reset the stream with RST_STREAM of `code`. The body is malformed. Call `close(stream)` when its handler ends. See [stream errors](#stream-errors) |
-| `Sent { stream }` | None: the chunk that you gave to `data` is all in the output queue | Give the next chunk of the body, or the trailer section. See [multiplexing](multiplexing.md) |
+| `Sent { stream }` | None: the chunk that you gave to `data` is all in the output queue. Before that, [`Outbound::accepted`](drive.md#output-regions) shows the progress | Give the next chunk of the body, or the trailer section. See [multiplexing](multiplexing.md) |
 | `Settings(settings)` | SETTINGS | The peer's settings now in effect |
 | `PingAck(opaque)` | PING with the flag ACK | The answer to your `ping` |
 | `GoAway { last_stream, code }` | GOAWAY | The peer processes no stream of yours after `last_stream`. See [shutdown](#shutdown-and-drain) |

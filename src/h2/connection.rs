@@ -968,11 +968,10 @@ impl Connection {
             let mut slot = WriteLoan::new(slot);
             slot.fill_from(&head.encode());
             slot.fill_from(prefix.bytes());
-            // The loop checked the room of both regions. A frame of prefix bytes alone has no view.
-            let part = (part.initialized() > 0).then_some(part);
-            for region in [Some(Lease::from(slot.into_inner())), part].into_iter().flatten() {
-                outbound.push(region).map_err(|_| internal())?;
-            }
+            // The loop checked the room of both regions. The queue drops the empty view of a frame
+            // of prefix bytes alone.
+            outbound.push(Lease::from(slot.into_inner())).map_err(|_| internal())?;
+            outbound.push_payload(part).map_err(|_| internal())?;
             self.mark(outbound, stream, payload, end_stream);
         }
         Ok(self.streams.ready() || self.streams.connection_due().is_some())

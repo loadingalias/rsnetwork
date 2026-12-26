@@ -352,11 +352,11 @@ struct Queued {
 /// of them. Each count only grows, so a count at one time and a count later give the bytes
 /// between them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Accepted {
+pub struct Accepted {
     /// Each byte: framing, such as a head or a chunk-size line, and body bytes.
-    pub(crate) bytes: u64,
-    /// The body bytes.
-    pub(crate) payload: u64,
+    pub bytes: u64,
+    /// The body bytes. TLS records are framing, so the queue of a TLS engine counts none.
+    pub payload: u64,
 }
 
 impl Accepted {
@@ -448,7 +448,7 @@ impl Outbound {
     }
 
     /// The bytes that the transport accepted, since the queue was made.
-    pub(crate) fn accepted(&self) -> Accepted {
+    pub fn accepted(&self) -> Accepted {
         self.accepted
     }
 
