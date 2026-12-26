@@ -30,7 +30,9 @@ backpressure, a cancel, a deadline, and the close of each server.
   `movable_workers(n)` for the movable mode, or both. Call the binding in a task of the runtime,
   or in the root of `Runtime::block_on`. The binding starts no runtime and no thread.
 - Receive buffers for each worker: `Builder::receive_buffers`. Each receive takes a buffer that
-  the kernel selects when the bytes come, so a receive that waits holds no buffer. For TLS, give
+  the kernel selects when the bytes come, so a receive that waits holds no buffer. An HTTP/1.1
+  handler keeps the buffer of its request head. When each buffer is in use, the budget of the
+  runtime pays for further ones, so a handler that waits stops no other connection. For TLS, give
   buffers of at least `tls::RECORD_BYTES_MAX` (16 645) bytes: then the connection opens each record
   in place in one or two buffers. With smaller buffers, a record that spans more buffers is copied
   into a region of the connection, and `Copies::partial` counts the copy.

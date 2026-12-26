@@ -1,8 +1,9 @@
 //! The send and close checks of the rsasync binding (N108 on the local workers, N109 on the
 //! movable pool): a write returns when the send queue of the stream took its output, and the
 //! driver sends it in order with no further call; a write that finds no room waits, and completes
-//! one time; a reset reaches the write and the close that wait; and a server that drops ends its
-//! handlers. Each case runs in each mode, on a runtime of its own.
+//! one time; a reset reaches the write and the close that wait; a server that drops ends its
+//! handlers; and handlers that wait with each receive buffer stop no other connection (N140). Each
+//! case runs in each mode, on a runtime of its own.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -20,9 +21,10 @@
 #[macro_use]
 mod support;
 
+use core::alloc::Layout;
 use core::future::pending;
 use core::net::SocketAddr;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
@@ -34,6 +36,7 @@ use std::thread;
 use std::time::Instant;
 
 use rsasync::driver::TcpOptions;
+use rsasync::runtime::ReceiveBuffers;
 use rsnetwork::body::Part;
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::client::Request;
@@ -43,7 +46,7 @@ use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::client::Http1;
 use rsnetwork_rsasync::server::Exchange;
 use rsnetwork_rsasync::tls::Stream;
-use support::{PATIENCE, TLS, Transport, once, region, within};
+use support::{PATIENCE, TLS, Transport, ok, once, region, within};
 
 const LIMITS: StreamLimits = StreamLimits {
     tls: TLS,
@@ -401,6 +404,36 @@ each_mode! {
             released(&release);
             drop(client);
         }
+        assert!(
+            !runtime.shutdown().expired(),
+            "each operation ended in the grace period"
+        );
+    }
+
+    #[test]
+    fn handlers_that_wait_with_each_receive_buffer_stop_no_other_connection() {
+        // One more connection than the receive buffers of the two workers that a mode has at most.
+        const CONNECTIONS: usize = 5;
+        let buffers = ReceiveBuffers::new(NonZeroU32::new(2).unwrap(), Layout::array::<u8>(17 * 1024).unwrap());
+        let runtime = mode::builder().receive_buffers(buffers).build().unwrap();
+        // An event stream with no event: the head of its request is a view of a receive buffer.
+        let handler = |mut exchange: Exchange<mode::Tcp>| async move {
+            exchange.respond(&ok(None)).await?;
+            pending().await
+        };
+        let server = mode::serve(&runtime, NonZeroUsize::new(CONNECTIONS).unwrap(), handler);
+        let clients = [(); CONNECTIONS].map(|()| {
+            let mut client = std::net::TcpStream::connect(server.local_addr()).unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: server.test\r\n\r\n")
+                .unwrap();
+            let mut status = [0; 12];
+            client.read_exact(&mut status).expect("the handlers that wait stop this connection");
+            assert_eq!(&status, b"HTTP/1.1 200");
+            client
+        });
+        drop((server, clients));
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
