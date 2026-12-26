@@ -83,4 +83,6 @@ The Linux hosts were EC2 instances: c8i.xlarge (Intel Xeon 6975P-C) and c8g.xlar
 Mac has an Apple M1 Pro. On each push to `main`, CI runs the suite on Linux x86_64 with glibc and with
 musl.
 
-To check a host of your own, run `cargo xtask test` in a clone of the repository.
+To check a host of your own, run `cargo xtask test` in a clone of the repository. The run includes the
+[HTTP/1.1](conformance.md) and [QUIC](quic-conformance.md) conformance suites. The
+[design models](design-models.md) have a command of their own.
