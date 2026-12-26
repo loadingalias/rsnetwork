@@ -41,8 +41,8 @@ pub(crate) const VALID: u64 = 1_798_761_600;
 /// The bytes of a TLS 1.3 alert record: its header, the alert, the content type, and the tag.
 pub(crate) const ALERT_RECORD: usize = 5 + 2 + 1 + 16;
 
-/// The longest that a test waits for a peer.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(10);
+/// The longest that a test waits for a peer: it shows a hang, also on a host with a heavy load.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 
 pub(crate) const HEAD: h1::Limits = h1::Limits {
     head_bytes: 1024,

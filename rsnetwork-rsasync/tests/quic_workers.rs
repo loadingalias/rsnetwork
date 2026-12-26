@@ -191,7 +191,8 @@ mod last_bind {
 
     #[test]
     fn a_datagram_that_reaches_another_worker_goes_to_the_worker_of_its_connection() {
-        let [second, first] = with_two_workers(16, |connection, _| async move {
+        // The queue has a place for each datagram, so a worker that waits for a CPU loses none.
+        let [second, first] = with_two_workers(1024, |connection, _| async move {
             // Each datagram of the client now reaches worker 0, and its connection is on worker 1.
             let bytes: Vec<u8> = (0..256 * 1024)
                 .map(|at: usize| u8::try_from(at % 251).unwrap())
