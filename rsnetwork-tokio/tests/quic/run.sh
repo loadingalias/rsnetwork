@@ -70,6 +70,8 @@ done
 failed=0
 step() {
 	echo "STEP $1: servers $2, clients $3"
+	# The runner refuses the log directory of an earlier run on this host.
+	sudo rm -rf "$WORK/logs-$1" "$WORK/$1.json"
 	(cd runner && sudo ../venv/bin/python -u run.py -s "$2" -c "$3" -t "$CASES" -l "$WORK/logs-$1" -j "$WORK/$1.json" \
 		--no-auto-unsupported rsnetwork) || failed=1
 	sudo chown -R "$(id -u)" "$WORK/logs-$1" "$WORK/$1.json" 2> /dev/null
