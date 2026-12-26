@@ -1647,18 +1647,11 @@ impl Bytes {
         self.settle(refused)
     }
 
-    /// Charges the growth of the bytes when a call writes at most `flight` more, or gives the
-    /// units that it needs. A vector grows to at most twice its length, so its capacity stays
-    /// within twice the length after the call, or its capacity before it.
-    fn room(&mut self, flight: usize) -> Result<(), u64> {
-        let bound = self
-            .bytes
-            .len()
-            .saturating_add(flight)
-            .saturating_mul(2)
-            .max(self.bytes.capacity());
-        let more = self.target(bound).saturating_sub(self.charge.charged());
-        self.charge.charge(more).map_err(|_| more)
+    /// The charge for a call that writes at most `flight` bytes more: a vector grows to at most twice
+    /// its length. It adds to the charge of the present capacity. Bytes that go out lower it, so the
+    /// units that a connection waited for still pay for its call.
+    fn room(&self, flight: usize) -> u64 {
+        self.target(self.bytes.len().saturating_add(flight).saturating_mul(2))
     }
 
     /// Makes the charge equal the charge of the capacity: it charges what the allocator or rustls
@@ -1825,9 +1818,8 @@ impl<E: Engine> Tls<E> {
         let own = config.own.get();
         let mut held = Held::new(budget, &config.cost, 2 * (name_bytes + offer_bytes) as u64, &own)?;
         let mut written = Bytes::output(budget);
-        written
-            .room(own.flight() + name_bytes + offer_bytes)
-            .map_err(|_| OUTPUT_REFUSED)?;
+        let room = written.room(own.flight() + name_bytes + offer_bytes);
+        written.charge.charge(room).map_err(|_| OUTPUT_REFUSED)?;
         let name = name.to_owned();
         let stream = config.entropy.stream(CONNECTION);
         let Bytes { bytes, charge, .. } = &mut written;
@@ -2114,8 +2106,9 @@ impl<E: Engine> Tls<E> {
     }
 
     /// The progress of an engine that ended: it waits until its last bytes are in the queue. After
-    /// a reset of the transport, no byte can go, so it waits for none.
-    fn ending(&self, inbound: &Inbound, end: Result<(), Error>) -> Progress {
+    /// a reset of the transport, no byte can go, so it waits for none. It never waits for capacity.
+    fn ending(&mut self, inbound: &Inbound, end: Result<(), Error>) -> Progress {
+        self.held.wait = None;
         if inbound.is_reset() || self.queued() {
             Progress::Terminal(end)
         } else {
@@ -2282,13 +2275,10 @@ impl<E: Engine> Tls<E> {
             // call that the budget cannot pay for waits.
             let visible = self.region.as_ref().map_or(0, |region| region.seen - region.start) + next;
             let own = self.own.get();
-            if let Err(units) = self.held.charge(own.work(self.cost.read, visible)) {
-                self.wait = Some(Blocked::Capacity(units));
-                return Ok(false);
-            }
-            if let Err(units) = self.written.room(own.flight()) {
-                self.held.after(0, &own);
-                self.wait = Some(Blocked::Capacity(units));
+            let room = self.written.room(own.flight());
+            let written = &mut self.written.charge;
+            self.wait = self.held.admit(own.work(self.cost.read, visible), written, room)?;
+            if self.wait.is_some() {
                 return Ok(false);
             }
             if let Some(region) = &mut self.region {
@@ -2772,13 +2762,13 @@ impl<E: Engine> Engine for Tls<E> {
         }
     }
 
-    /// The exchange with a proxy comes before the engine, which waits for nothing until the
-    /// handshake ends.
+    /// The parts of the connection run in turn, so at most one waits: the TLS of a proxy, the exchange
+    /// with it, the handshake, and then the engine.
     fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        match self.tunnel.as_mut().and_then(|tunnel| tunnel.connect.as_mut()) {
-            Some(tunnel::Connect::Http(connect)) => connect.capacity_wait(),
-            _ => self.engine.capacity_wait(),
-        }
+        let tunnel = self.tunnel.as_deref_mut().and_then(tunnel::Tunnel::capacity_wait);
+        tunnel
+            .or_else(|| self.held.wait.as_mut().and_then(CapacityWait::waiting))
+            .or_else(|| self.engine.capacity_wait())
     }
 
     fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {

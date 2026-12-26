@@ -303,6 +303,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
                 Err(_) => return false,
             }
         }
+        crate::host::leave_order(self.transport.connection_mut());
         !self.ended()
     }
 

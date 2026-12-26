@@ -195,8 +195,7 @@ pub enum Next {
     /// Call the connection, and then pump, when the socket can read (`read`) or write (`write`),
     /// when a slot returns to the pool (`slot`), when a verdict comes (`verdict`), when the budget
     /// gives capacity (`capacity`), or at `deadline`. With none of these, the connection waits for
-    /// your code: to release capacity in a TLS handshake, or to close an HTTP/2 stream that a reset
-    /// ended. Call again after that.
+    /// your code to close an HTTP/2 stream that a reset ended. Call again after that.
     Wait {
         /// Wait until the socket can read.
         read: bool,

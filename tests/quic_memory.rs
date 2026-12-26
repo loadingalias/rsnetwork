@@ -15,6 +15,7 @@ use counting::allocations;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::task::{Context, Waker};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
@@ -662,4 +663,48 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
             "the owner took the free units"
         );
     }
+}
+
+/// Two servers wait for one budget in their handshakes. The application closes the first one, which
+/// stays for its closing period. It gives up its place, so the next units go to the second one.
+#[test]
+fn a_connection_that_ends_while_its_handshake_waits_for_capacity_holds_back_no_other_one() {
+    let (client_config, server_config) = configs(&Profile::new("two waits"));
+    let (roomy, memory) = [1 << 24; 2]
+        .map(|units| Budget::new(NonZeroU64::new(units).unwrap()))
+        .into();
+    let route = path(4301, 443);
+    let mut client = Connection::client(&client_config, "server.test", route, Limits::DEFAULT, &roomy, now()).unwrap();
+    let hello = send(CLIENT_END, &mut client);
+    let header = Header::parse(V1, &hello[0], 0).unwrap();
+    let mut servers = [(); 2].map(|()| {
+        let route = path(443, 4301);
+        Connection::server(&server_config, &header, route, Limits::DEFAULT, &memory, now()).unwrap()
+    });
+    // The budget pays for the packets of the client, and for no call of rustls.
+    let mut held = memory.reserve(memory.available() - 32 * 1024).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let needs = servers.each_mut().map(|server| {
+        for datagram in &hello {
+            give(SERVER_END, server, datagram.clone());
+        }
+        assert!(
+            server
+                .capacity_wait()
+                .expect("the handshake waits")
+                .poll(&mut cx)
+                .is_pending()
+        );
+        let Progress::Blocked(Blocked::Capacity(units)) = server.drive(now()).1.progress else {
+            panic!("the handshake waits for capacity");
+        };
+        units
+    });
+    servers[0].close(0, now()).unwrap();
+    servers[0].drive(now());
+    drop(held.split(needs[1]).unwrap());
+    let wait = servers[1].capacity_wait().expect("the handshake waits");
+    assert!(wait.poll(&mut cx).is_ready());
+    servers[1].drive(now());
+    assert!(servers[1].capacity_wait().is_none());
 }

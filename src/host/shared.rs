@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 
 use crate::body::Read;
 use crate::drive::Error;
-use crate::host::{Io, Wait};
+use crate::host::{Io, Wait, leave_order};
 use crate::message::Stream;
 
 /// A connection of the core that many handles can share: each client, and [`server::Http`].
@@ -365,7 +365,7 @@ impl<T: Transport> Shared<T> {
                         registration.queued = false;
                     }
                 }
-                if registration.owner {
+                if registration.owner && value.is_some() {
                     // The owner turns again soon, and its next turn moves the bytes of each call
                     // before it: it keeps the drive, and needs no wake while it runs.
                     self.watchers.retain(|&(waiter, _)| waiter != key);
@@ -564,8 +564,9 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Wakes one call to drive the connection, when none drives it. The call keeps its place, so
-    /// a call that drops before it drives wakes the next one.
-    fn vacate(&self, wakes: &mut Vec<Waker>) {
+    /// a call that drops before it drives wakes the next one. With no call that waits, the
+    /// connection leaves the order of its budget.
+    fn vacate(&mut self, wakes: &mut Vec<Waker>) {
         if self.driver.is_some() {
             return;
         }
@@ -580,7 +581,10 @@ impl<T: Transport> Shared<T> {
                     .find_map(|order| order.front())
                     .map(|(_, waker)| waker)
             });
-        wakes.extend(next.cloned());
+        match next {
+            Some(waker) => wakes.push(waker.clone()),
+            None => leave_order(self.transport.connection_mut()),
+        }
     }
 }
 

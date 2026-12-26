@@ -27,7 +27,7 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | `Inbound` queue | `limit` entries of a received region | `Inbound::new(limit, &budget)` |
 | `Outbound` queue | `limit` entries of an output region | `Outbound::new(limit, &budget)` |
 | Chunk-size line pool of an engine | A pool of one 16-byte slot for each `Outbound` entry | `Server::new` and `Client::new` |
-| Wait of an engine for the capacity of its joins | Its place in the order of the budget, in one allocation | `h1::Server::new`, `h1::Client::new`, and `h2::Connection::new` |
+| Wait for capacity | Its place in the order of the budget, which the first poll of a wait allocates | `h1::Server::new`, `h1::Client::new`, and `h2::Connection::new`. Also at the start of a TLS or QUIC handshake, until the handshake completes |
 | Join of a head or a trailer section that continues in the next received region | `head_bytes` or `trailer_bytes`, and the one allocation of the lease that owns the join | When the section continues in a later region, until the last view of it drops |
 | HPACK decoder | Its dynamic table and the room of one entry in progress: see [HPACK](hpack.md#limits) | `hpack::Decoder::new(limits, &budget)` |
 | Received head of HTTP/2 or HTTP/3 | `max_header_list_size` while its section decodes, then its own bytes and the one allocation of its lease | Each header section, until the application drops the head |
@@ -67,28 +67,30 @@ keep that charge in the release hook of the backing, which drops after the last 
 
 ## Wait for capacity
 
-When the budget cannot pay for a join now, the turn is `Progress::Blocked(Blocked::Capacity(n))`,
-and the connection waits for the `n` units:
+When the budget cannot pay now for a join or a call of rustls, the turn is
+`Progress::Blocked(Blocked::Capacity(n))`, and the connection waits for the `n` units:
 
 - The connections that wait for one budget go on in the order in which their waits started. A small
-  join that waits does not pass a large one.
+  need does not pass a large one.
 - A release gives its units to the first connection, and then to the next one while they are
   enough. It wakes only these connections, also on another thread. The units then belong to them.
 - A charge that the budget can pay at once does not wait, also while connections wait. So keep room
-  in the budget for the largest join: many small charges can delay it.
-- A connection that ends gives up its place.
-- A join that is larger than the whole budget ends the connection with `Kind::Overload`, because no
+  in the budget for the largest need: many small charges can delay it.
+- A connection has a place only while a call waits for it. The end or the drop of the last call
+  gives the place up, also when the application keeps the connection.
+- A need that is larger than the whole budget ends the connection with `Kind::Overload`, because no
   release can pay for it.
 
 Each call of the Tokio and rsasync bindings waits so, also when the connection has no deadline. A
 binding of your own polls the wait that `Io::capacity_wait()` lends: see
-[the binding loop](adapters.md#the-binding-loop).
+[the binding loop](adapters.md#the-binding-loop). For QUIC, `quic::Connection::capacity_wait()`
+lends it: drive the connection when its poll is ready.
 
 Do not hold the units that a connection waits for while your task awaits that connection. For
 example, drop the parts of a body first. Else only a deadline of the connection ends the wait.
 
-A handshake of TLS or QUIC has no place in this order, and a release does not wake it. It tries
-again at its next call or deadline.
+A QUIC connection waits only for a call of rustls. It ends with `Kind::Overload` when the budget
+cannot pay at once for the record of a packet or for the handshake data of the peer.
 
 ## TLS handshakes
 

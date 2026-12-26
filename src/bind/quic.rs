@@ -368,6 +368,8 @@ enum Place {
         connection: Box<quic::Connection>,
         _charge: Permit,
     },
+    /// Nowhere: the connection reached its terminal outcome.
+    Left,
 }
 
 /// What the send direction of a stream did.
@@ -442,8 +444,8 @@ struct Conn<S: Socket> {
     local: SocketAddr,
     /// The connection has work for the driver: a datagram, a call, or more events.
     dirty: bool,
-    /// The handshake waits for the verdict of the host trust service.
-    verdict: bool,
+    /// The handshake waits for the verdict of the host trust service, or for capacity.
+    waits: bool,
     /// The handles that the application holds: the connection and the halves of its streams.
     holders: usize,
     /// A listener gave the connection, and it waits for an accept.
@@ -613,7 +615,7 @@ impl<S: Socket> Conn<S> {
             deadline: None,
             local: connection.path().local,
             dirty: true,
-            verdict: false,
+            waits: false,
             holders: 0,
             queued: false,
             http: None,
@@ -881,7 +883,7 @@ impl<S: Socket> State<S> {
         match (&mut self.end, place) {
             (_, Place::Client { connection, .. }) => Some(f(conn, connection)),
             (End::Server(listener), Place::Server(handle)) => listener.with_connection(*handle, |c| f(conn, c)),
-            (End::Client(_), Place::Server(_)) => None,
+            _ => None,
         }
     }
 
@@ -954,7 +956,10 @@ impl<S: Socket> State<S> {
             let ready = !known && connection.peer_parameters().is_some();
             conn.peer_close = conn.peer_close.or_else(|| connection.peer_close());
             conn.local = connection.path().local;
-            conn.verdict = turn.progress == Progress::Blocked(Blocked::Verdict);
+            conn.waits = matches!(
+                turn.progress,
+                Progress::Blocked(Blocked::Verdict | Blocked::Capacity(_))
+            );
             if matches!(turn.progress, Progress::Terminal(_)) {
                 conn.last = Some((connection.traffic(), connection.recovery()));
             }
@@ -1006,8 +1011,8 @@ impl<S: Socket> State<S> {
         });
     }
 
-    /// The connection of `key` reached its terminal outcome: it leaves the listener, and its slot
-    /// frees when the application holds no handle of it.
+    /// The connection of `key` reached its terminal outcome: its core connection drops, with its
+    /// memory and its wait for capacity. Its slot frees when the application holds no handle of it.
     fn terminal(&mut self, key: Key, outcome: Result<(), Error>, wakes: &mut Vec<Waker>) {
         let Some(slot) = self.slots.get_mut(key.index) else {
             return;
@@ -1024,8 +1029,9 @@ impl<S: Socket> State<S> {
             conn.queued = false;
             self.accepts.retain(|queued| *queued != key);
         }
-        if let (End::Server(listener), Place::Server(handle)) = (&mut self.end, place) {
-            listener.remove(*handle);
+        let left = core::mem::replace(place, Place::Left);
+        if let (End::Server(listener), Place::Server(handle)) = (&mut self.end, left) {
+            listener.remove(handle);
             if let Some(by_slot) = self.by_slot.get_mut(handle.slot()) {
                 *by_slot = None;
             }
@@ -1170,10 +1176,10 @@ impl<S: Socket> State<S> {
     /// The first connection of a client endpoint that `is` selects, and that did not end.
     fn client(&self, is: impl Fn(&quic::Connection) -> bool) -> Option<Key> {
         self.slots.iter().enumerate().find_map(|(index, slot)| {
-            let (Place::Client { connection, .. }, conn) = slot.entry.as_deref()? else {
+            let (Place::Client { connection, .. }, _) = slot.entry.as_deref()? else {
                 return None;
             };
-            (!conn.terminal && is(connection)).then_some(Key {
+            is(connection).then_some(Key {
                 index,
                 generation: slot.generation,
             })
@@ -1252,13 +1258,20 @@ impl<S: Socket> State<S> {
             .min_by_key(|at| at.as_nanos())
     }
 
-    /// Gives work to each connection whose verdict came. Else the task of `cx` wakes when it comes.
-    fn poll_verdicts(&mut self, cx: &mut Context<'_>) {
-        for slot in &mut self.slots {
-            if let Some((Place::Client { connection, .. }, conn)) = slot.entry.as_deref_mut()
-                && conn.verdict
-            {
-                conn.dirty |= connection.poll_verdict(cx).is_ready();
+    /// Gives work to each connection whose verdict or capacity came. Else the task of `cx` wakes when
+    /// it comes.
+    fn poll_waits(&mut self, cx: &mut Context<'_>) {
+        for index in 0..self.slots.len() {
+            let slot = &self.slots[index];
+            if slot.entry.as_deref().is_some_and(|(_, conn)| conn.waits) {
+                let key = Key {
+                    index,
+                    generation: slot.generation,
+                };
+                self.with(key, |conn, connection| {
+                    conn.dirty |= connection.poll_verdict(cx).is_ready()
+                        && connection.capacity_wait().is_none_or(|wait| wait.poll(cx).is_ready());
+                });
             }
         }
     }
@@ -1292,8 +1305,6 @@ impl<S: Socket> State<S> {
                 generation: self.slots[index].generation,
             };
             if self.conn(key).is_some_and(|conn| !conn.terminal) {
-                // The connection of a client stays in its slot, so its channels end here.
-                let _retired = self.with(key, |_, connection| connection.retire());
                 self.terminal(key, Err(error), wakes);
             }
         }
@@ -1438,7 +1449,7 @@ impl<S: Socket> Driver<S> {
                     for (port, free) in ports.iter().zip(&mut free) {
                         *free = port.out.is_empty();
                     }
-                    state.poll_verdicts(cx);
+                    state.poll_waits(cx);
                     moved |= state.dirty(&free);
                     let done = state.closing.is_some() && state.drained();
                     (state.deadline(&free), answer, done)
@@ -2791,11 +2802,14 @@ impl<S: Socket> State<S> {
     /// The application dropped a half of stream `id` of the connection of `key`. A direction that
     /// did not end resets or stops with [`DROP_CODE`]. After the last half, the stream closes.
     fn drop_half(&mut self, key: Key, id: StreamId, half: Half, wakes: &mut Vec<Waker>) {
+        let last = self.conn(key).and_then(|conn| conn.stream(id)).is_some_and(|stream| {
+            stream.halves = stream.halves.saturating_sub(1);
+            stream.done()
+        });
         self.with(key, |conn, connection| {
-            let Ok(at) = conn.at(id) else {
+            let Some(stream) = conn.stream(id) else {
                 return;
             };
-            let stream = &conn.streams[at];
             let _ended = match half {
                 Half::Send if stream.sending == Some(Sending::Open) => conn.reset(id, DROP_CODE, connection),
                 Half::Recv if stream.inflow.as_ref().is_some_and(|inflow| !inflow.ended()) => {
@@ -2803,14 +2817,18 @@ impl<S: Socket> State<S> {
                 }
                 Half::Send | Half::Recv => Ok(()),
             };
-            let stream = &mut conn.streams[at];
-            stream.halves = stream.halves.saturating_sub(1);
-            if stream.done() {
+            if last {
                 let _closed = connection.close_stream(id);
-                conn.streams.remove(at);
             }
             conn.dirty = true;
         });
+        // The state of the stream goes also after the core connection left.
+        if last
+            && let Some(conn) = self.conn(key)
+            && let Ok(at) = conn.at(id)
+        {
+            conn.streams.remove(at);
+        }
         self.let_go(key, wakes);
     }
 }

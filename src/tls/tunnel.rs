@@ -11,7 +11,7 @@ use super::Tls;
 use crate::client::alpn::Idle;
 use crate::client::proxy::{self, Destination, Proxy, socks};
 use crate::client::{Limits, Request};
-use crate::drive::{Error, Inbound, Kind, Outbound, Progress, Turn};
+use crate::drive::{CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn};
 use crate::h1::{self, ClientEvent};
 use crate::host::{Connection, Engine};
 use crate::link::{heads, queues};
@@ -110,6 +110,14 @@ impl<E: Engine> Connection<Tls<E>> {
 }
 
 impl Tunnel {
+    pub(super) fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        let outer = self.outer.as_mut().and_then(|tls| tls.capacity_wait());
+        outer.or_else(|| match &mut self.connect {
+            Some(Connect::Http(connect)) => connect.capacity_wait(),
+            _ => None,
+        })
+    }
+
     pub(super) fn drive<E: Engine>(
         &mut self,
         origin: &mut Tls<E>,

@@ -331,7 +331,6 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 
 | Kind | Reason | Recovery |
 | --- | --- | --- |
-| `Overload` | `the TLS handshake waits for capacity: release capacity of its budget, and call again` | The budget cannot pay for the next step of the handshake, and the handshake has no deadline. A release [does not wake it](limits.md#wait-for-capacity) |
 | `Overload` | `reset streams hold each stream slot: close one of them, and call again` | One task owns the HTTP/2 connection through a `Socket`. Close each stream whose handler ended: see [handler slots](http2.md#handler-slots) |
 | `Overload` | `the budget cannot charge the pool of this thread` or `the allocator refused the pool of this thread` | The thread could not make its pool at its first use. Release capacity, and call again |
 | `Misuse` | `the slot layout of the pools makes no pool` | Give `Pools::new` a slot with a size other than zero |

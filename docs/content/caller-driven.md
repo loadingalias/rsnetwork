@@ -193,8 +193,8 @@ To run a connection over the socket:
 | `capacity` | The budget gave the connection its units: the poll of `connection.capacity_wait()` is ready |
 | `deadline` | The clock of the connection reaches it |
 
-A `Wait` with none of these fields waits for your code. In a TLS handshake, release capacity. On
-HTTP/2, close a stream that a reset ended. Then call the connection again.
+A `Wait` with none of these fields waits for your code: on HTTP/2, close a stream that a reset
+ended. Then call the connection again.
 
 Register `tcp.socket()` with your poller. Do not read or write it yourself.
 

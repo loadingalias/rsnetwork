@@ -398,10 +398,10 @@ pub trait Io: sealed::Sealed {
     /// ([`Blocked::Parent`]).
     fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()>;
 
-    /// The wait of the connection for capacity of its budget, or `None` when no poll can end its
-    /// wait. Poll it in each wait of the connection, whatever [`wait`](Self::wait) names: output
-    /// that waits can hide [`Blocked::Capacity`]. A TLS handshake that waits for capacity lends
-    /// none: only a release that the host sees, or its deadline, ends that wait.
+    /// The wait of the connection for capacity of its budget, or `None` when it needs none. Poll it
+    /// in each wait of the connection, whatever [`wait`](Self::wait) names: output that waits can
+    /// hide [`Blocked::Capacity`]. To keep the connection with no more polls,
+    /// [`stop`](CapacityWait::stop) the wait.
     fn capacity_wait(&mut self) -> Option<&mut CapacityWait>;
 
     /// Gives the end of the connection when it can drop, and `None` before that: drive on, and
@@ -663,6 +663,13 @@ impl<E: Engine> Io for Connection<E> {
             Wait::Ended(end) if self.reset || self.outbound.outstanding().is_empty() => Some(end),
             _ => None,
         }
+    }
+}
+
+/// Gives up the place of `connection` in the order of its budget, when no call polls it any more.
+pub(crate) fn leave_order(connection: &mut impl Io) {
+    if let Some(wait) = connection.capacity_wait() {
+        wait.stop();
     }
 }
 

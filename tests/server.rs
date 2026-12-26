@@ -977,6 +977,60 @@ fn over_tls_a_head_in_two_records_waits_for_a_full_budget_and_goes_on_after_a_re
     assert!(server.request(at(0)).unwrap().is_some());
 }
 
+/// Two servers in a TLS handshake, and one with a part of a request head over TCP, wait for one
+/// budget. The units of one step of a handshake pay for the step of each server, one after the
+/// other: a server uses the units that its wait got, and gives them back.
+#[cfg(feature = "os-entropy")]
+#[test]
+fn two_handshakes_and_a_head_that_wait_for_one_budget_go_on_in_the_order_of_their_waits() {
+    let memory = budget();
+    let config = server_config(&[b"http/1.1"]);
+    let tls = || Http::tls(&config, (LIMITS, TLS), clock(), &memory).unwrap();
+    let mut servers = [tls(), tls(), Http::plain(LIMITS, clock(), &memory).unwrap()];
+    let mut held = memory.reserve(memory.available()).unwrap();
+    let hello = tls_client(&[b"http/1.1"]).output(&mut own_regions()).unwrap().region;
+    let parts = [hello.bytes(), hello.bytes(), b"GET / HTTP/1.1\r\n"];
+    let mut needs = [0; 3];
+    for ((server, part), need) in servers.iter_mut().zip(parts).zip(&mut needs) {
+        // The engine can write to this region, so it needs none of its own from the full budget.
+        server
+            .received(Backing::from(part.to_vec()), ENDPOINT, 1 << 20)
+            .unwrap();
+        assert!(server.request(at(0)).unwrap().is_none());
+        let Wait::Until {
+            blocked: Blocked::Capacity(units),
+            ..
+        } = server.wait()
+        else {
+            panic!("the server waits for {:?}", server.wait());
+        };
+        *need = units;
+    }
+    let ready = |servers: &mut [Http; 3]| {
+        let mut cx = Context::from_waker(Waker::noop());
+        servers
+            .each_mut()
+            .map(|server| server.capacity_wait().is_none_or(|wait| wait.poll(&mut cx).is_ready()))
+    };
+    assert_eq!(ready(&mut servers), [false; 3]);
+    let [handshake, _, head] = needs;
+    // The units are enough for the head, which waits behind the handshakes.
+    drop(held.split(head).unwrap());
+    assert_eq!(ready(&mut servers), [false; 3]);
+    drop(held.split(handshake - head).unwrap());
+    for (index, given) in [[true, false, false], [true, true, false]].into_iter().enumerate() {
+        assert_eq!(ready(&mut servers), given);
+        assert!(servers[index].request(at(0)).unwrap().is_none());
+        assert!(
+            !take(&mut servers[index]).is_empty(),
+            "server {index} sends its first flight"
+        );
+    }
+    assert_eq!(ready(&mut servers), [true; 3]);
+    give(&mut servers[2], b"Host: server.test\r\n\r\n");
+    assert!(servers[2].request(at(0)).unwrap().is_some());
+}
+
 #[cfg(feature = "os-entropy")]
 #[test]
 fn over_tls_a_client_that_selects_another_protocol_ends_the_server() {

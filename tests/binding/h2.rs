@@ -1,23 +1,27 @@
 //! The loopback HTTP/2 peer for both runtime bindings, and the cases of a server that waits for its
 //! budget, on HTTP/1.1, on HTTP/2 and in a TLS handshake, or for a stream slot.
 
+use core::future::{join, poll_fn};
 use core::net::SocketAddr;
-use core::pin::pin;
-use core::task::{Context, Waker};
+use core::task::Poll;
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
-use std::time::Instant;
 
+use rsnetwork::bind::client::Http1;
 use rsnetwork::bind::server::Http;
 use rsnetwork::bind::{self, Share, Transport};
 use rsnetwork::buffer::Lease;
+use rsnetwork::capacity::Budget;
+use rsnetwork::client;
 use rsnetwork::drive::Kind;
 use rsnetwork::server::{self, Cleartext};
 
 use super::Clock;
-use super::support::{H2, PATIENCE, TLS, budget, core_h2_server, ok, server_config, server_limits};
+use super::support::{
+    H2, PATIENCE, TLS, budget, core_h2_server, get, ok, server_config, server_limits, until_a_wait, waits,
+};
 
 /// Encodes a frame header and its payload (RFC 9113, section 4.1).
 pub(super) fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -152,19 +156,11 @@ pub(super) async fn starve<B: Share<Connection = server::Http>>(
     };
     let memory = budget();
     let mut server = bind(server::Http::plain(limits, Clock.domain(), &memory).unwrap());
-    // One unit stays free: a new wait for it ends at once, except behind the wait of the server.
     let held = memory.reserve(memory.available() - 1).unwrap();
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     let peer = thread::spawn(move || {
         client.write_all(&first).unwrap();
-        let started = Instant::now();
-        while pin!(memory.acquire(1))
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready()
-        {
-            assert!(started.elapsed() < PATIENCE, "the server does not wait for its budget");
-            thread::sleep(Duration::from_millis(1));
-        }
+        until_a_wait(&memory);
         client.write_all(&rest).unwrap();
         drop(held);
         let (mut reply, mut bytes) = (Vec::new(), [0; 1024]);
@@ -184,26 +180,71 @@ pub(super) async fn starve<B: Share<Connection = server::Http>>(
     peer.join().unwrap();
 }
 
-/// The TLS handshake of the server that `bind` makes has no deadline, and no release of its budget
-/// wakes it. So its call refuses when the budget cannot pay for the next step. The slots of the
-/// server hold a whole record each, so no input region meets the full budget first.
-pub(super) async fn starve_a_handshake<B: Share<Connection = server::Http>>(
-    mut client: TcpStream,
-    bind: impl FnOnce(server::Http) -> Http<B>,
-) {
+/// Completes the TLS handshake of `client`, and one exchange, with the server that `bind` makes, while
+/// another owner holds the budget of the server. The server has no deadline, and the client sends
+/// nothing after its ClientHello, so only the release can wake the server. The slots of the server
+/// hold a whole record each, so no input region meets the full budget first.
+pub(super) async fn starve_a_handshake<B, C>(mut client: Http1<C>, bind: impl FnOnce(server::Http) -> Http<B>)
+where
+    B: Share<Connection = server::Http>,
+    C: Transport<Connection = client::Http1>,
+{
     let limits = server::Limits {
         head_timeout: None,
         ..server_limits()
     };
     let memory = budget();
     let mut server = bind(server::Http::tls(&server_config(), (limits, TLS), Clock.domain(), &memory).unwrap());
-    let _held = memory.reserve(memory.available()).unwrap();
-    // One complete record.
-    client.write_all(b"\x16\x03\x01\x00\x01\x01").unwrap();
-    let refused = server.request().await.err().unwrap().to_string();
-    // Each refusal of a full budget has this kind, so the text tells which one it is.
-    assert!(
-        refused.starts_with("overload: the TLS handshake waits for capacity"),
-        "{refused}"
-    );
+    let held = memory.reserve(memory.available() - 1).unwrap();
+    let release = thread::spawn(move || {
+        until_a_wait(&memory);
+        drop(held);
+    });
+    let serve = async {
+        let mut exchange = server.request().await.unwrap().expect("a request");
+        exchange.respond(&ok(Some(0))).await.unwrap();
+        drop(exchange);
+        // The connection sends the rest of the response, and ends when the client closes.
+        drop(server.request().await);
+    };
+    let ask = async {
+        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.response().await.unwrap();
+        client.close().await.unwrap();
+    };
+    join!(serve, ask).await;
+    release.join().unwrap();
+}
+
+/// A call of a server meets the full budget in the middle of a request head, and drops. The server
+/// stays, and no other connection waits behind it: first a server that many handles can share, and
+/// then one that a task owns.
+pub(super) async fn cancel_a_wait<S, O>(
+    clients: [TcpStream; 2],
+    share: impl FnOnce(server::Http) -> Http<S>,
+    own: impl FnOnce(server::Http) -> O,
+) where
+    S: Share<Connection = server::Http>,
+    O: Transport<Connection = server::Http>,
+{
+    let memory = budget();
+    let core = || server::Http::plain(server_limits(), Clock.domain(), &memory).unwrap();
+    let (mut shared, mut owned) = (share(core()), own(core()));
+    let _held = memory.reserve(memory.available() - 1).unwrap();
+    for mut client in &clients {
+        client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+    }
+    drop_in_its_wait(&memory, shared.request()).await;
+    drop_in_its_wait(&memory, bind::until(&mut owned, server::Http::request)).await;
+}
+
+async fn drop_in_its_wait(memory: &Budget, call: impl Future) {
+    let mut call = Box::pin(call);
+    poll_fn(|cx| {
+        assert!(call.as_mut().poll(cx).is_pending());
+        if waits(memory) { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
+    drop(call);
+    assert!(!waits(memory));
 }

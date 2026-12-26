@@ -36,13 +36,9 @@ impl Connection {
             let own = self.own.get();
             // A call in a state that holds a message works on that message too.
             let bytes = if ready { visible.max(self.message) } else { visible };
-            if let Err(units) = self.held.charge(own.work(self.cost.read, bytes)) {
-                self.wait = Some(Blocked::Capacity(units));
-                return Ok(());
-            }
-            if let Err(units) = self.output.charge(output(&own)).map_err(|_| output(&own)) {
-                self.held.after(0, &own);
-                self.wait = Some(Blocked::Capacity(units));
+            let call = own.work(self.cost.read, bytes);
+            self.wait = self.held.admit(call, &mut self.output, output(&own))?;
+            if self.wait.is_some() {
                 return Ok(());
             }
             work.add(visible, 1);

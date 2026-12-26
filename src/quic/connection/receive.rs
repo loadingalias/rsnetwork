@@ -114,9 +114,9 @@ impl Connection {
 
     /// Runs the timers at `now`, and the work that waits: the events of the streams, the frames
     /// after an event, and the handshake work that a limit of a turn or the budget stopped. Gives
-    /// the next event. Call it at the deadline of the last turn, when capacity is free, after the
-    /// last [`transmit`](Self::transmit), and again while it gives an event or
-    /// [`Progress::Pending`].
+    /// the next event. Call it at the deadline of the last turn, when the poll of
+    /// [`capacity_wait`](Self::capacity_wait) is ready, after the last [`transmit`](Self::transmit),
+    /// and again while it gives an event or [`Progress::Pending`].
     pub fn drive(&mut self, now: Instant) -> (Option<Event>, Turn) {
         let mut work = Work::default();
         self.more = false;
@@ -126,6 +126,7 @@ impl Connection {
         let event = self.next_event(&mut work, now);
         if self.live().is_err() {
             self.channels.retire();
+            self.held.wait = None;
         }
         // A scan that a limit of the turn stopped goes on in the next turn, and so does a packet
         // whose keys came.

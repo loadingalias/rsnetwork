@@ -115,16 +115,14 @@ impl<C: Io> Socket<C> {
     /// Calls `call` with the time now until it gives a value, and gives that value. After each
     /// call that gives `None`, it moves the bytes of the connection and waits as they say: until
     /// the socket can read or write what the connection waits for, until a slot returns to the
-    /// pool of the thread, until the budget gives the capacity of a join, or until its next
-    /// deadline.
+    /// pool of the thread, until the budget gives capacity, or until its next deadline.
     /// Gives `None` when the connection released, and a call after the release gave `None` too.
     ///
     /// After the call that gives the value, it writes the output of that call, with no wait.
     /// Each turn that does not wait takes from the cooperative budget of the task. After 32 turns
     /// in one poll, the call lets the other tasks of its thread run. Refuses with the error of
     /// `call` or of the socket, and as [`bind::until`] does when only your code can end the wait:
-    /// release capacity for a TLS handshake, or close an HTTP/2 stream that a reset ended. Then call
-    /// again.
+    /// close an HTTP/2 stream that a reset ended, and call again.
     ///
     /// Drop the future to stop waiting: the connection keeps its state, and the next call goes
     /// on from it.

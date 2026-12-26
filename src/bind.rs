@@ -9,7 +9,7 @@
 //!   its clock, its cooperative yield, and its close.
 //! - [`Share`] holds the lock and the pointer of a connection that many handles share. An
 //!   example is an HTTP/2 connection whose streams run in tasks of their own. The record of the
-//!   handles that wait, and the wake rules, are those of [`host::shared`].
+//!   handles that wait, and the wake rules, are those of [`host::shared`](crate::host::shared).
 //! - [`client::Spawn`] lets a shared HTTP/2 client start, cancel and join its driver task.
 //!
 //! Then [`client::Http1`], [`client::Http2`], [`server::Http`], and `tls::Stream` on that socket
@@ -28,9 +28,9 @@ use core::pin::{Pin, pin};
 use core::task::{Context, Poll, ready};
 use std::io;
 
-use crate::drive::{Blocked, Error, Kind, Outstanding};
+use crate::drive::{Error, Kind, Outstanding};
 use crate::host::shared::{self, Interest as _, Sealed as _, Step, Streams, Turn, Waits, waking};
-use crate::host::{self, Io, Pools};
+use crate::host::{Io, Pools, leave_order};
 use crate::time::{Deadline, Instant};
 
 #[cfg(all(
@@ -73,13 +73,6 @@ pub mod websocket;
 /// The turns of one poll of a call. Then the call lets the other tasks of its thread run, and goes
 /// on in its next poll.
 const TURNS_PER_POLL: u32 = 32;
-
-/// The refusal of a TLS handshake that waits for capacity with no deadline: a release does not wake
-/// it.
-const CAPACITY: Error = Error::new(
-    Kind::Overload,
-    "the TLS handshake waits for capacity: release capacity of its budget, and call again",
-);
 
 /// The refusal of a call that waits for a stream slot, when no other handle can close a stream.
 const STREAMS: Error = Error::new(
@@ -250,15 +243,16 @@ pub enum Hold {
 /// After each call that gives `None`, the transport moves the bytes of the connection, and the
 /// task waits as the transport says. Gives `None` when the connection released, and a call after
 /// the release gave `None` too. Refuses with the error of `call` or of the transport, and with
-/// [`Kind::Overload`] when only the caller can end the wait: a TLS handshake waits for capacity with
-/// no deadline, or reset streams hold each stream slot of an HTTP/2 connection.
+/// [`Kind::Overload`] when only the caller can end the wait: reset streams hold each stream slot of
+/// an HTTP/2 connection.
 ///
 /// Drop the future to stop waiting: the connection keeps its state, and the next call goes on
-/// from it.
+/// from it. The connection has a place in the order of its budget only while a call waits.
 pub async fn until<B: Transport, T>(
     transport: &mut B,
     mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
+    let mut transport = DropGuard::new(transport, |transport| leave_order(transport.connection_mut()));
     let mut timer = pin!(B::Timer::default());
     let mut state = B::Call::default();
     let mut waits = None;
@@ -273,8 +267,8 @@ pub async fn until<B: Transport, T>(
                 Turn::Done(value, _) => return Poll::Ready(Ok(value)),
                 Turn::Now => ready!(B::proceed(cx)),
                 Turn::Wait(interest) => {
-                    if let Some(refused) = stuck(transport, interest) {
-                        return Poll::Ready(Err(refused));
+                    if B::Interest::default().covers(interest) {
+                        return Poll::Ready(Err(STREAMS));
                     }
                     if !transport.ready(cx, interest, timer.as_mut(), &mut state)? {
                         waits = Some(interest);
@@ -287,19 +281,6 @@ pub async fn until<B: Transport, T>(
         Poll::Pending
     })
     .await
-}
-
-/// The refusal of a wait for `interest`, when it has no event.
-fn stuck<B: Transport>(transport: &B, interest: B::Interest) -> Option<Error> {
-    B::Interest::default()
-        .covers(interest)
-        .then(|| match transport.connection().wait() {
-            host::Wait::Until {
-                blocked: Blocked::Streams,
-                ..
-            } => STREAMS,
-            _ => CAPACITY,
-        })
 }
 
 /// Moves the bytes of the connection of `transport` until its release: its end, after the
@@ -502,24 +483,16 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
                         };
                         let turn = |link: &mut Link<B, A>| {
                             let state = state.get_or_insert_default();
-                            let turn = if owner {
+                            if owner {
                                 let at = *now.get_or_insert_with(|| {
                                     link.socket
                                         .connection()
                                         .wake_time(Waits::Connection)
                                         .unwrap_or_else(B::now)
                                 });
-                                link.socket.turn_at(call, state, hold, at)?
+                                link.socket.turn_at(call, state, hold, at)
                             } else {
-                                link.socket.turn(call, state, hold)?
-                            };
-                            match turn {
-                                // A wait for a stream slot goes on: another handle that closes its
-                                // stream wakes the call.
-                                Turn::Wait(interest) if stuck(&link.socket, interest) == Some(CAPACITY) => {
-                                    Err(CAPACITY)
-                                }
-                                turn => Ok(turn),
+                                link.socket.turn(call, state, hold)
                             }
                         };
                         shared.turn(registration, cx.waker(), turn, wakes)

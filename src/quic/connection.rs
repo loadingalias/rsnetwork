@@ -63,7 +63,7 @@ use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
 use crate::diagnostic::capture::Datagram;
 use crate::diagnostic::qlog::{self, Initiator, Trace};
 use crate::diagnostic::{Capture, Sink, Sinks};
-use crate::drive::{Blocked, Ecn, Error, Kind, Progress, Turn, TurnLimits, Work};
+use crate::drive::{Blocked, CapacityWait, Ecn, Error, Kind, Progress, Turn, TurnLimits, Work};
 use crate::tls::host_trust::{Pending, Verdict, verified};
 use crate::tls::memory::{self, ClientStore, Cost, Held, Own, Owns, Promised};
 use crate::tls::{self, Facts, Negotiated};
@@ -2022,6 +2022,12 @@ impl Connection {
         self.pending
             .as_ref()
             .map_or(Poll::Ready(()), |pending| pending.poll(cx))
+    }
+
+    /// The wait of the handshake for capacity of the budget ([`Blocked::Capacity`]), or `None` when
+    /// it waits for none. Drive the connection when its poll is ready.
+    pub fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
+        self.held.wait.as_mut().and_then(CapacityWait::waiting)
     }
 
     /// What the handshake negotiated, or `None` before it completed.

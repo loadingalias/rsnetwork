@@ -1,18 +1,20 @@
 //! HTTP/2 on the Tokio binding (N213): streams of one connection in tasks of their own, the N103
 //! and N104 cases whose result depends on the socket, the timer, or the tasks, the close of a
 //! server, which joins each handler task, and the N203 floods. It also has the wait of a server for
-//! its budget (N716), on HTTP/1.1 and on HTTP/2. Each case runs on a current-thread and on a
-//! multi-thread runtime.
+//! its budget (N716, N717), on HTTP/1.1, on HTTP/2, and in a TLS handshake. Each case runs on a
+//! current-thread and on a multi-thread runtime.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
-#![feature(tcp_linger)]
+#![feature(future_join, tcp_linger)]
 
 #[path = "../../tests/binding/h2.rs"]
 mod peer;
 #[expect(dead_code, reason = "the HTTP/2 cases use only the HTTP/2 helpers and the proxy")]
 mod support;
-use peer::{C31, STARVED, STREAMS, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake};
+use peer::{
+    C31, STARVED, STREAMS, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake,
+};
 
 use core::alloc::Layout;
 use core::future::poll_fn;
@@ -989,15 +991,28 @@ fn a_head_that_meets_a_full_budget_gets_its_response_after_a_release() {
 }
 
 #[test]
-fn a_handshake_with_no_deadline_refuses_while_its_budget_is_full() {
+fn a_tls_handshake_that_meets_a_full_budget_completes_after_a_release() {
     on_each_runtime(|| async {
         let (listener, address) = support::listener().await;
-        let client = TcpStream::connect(address).unwrap();
+        let client = support::client(Transport::Tls, address).await;
         let (stream, _) = listener.accept().await.unwrap();
         let slot = Layout::array::<u8>(RECORD_BYTES_MAX).unwrap();
         let pools = Pools::new(&support::budget(), NonZeroU32::MIN, slot);
         let bind = |core| Http::new(core, stream, pools).unwrap();
         within(starve_a_handshake(client, bind)).await;
+    });
+}
+
+#[test]
+fn a_call_that_drops_in_its_wait_for_capacity_holds_back_no_other_connection() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let clients = [(); 2].map(|()| TcpStream::connect(address).unwrap());
+        let [(shared, _), (owned, _)] = [listener.accept().await.unwrap(), listener.accept().await.unwrap()];
+        let pools = || support::pools(&support::budget());
+        let share = |core| Http::new(core, shared, pools()).unwrap();
+        let own = |core| Socket::new(core, owned, pools()).unwrap();
+        within(cancel_a_wait(clients, share, own)).await;
     });
 }
 

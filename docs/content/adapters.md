@@ -66,7 +66,7 @@ with `use rsnetwork::host::Io as _;`.
 | Time | The `ClockDomain` of `Connection::new`, and an `Instant` at each drive | A monotonic clock. A host with no clock gives `None` |
 | Transport failure | `Io::reset()` | A reset or a failed write: no byte comes or goes after it. A body that did not end ends `Outcome::Reset(None)`, and `release()` does not wait for the output |
 | Wait and wake | `Io::wait()` | `Now`, `Until { blocked, deadline }`, `Linger { deadline }`, or `Ended(result)`, from the last turn |
-| Wait for capacity | `Io::capacity_wait()` | The wait of the connection for its budget, or `None` when no poll can help. Its first poll takes a place in the [order of the budget](limits.md#wait-for-capacity). Poll it in each wait, whatever `wait()` names: output that waits can hide `Blocked::Capacity`. When the poll is ready, drive the connection |
+| Wait for capacity | `Io::capacity_wait()` | The wait of the connection for its budget, or `None` when it needs no capacity. Its first poll takes a place in the [order of the budget](limits.md#wait-for-capacity). Poll it in each wait, whatever `wait()` names: output that waits can hide `Blocked::Capacity`. When the poll is ready, drive the connection. To keep the connection with no more polls, call `CapacityWait::stop`: a place that no task polls holds back each connection behind it |
 | Drive with no call | `Io::advance(now)` | One turn with no call of your code: the connection takes the bytes that came, moves the TLS handshake and the close, and keeps each event for the next call. Use it while a call that made its effect waits for its output to go. It refuses as the calls of the connection do |
 | Output that did not go | `Io::outstanding()` | The regions of the output queue, and `unqueued_bytes`: over TLS, the plaintext that waits for its seal and the records that wait for a place in the queue. `is_empty()` is `true` only when the transport accepted each byte |
 | Half-close | `Wait::Linger { deadline }` | Only the [server](server.md#linger) gives it, after its last output: shut down the write side of the transport once, give each received byte, and call again at `deadline` |
@@ -92,7 +92,7 @@ Wait only for the cause that `Until` names:
 | `Blocked::Input` | Bytes arrive, or the input ends |
 | `Blocked::Output` | The transport accepts output |
 | `Blocked::InputOrOutput` | The first of these two. Go on receiving: a peer can wait for that before it receives itself |
-| `Blocked::Capacity(n)` | The poll of the wait that `Io::capacity_wait()` lends is ready: the budget gave `n` units to the connection. A TLS handshake lends no wait: wake the connection after your code released capacity |
+| `Blocked::Capacity(n)` | The poll of the wait that `Io::capacity_wait()` lends is ready: the budget gave `n` units to the connection |
 | `Blocked::Streams` | HTTP/2 only: your code closes a stream that a reset ended |
 | `Blocked::Verdict` | The verdict of the [trust service of the host](host-trust.md#drive-the-connection-yourself) on the server came: `Io::poll_verdict` is ready |
 | `Blocked::Parent { reads }` | The parent of an [attached channel](attached-channels.md#drive-a-channel-yourself) told it something: `Io::poll_verdict` is ready. While `reads` is `true`, also when bytes arrive or the input ends |

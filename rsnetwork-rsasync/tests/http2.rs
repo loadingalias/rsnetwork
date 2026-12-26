@@ -1,7 +1,7 @@
 //! HTTP/2 on the rsasync binding (N209): the streams of one connection in tasks of their own, on
 //! the local workers and on the movable pool. The client owns its driver and joins it at close.
 //! The server joins each handler task. Includes stream deadlines, shutdown, the N203 floods, and the
-//! wait of a server for its budget (N716), on HTTP/1.1 and on HTTP/2.
+//! wait of a server for its budget (N716, N717), on HTTP/1.1, on HTTP/2, and in a TLS handshake.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -11,6 +11,7 @@
 ))]
 // The proxy of the support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
+#![feature(future_join)]
 
 #[expect(
     dead_code,
@@ -20,7 +21,9 @@
 mod support;
 #[path = "../../tests/binding/h2.rs"]
 mod peer;
-use peer::{C31, STARVED, STREAMS, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake};
+use peer::{
+    C31, STARVED, STREAMS, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake,
+};
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
@@ -603,13 +606,25 @@ each_mode! {
     }
 
     #[test]
-    fn a_handshake_with_no_deadline_refuses_while_its_budget_is_full() {
+    fn a_tls_handshake_that_meets_a_full_budget_completes_after_a_release() {
         mode::run(|| async {
             let (mut listener, address) = mode::listener().await;
-            let client = TcpStream::connect(address).unwrap();
+            let client = mode::client(Transport::Tls, address).await;
             let stream = mode::accept(&mut listener).await;
             let bind = |core| Http::new(core, stream, support::pools()).unwrap();
             within(starve_a_handshake(client, bind)).await;
+        });
+    }
+
+    #[test]
+    fn a_call_that_drops_in_its_wait_for_capacity_holds_back_no_other_connection() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let clients = [(); 2].map(|()| TcpStream::connect(address).unwrap());
+            let [shared, owned] = [mode::accept(&mut listener).await, mode::accept(&mut listener).await];
+            let share = |core| Http::new(core, shared, support::pools()).unwrap();
+            let own = |core| Socket::new(core, owned, support::pools()).unwrap();
+            within(cancel_a_wait(clients, share, own)).await;
         });
     }
 

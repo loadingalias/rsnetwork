@@ -29,7 +29,7 @@ use rsnetwork::tls::{
     ServerOptions, Trust,
 };
 
-use crate::support::{At, CA, SERVER, budget};
+use crate::support::{At, CA, SERVER, budget, until_a_wait};
 
 pub(crate) mod attached;
 
@@ -542,6 +542,27 @@ pub(crate) async fn a_keep_alive_holds_an_idle_connection_open_past_its_idle_tim
     assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
 }
 
+/// The budget of the client pays for the packets of the handshake, and for no call of rustls, until
+/// another owner releases its units.
+pub(crate) async fn a_handshake_that_meets_a_full_budget_completes_after_a_release<B: Binding>() {
+    let (client_config, server_config) = configs();
+    let server = B::server(listener(&server_config, Limits::DEFAULT)).await;
+    let client = B::client().await;
+    let memory = budget();
+    let path = client.path(server.local_addr()).unwrap();
+    let core = quic::Connection::client(&client_config, NAME, path, Limits::DEFAULT, &memory, B::now()).unwrap();
+    let held = memory.reserve(memory.available() - 64 * 1024).unwrap();
+    let release = std::thread::spawn(move || {
+        until_a_wait(&memory);
+        drop(held);
+    });
+    let (at_client, at_server) = B::within(join!(client.connect(core), server.accept())).await;
+    echo::<B>(at_client.as_ref().unwrap(), at_server.as_ref().unwrap(), b"after", 3).await;
+    release.join().unwrap();
+    drop((at_client, at_server));
+    assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
+}
+
 pub(crate) async fn a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connection_goes_on_after_its_path_validation<
     B: Binding,
 >() {
@@ -669,6 +690,11 @@ macro_rules! cases {
         fn a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout() {
             $run(quic_api::a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout::<$binding>);
         }
+        #[test]
+        fn a_handshake_that_meets_a_full_budget_completes_after_a_release() {
+            $run(quic_api::a_handshake_that_meets_a_full_budget_completes_after_a_release::<$binding>);
+        }
+
         #[test]
         fn a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connection_goes_on_after_its_path_validation() {
             $run(quic_api::a_rebind_moves_the_endpoint_to_a_new_socket_and_the_connection_goes_on_after_its_path_validation::<$binding>);

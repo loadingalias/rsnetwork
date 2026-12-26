@@ -5,13 +5,14 @@
 use core::future::poll_fn;
 use core::net::SocketAddr;
 use core::num::{NonZeroU64, NonZeroUsize};
-use core::pin::Pin;
-use core::task::Poll;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::{ErrorKind, Read as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use rsnetwork::bind::client::{Http, Selected, Spawn};
 use rsnetwork::body::Collect;
@@ -115,6 +116,23 @@ impl TimeProvider for At {
 
 pub(crate) fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 28).unwrap())
+}
+
+/// Whether a connection waits for `memory`, which has a free unit: a new wait for one unit ends at
+/// once, except behind another wait.
+pub(crate) fn waits(memory: &Budget) -> bool {
+    pin!(memory.acquire(1))
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending()
+}
+
+/// Blocks until a connection waits for `memory`.
+pub(crate) fn until_a_wait(memory: &Budget) {
+    let started = Instant::now();
+    while !waits(memory) {
+        assert!(started.elapsed() < PATIENCE, "no connection waits for its budget");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A client of the core over `transport`, on the clock of the binding.

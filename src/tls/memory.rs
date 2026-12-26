@@ -32,7 +32,7 @@ use rustls::crypto::{Identity, VerifiedIdentity};
 use rustls::pki_types::CertificateDer;
 use rustls::server::{ServerSessionKey, StoresServerSessions};
 
-use crate::drive::{Error, Kind};
+use crate::drive::{Blocked, CapacityWait, Error, Kind};
 use crate::host::try_copy;
 
 /// The bytes that one call of a client can decode for each byte that it reads. rustls decodes the
@@ -306,6 +306,9 @@ impl Promised {
 pub(crate) struct Held {
     budget: Budget,
     credit: Credit,
+    /// The wait for the units of the next call. It goes at the hand-off, and when the connection
+    /// ends: a place that it kept would stop each connection behind it.
+    pub(crate) wait: Option<CapacityWait>,
     /// The state that the configuration fixes, until the hand-off.
     state: u64,
     /// The factor of the chain that rustls keeps between calls.
@@ -336,6 +339,7 @@ impl Held {
         Ok(Self {
             budget: budget.clone(),
             credit,
+            wait: Some(CapacityWait::new(budget)?),
             state,
             kept: cost.kept,
             transcript: cost.transcript,
@@ -346,9 +350,23 @@ impl Held {
         })
     }
 
-    /// Charges the working memory of the next call, or gives the units that it needs.
-    pub(crate) fn charge(&mut self, work: u64) -> Result<(), u64> {
-        self.credit.charge(work).map_err(|_| work)
+    /// Charges the next call: its working memory `work`, and `room` for its output to `output`. One
+    /// permit pays for both, so a connection that waits holds no part of them. Gives what the
+    /// connection waits for when the budget cannot pay now, and refuses with [`Kind::Overload`]
+    /// when no release can help.
+    pub(crate) fn admit(&mut self, work: u64, output: &mut Credit, room: u64) -> Result<Option<Blocked>, Error> {
+        const ABOVE: Error = Error::new(Kind::Overload, "the budget is smaller than one step of a TLS handshake");
+        let units = work.saturating_add(room);
+        let wait = self.wait.as_mut().expect("a handshake that runs has its wait");
+        let Some(mut permit) = wait.permit(units, ABOVE)? else {
+            return Ok(Some(Blocked::Capacity(units)));
+        };
+        let rest = permit.split(room).expect("the permit pays for the output too");
+        for (credit, units, permit) in [(&mut self.credit, work, permit), (output, room, rest)] {
+            let paid = credit.join(permit).is_ok() && credit.charge(units).is_ok();
+            assert!(paid, "the units of the permit pay for the call");
+        }
+        Ok(None)
     }
 
     /// Keeps the `bytes` of the transport parameters of a QUIC peer that rustls holds, from the
@@ -380,6 +398,7 @@ impl Held {
 
     /// At the hand-off: the state of the kernel connection, with `peer` bytes of chain that it keeps.
     pub(crate) fn hand_off(&mut self, kernel: u64, peer: u64) {
+        self.wait = None;
         self.state = 0;
         self.chain = 0;
         self.sessions = 0;
