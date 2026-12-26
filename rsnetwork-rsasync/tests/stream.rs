@@ -207,7 +207,7 @@ each_mode! {
             let end = stream.next().await.unwrap();
             assert!(matches!(end, Part::End(Outcome::Complete(None))), "{end:?}");
             stream.close().await.unwrap();
-            assert!(matches!(serving.join().await, rsasync::task::Outcome::Completed(())));
+            serving.await.unwrap();
         });
     }
 
@@ -230,7 +230,7 @@ each_mode! {
             assert_eq!(read(&mut stream, 4).await, b"pong");
             assert_eq!(stream.written(), 4);
             stream.close().await.unwrap();
-            assert!(matches!(serving.join().await, rsasync::task::Outcome::Completed(())));
+            serving.await.unwrap();
         });
     }
 
@@ -259,7 +259,7 @@ each_mode! {
                 client.response().await.unwrap();
                 let derived = material(|output| client.export(LABEL, CONTEXT, output));
                 client.close().await.unwrap();
-                agree(transport, derived, support::join(serving).await);
+                agree(transport, derived, serving.await.unwrap());
 
                 // HTTP/2: one connection, which a client handle and a server exchange share.
                 let (mut listener, address) = mode::listener().await;
@@ -282,7 +282,7 @@ each_mode! {
                 let derived = material(|output| client.export(LABEL, CONTEXT, output));
                 drop(exchange);
                 client.close().await.unwrap();
-                agree(transport, derived, support::join(serving).await);
+                agree(transport, derived, serving.await.unwrap());
             }
 
             // A TLS stream for another protocol. The client closes after a byte that the server
@@ -302,7 +302,7 @@ each_mode! {
             let derived = material(|output| stream.export(LABEL, CONTEXT, output));
             assert_eq!(read(&mut stream, 1).await, b".");
             stream.close().await.unwrap();
-            let expected = support::join(serving).await;
+            let expected = serving.await.unwrap();
             assert!(derived.is_ok() && derived == expected, "{derived:?} {expected:?}");
         });
     }
@@ -360,9 +360,7 @@ each_mode! {
             client.finish().await.unwrap();
             assert_eq!(client.response().await.unwrap().status(), Status::new(200).unwrap());
             client.close().await.unwrap();
-            let rsasync::task::Outcome::Completed(copies) = serving.join().await else {
-                panic!("the server ended");
-            };
+            let copies = serving.await.unwrap();
             // The engine opened each record in the buffer that the kernel selected: no received byte
             // moved to a writable region. Only a record that the handshake split moves, and the core
             // counts it.

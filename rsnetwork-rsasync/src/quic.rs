@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rsasync::buffer::{Backing, Lease};
 use rsasync::driver::{Datagram, Datagrams, Reason, Refused, UdpOptions};
-use rsasync::task::{JoinHandle, Outcome as TaskOutcome};
-use rsasync::udp::{BATCH, Refused as Kernel};
+use rsasync::task::JoinHandle;
+use rsasync::udp::{BATCH, SendError};
 pub use rsnetwork::bind::quic::http3::Settings;
 use rsnetwork::bind::quic::{self as bind, Outgoing};
 use rsnetwork::drive::{Error, Kind};
@@ -254,12 +254,12 @@ impl<S: Udp> bind::Socket for Socket<S> {
                 out.advance(bytes.min(sent * segment));
                 Ok(sent)
             }
-            Err(error) if Kernel::of(&error) == Some(Kernel::NoSegmentation) => {
+            Err(error) if SendError::of(&error) == Some(SendError::NoSegmentation) => {
                 self.emulated = true;
                 Ok(0)
             }
             // The datagram does not go: QUIC counts it as lost (RFC 8899).
-            Err(error) if Kernel::of(&error) == Some(Kernel::TooLarge) => {
+            Err(error) if SendError::of(&error) == Some(SendError::TooLarge) => {
                 self.report.oversized_datagrams = self.report.oversized_datagrams.saturating_add(1);
                 out.advance(segment);
                 Ok(0)
@@ -309,7 +309,7 @@ struct Task(Option<JoinHandle<Result<(), Error>>>);
 impl Drop for Task {
     fn drop(&mut self) {
         if let Some(task) = self.0.take() {
-            task.cancel_handle().cancel();
+            task.cancel();
         }
     }
 }
@@ -423,17 +423,13 @@ impl<S: Udp> Endpoint<S> {
     /// Refuses with [`Kind::Misuse`] when `code` is above 2^62 - 1.
     pub async fn close(&self, code: u64) -> Result<(), Error> {
         self.inner.close(code)?;
-        let task = S::with(&self.task, |task| task.0.take());
-        match task {
-            Some(task) => match crate::server::join(task).await {
-                TaskOutcome::Completed(outcome) => outcome,
-                _ => Err(Error::new(
-                    Kind::Cancelled,
-                    "the driver task of the QUIC endpoint stopped",
-                )),
-            },
-            None => Ok(()),
-        }
+        let Some(task) = S::with(&self.task, |task| task.0.take()) else {
+            return Ok(());
+        };
+        crate::server::join(task).await.unwrap_or(Err(Error::new(
+            Kind::Cancelled,
+            "the driver task of the QUIC endpoint stopped",
+        )))
     }
 }
 

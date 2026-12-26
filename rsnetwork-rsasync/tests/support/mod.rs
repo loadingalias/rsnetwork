@@ -292,14 +292,6 @@ pub(crate) async fn leave() -> Blocked {
     Blocked { _release: release }
 }
 
-/// The output of `task`, which completes.
-pub(crate) async fn join<T>(task: rsasync::task::JoinHandle<T>) -> T {
-    match task.join().await {
-        rsasync::task::Outcome::Completed(output) => output,
-        _ => panic!("the task did not complete"),
-    }
-}
-
 /// A client of the binding over `transport` on `stream`.
 pub(crate) fn client<S: Tcp>(transport: Transport, stream: S) -> Http1<S> {
     Http1::new(core_client(transport), stream, pools()).unwrap()
@@ -417,9 +409,7 @@ pub(crate) mod local {
             .receive_buffers(Some(receive_buffers()))
             .build()
             .unwrap();
-        let output = runtime
-            .block_on(test())
-            .unwrap_or_else(|_| panic!("the root of the test ended"));
+        let output = runtime.block_on(test()).unwrap();
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
@@ -429,7 +419,7 @@ pub(crate) mod local {
 
     /// Spawns `future` on the owner of this thread.
     pub(crate) fn spawn<F: Future + 'static>(future: F) -> rsasync::task::JoinHandle<F::Output> {
-        rsasync::task::spawn_local(future).unwrap_or_else(|_| panic!("the owner has a free task slot"))
+        rsasync::task::spawn_local(future).unwrap()
     }
 
     /// The builder of [`runtime`], for a case that sets a limit of its runtime.
@@ -484,9 +474,7 @@ pub(crate) mod local {
 
     /// Runs `test` on `runtime`, in the root of its `block_on`.
     pub(crate) fn on<F: Future>(runtime: &Runtime, test: F) -> F::Output {
-        runtime
-            .block_on(test)
-            .unwrap_or_else(|_| panic!("the root of the test ended"))
+        runtime.block_on(test).unwrap()
     }
 }
 
@@ -519,9 +507,7 @@ pub(crate) mod movable {
         F::Output: Send + 'static,
     {
         let runtime = runtime();
-        let output = runtime
-            .block_on(async { join(spawn(test())).await })
-            .unwrap_or_else(|_| panic!("the root of the test ended"));
+        let output = runtime.block_on(async { spawn(test()).await.unwrap() }).unwrap();
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
@@ -535,7 +521,7 @@ pub(crate) mod movable {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        rsasync::task::spawn_movable(future).unwrap_or_else(|_| panic!("the pool has a free task slot"))
+        rsasync::task::spawn_movable(future).unwrap()
     }
 
     /// A plain server on `runtime` with `handler`, at most `connections` at a time.
@@ -602,8 +588,6 @@ pub(crate) mod movable {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        runtime
-            .block_on(async { join(spawn(test)).await })
-            .unwrap_or_else(|_| panic!("the root of the test ended"))
+        runtime.block_on(async { spawn(test).await.unwrap() }).unwrap()
     }
 }

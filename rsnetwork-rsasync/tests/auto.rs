@@ -360,8 +360,8 @@ each_mode! {
             sleep(Duration::from_millis(200)).await;
             assert_eq!(served.count.load(Ordering::SeqCst), 1);
             hold.raise();
-            assert_eq!(support::join(first).await, Ok((Version::Http2, Reason::Only, false)));
-            assert_eq!(support::join(second).await, Ok((Version::Http2, Reason::Pooled, true)));
+            assert_eq!(first.await.unwrap(), Ok((Version::Http2, Reason::Only, false)));
+            assert_eq!(second.await.unwrap(), Ok((Version::Http2, Reason::Pooled, true)));
             client.close(Clock.deadline(PATIENCE)).await.unwrap();
             assert_eq!(server.close(Clock.deadline(PATIENCE)).await.accepted, 1);
         }));

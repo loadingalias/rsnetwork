@@ -108,7 +108,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         for task in &self.tasks {
-            task.cancel_handle().cancel();
+            task.cancel();
         }
     }
 }

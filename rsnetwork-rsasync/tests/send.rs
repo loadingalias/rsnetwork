@@ -137,7 +137,7 @@ each_mode! {
     async fn tls_pair() -> (Stream<mode::Tcp>, Stream<mode::Tcp>) {
         let (mut client, serving) = tls_connect().await;
         client.handshake().await.unwrap();
-        (client, support::join(serving).await)
+        (client, serving.await.unwrap())
     }
 
     /// The next `length` bytes of `stream`, each of which must come before [`PATIENCE`].
@@ -236,7 +236,7 @@ each_mode! {
             let (mut client, mut server) = tls_pair().await;
             let reading = mode::spawn(async move { read_all(&mut server, LENGTH).await });
             client.write(&Lease::from(region(0, LENGTH))).await.unwrap();
-            let bytes = within(support::join(reading)).await;
+            let bytes = within(reading).await.unwrap();
             assert!(bytes == region(0, LENGTH), "the stream came out of its order");
             drop(client);
         });
@@ -245,9 +245,9 @@ each_mode! {
         mode::run(|| async {
             const LENGTH: usize = 4096;
             let (mut client, serving) = tls_connect().await;
-            let reading = mode::spawn(async move { read_all(&mut support::join(serving).await, LENGTH).await });
+            let reading = mode::spawn(async move { read_all(&mut serving.await.unwrap(), LENGTH).await });
             client.write(&Lease::from(region(1, LENGTH))).await.unwrap();
-            let bytes = within(support::join(reading)).await;
+            let bytes = within(reading).await.unwrap();
             assert!(bytes == region(1, LENGTH), "the stream came out of its order");
             drop(client);
         });

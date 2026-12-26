@@ -135,11 +135,7 @@ mod last_bind {
             .await;
             endpoint.close(0).await.unwrap();
         });
-        (
-            address_of,
-            stop,
-            task.unwrap_or_else(|_| panic!("the worker takes the task")),
-        )
+        (address_of, stop, task.unwrap())
     }
 
     /// Runs `test` in the root of a runtime with two local workers, the endpoints of a group of
@@ -177,11 +173,11 @@ mod last_bind {
                 client.close(0).await.unwrap();
                 for (stop, task) in [(first_stop, first), (second_stop, second)] {
                     stop.send(()).unwrap();
-                    task.join().await;
+                    task.await.unwrap();
                 }
                 [workers.report(0).unwrap(), workers.report(1).unwrap()]
             })
-            .unwrap_or_else(|_| panic!("the root of the test ended"));
+            .unwrap();
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
@@ -298,7 +294,7 @@ mod server {
                 client.close(0).await.unwrap();
                 server.close(0).await;
             })
-            .unwrap_or_else(|_| panic!("the root of the test ended"));
+            .unwrap();
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
@@ -324,7 +320,7 @@ mod server {
                 let refused = Server::serve(&mut handle, loopback(), options, pools(), refusing, echo).await;
                 assert_eq!(refused.map(|_| ()).unwrap_err().kind(), Kind::Overload);
             })
-            .unwrap_or_else(|_| panic!("the root of the test ended"));
+            .unwrap();
         assert!(
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"

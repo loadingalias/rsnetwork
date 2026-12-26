@@ -100,7 +100,7 @@ where
     let starting = DropGuard::new(start, |start| start.report(false));
     if !starting.wait().await {
         for task in tasks {
-            let _outcome = task.join().await;
+            let _ended = task.await;
         }
         return Err(failed.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(NO_ROOM));
     }

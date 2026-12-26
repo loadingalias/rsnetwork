@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::Wake;
 
-use rstypes::buffer::{Arm, Pool, PoolRefused};
+use rstypes::buffer::{Arm, Pool, PoolError};
 use rstypes::capacity::Budget;
 
 use crate::drive::{Error, Kind};
@@ -348,9 +348,9 @@ impl Group {
     /// The pool of the group on the current thread, as a new home.
     fn make(&self) -> Result<Arc<Home>, Error> {
         let pool = Pool::new(&self.budget, self.slots, self.slot).map_err(|refused| match refused {
-            PoolRefused::Layout => Error::new(Kind::Misuse, "the slot layout of the pools makes no pool"),
-            PoolRefused::Budget(_) => Error::new(Kind::Overload, "the budget cannot charge the pool of this thread"),
-            PoolRefused::Allocation => Error::new(Kind::Overload, "the allocator refused the pool of this thread"),
+            PoolError::Layout => Error::new(Kind::Misuse, "the slot layout of the pools makes no pool"),
+            PoolError::Budget(_) => Error::new(Kind::Overload, "the budget cannot charge the pool of this thread"),
+            _ => Error::new(Kind::Overload, "the allocator refused the pool of this thread"),
         })?;
         let queue = Arc::new(Queue::default());
         let waker = Waker::from(Arc::clone(&queue));

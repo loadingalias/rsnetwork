@@ -72,7 +72,7 @@ use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
 use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Violation};
 use rscrypto_rustls::kx_group::{P256Group, X25519Group, X25519MlKem768Group};
 use rscrypto_rustls::replay::{self, ScopedRandom};
-use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolRefused, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolError, WriteLoan};
 use rstypes::capacity::{Budget, Credit};
 use rustls::client::danger::ServerVerifier;
 use rustls::client::{ClientHandshake, ClientSessionStore, EchStatus, verify_server_name};
@@ -1495,16 +1495,16 @@ impl Region {
     fn new(budget: &Budget, bytes: &[u8], capacity: usize) -> Result<Self, Error> {
         // A pool of one slot charges its region before it allocates it. The parts that
         // `freeze_prefix` makes share the slot, so the charge ends after the last of them.
-        let refused = |refused: PoolRefused| match refused {
-            PoolRefused::Budget(_) => Error::new(Kind::Overload, "the budget refused a TLS input region"),
-            PoolRefused::Layout => Error::new(Kind::Misuse, "the TLS input region is too large"),
-            PoolRefused::Allocation => Error::new(Kind::Overload, "the memory for a TLS input region is not available"),
+        let refused = |refused: PoolError| match refused {
+            PoolError::Budget(_) => Error::new(Kind::Overload, "the budget refused a TLS input region"),
+            PoolError::Layout => Error::new(Kind::Misuse, "the TLS input region is too large"),
+            _ => Error::new(Kind::Overload, "the memory for a TLS input region is not available"),
         };
-        let slot = Layout::array::<u8>(capacity).map_err(|_| refused(PoolRefused::Layout))?;
+        let slot = Layout::array::<u8>(capacity).map_err(|_| refused(PoolError::Layout))?;
         let backing = Pool::new(budget, NonZeroU32::MIN, slot)
             .map_err(refused)?
             .acquire()
-            .map_err(|_| refused(PoolRefused::Allocation))?;
+            .map_err(|_| refused(PoolError::Allocation))?;
         Ok(Self::filled(backing, bytes))
     }
 

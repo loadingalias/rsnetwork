@@ -109,7 +109,7 @@ impl<S: Udp> datagram_suite::Socket for Rsasync<S> {
             let runtime = Runtime::builder().local_workers(1).build().unwrap();
             runtime
                 .block_on(serve::<S>(address, options, served, bound, ended))
-                .unwrap_or_else(|_| panic!("the root of the socket ended"));
+                .unwrap();
         });
         let Ok((local, segments)) = opened.recv() else {
             std::panic::resume_unwind(thread.join().unwrap_err());

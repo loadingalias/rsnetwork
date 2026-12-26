@@ -44,7 +44,7 @@ use rsnetwork::tls::RECORD_BYTES_MAX;
 use rsnetwork::value::{Method, Target};
 use rsnetwork_rsasync::server::{Exchange, Http, Report};
 use rsnetwork_rsasync::{Clock, Socket, Tcp, client};
-use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, join, ok, once, region, within};
+use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, ok, once, region, within};
 
 /// The deadline of the exchanges whose peer stops.
 const DEADLINE: Duration = Duration::from_millis(300);
@@ -182,7 +182,7 @@ each_mode! {
                 assert_eq!(collect(&mut quick).await, (true, b"quick".to_vec()), "{transport:?}");
                 release.raise();
                 assert_eq!(
-                    within(join(slow)).await,
+                    within(slow).await.unwrap(),
                     (true, b"slowrest".to_vec()),
                     "{transport:?}"
                 );
@@ -270,7 +270,7 @@ each_mode! {
                 length += data.initialized();
             }
             assert_eq!(length, TOTAL, "the download is complete");
-            assert_eq!(join(upload).await, Ok(200));
+            assert_eq!(upload.await.unwrap(), Ok(200));
         });
     }
 
@@ -336,7 +336,7 @@ each_mode! {
             assert!(matches!(refused.kind(), Kind::Misuse | Kind::Overload), "{refused:?}");
             proceed.raise();
             for exchange in exchanges {
-                assert_eq!(within(join(exchange)).await, (true, b"ok".to_vec()));
+                assert_eq!(within(exchange).await.unwrap(), (true, b"ok".to_vec()));
             }
             let report = within(closing).await;
             assert_eq!(Arc::strong_count(&alive), 1, "the close joined each handler task");
@@ -385,7 +385,7 @@ each_mode! {
                 "the close joined the handler that it cancelled"
             );
             assert_eq!(counts(report), (1, 0, 0, 1));
-            assert!(within(join(waiting)).await.is_err(), "the response did not come");
+            assert!(within(waiting).await.unwrap().is_err(), "the response did not come");
         });
         assert!(
             !runtime.shutdown().expired(),
@@ -484,7 +484,7 @@ each_mode! {
             );
             // As the peer reads, the driver makes room for the next chunk.
             stopped.send(()).unwrap();
-            let _exchange = within(join(writing)).await;
+            let _exchange = within(writing).await.unwrap();
             assert_eq!(written.count.load(Ordering::SeqCst), REGIONS);
             // The peer has each byte, in its order, before the close ends the other exchange. A
             // join that waits would stop the driver of this thread.
@@ -494,7 +494,7 @@ each_mode! {
             assert!(body == Some(expected), "the stream carries its body");
             // The close ends the exchange with no response, and gives the end of the connection.
             let _end = within(client.close()).await;
-            assert!(within(join(waiting)).await.is_err(), "the response did not come");
+            assert!(within(waiting).await.unwrap().is_err(), "the response did not come");
         });
         assert!(
             !runtime.shutdown().expired(),
@@ -825,7 +825,7 @@ each_mode! {
             assert_eq!(collect(&mut exchange).await, (true, b"done".to_vec()));
             drop(exchange);
             assert_eq!(within(client.close()).await, Ok(()));
-            assert_eq!(within(join(serving)).await.result, Ok(()));
+            assert_eq!(within(serving).await.unwrap().result, Ok(()));
             // The last record of the client before the end of its stream is an alert: close_notify.
             assert_eq!(proxy.last_records().0, Some(ALERT_RECORD));
         });
@@ -883,9 +883,9 @@ each_mode! {
             within(read.reach(2)).await;
             reset.raise();
             for reader in readers {
-                within(join(reader)).await;
+                within(reader).await.unwrap();
             }
-            within(join(resetting)).await;
+            within(resetting).await.unwrap();
             drop(client);
 
             // The client resets the connection inside each of two request bodies.
@@ -910,7 +910,7 @@ each_mode! {
                         }));
                     }
                     for reader in readers {
-                        join(reader).await;
+                        reader.await.unwrap();
                     }
                     server.close().await.unwrap()
                 }
@@ -918,7 +918,7 @@ each_mode! {
             let peer = peer::partial_requests(address);
             within(read.reach(2)).await;
             drop(peer);
-            let closed = within(join(serving)).await;
+            let closed = within(serving).await.unwrap();
             assert!(
                 matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
                 "{closed:?}"
@@ -963,7 +963,7 @@ each_mode! {
             exchange.response().await.unwrap();
             assert_eq!(collect(&mut exchange).await.1, b"hello");
             collected.raise();
-            assert_eq!(within(join(serving)).await, Some(Delivery::Complete { accepted: 5 }));
+            assert_eq!(within(serving).await.unwrap(), Some(Delivery::Complete { accepted: 5 }));
             drop((exchange, client));
 
             // The client reads nothing, so the stream window holds back the rest, and then the
@@ -992,7 +992,7 @@ each_mode! {
             let peer = peer::reset_peer(address, &frame(1, 5, 1, C31));
             within(finished.reach(1)).await;
             drop(peer);
-            let (closed, delivery) = within(join(serving)).await;
+            let (closed, delivery) = within(serving).await.unwrap();
             assert!(
                 matches!(closed, Closed { result: Err(error), .. } if error.kind() == Kind::Partial),
                 "{closed:?}"
@@ -1049,7 +1049,7 @@ each_mode! {
             assert_eq!(collect(&mut exchange).await.1, b"hello");
             collected.raise();
             assert!(
-                within(join(serving)).await,
+                within(serving).await.unwrap(),
                 "the connection holds the slot of its records after the kernel took them"
             );
         });
@@ -1100,12 +1100,12 @@ each_mode! {
                 peer.write_all(&bytes).unwrap();
                 let pause = rsasync::task::timer(Clock.deadline(Duration::from_millis(50)));
                 pause.unwrap().await.unwrap();
-                let mut waiting = pin!(join(waiting));
+                let mut waiting = pin!(waiting);
                 let responded = within(core::future::poll_fn(|cx| {
                     assert!(serving.as_mut().poll(cx).is_pending(), "the client keeps the connection");
                     waiting.as_mut().poll(cx)
                 }));
-                assert_eq!(responded.await, Ok(()));
+                assert_eq!(responded.await.unwrap(), Ok(()));
             });
         }
     }
@@ -1152,8 +1152,8 @@ each_mode! {
             within(moved.reach(1)).await;
             second.respond(&ok(Some(0))).await.unwrap();
             drop(second);
-            within(join(calls)).await;
-            assert!(within(join(serving)).await, "the client closed the connection");
+            within(calls).await.unwrap();
+            assert!(within(serving).await.unwrap(), "the client closed the connection");
         });
     }
 

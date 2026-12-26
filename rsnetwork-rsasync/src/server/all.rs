@@ -156,7 +156,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         self.advert.withdraw();
         for task in &self.tasks {
-            task.cancel_handle().cancel();
+            task.cancel();
         }
     }
 }

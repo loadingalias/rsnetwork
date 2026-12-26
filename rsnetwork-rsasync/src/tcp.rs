@@ -10,7 +10,7 @@ use std::rc::{self, Rc};
 use std::sync::{self, Arc, Mutex, PoisonError};
 
 use rsasync::buffer::{Backing, Lease};
-use rsasync::driver::{Accepted, Refused, SendLimits, TcpOptions};
+use rsasync::driver::{Accepted, Reason, Refused, SendLimits, TcpOptions};
 use rsasync::task::{JoinHandle, spawn_local, spawn_movable};
 use rsasync::{local, movable};
 use rsnetwork::bind::client::{Carry, Driver};
@@ -36,8 +36,8 @@ impl Tcp for movable::TcpStream {}
 /// The calls of a stream that the binding uses, which the two modes give with the same meaning.
 pub(crate) mod sealed {
     use super::{
-        Accepted, Backing, Carry, Context, Deref, Driver, Error, JoinHandle, Lease, Poll, Refused, SendLimits, Socket,
-        SocketAddr, Streams, Tcp, TcpOptions, io,
+        Accepted, Backing, Carry, Context, Deref, Driver, Error, JoinHandle, Lease, Poll, Reason, Refused, SendLimits,
+        Socket, SocketAddr, Streams, Tcp, TcpOptions, io,
     };
 
     /// The stream of one mode, and the cells of the state that the handles of one connection
@@ -74,7 +74,7 @@ pub(crate) mod sealed {
         /// Starts the half-close after each send, which runs on when its future drops.
         fn shutdown_write(&mut self) -> Result<impl Future<Output = ()> + '_, Refused<()>>;
         /// Starts the close, which cancels each operation, and ends after their ends.
-        fn close(self) -> Result<impl Future<Output = ()>, Refused<Self>>;
+        fn close(self) -> Result<impl Future<Output = ()>, Reason>;
 
         fn cell<X>(value: X) -> Self::Cell<X>;
         /// Calls `f` with the value of `cell`. `f` must not reach `cell` again.
@@ -143,7 +143,7 @@ macro_rules! calls {
             })
         }
 
-        fn close(self) -> Result<impl Future<Output = ()>, Refused<Self>> {
+        fn close(self) -> Result<impl Future<Output = ()>, Reason> {
             let close = $mode::TcpStream::close(self)?;
             Ok(async move {
                 let _closed = close.await;

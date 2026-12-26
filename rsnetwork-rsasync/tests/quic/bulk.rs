@@ -93,9 +93,7 @@ mod probe {
 
     pub(super) fn main() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let runtime = Runtime::builder()
-            .build()
-            .map_err(|error| format!("the runtime did not build: {error:?}"))?;
+        let runtime = Runtime::builder().build()?;
         let run = async {
             match args.as_slice() {
                 [role, address, tls] if role == "server" => server(address.parse()?, Path::new(tls)).await,
@@ -109,7 +107,7 @@ mod probe {
                 ),
             }
         };
-        runtime.block_on(run).map_err(|_| "the root of the runtime ended")?
+        runtime.block_on(run)?
     }
 
     #[expect(clippy::print_stdout, reason = "the probe prints one line for each transfer")]
@@ -223,7 +221,7 @@ mod probe {
         let traffic = connection.traffic()?;
         connection.close(0)?;
         endpoint.close(0)?;
-        let _ended = driver.join().await;
+        let _ended = driver.await;
         #[expect(
             clippy::cast_precision_loss,
             reason = "a rate of a transfer needs no exact bit count"

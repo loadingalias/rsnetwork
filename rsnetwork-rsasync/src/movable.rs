@@ -202,7 +202,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         // The accept task owns the tasks of the connections, so they end with it.
         if let Some(task) = &self.task {
-            task.cancel_handle().cancel();
+            task.cancel();
         }
     }
 }

@@ -59,12 +59,8 @@ mod example {
     const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
     pub(super) fn main() -> Result<()> {
-        let runtime = Runtime::builder()
-            .build()
-            .map_err(|error| format!("the runtime did not build: {error:?}"))?;
-        runtime
-            .block_on(protocol::main::<Local>())
-            .map_err(|_| "the root of the runtime ended")??;
+        let runtime = Runtime::builder().build()?;
+        runtime.block_on(protocol::main::<Local>())??;
         // Each endpoint joined its driver task, so the shutdown finds no operation that still runs.
         if runtime.shutdown().expired() {
             return Err("an operation still ran at the shutdown".into());

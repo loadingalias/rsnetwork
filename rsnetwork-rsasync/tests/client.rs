@@ -40,7 +40,7 @@ use rsnetwork::tls::Tls;
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use rsnetwork_rsasync::client::{self, Http1};
 use rsnetwork_rsasync::{Clock, Socket, Tcp};
-use support::{ALERT_RECORD, Last, PATIENCE, Proxy, Transport, get, join, ok, within};
+use support::{ALERT_RECORD, Last, PATIENCE, Proxy, Transport, get, ok, within};
 
 /// The deadline of the exchanges whose peer stops.
 const DEADLINE: Duration = Duration::from_millis(300);
@@ -235,7 +235,7 @@ each_mode! {
                 );
                 assert_eq!(region.filled(), b"second", "{transport:?}");
                 client.close().await.unwrap();
-                assert_eq!(join(serving).await.result, Ok(()), "{transport:?}");
+                assert_eq!(serving.await.unwrap().result, Ok(()), "{transport:?}");
                 assert_eq!(requests.load(Ordering::Relaxed), 2, "{transport:?}");
 
                 // Here the rest of the body, 992 bytes, is still to come, and longer than the drain:
@@ -315,7 +315,7 @@ each_mode! {
                 let stream = mode::connect(address).await;
                 let client = client::Http::new(support::core_selecting(versions), stream, support::pools()).unwrap();
                 assert_eq!(support::get_on_selected(client).await, (h2, b"ok".to_vec()));
-                assert_eq!(join(serving).await.result, Ok(()));
+                assert_eq!(serving.await.unwrap().result, Ok(()));
             });
         }
     }
@@ -344,7 +344,7 @@ each_mode! {
                 Collect::Complete(None)
             ));
             assert_eq!(client.close().await, Ok(()));
-            assert_eq!(join(serving).await.result, Ok(()));
+            assert_eq!(serving.await.unwrap().result, Ok(()));
             // The last record of the client before the end of its stream is an alert: close_notify.
             assert_eq!(proxy.last_records().0, Some(ALERT_RECORD));
         });
@@ -434,7 +434,7 @@ each_mode! {
             // region: never for the peer.
             let refused = within(client.finish_with_trailers(&trailers)).await.unwrap_err();
             assert_eq!(refused.kind(), Kind::Overload, "{refused:?}");
-            drop(join(accept).await);
+            drop(accept.await.unwrap());
         });
     }
 }

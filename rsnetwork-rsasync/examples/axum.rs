@@ -45,7 +45,7 @@ mod example {
 
     use rsasync::driver::TcpOptions;
     use rsasync::runtime::{ReceiveBuffers, Runtime};
-    use rsasync::task::{Outcome, spawn_movable};
+    use rsasync::task::spawn_movable;
     use rsnetwork::capacity::Budget;
     use rsnetwork::host::Pools;
     use rsnetwork::http::Adapter;
@@ -67,9 +67,8 @@ mod example {
                 NonZeroU32::new(64).expect("not zero"),
                 Layout::new::<[u8; 16 * 1024]>(),
             )))
-            .build()
-            .map_err(|error| format!("the runtime did not build: {error:?}"))?;
-        runtime.block_on(run()).map_err(|_| "the root of the runtime ended")??;
+            .build()?;
+        runtime.block_on(run())??;
         if runtime.shutdown().expired() {
             return Err("an operation still ran at the shutdown".into());
         }
@@ -130,10 +129,7 @@ mod example {
             served("movable", movable.close(deadline()).await)
         })
         .map_err(|_| "the movable pool took no task")?;
-        match task.join().await {
-            Outcome::Completed(result) => result,
-            _ => Err("the movable task did not complete".into()),
-        }
+        task.await?
     }
 }
 

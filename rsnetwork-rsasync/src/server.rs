@@ -11,7 +11,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker, ready};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rsasync::task::{CancelHandle, JoinHandle, Outcome};
+use rsasync::task::{CancelHandle, JoinError, JoinHandle};
 use rsnetwork::bind::server::{First, Polled, Waiting};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Error;
@@ -117,19 +117,18 @@ pub(crate) struct Counts {
     pub(crate) aborted: u64,
 }
 
-/// A cancelled join must also cancel the task. Its handle alone would detach it.
-pub(crate) async fn join<T>(task: JoinHandle<T>) -> Outcome<T> {
-    let cancel = DropGuard::new(task.cancel_handle(), |cancel| cancel.cancel());
-    let outcome = task.join().await;
-    drop(DropGuard::dismiss(cancel));
-    outcome
+/// A cancelled join must also cancel the task. Its handle alone would detach it. The cancel does
+/// nothing to a task that ended.
+pub(crate) async fn join<T>(task: JoinHandle<T>) -> Result<T, JoinError> {
+    let mut task = DropGuard::new(task, |task| task.cancel());
+    (&mut *task).await
 }
 
 impl Counts {
     pub(crate) async fn join(&mut self, task: JoinHandle<Self>) {
         match join(task).await {
-            Outcome::Completed(counts) => self.add(counts),
-            _ => self.failed = self.failed.saturating_add(1),
+            Ok(counts) => self.add(counts),
+            Err(_) => self.failed = self.failed.saturating_add(1),
         }
     }
 

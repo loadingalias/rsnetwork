@@ -44,7 +44,7 @@ mod example {
     use rsasync::driver::TcpOptions;
     use rsasync::event::Event;
     use rsasync::runtime::{Handle, ReceiveBuffers, Runtime};
-    use rsasync::task::{Outcome as TaskOutcome, spawn_movable};
+    use rsasync::task::spawn_movable;
     use rsnetwork::body::{Body, Collect, Outcome, Part, Read};
     use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
     use rsnetwork::capacity::Budget;
@@ -134,12 +134,9 @@ mod example {
             .local_workers(WORKERS)
             .movable_workers(WORKERS)
             .receive_buffers(Some(ReceiveBuffers::new(RECEIVE_SLOTS, RECEIVE_SLOT)))
-            .build()
-            .map_err(|error| format!("the runtime did not build: {error:?}"))?;
-        let mut handle = runtime.handle().map_err(|_| "the runtime gave no handle")?;
-        runtime
-            .block_on(guard(run(&mut handle)))
-            .map_err(|_| "the root of the runtime ended")??;
+            .build()?;
+        let mut handle = runtime.handle()?;
+        runtime.block_on(guard(run(&mut handle)))??;
         // Each task of the example ended, so the shutdown finds no operation that still runs.
         check(
             !runtime.shutdown().expired(),
@@ -199,10 +196,7 @@ mod example {
             |deadline| movable.close(deadline),
         ))
         .map_err(|_| "the movable pool took no task")?;
-        match task.join().await {
-            TaskOutcome::Completed(result) => result,
-            _ => Err("the movable task did not complete".into()),
-        }
+        task.await?
     }
 
     /// Runs each case against the server at `address` with clients of the mode of `S`, and then

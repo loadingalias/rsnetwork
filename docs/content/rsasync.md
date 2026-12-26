@@ -216,7 +216,7 @@ use core::time::Duration;
 
 use rsasync::driver::TcpOptions;
 use rsasync::movable::TcpStream;
-use rsasync::task::{Outcome, spawn_movable};
+use rsasync::task::spawn_movable;
 use rsnetwork::body::Collect;
 use rsnetwork::buffer::WriteLoan;
 use rsnetwork::client::{self, Request};
@@ -246,10 +246,7 @@ for target in [&b"/a"[..], b"/b"] {
     tasks.push(task.map_err(|refused| refused.reason().to_string())?);
 }
 for task in tasks {
-    let Outcome::Completed(done) = task.join().await else {
-        return Err("a task ended with no result".into());
-    };
-    let (status, collected, body) = done?;
+    let (status, collected, body) = task.await??;
     assert_eq!(status, 200);
     assert!(matches!(collected, Collect::Complete(None)));
     assert_eq!(body, b"hello");

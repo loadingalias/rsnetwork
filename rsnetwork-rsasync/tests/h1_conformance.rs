@@ -82,7 +82,7 @@ impl Carry for Transport {
                     let stream = rsasync::local::TcpStream::adopt(OwnedFd::from(near)).unwrap();
                     carried(stream, probe, far, run).await
                 });
-                (runtime, ran.unwrap_or_else(|_| panic!("the root of the run ended")))
+                (runtime, ran.unwrap())
             }
             Self::Movable(size) => {
                 let runtime = runtime(size, 2);
@@ -93,13 +93,10 @@ impl Carry for Transport {
                         let stream = rsasync::movable::TcpStream::adopt(OwnedFd::from(near)).unwrap();
                         carried(stream, probe, far, run).await
                     });
-                    let task = task.unwrap_or_else(|_| panic!("the pool has a free task slot"));
-                    match task.join().await {
-                        rsasync::task::Outcome::Completed(ran) => ran,
-                        _ => panic!("the movable task did not complete"),
-                    }
+                    let task = task.unwrap();
+                    task.await.unwrap()
                 });
-                (runtime, ran.unwrap_or_else(|_| panic!("the root of the run ended")))
+                (runtime, ran.unwrap())
             }
         };
         let report = runtime.shutdown();

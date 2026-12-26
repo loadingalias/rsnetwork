@@ -2,7 +2,7 @@
 //! of which awaits the progress that it needs. The calls are those of
 //! [`rsnetwork::bind::client`] on the rsasync [`Socket`].
 
-use rsasync::task::{CancelHandle, Join, Outcome};
+use rsasync::task::JoinHandle;
 use rsnetwork::bind::client::{Carry, Driver, Spawn};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::shared::Streams;
@@ -13,22 +13,19 @@ impl<S: crate::Tcp, C> Spawn for Socket<S, C>
 where
     C: Carry<rsnetwork::client::Http2> + Streams + Send + 'static,
 {
-    type Task = (CancelHandle, Join<Result<(), Error>>);
+    type Task = JoinHandle<Result<(), Error>>;
 
     fn spawn(driver: Driver<Self>) -> Result<Self::Task, Error> {
-        let task = S::spawn_client(driver)?;
-        Ok((task.cancel_handle(), task.join()))
+        S::spawn_client(driver)
     }
 
     fn cancel(task: &Self::Task) {
-        task.0.cancel();
+        task.cancel();
     }
 
     async fn join(task: &mut Self::Task) -> Result<(), Error> {
-        match (&mut task.1).await {
-            Outcome::Completed(end) => end,
-            _ => Err(Error::new(Kind::Cancelled, "the HTTP/2 driver stopped")),
-        }
+        task.await
+            .unwrap_or(Err(Error::new(Kind::Cancelled, "the HTTP/2 driver stopped")))
     }
 }
 

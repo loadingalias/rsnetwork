@@ -9,7 +9,7 @@ use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
-use rssocket::udp::{BATCH, Refused, ScopedIp, Transmit};
+use rssocket::udp::{BATCH, ScopedIp, SendError, Transmit};
 
 use crate::buffer::{BufferMut, WriteLoan};
 use crate::drive::{Ecn, Endpoint};
@@ -308,8 +308,8 @@ impl Udp {
                     batch.bytes = &batch.bytes[message.contents.len()..];
                     return Ok(sent);
                 }
-                Err(error) if Refused::of(&error) == Some(Refused::NoSegmentation) => self.emulated = true,
-                Err(error) if Refused::of(&error) == Some(Refused::TooLarge) => return Ok(self.oversized(batch)),
+                Err(error) if SendError::of(&error) == Some(SendError::NoSegmentation) => self.emulated = true,
+                Err(error) if SendError::of(&error) == Some(SendError::TooLarge) => return Ok(self.oversized(batch)),
                 Err(error) => return Err(error),
             }
         }
@@ -327,7 +327,7 @@ impl Udp {
         };
         let sent = match sent {
             Ok(sent) => sent,
-            Err(error) if Refused::of(&error) == Some(Refused::TooLarge) => return Ok(self.oversized(batch)),
+            Err(error) if SendError::of(&error) == Some(SendError::TooLarge) => return Ok(self.oversized(batch)),
             Err(error) => return Err(error),
         };
         let count = if self.emulated || segmented {

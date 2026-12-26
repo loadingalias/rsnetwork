@@ -67,7 +67,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Buffer as _, Lease, PoolRefused};
+use rstypes::buffer::{Buffer as _, Lease, PoolError};
 use rstypes::capacity::{Acquirer, Budget, Permit};
 use rstypes::time::Deadline;
 
@@ -684,14 +684,12 @@ impl From<AckError> for Error {
 
 /// The refusal of a pool of regions, for example the receive regions of a socket. A call that
 /// makes a pool can then refuse with `?`.
-impl From<PoolRefused> for Error {
-    fn from(refused: PoolRefused) -> Self {
+impl From<PoolError> for Error {
+    fn from(refused: PoolError) -> Self {
         match refused {
-            PoolRefused::Budget(_) => Self::new(Kind::Overload, "the budget refused the regions of a pool"),
-            PoolRefused::Layout => Self::new(Kind::Misuse, "the regions of a pool have no valid layout"),
-            PoolRefused::Allocation => {
-                Self::new(Kind::Overload, "the memory for the regions of a pool is not available")
-            }
+            PoolError::Budget(_) => Self::new(Kind::Overload, "the budget refused the regions of a pool"),
+            PoolError::Layout => Self::new(Kind::Misuse, "the regions of a pool have no valid layout"),
+            _ => Self::new(Kind::Overload, "the memory for the regions of a pool is not available"),
         }
     }
 }

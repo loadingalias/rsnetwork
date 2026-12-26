@@ -171,7 +171,7 @@ impl Server {
             // Each task ends at the refusal and drops its listener, so the address is free again
             // when the error comes.
             for task in tasks {
-                let _outcome = task.join().await;
+                let _ended = task.await;
             }
             return Err(GroupError::Allocation);
         }
@@ -347,7 +347,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         // The accept task of each worker owns the tasks of its connections, so they end with it.
         for task in &self.tasks {
-            task.cancel_handle().cancel();
+            task.cancel();
         }
     }
 }

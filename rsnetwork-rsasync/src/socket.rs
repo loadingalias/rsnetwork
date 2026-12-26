@@ -27,8 +27,8 @@ use std::io;
 
 use rsasync::buffer::{Backing, Buffer as _, BufferMut as _};
 use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
-use rsasync::task::{TimerRefused, timer};
-use rsasync::timer::{Refused as Storage, Timer};
+use rsasync::task::{TimerError, timer};
+use rsasync::timer::{Reason as Storage, Timer};
 use rsnetwork::bind::{self, Hold, Share, Transport};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
@@ -53,10 +53,12 @@ const TIMER_STEP: core::time::Duration = core::time::Duration::from_secs(60 * 60
 
 /// The send queue of each stream. The connection bounds the bytes of its output, so the queue
 /// bounds only its places: an output that finds each place in use waits for the kernel. Each
-/// place costs 96 bytes of the budget of the runtime.
+/// place costs 96 bytes of the budget of the runtime. No send is zero-copy: the end of the runtime
+/// would reset a stream with such bytes in flight.
 const SEND_LIMITS: SendLimits = SendLimits {
     regions: NonZeroU16::new(16).expect("not zero"),
     bytes: NonZeroUsize::MAX,
+    zero_copy_bytes_min: None,
 };
 
 /// One connection of the core on one TCP stream of rsasync, with the [`Clock`]: the step of each
@@ -425,10 +427,10 @@ pub(crate) fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: &mut Arme
 fn arm(deadline: Deadline) -> Result<Timer, Error> {
     match timer(deadline) {
         Ok(timer) => Ok(timer),
-        Err(TimerRefused::Storage(Storage::Range)) => {
+        Err(TimerError::Storage(Storage::Range)) => {
             timer(Clock.deadline(TIMER_STEP)).map_err(|_| Error::new(Kind::Overload, "the worker has no free timer"))
         }
-        Err(TimerRefused::Storage(Storage::Full)) => Err(Error::new(Kind::Overload, "the worker has no free timer")),
+        Err(TimerError::Storage(Storage::Full)) => Err(Error::new(Kind::Overload, "the worker has no free timer")),
         Err(_) => Err(Error::new(
             Kind::Misuse,
             "the call runs on no worker with timers on the clock of the binding",

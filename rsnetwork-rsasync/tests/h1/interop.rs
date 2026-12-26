@@ -36,7 +36,6 @@ mod linux {
 
     use rsasync::driver::TcpOptions;
     use rsasync::runtime::{ReceiveBuffers, Runtime};
-    use rsasync::task::Outcome as TaskOutcome;
     use rsnetwork::body::{Collect, Part};
     use rsnetwork::buffer::{Lease, WriteLoan};
     use rsnetwork::client::{self, Request};
@@ -97,9 +96,7 @@ mod linux {
             }
             ("client", "local" | "acceptor", rest) => {
                 let rest = rest.to_vec();
-                runtime
-                    .block_on(async move { cases::client::<Client<rsasync::local::TcpStream>>(&rest).await })
-                    .map_err(|_| "the runtime stopped")?
+                runtime.block_on(async move { cases::client::<Client<rsasync::local::TcpStream>>(&rest).await })?
             }
             ("client", _, rest) => {
                 let rest = rest.to_vec();
@@ -112,12 +109,9 @@ mod linux {
                             .map_err(|error| error.to_string())
                     })
                     .map_err(|_| "the client task did not spawn")?;
-                    match task.join().await {
-                        TaskOutcome::Completed(result) => Ok(result),
-                        _ => Err("the client task did not complete"),
-                    }
+                    task.await.map_err(|_| "the client task did not complete")
                 });
-                Ok(joined.map_err(|_| "the runtime stopped")???)
+                Ok(joined???)
             }
             _ => Err(
                 "expected `server <mode> <address> <tls-dir>` or `client <mode> <address> <ca.der> <case>...`".into(),
@@ -150,46 +144,42 @@ mod linux {
             } else {
                 Placement::ListenerGroup
             };
-            let mut handle = runtime.handle().map_err(|_| "the runtime has no handle")?;
+            let mut handle = runtime.handle()?;
             let handler = |exchange| cases::route(Exchange(exchange));
-            runtime
-                .block_on(async move {
-                    let server = rsnetwork_rsasync::local::Server::serve(
-                        &mut handle,
-                        address,
-                        Accept {
-                            placement,
-                            connections_max: cases::CONNECTIONS,
-                        },
-                        pools(),
-                        make,
-                        handler,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                    cases::line(&format!("LISTEN {} {:?}", server.local_addr(), server.topology()));
-                    // The run stops the server with a signal.
-                    core::future::pending::<()>().await;
-                    Ok::<_, String>(())
-                })
-                .map_err(|_| "the runtime stopped")
+            runtime.block_on(async move {
+                let server = rsnetwork_rsasync::local::Server::serve(
+                    &mut handle,
+                    address,
+                    Accept {
+                        placement,
+                        connections_max: cases::CONNECTIONS,
+                    },
+                    pools(),
+                    make,
+                    handler,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                cases::line(&format!("LISTEN {} {:?}", server.local_addr(), server.topology()));
+                // The run stops the server with a signal.
+                core::future::pending::<()>().await;
+                Ok::<_, String>(())
+            })
         } else {
             let handler = |exchange| cases::route(Exchange(exchange));
-            runtime
-                .block_on(async move {
-                    let listener = rsasync::movable::TcpListener::bind(address, TcpOptions::default())
-                        .map_err(|_| "the bind did not start")?
-                        .await
-                        .map_err(|_| "the bind ended")?
+            runtime.block_on(async move {
+                let listener = rsasync::movable::TcpListener::bind(address, TcpOptions::default())
+                    .map_err(|_| "the bind did not start")?
+                    .await
+                    .map_err(|_| "the bind ended")?
+                    .map_err(|error| error.to_string())?;
+                let server =
+                    rsnetwork_rsasync::movable::Server::serve(listener, cases::CONNECTIONS, pools(), make, handler)
                         .map_err(|error| error.to_string())?;
-                    let server =
-                        rsnetwork_rsasync::movable::Server::serve(listener, cases::CONNECTIONS, pools(), make, handler)
-                            .map_err(|error| error.to_string())?;
-                    cases::line(&format!("LISTEN {} Pool", server.local_addr()));
-                    core::future::pending::<()>().await;
-                    Ok::<_, String>(())
-                })
-                .map_err(|_| "the runtime stopped")
+                cases::line(&format!("LISTEN {} Pool", server.local_addr()));
+                core::future::pending::<()>().await;
+                Ok::<_, String>(())
+            })
         };
         Ok(served??)
     }

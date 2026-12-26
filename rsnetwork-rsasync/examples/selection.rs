@@ -49,13 +49,8 @@ core::cfg_select! {
             const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
             pub(super) fn main() -> Result<()> {
-                let runtime = Runtime::builder()
-                    .local_workers(2)
-                    .build()
-                    .map_err(|error| format!("the runtime did not build: {error:?}"))?;
-                runtime
-                    .block_on(selection::main(&Local(&runtime)))
-                    .map_err(|_| "the root of the runtime ended")??;
+                let runtime = Runtime::builder().local_workers(2).build()?;
+                runtime.block_on(selection::main(&Local(&runtime)))??;
                 // Each server and each client joined its tasks, so the shutdown finds no operation
                 // that still runs.
                 if runtime.shutdown().expired() {
@@ -78,7 +73,7 @@ core::cfg_select! {
                     h3: ServerConfig,
                     alt_svc: Option<u16>,
                 ) -> Result<(Server, u16, SocketAddr)> {
-                    let mut handle = self.0.handle().map_err(|_| "the runtime has no handle")?;
+                    let mut handle = self.0.handle()?;
                     let budget = budget()?;
                     let limits = (server::Limits::DEFAULT, tls::Limits::DEFAULT);
                     let make = move || server::Http::tls(&tcp, limits, Clock.domain(), &budget);
@@ -107,7 +102,7 @@ core::cfg_select! {
                 }
 
                 async fn client(&self, config: Config) -> Result<Client<UdpSocket>> {
-                    let handle = self.0.handle().map_err(|_| "the runtime has no handle")?;
+                    let handle = self.0.handle()?;
                     let blocking = handle.blocking().ok_or("the runtime has no blocking service")?;
                     let socket = Socket::bind(LOOPBACK, UdpOptions::default()).await?;
                     let dialer = Dialer::new(

@@ -128,7 +128,7 @@ impl Upload {
                 drop(other);
                 within(client.close()).await.unwrap();
             })
-            .unwrap_or_else(|_| panic!("the client ended"));
+            .unwrap();
     }
 }
 
@@ -226,7 +226,7 @@ fn echo(runtime: &Runtime, address: SocketAddr) {
             assert_eq!(data, b"after the handler");
             client.close().await.unwrap();
         })
-        .unwrap_or_else(|_| panic!("the client ended"));
+        .unwrap();
 }
 
 /// Checks the report of the close of a server of [`echo`]: two connections, which did not fail.

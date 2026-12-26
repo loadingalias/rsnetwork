@@ -6,7 +6,7 @@ use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::task::{Context, Poll};
 
-use rstypes::buffer::{Backing, Pool, PoolRefused};
+use rstypes::buffer::{Backing, Pool, PoolError};
 use rstypes::capacity::Budget;
 use rstypes::time::{Deadline, Instant};
 
@@ -213,9 +213,9 @@ pub(crate) fn heads(head_bytes: usize, budget: &Budget, slots: NonZeroU32) -> Re
     let too_large = || misuse("the head region is too large");
     let slot = Layout::array::<u8>(head_bytes).map_err(|_| too_large())?;
     Pool::new(budget, slots, slot).map_err(|refused| match refused {
-        PoolRefused::Budget(_) => Error::new(Kind::Overload, "the budget refused the regions of the heads"),
-        PoolRefused::Layout => too_large(),
-        PoolRefused::Allocation => Error::new(
+        PoolError::Budget(_) => Error::new(Kind::Overload, "the budget refused the regions of the heads"),
+        PoolError::Layout => too_large(),
+        _ => Error::new(
             Kind::Overload,
             "the memory for the regions of the heads is not available",
         ),
