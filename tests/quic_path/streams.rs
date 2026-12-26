@@ -1342,17 +1342,22 @@ fn a_rebound_client_keeps_its_connection_after_path_validation() {
         assert_eq!(pair.server.path(), from_server(rebound));
         assert!(!pair.server.address_validated());
         assert_eq!(pair.server.recovery().congestion_window, window.unwrap_or(before));
-        // The client answers the challenge of the server. The server also asks the old address,
-        // one time, in a full datagram (RFC 9000, section 9.3.3).
-        pair.seen = rebound;
-        pair.run(|_| true);
+        // The first datagram asks the new address, so its answer validates that address when a full
+        // queue drops each later one. The server then asks the old address, one time, in a full
+        // datagram (RFC 9000, section 9.3.3).
+        let routed = routed_at(&mut pair.server, now());
+        give(&mut pair.client, &routed[0].1);
+        for datagram in sent(&mut pair.client) {
+            give_on(&mut pair.server, from_server(rebound), &datagram, now(), Ecn::NotEct);
+        }
         assert!(pair.server.address_validated());
-        let old: Vec<(SocketAddr, usize)> = pair.elsewhere.iter().map(|(to, d)| (to.peer, d.len())).collect();
-        assert_eq!(old, [(client_address(4301), 1200)]);
+        let order: Vec<SocketAddr> = routed.iter().map(|(to, _)| to.peer).collect();
+        assert_eq!((order, routed[1].1.len()), (vec![rebound, client_address(4301)], 1200));
         // The connection goes on at the new address.
+        pair.seen = rebound;
         pair.download(now(), 60_000);
         assert_eq!(pair.server.path(), from_server(rebound));
-        assert_eq!(pair.elsewhere.len(), 1);
+        assert!(pair.elsewhere.is_empty());
     }
 }
 

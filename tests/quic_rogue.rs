@@ -1346,7 +1346,14 @@ fn a_stateless_reset_routes_from_each_address_that_the_connection_sent_to_with_i
     };
     let datagram = rogue.data(&[spare]);
     endpoint.with_connection(handle, |server| give(server, &datagram));
-    // The client moves, and the server sends to the second address with that connection ID.
+    // The answer to a probe of another path uses that connection ID.
+    let probe = rogue.data(&[Frame::PathChallenge { data: [7; 8] }, Frame::Padding { len: 1200 }]);
+    let to_probed = endpoint.with_connection(handle, |server| {
+        give_on(server, probed, &probe);
+        answers_to(server, probed)
+    });
+    assert!(to_probed.is_some_and(|sent| !sent.is_empty()));
+    // The client moves, and the server sends to the second address with that connection ID too.
     let datagram = rogue.data(&[Frame::Ping]);
     let to_second = endpoint.with_connection(handle, |server| {
         give_on(server, second, &datagram);
@@ -1354,7 +1361,8 @@ fn a_stateless_reset_routes_from_each_address_that_the_connection_sent_to_with_i
     });
     assert!(to_second.is_some_and(|sent| !sent.is_empty()));
     // The client moves again. The server sent nothing to the third address, so a reset from
-    // there is not valid. A reset from the second address is (RFC 9000, section 10.3.1).
+    // there is not valid. A reset from the probed or the second address is (RFC 9000, section
+    // 10.3.1).
     let datagram = rogue.data(&[Frame::Ping]);
     endpoint.with_connection(handle, |server| give_on(server, third, &datagram));
     let mut reset = [0x41; 43];
@@ -1364,13 +1372,6 @@ fn a_stateless_reset_routes_from_each_address_that_the_connection_sent_to_with_i
         endpoint.route(third, &reset, &mut reply, now()).unwrap(),
         Route::Reset(handle)
     );
-    // The answer to a probe of another path also uses the connection ID at that address.
-    let probe = rogue.data(&[Frame::PathChallenge { data: [7; 8] }, Frame::Padding { len: 1200 }]);
-    let to_probed = endpoint.with_connection(handle, |server| {
-        give_on(server, probed, &probe);
-        answers_to(server, probed)
-    });
-    assert!(to_probed.is_some_and(|sent| !sent.is_empty()));
     for from in [probed, second] {
         assert_eq!(
             endpoint.route(from, &reset, &mut reply, now()).unwrap(),

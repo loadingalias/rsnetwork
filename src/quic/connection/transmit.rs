@@ -101,13 +101,14 @@ impl Connection {
         sent
     }
 
-    /// Builds the next batch of a live connection, of at most `segments` datagrams. A datagram for
-    /// a path that does not carry the connection, and then a probe of the datagram size, go
-    /// alone. Then the datagrams of the packets that wait follow each other: each one except the
-    /// last has the datagram size of the active path.
+    /// Builds the next batch of a live connection, of at most `segments` datagrams. The answer to a
+    /// probe of another path, and then a probe of the datagram size, go alone. Then the datagrams
+    /// of the packets that wait follow each other: each one except the last has the datagram size
+    /// of the active path. The challenge of another path goes last: in a full queue, it then takes
+    /// no place before the first datagram to a new address.
     fn build(&mut self, out: &mut [u8], segments: usize, send: SendAt) -> Result<Option<Transmission>, Failure> {
-        if let Some((len, path)) = self.off_path(out, send)? {
-            return Ok(Some(Transmission::one(len, Ecn::NotEct, path)));
+        if let Some(answer) = self.answer_off_path(out, send)? {
+            return Ok(Some(answer));
         }
         let (path, ecn) = (self.paths.active.addresses, send.mark);
         if let Some(len) = self.size_probe(out, send)? {
@@ -127,7 +128,10 @@ impl Connection {
                 break;
             }
         }
-        Ok((at > 0).then_some(Transmission {
+        if at == 0 {
+            return self.ask_off_path(out, send);
+        }
+        Ok(Some(Transmission {
             len: at,
             segment_bytes: at.min(segment),
             ecn,
@@ -522,50 +526,53 @@ impl Connection {
         Ok(Some(len))
     }
 
-    /// Builds a datagram for a path that does not carry the connection: the PATH_RESPONSE for a
-    /// path that the peer probes, or the PATH_CHALLENGE for the path that the peer left (RFC
-    /// 9000, sections 8.2.2 and 9.3.3). The datagram has 1,200 bytes. When the credit of a path
-    /// with no validation does not allow them, the answer has no padding. The answer takes its
-    /// bytes from that credit. A path that the peer gave no connection ID for gets no datagram.
-    /// An answer on a path that this end validates also carries its next challenge there.
-    fn off_path(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<(usize, Path)>, Failure> {
+    /// Builds the PATH_RESPONSE for a path that the peer probes and that does not carry the
+    /// connection (RFC 9000, section 8.2.2). The datagram has 1,200 bytes. When the credit of a
+    /// path with no validation does not allow them, the answer has no padding. The answer takes
+    /// its bytes from that credit. A path that the peer gave no connection ID for gets no
+    /// datagram. An answer on a path that this end validates also carries its next challenge
+    /// there.
+    fn answer_off_path(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<Transmission>, Failure> {
         let active = self.paths.active.addresses;
-        if let Some(slot) = self
-            .answers
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|answer| answer.path != active))
-            && let Some(answer) = slot.take()
-        {
-            let Some(dcid) = self.cid_for(answer.path) else {
-                return Ok(None);
-            };
-            let room = if answer.validated {
-                DATAGRAM_MIN
-            } else {
-                self.paths.off_path_room(answer.path)
-            };
-            // So the first datagram of a server from its preferred address also asks the path
-            // (RFC 9000, section 9.6.2). A challenge needs 1,200 bytes (RFC 9000, section 8.2.1).
-            let probe = self.paths.probe.as_ref().filter(|probe| probe.path == answer.path);
-            let ask = room >= DATAGRAM_MIN && probe.is_some_and(|probe| probe.due(send.now));
-            let asked = ask.then(|| challenge(self.stream.as_ref(), self.random)).transpose()?;
-            let response = Frame::PathResponse { data: answer.data };
-            let frames: &[Frame<'_>] = match asked {
-                Some(data) => &[response, Frame::PathChallenge { data }],
-                None => &[response],
-            };
-            let sent = self.single(&mut out[..room], (answer.path.peer, dcid), frames, None, send)?;
-            if let Some(len) = sent.filter(|_| !answer.validated) {
-                self.paths.off_path_sent(answer.path, len as u64);
-            }
-            if let Some(data) = asked.filter(|_| sent.is_some()) {
-                let next = after(send.now, self.pto().max(PTO_INITIAL))?;
-                if let Some(probe) = &mut self.paths.probe {
-                    probe.sent(data, next);
-                }
-            }
-            return Ok(sent.map(|len| (len, answer.path)));
+        let mut answers = self.answers.iter_mut();
+        let Some(answer) = answers.find_map(|slot| slot.take_if(|answer| answer.path != active)) else {
+            return Ok(None);
+        };
+        let Some(dcid) = self.cid_for(answer.path) else {
+            return Ok(None);
+        };
+        let room = if answer.validated {
+            DATAGRAM_MIN
+        } else {
+            self.paths.off_path_room(answer.path)
+        };
+        // So the first datagram of a server from its preferred address also asks the path
+        // (RFC 9000, section 9.6.2). A challenge needs 1,200 bytes (RFC 9000, section 8.2.1).
+        let probe = self.paths.probe.as_ref().filter(|probe| probe.path == answer.path);
+        let ask = room >= DATAGRAM_MIN && probe.is_some_and(|probe| probe.due(send.now));
+        let asked = ask.then(|| challenge(self.stream.as_ref(), self.random)).transpose()?;
+        let response = Frame::PathResponse { data: answer.data };
+        let frames: &[Frame<'_>] = match asked {
+            Some(data) => &[response, Frame::PathChallenge { data }],
+            None => &[response],
+        };
+        let sent = self.single(&mut out[..room], (answer.path.peer, dcid), frames, None, send)?;
+        if let Some(len) = sent.filter(|_| !answer.validated) {
+            self.paths.off_path_sent(answer.path, len as u64);
         }
+        if let Some(data) = asked.filter(|_| sent.is_some()) {
+            let next = after(send.now, self.pto().max(PTO_INITIAL))?;
+            if let Some(probe) = &mut self.paths.probe {
+                probe.sent(data, next);
+            }
+        }
+        Ok(sent.map(|len| Transmission::one(len, Ecn::NotEct, answer.path)))
+    }
+
+    /// Builds the PATH_CHALLENGE for a path that does not carry the connection: one for the path
+    /// that the peer left, in a datagram of 1,200 bytes (RFC 9000, section 9.3.3), or the next
+    /// one for a preferred address.
+    fn ask_off_path(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<Transmission>, Failure> {
         let left = self.paths.validation.as_ref().filter(|validation| validation.left);
         if let Some(path) = left.map(|validation| validation.fallback.addresses)
             && let Some(dcid) = self.cid_for(path)
@@ -576,7 +583,7 @@ impl Connection {
                 data: challenge(self.stream.as_ref(), self.random)?,
             };
             let sent = self.single(&mut out[..DATAGRAM_MIN], (path.peer, dcid), &[frame], None, send)?;
-            return Ok(sent.map(|len| (len, path)));
+            return Ok(sent.map(|len| Transmission::one(len, Ecn::NotEct, path)));
         }
         self.preferred_challenge(out, send)
     }
@@ -586,7 +593,7 @@ impl Connection {
     /// probe timeout later, and at least one initial probe timeout later. A server sends to an
     /// address with no validation only what the credit of that address allows: with less than
     /// 1,200 bytes, the challenge waits for its next time.
-    fn preferred_challenge(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<(usize, Path)>, Failure> {
+    fn preferred_challenge(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<Transmission>, Failure> {
         let Some(probe) = self.paths.probe.as_ref().filter(|probe| probe.due(send.now)) else {
             return Ok(None);
         };
@@ -613,7 +620,7 @@ impl Connection {
                 probe.sent(data, next);
             }
         }
-        Ok(sent.map(|len| (len, path)))
+        Ok(sent.map(|len| Transmission::one(len, Ecn::NotEct, path)))
     }
 
     /// Builds a probe of the next datagram size of the active path: a PING frame and its padding
