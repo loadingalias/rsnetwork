@@ -824,6 +824,13 @@ pub(crate) fn decimal(digits: &[u8]) -> Option<u64> {
     u64::from_ascii_bytes(digits).ok()
 }
 
+/// Whether each value of a Content-Length field is a `u64` and equal to `length`, which the first
+/// value sets. A list or more field lines can repeat one value (RFC 9110, section 8.6).
+pub(crate) fn equal_lengths(length: &mut Option<u64>, list: &[u8]) -> bool {
+    list.split(|&byte| byte == b',')
+        .all(|value| decimal(value.trim_ascii()).is_some_and(|value| *length.get_or_insert(value) == value))
+}
+
 /// A refusal of a constructor: the bytes are not a value of the kind that the variant names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvalidValue {

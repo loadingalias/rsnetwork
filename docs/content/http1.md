@@ -181,7 +181,9 @@ The body length follows RFC 9112, section 6.3:
 | Message | Body |
 | --- | --- |
 | A request with `Content-Length: n`, or a response with it | `n` bytes |
+| A response that repeats the value `n`, in a list or in more `Content-Length` lines | `n` bytes |
 | A message whose `Transfer-Encoding` field lines have one coding, `chunked`. Empty list elements do not count (RFC 9110, section 5.6.1) | Chunks, then trailers |
+| A response with `Transfer-Encoding: chunked` and a `Content-Length` | Chunks, then trailers. The connection then closes, because another reader can take the `Content-Length`. Remove that field before you forward the response |
 | A request with no framing field | No body |
 | A 101 response to an upgrade request, or a 2xx response to CONNECT | The bytes of the new protocol until the close, whatever the framing fields say |
 | A response to HEAD, or another 1xx, 204, or 304 response | No body, whatever the framing fields say |
@@ -189,8 +191,9 @@ The body length follows RFC 9112, section 6.3:
 
 These messages refuse, because two readers could read two different bodies:
 
-- `Content-Length` and `Transfer-Encoding` together.
-- More than one `Content-Length`, or a length that is not a decimal `u64`.
+- A request with both `Content-Length` and `Transfer-Encoding`, or with more than one
+  `Content-Length`.
+- `Content-Length` values that differ, or a length that is not a decimal `u64`.
 - A transfer coding other than one `chunked` (501).
 - A `Transfer-Encoding` field in an HTTP/1.0 message (RFC 9112, section 6.1).
 - A `Content-Length` or `Transfer-Encoding` field in a trailer section. A sender must not send it
@@ -200,7 +203,8 @@ These messages refuse, because two readers could read two different bodies:
 
 A connection persists after each exchange when the request and the response permit it (RFC 9112,
 section 9.3): an HTTP/1.1 message with no `close` connection option, or an HTTP/1.0 message with
-the `keep-alive` option. A response that the close ends does not persist.
+the `keep-alive` option. A response that the close ends does not persist, and neither does one with
+both framing fields.
 
 | Case | Behavior |
 | --- | --- |

@@ -370,11 +370,12 @@ fn check<'a>(
 /// The framing of a request body (RFC 9112, section 6.3).
 ///
 /// A Transfer-Encoding field in an HTTP/1.0 message makes its framing faulty (RFC 9112, section
-/// 6.1). Content-Length and Transfer-Encoding together refuse, because two readers can read two
-/// different bodies. Codings that do not end with `chunked` refuse, and other codings before
-/// `chunked` are not decoded.
+/// 6.1). Content-Length and Transfer-Encoding together refuse, and so does a repeated
+/// Content-Length, because two readers can read two different bodies. Codings that do not end with
+/// `chunked` refuse, and other codings before `chunked` are not decoded.
 fn framing(version: Version, facts: &Facts<'_>) -> Result<Framing, ParseError> {
     match (facts.coding, facts.length) {
+        _ if facts.length_repeats => Err(ParseError::Framing),
         (None, length) => Ok(Framing::Length(length.unwrap_or(0))),
         (Some(_), _) if version == Version::Http10 => Err(ParseError::Framing),
         (Some(_), Some(_)) | (Some(Coding::Other), None) => Err(ParseError::Framing),

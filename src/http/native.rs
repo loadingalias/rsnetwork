@@ -8,7 +8,7 @@ use super::{
 };
 use crate::capacity::Permit;
 use crate::drive::storage;
-use crate::value::{Authority, Field, Method, Status, decimal};
+use crate::value::{Authority, Field, Method, Status, equal_lengths};
 use crate::{client, server};
 
 const FRAMING: Error = Error::new(
@@ -142,11 +142,8 @@ impl Framing {
     fn take(&mut self, field: Field<'_>, version: Version) -> Result<bool, Error> {
         match field.name() {
             b"content-length" => {
-                for value in field.value().split(|&b| b == b',') {
-                    let n = decimal(value.trim_ascii()).ok_or(FRAMING)?;
-                    if self.chunked || self.length.replace(n).is_some_and(|previous| previous != n) {
-                        return Err(FRAMING);
-                    }
+                if self.chunked || !equal_lengths(&mut self.length, field.value()) {
+                    return Err(FRAMING);
                 }
             }
             b"transfer-encoding" => {

@@ -7,7 +7,7 @@ use rstypes::buffer::{Buffer as _, Lease};
 
 use crate::drive::{Error, Kind};
 use crate::message::Version;
-use crate::value::{Field, Status, byte_position, decimal, field_control, field_text_len, is_tchar};
+use crate::value::{Field, Status, byte_position, decimal, equal_lengths, field_control, field_text_len, is_tchar};
 
 /// The limits of one head, which the caller sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,8 +176,10 @@ pub(super) enum Coding {
 pub(super) struct Facts<'a> {
     /// The number of field lines, including repeated names.
     pub(super) field_count: usize,
-    /// The value of the one Content-Length field.
+    /// The value of Content-Length.
     pub(super) length: Option<u64>,
+    /// The head has this value more than one time, in a list or in more field lines.
+    pub(super) length_repeats: bool,
     pub(super) coding: Option<Coding>,
     /// The value of the one Host field.
     pub(super) host: Option<&'a [u8]>,
@@ -193,7 +195,7 @@ pub(super) struct Facts<'a> {
 
 /// Checks the fields through the empty line. Gives their facts and the number of bytes after the head.
 ///
-/// Refuses a second Content-Length field, a length that is not a `u64`, and a second Host field.
+/// Refuses Content-Length values that differ, a length that is not a `u64`, and a second Host field.
 pub(super) fn scan<'a>(
     mut rest: &'a [u8],
     limits: &Limits,
@@ -215,10 +217,12 @@ pub(super) fn scan<'a>(
                 return Err(ParseError::Malformed);
             }
         } else if keyword(name, b"content-length") {
-            if facts.length.is_some() {
-                return Err(ParseError::Framing);
+            match decimal(value) {
+                // Most heads have one number. The pass over a list costs up to 7% of a small head.
+                length @ Some(_) if facts.length.is_none() => facts.length = length,
+                _ if equal_lengths(&mut facts.length, value) => facts.length_repeats = true,
+                _ => return Err(ParseError::Framing),
             }
-            facts.length = Some(decimal(value).ok_or(ParseError::Framing)?);
         } else if keyword(name, b"transfer-encoding") {
             coded = true;
             for coding in list(value) {
@@ -420,10 +424,10 @@ pub enum ParseError {
     Malformed,
     /// The version is not HTTP/1.0 or HTTP/1.1. Respond with 505.
     Version,
-    /// The body framing is not clear: both `Content-Length` and `Transfer-Encoding`, more than one
-    /// `Content-Length`, a length that is not a `u64`, codings that do not end with `chunked` in a
-    /// request, a `Transfer-Encoding` in an HTTP/1.0 message, or a framing field in a trailer
-    /// section. Respond with 400.
+    /// The body framing is not clear: `Content-Length` values that differ, a length that is not a
+    /// `u64`, a `Transfer-Encoding` in an HTTP/1.0 message, or a framing field in a trailer section.
+    /// In a request, also both `Content-Length` and `Transfer-Encoding`, more than one
+    /// `Content-Length`, and codings that do not end with `chunked`. Respond with 400.
     Framing,
     /// The message has a transfer coding other than `chunked`, which this parser does not decode.
     /// Respond with 501.

@@ -822,14 +822,15 @@ fn each_version_has_its_host_framing_and_persistence_rules() {
 
 /// The length of a response body follows RFC 9112, section 6.3. A response to HEAD, a 1xx, 204,
 /// or 304 response, and a 2xx response to CONNECT have no body, whatever their framing fields
-/// say. Content-Length and Transfer-Encoding together refuse. A coding other than one `chunked`
+/// say. Chunks override a Content-Length, and the connection then does not persist. A repeated
+/// Content-Length is one length, and values that differ refuse. A coding other than one `chunked`
 /// refuses, as does a Transfer-Encoding in HTTP/1.0. With no framing field, the close ends the
 /// body, and the connection then does not persist.
 #[test]
 fn a_response_body_has_the_length_of_rfc_9112_section_6_3() {
     /// The method of the request, the response head, and its framing and persistence.
     type Case<'a> = (Method<'a>, &'a [u8], Result<(Framing, bool), ParseError>);
-    let cases: [Case<'_>; 18] = [
+    let cases: [Case<'_>; 20] = [
         (
             Method::GET,
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
@@ -878,7 +879,7 @@ fn a_response_body_has_the_length_of_rfc_9112_section_6_3() {
         (
             Method::GET,
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
-            Err(ParseError::Framing),
+            Ok((Framing::Chunked, false)),
         ),
         (
             Method::GET,
@@ -897,7 +898,17 @@ fn a_response_body_has_the_length_of_rfc_9112_section_6_3() {
         ),
         (
             Method::GET,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            Ok((Framing::Length(5), true)),
+        ),
+        (
+            Method::GET,
             b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n",
+            Ok((Framing::Length(5), true)),
+        ),
+        (
+            Method::GET,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\n",
             Err(ParseError::Framing),
         ),
         (Method::GET, b"HTTP/1.1 200 OK\r\n\r\n", Ok((Framing::Close, false))),

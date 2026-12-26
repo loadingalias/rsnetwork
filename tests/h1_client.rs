@@ -366,22 +366,34 @@ fn a_cancelled_upload_has_no_end_and_the_connection_closes_after_the_response() 
 }
 
 /// Bytes that arrive with no request in flight make each later response unclear, for example a
-/// 408 that the server sent before it closed, so the connection ends. Conflicting framing in a
-/// response refuses.
+/// 408 that the server sent before it closed, so the connection ends.
 #[test]
-fn unclear_responses_end_the_connection() {
+fn bytes_with_no_request_end_the_connection() {
     let mut host = Host::new();
     host.receive(b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n");
     let (seen, progress) = host.drive();
     assert_eq!(seen, Vec::new());
     assert!(terminal(&progress, Kind::Malformed), "{progress:?}");
+}
 
+/// Chunks override a Content-Length (RFC 9112, section 6.3). The connection then closes, because
+/// another reader can take the Content-Length, and see another end of the response.
+#[test]
+fn chunks_override_a_content_length_and_the_connection_closes() {
     let mut host = Host::new();
     host.request(b"GET", b"/a", Framing::Length(0), b"");
-    host.receive(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n");
-    let (seen, progress) = host.drive();
-    assert_eq!(seen, Vec::new());
-    assert!(terminal(&progress, Kind::Malformed), "{progress:?}");
+    host.receive(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+    assert_eq!(
+        host.drive(),
+        (
+            vec![
+                Seen::Response(200),
+                Seen::Data(b"hello".to_vec()),
+                Seen::End(Vec::new())
+            ],
+            Progress::Terminal(Ok(()))
+        )
+    );
 }
 
 /// Bytes after a complete response arrived before the next request existed, so they are never its

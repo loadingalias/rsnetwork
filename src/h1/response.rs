@@ -74,7 +74,14 @@ pub(super) fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) ->
             fields: input.len() - block.len(),
             framing,
             version,
-            persistent: !facts.close && framing != Framing::Close && (version == Version::Http11 || facts.keep_alive),
+            persistent: !facts.close
+                && (version == Version::Http11 || facts.keep_alive)
+                && match framing {
+                    Framing::Length(_) => true,
+                    // Another reader can take the Content-Length, and see another end of the body.
+                    Framing::Chunked => facts.length.is_none(),
+                    Framing::Close => false,
+                },
         },
     })
 }
@@ -83,11 +90,10 @@ pub(super) fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) ->
 ///
 /// After a 101 response and a 2xx response to CONNECT, the bytes of the new protocol go on to the
 /// close of the connection. A response to HEAD, and each other 1xx, 204, or 304 response, has no
-/// body. The framing fields of these responses change nothing. Content-Length and
-/// Transfer-Encoding together refuse, although RFC 9112 lets Transfer-Encoding win, because two
-/// readers can read two different bodies. A Transfer-Encoding field in an HTTP/1.0 message makes
-/// its framing faulty (section 6.1). A coding other than one `chunked` refuses, because the parser
-/// does not decode it. With no framing field, the close of the connection ends the body.
+/// body. The framing fields of these responses change nothing. Transfer-Encoding overrides a
+/// Content-Length. A Transfer-Encoding field in an HTTP/1.0 message makes its framing faulty
+/// (section 6.1). A coding other than one `chunked` refuses, because the parser does not decode it.
+/// With no framing field, the close of the connection ends the body.
 fn framing(version: Version, status: Status, method: Method<'_>, facts: &Facts<'_>) -> Result<Framing, ParseError> {
     if MethodKind::of(method).switches(status) {
         return Ok(Framing::Close);
@@ -100,9 +106,8 @@ fn framing(version: Version, status: Status, method: Method<'_>, facts: &Facts<'
         (None, Some(length)) => Ok(Framing::Length(length)),
         (None, None) => Ok(Framing::Close),
         (Some(_), _) if version == Version::Http10 => Err(ParseError::Framing),
-        (Some(_), Some(_)) => Err(ParseError::Framing),
-        (Some(Coding::Chunked), None) => Ok(Framing::Chunked),
-        (Some(Coding::ChunkedLast | Coding::Other), None) => Err(ParseError::TransferCoding),
+        (Some(Coding::Chunked), _) => Ok(Framing::Chunked),
+        (Some(Coding::ChunkedLast | Coding::Other), _) => Err(ParseError::TransferCoding),
     }
 }
 
@@ -168,7 +173,8 @@ impl<'a> ResponseHead<'a> {
 
     /// Whether the connection can carry another request after this response (RFC 9112, section
     /// 9.3): an HTTP/1.1 response with no `close` connection option, or an HTTP/1.0 response with
-    /// the `keep-alive` option, and a body that the close of the connection does not end.
+    /// the `keep-alive` option, and a body that the close of the connection does not end. A response
+    /// with both `Content-Length` and `Transfer-Encoding` does not persist.
     pub fn persistent(&self) -> bool {
         self.layout.persistent
     }
