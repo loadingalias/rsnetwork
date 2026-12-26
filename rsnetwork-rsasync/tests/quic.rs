@@ -28,6 +28,7 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 use quic_api::attached::Tcp;
+use rsasync::driver::TcpOptions;
 use rsnetwork::bind::quic::Socket as _;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Lease, WriteLoan};
@@ -46,22 +47,40 @@ struct Rsasync<S>(PhantomData<S>);
 type Local = Rsasync<rsasync::local::UdpSocket>;
 type Movable = Rsasync<rsasync::movable::UdpSocket>;
 
-/// The TCP streams of a mode.
+/// The TCP streams of a mode, and whether they have zero-copy sends to [`host`].
 trait Mode: Udp {
+    const ZERO_COPY: bool;
     async fn tcp() -> [Tcp<Rsasync<Self>>; 2];
 }
 
+/// The address of the listeners of [`Mode::tcp`]. On Linux, it is the source address of the default
+/// route: rsasync uses no zero-copy send to a loopback address. The connect of a UDP socket sends no
+/// packet.
+fn host() -> SocketAddr {
+    let mut address = support::LOOPBACK;
+    if cfg!(target_os = "linux") {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        socket.connect("192.0.2.1:9").unwrap();
+        address.set_ip(socket.local_addr().unwrap().ip());
+    }
+    address
+}
+
 impl Mode for rsasync::local::UdpSocket {
+    const ZERO_COPY: bool = cfg!(target_os = "linux");
+
     async fn tcp() -> [rsasync::local::TcpStream; 2] {
-        let (mut listener, address) = support::local::listener().await;
+        let (mut listener, address) = support::local::listener_at(host(), TcpOptions::default()).await;
         let connected = support::local::connect(address).await;
         [connected, support::local::accept(&mut listener).await]
     }
 }
 
 impl Mode for rsasync::movable::UdpSocket {
+    const ZERO_COPY: bool = false;
+
     async fn tcp() -> [rsasync::movable::TcpStream; 2] {
-        let (mut listener, address) = support::movable::listener().await;
+        let (mut listener, address) = support::movable::listener_at(host(), TcpOptions::default()).await;
         let connected = support::movable::connect(address).await;
         [connected, support::movable::accept(&mut listener).await]
     }
@@ -70,6 +89,7 @@ impl Mode for rsasync::movable::UdpSocket {
 impl<S: Mode> quic_api::Binding for Rsasync<S> {
     type Socket = Socket<S>;
     type Endpoint = Endpoint<S>;
+    const ZERO_COPY: bool = S::ZERO_COPY;
 
     async fn server(listener: quic::Endpoint) -> Endpoint<S> {
         Endpoint::server(bound().await, listener, pools()).unwrap()
@@ -117,6 +137,24 @@ mod local {
     use super::*;
 
     quic_api::cases!(Local, support::local::run);
+
+    /// [NET Attached Channels], zero copy: a completed channel closes with no zero-copy send that still
+    /// waits for its peer. Only a worker of the runtime reports such a close.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_completed_channel_leaves_no_zero_copy_send_that_waits_for_the_peer() {
+        use quic_api::attached::a_channel_completes_when_the_peer_read_each_byte_and_then_carries_the_reply as case;
+
+        let runtime = support::local::runtime();
+        let worker = rsasync::runtime::WorkerId::new(0);
+        let task = runtime.handle().unwrap().spawn_on(worker, case::<Local>).unwrap();
+        support::local::on(&runtime, task).unwrap();
+        let shutdown = runtime.shutdown();
+        let [worker] = shutdown.workers() else {
+            panic!("the runtime has one worker");
+        };
+        assert_eq!((worker.detached(), worker.resets()), (0, 0));
+    }
 
     #[test]
     fn each_stream_view_of_the_transport_lies_in_a_receive_region_of_the_pool_of_its_endpoint() {

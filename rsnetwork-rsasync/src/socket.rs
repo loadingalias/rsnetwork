@@ -29,7 +29,7 @@ use rsasync::buffer::{Backing, Buffer as _, BufferMut as _};
 use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
 use rsasync::task::{TimerError, timer};
 use rsasync::timer::{Reason as Storage, Timer};
-use rsnetwork::bind::{self, Hold, Share, Transport};
+use rsnetwork::bind::{self, Hold, Share, Transport, ZeroCopy};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
 use rsnetwork::host::{Io, Pools, Wait};
@@ -53,13 +53,18 @@ const TIMER_STEP: core::time::Duration = core::time::Duration::from_secs(60 * 60
 
 /// The send queue of each stream. The connection bounds the bytes of its output, so the queue
 /// bounds only its places: an output that finds each place in use waits for the kernel. Each
-/// place costs 96 bytes of the budget of the runtime. No send is zero-copy: the end of the runtime
-/// would reset a stream with such bytes in flight.
-const SEND_LIMITS: SendLimits = SendLimits {
-    regions: NonZeroU16::new(16).expect("not zero"),
-    bytes: NonZeroUsize::MAX,
-    zero_copy_bytes_min: None,
-};
+/// place costs 96 bytes of the budget of the runtime.
+///
+/// Only a stream of [`bulk`](Io::BULK) output has zero-copy sends: the end of the runtime resets a
+/// stream with such bytes in flight. From 64 KiB in one send, a zero-copy send uses less CPU than a
+/// copy send between two hosts.
+const fn send_limits(bulk: bool) -> SendLimits {
+    SendLimits {
+        regions: NonZeroU16::new(16).expect("not zero"),
+        bytes: NonZeroUsize::MAX,
+        zero_copy_bytes_min: if bulk { NonZeroUsize::new(64 * 1024) } else { None },
+    }
+}
 
 /// One connection of the core on one TCP stream of rsasync, with the [`Clock`]: the step of each
 /// call of the binding. With a movable stream, it is `Send`, and it moves with its task.
@@ -144,7 +149,7 @@ impl<S: Tcp, C: Io> Socket<S, C> {
     /// memory of the send queue of the stream, `AlreadyExists` when the stream has a send queue
     /// already, and `NotFound` when no driver of this thread can own the queue.
     pub fn new(connection: C, mut stream: S, pools: Pools) -> io::Result<Self> {
-        let link = Link::open(&mut stream, pools)?;
+        let link = Link::open(&mut stream, pools, C::BULK)?;
         Ok(Self {
             connection,
             stream: Some(stream),
@@ -326,6 +331,14 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             .is_some_and(|stream| self.link.progress(stream, &mut self.connection))
     }
 
+    fn zero_copy(&self) -> ZeroCopy {
+        let accepted = self.stream.as_ref().and_then(|stream| stream.accepted().ok());
+        accepted.map_or_else(ZeroCopy::default, |accepted| ZeroCopy {
+            uncopied_bytes: accepted.zero_copy_bytes,
+            copied_bytes: accepted.copied_bytes,
+        })
+    }
+
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Armed>) -> Result<bool, Error> {
         expired(cx, deadline, timer.get_mut())
     }
@@ -461,8 +474,8 @@ pub(crate) fn refusal(reason: Reason) -> Error {
 
 impl Link {
     /// The state of a new transport on `stream`, which it sets up with `TCP_NODELAY` and a send
-    /// queue.
-    pub(crate) fn open<S: Tcp>(stream: &mut S, pools: Pools) -> io::Result<Self> {
+    /// queue for output that is `bulk` or not.
+    pub(crate) fn open<S: Tcp>(stream: &mut S, pools: Pools, bulk: bool) -> io::Result<Self> {
         stream.set_options(TcpOptions {
             no_delay: Some(true),
             ..TcpOptions::default()
@@ -474,7 +487,7 @@ impl Link {
             segment: None,
         };
         stream
-            .set_send_limits(SEND_LIMITS)
+            .set_send_limits(send_limits(bulk))
             .map_err(|refused| match refused.reason() {
                 Reason::Budget | Reason::Allocation => io::Error::new(
                     io::ErrorKind::OutOfMemory,

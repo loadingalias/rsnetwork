@@ -931,6 +931,8 @@ impl fmt::Debug for Channel {
 impl Engine for Channel {
     type Event = !;
 
+    const BULK: bool = true;
+
     /// Takes what the parent told since the last drive, and the end of the TCP stream. The end of
     /// the engine is `Ok` when each direction has its outcome.
     fn drive(&mut self, inbound: &mut Inbound, _: &mut Outbound, now: Option<Instant>) -> (Option<!>, Turn) {

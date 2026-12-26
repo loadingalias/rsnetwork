@@ -175,6 +175,12 @@ pub trait Transport: Sized {
         false
     }
 
+    /// The bytes that the kernel released from the zero-copy sends of the transport until now. The
+    /// default is that of a transport that has no such send.
+    fn zero_copy(&self) -> ZeroCopy {
+        ZeroCopy::default()
+    }
+
     /// Whether `deadline` came: else `cx` wakes at it, through `timer`. Refuses as
     /// [`ready`](Self::ready) does.
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Self::Timer>) -> Result<bool, Error>;
@@ -218,6 +224,17 @@ pub trait Share: Transport {
 
     /// The value of `weak`, or `None` after it dropped.
     fn upgrade<X>(weak: &Self::Weak<X>) -> Option<Self::Shared<X>>;
+}
+
+/// The bytes that the kernel released from the zero-copy sends of a transport. It releases bytes
+/// when the peer acknowledged them. A copy send counts in neither field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZeroCopy {
+    /// The bytes that the kernel did not copy. The true count can be higher.
+    pub uncopied_bytes: u64,
+    /// The bytes that the kernel released with its copy flag. On a TCP stream, the flag does not
+    /// prove a copy.
+    pub copied_bytes: u64,
 }
 
 /// Whether a call can hold its value until the transport took the output of the call.

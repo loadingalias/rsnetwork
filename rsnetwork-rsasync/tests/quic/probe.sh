@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# The early probe of N322: one download over one raw QUIC stream on a local worker of rsasync,
-# with GSO and GRO, on a pair of hosts. Node 1 runs `quic_bulk server`, and node 2 runs one
-# `quic_bulk client` for each run. Both build with frame pointers and line tables for the profile.
-# The traffic uses the private addresses of the pair. The security group of the pair must let
-# node 2 reach UDP port 4433 of node 1.
+# The bulk probe of N322 and N616: one download over one raw QUIC stream, with GSO and GRO, and the
+# same download on an attached channel, on a local worker of rsasync, on a pair of hosts. Node 1 runs
+# `quic_bulk server`, and node 2 runs one `quic_bulk client` for each download. Both build with frame
+# pointers and line tables for the profile. The traffic uses the private addresses of the pair, with
+# an MTU of 1,500 bytes. The security group of the pair must let node 2 reach UDP and TCP port 4433
+# of node 1, for example the fabric group of the stack.
 #
 # Run it from the checkout as the local recipe of an ephemeral pair target:
 #
-#   DEV_MACHINE_AWS_PLACEMENT_GROUP=dev-machines-pair DEV_MACHINE_MAX_LEASE_MINUTES=90 \
+#   DEV_MACHINE_AWS_PLACEMENT_GROUP=dev-machines-Placement-0IP54JA2PNQH DEV_MACHINE_MAX_LEASE_MINUTES=90 \
 #     ~/dev-machines/dev-machine run rsnetwork aws-pair-x64 --ephemeral --execute --local \
 #     env PROBE_TARGET=aws-pair-x64 bash rsnetwork-rsasync/tests/quic/probe.sh
 #
@@ -15,16 +16,18 @@
 #
 # 1. The hosts, the kernel, the MTU, and socket buffers of 16 MiB at most (`rmem_max`,
 #    `wmem_max`).
-# 2. PROBE_RUNS runs (5) of a download of PROBE_BYTES (4 GiB). Each prints the line of the client
-#    and of the server, and the busy CPU time of each host, softirq included, from `/proc/stat`.
+# 2. PROBE_RUNS runs (5) of a download of PROBE_BYTES (4 GiB) in each of PROBE_FORMS (`stream
+#    channel`). Each prints the line of the client and of the server, and the busy CPU time of each
+#    host, softirq included, from `/proc/stat`.
 # 3. The `io_uring` instance of each process, from its open files.
-# 4. A profile of each end during one more run: `perf record` at 999 Hz, and the functions above
-#    1% of self time, and the split between the kernel and the process.
+# 4. A profile of each end during one more download of each form: `perf record` at 999 Hz, and the
+#    functions above 1% of self time, and the split between the kernel and the process.
 set -euo pipefail
 
 target="${PROBE_TARGET:-aws-pair-x64}"
 bytes="${PROBE_BYTES:-4294967296}"
 runs="${PROBE_RUNS:-5}"
+read -ra forms <<<"${PROBE_FORMS:-stream channel}"
 port=4433
 bulk=./target/release/examples/quic_bulk
 
@@ -41,6 +44,7 @@ on() {
 echo "== hosts"
 echo "revision: $(git rev-parse HEAD)$(git diff --quiet HEAD || echo ' (with local changes)')"
 for host in "$server" "$client"; do
+	on "$host" 'sudo ip link set dev "$(ip -o route show default | awk "{ print \$5; exit }")" mtu 1500'
 	on "$host" 'uname -rv; nproc; lscpu | grep -m1 "Model name"; ip -o link show | awk "!/lo:|tailscale/ { print \$2, \$4, \$5; exit }"'
 done
 address="$(on "$server" "ip -4 -o addr show scope global | awk '!/tailscale/ { split(\$4, a, \"/\"); print a[1]; exit }'")"
@@ -78,8 +82,10 @@ run() {
 echo "== $runs runs of $bytes bytes"
 # `seq 1 0` of macOS counts down, so the loop counts itself.
 for ((number = 1; number <= runs; number++)); do
-	echo "-- run $number"
-	run "$bulk client $address:$port tests/tls $bytes"
+	for form in "${forms[@]}"; do
+		echo "-- run $number, $form"
+		run "$bulk client $address:$port tests/tls $bytes $form"
+	done
 done
 
 echo "== io_uring"
@@ -87,17 +93,19 @@ on "$server" "sudo ls -l /proc/$pid/fd | grep -c io_uring | sed 's/^/server io_u
 # The handshake and the idle timeout of the client bound its wait.
 on "$client" "cd ~/rsnetwork; $bulk client $address:$port tests/tls $bytes > /dev/null & client=\$!; sleep 1; sudo ls -l /proc/\$client/fd | grep -c io_uring | sed 's/^/client io_uring instances: /'; wait \$client"
 
-echo "== profile"
-on "$server" "sudo sh -c 'setsid nohup perf record -q -F 999 -g -p $pid -o /tmp/server.perf > /dev/null 2>&1 &'"
-sleep 1
-run "sudo perf record -q -F 999 -g -o /tmp/client.perf -- $bulk client $address:$port tests/tls $bytes"
-on "$server" 'sudo pkill -INT -x perf; timeout 60 sh -c "while pgrep -x perf > /dev/null; do sleep 0.2; done"'
-for end in server client; do
-	host="$server"
-	[ "$end" = client ] && host="$client"
-	echo "-- $end, by symbol"
-	on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children -g none --sort symbol --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | sed -E 's/[ -]+\$//' | head -40"
-	echo "-- $end, by object"
-	on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children -g none --sort dso --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | sed -E 's/[ -]+\$//' | head -10"
+for form in "${forms[@]}"; do
+	echo "== profile, $form"
+	on "$server" "sudo sh -c 'setsid nohup perf record -q -F 999 -g -p $pid -o /tmp/server.perf > /dev/null 2>&1 &'"
+	sleep 1
+	run "sudo perf record -q -F 999 -g -o /tmp/client.perf -- $bulk client $address:$port tests/tls $bytes $form"
+	on "$server" 'sudo pkill -INT -x perf; timeout 60 sh -c "while pgrep -x perf > /dev/null; do sleep 0.2; done"'
+	for end in server client; do
+		host="$server"
+		[ "$end" = client ] && host="$client"
+		for sort in symbol dso; do
+			echo "-- $form, $end, by $sort"
+			on "$host" "sudo perf report -q -i /tmp/$end.perf --stdio --no-children -g none --sort $sort --percent-limit 1 2> /dev/null | grep -E '^ +[0-9]' | sed -E 's/[ -]+\$//' | head -40"
+		done
+	done
 done
-on "$server" "pkill -f 'quic_bulk server' || true; grep -c 'Err(' /tmp/bulk-server.log | sed 's/^/server lines with an error: /' || true"
+on "$server" "kill $pid; grep -c 'Err(' /tmp/bulk-server.log | sed 's/^/server lines with an error: /'"

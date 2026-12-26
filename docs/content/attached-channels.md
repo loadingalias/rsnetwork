@@ -143,6 +143,10 @@ async fn download(
   before that, it refuses with `Kind::Partial`. A TCP path can fail while the connection lives, so
   give this wait a limit with the timeout of your runtime.
 - A part is not a frame: TCP can split and join your frames.
+- Keep the connection open until the sender has its outcome. Your last read point goes to the sender
+  in the parent, and a close of the parent discards it. The sender then gets `Outcome::Partial`, although
+  you read each byte. For example, the sender ends a stream of the connection after `delivery`, and
+  you wait for that end.
 
 On rsasync, the calls are the same: `rsnetwork_rsasync::quic::Channel<S>` runs on the TCP stream of
 the mode of `S`. Accept each stream with a listener of that mode.
@@ -164,6 +168,7 @@ the mode of `S`. Accept each stream with a listener of that mode.
 | `channel.integrity_failed()` | Reports that a tag of your application did not match. Both ends get `Outcome::Integrity`, and the part that you have is not accepted |
 | `channel.reset(code)` | Ends the channel early with the error code of your application. Both ends get `Outcome::Reset(code)` |
 | `channel.written()`, `channel.delivered()` | The bytes that `write` took, and the bytes that the consumer of the peer read. The peer reports them in steps of 1 MiB, and at the end |
+| `channel.zero_copy()` | The bytes of this end that the kernel released from [zero-copy sends](#send-with-no-copy) |
 
 A channel moves its bytes only in its calls, and one task uses it at a time. To send in both
 directions at the same time, open one channel for each direction: two ends that only write on one
@@ -171,6 +176,42 @@ channel can wait for each other.
 
 A channel holds its connection open. A channel that drops resets each direction that did not
 complete, with the code 0.
+
+## Send with no copy
+
+On Linux, a channel on a local stream of rsasync uses zero-copy sends: the kernel sends the bytes from
+your region. You set nothing. The channel copies on Tokio, on the caller-driven host, on a movable
+stream of rsasync, on macOS, and to a loopback address.
+
+- Write regions of 64 KiB or more. The channel copies a smaller region, because a copy then costs less
+  CPU. Small regions that wait in the queue can reach this size together.
+- The kernel keeps a region until the TCP of the peer acknowledged its bytes. The pool slot and the
+  budget charge of the region stay in use until then.
+- The kernel can lock at most `RLIMIT_MEMLOCK` bytes for the user of the process. The kernel sets 8 MiB,
+  and a distribution can set more: `ulimit -l` shows the limit in KiB. When the kernel refuses a region
+  for this limit, the channel copies that region and each later one.
+- When you drop the runtime, it resets a stream whose bytes wait for an acknowledgement. Wait for
+  `delivery` first, or end the runtime with `shutdown`, which waits for one grace period.
+
+`channel.zero_copy()` tells what the kernel did. Both counts stay 0 on a channel that copies.
+
+| Field | Meaning |
+| --- | --- |
+| `uncopied_bytes` | The bytes that the kernel sent with no copy. The true count can be higher |
+| `copied_bytes` | The bytes of a zero-copy send that the kernel released with its copy flag. It copies, for example, when both ends are on one host. On a TCP stream, the flag does not prove a copy |
+
+We sent 4 GiB five times in each form, from one thread to one thread, between two c8i.4xlarge hosts of
+EC2 with Linux 7.0, `io_uring`, and an MTU of 1,500 bytes. The kernel sent 99.7% of the bytes of the
+channel with no copy.
+
+| Measure | Ordinary stream | Channel | Ratio, 95% interval |
+| --- | --- | --- | --- |
+| Goodput | 7.5 Gbit/s | 9.2 Gbit/s | 1.20 to 1.24 |
+| Busy CPU time of the host that sends | 4.5 s | 1.8 s | 0.31 to 0.50 |
+| Busy CPU time of the host that receives | 3.9 s | 1.6 s | 0.27 to 0.59 |
+
+An ordinary stream encrypts each packet, and a channel does not. The CPU time of your seal is not in
+these numbers.
 
 ## Seal each frame
 

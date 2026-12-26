@@ -51,6 +51,8 @@ pub(crate) trait Binding: Sized {
     type Socket: Socket;
     /// An endpoint of the binding, with the calls of the endpoint of the core.
     type Endpoint: Deref<Target = Endpoint<Self::Socket>>;
+    /// Whether the streams of [`tcp`](Self::tcp) have zero-copy sends.
+    const ZERO_COPY: bool = false;
 
     /// A server endpoint with `listener` on a UDP socket of `127.0.0.1`.
     async fn server(listener: quic::Endpoint) -> Self::Endpoint;
@@ -62,7 +64,7 @@ pub(crate) trait Binding: Sized {
     fn rebind(client: &Self::Endpoint, socket: Self::Bound) -> Result<SocketAddr, Error>;
     /// Closes `endpoint` with the code 0, and joins its driver.
     async fn close(endpoint: &Self::Endpoint) -> Result<(), Error>;
-    /// A TCP connection over loopback: the end that connected, and the end that accepted.
+    /// A TCP connection of this host: the end that connected, and the end that accepted.
     async fn tcp() -> [attached::Tcp<Self>; 2];
     async fn sleep(duration: Duration);
     /// The output of `future`, which must come before the patience of the support.

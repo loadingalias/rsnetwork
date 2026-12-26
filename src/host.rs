@@ -138,6 +138,9 @@ pub trait Engine: sealed::Sealed {
     /// The event that a drive gives.
     type Event;
 
+    /// Whether the output is bulk payloads of the application ([`Io::BULK`]).
+    const BULK: bool = false;
+
     /// Runs one turn: reads `inbound`, writes into `outbound`, and gives the next event and the
     /// turn. `now` is the time of the host, or `None` when the host has no clock.
     fn drive(
@@ -331,6 +334,10 @@ pub enum Wait {
 pub trait Io: sealed::Sealed {
     /// The end of the connection that [`release`](Self::release) gives.
     type End;
+
+    /// Whether the output is bulk payloads of the application, and the peer tells what it read. Then
+    /// a transport can use zero-copy sends, whose last bytes the end of its runtime can cut.
+    const BULK: bool = false;
 
     /// When to call the connection again, from its last turn.
     fn wait(&self) -> Wait;
@@ -566,6 +573,8 @@ impl<E: Engine> Connection<E> {
 
 impl<E: Engine> Io for Connection<E> {
     type End = Result<(), Error>;
+
+    const BULK: bool = E::BULK;
 
     /// Drives the engine one turn, and keeps its event for the next [`drive`](Connection::drive).
     /// With an event kept, it does nothing. A connection with no clock gets no time.

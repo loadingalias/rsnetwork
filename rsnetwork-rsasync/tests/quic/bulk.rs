@@ -1,16 +1,19 @@
-//! The bulk probe of N322: one large download over one raw QUIC stream on a local worker of
-//! rsasync, with the segmentation offload of Linux. `probe.sh` runs it on a pair of hosts.
+//! The bulk probe of N322 and N616: one large download over one raw QUIC stream, or on an attached
+//! channel, on a local worker of rsasync, with the segmentation offload of Linux. `probe.sh` runs it
+//! on a pair of hosts.
 //!
-//! - `quic_bulk server <address> <tls directory>` serves one connection at a time. The client asks
-//!   for a number of bytes on one stream, and the server sends them as views of one region.
-//! - `quic_bulk client <server address> <tls directory> <bytes>` makes one connection, asks for
-//!   `bytes`, counts each part as it comes and keeps none, and closes.
+//! - `quic_bulk server <address> <tls directory>` serves one connection at a time, with the channels
+//!   on the TCP port of the same number. The client asks for a number of bytes on one stream, and the
+//!   server sends them as views of one region.
+//! - `quic_bulk client <server address> <tls directory> <bytes> [channel]` makes one connection, asks
+//!   for `bytes` on its stream or on a channel, counts each part as it comes and keeps none, and
+//!   closes.
 //!
 //! Each end runs in the root of a runtime, on one thread. For each transfer it prints one line:
 //! its CPU time, the counts of its socket (the datagrams of segmented sends and of coalesced
-//! receives), and the recovery state of its connection. The socket of the binding is wrapped in
-//! one more `bind::quic::Socket`, which keeps a copy of the counts after each call: an endpoint
-//! owns its socket, and the binding gives no count after that.
+//! receives), the zero-copy sends of its channel, and the recovery state of its connection. The
+//! socket of the binding is wrapped in one more `bind::quic::Socket`, which keeps a copy of the
+//! counts after each call: an endpoint owns its socket, and the binding gives no count after that.
 
 #[cfg(any(
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -47,10 +50,11 @@ mod probe {
     use std::sync::Arc;
     use std::time::Instant as Wall;
 
-    use rsasync::driver::UdpOptions;
-    use rsasync::local::UdpSocket;
-    use rsasync::runtime::Runtime;
+    use rsasync::driver::{TcpOptions, UdpOptions};
+    use rsasync::local::{TcpListener, TcpStream, UdpSocket};
+    use rsasync::runtime::{ReceiveBuffers, Runtime};
     use rsasync::task::spawn_local;
+    use rsnetwork::bind::ZeroCopy;
     use rsnetwork::bind::quic::{self as bind, Connection, Endpoint, Outgoing};
     use rsnetwork::body::{Collect, Outcome, Part};
     use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
@@ -58,6 +62,7 @@ mod probe {
     use rsnetwork::drive::Error;
     use rsnetwork::host::udp::{Arrival, Report};
     use rsnetwork::host::{Io, Pools};
+    use rsnetwork::quic::attached::{self, ChannelId, PayloadsSealed};
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork::time::{Deadline, Instant};
     use rsnetwork::tls::{
@@ -77,6 +82,7 @@ mod probe {
     const LIMITS: Limits = Limits {
         datagram_bytes_max: 1472,
         packets_per_second: 2_000_000,
+        attached_channels_max: Some(1),
         ..Limits::DEFAULT
     };
 
@@ -91,18 +97,25 @@ mod probe {
     /// `rmem_max`.
     const BUFFER: u32 = 8 << 20;
 
+    /// The regions that the output queue of a channel holds.
+    const QUEUE: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
+
     pub(super) fn main() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let runtime = Runtime::builder().build()?;
+        // The buffers of a TCP stream, with the size and the count of the receive regions of QUIC.
+        let runtime = Runtime::builder()
+            .receive_buffers(Some(ReceiveBuffers::new(SLOTS, SLOT)))
+            .build()?;
         let run = async {
             match args.as_slice() {
                 [role, address, tls] if role == "server" => server(address.parse()?, Path::new(tls)).await,
-                [role, address, tls, bytes] if role == "client" => {
-                    client(address.parse()?, Path::new(tls), bytes.parse()?).await
+                [role, address, tls, bytes, form @ ..] if role == "client" => {
+                    let channel = form.first().is_some_and(|form| form == "channel");
+                    client(address.parse()?, Path::new(tls), bytes.parse()?, channel).await
                 }
                 _ => Err(
                     "usage: quic_bulk server <address> <tls directory>, or quic_bulk client <server address> \
-                          <tls directory> <bytes>"
+                          <tls directory> <bytes> [channel]"
                         .into(),
                 ),
             }
@@ -137,12 +150,15 @@ mod probe {
         let (socket, counts) = Counted::bind(address).await?;
         let (endpoint, driver) = Endpoint::server(socket, listener, pools(&budget))?;
         let _driver = spawn_local(driver.run()).map_err(|_| "the worker refused the driver")?;
+        let mut channels = TcpListener::bind(address, TcpOptions::default())
+            .map_err(|_| "the worker refused the listener")?
+            .await??;
         let region = Lease::from(vec![0x5a; usize::try_from(CHUNK)?]);
         report(&format!("SERVER listening={}", endpoint.local_addr()));
         loop {
             let connection = endpoint.accept().await?;
             let (before, cpu) = (counts.get(), cpu_seconds());
-            let sent = send(&connection, &region).await;
+            let sent = send(&connection, &mut channels, &region, &budget).await;
             // The client closes the connection after the last byte.
             let closed = connection.closed().await;
             let (cpu, after) = (cpu_seconds() - cpu, counts.get());
@@ -159,27 +175,57 @@ mod probe {
         }
     }
 
-    /// Answers the request of the first stream of `connection`: its 8 bytes give the bytes to send.
-    async fn send(connection: &Connection<Counted>, region: &Lease) -> Result<u64> {
+    /// Answers the request of the first stream of `connection`: 8 bytes give the bytes to send, and 8
+    /// more bytes the channel that carries them. Gives the bytes, and the zero-copy sends of a channel.
+    async fn send(
+        connection: &Connection<Counted>,
+        channels: &mut TcpListener,
+        region: &Lease,
+        budget: &Budget,
+    ) -> Result<(u64, ZeroCopy)> {
         let (mut send, mut recv) = connection.accept_bi().await?;
-        let mut asked = WriteLoan::new(Vec::with_capacity(8));
+        let mut asked = WriteLoan::new(Vec::with_capacity(16));
         if !matches!(recv.collect(&mut asked).await?, Collect::Complete(_)) {
-            return Err("a request of more than 8 bytes".into());
+            return Err("a request of more than 16 bytes".into());
         }
-        let bytes = u64::from_be_bytes(asked.filled().try_into()?);
-        let mut left = bytes;
-        while left > 0 {
-            let len = left.min(CHUNK);
-            let view = region.view(..usize::try_from(len)?).ok_or("a view of the region")?;
-            send.write(&view).await?;
-            left -= len;
+        let (bytes, id) = asked.filled().split_first_chunk().ok_or("a request below 8 bytes")?;
+        let bytes = u64::from_be_bytes(*bytes);
+        let views = (0..bytes).step_by(usize::try_from(CHUNK)?).map(|at| {
+            let len = usize::try_from(CHUNK.min(bytes - at)).expect("a chunk fits in memory");
+            region.view(..len).expect("a view of the region")
+        });
+        if id.is_empty() {
+            for view in views {
+                send.write(&view).await?;
+            }
+            send.finish().await?;
+            return Ok((bytes, ZeroCopy::default()));
         }
+        let id = ChannelId::new(u64::from_be_bytes(id.try_into()?)).ok_or("no identifier of a channel")?;
+        let accepted = channels.accept().map_err(|_| "the worker refused the accept")?;
+        let (tcp, _) = accepted.await??;
+        let deadline = Clock.deadline(core::time::Duration::from_secs(5));
+        let endpoint = connection.endpoint();
+        endpoint
+            .attach(tcp, PayloadsSealed, QUEUE, pools(budget), deadline)
+            .await?;
+        let mut channel = connection.accept_channel(id).await?;
+        for view in views {
+            channel.write(&view).await?;
+        }
+        channel.finish().await?;
+        let outcome = channel.delivery().await?;
+        // The client keeps the connection until this end has the last read point.
         send.finish().await?;
-        Ok(bytes)
+        match outcome {
+            attached::Outcome::Complete => Ok((bytes, channel.zero_copy())),
+            outcome => Err(outcome.to_string().into()),
+        }
     }
 
-    /// Downloads `bytes` from the server at `server` over one connection, and prints its line.
-    async fn client(server: SocketAddr, tls: &Path, bytes: u64) -> Result<()> {
+    /// Downloads `bytes` from the server at `server` over one connection, on a `channel` or on a
+    /// stream, and prints its line.
+    async fn client(server: SocketAddr, tls: &Path, bytes: u64, channel: bool) -> Result<()> {
         let budget = budget()?;
         let config = ClientConfig::new(ClientOptions {
             profile: Default::default(),
@@ -205,16 +251,39 @@ mod probe {
 
         let (before, cpu, start) = (counts.get(), cpu_seconds(), Wall::now());
         let (mut send, mut recv) = connection.open_bi().await?;
-        send.write(&Lease::from(bytes.to_be_bytes().to_vec())).await?;
+        let mut request = bytes.to_be_bytes().to_vec();
+        let mut channel = if channel {
+            let connect = TcpStream::connect(server, TcpOptions::default());
+            let tcp = connect.map_err(|_| "the worker refused the connect")?.await??;
+            let pools = pools(&budget);
+            let mut channel = connection.open_channel(tcp, PayloadsSealed, QUEUE, pools).await?;
+            request.extend(channel.id().get().to_be_bytes());
+            channel.finish().await?;
+            Some(channel)
+        } else {
+            None
+        };
+        send.write(&Lease::from(request)).await?;
         send.finish().await?;
         let mut received = 0_u64;
         loop {
-            match recv.next().await? {
-                // The view drops here, and its region goes back to the pool.
-                Part::Data(view) => received += u64::try_from(view.bytes().len())?,
-                Part::End(Outcome::Complete(_)) => break,
-                Part::End(outcome) => return Err(format!("the download did not complete: {outcome:?}").into()),
-            }
+            // The view of each part drops here, and its region goes back to the pool.
+            received += match &mut channel {
+                None => match recv.next().await? {
+                    Part::Data(view) => u64::try_from(view.bytes().len())?,
+                    Part::End(Outcome::Complete(_)) => break,
+                    Part::End(outcome) => return Err(format!("the download did not complete: {outcome:?}").into()),
+                },
+                Some(channel) => match channel.next().await? {
+                    attached::Part::Data(view) => u64::try_from(view.bytes().len())?,
+                    attached::Part::End(attached::Outcome::Complete) => {
+                        // The server ends its stream after it has the last read point.
+                        let _end = recv.next().await?;
+                        break;
+                    }
+                    attached::Part::End(outcome) => return Err(outcome.to_string().into()),
+                },
+            };
         }
         let (seconds, cpu, after) = (start.elapsed().as_secs_f64(), cpu_seconds() - cpu, counts.get());
         let recovery = connection.recovery()?;

@@ -1,5 +1,5 @@
 //! The cases of attached channels (N602) through the public calls of a binding only. Each channel
-//! has a TCP stream of its own over loopback, beside its parent connection.
+//! has a TCP stream of its own on this host, beside its parent connection.
 
 use core::alloc::Layout;
 use core::future::join;
@@ -7,8 +7,8 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
 
-use rsnetwork::bind::Transport;
 use rsnetwork::bind::quic::{self, Socket};
+use rsnetwork::bind::{Transport, ZeroCopy};
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::{self, Pools};
@@ -64,9 +64,10 @@ async fn channel<B: Binding>(ends: &Ends<B>) -> [Channel<B>; 2] {
     [opened, accepted]
 }
 
-/// [NET Attached Channels], completion and reset: the sender waits for a slow consumer, and has no
-/// outcome while TCP delivered each byte and the consumer did not accept the last ones. The other
-/// direction then uses the same TCP stream. After the completion, a reset changes no outcome.
+/// [NET Attached Channels], completion, reset and zero copy: the sender waits for a slow consumer, and
+/// has no outcome while TCP delivered each byte and the consumer did not accept the last ones. It
+/// reports the zero-copy sends of its large regions, where the binding has them. The other direction
+/// then uses the same TCP stream. After the completion, a reset changes no outcome.
 pub(crate) async fn a_channel_completes_when_the_peer_read_each_byte_and_then_carries_the_reply<B: Binding>() {
     /// More bytes than the queue of the channel and the buffers of its TCP stream hold.
     const BYTES: usize = 128 * REGION;
@@ -98,6 +99,12 @@ pub(crate) async fn a_channel_completes_when_the_peer_read_each_byte_and_then_ca
     assert_eq!(delivery, Ok(Outcome::Complete));
     assert_matches!(end, Ok(Part::End(Outcome::Complete)));
     assert_eq!((client.delivered(), client.written()), (BYTES as u64, BYTES as u64));
+    // The kernel of one host can copy the bytes of a zero-copy send at the receive.
+    let ZeroCopy {
+        uncopied_bytes,
+        copied_bytes,
+    } = client.zero_copy();
+    assert_eq!(uncopied_bytes + copied_bytes > 0, B::ZERO_COPY);
 
     server.write(&Lease::from(b"sealed reply".to_vec())).await.unwrap();
     server.finish().await.unwrap();

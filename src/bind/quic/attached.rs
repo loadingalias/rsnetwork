@@ -9,7 +9,7 @@ use rstypes::buffer::Lease;
 use rstypes::time::Deadline;
 
 use super::{Connection, DROP_CODE, Endpoint, NO_ROOM, Socket, charge, ended, locked};
-use crate::bind::{Transport, until};
+use crate::bind::{Transport, ZeroCopy, until};
 use crate::drive::{Error, Kind, queued};
 use crate::host::{self, Io as _, Pools, Wait};
 use crate::quic::attached::{self, ChannelId, Outcome, Part, PayloadsSealed};
@@ -139,6 +139,12 @@ impl<S: Socket> Channel<S> {
     /// The bytes of this end that the consumer of the peer read, as far as this end knows.
     pub fn delivered(&self) -> u64 {
         self.tcp.connection().delivered()
+    }
+
+    /// The bytes of this end that the kernel sent with zero-copy sends, and released. Each other byte
+    /// of [`written`](Self::written) went with a copy, or waits for the acknowledgement of the peer.
+    pub fn zero_copy(&self) -> ZeroCopy {
+        self.tcp.zero_copy()
     }
 
     /// Waits for the next bytes of the peer, as a view of the region that received them, or for the

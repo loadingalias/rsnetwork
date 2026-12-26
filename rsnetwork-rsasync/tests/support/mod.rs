@@ -303,7 +303,7 @@ pub(crate) fn server<S: Tcp>(transport: Transport, stream: S) -> Http<S> {
 }
 
 /// The address of a listener on a free loopback port.
-const LOOPBACK: SocketAddr = SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 0);
+pub(crate) const LOOPBACK: SocketAddr = SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 0);
 
 /// The movable workers of a runtime of the movable cases.
 const MOVABLE_WORKERS: u32 = 2;
@@ -346,15 +346,16 @@ macro_rules! streams {
             connect_with(address, TcpOptions::default()).await
         }
 
-        /// A listener with `options` on a free loopback port, and its address.
-        pub(crate) async fn listener_with(options: TcpOptions) -> (Listener, SocketAddr) {
-            let listener = Listener::bind(super::LOOPBACK, options)
-                .unwrap()
-                .await
-                .unwrap()
-                .unwrap();
+        /// A listener with `options` on `address`, and its address with the port that it got.
+        pub(crate) async fn listener_at(address: SocketAddr, options: TcpOptions) -> (Listener, SocketAddr) {
+            let listener = Listener::bind(address, options).unwrap().await.unwrap().unwrap();
             let address = listener.local_addr();
             (listener, address)
+        }
+
+        /// A listener with `options` on a free loopback port, and its address.
+        pub(crate) async fn listener_with(options: TcpOptions) -> (Listener, SocketAddr) {
+            listener_at(super::LOOPBACK, options).await
         }
 
         /// A listener on a free loopback port, and its address.
