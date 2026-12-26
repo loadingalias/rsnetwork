@@ -1163,6 +1163,29 @@ fn the_wait_of_a_packet_for_its_keys_does_not_change_the_round_trip_time() {
 }
 
 #[test]
+fn the_last_client_flight_leaves_when_the_flight_of_the_server_arrives() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(50));
+    }
+    // The client answers each datagram on its own, as on a socket. Its last flight does not wait
+    // for the pacer behind the padded acknowledgement of the first datagram.
+    let mut flight = Vec::new();
+    for datagram in Pair::send(pair.server(), at(50)) {
+        Pair::give(&mut pair.client, datagram, at(100));
+        flight.extend(Pair::send(&mut pair.client, at(100)));
+    }
+    for datagram in flight {
+        pair.deliver(datagram, at(150));
+    }
+    assert!(pair.server().is_confirmed());
+}
+
+#[test]
 fn a_probe_timeout_sends_again_the_data_of_each_space_in_flight() {
     let mut pair = Pair::new(
         &client_config(CA, Resumption::Off),

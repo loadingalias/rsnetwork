@@ -37,7 +37,8 @@
 //!   Drive the connection at its deadline to send paced packets and loss probes.
 //! - **Batches.** [`Connection::transmit`] builds a batch of datagrams of one size for one path,
 //!   up to the segment limit of the host, for one send with segmentation offload (GSO, USO). The
-//!   pacer lets about 1 ms of the rate of the path leave in one batch.
+//!   pacer lets about 1 ms of the rate of the path leave in one batch, and the initial window
+//!   after a silence.
 //!   A host with ECN metadata uses [`Connection::transmit_ecn`] and [`packet::Datagrams::with_ecn`].
 //! - **Parameters.** [`params::Parameters`] writes and checks the transport parameters of each end
 //!   (RFC 9000, section 18).

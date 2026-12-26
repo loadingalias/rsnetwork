@@ -981,7 +981,7 @@ fn a_valid_ce_mark_reduces_cubic_once_and_a_cleared_mark_disables_ecn() {
 }
 
 #[test]
-fn each_datagram_in_a_full_window_leaves_at_its_pacing_deadline() {
+fn after_a_silence_the_initial_window_leaves_together_and_then_each_datagram_at_its_deadline() {
     let mut pair = Pair::new(
         Limits {
             side_flows_max: 1,
@@ -999,27 +999,33 @@ fn each_datagram_in_a_full_window_leaves_at_its_pacing_deadline() {
     // The 800 ms sample after a zero-tick handshake gives a 100 ms smoothed RTT.
     assert_eq!(pair.client.recovery().smoothed_rtt, Some(Duration::from_millis(100)));
     let stream = pair.open(Direction::Unidirectional);
-    pair.client.send(stream, region(0, 18_000), true).unwrap();
-    let mut at = ms(900);
-    for index in 0..10 {
-        if index == 0 {
-            pair.client.admit_side(side, 1200, at).unwrap().unwrap();
-            assert!(sent_at(&mut pair.client, at).is_empty());
-        } else {
-            let packets = sent_at(&mut pair.client, at);
-            assert_eq!(packets.iter().map(Vec::len).collect::<Vec<_>>(), [1200]);
-        }
-        if index < 9 {
-            let deadline = pair.client.drive(at).1.deadline.unwrap().instant();
-            // One full packet every 10 ms. The deadline is its departure, and batching sends it at
-            // most 1 ms early.
-            assert_eq!(deadline, ms(900 + (index + 1) * 10));
-            let early = Instant::new(deadline.domain(), deadline.as_nanos() - 1_000_001);
-            assert!(sent_at(&mut pair.client, early).is_empty());
-            at = deadline;
-        }
+    pair.client.send(stream, region(0, 48_000), true).unwrap();
+    // The initial window has ten datagrams (RFC 9002, sections 7.2 and 7.7).
+    let first = sent_at(&mut pair.client, ms(900));
+    assert_eq!(first.iter().map(Vec::len).collect::<Vec<_>>(), [1200; 10]);
+    for datagram in first {
+        give_at(&mut pair.server, &datagram, ms(950));
     }
-    assert_eq!(pair.client.recovery().bytes_in_flight, 12_000);
+    for ack in sent_at(&mut pair.server, ms(950)) {
+        give_at(&mut pair.client, &ack, ms(1000));
+    }
+    // The window now has twenty datagrams, so its rate is one datagram every 5 ms.
+    assert_eq!(pair.client.recovery().congestion_window, 24_000);
+    assert_eq!(sent_at(&mut pair.client, ms(1000)).len(), 10);
+    for index in 0..10 {
+        // Batching sends each datagram at most 1 ms before its deadline.
+        let deadline = ms(1006 + 5 * index);
+        let turn = pair.client.drive(ms(1000 + 5 * index + u64::from(index > 0))).1;
+        assert_eq!(turn.deadline.map(|deadline| deadline.instant()), Some(deadline));
+        let early = Instant::new(deadline.domain(), deadline.as_nanos() - 1_000_001);
+        assert!(sent_at(&mut pair.client, early).is_empty());
+        // A side datagram takes the departure of a datagram of the connection.
+        if index == 4 {
+            pair.client.admit_side(side, 1200, deadline).unwrap().unwrap();
+        }
+        assert_eq!(sent_at(&mut pair.client, deadline).len(), usize::from(index != 4));
+    }
+    assert_eq!(pair.client.recovery().bytes_in_flight, 24_000);
 }
 
 /// The STREAM events of `events` that carry bytes.
@@ -1097,21 +1103,30 @@ fn a_batch_holds_one_millisecond_of_the_pacing_rate_and_the_next_waits_for_its_d
     for ack in sent_at(&mut pair.server, ms(26)) {
         give_at(&mut pair.client, &ack, ms(42));
     }
-    // The 32 ms sample after a zero-tick handshake gives a 4 ms smoothed RTT: a window of
-    // 12,000 bytes paces one datagram of 1,200 bytes every 0.4 ms.
+    // The 32 ms sample after a zero-tick handshake gives a 4 ms smoothed RTT.
     assert_eq!(pair.client.recovery().smoothed_rtt, Some(Duration::from_millis(4)));
     let stream = pair.open(Direction::Unidirectional);
-    pair.client.send(stream, region(0, 18_000), true).unwrap();
+    pair.client.send(stream, region(0, 48_000), true).unwrap();
+    for datagram in sent_at(&mut pair.client, ms(100)) {
+        give_at(&mut pair.server, &datagram, ms(102));
+    }
+    for ack in sent_at(&mut pair.server, ms(102)) {
+        give_at(&mut pair.client, &ack, ms(104));
+    }
+    // The window of 24,000 bytes paces one datagram every 0.2 ms. After the initial window, a batch
+    // holds 1 ms of them and one more. The last batch ends at the window.
+    assert_eq!(pair.client.recovery().congestion_window, 24_000);
     let mut out = vec![0; 65_536];
-    let mut at = ms(100);
-    for _ in 0..3 {
-        // The departures at 0, 0.4, and 0.8 ms are inside 1 ms of batching. The one at 1.2 ms waits.
+    let mut at = ms(104);
+    for datagrams in [10, 6, 4] {
         let batch = pair.client.transmit(&mut out, SEGMENTS, at).unwrap().unwrap();
-        assert_eq!((batch.len, batch.segment_bytes), (3 * 1200, 1200));
+        assert_eq!((batch.len, batch.segment_bytes), (datagrams * 1200, 1200));
         assert_eq!(pair.client.transmit(&mut out, SEGMENTS, at).unwrap(), None);
-        let deadline = pair.client.drive(at).1.deadline.unwrap().instant();
-        assert_eq!(deadline, at.checked_add(Duration::from_micros(1200)).unwrap());
-        at = deadline;
+        let next = at.checked_add(Duration::from_micros(1200)).unwrap();
+        if datagrams > 4 {
+            assert_eq!(pair.client.drive(at).1.deadline.unwrap().instant(), next);
+        }
+        at = next;
     }
 }
 

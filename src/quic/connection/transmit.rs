@@ -9,7 +9,8 @@ impl Connection {
     /// no segmentation offload asks for one segment. Each datagram has at most
     /// [`Limits::datagram_bytes_max`] bytes. A client Initial or an ack-eliciting server Initial
     /// needs at least 1,200. A batch holds what the window and the pacer allow now: about 1 ms of
-    /// the rate of the path. It also ends where `out` has no room for one more datagram.
+    /// the rate of the path, or the initial window after a silence. It also ends where `out` has no
+    /// room for one more datagram.
     ///
     /// Refuses with [`Kind::Misuse`] when `out` has fewer bytes than
     /// [`Limits::datagram_bytes_max`].

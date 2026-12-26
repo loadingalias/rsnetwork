@@ -30,6 +30,8 @@ const GRANULARITY: Duration = Duration::from_millis(1);
 /// Chrome and Firefox. The 333 ms that RFC 9002 recommends (section 6.2.2) give 1 s: after some
 /// losses in a row, a server forgets the handshake in the silence between two probes.
 const INITIAL_RTT: Duration = Duration::from_millis(100);
+/// The time at the pacing rate that one batch holds, in nanoseconds.
+const BATCH: u64 = 1_000_000;
 const PACKET_THRESHOLD: u64 = 3;
 /// The marked datagrams that test the ECN of a path (RFC 9000, section 13.4.2.1).
 const TRIAL_DATAGRAMS: u8 = 10;
@@ -217,10 +219,10 @@ impl PathState {
             .unwrap_or(u64::MAX)
     }
 
-    /// Allow one millisecond of batching at the pacing rate, so a batch for segmentation offload
-    /// grows with the rate of the path, as a TSO burst of TCP does. A refused sender waits for the
-    /// departure itself, so its next batch holds that millisecond again. Before the first RTT, the
-    /// initial flight can leave together (RFC 9002, section 7.7).
+    /// After a silence, the initial window can leave together (RFC 9002, section 7.7), so a request
+    /// or a short response does not wait. The rate of the path paces the rest in batches of
+    /// [`BATCH`], so a batch for segmentation offload grows with that rate, as a TSO burst of TCP
+    /// does.
     pub(super) fn paced(&mut self, bytes: u64, now: Instant) -> Result<bool, Error> {
         if self.pacing_wait.is_some_and(|at| at.as_nanos() <= now.as_nanos()) {
             self.pacing_wait = None;
@@ -228,17 +230,14 @@ impl PathState {
         if bytes > self.room() {
             return Ok(false);
         }
-        let allowance = if self.minimum.is_some() {
-            1_000_000
-        } else {
-            self.interval_ns(initial_window(self.controller.datagram).saturating_sub(bytes))
-        };
         let wait = self.departure.saturating_sub(now.as_nanos());
-        if wait <= allowance || self.smoothed.is_zero() {
+        let burst = initial_window(self.controller.datagram).saturating_sub(bytes);
+        if wait <= BATCH || wait <= self.interval_ns(burst) {
             return Ok(true);
         }
+        let ahead = self.interval_ns(burst).max(BATCH);
         let at = now
-            .checked_add(Duration::from_nanos(wait))
+            .checked_add(Duration::from_nanos(wait - ahead + BATCH))
             .map_err(|_| super::connection::CLOCK)?;
         if self
             .pacing_wait
