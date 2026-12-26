@@ -45,6 +45,7 @@ use crate::drive::{Blocked, Endpoint as Addresses, Error, Kind, Progress, Turn};
 use crate::host::shared::{BodyStep, waking};
 use crate::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received};
 use crate::host::{Io, Pools, SlotWait};
+use crate::message::copied;
 use crate::quic::frame::Direction;
 use crate::quic::packet::ProtectionVersion::V1;
 use crate::quic::packet::{Header, Side};
@@ -775,10 +776,7 @@ impl<S: Socket> Conn<S> {
         let kept = if views < DATAGRAM_VIEWS {
             Some((data, true))
         } else {
-            crate::message::region(len, &self.budget).and_then(|(mut bytes, charge)| {
-                bytes.extend_from_slice(data.bytes());
-                Some((crate::message::charged(bytes, charge)?, false))
-            })
+            copied(data.bytes(), &self.budget).map(|copy| (copy, false))
         };
         if let Some(kept) = kept
             && self.datagrams.try_reserve(1).is_ok()
@@ -2569,9 +2567,7 @@ impl<S: Socket> SendStream<S> {
         }
         let sent = self.poll_send(cx, false, |budget, max| {
             len = len.min(max);
-            let (mut bytes, charge) = crate::message::region(len, budget).ok_or(COPY)?;
-            bytes.extend_from_slice(&data[..len]);
-            crate::message::charged(bytes, charge).ok_or(COPY)
+            copied(&data[..len], budget).ok_or(COPY)
         });
         sent.map_ok(|()| len)
     }

@@ -24,7 +24,7 @@ use crate::h2::stream::Prefix;
 use crate::link::Link;
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
-use crate::value::{Field, Method, Status};
+use crate::value::{Field, MethodKind, Status};
 use crate::watch::Waits;
 
 /// Where the request of a stream is.
@@ -87,9 +87,10 @@ struct Exchange {
     inflow: Inflow,
     /// The `content-length` of the request.
     declared: Option<u64>,
-    /// The request is HEAD: its response has no body.
-    head: bool,
-    connect: bool,
+    /// The most bytes of the request body. A protocol that replaced HTTP on the stream has no
+    /// limit.
+    body_bytes: u64,
+    method: MethodKind,
     expect: Expect,
     out: Option<Out>,
     /// A reset of the server that waits for room in the output queue.
@@ -105,15 +106,15 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn new(id: u32) -> Self {
+    fn new(id: u32, body_bytes: u64) -> Self {
         Self {
             id,
             waits: Waits::new(),
             stage: Stage::Given,
             inflow: Inflow::default(),
             declared: None,
-            head: false,
-            connect: false,
+            body_bytes,
+            method: MethodKind::Other,
             expect: Expect::None,
             out: None,
             reset: None,
@@ -404,7 +405,8 @@ impl H2 {
                 let index = self.exchanges.len();
                 self.order.push((stream, index));
                 // It is made in its place: a push copies its whole size.
-                self.exchanges.resize_with(index + 1, || Exchange::new(stream));
+                self.exchanges
+                    .resize_with(index + 1, || Exchange::new(stream, body_bytes));
                 let exchange = &mut self.exchanges[index];
                 exchange.stage = match head {
                     // A section larger than the list limit gets its status before it goes up.
@@ -418,8 +420,7 @@ impl H2 {
                     }
                     Ok(head) => {
                         exchange.declared = head.length();
-                        exchange.head = head.method() == Method::HEAD;
-                        exchange.connect = head.method() == Method::CONNECT;
+                        exchange.method = MethodKind::of(head.method());
                         // A request with no body needs no 100.
                         if !end_stream && head.expects_continue() {
                             exchange.expect = Expect::Waits;
@@ -470,7 +471,7 @@ impl H2 {
                 }
                 match exchange
                     .inflow
-                    .receive(data, end_stream, exchange.declared, body_bytes, budget)
+                    .receive(data, end_stream, exchange.declared, exchange.body_bytes, budget)
                 {
                     Ok(()) => {}
                     Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, Outcome::Malformed),
@@ -887,16 +888,14 @@ impl Http {
         if exchange.out.is_some() {
             return Err(misuse("the request in flight has its response"));
         }
-        let (id, head, connect) = (exchange.id, exchange.head, exchange.connect);
+        let (id, method) = (exchange.id, exchange.method);
         let Response { status, fields, length } = *response;
         if status.code() < 200 {
             return Err(misuse("a final response needs a status of 200 to 599"));
         }
-        if connect && (200..300).contains(&status.code()) {
-            return Err(Error::new(Kind::Unsupported, "the server does not change the protocol"));
-        }
+        let switches = response.switches(method)?;
         message::sendable(fields)?;
-        let bodiless = head || matches!(status.code(), 204 | 304);
+        let bodiless = method == MethodKind::Head || (!switches && matches!(status.code(), 204 | 304));
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
         let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
@@ -928,9 +927,13 @@ impl Http {
         if queued(session.connection().headers(outbound, id, lines, end_stream, region))?.is_none() {
             return Ok(false);
         }
+        let exchange = &mut self.h2().exchanges[index];
         // A body that still waits gets no 100 after the final head.
-        self.h2().exchanges[index].expect = Expect::None;
-        self.h2().exchanges[index].out = Some(Out {
+        exchange.expect = Expect::None;
+        if switches {
+            exchange.body_bytes = u64::MAX;
+        }
+        exchange.out = Some(Out {
             flow: Outflow::new(if bodiless { Some(0) } else { length }, end_stream),
             accepted: 0,
             partial: 0,

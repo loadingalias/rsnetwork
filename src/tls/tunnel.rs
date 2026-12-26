@@ -19,7 +19,7 @@ use crate::value::{Authority, Method, Scheme, Target};
 
 const ROOM: Error = Error::new(Kind::Overload, "the budget refused the proxy tunnel");
 
-/// A plaintext proxy leaves after the handoff. A TLS proxy keeps its record layer.
+/// A plaintext proxy leaves after its response. A TLS proxy keeps its record layer.
 pub(super) struct Tunnel {
     pub(super) connect: Option<Connect>,
     pub(super) outer: Option<Box<Tls<Idle>>>,
@@ -139,14 +139,14 @@ impl Tunnel {
                 let (event, mut turn) = connect.drive(input);
                 let error = match event {
                     Some(ClientEvent::Response(head)) => match head.head().status().code() {
-                        200..=299 => None,
+                        // The bytes after the head stay in the input for the origin.
+                        200..=299 => {
+                            self.connect = None;
+                            None
+                        }
                         407 => Some(proxy::AUTHENTICATION_REQUIRED),
                         _ => Some(Error::new(Kind::Unsupported, "the proxy refused CONNECT")),
                     },
-                    Some(ClientEvent::Handoff) => {
-                        self.connect = None;
-                        None
-                    }
                     Some(ClientEvent::Informational(_)) => None,
                     Some(ClientEvent::Data(_) | ClientEvent::End(_)) => {
                         Some(Error::new(Kind::Malformed, "unexpected CONNECT response body"))

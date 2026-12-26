@@ -41,6 +41,8 @@ pub(crate) const MAX_CONCURRENT_STREAMS: u16 = 0x3;
 pub(crate) const INITIAL_WINDOW_SIZE: u16 = 0x4;
 pub(crate) const MAX_FRAME_SIZE: u16 = 0x5;
 pub(crate) const MAX_HEADER_LIST_SIZE: u16 = 0x6;
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441, section 3).
+pub(crate) const ENABLE_CONNECT_PROTOCOL: u16 = 0x8;
 /// `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218, section 2.1): 1 when the endpoint uses no
 /// priority signal of RFC 7540.
 pub(crate) const NO_RFC7540_PRIORITIES: u16 = 0x9;
@@ -416,8 +418,8 @@ pub(crate) fn check_setting(id: u16, value: u32) -> Result<(), FrameError> {
         ENABLE_PUSH if value > 1 => error(ErrorCode::PROTOCOL_ERROR),
         INITIAL_WINDOW_SIZE if value > MAX_STREAM => error(ErrorCode::FLOW_CONTROL_ERROR),
         MAX_FRAME_SIZE if !(MIN_FRAME_SIZE..=MAX_LENGTH).contains(&value) => error(ErrorCode::PROTOCOL_ERROR),
-        // RFC 9218, section 2.1.
-        NO_RFC7540_PRIORITIES if value > 1 => error(ErrorCode::PROTOCOL_ERROR),
+        // RFC 8441, section 3, and RFC 9218, section 2.1.
+        ENABLE_CONNECT_PROTOCOL | NO_RFC7540_PRIORITIES if value > 1 => error(ErrorCode::PROTOCOL_ERROR),
         _ => Ok(()),
     }
 }

@@ -78,6 +78,9 @@ dns = ["rscrypto/chacha20-rng", "rscrypto/siphash"]
 coding = ["rscodec/gzip", "rscodec/zlib"]
 # gRPC calls on the HTTP/2 client (`grpc`), and their awaited calls in `bind::grpc`. Off by default.
 grpc = []
+# WebSockets of the clients and the servers on each version (`websocket`). Off by default. The
+# generator of the caller gives the keys of a client, and SHA-1 only answers its handshake key.
+websocket = ["rscrypto/chacha20-rng", "rscrypto/websocket-sha1"]
 # The instrumentation hook of `rsnetwork::hook`: the events of the clients and the servers for one
 # consumer of the process. Without it, the crate has no hook code.
 hook = []

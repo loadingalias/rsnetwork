@@ -193,6 +193,11 @@ with no `Connection: close` and no body that the close delimits. A body that you
 close, the connection closes, and the next `send` refuses. A connection with bytes of an old
 response never carries a request.
 
+A 101 to a request with an `upgrade` field, and a 2xx to CONNECT, change the protocol of an HTTP/1.1
+connection. The body in each direction is then the raw bytes of the new protocol, with no deadline
+and no limit, and the connection ends with them. For a WebSocket, use
+[`websocket`](websocket.md#open-a-socket).
+
 ## Over TLS
 
 - The ClientHello is ready when you make the client. The handshake runs in the calls of the first
@@ -361,7 +366,6 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | A trailer section larger than `head.head_bytes`. It refuses at once, and a wait would not help | `Overload` | `the head region has too little free capacity` on HTTP/1.1, `the trailer section is larger than the head region: give a larger head_bytes` on HTTP/2 |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the client`, or `the deadline is not on the clock of the client` |
 | The server selected a protocol other than HTTP/1.1 over TLS | `Unsupported` | `the server selected a protocol other than HTTP/1.1` |
-| The server switched protocols (101, or a 2xx answer to CONNECT) | `Unsupported` | `the client does not switch protocols` |
 | The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |
 | HTTP/2: the server reset the stream before the response head | `Uncertain` | `the server reset the stream before the response` |
 | HTTP/2: the server did not process the request | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY. These are the constants `client::UNPROCESSED` and `client::UNPROCESSED_AFTER_GOAWAY`: [send a request again](redirects.md#send-a-request-again) |

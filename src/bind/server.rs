@@ -194,8 +194,7 @@ impl<F: Future> First<F> {
 /// resets.
 pub struct Http<B: Share<Connection = server::Http>> {
     handle: Handle<B>,
-    /// The budget of the pools of the connection.
-    budget: Budget,
+    pools: Pools,
     /// The registration of [`request`](Self::request) after [`own_io`](Self::own_io): the owner of
     /// the I/O of the connection.
     owner: Option<Registration>,
@@ -224,8 +223,8 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// into. Refuses with the error of the stream, as [`Transport::new`](super::Transport::new) does.
     pub fn new(server: server::Http, stream: B::Stream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
-            budget: pools.budget().clone(),
-            handle: Handle::new(server, stream, pools)?,
+            handle: Handle::new(server, stream, pools.clone())?,
+            pools,
             owner: None,
             timer: None,
         })
@@ -234,7 +233,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// The budget of the pools of the connection, which pays for the [`First`] polls of its
     /// handlers.
     pub fn budget(&self) -> &Budget {
-        &self.budget
+        self.pools.budget()
     }
 
     /// Makes the calls of [`request`](Self::request) the owner of the I/O of the connection, for
@@ -245,7 +244,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     pub fn own_io(&mut self) {
         if self.owner.is_none() {
             self.owner = Some(self.handle.own());
-            let charge = self.budget.reserve(size_of::<B::Timer>() as u64).ok();
+            let charge = self.budget().reserve(size_of::<B::Timer>() as u64).ok();
             self.timer = charge.and_then(|charge| {
                 let timer = Box::try_new(B::Timer::default()).ok()?;
                 Some((Box::into_pin(timer), charge))
@@ -271,13 +270,20 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             }
             None => self.handle.until(Waits::Connection, call).await,
         }?;
-        // A handler of HTTP/1.1 runs in this task, and the drain waits for the handlers: then the
-        // calls of the other handles drive.
-        if request
-            .as_ref()
-            .is_none_or(|(_, head)| matches!(head.version(), Version::Http10 | Version::Http11))
-        {
-            self.yield_drive();
+        match &mut request {
+            Some((_, head)) if matches!(head.version(), Version::Http2 | Version::Http3) => {}
+            // A handler of HTTP/1.1 runs in this task, and the drain waits for the handlers: then
+            // the calls of the other handles drive.
+            request => {
+                self.yield_drive();
+                // The head is a view of its receive slot, and its handler can wait for long. So the
+                // head that took the last slot of the thread leaves it.
+                if let Some((_, head)) = request
+                    && !self.pools.spare()
+                {
+                    head.detach(self.pools.budget());
+                }
+            }
         }
         Ok(request.map(|(stream, head)| Exchange {
             handle: self.handle.clone(),
@@ -339,9 +345,9 @@ impl<B: Share<Connection = server::Http>> Http<B> {
 /// drop changes nothing. An exchange that drops ends its handler, as [`server::Http::close`]
 /// says: a response that is not finished is cancelled, so the client sees it incomplete.
 pub struct Exchange<B: Share<Connection = server::Http>> {
-    handle: Handle<B>,
-    stream: Stream,
-    head: RequestHead,
+    pub(super) handle: Handle<B>,
+    pub(super) stream: Stream,
+    pub(super) head: RequestHead,
     /// The outcome of the request body, after the read that gave it.
     end: Option<Outcome>,
     /// The regions that the response loop of a mount sent, which pace its yields.
@@ -366,7 +372,7 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
 
     /// What a call that sends waits for: on HTTP/1.1 also room in the output, which the
     /// connection gives in turn.
-    fn sending(&self) -> Waits {
+    pub(super) fn sending(&self) -> Waits {
         match self.head.version() {
             Version::Http2 | Version::Http3 => Waits::Stream(self.stream),
             Version::Http10 | Version::Http11 => Waits::Place(Some(self.stream)),

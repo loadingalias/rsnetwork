@@ -547,6 +547,7 @@ impl Link {
         let before = (hold == Hold::Owner).then(|| connection.wait());
         self.send(stream, connection)?;
         let wait = connection.wait();
+        moved |= matches!(wait, Wait::Linger { .. }) && self.linger(stream, connection);
         if let Some((value, owes)) = given {
             if !owes || self.in_queue(connection) {
                 return Ok(Turn::Done(Some(value), self.interest(connection, wait, true)));
@@ -556,11 +557,8 @@ impl Link {
                 return Err(FAILED);
             }
             *kept = Some(value);
-        } else {
-            moved |= matches!(wait, Wait::Linger { .. }) && self.linger(stream, connection);
-            if connection.release().is_some() {
-                return Ok(Turn::Done(call(connection, now)?, None));
-            }
+        } else if connection.release().is_some() {
+            return Ok(Turn::Done(call(connection, now)?, None));
         }
         if moved || self.held.is_some() {
             return Ok(Turn::Now);

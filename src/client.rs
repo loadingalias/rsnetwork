@@ -64,7 +64,7 @@ use crate::host::{Connection, Io, Wait};
 use crate::link::{Link, earliest, heads, queues};
 use crate::message::{ResponseHead, Version};
 #[cfg(feature = "tls")]
-use crate::tls::{self, ClientConfig, Closure, Negotiated, Tls};
+use crate::tls::{self, ClientConfig, Negotiated, Tls};
 use crate::value::{Authority, Field, Method, Target};
 use crate::watch::{Waits, Watch};
 
@@ -114,6 +114,7 @@ impl Limits {
                 initial_window_size: 2 << 20,
                 max_frame_size: 16 * 1024,
                 max_header_list_size: 64 * 1024,
+                enable_connect_protocol: false,
             },
             work: 128 * 1024,
             encoder_table_bytes: 4096,
@@ -205,6 +206,12 @@ impl Hints {
     }
 }
 
+/// The refusal of a request that opens a tunnel on a stream.
+const NO_TUNNEL: Error = Error::new(Kind::Unsupported, "the client opens no tunnel");
+
+/// The refusal of a protocol on a stream that the server did not enable.
+const NO_PROTOCOL: Error = Error::new(Kind::Unsupported, "the server did not enable extended CONNECT");
+
 /// The place of the client in the current exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -239,8 +246,6 @@ pub struct Http1 {
     /// The informational heads of the exchange in flight.
     hints: Hints,
     budget: Budget,
-    /// The framing of the response body.
-    framing: Framing,
     body: Consumer,
     /// The failure that ended the client before its connection did, for example a deadline.
     end: Option<Error>,
@@ -293,12 +298,17 @@ impl Http1 {
             head: None,
             hints: Hints::default(),
             budget: budget.clone(),
-            framing: Framing::Length(0),
             body: Consumer::new(),
             end: None,
             watch: Watch::new(),
             waits: Waits::new(),
         }
+    }
+
+    /// The budget that the connection charges.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// Sends `request`, with `deadline` for the whole exchange, at `now`. A request with the
@@ -311,6 +321,11 @@ impl Http1 {
     /// [`wait`](Self::wait) says, and send again. Refuses with [`Kind::Misuse`] when the response
     /// of the request before has no head yet, when the connection ended, or when the time is not
     /// on the clock of the client, and with [`Kind::Deadline`] at the deadline.
+    ///
+    /// A 101 response to a request that asks to change the protocol, and a 2xx response to CONNECT,
+    /// change the protocol of the connection. Then the body in each direction is the bytes of the
+    /// new protocol, with no framing, no length limit, and no deadline. The connection ends with
+    /// them. The request must be complete before that response.
     pub fn send(
         &mut self,
         request: &Request<'_>,
@@ -669,14 +684,15 @@ impl Http1 {
                     self.end = Some(proxy::AUTHENTICATION_REQUIRED);
                     return Err(proxy::AUTHENTICATION_REQUIRED);
                 }
-                self.framing = head.head().framing();
                 let head = ResponseHead::h1_form(head);
                 self.watch.response_received(self.watch.exchange(), &head);
-                self.head = Some(head);
-                self.state = State::Body;
-                if let Some(deadline) = &mut self.deadline {
+                if self.link.engine().0.switches(head.status()) {
+                    self.deadline = None;
+                } else if let Some(deadline) = &mut self.deadline {
                     deadline.progress(now);
                 }
+                self.head = Some(head);
+                self.state = State::Body;
             }
             Some(ClientEvent::Data(data)) => {
                 if data.initialized() != 0
@@ -691,15 +707,9 @@ impl Http1 {
             // The end of a body that the application cancelled changes nothing: the drain goes on.
             Some(ClientEvent::End(_)) if self.state == State::Draining => {}
             Some(ClientEvent::End(outcome)) => {
-                let outcome = self.unnotified(outcome);
                 self.watch.ended(self.watch.exchange(), &outcome);
                 self.body.end(outcome);
                 self.state = State::Arrived;
-            }
-            Some(ClientEvent::Handoff) => {
-                let error = Error::new(Kind::Unsupported, "the client does not switch protocols");
-                self.end = Some(error);
-                return Err(error);
             }
         }
         if self.state == State::Arrived {
@@ -744,18 +754,6 @@ impl Http1 {
             Err(error) if error.kind() == Kind::Overload => self.waits.refused(&self.watch, self.watch.exchange()),
             Err(_) => {}
         }
-    }
-
-    /// The outcome of a body over TLS that the close delimits: when the transport ended with no
-    /// `close_notify`, its end is not proven, so the body is truncated.
-    fn unnotified(&mut self, outcome: Outcome) -> Outcome {
-        #[cfg(feature = "tls")]
-        if let (Outcome::Complete(_), Framing::Close) = (&outcome, self.framing)
-            && self.link.closure() == Some(Closure::Unnotified)
-        {
-            return Outcome::Truncated;
-        }
-        outcome
     }
 
     /// No event came: the call waits, or the error of a connection that ended before the

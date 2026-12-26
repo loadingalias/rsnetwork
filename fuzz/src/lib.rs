@@ -238,8 +238,6 @@ pub enum Act {
     /// It owes a call that the full output queue refused. It calls again after a write, before
     /// the next drive.
     Wait,
-    /// The engine gave the connection to another protocol.
-    Handoff,
 }
 
 /// The result of one run, apart from what the application saw.
@@ -249,9 +247,6 @@ pub struct Run {
     pub sent: Vec<u8>,
     /// The end of the engine.
     pub end: Result<(), Kind>,
-    /// After a handoff, the bytes that belong to the new protocol: the queued bytes and the bytes
-    /// that the transport did not receive yet.
-    pub handoff: Option<Vec<u8>>,
 }
 
 fn nonzero(value: usize) -> NonZeroUsize {
@@ -287,7 +282,7 @@ pub fn run<E: Engine>(
     let mut outbound = Outbound::new(nonzero(2), &queues).expect("the budget admits the queue");
     let mut engine = make(&mut outbound, &budget);
     let admitted = budget.available();
-    let (mut read, mut sent, mut handoff, mut end) = (0, Vec::new(), None, None);
+    let (mut read, mut sent, mut end) = (0, Vec::new(), None);
     let mut waiting = false;
     while end.is_none() || !outbound.outstanding().is_empty() {
         let mut progress = false;
@@ -324,16 +319,7 @@ pub fn run<E: Engine>(
             );
             let gave = event.is_some();
             let act = answer(&mut engine, &mut outbound, Moment::Event(event));
-            if act == Act::Handoff {
-                let mut rest = Vec::new();
-                while let Some(received) = inbound.take_front() {
-                    rest.extend_from_slice(received.region.bytes());
-                }
-                rest.extend_from_slice(&input[read..]);
-                (read, handoff) = (input.len(), Some(rest));
-                available.set(input.len());
-            }
-            let acted = matches!(act, Act::Acted | Act::Handoff);
+            let acted = act == Act::Acted;
             (waiting, progress) = (act == Act::Wait, progress || gave || acted);
             match turn.progress {
                 Progress::Terminal(result) => {
@@ -383,7 +369,6 @@ pub fn run<E: Engine>(
     Run {
         sent,
         end: end.expect("the loop ends at the end of the engine"),
-        handoff,
     }
 }
 
@@ -399,8 +384,6 @@ pub enum Seen {
     End(String),
     /// A call of the application that the engine refused.
     Refused(Kind),
-    /// The handoff to another protocol.
-    Handoff,
 }
 
 impl fmt::Debug for Seen {
@@ -410,7 +393,6 @@ impl fmt::Debug for Seen {
             Self::Data(text) => write!(f, "data \"{text}\""),
             Self::End(text) => write!(f, "end {text}"),
             Self::Refused(kind) => write!(f, "refused {kind:?}"),
-            Self::Handoff => f.write_str("handoff"),
         }
     }
 }

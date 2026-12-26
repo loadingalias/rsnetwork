@@ -311,6 +311,9 @@ For TCP alone, each mode has two shorter calls.
 - With the `tower` feature, `serve_tower(..., make, adapter, service)` calls a clone of `service`
   for each request, with a request body of `RequestBody<server::TowerReader<S>>`.
 
+With the `websocket` feature, a handler opens a WebSocket with `exchange.websocket(&accept)`: see
+[WebSockets](websocket.md).
+
 `S` is the stream of the mode. On the local workers, the handler, the service, and their bodies
 run on the worker of their connection, so they can hold `!Send` state. On the movable pool, they
 must be `Send`: the handler future, the response body and the future of its `next`

@@ -2050,7 +2050,7 @@ impl Connection {
     /// Adds `settings`, the limits of the HTTP/3 SETTINGS of this end, to the limits that a
     /// server keeps beside each session. Refuses with [`Kind::Misuse`] after the first datagram of
     /// a server that permits early data, because the ClientHello chooses its session with them.
-    pub(crate) fn promise_http3(&mut self, settings: [u64; 3]) -> Result<(), Error> {
+    pub(crate) fn promise_http3(&mut self, settings: [u64; 4]) -> Result<(), Error> {
         let Some(promised) = &mut self.held.promised else {
             return Ok(());
         };
@@ -2332,11 +2332,14 @@ impl Connection {
     }
 
     /// The budget that the connection charges.
-    #[cfg(all(
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
+    #[cfg(any(
+        feature = "websocket",
+        all(
+            feature = "udp",
+            any(
+                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
         )
     ))]
     pub(crate) const fn budget(&self) -> &Budget {

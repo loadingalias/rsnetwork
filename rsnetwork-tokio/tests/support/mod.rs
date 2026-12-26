@@ -39,6 +39,10 @@ pub(crate) fn server_config() -> ServerConfig {
 }
 
 pub(crate) fn server_profile(profile: tls::KeyExchangeProfile) -> ServerConfig {
+    server_with(&[b"h2", b"http/1.1"], profile)
+}
+
+pub(crate) fn server_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ServerConfig {
     let (chain, key) = SERVER;
     ServerConfig::new(ServerOptions {
         profile: tls::Profile {
@@ -50,7 +54,7 @@ pub(crate) fn server_profile(profile: tls::KeyExchangeProfile) -> ServerConfig {
             key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
         },
         client_roots: None,
-        protocols: &[b"h2", b"http/1.1"],
+        protocols,
         resumption: Resumption::Off,
         budget: &budget(),
         clock: Arc::new(At),

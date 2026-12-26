@@ -20,6 +20,8 @@
 //! - `/1k`: 1024 bytes, a view of one static region, for the small-response probe of N211. It
 //!   discards a request body.
 //! - `/browser` and `/goaway`: the pages of the browser cells. `POST /report` prints `BROWSER <body>`.
+//! - `/socket`, with the feature `websocket`: a WebSocket that sends each message back (N610).
+//!   `SOCKET <version>`.
 //!
 //! `client <address> <tls-dir> <case>...` connects to an independent server for `server.test` at
 //! `<address>`, verifies it with `<tls-dir>/ca.der`, and runs each case. It prints
@@ -83,6 +85,7 @@ const H2: h2::Limits = h2::Limits {
     settings: h2::Settings {
         max_concurrent_streams: 128,
         max_header_list_size: 16 * 1024,
+        enable_connect_protocol: true,
         ..h2::Settings::INITIAL
     },
     work: 64 * 1024,
@@ -265,8 +268,8 @@ fn http3(config: &ServerConfig, address: SocketAddr) -> Result<rsnetwork_tokio::
         &budget(),
     )?;
     let settings = Settings {
-        limits: rsnetwork::h3::Limits::default(),
         body_bytes: BODY.body_bytes,
+        ..Settings::SERVER
     };
     // A coalesced receive on Linux fills up to 64 KiB.
     let slot = Layout::array::<u8>(64 * 1024).map_err(|_| drive::Error::new(Kind::Misuse, "the slot layout"))?;
@@ -378,6 +381,8 @@ async fn route(
             }
             exchange.finish().await
         }
+        #[cfg(feature = "websocket")]
+        b"/socket" => socket(exchange).await,
         b"/browser" => page(&mut exchange, BROWSER).await,
         b"/goaway" => page(&mut exchange, GOAWAY).await,
         b"/report" => {
@@ -444,6 +449,27 @@ async fn echo(exchange: &mut Exchange) -> core::result::Result<(), drive::Error>
     exchange.finish_with_trailers(&echoed).await
 }
 
+/// Sends each message back. The limit of 16 MiB is the largest message of Autobahn.
+#[cfg(feature = "websocket")]
+async fn socket(exchange: Exchange) -> core::result::Result<(), drive::Error> {
+    use rsnetwork::websocket::{Accept, Limits};
+
+    line(&format!("SOCKET {:?}", exchange.head().version()));
+    let accept = Accept {
+        limits: Limits {
+            message_bytes: 16 << 20,
+            ..Limits::DEFAULT
+        },
+        ..Accept::DEFAULT
+    };
+    if let Some(socket) = exchange.websocket(&accept).await? {
+        while let Some(message) = socket.next().await? {
+            socket.send(&message).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Sends one HTML page.
 async fn page(exchange: &mut Exchange, html: &'static str) -> core::result::Result<(), drive::Error> {
     discard(exchange).await?;
@@ -458,8 +484,8 @@ async fn page(exchange: &mut Exchange, html: &'static str) -> core::result::Resu
     exchange.finish().await
 }
 
-/// The browser cells: a streamed upload, a response with trailers, a reset of the server, and a
-/// reset of the browser. The page posts its results to `/report`.
+/// The browser cells: a streamed upload, a response with trailers, a reset of the server, a reset of
+/// the browser, and a WebSocket. The page posts its results to `/report`.
 const BROWSER: &str = r#"<!doctype html><title>rsnetwork h2 interop</title><script>
 const results = {};
 async function cell(name, run) {
@@ -504,6 +530,14 @@ async function cell(name, run) {
     try { while (!(await reader.read()).done) {} return "complete"; } catch (error) { return "aborted " + error.name; }
   });
   await cell("after", async () => (await fetch("/")).status);
+  await cell("socket", () => new Promise((resolve) => {
+    const socket = new WebSocket("wss://" + location.host + "/socket");
+    let echoed = 0;
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () => socket.send(new Uint8Array(1 << 20));
+    socket.onmessage = (event) => { echoed = event.data.byteLength; socket.close(1000); };
+    socket.onclose = (event) => resolve(echoed + " " + event.code + " " + event.wasClean);
+  }));
   await fetch("/report", { method: "POST", body: JSON.stringify(results) });
 })();
 </script>"#;

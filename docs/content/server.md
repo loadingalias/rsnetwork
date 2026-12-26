@@ -186,6 +186,15 @@ HTTP/1.1, a later read gives `Part::End(Outcome::Cancelled)`, and the connection
 response. On HTTP/2, no `100` follows the head. To read the body after the head, for example in an
 echo, call `accept` first, and then respond.
 
+### Change the protocol
+
+A 101 to an HTTP/1.1 upgrade request, and a 2xx to CONNECT, change the protocol of the connection or
+the stream. Give the response the length `None`. Then `next` gives the raw bytes of the client,
+`write` sends yours, and `finish` ends them. No deadline and no body limit applies. On HTTP/1.1, first
+read the request body to its end, and `finish` ends both directions.
+
+For WebSockets, use the calls that do this for you: [serve sockets](websocket.md#serve-sockets).
+
 ## Message heads
 
 `message::RequestHead` has one meaning in each version:
@@ -193,9 +202,10 @@ echo, call `accept` first, and then respond.
 | Call | HTTP/1.1 | HTTP/2 |
 | --- | --- | --- |
 | `method()` | The method of the request line | `:method` |
-| `target()` | The request target, in its exact bytes | `:path`, or the `:authority` of CONNECT |
+| `target()` | The request target, in its exact bytes | `:path`, or the `:authority` of a CONNECT with no `:protocol` |
 | `authority()` | The authority of the target, or the Host field | `:authority`, or the Host field |
 | `scheme()` | The scheme of an absolute-form target | `:scheme` |
+| `protocol()` | `None` | The `:protocol` of an extended CONNECT (RFC 8441), for example `websocket` |
 | `fields()` | The field lines, in order, in their case | The fields, in order, in lowercase. The pseudo-header fields are not fields |
 | `length()` | `Some(n)` for a Content-Length, `None` for chunks | `Some(n)` for a `content-length`, `None` with no length |
 | `version()` | `Version::Http10` or `Version::Http11` | `Version::Http2` |
@@ -334,7 +344,7 @@ never goes to your handler:
 
 | Request | Answer |
 | --- | --- |
-| A field name with an uppercase letter or that is not a token, a value that is not a field value, a pseudo-header field after a field or unknown, repeated, or of a response, a missing `:method`, `:scheme`, `:path`, or authority, a CONNECT with `:scheme` or `:path`, a Host that names another authority, a connection-specific field, `te` other than `trailers`, or a `content-length` that is not one number | `RST_STREAM` with `PROTOCOL_ERROR` |
+| A field name with an uppercase letter or that is not a token, a value that is not a field value, a pseudo-header field after a field or unknown, repeated, or of a response, a missing `:method`, `:scheme`, `:path`, or authority, a CONNECT with `:scheme` or `:path` and no `:protocol`, a `:protocol` with another method or with `enable_connect_protocol` off, a Host that names another authority, a connection-specific field, `te` other than `trailers`, or a `content-length` that is not one number | `RST_STREAM` with `PROTOCOL_ERROR` |
 | A header list larger than `h2.settings.max_header_list_size` | `431`, with no body |
 | A `content-length` larger than `body.body_bytes` | `413`, with no body |
 | A request that the budget cannot copy | `RST_STREAM` with `REFUSED_STREAM`: the client can send it again |
@@ -372,7 +382,7 @@ a 204 or 304 response, ends its stream at the head.
 | A field that HTTP/2 forbids in a response | `Misuse` | ``HTTP/2 has no connection-specific fields, and `te` can only be `trailers` `` |
 | A response head larger than `head.head_bytes`, on HTTP/2 | `Overload` | `the response head is larger than the head region: give a larger head_bytes` |
 | A response call after the client reset the stream | `Partial` | `the stream ended before the end of the response` |
-| A 101 response, or a 2xx response to CONNECT | `Unsupported` | `the server does not change the protocol` |
+| A length in a response that [changes the protocol](#change-the-protocol) | `Misuse` | ``a response that changes the protocol has the length `None` `` |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the server`, or `the deadline is not on the clock of the server` |
 | The TLS handshake did not complete before the head timeout | `Deadline` | `the TLS handshake did not complete before its deadline` |
 | The client selected another protocol over TLS | `Unsupported` | `ALPN selected a protocol other than HTTP/1.1 and HTTP/2` |

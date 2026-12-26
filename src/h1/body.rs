@@ -40,8 +40,8 @@ pub(super) enum Read {
     Refused(Error),
 }
 
-/// The outcome of a body whose input ended before the end of the body. After a reset of the
-/// transport, the peer can have sent more.
+/// The outcome of a body whose input ended before the end of the body, or with no proof of it.
+/// After a reset of the transport, the peer can have sent more.
 pub(super) fn cut(inbound: &Inbound) -> Outcome {
     if inbound.is_reset() {
         Outcome::Reset(None)
@@ -144,8 +144,7 @@ impl BodyReader {
         }
         let Some(front) = inbound.front() else {
             return Ok(match self.state {
-                // A reset is no proof that the peer ended the body.
-                State::Close if inbound.ended() && !inbound.is_reset() => {
+                State::Close if inbound.is_clean() => {
                     self.state = State::Done;
                     Read::End(None)
                 }

@@ -27,30 +27,15 @@ use rsnetwork::h3;
 use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::Delivery;
-use rsnetwork::tls::{self, CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
+use rsnetwork::tls;
 use rsnetwork::value::Target;
 use rsnetwork_tokio::quic::{Endpoint, Http3, Http3Client, Settings};
 use rsnetwork_tokio::server::{Exchange, Server};
 use rsnetwork_tokio::{Clock, Pools};
-use support::{At, PATIENCE, SERVER, Transport, budget, ok, on_each_runtime};
+use support::{PATIENCE, Transport, budget, ok, on_each_runtime};
 
 const SETTINGS: Settings = Settings {
-    limits: h3::Limits {
-        requests: 100,
-        field_section_bytes: 64 << 10,
-        blocked_bytes: 256 << 10,
-        control_bytes: 4096,
-        decoder: rsnetwork::qpack::Limits {
-            table_bytes: 4096,
-            blocked_streams: 16,
-            list_bytes: 64 << 10,
-            work: 64 << 10,
-        },
-        encoder: rsnetwork::qpack::EncoderLimits {
-            table_bytes: 4096,
-            sections: 100,
-        },
-    },
+    limits: h3::Limits::DEFAULT,
     body_bytes: 1 << 20,
 };
 
@@ -65,21 +50,7 @@ fn pools() -> Pools {
 
 /// An HTTP/3 server endpoint on loopback.
 fn endpoint() -> Endpoint {
-    let config = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"h3"],
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap();
+    let config = support::server_with(&[b"h3"], tls::KeyExchangeProfile::Default);
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
     let limits = EndpointLimits::default();
     let listener = quic::Endpoint::new(&config, keys, 0, limits, Limits::DEFAULT, &budget()).unwrap();

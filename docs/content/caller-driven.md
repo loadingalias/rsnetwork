@@ -226,9 +226,10 @@ writes the output first. Release capacity, and pump again.
 ### Receive regions
 
 The sockets of one loop share one pool. A slot comes back when the last view of its bytes drops.
-A read that gives no byte gives back the rest of its slot, so an idle connection holds no slot.
+A pump that reads no byte gives back the rest of its slot, so an idle connection holds no slot.
 When each slot is in use, the pump gives `Wait` with `slot`, and the connection holds no slot
-while it waits.
+while it waits. Slow peers can hold each slot. So pump a connection that must go on with a pool of
+its own, for example of one slot on the budget of the loop.
 
 | Connection | Where a read goes |
 | --- | --- |

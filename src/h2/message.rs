@@ -24,7 +24,7 @@ use crate::hpack::table::quarter;
 use crate::hpack::{FieldLine, Flow, Sink, Text};
 use crate::message::{Fields, Marks, charged, lease_charge, lease_size};
 use crate::priority::Priority;
-use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm, decimal};
+use crate::value::{Authority, Field, Method, MethodKind, Scheme, Status, Target, TargetForm, decimal, is_token};
 
 /// Why a received header section has no head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +90,9 @@ pub(crate) struct Request {
     target: Span,
     authority: Option<Span>,
     scheme: Option<Span>,
+    /// The `:protocol` of an extended CONNECT request (RFC 8441, section 4). It has no byte for
+    /// each other request.
+    protocol: Span,
     fields: Span,
     length: Option<u64>,
     /// A part of the head came as QUIC early data.
@@ -117,6 +120,10 @@ impl Request {
         self.scheme.map(|span| Scheme(self.part(span)))
     }
 
+    pub(crate) fn protocol(&self) -> Option<&[u8]> {
+        Some(self.part(self.protocol)).filter(|protocol| !protocol.is_empty())
+    }
+
     pub(crate) fn fields(&self) -> Fields<'_> {
         Fields {
             block: self.part(self.fields),
@@ -135,7 +142,7 @@ impl Request {
 pub(crate) struct Response {
     pub(crate) bytes: Lease,
     status: Status,
-    pub(crate) length: Option<u64>,
+    length: Option<u64>,
 }
 
 impl Response {
@@ -155,9 +162,9 @@ impl Response {
         self.length
     }
 
-    /// The response to a HEAD request: its body has no byte, whatever its `content-length`.
-    pub(crate) fn bodiless(mut self) -> Self {
-        self.length = Some(0);
+    /// The response to a request with `method`, which can change the length of the body.
+    pub(crate) fn answering(mut self, method: MethodKind) -> Self {
+        self.length = method.length(self.status, self.length);
         self
     }
 }
@@ -254,29 +261,32 @@ impl RequestFields<'_> {
 
 #[cfg(feature = "tls")]
 pub(crate) fn request_fields<'a>(lines: impl Iterator<Item = FieldLine<'a>>) -> Result<RequestFields<'a>, Refusal> {
-    let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
-    let facts = section(lines, |name, value| match name {
-        b"method" => once(&mut method, value),
-        b"scheme" => once(&mut scheme, value),
-        b"authority" => once(&mut authority, value),
-        b"path" => once(&mut path, value),
-        _ => Err(Refusal::Malformed),
+    let mut pseudos = [None; 5];
+    let facts = section(lines, |name, value| {
+        let pseudo = Pseudo::of_request(name).ok_or(Refusal::Malformed)?;
+        once(&mut pseudos[pseudo as usize], value)
     })?;
-    let method = method.ok_or(Refusal::Malformed)?;
-    request(method, scheme, authority, path, facts.host)?;
+    let method = request(pseudos, facts.host)?;
     Ok(RequestFields { method, facts })
 }
 
-/// Checks the pseudo-header fields of a request (RFC 9113, section 8.3.1), with its `host`.
-fn request(
-    method: &[u8],
-    scheme: Option<&[u8]>,
-    authority: Option<&[u8]>,
-    path: Option<&[u8]>,
+/// Checks the pseudo-header fields of a request (RFC 9113, section 8.3.1), in the order of
+/// [`Pseudo`], with its `host`, and gives its method.
+fn request<'a>(
+    [method, scheme, authority, path, protocol]: [Option<&'a [u8]>; 5],
     host: Option<&[u8]>,
-) -> Result<(), Refusal> {
+) -> Result<&'a [u8], Refusal> {
+    let method = method.ok_or(Refusal::Malformed)?;
     Method::new(method).map_err(|_| Refusal::Malformed)?;
-    let connect = method == Method::CONNECT.as_bytes();
+    let mut connect = method == Method::CONNECT.as_bytes();
+    if let Some(protocol) = protocol {
+        // With `:protocol`, a CONNECT request has the pseudo-header fields of the other methods
+        // (RFC 8441, section 4). The name of a protocol is a token.
+        if !connect || !is_token(protocol) {
+            return Err(Refusal::Malformed);
+        }
+        connect = false;
+    }
     // A CONNECT request has only the method and the authority (section 8.5).
     if connect && (scheme.is_some() || path.is_some() || authority.is_none()) {
         return Err(Refusal::Malformed);
@@ -312,7 +322,7 @@ fn request(
             return Err(Refusal::Malformed);
         }
     }
-    Ok(())
+    Ok(method)
 }
 
 /// Checked response semantics shared by the two multiplexed protocols.
@@ -370,7 +380,22 @@ enum Pseudo {
     Scheme,
     Authority,
     Path,
+    Protocol,
     Status,
+}
+
+impl Pseudo {
+    /// The pseudo-header field `name` of a request, with no colon.
+    fn of_request(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"method" => Self::Method,
+            b"scheme" => Self::Scheme,
+            b"authority" => Self::Authority,
+            b"path" => Self::Path,
+            b"protocol" => Self::Protocol,
+            _ => return None,
+        })
+    }
 }
 
 /// The room of a head before the first section of its connection.
@@ -394,8 +419,8 @@ pub(crate) struct Head {
     /// `name`.
     pseudo: Option<Pseudo>,
     name: Span,
-    /// The values of `:method`, `:scheme`, `:authority`, and `:path`.
-    pseudos: [Option<Span>; 4],
+    /// The values of `:method`, `:scheme`, `:authority`, `:path`, and `:protocol`.
+    pseudos: [Option<Span>; 5],
     status: Option<Status>,
     /// Where the fields start, after the pseudo-header fields.
     fields: Option<usize>,
@@ -429,7 +454,7 @@ impl Head {
             charge,
             pseudo: None,
             name: Span::EMPTY,
-            pseudos: [None; 4],
+            pseudos: [None; 5],
             status: None,
             fields: None,
             length: None,
@@ -469,13 +494,16 @@ impl Head {
         }
     }
 
-    /// Takes the checked request (RFC 9113, section 8.3.1).
-    pub(crate) fn request(&mut self) -> Result<Request, Refusal> {
+    /// Takes the checked request (RFC 9113, section 8.3.1). Only a server that enabled extended
+    /// CONNECT, as `extended` says, has the pseudo-header field `:protocol` (RFC 8441, section 4).
+    pub(crate) fn request(&mut self, extended: bool) -> Result<Request, Refusal> {
         let part = |span: Option<Span>| span.map(|span| &self.bytes[span.range()]);
-        let [method, scheme, authority, path] = self.pseudos;
+        let [method, scheme, authority, path, protocol] = self.pseudos;
         if self.refusal.is_none() {
-            let method = part(method).ok_or(Refusal::Malformed)?;
-            request(method, part(scheme), part(authority), part(path), part(self.host))?;
+            if protocol.is_some() && !extended {
+                return Err(Refusal::Malformed);
+            }
+            request(self.pseudos.map(part), part(self.host))?;
         }
         let method = method.unwrap_or(Span::EMPTY);
         let authority = authority.or(self.host);
@@ -484,6 +512,7 @@ impl Head {
             target: path.or(authority).unwrap_or(method),
             authority,
             scheme,
+            protocol: protocol.unwrap_or(Span::EMPTY),
             fields: Span::new(self.fields.unwrap_or(self.len), self.len),
             length: self.length,
             early: false,
@@ -521,8 +550,7 @@ impl Head {
         if bytes.capacity() > room {
             bytes.shrink_to(room);
         }
-        let kept = lease_size(bytes.capacity()).ok_or(Refusal::Capacity)? as u64;
-        let kept = kept.min(self.charge.amount());
+        let kept = lease_size::<Permit>(bytes.capacity()).min(self.charge.amount());
         let charge = self.charge.split(kept).map_err(|_| Refusal::Capacity)?;
         charged(bytes, charge).ok_or(Refusal::Capacity)
     }
@@ -613,14 +641,14 @@ impl Sink for Head {
         };
         if let Some(pseudo) = self.bytes[span.range()].strip_prefix(b":") {
             // Each pseudo-header field comes before the fields, and only its message has it.
-            let pseudo = match (self.section, pseudo) {
-                _ if self.fields.is_some() => return self.refuse(Refusal::Malformed),
-                (Section::Request, b"method") => Pseudo::Method,
-                (Section::Request, b"scheme") => Pseudo::Scheme,
-                (Section::Request, b"authority") => Pseudo::Authority,
-                (Section::Request, b"path") => Pseudo::Path,
-                (Section::Response, b"status") => Pseudo::Status,
-                _ => return self.refuse(Refusal::Malformed),
+            let pseudo = match self.section {
+                _ if self.fields.is_some() => None,
+                Section::Request => Pseudo::of_request(pseudo),
+                Section::Response if pseudo == b"status" => Some(Pseudo::Status),
+                Section::Response | Section::Trailers => None,
+            };
+            let Some(pseudo) = pseudo else {
+                return self.refuse(Refusal::Malformed);
             };
             // The name of a pseudo-header field stays out of the head.
             self.len = span.start as usize;

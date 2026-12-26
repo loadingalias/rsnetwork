@@ -5,11 +5,10 @@ use rstypes::time::Instant;
 
 use super::{AltSvc, Delivery, Http, Protocol, Response};
 use crate::body::{Consumer, Outcome};
-use crate::drive::misuse;
-use crate::drive::{Accepted, Error, Kind, Outbound};
+use crate::drive::{Accepted, Error, Kind, Outbound, misuse};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
 use crate::message::{RequestHead, Stream};
-use crate::value::{Field, Method, Status};
+use crate::value::{Field, MethodKind, Status};
 
 /// The place of the server in the exchanges of the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +38,8 @@ pub(crate) struct H1 {
     state: State,
     /// A request head that came while the response before it went out.
     pub(super) next: Option<RetainedRequest>,
-    /// The method of the request in flight is CONNECT.
-    connect: bool,
+    /// The method of the request in flight.
+    method: MethodKind,
     /// The application read the request body, so the engine accepts it.
     accepted: bool,
     pub(super) body: Consumer,
@@ -58,7 +57,7 @@ impl H1 {
         Self {
             state: State::Idle,
             next: None,
-            connect: false,
+            method: MethodKind::Other,
             accepted: false,
             body: Consumer::new(),
             response: None,
@@ -177,7 +176,7 @@ impl Http {
             return Ok(None);
         };
         h1.state = State::Exchange;
-        h1.connect = head.head().method() == Method::CONNECT;
+        h1.method = MethodKind::of(head.head().method());
         h1.accepted = false;
         h1.body = Consumer::new();
         h1.response = None;
@@ -208,9 +207,7 @@ impl Http {
             return Err(misuse("the request in flight has its response"));
         }
         let Response { status, fields, length } = *response;
-        if status.code() == 101 || (self.h1().connect && (200..300).contains(&status.code())) {
-            return Err(Error::new(Kind::Unsupported, "the server does not change the protocol"));
-        }
+        let switches = response.switches(self.h1().method)?;
         let Ok(head) = self.heads.acquire() else {
             return Ok(false);
         };
@@ -224,11 +221,16 @@ impl Http {
         if empty {
             engine.finish(outbound)?;
         }
-        self.h1().response = Some(Track {
+        let h1 = self.h1();
+        h1.response = Some(Track {
             base,
             end: None,
             error: None,
         });
+        if switches {
+            // The next part is the first bytes of the new protocol.
+            h1.body = Consumer::new();
+        }
         if empty {
             self.h1_finished();
         }
@@ -256,6 +258,23 @@ impl Http {
         engine.finish(outbound)?;
         self.h1_finished();
         self.pump(now).map(drop)
+    }
+
+    /// Ends the stream of a WebSocket. On HTTP/1.1, the connection is that stream, and a browser
+    /// waits for its end. So the call refuses with [`Kind::Overload`] until the linger starts.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn finish_socket(&mut self, stream: Stream, now: Instant) -> Result<(), Error> {
+        match self.link.engine_ref() {
+            Protocol::H1(_, h1) if h1.state != State::Exchange => crate::host::Io::advance(self, now)?,
+            _ => self.finish(stream, now)?,
+        }
+        if matches!(self.link.engine_ref(), Protocol::H1(..)) && !self.ended() {
+            return Err(Error::new(
+                Kind::Overload,
+                "the end of the connection waits for its output",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn h1_finish_with_trailers(
@@ -372,11 +391,6 @@ impl Http {
                 let stream = Stream(self.h1().count);
                 self.watch.ended(stream, &outcome);
                 self.h1().body.end(outcome);
-            }
-            // `respond` refuses each response that changes the protocol.
-            ServerEvent::Handoff => {
-                self.fail(Error::new(Kind::Unsupported, "the server does not change the protocol"));
-                self.closed = true;
             }
         }
     }

@@ -280,9 +280,10 @@ pub(crate) fn chain_bytes(identity: Option<&VerifiedIdentity<'_>>) -> u64 {
 pub(crate) struct Promised {
     /// The limits of the transport (RFC 9000, section 7.4.1).
     pub(crate) transport: [u64; 6],
-    /// The capacity of the QPACK table, the largest field section, and the blocked streams of the
-    /// HTTP/3 SETTINGS (RFC 9114, section 7.2.4.2), or `None` for a connection with no HTTP/3.
-    pub(crate) http3: Option<[u64; 3]>,
+    /// The capacity of the QPACK table, the largest field section, the blocked streams, and the
+    /// extended CONNECT of the HTTP/3 SETTINGS (RFC 9114, section 7.2.4.2), or `None` for a
+    /// connection with no HTTP/3.
+    pub(crate) http3: Option<[u64; 4]>,
 }
 
 impl Promised {

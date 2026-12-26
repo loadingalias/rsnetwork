@@ -41,9 +41,9 @@
 //!   established connection (RFC 8446, section 7.5), for example to bind a proof of possession to
 //!   the connection. It is not authorization and not freshness: see [`ExportError`].
 //! - **End.** A `close_notify` of the peer ends the input of the inner engine. When the transport
-//!   ends with no `close_notify`, the inner engine also sees the end, and [`Tls::closure`] reports
-//!   [`Closure::Unnotified`]. Only a protocol with its own framing can then tell that no byte is
-//!   lost.
+//!   ends with no `close_notify`, the inner engine sees an end with no proof
+//!   ([`Inbound::truncate`]), and [`Tls::closure`] reports [`Closure::Unnotified`]. Only a protocol
+//!   with its own framing can then tell that no byte is lost.
 
 mod anchors;
 pub(crate) mod ech;
@@ -113,6 +113,7 @@ use crate::drive::{
     Work,
 };
 use crate::host::{Engine, try_copy};
+use crate::message::{LEASE_REFUSED, charged, lease_size};
 use crate::time::Instant;
 
 /// The largest TLS 1.3 record that a peer can send: a 5-byte header, 2^14 bytes of plaintext,
@@ -1602,7 +1603,7 @@ struct Bytes {
 }
 
 /// The one allocation of the lease of each ciphertext output.
-const OUTPUT_LEASE: u64 = Lease::owner_layout::<Charged<Vec<u8>, Credit>>().size() as u64;
+const OUTPUT_LEASE: u64 = lease_size::<Credit>(0);
 
 /// The refusals of a charge of [`Bytes`].
 const OUTPUT_REFUSED: Error = Error::new(Kind::Overload, "the budget refused the TLS output");
@@ -1671,18 +1672,6 @@ impl Bytes {
             self.charge.refund(rest).map_err(|_| refused)?;
         }
         Ok(())
-    }
-}
-
-/// Bytes and the charge that pays for them, as the owner of a lease: the last view drops both.
-struct Charged<T, C> {
-    bytes: T,
-    _charge: C,
-}
-
-impl<T: AsRef<[u8]>, C> AsRef<[u8]> for Charged<T, C> {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes.as_ref()
     }
 }
 
@@ -2074,7 +2063,7 @@ impl<E: Engine> Tls<E> {
                 self.inbound.reset();
             } else {
                 self.closure = Some(Closure::Unnotified);
-                self.inbound.end();
+                self.inbound.truncate();
             }
         }
         let (event, inner) = if handshaking {
@@ -2607,14 +2596,9 @@ impl<E: Engine> Tls<E> {
             return;
         }
         let written = core::mem::replace(&mut self.written, Bytes::output(&self.budget));
-        let size = written.bytes.capacity();
-        let owner = Charged {
-            bytes: written.bytes,
-            _charge: written.charge,
-        };
-        let Ok(lease) = Lease::from_owner(owner, size) else {
+        let Some(lease) = charged(written.bytes, written.charge) else {
             self.notify = false;
-            self.end = Some(Err(crate::message::LEASE_REFUSED));
+            self.end = Some(Err(LEASE_REFUSED));
             return;
         };
         let pushed = outbound.push(lease);

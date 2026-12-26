@@ -46,6 +46,7 @@ const ENDPOINT: Endpoint = Endpoint {
 const SETTINGS: Settings = Settings {
     max_concurrent_streams: 100,
     max_header_list_size: 16 * 1024,
+    enable_connect_protocol: false,
     ..Settings::INITIAL
 };
 
@@ -1114,6 +1115,7 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
         Limits {
             settings: Settings {
                 max_header_list_size: 64 * 1024,
+                enable_connect_protocol: false,
                 ..SETTINGS
             },
             work: 256 * 1024,

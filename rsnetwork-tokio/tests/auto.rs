@@ -62,22 +62,7 @@ const ROTATED: (&[u8], &[u8]) = (
 );
 
 const SETTINGS: Settings = Settings {
-    limits: rsnetwork::h3::Limits {
-        requests: 100,
-        field_section_bytes: 64 << 10,
-        blocked_bytes: 256 << 10,
-        control_bytes: 4096,
-        decoder: rsnetwork::qpack::Limits {
-            table_bytes: 4096,
-            blocked_streams: 16,
-            list_bytes: 64 << 10,
-            work: 64 << 10,
-        },
-        encoder: rsnetwork::qpack::EncoderLimits {
-            table_bytes: 4096,
-            sections: 100,
-        },
-    },
+    limits: rsnetwork::h3::Limits::DEFAULT,
     body_bytes: 1 << 20,
 };
 

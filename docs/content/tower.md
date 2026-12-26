@@ -195,4 +195,5 @@ binding:
 
 `tower_refuses_the_hyper_dependent_websocket_upgrade_and_connect_info_extractors` checks both
 refusals on the Tokio binding. An application can handle either rejection through the usual error
-response of axum.
+response of axum. To serve WebSockets beside a router, select their route in the handler of the server
+before the mount: [WebSockets](websocket.md#serve-sockets-beside-a-router).

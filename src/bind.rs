@@ -67,6 +67,8 @@ pub mod quic;
 pub mod server;
 #[cfg(feature = "tls")]
 pub mod tls;
+#[cfg(feature = "websocket")]
+pub mod websocket;
 
 /// The turns of one poll of a call. Then the call lets the other tasks of its thread run, and goes
 /// on in its next poll.
@@ -366,11 +368,12 @@ enum Next<T> {
 impl<B: Share<Connection: Streams>> Handle<B> {
     /// Binds `connection` to `stream`, as [`Transport::new`] does, for many handles.
     fn new(connection: B::Connection, stream: B::Stream, pools: Pools) -> io::Result<Self> {
-        let transport = B::new(connection, stream, pools)?;
-        Ok(Self(B::share(shared::Shared::new(Link {
-            socket: transport,
-            task: (),
-        }))))
+        Ok(Self::of(B::new(connection, stream, pools)?))
+    }
+
+    /// Shares the connection of `socket`.
+    fn of(socket: B) -> Self {
+        Self(B::share(shared::Shared::new(Link { socket, task: () })))
     }
 }
 

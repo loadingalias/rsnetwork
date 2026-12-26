@@ -6,7 +6,7 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Hints, Informational, Request, ResponseDeadline};
+use super::{Hints, Informational, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, misuse, queued, storage};
 use crate::h1;
@@ -16,7 +16,7 @@ use crate::link::earliest;
 use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
 use crate::quic::{self, StreamId};
-use crate::value::{Field, Method, Scheme};
+use crate::value::{Field, Method, MethodKind, Scheme};
 use crate::watch::{Ends, Waits, Watch};
 
 const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
@@ -46,8 +46,7 @@ struct Exchange {
     head: Option<ResponseHead>,
     /// The informational heads that wait for a read.
     hints: Hints,
-    /// The request is HEAD: its response has no body.
-    bodiless: bool,
+    method: MethodKind,
     inflow: Inflow,
     /// Why the exchange ended before its response.
     error: Option<Error>,
@@ -105,9 +104,16 @@ impl Exchange {
         Ok(())
     }
 
+    /// Whether a protocol replaced HTTP on the stream. It has its own limits of time and length.
+    fn switched(&self) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|head| self.method.switches(head.status()))
+    }
+
     /// After an early response, only the absolute lifetime applies to the unfinished upload.
     fn timer(&self) -> Option<Deadline> {
-        if self.error.is_some() || self.cancel || self.left {
+        if self.error.is_some() || self.cancel || self.left || self.switched() {
             None
         } else if !self.inflow.ended() {
             Some(self.deadline.next())
@@ -229,7 +235,23 @@ impl Http3 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
-        self.send_on(h3::Connection::open, q, request, deadline.into(), now)
+        if request.method == Method::CONNECT {
+            return Err(NO_TUNNEL);
+        }
+        self.open(q, request, &[], deadline.into(), now)
+    }
+
+    /// Sends `request` as [`send`](Self::send) does, with the fields `front` before its own, as
+    /// [`Http2::open`](super::Http2::open) does.
+    pub(crate) fn open(
+        &mut self,
+        q: &mut quic::Connection,
+        request: &Request<'_>,
+        front: &[Field<'_>],
+        deadline: ResponseDeadline,
+        now: Instant,
+    ) -> Result<Option<Stream>, Error> {
+        self.send_on(h3::Connection::open, q, (request, front), deadline, now)
     }
 
     /// Sends `request` as [`send`](Self::send) does, also before the handshake completes. What
@@ -248,8 +270,11 @@ impl Http3 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
+        if request.method == Method::CONNECT {
+            return Err(NO_TUNNEL);
+        }
         self.h3.start_early();
-        self.send_on(h3::Connection::open_early, q, request, deadline.into(), now)
+        self.send_on(h3::Connection::open_early, q, (request, &[]), deadline.into(), now)
     }
 
     /// Sends `request` on the stream that `open` gives.
@@ -257,7 +282,7 @@ impl Http3 {
         &mut self,
         open: fn(&mut h3::Connection, &mut quic::Connection) -> Result<Option<StreamId>, h3::Error>,
         q: &mut quic::Connection,
-        request: &Request<'_>,
+        (request, front): (&Request<'_>, &[Field<'_>]),
         deadline: ResponseDeadline,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
@@ -278,9 +303,6 @@ impl Http3 {
             fields,
             length,
         } = *request;
-        if method == Method::CONNECT {
-            return Err(Error::new(Kind::Unsupported, "the client opens no tunnel"));
-        }
         super::proxy::check(fields)?;
         message::sendable(fields)?;
         // The input that waits can hold a GOAWAY, which ends the reuse of the connection.
@@ -288,6 +310,13 @@ impl Http3 {
         self.live(now)?;
         if self.closing || self.goaway {
             return Err(misuse("the connection takes no more requests: make a new client"));
+        }
+        if method == Method::CONNECT {
+            match self.h3.peer_connects() {
+                Some(true) => {}
+                Some(false) => return Err(NO_PROTOCOL),
+                None => return Ok(None),
+            }
         }
         if self.exchanges.len() == self.exchanges.capacity() && !self.evict(q)? {
             return Ok(None);
@@ -307,6 +336,7 @@ impl Http3 {
                 line(b":path", target.as_bytes()),
             ]
             .into_iter()
+            .chain(message::lines(front))
             .chain(message::lines(fields))
             .chain(length_line)
         };
@@ -329,10 +359,10 @@ impl Http3 {
         Ok(Some(stream))
     }
 
-    /// Queues `data` as the next bytes of the request body of `stream`, with no copy. Refuses with
-    /// [`Kind::Overload`] while the frame before waits for QUIC, so drive first, and with
-    /// [`Kind::Misuse`] when `data` passes the length of the request or the send limit of the QUIC
-    /// connection (`quic::Limits::send_bytes_max`).
+    /// Queues `data` as the next bytes of the request body of `stream`, with no copy. QUIC takes a
+    /// region larger than its send limit in parts. Refuses with [`Kind::Overload`] while the frame
+    /// before waits for QUIC, so drive first, and with [`Kind::Misuse`] when `data` passes the
+    /// length of the request.
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         let len = data.initialized() as u64;
         let out = self.body(stream, now)?.1;
@@ -774,7 +804,6 @@ impl Http3 {
         exchange.changed = true;
         match (response, part) {
             (Some(head), _) => {
-                let head = if exchange.bodiless { head.bodiless() } else { head };
                 self.watch.response_received(Stream(id.get()), &head);
                 if head.length().is_some_and(|length| length > body_bytes) {
                     exchange.refuse(TOO_LARGE, Outcome::Malformed);
@@ -785,9 +814,10 @@ impl Http3 {
             }
             (None, Some(Part::Data(data))) => {
                 let len = data.initialized() as u64;
+                let limit = if exchange.switched() { u64::MAX } else { body_bytes };
                 if exchange.left || exchange.cancel || exchange.inflow.ended() {
                     exchange.inflow.discard(data);
-                } else if exchange.inflow.received().saturating_add(len) > body_bytes {
+                } else if exchange.inflow.received().saturating_add(len) > limit {
                     exchange.inflow.discard(data);
                     exchange.refuse(TOO_LARGE, Outcome::Malformed);
                 } else if exchange.inflow.data(data, &self.budget).is_err() {
@@ -849,7 +879,7 @@ fn exchange(id: StreamId, deadline: ResponseDeadline, length: Option<u64>, metho
         },
         head: None,
         hints: Hints::default(),
-        bodiless: method == Method::HEAD,
+        method: MethodKind::of(method),
         inflow: Inflow::default(),
         error: None,
         told: false,

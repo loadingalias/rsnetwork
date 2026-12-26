@@ -77,9 +77,9 @@ impl Socket for TcpStream {
 ///   a slot of the pool, which it decrypts in place, and it keeps the slot only while received
 ///   bytes wait in it. Another connection lends none, and the socket reads into a slot of the
 ///   pool: its reads fill the slot one after the other, so a short read keeps no slot for itself.
-///   A read that gives no byte gives back the rest of its slot, so an idle connection holds no
-///   slot. The end of input goes to [`Io::end_input`], and a failure of the socket goes to
-///   [`Io::reset`].
+///   A read that gives no byte gives back the rest of its slot, and so does a pump that does not
+///   read, so an idle connection holds no slot. The end of input goes to [`Io::end_input`], and a
+///   failure of the socket goes to [`Io::reset`].
 /// - **Send.** A pump writes each output until the socket takes only part of one, and acknowledges
 ///   the exact bytes. A TLS connection seals its waiting records into a slot of the pool when the
 ///   pump takes the output, so several records go out in one write. [`new`](Self::new) sets
@@ -173,7 +173,7 @@ impl Socket for TcpStream {
 pub struct Tcp<S = TcpStream> {
     socket: S,
     endpoint: Endpoint,
-    /// The rest of the current slot of the pool, which the next read fills.
+    /// The rest of the current slot of the pool, for a read of the next pump.
     rest: Option<Backing>,
     /// A received region that the connection gave back. The next pump gives it first.
     held: Option<Held>,
@@ -289,6 +289,9 @@ impl<S: Socket> Tcp<S> {
     /// Refuses with [`Kind::Overload`](crate::drive::Kind::Overload) when the connection cannot
     /// pay for its input region, after it wrote the output: release capacity, and pump again.
     pub fn pump<C: Io>(&mut self, connection: &mut C, pool: &mut Pool) -> Result<Next, Error> {
+        // Only a read of this pump can fill the rest of the last slot: another connection can need
+        // the slot.
+        let rest = self.rest.take();
         if let Some(released) = self.released(connection) {
             return Ok(released);
         }
@@ -314,7 +317,7 @@ impl<S: Socket> Tcp<S> {
         let input = input && self.reading && self.held.is_none();
         let mut starved = false;
         if input {
-            match self.read(connection, pool)? {
+            match self.read(connection, pool, rest)? {
                 Read::Moved => moved = true,
                 Read::Again => again = true,
                 Read::Starved => starved = true,
@@ -366,11 +369,14 @@ impl<S: Socket> Tcp<S> {
         Some(Next::Released)
     }
 
-    /// Reads one time into the region that the connection lends, or into `pool`.
-    fn read<C: Io>(&mut self, connection: &mut C, pool: &mut Pool) -> Result<Read, Error> {
+    /// Reads one time into the region that the connection lends, or else into the `rest` of the
+    /// last slot, or into a free slot of `pool`. A rest with no room drops first, so that its slot
+    /// can come back.
+    fn read<C: Io>(&mut self, connection: &mut C, pool: &mut Pool, rest: Option<Backing>) -> Result<Read, Error> {
+        let rest = rest.filter(|rest| rest.capacity() > rest.initialized());
         let (region, lent) = match connection.region(pool)? {
             Some(region) => (region, true),
-            None => match self.slot(pool) {
+            None => match rest.or_else(|| pool.acquire().ok()) {
                 Some(region) => (region, false),
                 None => return Ok(Read::Starved),
             },
@@ -424,19 +430,6 @@ impl<S: Socket> Tcp<S> {
             self.fail(connection);
         }
         Ok(read)
-    }
-
-    /// The rest of the current slot of `pool`, or its next free slot. Gives `None` when each slot
-    /// is in use.
-    fn slot(&mut self, pool: &mut Pool) -> Option<Backing> {
-        if let Some(rest) = self.rest.take() {
-            if rest.capacity() > rest.initialized() {
-                return Some(rest);
-            }
-            // A full rest keeps its slot in use: drop it, so that the slot can come back.
-            drop(rest);
-        }
-        pool.acquire().ok()
     }
 
     /// Gives `held` to the connection, or keeps it when the connection cannot take it now.

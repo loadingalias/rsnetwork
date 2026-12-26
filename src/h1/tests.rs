@@ -829,7 +829,7 @@ fn each_version_has_its_host_framing_and_persistence_rules() {
 fn a_response_body_has_the_length_of_rfc_9112_section_6_3() {
     /// The method of the request, the response head, and its framing and persistence.
     type Case<'a> = (Method<'a>, &'a [u8], Result<(Framing, bool), ParseError>);
-    let cases: [Case<'_>; 17] = [
+    let cases: [Case<'_>; 18] = [
         (
             Method::GET,
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
@@ -858,7 +858,12 @@ fn a_response_body_has_the_length_of_rfc_9112_section_6_3() {
         (
             Method::CONNECT,
             b"HTTP/1.1 200 Connection Established\r\nTransfer-Encoding: chunked\r\n\r\n",
-            Ok((Framing::Length(0), true)),
+            Ok((Framing::Close, false)),
+        ),
+        (
+            Method::GET,
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n",
+            Ok((Framing::Close, false)),
         ),
         (
             Method::CONNECT,

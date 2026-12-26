@@ -75,7 +75,7 @@ use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, Negotiated, ServerConfig, Tls};
-use crate::value::{Field, Status};
+use crate::value::{Field, MethodKind, Status};
 use crate::watch::{Waits, Watch};
 
 use http1::H1;
@@ -135,7 +135,8 @@ impl Limits {
     /// - A head of 16 KiB in each version: the HTTP/1.1 head, the HTTP/2 header list, and the
     ///   HTTP/3 field section of `bind::quic::http3::Settings::SERVER`. At most 100 fields.
     /// - HTTP/2: 200 streams, a window of 1 MiB for each stream and for the connection, frames of
-    ///   16 KiB, an HPACK table of 4,096 bytes, and a header block work of twice the header list.
+    ///   16 KiB, an HPACK table of 4,096 bytes, a header block work of twice the header list, and
+    ///   extended CONNECT.
     /// - [`BodyLimits::DEFAULT`], [`TurnLimits::DEFAULT`], and queues of 16 regions.
     /// - The head timeout [`h1::HEAD_TIMEOUT`]. A linger of at most 30 seconds, as the
     ///   `lingering_time` of nginx, and of at most 256 KiB, the drain of [`BodyLimits::DEFAULT`].
@@ -154,6 +155,7 @@ impl Limits {
                 initial_window_size: 1 << 20,
                 max_frame_size: 16 * 1024,
                 max_header_list_size: 16 * 1024,
+                enable_connect_protocol: true,
             },
             work: 32 * 1024,
             encoder_table_bytes: 4096,
@@ -198,7 +200,8 @@ pub struct Linger {
 /// A response head: its status, its fields, and the length of its body.
 #[derive(Clone, Copy, Debug)]
 pub struct Response<'a> {
-    /// The status, for example `Status::new(200)?`. A status of 1xx refuses.
+    /// The status, for example `Status::new(200)?`. A status of 1xx refuses, but a 101 to an
+    /// HTTP/1.1 request that asks to change the protocol.
     pub status: Status,
     /// The fields, in their order. `content-length` and `transfer-encoding` refuse: the length
     /// gives them. On HTTP/1.1, the server adds `connection: close` when the connection closes
@@ -207,8 +210,21 @@ pub struct Response<'a> {
     pub fields: &'a [Field<'a>],
     /// The length of the body: `Some(0)` for no body, `Some(n)`, or `None` when the length is
     /// not known. On HTTP/1.1, an unknown length goes in chunks, and to an HTTP/1.0 client until
-    /// the close. On HTTP/2, the stream ends the body.
+    /// the close. On HTTP/2, the stream ends the body. A response that changes the protocol has
+    /// `None`.
     pub length: Option<u64>,
+}
+
+impl Response<'_> {
+    /// Whether the response to a request with `method` changes the protocol. The bytes of the new
+    /// protocol have no length, so refuses one.
+    fn switches(&self, method: MethodKind) -> Result<bool, Error> {
+        let switches = method.switches(self.status);
+        if switches && self.length.is_some() {
+            return Err(misuse("a response that changes the protocol has the length `None`"));
+        }
+        Ok(switches)
+    }
 }
 
 /// How much of a response the transport accepted. `accepted` counts body bytes: exactly over
@@ -413,7 +429,7 @@ pub struct Http {
     heads: Pool,
     clock: ClockDomain,
     limits: Limits,
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "websocket"))]
     budget: Budget,
     /// The deadline of the TLS handshake, from the first call.
     handshake: Option<Deadline>,
@@ -476,7 +492,7 @@ impl Http {
     }
 
     fn new(link: Link<Protocol>, heads: Pool, (clock, limits, budget): (ClockDomain, Limits, &Budget)) -> Self {
-        #[cfg(not(feature = "tls"))]
+        #[cfg(not(any(feature = "tls", feature = "websocket")))]
         let _ = budget;
         // A connection with no TLS has no handshake.
         let secure = match link {
@@ -489,7 +505,7 @@ impl Http {
             heads,
             clock,
             limits,
-            #[cfg(feature = "tls")]
+            #[cfg(any(feature = "tls", feature = "websocket"))]
             budget: budget.clone(),
             handshake: None,
             secure,
@@ -504,6 +520,12 @@ impl Http {
             watch: Watch::new(),
             waits: Waits::new(),
         }
+    }
+
+    /// The budget that the connection charges.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn budget(&self) -> &Budget {
+        &self.budget
     }
 
     /// Gives the next request head and its stream at `now`, or `None` when none is ready: wait as
@@ -530,7 +552,6 @@ impl Http {
                 break;
             }
         }
-        self.settle(now);
         self.watch.server(&self.link, self.secure, self.closed);
         Ok(None)
     }
@@ -627,11 +648,18 @@ impl Http {
     /// or 304 also finishes here. For other responses, send any body bytes with
     /// [`write`](Self::write), then call [`finish`](Self::finish).
     ///
+    /// A 101 response to an HTTP/1.1 request that asks to change the protocol, and a 2xx response
+    /// to CONNECT, change the protocol of the connection or the stream. Then the body in each
+    /// direction is the bytes of the new protocol, with no framing and no length limit:
+    /// [`next`](Self::next) gives them, [`write`](Self::write) sends them, and
+    /// [`finish`](Self::finish) ends them. On HTTP/1.1, first read the request body to its end,
+    /// and `finish` ends both directions, because the connection has no half-close.
+    /// [`RequestHead::protocol`] names the protocol of a CONNECT request on HTTP/2.
+    ///
     /// Gives `false` when the transport still holds the regions of the heads before: wait as
     /// [`wait`](Self::wait) says, and respond again. Refuses with [`Kind::Misuse`] when the stream
-    /// waits for no response, with a field that the version forbids, and with
-    /// [`Kind::Unsupported`] for a 101 response or a 2xx response to CONNECT: this server does
-    /// not change the protocol.
+    /// waits for no response, with a field that the version forbids, and with a length for a
+    /// response that changes the protocol.
     pub fn respond(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
         self.respond_head(stream, response, BodyEnd::Length, now)
     }
@@ -968,6 +996,7 @@ impl Http {
                 self.h2_before_drive(now)?;
             }
         }
+        self.settle(now);
         Ok(selected || wait == Wait::Now)
     }
 

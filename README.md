@@ -13,6 +13,7 @@ The protocol core does no I/O. You supply the runtime or drive the connection yo
 
 - [Send a request](docs/content/selection.md#the-automatic-client) or [serve requests](docs/content/server.md).
 - [Serve a Tower service or an axum router](docs/content/tower.md) with the `tower` feature.
+- [Serve and open WebSockets](docs/content/websocket.md) with the `websocket` feature.
 - [Call a gRPC service over HTTP/2](docs/content/grpc.md) with the `grpc` feature.
 - [Use a TLS stream](docs/content/tls-stream.md) or [run a protocol over QUIC](docs/content/quic.md).
 

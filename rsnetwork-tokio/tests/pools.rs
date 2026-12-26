@@ -1,8 +1,9 @@
-//! The pools of the Tokio binding (N123): the connections that a thread drives take their receive
-//! regions and their TLS output regions from one pool of that thread. The rules: a steady TLS
-//! exchange allocates nothing; a connection that waits for bytes holds no slot; and a connection
-//! that finds each slot in use waits, loses no byte, and wakes at the return of a slot on another
-//! thread.
+//! The pools of the Tokio binding (N123, N139): the connections that a thread drives take their
+//! receive regions and their TLS output regions from one pool of that thread. The rules: a steady TLS
+//! exchange allocates nothing; a connection that waits for bytes holds no slot; a connection that
+//! finds each slot in use goes on while the budget has room, and a head that waits keeps no last
+//! slot; and with no room, a connection waits, loses no byte, and wakes at the return of a slot on
+//! another thread.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -28,10 +29,14 @@ use std::task::Wake;
 
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
+use rsnetwork::capacity::Budget;
 use rsnetwork::tls::{self, RECORD_BYTES_MAX, StreamLimits};
+use rsnetwork_tokio::server::Http;
 use rsnetwork_tokio::tls::Stream;
 use rsnetwork_tokio::{Clock, Pools};
-use support::{PATIENCE, TLS, on_each_runtime, once};
+use support::{PATIENCE, TLS, Transport, on_each_runtime, once};
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpStream;
 
 const LIMITS: StreamLimits = StreamLimits {
     tls: TLS,
@@ -91,26 +96,35 @@ fn allocations() -> u64 {
     after
 }
 
-/// Pools of `slots` slots that each hold a whole TLS record, on a budget of their own.
-fn pools(slots: u32) -> Pools {
+/// Pools of `slots` slots that each hold a whole TLS record, on `budget`.
+fn pools(budget: &Budget, slots: u32) -> Pools {
     Pools::new(
-        &support::budget(),
+        budget,
         NonZeroU32::new(slots).unwrap(),
         Layout::array::<u8>(RECORD_BYTES_MAX).unwrap(),
     )
 }
 
+/// The two ends of a TCP connection over loopback: that of the client, and that of the server.
+async fn pair() -> (TcpStream, TcpStream) {
+    let (listener, address) = support::listener().await;
+    let client = TcpStream::connect(address).await.unwrap();
+    (client, listener.accept().await.unwrap().0)
+}
+
+/// A server TLS stream on `tcp` and `pools`.
+fn accepted(tcp: TcpStream, pools: &Pools) -> Stream {
+    let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &support::budget()).unwrap();
+    Stream::new(core, tcp, pools.clone()).unwrap()
+}
+
 /// A client and a server TLS stream over loopback, after their handshake, each on `pools`.
 async fn connected(pools: &Pools) -> (Stream, Stream) {
-    let (listener, address) = support::listener().await;
-    let budget = support::budget();
+    let (near, far) = pair().await;
     let config = support::client_config();
-    let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &budget).unwrap();
-    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
-    let mut client = Stream::new(core, tcp, pools.clone()).unwrap();
-    let (tcp, _) = listener.accept().await.unwrap();
-    let core = tls::Stream::accept(&support::server_config(), LIMITS, Clock.domain(), &budget).unwrap();
-    let mut server = Stream::new(core, tcp, pools.clone()).unwrap();
+    let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
+    let mut client = Stream::new(core, near, pools.clone()).unwrap();
+    let mut server = accepted(far, pools);
     let (near, far) = join!(client.handshake(), server.handshake()).await;
     near.unwrap();
     far.unwrap();
@@ -139,7 +153,7 @@ async fn view(stream: &mut Stream) -> Lease {
 #[test]
 fn a_steady_tls_exchange_allocates_nothing_on_either_runtime() {
     on_each_runtime(|| async {
-        let pools = pools(4);
+        let pools = pools(&support::budget(), 4);
         let (mut client, mut server) = connected(&pools).await;
         let (query, answer) = (Lease::from(&QUERY[..]), Lease::from(&ANSWER[..]));
         let mut buffer = Vec::with_capacity(4096);
@@ -170,34 +184,80 @@ fn a_steady_tls_exchange_allocates_nothing_on_either_runtime() {
 #[test]
 fn a_connection_that_waits_for_bytes_holds_no_slot() {
     on_each_runtime(|| async {
-        // One slot for the four streams of the thread.
-        let pools = pools(1);
+        let pools = pools(&support::budget(), 1);
         let (mut idle_client, mut idle) = connected(&pools).await;
-        let (mut client, mut server) = connected(&pools).await;
         let mut buffer = Vec::with_capacity(4096);
         idle_client.write(&Lease::from(&QUERY[..])).await.unwrap();
         receive(&mut idle, &mut buffer, QUERY.len()).await;
         // The idle server reads, finds no byte, and waits.
         let mut waits = pin!(view(&mut idle));
         assert!(once(waits.as_mut()).await.is_none(), "the idle server got bytes");
-        // The other pair needs the one slot: the waiting read holds none.
+        let free = pools.with(|pool| pool.acquire().is_ok()).unwrap();
+        assert!(free, "a waiting read holds the one slot");
+    });
+}
+
+#[test]
+fn slow_peers_that_hold_each_slot_stop_no_connection() {
+    on_each_runtime(|| async {
+        let pools = pools(&support::budget(), 2);
+        let mut slow = Vec::new();
+        for _ in 0..2 {
+            let (mut peer, tcp) = pair().await;
+            // The start of the header of a TLS record.
+            peer.write_all(&[22, 3, 1]).await.unwrap();
+            tcp.readable().await.unwrap();
+            let mut server = accepted(tcp, &pools);
+            assert!(once(pin!(server.handshake())).await.is_none());
+            slow.push((peer, server));
+        }
+        let free = pools.with(|pool| pool.acquire().is_ok()).unwrap();
+        assert!(!free, "the slow peers hold no slot, so the case checks nothing");
+        let (mut client, mut server) = connected(&pools).await;
+        let mut buffer = Vec::with_capacity(4096);
         client.write(&Lease::from(&QUERY[..])).await.unwrap();
-        let received = tokio::time::timeout(PATIENCE, receive(&mut server, &mut buffer, QUERY.len()));
-        received.await.expect("a waiting read holds the one slot");
+        receive(&mut server, &mut buffer, QUERY.len()).await;
         assert_eq!(buffer, QUERY);
+        // They hold their slots until here.
+        drop(slow);
+    });
+}
+
+#[test]
+fn a_request_that_waits_for_its_response_keeps_no_last_slot() {
+    on_each_runtime(|| async {
+        let budget = support::budget();
+        let pools = pools(&budget, 1);
+        let (mut waiting, mut rest) = (Vec::new(), None);
+        for target in ["/first", "/second", "/third"] {
+            let (mut peer, tcp) = pair().await;
+            let request = format!("GET {target} HTTP/1.1\r\nhost: server.test\r\n\r\n");
+            peer.write_all(request.as_bytes()).await.unwrap();
+            let mut server = Http::new(support::core_server(Transport::Plain), tcp, pools.clone()).unwrap();
+            let exchange = server.request().await.expect("a request that waits holds the one slot");
+            waiting.push((peer, server, exchange.unwrap(), target));
+            // The budget has room for the heads, and not for a region.
+            rest.get_or_insert_with(|| budget.reserve(budget.available() - 4096).unwrap());
+        }
+        for (_, _, exchange, target) in &waiting {
+            assert_eq!(exchange.head().target().as_bytes(), target.as_bytes());
+        }
     });
 }
 
 #[test]
 fn a_full_pool_holds_back_the_read_and_a_slot_that_returns_on_another_thread_wakes_it() {
     on_each_runtime(|| async {
-        let pools = pools(2);
+        let budget = support::budget();
+        let pools = pools(&budget, 2);
         let (mut client, mut server) = connected(&pools).await;
         // The server keeps a view of each of two records, so each slot of the thread is in use.
         client.write(&Lease::from(&b"first"[..])).await.unwrap();
         let first = view(&mut server).await;
         client.write(&Lease::from(&b"second"[..])).await.unwrap();
         let second = view(&mut server).await;
+        // The budget has no room, so the read cannot take a region of its own.
+        let _rest = budget.reserve(budget.available()).unwrap();
         client.write(&Lease::from(&b"third"[..])).await.unwrap();
         // The read waits with a waker of the test, so only a wake of the read tells that it can go
         // on.

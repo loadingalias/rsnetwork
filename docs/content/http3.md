@@ -346,7 +346,9 @@ A slow body reader can hold request bytes. HTTP/3 reserves local send storage an
 The reserve grows to a quarter of the available window, up to `control_bytes`. A window of two or three bytes reserves one byte.
 The peer must grant stream credit for the critical bytes to advance.
 An encoder queues an insertion only when its complete instruction fits both stream and connection credit.
-Otherwise, it can send the field as a literal. Split large outgoing bodies into DATA frames within the send limit. [RFC 9204, section 2.1.3](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.3)
+Otherwise, it can send the field as a literal. [RFC 9204, section 2.1.3](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.3)
+
+A DATA frame can be larger than the send limit of QUIC. QUIC takes the frame in parts, as acknowledgements free its room.
 
 | Limit | Default | What it bounds |
 | --- | --- | --- |

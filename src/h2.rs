@@ -107,7 +107,10 @@ use core::time::Duration;
 pub use connection::{Connection, Event, Message, SHUTDOWN_PING};
 pub use message::Refusal;
 
-use frame::{HEADER_TABLE_SIZE, INITIAL_WINDOW_SIZE, MAX_CONCURRENT_STREAMS, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE};
+use frame::{
+    ENABLE_CONNECT_PROTOCOL, HEADER_TABLE_SIZE, INITIAL_WINDOW_SIZE, MAX_CONCURRENT_STREAMS, MAX_FRAME_SIZE,
+    MAX_HEADER_LIST_SIZE,
+};
 
 /// The default settings timeout of a [`Connection`]: 10 seconds, the default of nghttpx. The peer
 /// acknowledges the SETTINGS frame of the connection preface within it, or the connection ends
@@ -145,6 +148,10 @@ pub struct Settings {
     /// `SETTINGS_MAX_HEADER_LIST_SIZE`: the largest decoded header list, in the size of RFC 7541,
     /// section 4.1.
     pub max_header_list_size: u32,
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` of a server: it takes extended CONNECT requests, which
+    /// ask for a protocol on their stream, for example WebSocket (RFC 8441, section 3). For a
+    /// client, it has no effect.
+    pub enable_connect_protocol: bool,
 }
 
 impl Settings {
@@ -159,16 +166,18 @@ impl Settings {
         initial_window_size: 65_535,
         max_frame_size: frame::MIN_FRAME_SIZE,
         max_header_list_size: u32::MAX,
+        enable_connect_protocol: false,
     };
 
     /// Each setting with its identifier, in the order of the identifiers.
-    const fn entries(&self) -> [(u16, u32); 5] {
+    const fn entries(&self) -> [(u16, u32); 6] {
         [
             (HEADER_TABLE_SIZE, self.header_table_size),
             (MAX_CONCURRENT_STREAMS, self.max_concurrent_streams),
             (INITIAL_WINDOW_SIZE, self.initial_window_size),
             (MAX_FRAME_SIZE, self.max_frame_size),
             (MAX_HEADER_LIST_SIZE, self.max_header_list_size),
+            (ENABLE_CONNECT_PROTOCOL, self.enable_connect_protocol as u32),
         ]
     }
 
@@ -181,6 +190,7 @@ impl Settings {
             INITIAL_WINDOW_SIZE => self.initial_window_size = value,
             MAX_FRAME_SIZE => self.max_frame_size = value,
             MAX_HEADER_LIST_SIZE => self.max_header_list_size = value,
+            ENABLE_CONNECT_PROTOCOL => self.enable_connect_protocol = value == 1,
             _ => {}
         }
     }

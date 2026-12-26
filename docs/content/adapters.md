@@ -116,8 +116,9 @@ A readiness host, for example epoll, kqueue, or Tokio, tells when a socket can r
 `host::Tcp` is this loop for a TCP socket: see [what a pump does](caller-driven.md#what-a-pump-does).
 A host whose connections run on several threads gives each pump the pool of its thread with
 `host::Pools`: `pools.pump(&mut wait, |pool| tcp.pump(&mut connection, pool))`. A connection that
-finds no free slot gets `Next::Wait` with `slot`, and `pools.poll_slot(cx, &mut wait)` wakes its
-task at the next return of a slot, also from another thread.
+finds no free slot gets `Next::Wait` with `slot`. Then `pools.poll_slot(cx, &mut wait)` gives its next
+pump a region of its own, which the budget pays for. When the budget cannot pay, it wakes the task at
+the next return of a slot, also from another thread.
 It takes a std `TcpStream` by default, or another `host::Socket`: a socket of a runtime that must see
 each read and write. A runtime such as Tokio clears its readiness only when its own read or write
 finds no byte, so the socket of the binding reads and writes through the runtime, and the binding

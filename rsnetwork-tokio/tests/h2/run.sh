@@ -36,7 +36,7 @@ mkdir -p "$HOME/.pki/nssdb"
 [ -f "$HOME/.pki/nssdb/cert9.db" ] || certutil -d "sql:$HOME/.pki/nssdb" -N --empty-password < /dev/null
 certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n rsnetwork-test -i "$OUT/ca.pem" < /dev/null
 
-(cd "$ROOT" && cargo build --locked --quiet -p rsnetwork-tokio --example h2_interop) || exit 1
+(cd "$ROOT" && cargo build --locked --quiet -p rsnetwork-tokio --features websocket --example h2_interop) || exit 1
 ENDPOINT=$ROOT/target/debug/examples/h2_interop
 
 # Starts the rsnetwork server, and sets $PORT and $LOG.
@@ -194,8 +194,8 @@ fi
 
 if want chrome; then
 SECTION=chrome
-# Chrome: a streamed upload, trailers, a reset of the server, a reset of Chrome, and a GOAWAY with
-# a stream in flight. The page posts its results.
+# Chrome: a streamed upload, trailers, a reset of the server, a reset of Chrome, a WebSocket on the
+# connection of the page (RFC 8441), and a GOAWAY with a stream in flight. The page posts its results.
 start chrome
 browse() {
 	chrome --headless --no-sandbox --disable-gpu --user-data-dir="$OUT/chrome-$1" "$(URL "/$1")" > "$OUT/chrome-$1.txt" 2>&1 &
@@ -214,6 +214,8 @@ if expect '^BROWSER ' 30; then
 		cell chrome browser-reset FAIL "$result"
 	fi
 	echo "$result" | grep -q '"after":200' && cell chrome after-reset PASS || cell chrome after-reset FAIL "$result"
+	echo "$result" | grep -q '"socket":"1048576 1000 true"' && grep -q '^SOCKET Http2$' "$LOG" &&
+		cell chrome websocket PASS || cell chrome websocket FAIL "$result"
 else
 	cell chrome page FAIL "no report: $(tail -3 "$OUT/chrome-browser.txt")"
 fi

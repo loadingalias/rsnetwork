@@ -5,7 +5,7 @@ use rstypes::capacity::Permit;
 
 use super::head::{ParseError, find_end};
 use crate::drive::{CapacityWait, Error, Inbound};
-use crate::message::{LEASE_REFUSED, Owned, charged};
+use crate::message::{LEASE_REFUSED, charged, lease_size};
 
 /// The joined bytes of one head or trailer section, and the charge that pays for them.
 ///
@@ -55,7 +55,7 @@ pub(super) fn join<T>(
             Some(join) => join,
             None => {
                 // The section, and the one allocation of the lease that it becomes.
-                let units = limit as u64 + Lease::owner_layout::<Owned>().size() as u64;
+                let units = lease_size::<Permit>(limit);
                 match capacity.buffer(limit, units) {
                     Ok(Some((bytes, permit))) => slot.insert(Join { bytes, permit }),
                     Ok(None) => return Ok(Step::Capacity(units)),

@@ -58,7 +58,8 @@ impl Adapter {
 
     /// Converts a received head and transfers `body` unchanged. HTTP/2 and HTTP/3 expose their URI pseudo-fields.
     /// An [`OriginalTarget`] extension keeps an HTTP/1 target whose spelling the URI changes. An
-    /// [`EarlyData`] extension marks a request that came as early data.
+    /// [`EarlyData`] extension marks a request that came as early data. A [`Protocol`] extension
+    /// marks an extended CONNECT request.
     pub fn request<B>(&self, head: &RequestHead, body: B) -> Result<Request<B>, Error> {
         let target = head.target();
         let multiplexed = matches!(head.version(), message::Version::Http2 | message::Version::Http3);
@@ -68,7 +69,7 @@ impl Adapter {
             .len()
             .checked_add(target.as_bytes().len())
             .ok_or(ROOM)?;
-        let origin = if multiplexed && method != value::Method::CONNECT {
+        let origin = if multiplexed && (method != value::Method::CONNECT || head.protocol().is_some()) {
             let scheme = head.scheme().ok_or(URI)?;
             let authority = head.authority().ok_or(URI)?;
             size = size
@@ -110,6 +111,10 @@ impl Adapter {
         *request.headers_mut() = self.map(head.fields(), size, Some(&backing))?;
         if head.is_early() {
             request.extensions_mut().insert(EarlyData);
+        }
+        if let Some(protocol) = head.protocol() {
+            let protocol = Protocol(backing.slice_ref(protocol));
+            request.extensions_mut().insert(protocol);
         }
         Ok(request)
     }
@@ -195,6 +200,25 @@ impl Adapter {
 /// safe to process two times: the client then sends it again after its handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EarlyData;
+
+/// The extension of an extended CONNECT request (RFC 8441, RFC 9220): the protocol that the client
+/// wants to speak on the stream, for example `websocket`. **A 2xx response opens the stream for that
+/// protocol**, so give one only when the handler speaks it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Protocol(Bytes);
+
+impl Protocol {
+    /// The name of the protocol, a token.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Protocol").finish_non_exhaustive()
+    }
+}
 
 /// The exact HTTP/1 target when an ecosystem URI normalizes its spelling. The bytes share the received backing.
 #[derive(Clone)]

@@ -2,8 +2,9 @@
 //!
 //! The home of each slot is a thread. A call takes the slots of the pool of its current thread,
 //! with no lock. A slot that drops on another thread goes back to its own pool. A call that finds
-//! no free slot waits in the queue of its thread, and holds no slot while it waits. The next
-//! return wakes the first call of the queue, and that call passes the turn on after its next pump.
+//! no free slot takes a region of its own, which the budget pays for. When the budget cannot pay,
+//! the call waits in the queue of its thread, and holds no slot while it waits. The next return
+//! wakes the first call of the queue, and that call passes the turn on after its next pump.
 
 use core::alloc::Layout;
 use core::cell::RefCell;
@@ -25,16 +26,18 @@ use crate::drive::{Error, Kind};
 ///
 /// Give one `Pools` to the connections that share a budget, for example each connection of a
 /// server. Each thread that drives one of them charges a pool of `slots` slots of `slot` to the
-/// budget at its first use, and keeps it while both the thread and the `Pools` live. A call takes the slots of the pool of its current thread, with no lock. A
-/// slot comes back when the last view of its bytes drops, on any thread. A read that gives no
-/// byte gives back its slot, so an idle connection holds none.
+/// budget at its first use, and keeps it while both the thread and the `Pools` live. A call takes
+/// the slots of the pool of its current thread, with no lock. A slot comes back when the last view
+/// of its bytes drops, on any thread. A read that gives no byte gives back its slot, so an idle
+/// connection holds none.
 ///
 /// A binding gives each call the pool of its thread with [`with`](Self::with) or
-/// [`pump`](Self::pump). A connection that finds no free slot waits with
-/// [`poll_slot`](Self::poll_slot) until a slot returns to the pool of its thread, and loses no
-/// byte. It holds no slot while it waits. The views that your code keeps also keep their slots: a
-/// task that keeps the views of each slot of its thread, and then waits for more bytes, waits
-/// until its deadline. Copy the bytes with `read_into` or `collect`, or give the pools more slots.
+/// [`pump`](Self::pump). The views that your code keeps also keep their slots, and so does a slow
+/// peer that sends a part of a TLS record. So a connection that finds no free slot takes a region
+/// of its own of the size `slot` from [`poll_slot`](Self::poll_slot), with an allocation. The
+/// budget pays for it until the last view of its bytes drops. When the budget cannot pay, the
+/// connection waits until a slot returns to the pool of its thread. It holds no slot while it
+/// waits, and it loses no byte. Thus `slots` sets the speed, and the budget sets the limit.
 ///
 /// A TLS connection decrypts in place in a slot of at least `tls::RECORD_BYTES_MAX` bytes, and
 /// seals its records into slots. With smaller slots, it uses regions of its own.
@@ -188,6 +191,8 @@ pub struct SlotWait {
     /// The queue whose turn the call has. The call passes the turn on after its next pump, or at
     /// its drop.
     turn: Option<Arc<Queue>>,
+    /// The region of its own for the next pump of the call: a pool of one slot.
+    own: Option<Pool>,
 }
 
 impl SlotWait {
@@ -269,10 +274,19 @@ impl Pools {
         Ok(f(&mut self.home()?.pool.borrow_mut()))
     }
 
-    /// Calls `f`, the pump of the call of `wait`, with the pool of the current thread. A call
+    /// Whether the pool of the current thread has a free slot.
+    pub(crate) fn spare(&self) -> bool {
+        self.with(|pool| pool.acquire().is_ok()).unwrap_or(false)
+    }
+
+    /// Calls `f`, the pump of the call of `wait`, with the region that the call took from
+    /// [`poll_slot`](Self::poll_slot), or else with the pool of the current thread. A call
     /// that has the turn of a queue then passes it on: it arms the pool of its thread again for
     /// the next call, or wakes that call when a slot is free or the queue is of another thread.
     pub fn pump<T>(&self, wait: &mut SlotWait, f: impl FnOnce(&mut Pool) -> T) -> Result<T, Error> {
+        if let Some(mut own) = wait.own.take() {
+            return Ok(f(&mut own));
+        }
         let home = self.home()?;
         let mut pool = home.pool.borrow_mut();
         let pumped = f(&mut pool);
@@ -284,11 +298,12 @@ impl Pools {
         Ok(pumped)
     }
 
-    /// Waits for a slot of the pool of the current thread: puts the call of `cx` in the queue of
-    /// the thread, and arms the pool. Gives whether a slot returned: then pump again with
-    /// [`pump`](Self::pump). A return under way can still give no slot at that pump, so a host
-    /// that pumps again at once also lets its other work run, as the cooperative budget of Tokio
-    /// does.
+    /// Gets a region for a call whose last pump found no free slot. Gives whether the call has one:
+    /// then pump again with [`pump`](Self::pump). The region is one of its own when the budget pays
+    /// for it. Else the call waits for a slot of the pool of the current thread: it puts the call of
+    /// `cx` in the queue of the thread, and arms the pool. A return under way can still give no slot
+    /// at the next pump, so a host that pumps again at once also lets its other work run, as the
+    /// cooperative budget of Tokio does.
     pub fn poll_slot(&self, cx: &Context<'_>, wait: &mut SlotWait) -> Result<bool, Error> {
         let home = self.home()?;
         // A call that moved to another thread leaves the queue of its old thread, and gives a turn
@@ -303,7 +318,12 @@ impl Pools {
         if let Some(queue) = wait.turn.take_if(|queue| !Arc::ptr_eq(queue, &home.queue)) {
             queue.pass();
         }
-        if wait.turn.is_some() {
+        if wait.turn.is_some() || wait.own.is_some() {
+            return Ok(true);
+        }
+        if let Ok(own) = Pool::new(&self.0.budget, NonZeroU32::MIN, self.0.slot) {
+            wait.end();
+            wait.own = Some(own);
             return Ok(true);
         }
         let key = wait.queued.take().map(|(_, key)| key);

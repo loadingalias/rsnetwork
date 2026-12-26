@@ -39,6 +39,8 @@ grpc = ["rsnetwork/grpc"]
 hook = ["rsnetwork/hook"]
 http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]
+# WebSockets on the exchanges of each client and server (`websocket`).
+websocket = ["rsnetwork/websocket"]
 
 [dev-dependencies]
 # `ws` gives the extractors whose refusal behind this server the tests check.

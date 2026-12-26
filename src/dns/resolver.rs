@@ -13,7 +13,7 @@ use rscrypto::ChaCha20Rng;
 use super::cache::{Answer, Cache, Stored};
 use super::wire::{self, Class, Data, Message, NameBuf, Rcode, Service, Type};
 use crate::capacity::{Budget, Permit};
-use crate::drive::{Error, Kind};
+use crate::drive::{Error, Kind, seeded_here};
 use crate::host::try_copy;
 use crate::time::{Deadline, Instant};
 
@@ -380,12 +380,7 @@ impl Question {
 
 /// Draws the next 4 bytes of `entropy`, which a copy of the process that a fork made cannot do.
 fn draw(entropy: &mut ChaCha20Rng) -> Result<u32, Error> {
-    if !entropy.origin().is_current() {
-        return Err(Error::new(
-            Kind::Misuse,
-            "the DNS resolver was seeded in another process",
-        ));
-    }
+    seeded_here(entropy)?;
     Ok(entropy.next_u32())
 }
 
@@ -505,12 +500,7 @@ impl Resolver {
         if config.servers.is_empty() || config.servers.len() > SERVERS_MAX {
             return Err(Error::new(Kind::Misuse, "a DNS resolver needs one to eight servers"));
         }
-        if !config.entropy.origin().is_current() {
-            return Err(Error::new(
-                Kind::Misuse,
-                "the DNS resolver was seeded in another process",
-            ));
-        }
+        seeded_here(&config.entropy)?;
         let lookups = config.limits.lookups.get();
         let bytes = lookups
             .checked_mul(size_of::<Option<Lookup>>())

@@ -17,7 +17,7 @@ use crate::link::earliest;
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
 use crate::quic::{self, StreamId};
-use crate::value::{Field, Method};
+use crate::value::{Field, MethodKind};
 use crate::watch::{Waits, Watch};
 
 const SHORT: Error = misuse("the body is shorter than the length of the response");
@@ -61,9 +61,10 @@ struct Exchange {
     stage: Stage,
     inflow: Inflow,
     expect: Expect,
-    /// The request is HEAD: its response has no body.
-    head: bool,
-    connect: bool,
+    /// The most bytes of the request body. A protocol that replaced HTTP on the stream has no
+    /// limit.
+    body_bytes: u64,
+    method: MethodKind,
     out: Option<Out>,
     /// The prefix of the stream that the peer acknowledged, and its end.
     acknowledged: u64,
@@ -81,15 +82,15 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn new(id: StreamId, stage: Stage) -> Self {
+    fn new(id: StreamId, stage: Stage, body_bytes: u64) -> Self {
         Self {
             id,
             waits: Waits::new(),
             stage,
             inflow: Inflow::default(),
             expect: Expect::None,
-            head: false,
-            connect: false,
+            body_bytes,
+            method: MethodKind::Other,
             out: None,
             acknowledged: 0,
             complete: false,
@@ -349,15 +350,13 @@ impl Http3 {
         if status.code() < 200 {
             return Err(misuse("a final response needs a status of 200 to 599"));
         }
-        if exchange.connect && (200..300).contains(&status.code()) {
-            return Err(Error::new(Kind::Unsupported, "the server does not change the protocol"));
-        }
+        let switches = response.switches(exchange.method)?;
         message::sendable(fields)?;
         let Some(index) = self.room(q, stream, now)? else {
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
-        let bodiless = exchange.head || matches!(status.code(), 204 | 304);
+        let bodiless = exchange.method == MethodKind::Head || (!switches && matches!(status.code(), 204 | 304));
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
         let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
@@ -373,6 +372,9 @@ impl Http3 {
         self.h3.lines(exchange.id, lines, end)?;
         let (start, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
         exchange.expect = Expect::None;
+        if switches {
+            exchange.body_bytes = u64::MAX;
+        }
         exchange.chunk = true;
         exchange.out = Some(Out {
             length: if bodiless { Some(0) } else { length },
@@ -388,10 +390,10 @@ impl Http3 {
         Ok(true)
     }
 
-    /// Queues `data` as the next bytes of the response body of `stream`, with no copy. Refuses
-    /// with [`Kind::Overload`] while the frame before waits for QUIC, so drive first, and with
-    /// [`Kind::Misuse`] when `data` passes the length of the response or the send limit of the QUIC
-    /// connection (`quic::Limits::send_bytes_max`).
+    /// Queues `data` as the next bytes of the response body of `stream`, with no copy. QUIC takes a
+    /// region larger than its send limit in parts. Refuses with [`Kind::Overload`] while the frame
+    /// before waits for QUIC, so drive first, and with [`Kind::Misuse`] when `data` passes the
+    /// length of the response.
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.writable(now)?;
         let len = data.initialized() as u64;
@@ -787,14 +789,13 @@ impl Http3 {
     fn on(&mut self, event: Event) {
         let (id, part) = match event {
             Event::Request(id, head) => {
-                let mut exchange = Exchange::new(id, Stage::Refused);
+                let mut exchange = Exchange::new(id, Stage::Refused, self.body_bytes);
                 if self.shutdown.is_some() {
                     exchange.cancel = Some(Code::RequestRejected);
                 } else if head.length().is_some_and(|length| length > self.body_bytes) {
                     exchange.cancel = Some(Code::ExcessiveLoad);
                 } else {
-                    exchange.head = head.method() == Method::HEAD;
-                    exchange.connect = head.method() == Method::CONNECT;
+                    exchange.method = MethodKind::of(head.method());
                     if head.expects_continue() {
                         exchange.expect = Expect::Waits;
                     }
@@ -814,7 +815,7 @@ impl Http3 {
         };
         // A stream that the engine refused before its head still needs its retire.
         let index = self.find(Stream(id.get())).unwrap_or_else(|| {
-            self.exchanges.push(Exchange::new(id, Stage::Refused));
+            self.exchanges.push(Exchange::new(id, Stage::Refused, self.body_bytes));
             self.exchanges.len() - 1
         });
         let exchange = &mut self.exchanges[index];
@@ -846,7 +847,7 @@ impl Http3 {
                 let keep = !exchange.inflow.ended() && !exchange.closed && exchange.cancel.is_none();
                 if !keep {
                     exchange.inflow.discard(data);
-                } else if exchange.inflow.received().saturating_add(len) > self.body_bytes {
+                } else if exchange.inflow.received().saturating_add(len) > exchange.body_bytes {
                     exchange.inflow.discard(data);
                     exchange.cancel = Some(Code::ExcessiveLoad);
                     exchange.end(

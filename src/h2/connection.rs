@@ -28,7 +28,7 @@ use crate::message::{RequestHead, ResponseHead, Version};
 use crate::priority::Priority;
 
 /// The size of a slot of the frame pool. The largest frame from the pool is the SETTINGS frame of
-/// the preface: 9 bytes and seven settings of 6 bytes.
+/// the preface: 9 bytes and eight settings of 6 bytes.
 const SLOT: usize = 64;
 
 // A slot holds the header of a DATA frame and the prefix of its chunk.
@@ -497,7 +497,7 @@ impl Connection {
         };
         // The settings that differ from their initial values, the push setting, and the
         // priorities of RFC 9218, which the endpoint uses in place of those of RFC 7540.
-        let mut settings = [0; 42];
+        let mut settings = [0; 48];
         let mut len = 0;
         let push = (role == Role::Client).then_some((ENABLE_PUSH, 0));
         for (id, value) in local
@@ -554,6 +554,13 @@ impl Connection {
     /// peer's SETTINGS frame.
     pub fn peer_settings(&self) -> Settings {
         self.peer
+    }
+
+    /// Whether the peer enabled extended CONNECT (RFC 8441, section 3), or `None` before the end of
+    /// its first SETTINGS frame.
+    pub(crate) fn peer_connects(&self) -> Option<bool> {
+        let settled = self.preface && !matches!(self.read, Read::Body(_, Fixed::Settings, _));
+        settled.then_some(self.peer.enable_connect_protocol)
     }
 
     /// Reads the frames in `inbound`, and gives the next event and the [`Turn`].
@@ -1722,7 +1729,7 @@ impl Connection {
                     }
                     let message = head.and_then(|head| match self.role {
                         Role::Server => head
-                            .request()
+                            .request(self.local.enable_connect_protocol)
                             .map(|head| Message::Request(RequestHead::multiplexed(head, Version::Http2))),
                         Role::Client => head
                             .response()

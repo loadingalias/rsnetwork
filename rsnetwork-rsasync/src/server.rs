@@ -61,6 +61,10 @@ pub type Http<S> = rsnetwork::bind::server::Http<Socket<S, Core>>;
 /// response that is not finished is cancelled, so the client sees it incomplete.
 pub type Exchange<S> = rsnetwork::bind::server::Exchange<Socket<S, Core>>;
 
+/// A WebSocket that a handler accepted with [`Exchange::websocket`], over HTTP/1.1 or HTTP/2.
+#[cfg(feature = "websocket")]
+pub type WebSocket<S> = rsnetwork::bind::websocket::Socket<Exchange<S>>;
+
 /// The streaming request body that a mounted handler reads. Its exchange owns the connection.
 #[cfg(feature = "http")]
 pub type Incoming<S> = rsnetwork::bind::server::Incoming<Socket<S, Core>>;

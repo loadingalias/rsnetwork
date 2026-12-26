@@ -7,7 +7,7 @@ use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Hints, Informational, Limits, Request};
+use super::{Hints, Informational, Limits, NO_PROTOCOL, NO_TUNNEL, Request};
 use crate::body::Inflow;
 use crate::body::{Collect, Outcome, Part, Read};
 use crate::drive::{
@@ -26,7 +26,7 @@ use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Negotiated, Tls};
-use crate::value::{Field, Method, Scheme};
+use crate::value::{Field, Method, MethodKind, Scheme};
 use crate::watch::{Waits, Watch};
 
 const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
@@ -66,8 +66,7 @@ struct Exchange {
     head: Option<ResponseHead>,
     /// The informational heads that wait for a read.
     hints: Hints,
-    /// The request is HEAD: its response has no body.
-    bodiless: bool,
+    method: MethodKind,
     /// The `content-length` of the response.
     declared: Option<u64>,
     inflow: Inflow,
@@ -127,9 +126,16 @@ impl Exchange {
         Ok(())
     }
 
+    /// Whether a protocol replaced HTTP on the stream. It has its own limits of time and length.
+    fn switched(&self) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|head| self.method.switches(head.status()))
+    }
+
     /// After an early response, only the absolute lifetime applies to the unfinished upload.
     fn timer(&self) -> Option<Deadline> {
-        if self.error.is_some() {
+        if self.error.is_some() || self.switched() {
             None
         } else if !self.inflow.ended() {
             Some(self.deadline.next())
@@ -290,10 +296,23 @@ impl Http2 {
         deadline: impl Into<ResponseDeadline>,
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
+        if request.method == Method::CONNECT {
+            return Err(NO_TUNNEL);
+        }
         self.open(request, &[], deadline.into(), now)
     }
 
+    /// The budget that the connection charges.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn budget(&self) -> &Budget {
+        self.link.engine_ref().budget()
+    }
+
     /// Sends `request` as [`send`](Self::send) does, with the fields `front` before its own.
+    ///
+    /// A CONNECT request opens its stream for the protocol of the field `:protocol` in `front`
+    /// (RFC 8441, section 4). It gives `None` also before the SETTINGS of the server, and refuses
+    /// with [`Kind::Unsupported`] when they do not enable it.
     pub(crate) fn open(
         &mut self,
         request: &Request<'_>,
@@ -329,7 +348,11 @@ impl Http2 {
             length,
         } = *request;
         if method == Method::CONNECT {
-            return Err(Error::new(Kind::Unsupported, "the client opens no tunnel"));
+            match self.link.engine().0.connection().peer_connects() {
+                Some(true) => {}
+                Some(false) => return Err(NO_PROTOCOL),
+                None => return Ok(None),
+            }
         }
         message::sendable(fields)?;
         self.settle()?;
@@ -373,7 +396,7 @@ impl Http2 {
             out: Outflow::new(length, end_stream),
             head: None,
             hints: Hints::default(),
-            bodiless: method == Method::HEAD,
+            method: MethodKind::of(method),
             declared: None,
             inflow: Inflow::default(),
             error: None,
@@ -917,20 +940,13 @@ impl Http2 {
                     return Ok(true);
                 };
                 let exchange = &mut self.exchanges[index];
-                match head {
+                match head.map(|head| head.answering(exchange.method)) {
                     // The client discards an interim response.
                     Ok(response) if response.status().code() < 200 => exchange.hints.push(response, budget),
-                    Ok(response)
-                        if !exchange.bodiless && response.length().is_some_and(|length| length > body_bytes) =>
-                    {
+                    Ok(response) if response.length().is_some_and(|length| length > body_bytes) => {
                         exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed);
                     }
                     Ok(response) => {
-                        let response = if exchange.bodiless {
-                            response.bodiless()
-                        } else {
-                            response
-                        };
                         self.watch.response_received(Stream(u64::from(stream)), &response);
                         let declared = response.length();
                         exchange.declared = declared;
@@ -990,9 +1006,10 @@ impl Http2 {
                 if data.initialized() != 0 {
                     exchange.deadline.progress(now);
                 }
+                let limit = if exchange.switched() { u64::MAX } else { body_bytes };
                 match exchange
                     .inflow
-                    .receive(data, end_stream, exchange.declared, body_bytes, budget)
+                    .receive(data, end_stream, exchange.declared, limit, budget)
                 {
                     Ok(()) => {}
                     Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed),

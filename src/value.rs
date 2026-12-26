@@ -267,6 +267,43 @@ pub(crate) fn path_query_tail(bytes: &[u8]) -> &[u8] {
     rest
 }
 
+/// What the method of a request says about its response.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MethodKind {
+    #[default]
+    Other,
+    Head,
+    Connect,
+}
+
+impl MethodKind {
+    pub(crate) fn of(method: Method<'_>) -> Self {
+        if method == Method::HEAD {
+            Self::Head
+        } else if method == Method::CONNECT {
+            Self::Connect
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Whether a response with `status` changes the protocol of its connection or stream: a 101,
+    /// or a 2xx response to CONNECT (RFC 9110, sections 7.8 and 9.3.6).
+    pub(crate) fn switches(self, status: Status) -> bool {
+        status.0 == 101 || (self == Self::Connect && status.0 / 100 == 2)
+    }
+
+    /// The length of the body of a response with `status` that declares `length`: no byte after
+    /// HEAD, and no length for the bytes of a new protocol.
+    pub(crate) fn length(self, status: Status, length: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Head => Some(0),
+            _ if self.switches(status) => None,
+            _ => length,
+        }
+    }
+}
+
 /// A status code: a number from 100 to 599 (RFC 9110, section 15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status(pub(crate) u16);
@@ -759,7 +796,7 @@ pub(crate) fn byte_position(bytes: &[u8], matches: impl Fn(u8) -> bool) -> usize
 }
 
 /// Whether `bytes` is a token: one or more of the characters of RFC 9110, section 5.6.2.
-fn is_token(bytes: &[u8]) -> bool {
+pub(crate) fn is_token(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(|&byte| is_tchar(byte))
 }
 

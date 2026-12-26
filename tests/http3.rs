@@ -257,8 +257,6 @@ fn ok(length: Option<u64>) -> Response<'static> {
     }
 }
 
-/// The wrong implementation that this test catches: a server that reports a complete delivery
-/// when the handler finished, before the peer acknowledged the bytes.
 /// NET Instrumentation Hook: each event of HTTP/3 comes once, at its code point: the end of the
 /// QUIC handshake establishes each connection, and the close of the client ends both.
 #[cfg(feature = "hook")]
@@ -345,6 +343,31 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
     assert_eq!(events::of(server), expected);
 }
 
+/// The wrong implementation that this test catches: a client that sends `:protocol` to a server that
+/// does not take it (RFC 9220, section 3).
+#[cfg(feature = "websocket")]
+#[test]
+fn a_client_opens_no_socket_when_the_settings_of_the_server_do_not_allow_it() {
+    use rsnetwork::websocket::{self, ChaCha20Rng, Opening};
+
+    let opening = Opening::new(websocket::Request {
+        authority: Authority::new(b"server.test").unwrap(),
+        target: Target::new(b"/chat").unwrap(),
+        fields: &[],
+        protocols: &[],
+        limits: websocket::Limits::DEFAULT,
+        entropy: ChaCha20Rng::from_seed([7; 32]),
+    });
+    let mut duo = Duo::new();
+    let refused = opening
+        .unwrap()
+        .send_http3(&mut duo.client, &mut duo.cq, later(), ms(0));
+    assert_eq!(refused.unwrap_err().kind(), Kind::Unsupported);
+    duo.exchange(b"/next", ms(0));
+}
+
+/// The wrong implementation that this test catches: a server that reports a complete delivery
+/// when the handler finished, before the peer acknowledged the bytes.
 #[test]
 fn a_complete_delivery_needs_the_acknowledgement_of_each_byte_and_a_stop_after_the_finish_makes_it_partial() {
     let mut duo = Duo::new();

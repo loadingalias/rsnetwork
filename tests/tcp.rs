@@ -74,6 +74,7 @@ const H2: h2::Limits = h2::Limits {
     settings: h2::Settings {
         max_concurrent_streams: 8,
         max_header_list_size: 4096,
+        enable_connect_protocol: false,
         initial_window_size: 1 << 20,
         ..h2::Settings::INITIAL
     },

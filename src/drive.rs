@@ -137,12 +137,21 @@ impl fmt::Debug for Received {
 pub struct Inbound {
     regions: VecDeque<Received>,
     limit: usize,
-    /// The transport gives no more bytes.
-    ended: bool,
-    /// The transport failed, so its end is not the end of the peer's data.
-    reset: bool,
+    /// How the transport ended, when it gives no more bytes.
+    end: Option<InputEnd>,
     /// The charge of the queue memory.
     _charge: Permit,
+}
+
+/// The end of the received bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputEnd {
+    /// The peer ended its data.
+    Clean,
+    /// Nothing proves that the peer ended its data there.
+    Truncated,
+    /// The transport failed.
+    Reset,
 }
 
 impl Inbound {
@@ -154,8 +163,7 @@ impl Inbound {
         Ok(Self {
             regions,
             limit: limit.get(),
-            ended: false,
-            reset: false,
+            end: None,
             _charge: charge,
         })
     }
@@ -163,7 +171,15 @@ impl Inbound {
     /// Records that the transport gives no more bytes after the queued regions: the peer closed
     /// its side. An engine reads the queued regions first, and then sees the end.
     pub fn end(&mut self) {
-        self.ended = true;
+        self.end.get_or_insert(InputEnd::Clean);
+    }
+
+    /// Records that the transport ended after the queued regions, and that nothing proves that the
+    /// peer ended its data there: a TLS connection with no `close_notify`. A body that only the end
+    /// of the connection delimits then ends
+    /// [`Outcome::Truncated`](crate::body::Outcome::Truncated), never complete.
+    pub fn truncate(&mut self) {
+        self.end.get_or_insert(InputEnd::Truncated);
     }
 
     /// Records that the transport failed after the queued regions, for example with a reset: no
@@ -171,18 +187,22 @@ impl Inbound {
     /// regions first, and then sees an end with no proof: a body ends
     /// [`Outcome::Reset`](crate::body::Outcome::Reset), never complete.
     pub fn reset(&mut self) {
-        self.ended = true;
-        self.reset = true;
+        self.end = Some(InputEnd::Reset);
     }
 
     /// Whether the transport gives no more bytes after the queued regions.
     pub fn ended(&self) -> bool {
-        self.ended
+        self.end.is_some()
     }
 
     /// Whether the transport failed: its end is not the end of the peer's data.
     pub fn is_reset(&self) -> bool {
-        self.reset
+        self.end == Some(InputEnd::Reset)
+    }
+
+    /// Whether the peer ended its data after the queued regions.
+    pub(crate) fn is_clean(&self) -> bool {
+        self.end == Some(InputEnd::Clean)
     }
 
     /// The number of regions that the queue can take now.
@@ -250,7 +270,7 @@ impl Inbound {
     }
 
     /// Removes the front region and gives it, with exactly the bytes that no drive consumed. Use
-    /// it to give the bytes after an upgrade or a CONNECT head to their new owner.
+    /// it to give the bytes of the queue to a new owner.
     pub fn take_front(&mut self) -> Option<Received> {
         self.regions.pop_front()
     }
@@ -261,8 +281,7 @@ impl fmt::Debug for Inbound {
         f.debug_struct("Inbound")
             .field("regions", &self.regions.len())
             .field("limit", &self.limit)
-            .field("ended", &self.ended)
-            .field("reset", &self.reset)
+            .field("end", &self.end)
             .finish_non_exhaustive()
     }
 }
@@ -612,6 +631,16 @@ pub(crate) const NOT_OPEN: Error = misuse("the stream is not open");
 /// A refusal of a call that the state of the connection does not permit.
 pub(crate) const fn misuse(reason: &'static str) -> Error {
     Error::new(Kind::Misuse, reason)
+}
+
+/// Refuses entropy that a fork copied: both processes would draw the same bytes.
+#[cfg(any(feature = "dns", feature = "websocket"))]
+pub(crate) fn seeded_here(entropy: &rscrypto::ChaCha20Rng) -> Result<(), Error> {
+    if entropy.origin().is_current() {
+        Ok(())
+    } else {
+        Err(misuse("the entropy was seeded in another process"))
+    }
 }
 
 /// A refused acknowledgement. It changed nothing.

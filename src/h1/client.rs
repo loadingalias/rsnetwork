@@ -14,7 +14,7 @@ use super::{Framing, ResponseParser, RetainedResponse};
 use crate::body::Outcome;
 use crate::drive::misuse;
 use crate::drive::{Blocked, CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work};
-use crate::value::{Authority, Field, Method, Target};
+use crate::value::{Authority, Field, Method, MethodKind, Status, Target};
 
 /// The client side of one HTTP/1.1 connection, with no I/O.
 ///
@@ -23,6 +23,11 @@ use crate::value::{Authority, Field, Method, Target};
 /// [`Outbound`] queue. In each drive, the engine reads the response in the host's [`Inbound`]
 /// queue and gives one [`ClientEvent`]. After the response, the connection carries the next
 /// request when the request and the response let it persist (RFC 9112, section 9.3).
+///
+/// After a 101 response to a request that asked to change the protocol, and after a 2xx response
+/// to CONNECT, the connection carries the bytes of the new protocol, with no framing: `send` sends
+/// them, each [`Data`](ClientEvent::Data) event gives them, and the connection ends with them. The
+/// request must be complete before that response.
 ///
 /// As for the [`Server`](super::Server), the caller gives the region of each request head, and
 /// the size lines of chunks come from a pool of the engine. The engine allocates after
@@ -77,14 +82,9 @@ pub enum ClientEvent {
     Data(Lease),
     /// The end of the response body, with its outcome: complete with its trailers, truncated by
     /// the end of input inside a body with a length or chunks, or malformed. A body that the
-    /// close delimits is complete at the end of input. After a truncated or malformed body, the
+    /// close delimits is complete at a clean end of input. After a truncated or malformed body, the
     /// next turn is terminal.
     End(Outcome),
-    /// The connection changed its protocol after a 101 or a 2xx response to CONNECT, and the
-    /// request ended. The front of the `Inbound` queue is exactly the bytes after the response
-    /// head, and they belong to the new protocol, as each later byte does. The engine reads no
-    /// more, and the next turn is terminal.
-    Handoff,
 }
 
 impl fmt::Debug for ClientEvent {
@@ -94,7 +94,6 @@ impl fmt::Debug for ClientEvent {
             Self::Response(head) => f.debug_tuple("Response").field(head).finish(),
             Self::Data(data) => f.debug_struct("Data").field("len", &data.initialized()).finish(),
             Self::End(outcome) => f.debug_tuple("End").field(outcome).finish(),
-            Self::Handoff => f.write_str("Handoff"),
         }
     }
 }
@@ -121,8 +120,6 @@ enum ReadState {
     Head,
     /// In the response body.
     Body(BodyReader),
-    /// After a response that changed the protocol, until the end of the request.
-    Switch,
     /// After the response.
     Done,
 }
@@ -351,7 +348,7 @@ impl Client {
                 }
             }
             ReadState::Head => self.end = Some(Err(Error::new(Kind::Cancelled, "the response was cancelled"))),
-            ReadState::Idle | ReadState::Switch | ReadState::Done => {}
+            ReadState::Idle | ReadState::Done => {}
         }
     }
 
@@ -421,12 +418,6 @@ impl Client {
                     self.refuse_bytes_after(inbound);
                     return Ok(None);
                 }
-                // The new protocol starts after the end of the request.
-                ReadState::Switch if self.write == Write::Done => {
-                    self.end = Some(Ok(()));
-                    return Ok(Some(ClientEvent::Handoff));
-                }
-                ReadState::Switch => return Ok(None),
                 ReadState::Body(reader) if self.hold && !reader.draining() => return Ok(None),
                 ReadState::Body(reader) => reader,
             };
@@ -550,21 +541,25 @@ impl Client {
         }
     }
 
+    /// Whether a response with `status` to the request in flight changes the protocol.
+    pub(crate) fn switches(&self, status: Status) -> bool {
+        MethodKind::of(self.method).switches(status)
+    }
+
     /// Applies the framing and connection policy of a checked response.
     fn accept(&mut self, retained: RetainedResponse) -> Result<ClientEvent, ParseError> {
         let head = retained.head();
-        let code = head.status().code();
+        let status = head.status();
         let framing = head.framing();
-        // A server switches only to a protocol that the request asked for (RFC 9110, section
-        // 7.8). A 2xx response to CONNECT starts a tunnel (section 9.3.6).
-        if (code == 101 && self.upgrade) || (self.method == Method::CONNECT && (200..300).contains(&code)) {
-            self.read = ReadState::Switch;
-            return Ok(ClientEvent::Response(retained));
-        }
-        if code == 101 {
-            return Err(ParseError::Malformed);
-        }
-        if code < 200 {
+        if self.switches(status) {
+            // A server switches only to a protocol that the request asked for (RFC 9110, section
+            // 7.8), and the bytes of the new protocol start after the request.
+            if (status.code() == 101 && !self.upgrade) || self.write != Write::Done {
+                return Err(ParseError::Malformed);
+            }
+            self.writer.open(Framing::Close);
+            self.write = Write::Body;
+        } else if status.code() < 200 {
             return Ok(ClientEvent::Informational(retained));
         }
         if framing.length().is_some_and(|length| length > self.body.body_bytes) {

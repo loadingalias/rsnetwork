@@ -12,7 +12,7 @@ use std::task::Wake;
 
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
+use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Framing, HEAD_TIMEOUT, Limits, RequestParser, Server, ServerEvent};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::value::{Field, Status};
@@ -63,7 +63,6 @@ enum Seen {
     Truncated,
     Cancelled,
     Malformed,
-    Handoff,
 }
 
 /// What the application saw of the outcome of a body: a complete body with its trailer lines, or
@@ -141,19 +140,21 @@ impl Host {
                 }
                 Some(ServerEvent::Data(data)) => seen.push(Seen::Data(data.bytes().to_vec())),
                 Some(ServerEvent::End(end)) => seen.push(outcome(end)),
-                Some(ServerEvent::Handoff) => seen.push(Seen::Handoff),
                 None => return (seen, turn.progress),
             }
         }
     }
 
-    /// Answers with `status`, `fields`, and `body` in one piece, with the framing `framing`.
-    fn respond(&mut self, status: u16, fields: &[Field<'_>], framing: Framing, body: &[u8]) {
+    /// Sends the response head of `status` and `fields`, with the framing `framing`.
+    fn head(&mut self, status: u16, fields: &[Field<'_>], framing: Framing) -> Result<(), Error> {
         let head = Backing::from(Vec::with_capacity(256));
         let status = Status::new(status).unwrap();
-        self.server
-            .respond(&mut self.outbound, status, fields, framing, head)
-            .unwrap();
+        self.server.respond(&mut self.outbound, status, fields, framing, head)
+    }
+
+    /// Answers with `status`, `fields`, and `body` in one piece, with the framing `framing`.
+    fn respond(&mut self, status: u16, fields: &[Field<'_>], framing: Framing, body: &[u8]) {
+        self.head(status, fields, framing).unwrap();
         if !body.is_empty() {
             self.server
                 .send(&mut self.outbound, &Lease::from(body.to_vec()))
@@ -581,26 +582,25 @@ fn the_close_of_the_client_ends_the_connection() {
 }
 
 /// A 101 response to a request that asks to upgrade, and a 2xx response to CONNECT, change the
-/// protocol after the request. The engine gives the handoff, and the front of the queue is then
-/// exactly the bytes after the request, at their address. The CONNECT response has no framing
-/// field (RFC 9110, section 9.3.6). A 101 to a request that did not ask for it refuses.
+/// protocol after the request (RFC 9110, sections 7.8 and 9.3.6). Then no body has a framing: the
+/// bytes after the request come as a view at their address, `send` adds nothing to its bytes, and
+/// the connection ends with the response. The CONNECT response has no framing field.
 #[test]
-fn an_upgrade_or_a_tunnel_hands_off_exactly_the_bytes_after_the_request() {
+fn an_upgrade_or_a_tunnel_carries_the_bytes_after_the_request_with_no_framing() {
     let upgrade: &[u8] = b"GET /chat HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
     let connect: &[u8] = b"CONNECT b.example:443 HTTP/1.1\r\nHost: b.example:443\r\n\r\n";
     let switch = [
         Field::new(b"Upgrade", b"websocket").unwrap(),
         Field::new(b"Connection", b"Upgrade").unwrap(),
     ];
-    for (head, status, fields, framing, response) in [
+    for (head, status, fields, response) in [
         (
             upgrade,
             101,
             &switch[..],
-            Framing::Length(0),
-            &b"HTTP/1.1 101 \r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"[..],
+            &b"HTTP/1.1 101 \r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nraw"[..],
         ),
-        (connect, 200, &[], Framing::Length(0), b"HTTP/1.1 200 \r\n\r\n"),
+        (connect, 200, &[], b"HTTP/1.1 200 \r\n\r\nraw"),
     ] {
         let mut host = Host::new(BODY);
         let region = Lease::from([head, b"\x16\x03\x01new protocol"].concat());
@@ -614,28 +614,39 @@ fn an_upgrade_or_a_tunnel_hands_off_exactly_the_bytes_after_the_request() {
             .unwrap();
         let (seen, _) = host.drive();
         assert_eq!(seen.len(), 2, "{seen:?}");
-        host.respond(status, fields, framing, b"");
-        assert_eq!(host.drive(), (vec![Seen::Handoff], Progress::Terminal(Ok(()))));
-        let front = &host.inbound.front().unwrap().region;
-        assert_eq!(
-            (front.as_ptr(), front.bytes()),
-            (after, &b"\x16\x03\x01new protocol"[..])
-        );
+        host.head(status, fields, Framing::Length(0)).unwrap();
+        let (event, _) = host.server.drive(&mut host.inbound, &mut host.outbound, NOW);
+        assert_matches!(event, Some(ServerEvent::Data(data))
+            if (data.as_ptr(), data.bytes()) == (after, &b"\x16\x03\x01new protocol"[..]));
+        host.server
+            .send(&mut host.outbound, &Lease::from(b"raw".to_vec()))
+            .unwrap();
+        // The client ended its side, and the server can still send.
+        host.inbound.end();
+        assert_eq!(host.drive(), (vec![Seen::End(Vec::new())], WAIT));
+        host.server.finish(&mut host.outbound).unwrap();
+        assert_eq!(host.drive(), (Vec::new(), Progress::Terminal(Ok(()))));
         assert_eq!(host.sent(), response);
     }
+}
 
+/// A 101 to a request that did not ask for it refuses. The bytes of a new protocol start after
+/// the request, so a change before the end of the request body refuses too.
+#[test]
+fn a_change_of_the_protocol_needs_its_request_and_the_end_of_its_body() {
+    let refused = |host: &mut Host| host.head(101, &[], Framing::Length(0)).map_err(|error| error.kind());
     let mut host = Host::new(BODY);
     host.receive(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     host.drive();
-    let head = Backing::from(Vec::with_capacity(256));
-    let refused = host.server.respond(
-        &mut host.outbound,
-        Status::new(101).unwrap(),
-        &switch,
-        Framing::Length(0),
-        head,
-    );
-    assert_eq!(refused.map_err(|error| error.kind()), Err(Kind::Misuse));
+    assert_eq!(refused(&mut host), Err(Kind::Misuse));
+
+    let mut host = Host::new(BODY);
+    host.receive(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\nContent-Length: 2\r\n\r\n");
+    host.drive();
+    assert_eq!(refused(&mut host), Err(Kind::Misuse));
+    host.receive(b"hi");
+    host.drive();
+    assert_eq!(refused(&mut host), Ok(()));
 }
 
 /// A request head that continues across received regions, cut at each position, gives the same

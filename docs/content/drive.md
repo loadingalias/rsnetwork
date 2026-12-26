@@ -92,6 +92,7 @@ A `Received` is one received region with its facts:
 | `consume(len)` | Acknowledges that the engine consumed the first `len` bytes of the front region. The queue keeps a view of the bytes after them and drops a region with no byte left. `Err(AckError::TooLarge)` if `len` is more than the front region has. The queue does not change |
 | `take_front()` | Removes the front region and gives exactly its unconsumed bytes, for example the bytes after an upgrade or a CONNECT head, to their new owner |
 | `end()`, `ended()` | Records, or tells, that the transport gives no more bytes after the queued regions: the peer closed its side. An engine reads the queued regions first, and then sees the end |
+| `truncate()` | Records an end that proves nothing, as of a TLS connection with no `close_notify`. A body that the close delimits then ends `Outcome::Truncated` |
 
 ## Output regions
 

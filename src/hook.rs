@@ -94,7 +94,8 @@ pub enum Event {
         stream: Stream,
     },
     /// The body that this end received ended, with its outcome: the response body at a client,
-    /// and the request body at a server.
+    /// and the request body at a server. An HTTP/1.1 server gives a second one for the bytes of a
+    /// protocol that replaced HTTP after the request.
     Ended {
         /// The connection.
         connection: ConnectionId,

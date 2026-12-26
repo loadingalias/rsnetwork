@@ -264,7 +264,7 @@ fn keyword<const N: usize>(text: &[u8], lower: &[u8; N]) -> bool {
 
 /// The elements of a comma-separated list, with no whitespace around them and no empty element
 /// (RFC 9110, section 5.6.1).
-fn list(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn list(value: &[u8]) -> impl Iterator<Item = &[u8]> {
     value
         .split(|&byte| byte == b',')
         .map(trim_whitespace)

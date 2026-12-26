@@ -31,6 +31,8 @@ hook = ["rsnetwork/hook"]
 http = ["rsnetwork/http"]
 # Mount a Tower service in either server mode.
 tower = ["http", "rsnetwork/tower"]
+# WebSockets on the exchanges of each client and server (`websocket`).
+websocket = ["rsnetwork/websocket"]
 
 [dev-dependencies]
 # The router of the axum example. Its server and runtime features are off.

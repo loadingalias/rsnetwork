@@ -48,7 +48,8 @@
 //! The `tcp` feature adds [`host::Tcp`], which binds a connection to a nonblocking std TCP socket.
 //!
 //! The `grpc` feature adds `grpc`: gRPC calls on the HTTP/2 client, with the message bytes of the
-//! caller's codec.
+//! caller's codec. The `websocket` feature adds `websocket`: WebSockets of the clients and the
+//! servers on each version.
 
 // The TCP binding reads into uninitialized memory with no zeroing, and aborts a connection with a
 // reset. Each feature leaves when std makes it stable.
@@ -103,3 +104,5 @@ pub mod tls;
 pub mod value;
 mod varint;
 mod watch;
+#[cfg(feature = "websocket")]
+pub mod websocket;

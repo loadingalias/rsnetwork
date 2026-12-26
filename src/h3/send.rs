@@ -4,19 +4,18 @@ use core::alloc::Layout;
 use core::num::NonZeroU32;
 use std::collections::VecDeque;
 
-use super::connection::{
-    Code, Connection, Error, Limits, MethodKind, Phase, ROOM, Scratch, copy, empty, misuse, send_priority,
-};
+use super::connection::{Code, Connection, Error, Limits, Phase, ROOM, Scratch, copy, empty, misuse, send_priority};
 use super::frame::{Header, Kind};
 use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
-use crate::drive::{Error as HostError, Kind as HostKind, storage};
+use crate::drive::storage;
 use crate::h2::message;
 use crate::message::{LEASE_REFUSED, charged, region};
 use crate::priority::Priority;
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
+use crate::value::{Method, MethodKind};
 use crate::varint;
 
 pub(super) const CONTROL: usize = 0;
@@ -58,19 +57,12 @@ struct Write {
     second: Option<Lease>,
     fin: bool,
 }
-impl Write {
-    fn len(&self) -> usize {
-        self.first.initialized() + self.second.as_ref().map_or(0, crate::buffer::Buffer::initialized)
-    }
-}
 
 pub(super) struct Output {
     critical: [Critical; 3],
     writes: VecDeque<Write>,
     _places: Permit,
     attempts: usize,
-    app_bytes: usize,
-    app_max: usize,
     storage_reserve: usize,
     flow_reserve: u64,
     /// Encoder-stream bytes promised to field sections and not yet admitted to QUIC.
@@ -96,8 +88,6 @@ impl Output {
             writes,
             _places: places,
             attempts: 0,
-            app_bytes: 0,
-            app_max: 0,
             storage_reserve: 0,
             flow_reserve: 0,
             encoder_pending: 0,
@@ -129,22 +119,7 @@ impl Output {
                 .iter()
                 .any(|c| !c.busy && !c.waiting && !c.bytes.loan.filled().is_empty())
     }
-    fn check(&self, n: usize) -> Result<(), Error> {
-        // A frame that the whole send limit cannot hold would wait for ever.
-        if n > self.app_max && self.app_max > 0 {
-            return Err(misuse(
-                "the HTTP/3 frame is larger than the send limit of the QUIC connection: write smaller regions",
-            ));
-        }
-        if n > self.app_max - self.app_bytes {
-            return Err(HostError::new(HostKind::Overload, "the HTTP/3 send byte limit is full").into());
-        }
-        Ok(())
-    }
     fn push(&mut self, w: Write) {
-        if self.critical(w.id).is_none() {
-            self.app_bytes += w.len();
-        }
         assert!(self.writes.len() < self.writes.capacity());
         self.writes.push_back(w);
         self.wake();
@@ -160,7 +135,6 @@ impl Connection {
             return Err(Code::StreamCreation.into());
         }
         let limit = usize::try_from(q.local_limits().send_bytes_max).unwrap_or(usize::MAX);
-        self.out.app_max = limit;
         self.out.storage_reserve = (limit / 4).max(usize::from(limit >= 2)).min(self.limits.control_bytes);
         for (k, prefix) in [(CONTROL, 0), (ENCODER, 2), (DECODER, 3)] {
             let stream = q.open_early(Direction::Unidirectional)?.ok_or(Code::StreamCreation)?;
@@ -232,7 +206,7 @@ impl Connection {
 
     /// Queues a PRIORITY_UPDATE on the control stream that asks the server to send the response
     /// of request `id` with `priority` (RFC 9218, section 7.2). Refuses with
-    /// [`Kind::Overload`](HostKind::Overload) before the critical streams start and while the
+    /// [`Kind::Overload`](crate::drive::Kind::Overload) before the critical streams start and while the
     /// control stream has no room: drive, and call again.
     pub fn priority_update(&mut self, id: StreamId, priority: Priority) -> Result<(), Error> {
         self.live()?;
@@ -371,7 +345,7 @@ impl Connection {
         let next = match r.send {
             Phase::Head if self.side == Side::Client => {
                 let h = message::request_fields(lines()).map_err(|_| bad())?;
-                method = MethodKind::of(h.method);
+                method = MethodKind::of(Method(h.method));
                 Phase::Body(h.length())
             }
             Phase::Head => {
@@ -380,9 +354,7 @@ impl Connection {
                 }
                 let h = message::ResponseFields::check(lines()).map_err(|_| bad())?;
                 let status = h.status.code();
-                if (status < 200
-                    || status == 204
-                    || matches!(method, MethodKind::Connect) && (200..300).contains(&status))
+                if (status < 200 || status == 204 || method.switches(h.status))
                     && lines().any(|line| line.name == b"content-length")
                 {
                     return Err(bad());
@@ -390,7 +362,7 @@ impl Connection {
                 if status < 200 {
                     Phase::Head
                 } else {
-                    Phase::Body(method.length(status, h.length))
+                    Phase::Body(method.length(h.status, h.length))
                 }
             }
             Phase::Body(None | Some(0)) => {
@@ -404,7 +376,6 @@ impl Connection {
         }
         let needed = self.encoder.needed(lines());
         let cap = PREFIX_ROOM.checked_add(needed).ok_or(ROOM)?;
-        self.out.check(cap)?;
         let (mut bytes, charge) = region(cap, &self.budget).ok_or(ROOM)?;
         bytes.resize(PREFIX_ROOM, 0);
         let mut section = WriteLoan::new(bytes);
@@ -463,7 +434,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Queues one DATA frame. Its payload keeps its original backing until QUIC releases it.
+    /// Queues one DATA frame of any length. Its payload keeps its original backing until QUIC
+    /// releases it. QUIC takes the frame in parts as its send limit has room.
     pub fn data(&mut self, id: StreamId, data: &Lease, end: bool) -> Result<(), Error> {
         self.live()?;
         let i = self.index(id)?;
@@ -487,7 +459,6 @@ impl Connection {
         }
         .write(&mut header)
         .map_err(|_| ROOM)?;
-        self.out.check(len.checked_add(n).ok_or(ROOM)?)?;
         let first = copy(&header[..n], &mut self.out.headers, &self.budget).ok_or(ROOM)?;
         self.log_frame(
             true,
@@ -628,7 +599,6 @@ impl Connection {
             && self.requests[i].settled
         {
             self.requests[i].queued = false;
-            self.out.app_bytes -= w.len();
             return Ok(());
         }
         let (storage, flow) = match critical {
@@ -653,9 +623,7 @@ impl Connection {
         let all = n == len && w.second.is_none();
         let data = w.first.view(..n).expect("a send prefix lies within its region");
         q.send(w.id, data, all && w.fin)?;
-        if critical.is_none() {
-            self.out.app_bytes -= n;
-        } else if critical == Some(ENCODER) {
+        if critical == Some(ENCODER) {
             self.out.encoder_pending -= n as u64;
         }
         if all {

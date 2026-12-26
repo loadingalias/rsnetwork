@@ -9,12 +9,12 @@ use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
 use crate::drive::{Error as HostError, Kind, storage};
 use crate::h2::message::{self, Discard, Refusal, Section};
-use crate::message::{Marks, RequestHead, ResponseHead, Version, charged, region};
+use crate::message::{Marks, RequestHead, ResponseHead, Version, charged, copied, region};
 use crate::priority::Priority;
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
 use crate::time::{Deadline, Instant};
-use crate::value::Method;
+use crate::value::MethodKind;
 
 use super::frame::{self, Integer, Kind as Frame, Part, Stream, StreamType};
 use super::send::{CONTROL, CRITICAL_STREAMS, DECODER, ENCODER, Output, integer};
@@ -34,10 +34,14 @@ pub struct Limits {
     pub decoder: qpack::Limits,
     /// Local limits on the QPACK encoder.
     pub encoder: qpack::EncoderLimits,
+    /// A server takes extended CONNECT requests, which ask for a protocol on their stream, for
+    /// example WebSocket (RFC 9220). For a client, it has no effect.
+    pub enable_connect_protocol: bool,
 }
 
 impl Limits {
-    /// 100 requests, field sections of 64 KiB, QPACK tables of 4,096 bytes, and 16 blocked streams.
+    /// 100 requests, field sections of 64 KiB, QPACK tables of 4,096 bytes, and 16 blocked streams,
+    /// with no extended CONNECT.
     pub const DEFAULT: Self = Self {
         requests: 100,
         field_section_bytes: 64 << 10,
@@ -53,16 +57,18 @@ impl Limits {
             table_bytes: 4096,
             sections: 100,
         },
+        enable_connect_protocol: false,
     };
 
     /// Each setting that this end sends, with its identifier: the capacity of the QPACK table, the
-    /// largest decoded field section, and the blocked streams.
-    pub(super) fn settings(&self) -> [(u64, u64); 3] {
+    /// largest decoded field section, the blocked streams, and extended CONNECT.
+    pub(super) fn settings(&self) -> [(u64, u64); 4] {
         let decoder = &self.decoder;
         [
             (1, decoder.table_bytes as u64),
             (6, decoder.list_bytes as u64),
             (7, decoder.blocked_streams as u64),
+            (8, u64::from(self.enable_connect_protocol)),
         ]
     }
 }
@@ -197,6 +203,8 @@ pub struct Settings {
     pub qpack: qpack::Settings,
     /// Maximum decoded field-section size, including 32 bytes per field.
     pub field_section_bytes: Option<u64>,
+    /// The peer, a server, takes extended CONNECT requests (RFC 9220).
+    pub enable_connect_protocol: bool,
 }
 
 /// An HTTP/3 event. A body event names the stream whose credit its bytes consume.
@@ -246,9 +254,7 @@ pub(super) fn copy(data: &[u8], pool: &mut Pool, budget: &Budget) -> Option<Leas
         assert_eq!(out.fill_from(data), data.len(), "the data fits in a slot");
         return Some(Lease::from(out.into_inner()));
     }
-    let (mut bytes, charge) = region(data.len(), budget)?;
-    bytes.extend_from_slice(data);
-    charged(bytes, charge)
+    copied(data, budget)
 }
 
 pub(super) struct Scratch {
@@ -295,32 +301,6 @@ impl Phase {
             Self::Body(None | Some(0)) | Self::Trailers => Ok(()),
             Self::Body(Some(_)) => Err(Code::Message),
             _ => Err(Code::RequestIncomplete),
-        }
-    }
-}
-
-#[derive(Default, Clone, Copy)]
-pub(super) enum MethodKind {
-    #[default]
-    Other,
-    Head,
-    Connect,
-}
-impl MethodKind {
-    pub(super) fn of(bytes: &[u8]) -> Self {
-        if bytes == Method::HEAD.as_bytes() {
-            Self::Head
-        } else if bytes == Method::CONNECT.as_bytes() {
-            Self::Connect
-        } else {
-            Self::Other
-        }
-    }
-    pub(super) fn length(self, status: u16, length: Option<u64>) -> Option<u64> {
-        match self {
-            Self::Head => Some(0),
-            Self::Connect if (200..300).contains(&status) => None,
-            _ => length,
         }
     }
 }
@@ -593,6 +573,7 @@ impl Connection {
             (1, Some(settings.qpack.table_bytes)),
             (6, settings.field_section_bytes),
             (7, Some(settings.qpack.blocked_streams)),
+            (8, Some(u64::from(settings.enable_connect_protocol))),
         ] {
             if let Some(value) = value.filter(|_| self.settings_seen & (1 << id) != 0) {
                 len += integer(&mut payload[len..], id);
@@ -657,6 +638,12 @@ impl Connection {
                 Err(error)
             }
         }
+    }
+
+    /// Whether the peer enabled extended CONNECT (RFC 9220, section 3), or `None` before its
+    /// SETTINGS frame.
+    pub(crate) fn peer_connects(&self) -> Option<bool> {
+        self.peer.map(|settings| settings.enable_connect_protocol)
     }
 
     /// The time of the next work of the engine that no event of QUIC starts: the rest of its
@@ -1047,22 +1034,21 @@ impl Connection {
             }
             self.predicted[0] = head.len();
             if self.side == Side::Server {
-                let mut head = head.request()?;
+                let mut head = head.request(self.limits.enable_connect_protocol)?;
                 head.early = r.early;
-                r.method = MethodKind::of(head.method().as_bytes());
+                r.method = MethodKind::of(head.method());
                 r.recv = Phase::Body(head.length());
                 Ok(Some(Event::Request(id, RequestHead::multiplexed(head, Version::Http3))))
             } else {
-                let mut head = head.response()?;
-                let status = head.status().code();
-                if status < 200 {
+                let head = head.response()?;
+                if head.status().code() < 200 {
                     return Ok(Some(Event::Informational(
                         id,
                         ResponseHead::multiplexed(head, Version::Http3),
                     )));
                 }
-                head.length = r.method.length(status, head.length);
-                r.recv = Phase::Body(head.length);
+                let head = head.answering(r.method);
+                r.recv = Phase::Body(head.length());
                 Ok(Some(Event::Response(
                     id,
                     ResponseHead::multiplexed(head, Version::Http3),
@@ -1181,6 +1167,8 @@ impl Connection {
                 1 => self.settings.qpack.table_bytes = value,
                 6 => self.settings.field_section_bytes = Some(value),
                 7 => self.settings.qpack.blocked_streams = value,
+                8 if value > 1 => return Err(Code::Settings.into()),
+                8 => self.settings.enable_connect_protocol = value == 1,
                 _ => {}
             }
         } else {

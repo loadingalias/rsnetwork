@@ -3,10 +3,11 @@
 //! the bytes of the peer.
 //!
 //! The application accepts each body that waits for `100 Continue`. It answers each complete
-//! request with 200 and no body, an upgrade with 101, and a CONNECT with a tunnel. The run of
-//! the cut input must give the run of the whole input: the same messages, the same output, the
-//! same end, and the same bytes after a handoff. Each complete body has the length of its framing.
-//! A refusal that the engine sends is its last response. The transport checks the bounds.
+//! request with 200 and no body, an upgrade with 101, and a CONNECT with a tunnel. The bytes of the
+//! new protocol then come as one more body. The run of the cut input must give the run of the whole
+//! input: the same messages, the same output, and the same end. Each complete body has the length
+//! of its framing. A refusal that the engine sends is its last response. The transport checks the
+//! bounds.
 
 #![no_main]
 
@@ -41,8 +42,9 @@ enum Owed {
 #[derive(Clone, Copy)]
 struct Current {
     framing: Framing,
-    connect: bool,
-    upgrade: bool,
+    /// The status that answers the request, and whether it changes the protocol. `None` for the
+    /// bytes of the new protocol.
+    answer: Option<(u16, bool)>,
     body: u64,
 }
 
@@ -65,10 +67,14 @@ fn serve(peer: &[u8], regions: Cut, writes: Cut) -> (Run, Vec<Seen>) {
                 Some(ServerEvent::Request(request)) => {
                     let head = request.head();
                     seen.push(Seen::Head(describe(&head)));
+                    let connect = head.method() == Method::CONNECT;
                     current = Some(Current {
                         framing: head.framing(),
-                        connect: head.method() == Method::CONNECT,
-                        upgrade: head.upgrade(),
+                        answer: Some(if head.upgrade() && !connect {
+                            (101, true)
+                        } else {
+                            (200, connect)
+                        }),
                         body: 0,
                     });
                     continue_owed = head.expects_continue();
@@ -89,12 +95,12 @@ fn serve(peer: &[u8], regions: Cut, writes: Cut) -> (Run, Vec<Seen>) {
                         );
                     }
                     if complete {
-                        owed = Owed::Respond;
+                        owed = if current.answer.is_some() {
+                            Owed::Respond
+                        } else {
+                            Owed::Finish
+                        };
                     }
-                }
-                Some(ServerEvent::Handoff) => {
-                    seen.push(Seen::Handoff);
-                    return Act::Handoff;
                 }
                 None => {}
             }
@@ -105,9 +111,18 @@ fn serve(peer: &[u8], regions: Cut, writes: Cut) -> (Run, Vec<Seen>) {
                     None => return Act::Wait,
                 }
             }
-            if owed == Owed::Respond {
-                let current = current.expect("a request before its response");
-                match call(&mut seen, respond(server, outbound, current)) {
+            if owed == Owed::Respond
+                && let Some((status, switches)) = current.and_then(|current| current.answer)
+            {
+                match call(&mut seen, respond(server, outbound, status)) {
+                    Some(()) if switches => {
+                        current = Some(Current {
+                            framing: Framing::Close,
+                            answer: None,
+                            body: 0,
+                        });
+                        (owed, acted) = (Owed::Nothing, true);
+                    }
                     Some(()) => (owed, acted) = (Owed::Finish, true),
                     None => return Act::Wait,
                 }
@@ -125,15 +140,10 @@ fn serve(peer: &[u8], regions: Cut, writes: Cut) -> (Run, Vec<Seen>) {
     (run, seen)
 }
 
-/// Answers an upgrade with 101, a CONNECT with 200 and a tunnel, and each other request with 200
-/// and no body.
-fn respond(server: &mut Server, outbound: &mut Outbound, current: Current) -> Result<(), Error> {
+/// Sends the response head of `status`, with no body.
+fn respond(server: &mut Server, outbound: &mut Outbound, status: u16) -> Result<(), Error> {
     let upgrade = [Field::new(b"Upgrade", b"fuzz").expect("a valid field")];
-    let (status, fields) = if current.upgrade && !current.connect {
-        (101, upgrade.as_slice())
-    } else {
-        (200, [].as_slice())
-    };
+    let fields = &upgrade[..usize::from(status == 101)];
     let status = Status::new(status).expect("a valid status");
     let head = Backing::from(Vec::with_capacity(256));
     server.respond(outbound, status, fields, Framing::Length(0), head)

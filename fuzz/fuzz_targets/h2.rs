@@ -56,6 +56,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
             max_concurrent_streams: 4,
             initial_window_size: 1024,
             max_header_list_size: 4096,
+            enable_connect_protocol: false,
             ..Settings::INITIAL
         },
         work: WORK[pick(1)],
@@ -237,7 +238,9 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
                     None => inbound.end(),
                 },
                 Progress::Blocked(Blocked::Capacity(units)) => panic!("the budget refused {units} units"),
-                Progress::Blocked(Blocked::Verdict) => panic!("a connection with no TLS waits for a verdict"),
+                Progress::Blocked(Blocked::Verdict | Blocked::Parent { .. }) => {
+                    panic!("a connection with no TLS waits for TLS")
+                }
                 Progress::Blocked(Blocked::Streams) => {
                     let stream = consumer.reset.pop_first().expect("a reset holds the slot");
                     tracked(|| connection.close(stream)).expect("the slot of the stream is held");

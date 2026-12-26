@@ -28,20 +28,21 @@ use std::collections::VecDeque;
 
 use crate::body::Read;
 use crate::drive::Error;
+use crate::host::{Io, Wait};
 use crate::message::Stream;
 
-/// A connection of the core that tells which of its streams changed: [`client::Http2`] and
-/// [`server::Http`].
+/// A connection of the core that many handles can share: each client, and [`server::Http`].
 ///
-/// [`client::Http2`]: crate::client::Http2
 /// [`server::Http`]: crate::server::Http
-pub trait Streams: sealed::Sealed {
-    /// Gives each stream that changed since the last call.
-    fn changed(&mut self, each: impl FnMut(Stream));
+pub trait Streams: Io + sealed::Sealed {
+    /// Gives each stream that changed since the last call. An HTTP/1.1 client has no stream.
+    fn changed(&mut self, _each: impl FnMut(Stream)) {}
 
     /// Whether the connection ended or lingers: then no stream waits for a change, and each
     /// handle wakes.
-    fn ended(&self) -> bool;
+    fn ended(&self) -> bool {
+        matches!(self.wait(), Wait::Ended(_) | Wait::Linger { .. })
+    }
 }
 
 /// What the driver waits for: the events of the transport of a binding, and a deadline. The default
@@ -129,7 +130,8 @@ pub struct Shared<T: Transport> {
     driver: Option<Driver<T::Interest>>,
     /// The key of the last registration.
     next: u64,
-    /// The waits for a change of their stream, with their keys. One handle has each stream.
+    /// The waits for a change of their stream, with their keys. A read and a send can wait for one
+    /// stream at the same time.
     streams: Vec<(Stream, u64, Waker)>,
     /// The waits for a place, in the order of their calls: for a new stream, and of a stream.
     places: [VecDeque<(u64, Waker)>; 2],
@@ -462,7 +464,9 @@ impl<T: Transport> Shared<T> {
         let streams = &mut self.streams;
         self.transport.connection_mut().changed(|stream| {
             changed = true;
-            if let Some(index) = streams.iter().position(|&(waiting, ..)| waiting == stream) {
+            let mut index = 0;
+            while let Some(found) = streams[index..].iter().position(|&(waits, ..)| waits == stream) {
+                index += found;
                 let (_, waiter, waker) = streams.swap_remove(index);
                 if waiter != key {
                     wakes.push(waker);
@@ -540,11 +544,8 @@ impl<T: Transport> Shared<T> {
             }
         }
         if let Some(stream) = stream {
-            match self.streams.iter_mut().find(|(waiting, ..)| *waiting == stream) {
-                Some((_, waiter, known)) => {
-                    *waiter = key;
-                    known.clone_from(waker);
-                }
+            match self.streams.iter_mut().find(|(_, waiter, _)| *waiter == key) {
+                Some((.., known)) => known.clone_from(waker),
                 None => self.streams.push((stream, key, waker.clone())),
             }
         }
@@ -641,6 +642,7 @@ mod sealed {
         fn woke(&mut self) {}
     }
 
+    impl Sealed for crate::client::Http1 {}
     impl Sealed for crate::client::Http2 {}
     #[cfg(feature = "tls")]
     impl Sealed for crate::client::Http {}
@@ -658,13 +660,11 @@ mod sealed {
 
 pub(crate) use sealed::Sealed;
 
+impl Streams for crate::client::Http1 {}
+
 impl Streams for crate::client::Http2 {
     fn changed(&mut self, each: impl FnMut(Stream)) {
         Self::changed(self, each);
-    }
-
-    fn ended(&self) -> bool {
-        ended(crate::host::Io::wait(self))
     }
 }
 
@@ -676,10 +676,6 @@ impl Streams for crate::client::Http {
             client.changed(each);
         }
     }
-
-    fn ended(&self) -> bool {
-        ended(crate::host::Io::wait(self))
-    }
 }
 
 impl Streams for crate::server::Http {
@@ -690,9 +686,4 @@ impl Streams for crate::server::Http {
     fn ended(&self) -> bool {
         Self::ended(self)
     }
-}
-
-/// Whether a connection that waits for `wait` ended or lingers.
-fn ended(wait: crate::host::Wait) -> bool {
-    matches!(wait, crate::host::Wait::Ended(_) | crate::host::Wait::Linger { .. })
 }

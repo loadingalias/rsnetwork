@@ -518,7 +518,7 @@ A trust failure never authorizes a weaker check. Do not retry it with another co
 - `Closure::Notified`: the peer sent `close_notify`. Its data ended there.
 - `Closure::Unnotified`: the transport ended with no `close_notify`. The engine also sees the end.
   A protocol with its own framing, for example a body with a length, can tell that a message is
-  incomplete. For data that ends only at the end of the connection, treat this end as partial.
+  incomplete. A body that ends only at the end of the connection is `Outcome::Truncated`.
 - `Closure::Reset`: the transport failed, after `Connection::reset`. The peer can have sent more.
   The engine sees an end with no proof, so a body that did not end is `Outcome::Reset(None)`. A
   reset inside a record ends the same way: the first bytes of that record had no authentication,

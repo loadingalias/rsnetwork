@@ -17,7 +17,7 @@ that ends any other way is a part, never a complete value.
 | `Outcome` | Cause |
 | --- | --- |
 | `Complete(trailers)` | The body ended as its framing says: at its length, after its last chunk and its trailers, or at the end of input when the end of input delimits it |
-| `Truncated` | The input ended inside a body with a length or with chunks (EOF) |
+| `Truncated` | The input ended inside a body with a length or with chunks (EOF), or a TLS connection with no `close_notify` ended a body that the close delimits |
 | `Reset(code)` | The peer reset the stream or the connection, with the code of a protocol that has one. Over TCP, your host calls `reset` when the transport reports a reset, and the code is `None` |
 | `Cancelled` | The application cancelled the body |
 | `Malformed` | The framing of the body broke the rules of its protocol |

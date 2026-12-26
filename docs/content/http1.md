@@ -183,7 +183,8 @@ The body length follows RFC 9112, section 6.3:
 | A request with `Content-Length: n`, or a response with it | `n` bytes |
 | A message whose `Transfer-Encoding` field lines have one coding, `chunked`. Empty list elements do not count (RFC 9110, section 5.6.1) | Chunks, then trailers |
 | A request with no framing field | No body |
-| A response to HEAD, a 1xx, 204, or 304 response, or a 2xx response to CONNECT | No body, whatever the framing fields say |
+| A 101 response to an upgrade request, or a 2xx response to CONNECT | The bytes of the new protocol until the close, whatever the framing fields say |
+| A response to HEAD, or another 1xx, 204, or 304 response | No body, whatever the framing fields say |
 | A response with no framing field | Each byte until the close |
 
 These messages refuse, because two readers could read two different bodies:
@@ -212,11 +213,11 @@ the `keep-alive` option. A response that the close ends does not persist.
 | A response before the end of the request body | The server reads and discards the rest, up to `drain_bytes`, then reads the next request. A Content-Length body that is longer gets `connection: close`, and a chunked body that passes the limit closes the connection |
 | An HTTP/1.0 request | Its response has an HTTP/1.1 status line, and never chunks: a chunked response becomes one that the close ends. It has `connection: keep-alive` when the connection persists, and `connection: close` when it does not. A request with no Host field is served. Its `Expect: 100-continue` and its Upgrade field have no effect, so `expects_continue()` and `upgrade()` are false, the server reads its body at once, and a 101 refuses (RFC 9110, sections 10.1.1 and 7.8) |
 | `Expect: 100-continue` | The server reads no body byte until `accept_body`. A final response before it refuses the body: the next drive ends the body `Outcome::Cancelled`, so its reader does not wait, the engine reads none of its bytes, and the connection closes, because the client can send its body or not (RFC 9110, section 10.1.1) |
-| A 101 response to an upgrade request, or a 2xx response to CONNECT | After the request, the engine gives `Handoff`. The front of the `Inbound` queue is then exactly the bytes after the message, for the new protocol |
+| A 101 response to an upgrade request, or a 2xx response to CONNECT | The connection changes its protocol (RFC 9110, sections 7.8 and 9.3.6). The body in each direction is then the raw bytes of the new protocol, with no length limit, and the connection ends with them. The request must be complete before the response |
 | A cancelled response | No last chunk and no remaining Content-Length bytes: the peer sees an incomplete message, never a complete one |
 | The end of input between exchanges | The connection ends with no error |
 | The end of input inside a body with a length or chunks | `End(Outcome::Truncated)`, and then `Kind::Partial` |
-| The end of input in a body that the close delimits | `End(Outcome::Complete(None))`: the body is complete |
+| The end of input in a body that the close delimits | `End(Outcome::Complete(None))`: the body is complete. Over TLS with no `close_notify`, `End(Outcome::Truncated)`, and then `Kind::Partial` |
 | A chunk framing error inside a body | `End(Outcome::Malformed)`, and then the refusal |
 | The end of input before a response | `Kind::Uncertain`: the server can have processed the request |
 | Response bytes with no request in flight | `Kind::Malformed`: each later response would be unclear |

@@ -93,8 +93,11 @@ fn corpus() -> BTreeMap<String, Vec<u8>> {
 
 /// The request that the application reads, and whether it asks to change the protocol.
 struct Current {
+    /// The part of the reading before the body.
     head: String,
-    upgrade: bool,
+    /// The status that answers the request, and whether it changes the protocol. `None` for the
+    /// bytes of the new protocol.
+    answer: Option<(u16, bool)>,
     body: Vec<u8>,
 }
 
@@ -141,34 +144,44 @@ fn serve(input: &[u8]) -> Reading {
                 let (method, target) = (text(head.method().as_bytes()), text(head.target().as_bytes()));
                 current = Some(Current {
                     head: format!("{method} {target} {version} {persistence} {lines}"),
-                    upgrade: head.upgrade(),
+                    answer: Some(if head.upgrade() {
+                        (101, true)
+                    } else {
+                        (200, method == "CONNECT")
+                    }),
                     body: Vec::new(),
                 });
             }
             Some(ServerEvent::Data(data)) => current.as_mut().unwrap().body.extend_from_slice(data.bytes()),
             Some(ServerEvent::End(Outcome::Complete(trailers))) => {
-                let current = current.take().unwrap();
+                let ended = current.take().unwrap();
                 let trailers = trailers
                     .map(|trailers| fields(trailers.fields().map(|field| (field.name(), field.value()))))
                     .unwrap_or_default();
-                parts.push(format!("{} {} {trailers}", current.head, text(&current.body)));
-                let status = Status::new(if current.upgrade { 101 } else { 200 }).unwrap();
-                let head = Backing::from(Vec::with_capacity(256));
-                server
-                    .respond(&mut outbound, status, &[], Framing::Length(0), head)
-                    .unwrap();
-                server.finish(&mut outbound).unwrap();
+                let part = format!("{} {}", ended.head, text(&ended.body));
+                let switches = if let Some((status, switches)) = ended.answer {
+                    parts.push(format!("{part} {trailers}"));
+                    let (status, head) = (Status::new(status).unwrap(), Backing::from(Vec::with_capacity(256)));
+                    server
+                        .respond(&mut outbound, status, &[], Framing::Length(0), head)
+                        .unwrap();
+                    switches
+                } else {
+                    parts.push(part);
+                    false
+                };
+                if switches {
+                    current = Some(Current {
+                        head: String::from("switch"),
+                        answer: None,
+                        body: Vec::new(),
+                    });
+                } else {
+                    server.finish(&mut outbound).unwrap();
+                }
             }
             // A body that is not complete makes the next turn terminal.
             Some(ServerEvent::End(_)) | None => {}
-            Some(ServerEvent::Handoff) => {
-                let mut rest = Vec::new();
-                while let Some(received) = inbound.take_front() {
-                    rest.extend_from_slice(received.region.bytes());
-                }
-                parts.push(format!("switch {}", text(&rest)));
-                return Reading { parts, end: End::Done };
-            }
         }
         while let Some(output) = outbound.submit() {
             outbound.ack(output.id, output.region.initialized()).unwrap();

@@ -7,7 +7,7 @@ use rstypes::buffer::{Buffer as _, Lease};
 use super::Framing;
 use super::head::{Coding, Facts, Limits, ParseError, Search, offset, parse_version, raw_line, scan, view_of};
 use crate::message::{Fields, Marks, Version};
-use crate::value::{Method, Status, field_text_len};
+use crate::value::{Method, MethodKind, Status, field_text_len};
 
 /// Parses HTTP/1.1 and HTTP/1.0 response heads in received bytes, with no copy and no
 /// allocation.
@@ -81,16 +81,19 @@ pub(super) fn check<'a>(input: &'a [u8], limits: &Limits, method: Method<'_>) ->
 
 /// The framing of a response body (RFC 9112, section 6.3).
 ///
-/// A response to HEAD, a 1xx, 204, or 304 response, and a 2xx response to CONNECT have no body,
-/// whatever their framing fields say. Content-Length and Transfer-Encoding together refuse,
-/// although RFC 9112 lets Transfer-Encoding win, because two readers can read two different
-/// bodies. A Transfer-Encoding field in an HTTP/1.0 message makes its framing faulty (section
-/// 6.1). A coding other than one `chunked` refuses, because the parser does not decode it. With no
-/// framing field, the close of the connection ends the body.
+/// After a 101 response and a 2xx response to CONNECT, the bytes of the new protocol go on to the
+/// close of the connection. A response to HEAD, and each other 1xx, 204, or 304 response, has no
+/// body. The framing fields of these responses change nothing. Content-Length and
+/// Transfer-Encoding together refuse, although RFC 9112 lets Transfer-Encoding win, because two
+/// readers can read two different bodies. A Transfer-Encoding field in an HTTP/1.0 message makes
+/// its framing faulty (section 6.1). A coding other than one `chunked` refuses, because the parser
+/// does not decode it. With no framing field, the close of the connection ends the body.
 fn framing(version: Version, status: Status, method: Method<'_>, facts: &Facts<'_>) -> Result<Framing, ParseError> {
+    if MethodKind::of(method).switches(status) {
+        return Ok(Framing::Close);
+    }
     let code = status.code();
-    let tunnel = method == Method::CONNECT && (200..300).contains(&code);
-    if method == Method::HEAD || code < 200 || code == 204 || code == 304 || tunnel {
+    if method == Method::HEAD || code < 200 || code == 204 || code == 304 {
         return Ok(Framing::Length(0));
     }
     match (facts.coding, facts.length) {

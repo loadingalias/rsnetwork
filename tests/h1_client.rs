@@ -52,7 +52,6 @@ enum Seen {
     Truncated,
     Cancelled,
     Malformed,
-    Handoff,
 }
 
 /// What the application saw of the outcome of a body: a complete body with its trailer lines, or
@@ -168,7 +167,6 @@ impl Host {
                 Some(ClientEvent::Response(head)) => Seen::Response(head.head().status().code()),
                 Some(ClientEvent::Data(data)) => Seen::Data(data.bytes().to_vec()),
                 Some(ClientEvent::End(end)) => outcome(end),
-                Some(ClientEvent::Handoff) => Seen::Handoff,
                 None => return (seen, turn.progress),
             });
         }
@@ -418,11 +416,11 @@ fn bytes_after_a_response_never_become_the_next_response() {
 }
 
 /// A 2xx response to CONNECT, and a 101 response to a request that asked to upgrade, change the
-/// protocol. After the request ends, the engine gives the handoff, and the front of the queue is
-/// exactly the bytes after the response head, at their address. A 101 to a request that did not
-/// ask for it ends the connection.
+/// protocol (RFC 9110, sections 7.8 and 9.3.6). Then no body has a framing: the bytes after the
+/// response head come as a view at their address, `send` adds nothing to its bytes, and the
+/// connection ends when both sides ended.
 #[test]
-fn a_tunnel_or_an_upgrade_hands_off_exactly_the_bytes_after_the_response_head() {
+fn a_tunnel_or_an_upgrade_carries_the_bytes_after_the_response_head_with_no_framing() {
     let upgrade = [
         rsnetwork::value::Field::new(b"Connection", b"Upgrade").unwrap(),
         rsnetwork::value::Field::new(b"Upgrade", b"websocket").unwrap(),
@@ -455,6 +453,7 @@ fn a_tunnel_or_an_upgrade_hands_off_exactly_the_bytes_after_the_response_head() 
             )
             .unwrap();
         host.client.finish(&mut host.outbound).unwrap();
+        host.sent();
         let received = Lease::from([head, b"\x16\x03\x01new protocol"].concat());
         let after = received.as_ptr().wrapping_add(head.len());
         host.inbound
@@ -464,19 +463,53 @@ fn a_tunnel_or_an_upgrade_hands_off_exactly_the_bytes_after_the_response_head() 
                 capacity: 1 << 16,
             })
             .unwrap();
-        let (seen, progress) = host.drive();
-        assert_eq!(seen[1..], [Seen::Handoff]);
-        assert_eq!(progress, Progress::Terminal(Ok(())));
-        let front = &host.inbound.front().unwrap().region;
-        assert_eq!(
-            (front.as_ptr(), front.bytes()),
-            (after, &b"\x16\x03\x01new protocol"[..])
-        );
+        let (event, _) = host.client.drive(&mut host.inbound);
+        assert_matches!(event, Some(ClientEvent::Response(_)));
+        let (event, _) = host.client.drive(&mut host.inbound);
+        assert_matches!(event, Some(ClientEvent::Data(data))
+            if (data.as_ptr(), data.bytes()) == (after, &b"\x16\x03\x01new protocol"[..]));
+        // The server ended its side, and the client can still send.
+        host.inbound.end();
+        assert_eq!(host.drive(), (vec![Seen::End(Vec::new())], WAIT));
+        host.client
+            .send(&mut host.outbound, &Lease::from(b"raw".to_vec()))
+            .unwrap();
+        host.client.finish(&mut host.outbound).unwrap();
+        assert_eq!(host.sent(), b"raw");
+        assert_eq!(host.drive(), (Vec::new(), Progress::Terminal(Ok(()))));
     }
+}
 
+/// A 101 to a request that did not ask for it ends the connection, and so does a change of the
+/// protocol before the end of the request, whose rest the new protocol would read as its own.
+#[test]
+fn a_change_of_the_protocol_that_the_request_cannot_have_ends_the_connection() {
+    const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
     let mut host = Host::new();
     host.request(b"GET", b"/a", Framing::Length(0), b"");
-    host.receive(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+    host.receive(SWITCH);
+    let (_, progress) = host.drive();
+    assert!(terminal(&progress, Kind::Malformed), "{progress:?}");
+
+    let mut host = Host::new();
+    let upgrade = [
+        rsnetwork::value::Field::new(b"Connection", b"Upgrade").unwrap(),
+        rsnetwork::value::Field::new(b"Upgrade", b"websocket").unwrap(),
+    ];
+    let (target, authority) = (Target::new(b"/").unwrap(), Authority::new(b"a").unwrap());
+    let head = Backing::from(Vec::with_capacity(256));
+    host.client
+        .request(
+            &mut host.outbound,
+            Method::POST,
+            target,
+            authority,
+            &upgrade,
+            Framing::Chunked,
+            head,
+        )
+        .unwrap();
+    host.receive(SWITCH);
     let (_, progress) = host.drive();
     assert!(terminal(&progress, Kind::Malformed), "{progress:?}");
 }

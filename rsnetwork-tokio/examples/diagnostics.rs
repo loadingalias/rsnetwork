@@ -62,22 +62,7 @@ mod run {
 
     /// Each HTTP/3 connection.
     const H3: Settings = Settings {
-        limits: h3::Limits {
-            requests: 16,
-            field_section_bytes: 16 * 1024,
-            blocked_bytes: 64 * 1024,
-            control_bytes: 4096,
-            decoder: rsnetwork::qpack::Limits {
-                table_bytes: 4096,
-                blocked_streams: 16,
-                list_bytes: 16 * 1024,
-                work: 64 * 1024,
-            },
-            encoder: rsnetwork::qpack::EncoderLimits {
-                table_bytes: 4096,
-                sections: 16,
-            },
-        },
+        limits: h3::Limits::DEFAULT,
         body_bytes: 64 * 1024,
     };
 

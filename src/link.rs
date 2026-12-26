@@ -16,7 +16,7 @@ use crate::drive::{
 };
 use crate::host::{Connection, Engine, Io, Wait};
 #[cfg(feature = "tls")]
-use crate::tls::{Closure, ExportError, Negotiated, Tls};
+use crate::tls::{ExportError, Negotiated, Tls};
 
 /// The transport of a connection.
 #[derive(Debug)]
@@ -201,15 +201,6 @@ impl<E: Engine> Link<E> {
                 Err(ExportError::Unavailable)
             }
             Self::Tls(connection) => connection.export(label, context, output),
-        }
-    }
-
-    /// How the input of a TLS connection ended, or `None` before its end and over TCP.
-    #[cfg(feature = "tls")]
-    pub(crate) fn closure(&mut self) -> Option<Closure> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Tls(connection) => connection.parts().0.closure(),
         }
     }
 }

@@ -26,6 +26,7 @@ writes. The module documentation of each target gives its input format and its c
 | `quic_params` | `quic::params::Parameters` | Each accepted set of a client or a server writes in the bytes of its `encoded_len`, and parses back to the same set. |
 | `quic_frame` | `quic::frame::Frame` | Each parsed frame takes at least one byte and at most the rest. It writes and parses back to the same frame. The ranges of an ACK frame go down. |
 | `dns_message` | `dns::wire::Message` and `write_query` | The parse and a walk of each question, record, name, and service binding allocate nothing. The walk gives the counts of the header. Each name has at most 255 bytes. The keys of a binding in ServiceMode rise strictly. The name of each question writes in a query that parses back to the same question. |
+| `websocket` | `websocket::Socket` on an HTTP/1.1 exchange of `server::Http` | A cut input gives the messages, the Close frame, and the end of the whole input. Each message stays in its limit. The socket charges at most twice the bytes that arrived and one record, and each charge returns. It sends whole pongs, and then at most one Close frame. |
 | `differential` | `RequestParser` and `ChunkDecoder`, against `httparse` | Each head that rsnetwork accepts has the same method, target, version, field lines, and length for `httparse`. Each chunked body after it has the same data, trailer section, and length. |
 
 The transport checks the bounds of [Bound the memory and the work of a connection](../docs/content/limits.md)
@@ -128,6 +129,9 @@ WINDOW_UPDATE of 0 and of a window past 2^31 - 1. Each name gives the RFC 9113 s
 The seeds of `dns_message` are the SVCB and HTTPS vectors of RFC 9460, appendix D (figures 2, 4, 7,
 9, and 10), each in a response for `example.com`, with an A record, a compressed CNAME, an SOA, and
 a query for an HTTPS record. Its input has no control bytes.
+
+The seeds of `websocket` are frames of a client, most of them from the examples of RFC 6455, section 5.7,
+each after the control byte of the target.
 
 `differential` has no control bytes and no seeds of its own. Its corpus starts from the seeds of
 `request` and `chunked`, with their control bytes removed and a chunked request head before each

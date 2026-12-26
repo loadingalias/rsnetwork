@@ -55,6 +55,7 @@ fn h2(streams: u32) -> h2::Limits {
         settings: h2::Settings {
             max_concurrent_streams: streams,
             max_header_list_size: 4096,
+            enable_connect_protocol: false,
             ..h2::Settings::INITIAL
         },
         work: 64 * 1024,
@@ -379,20 +380,23 @@ fn a_call_that_waits_while_the_owner_runs_takes_the_drive() {
     assert_eq!(poll(&mut shared, &mut owner, |_, _| Ok(None::<()>)), Polled::Waits);
 }
 
-/// The handles of two streams wait, and the response of the second arrives in a turn of the
-/// driver: only the handle of that stream wakes.
+/// Two calls of the second stream wait, for example a read and a send in two tasks, and its response
+/// arrives in a turn of the driver: both calls wake, and no call of another stream.
+///
+/// The wrong implementation that this test catches: a record that keeps one wait for each stream.
 #[test]
-fn a_turn_wakes_the_handle_of_each_stream_that_changed_and_no_other() {
+fn a_turn_wakes_each_call_of_a_stream_that_changed_and_no_other() {
     let mut shared = Shared::new(Memory::new(8));
     let (first, second) = (send(&mut shared, later()), send(&mut shared, later()));
     let mut a = Handle::new(&mut shared, Waits::Stream(first));
-    let mut b = Handle::new(&mut shared, Waits::Stream(second));
+    let [mut b, mut c] = [(); 2].map(|()| Handle::new(&mut shared, Waits::Stream(second)));
     assert_eq!(poll(&mut shared, &mut a, response(first)), Polled::Drives);
     assert_eq!(poll(&mut shared, &mut b, response(second)), Polled::Waits);
+    assert_eq!(poll(&mut shared, &mut c, stalled), Polled::Waits);
     shared.transport_mut().answer(1);
     // The transport of the driver has an event: the response.
     assert_eq!(poll(&mut shared, &mut a, response(first)), Polled::Drives);
-    assert_eq!((a.wakes(), b.wakes()), (0, 1));
+    assert_eq!((a.wakes(), b.wakes(), c.wakes()), (0, 1, 1));
     assert_matches!(poll(&mut shared, &mut b, response(second)), Polled::Ready(Some(status)) if status.code() == 200);
 }
 

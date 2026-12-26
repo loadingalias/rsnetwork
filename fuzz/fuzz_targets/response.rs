@@ -6,9 +6,10 @@
 //! After each complete response, the client sends a GET, up to eight requests. The peer sends
 //! the bytes for a request only after the request, as a server does. Thus the bytes that arrive
 //! with a response do not race with the next request: the regression tests of the client cover
-//! those bytes. The run of the cut input must give the run of the whole input: the same messages,
-//! the same output, the same end, and the same bytes after a handoff. Each complete body has the
-//! length of its framing. The transport checks the bounds.
+//! those bytes. After a change of the protocol, the bytes of the new one come as the body, and the
+//! client ends its side at their end. The run of the cut input must give the run of the whole
+//! input: the same messages, the same output, and the same end. Each complete body has the length
+//! of its framing. The transport checks the bounds.
 
 #![no_main]
 
@@ -97,6 +98,8 @@ enum Owed {
 #[derive(Clone, Copy)]
 struct Current {
     framing: Framing,
+    /// The response changed the protocol, so the client sends too.
+    switched: bool,
     body: u64,
 }
 
@@ -136,8 +139,11 @@ fn fetch(peer: &[u8], lengths: &[usize], first: Request, regions: Cut, writes: C
                 Some(ClientEvent::Response(response)) => {
                     let head = response.head();
                     seen.push(Seen::Head(describe(&head)));
+                    let status = head.status().code();
                     current = Some(Current {
                         framing: head.framing(),
+                        switched: status == 101
+                            || (matches!(first, Request::Connect) && sent == 1 && status / 100 == 2),
                         body: 0,
                     });
                 }
@@ -156,13 +162,11 @@ fn fetch(peer: &[u8], lengths: &[usize], first: Request, regions: Cut, writes: C
                             "a complete body has another length than its framing"
                         );
                     }
-                    if complete && sent < REQUESTS {
+                    if complete && current.switched {
+                        owed = Owed::Finish;
+                    } else if complete && sent < REQUESTS {
                         owed = Owed::Next;
                     }
-                }
-                Some(ClientEvent::Handoff) => {
-                    seen.push(Seen::Handoff);
-                    return Act::Handoff;
                 }
                 None => {}
             }

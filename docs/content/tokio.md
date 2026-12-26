@@ -41,6 +41,7 @@ as the monotonic clock of the target does. On Windows it goes on.
 
 For a handler that accepts `http::Request`, use the optional `http` feature. [Mount an HTTP-typed handler](http-conversions.md#mount-the-handler)
 For an axum router, pass the router to `Server::serve_tower`. [Serve a Tower service](tower.md)
+For WebSockets, use the `websocket` feature. [Serve and open WebSockets](websocket.md)
 
 A server answers each request with `hello`, and a client sends one request over loopback. The code
 runs in a function that returns `Result<(), Box<dyn std::error::Error>>`. The documentation of the
@@ -130,17 +131,15 @@ example the `Server` and its clients. `new` makes no pool:
   slots, so a steady exchange allocates nothing. A slot smaller than `tls::RECORD_BYTES_MAX` cannot
   hold a record: the connection then allocates a region of its own for each receive. See
   [input regions from the pool of the host](tls.md#input-regions-from-the-pool-of-the-host).
-- When each slot of its thread is in use, a connection that waits for bytes waits until a slot
-  returns, and loses no byte. It holds no slot while it waits. The calls that wait take the
-  returned slots in their order.
+- When each slot of its thread is in use, a connection receives into a region of its own. The
+  budget pays for it until the last view of its bytes drops. When the budget cannot pay, the
+  connection waits until a slot returns, and loses no byte. The calls that wait take the returned
+  slots in their order.
 
-The views that your code keeps also keep their slots. A task that keeps the views of each slot of
-its thread and then waits for more bytes waits until its deadline. Copy the bytes with `read_into`
-or `collect`, drop the views sooner, or give the pools more slots.
-
-To size `slots`, count the slots that the connections of one thread hold at one time: a slot for
-each read whose bytes your code keeps, and a slot for each TLS connection that holds part of a
-record.
+So `slots` sets the speed, and the budget sets the limit: slow peers and kept bytes cannot stop the
+other connections. To size `slots`, count the slots that the connections of one thread hold at one
+time: a slot for each read whose bytes your code keeps, and a slot for each TLS connection that
+holds part of a record.
 
 ## The calls
 

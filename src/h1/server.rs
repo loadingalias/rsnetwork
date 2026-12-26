@@ -15,7 +15,7 @@ use super::{Framing, RequestParser, RetainedRequest};
 use crate::body::Outcome;
 use crate::drive::{Blocked, CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn, TurnLimits, Work, misuse};
 use crate::message::Version;
-use crate::value::{Field, Method, Status};
+use crate::value::{Field, MethodKind, Status};
 
 /// The default head timeout of a [`Server`]: 30 seconds. It is the default header read timeout of
 /// the hyper HTTP/1 server, and half of the 60-second `client_header_timeout` of nginx. A client
@@ -96,10 +96,6 @@ pub enum ServerEvent {
     /// the end of input, or malformed. After a truncated or malformed body, the next turn is
     /// terminal.
     End(Outcome),
-    /// The connection changed its protocol after a 101 or a 2xx response to CONNECT. The front of
-    /// the `Inbound` queue is exactly the bytes after the request, and they belong to the new
-    /// protocol, as each later byte does. The engine reads no more, and the next turn is terminal.
-    Handoff,
 }
 
 impl fmt::Debug for ServerEvent {
@@ -108,7 +104,6 @@ impl fmt::Debug for ServerEvent {
             Self::Request(head) => f.debug_tuple("Request").field(head).finish(),
             Self::Data(data) => f.debug_struct("Data").field("len", &data.initialized()).finish(),
             Self::End(outcome) => f.debug_tuple("End").field(outcome).finish(),
-            Self::Handoff => f.write_str("Handoff"),
         }
     }
 }
@@ -141,15 +136,11 @@ enum Write {
 #[derive(Clone, Copy, Debug, Default)]
 struct Request {
     version: Option<Version>,
-    head: bool,
-    connect: bool,
+    method: MethodKind,
     /// The request waits for `100 Continue` before it sends its body.
     expect: bool,
     /// The request asks to change the protocol.
     upgrade: bool,
-    /// The response changes the protocol: a 101, or a 2xx to CONNECT. After the request, the
-    /// bytes belong to the new protocol.
-    switch: bool,
 }
 
 impl Server {
@@ -327,10 +318,6 @@ impl Server {
                     return Ok(None);
                 }
                 ReadState::Head => return self.head(inbound),
-                ReadState::Done if self.write == Write::Done && self.request.switch => {
-                    self.end = Some(Ok(()));
-                    return Ok(Some(ServerEvent::Handoff));
-                }
                 ReadState::Done if self.write == Write::Done => {
                     self.next();
                     continue;
@@ -471,11 +458,9 @@ impl Server {
         let version = head.version();
         self.request = Request {
             version: Some(version),
-            head: head.method() == Method::HEAD,
-            connect: head.method() == Method::CONNECT,
+            method: MethodKind::of(head.method()),
             expect: head.expects_continue() && framing != Framing::Length(0),
             upgrade: head.upgrade(),
-            switch: false,
         };
         self.close = !head.persistent();
         self.read = ReadState::Body(BodyReader::new(framing, self.body, self.parser.limits));
@@ -586,6 +571,12 @@ impl Server {
     /// body that waits for 100, or more bytes than [`BodyLimits::drain_bytes`]. A response to a
     /// body that waits for 100 refuses that body: the next drive ends it
     /// [`Outcome::Cancelled`], and the engine reads none of its bytes.
+    ///
+    /// A 101 to a request that asks to change the protocol, and a 2xx to CONNECT, have no framing,
+    /// so `framing` changes nothing. From there, the connection carries the bytes of the new
+    /// protocol: `send` sends them, each [`Data`](ServerEvent::Data) event gives them, and
+    /// `finish` ends the connection. Refuses with [`Kind::Misuse`] before the end of the request
+    /// body.
     pub fn respond(
         &mut self,
         outbound: &mut Outbound,
@@ -609,27 +600,28 @@ impl Server {
     ) -> Result<(), Error> {
         self.writable()?;
         let code = status.code();
-        // A 101 needs a request that asked to change the protocol, and a body that does not wait
-        // for 100 (RFC 9110, section 7.8).
-        let upgrade = code == 101 && self.request.upgrade && !self.request.expect;
-        if self.write != Write::Waiting || (code < 200 && !upgrade) {
+        if self.write != Write::Waiting || (code < 200 && !(code == 101 && self.request.upgrade)) {
             return Err(misuse(
                 "a final response needs a waiting request and a status of 200 to 599, or 101 to an upgrade",
             ));
         }
-        if upgrade || (self.request.connect && (200..300).contains(&code)) {
-            // The head has no framing field (RFC 9110, section 9.3.6), as close framing writes
-            // it, and no body. The new protocol starts after the request.
-            push_head(
-                outbound,
-                head,
-                status,
-                (first, fields),
-                if upgrade { Framing::Length(0) } else { Framing::Close },
-                None,
-            )?;
-            self.request.switch = true;
-            self.writer.open(Framing::Length(0));
+        if self.request.method.switches(status) {
+            // The bytes of the new protocol start after the request (RFC 9110, section 7.8).
+            if matches!(&self.read, ReadState::Body(reader) if reader.left() != Some(0)) {
+                return Err(misuse(
+                    "read the request body to its end before the connection changes its protocol",
+                ));
+            }
+            // The head has no framing field (RFC 9110, section 9.3.6), as close framing writes it.
+            let framing = if code == 101 {
+                Framing::Length(0)
+            } else {
+                Framing::Close
+            };
+            push_head(outbound, head, status, (first, fields), framing, None)?;
+            self.read = ReadState::Body(BodyReader::new(Framing::Close, self.body, self.parser.limits));
+            self.close = true;
+            self.writer.open(Framing::Close);
             self.write = Write::Body;
             return Ok(());
         }
@@ -651,7 +643,7 @@ impl Server {
             (false, true) => Some(&b"keep-alive"[..]),
             _ => None,
         };
-        let no_body = self.request.head || code == 204 || code == 304;
+        let no_body = self.request.method == MethodKind::Head || code == 204 || code == 304;
         let written = match framing {
             _ if code == 204 || code == 304 => Framing::Length(0),
             framing => framing,
@@ -773,8 +765,6 @@ impl Server {
     fn after_write(&mut self) {
         self.write = Write::Done;
         match &mut self.read {
-            // The next drive gives the handoff, after the rest of the request.
-            _ if self.request.switch => {}
             ReadState::Done => self.next(),
             ReadState::Body(reader) if self.close => {
                 reader.drain(0);

@@ -1013,7 +1013,6 @@ pub(crate) fn serve(input: &[u8], transport: impl Carry, schedule: Schedule) -> 
             }
             Some(ServerEvent::Data(data)) => seen.data(&data),
             Some(ServerEvent::End(outcome)) => owed = seen.end(outcome),
-            Some(ServerEvent::Handoff) => panic!("no vector changes the protocol"),
             None => {}
         }
         send(&mut owed, || {
@@ -1071,9 +1070,7 @@ pub(crate) fn fetch(fetch: &Fetch, transport: impl Carry, schedule: Schedule) ->
             }
             Some(ClientEvent::Data(data)) => seen.data(&data),
             Some(ClientEvent::End(outcome)) => owed = seen.end(outcome) && requests.len() > 0,
-            Some(ClientEvent::Informational(_) | ClientEvent::Handoff) => {
-                panic!("no vector has an informational response or a protocol change")
-            }
+            Some(ClientEvent::Informational(_)) => panic!("no vector has an informational response"),
             None => {}
         }
         let (client, outbound) = connection.parts();

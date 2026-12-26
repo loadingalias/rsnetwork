@@ -73,6 +73,28 @@ pub type Exchange = rsnetwork::bind::quic::http3::Any<Socket<Core>, crate::udp::
 )))]
 pub type Exchange = StreamExchange;
 
+/// A WebSocket that the handler of a server accepted with `Exchange::websocket`, over HTTP/1.1,
+/// HTTP/2, or HTTP/3. This handler sends each message back:
+///
+/// ```
+/// use rsnetwork::drive::Error;
+/// use rsnetwork::websocket::Accept;
+/// use rsnetwork_tokio::server::Exchange;
+///
+/// async fn echo(exchange: Exchange) -> Result<(), Error> {
+///     // `None`: the request got its refusal.
+///     let Some(socket) = exchange.websocket(&Accept::DEFAULT).await? else {
+///         return Ok(());
+///     };
+///     while let Some(message) = socket.next().await? {
+///         socket.send(&message).await?;
+///     }
+///     Ok(())
+/// }
+/// ```
+#[cfg(feature = "websocket")]
+pub type WebSocket = rsnetwork::bind::websocket::Socket<Exchange>;
+
 /// The exchange of `exchange` for the handler of a server.
 fn any(exchange: StreamExchange) -> Exchange {
     cfg_select! {

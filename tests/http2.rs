@@ -83,6 +83,7 @@ const H2: h2::Limits = h2::Limits {
     settings: h2::Settings {
         max_concurrent_streams: 8,
         max_header_list_size: 4096,
+        enable_connect_protocol: false,
         ..h2::Settings::INITIAL
     },
     work: 64 * 1024,
@@ -1617,6 +1618,106 @@ fn a_request_that_breaks_rfc_9113_section_8_resets_only_its_stream() {
             (b"te".to_vec(), b"trailers".to_vec())
         ]
     );
+}
+
+/// A server that enabled extended CONNECT, the raw client of its connection, and the section of a
+/// request for `protocol` (RFC 8441, section 4).
+#[cfg(any(feature = "http", feature = "websocket"))]
+fn extended() -> (Http, Raw, impl Fn(&'static [u8]) -> Section) {
+    let settings = h2::Settings {
+        enable_connect_protocol: true,
+        ..H2.settings
+    };
+    let limits = Limits {
+        h2: h2::Limits { settings, ..H2 },
+        ..SERVER_LIMITS
+    };
+    let mut raw = Raw::new(Role::Client);
+    let mut server = Http::plain(limits, clock(), &budget()).unwrap();
+    give(&mut server, raw.output());
+    assert!(server.request(at(0)).unwrap().is_none());
+    assert!(raw.input(take(&mut server)).is_empty());
+    let connect = |protocol| {
+        vec![
+            (&b":method"[..], &b"CONNECT"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"server.test"),
+            (b":path", b"/chat?x=1"),
+            (b":protocol", protocol),
+            (b"sec-websocket-version", b"13"),
+        ]
+    };
+    (server, raw, connect)
+}
+
+#[cfg(feature = "websocket")]
+#[test]
+fn a_request_that_opens_no_socket_gets_its_refusal_and_the_connection_carries_a_socket() {
+    let (mut server, mut raw, connect) = extended();
+    for (lines, status) in [
+        (request(&[]), 400),
+        (connect(b"connect-udp"), 501),
+        (connect(b"websocket"), 200),
+    ] {
+        let sent = raw.open(&lines, false);
+        give(&mut server, raw.output());
+        let (stream, head) = server.request(at(0)).unwrap().unwrap();
+        let answer = rsnetwork::websocket::Accept::DEFAULT.answer(&head);
+        let fields = answer.fields();
+        assert!(server.respond(stream, &answer.response(&fields), at(0)).unwrap());
+        assert_eq!(answer.socket(at(0)).is_some(), status == 200);
+        assert_eq!(raw.input(take(&mut server)), [Seen::Status(sent, status)]);
+    }
+}
+
+/// The wrong implementation that this test catches: a client that sends `:protocol` to a server that
+/// does not take it.
+#[cfg(feature = "websocket")]
+#[test]
+fn a_client_asks_for_a_socket_only_after_the_settings_of_the_server_allow_it() {
+    use rsnetwork::websocket::{self, ChaCha20Rng, Opening};
+
+    let now = at(0);
+    let opening = Opening::new(websocket::Request {
+        authority: Authority::new(b"server.test").unwrap(),
+        target: Target::new(b"/chat").unwrap(),
+        fields: &[],
+        protocols: &[],
+        limits: websocket::Limits::DEFAULT,
+        entropy: ChaCha20Rng::from_seed([7; 32]),
+    });
+    let opening = opening.unwrap();
+    let mut pair = Pair::plain();
+    assert!(opening.send_http2(&mut pair.client, later(), now).unwrap().is_none());
+    pair.transport(now);
+    assert!(pair.server.request(now).unwrap().is_none());
+    pair.transport(now);
+    pair.transport(now);
+    let refused = opening.send_http2(&mut pair.client, later(), now).unwrap_err();
+    assert_eq!(refused.kind(), Kind::Unsupported);
+    // The connection carries the next request.
+    let sent = pair.send(&get(b"/"), later(), now);
+    let (stream, head) = pair.request(now);
+    assert_eq!(head.method(), Method::GET);
+    pair.answer(stream, b"", now);
+    assert_eq!(pair.response(sent, now).unwrap().status().code(), 200);
+}
+
+/// The wrong implementation that this test catches: a conversion that takes an extended CONNECT
+/// request for a tunnel, whose URI is only its authority.
+#[cfg(feature = "http")]
+#[test]
+fn an_extended_connect_request_keeps_its_uri_and_its_protocol_in_the_http_types() {
+    use rsnetwork::http::{Adapter, Protocol};
+
+    let (mut server, mut raw, connect) = extended();
+    raw.open(&connect(b"websocket"), false);
+    give(&mut server, raw.output());
+    let (_, head) = server.request(at(0)).unwrap().unwrap();
+    let request = Adapter::new(HEAD, &budget()).request(&head, ()).unwrap();
+    assert_eq!(request.method(), "CONNECT");
+    assert_eq!(request.uri(), "https://server.test/chat?x=1");
+    assert_eq!(request.extensions().get::<Protocol>().unwrap().as_bytes(), b"websocket");
 }
 
 #[test]

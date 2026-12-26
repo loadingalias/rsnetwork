@@ -24,7 +24,7 @@ use rstypes::capacity::{Budget, Permit};
 use crate::drive::{Error, Kind};
 use crate::h1::{self, RetainedRequest, RetainedResponse};
 use crate::h2::message::{Request as H2Request, Response as H2Response};
-use crate::value::{Authority, Field, Method, Scheme, Status, Target, TargetForm};
+use crate::value::{Authority, Field, Method, MethodKind, Scheme, Status, Target, TargetForm};
 
 /// The version of a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +170,16 @@ impl RequestHead {
         Self(RequestForm::H1(head))
     }
 
+    /// Moves an HTTP/1.1 head out of the received region that it views, when `budget` pays for its
+    /// copy: a head that stays for long, as the one of a WebSocket, must not keep that region.
+    pub(crate) fn detach(&mut self, budget: &Budget) {
+        if let RequestForm::H1(head) = &mut self.0
+            && let Some(copy) = copied(head.region.bytes(), budget)
+        {
+            head.region = copy;
+        }
+    }
+
     /// The head of an HTTP/2 or HTTP/3 request.
     pub(crate) fn multiplexed(head: H2Request, version: Version) -> Self {
         Self(RequestForm::Multiplexed(head, version))
@@ -184,7 +194,7 @@ impl RequestHead {
     }
 
     /// The request target, in its exact bytes: on HTTP/2 and HTTP/3, the `:path`, and the authority of a
-    /// CONNECT request, which has no `:path`.
+    /// CONNECT request that has no `:path`.
     pub fn target(&self) -> Target<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().target(),
@@ -211,6 +221,16 @@ impl RequestHead {
                 _ => None,
             },
             RequestForm::Multiplexed(head, _) => head.scheme(),
+        }
+    }
+
+    /// The protocol that an extended CONNECT request of HTTP/2 or HTTP/3 asks for on its stream
+    /// (RFC 8441, section 4), for example `websocket`, and `None` for each other request. An
+    /// HTTP/1.1 request asks for a protocol with its `upgrade` field.
+    pub fn protocol(&self) -> Option<&[u8]> {
+        match &self.0 {
+            RequestForm::H1(_) => None,
+            RequestForm::Multiplexed(head, _) => head.protocol(),
         }
     }
 
@@ -313,11 +333,12 @@ impl ResponseHead {
         Self(ResponseForm::Multiplexed(head, version))
     }
 
-    /// The response to a HEAD request on HTTP/2 or HTTP/3: its body has no byte, whatever its
-    /// `content-length`.
-    pub(crate) fn bodiless(self) -> Self {
+    /// The response to an HTTP/2 request with `method`, which can change the length of the body.
+    pub(crate) fn answering(self, method: MethodKind) -> Self {
         match self.0 {
-            ResponseForm::Multiplexed(head, version) => Self(ResponseForm::Multiplexed(head.bodiless(), version)),
+            ResponseForm::Multiplexed(head, version) => {
+                Self(ResponseForm::Multiplexed(head.answering(method), version))
+            }
             form @ ResponseForm::H1(_) => Self(form),
         }
     }
@@ -375,31 +396,30 @@ impl fmt::Debug for ResponseHead {
     }
 }
 
-/// The owner of the bytes of a lease: one charged region. The last view of the lease drops it,
-/// which frees the bytes and releases their charge.
-pub(crate) struct Owned {
+/// The owner of the bytes of a lease: one region with its charge, a permit or a credit. The last
+/// view of the lease drops it, which frees the bytes and releases their charge.
+struct Charged<C> {
     bytes: Vec<u8>,
-    _charge: Permit,
+    _charge: C,
 }
 
-impl AsRef<[u8]> for Owned {
+impl<C> AsRef<[u8]> for Charged<C> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
 
 /// The charge of a lease of `len` bytes: the bytes, and the one allocation of its owner.
-pub(crate) fn lease_size(len: usize) -> Option<usize> {
-    len.checked_add(Lease::owner_layout::<Owned>().size())
+pub(crate) const fn lease_size<C>(len: usize) -> u64 {
+    (len as u64).saturating_add(Lease::owner_layout::<Charged<C>>().size() as u64)
 }
 
 /// Charges `budget` for `len` bytes and the one allocation of the lease that they become.
 pub(crate) fn lease_charge(len: usize, budget: &Budget) -> Option<Permit> {
-    budget.reserve(lease_size(len)? as u64).ok()
+    budget.reserve(lease_size::<Permit>(len)).ok()
 }
 
 /// An empty buffer with space for `len` bytes, and the charge of its lease.
-#[cfg(any(feature = "tls", feature = "tower"))]
 pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
     let charge = lease_charge(len, budget)?;
     let mut bytes = Vec::new();
@@ -407,12 +427,19 @@ pub(crate) fn region(len: usize, budget: &Budget) -> Option<(Vec<u8>, Permit)> {
     Some((bytes, charge))
 }
 
+/// A copy of `data` in a region of its exact size, with its charge.
+pub(crate) fn copied(data: &[u8], budget: &Budget) -> Option<Lease> {
+    let (mut bytes, charge) = region(data.len(), budget)?;
+    bytes.extend_from_slice(data);
+    charged(bytes, charge)
+}
+
 /// A lease of `bytes`, which keeps `charge` until its last view drops. Gives `None` when the
 /// allocator refuses the one allocation of the lease, which `charge` pays for: the bytes and the
 /// charge then go.
-pub(crate) fn charged(bytes: Vec<u8>, charge: Permit) -> Option<Lease> {
+pub(crate) fn charged<C: Send + Sync + 'static>(bytes: Vec<u8>, charge: C) -> Option<Lease> {
     let capacity = bytes.capacity();
-    Lease::from_owner(Owned { bytes, _charge: charge }, capacity).ok()
+    Lease::from_owner(Charged { bytes, _charge: charge }, capacity).ok()
 }
 
 /// Clear a head that contains credentials before its slot returns to the pool.

@@ -64,7 +64,8 @@ impl Settings {
     };
 
     /// The settings of a server: 200 requests and the head of 16 KiB of
-    /// [`server::Limits::DEFAULT`], and no body limit. Provisional until a measurement qualifies it.
+    /// [`server::Limits::DEFAULT`], extended CONNECT, and no body limit. Provisional until a
+    /// measurement qualifies it.
     pub const SERVER: Self = Self {
         limits: h3::Limits {
             requests: 200,
@@ -73,6 +74,7 @@ impl Settings {
                 list_bytes: 16 << 10,
                 ..h3::Limits::DEFAULT.decoder
             },
+            enable_connect_protocol: true,
             ..h3::Limits::DEFAULT
         },
         body_bytes: u64::MAX,
@@ -81,20 +83,20 @@ impl Settings {
 
 /// The server or the client of the core of one connection.
 #[derive(Debug)]
-enum Core {
+pub(in crate::bind) enum Core {
     Server(server::Http3),
     Client(client::Http3),
 }
 
 impl Core {
-    fn server(&mut self) -> Result<&mut server::Http3, Error> {
+    pub(in crate::bind) fn server(&mut self) -> Result<&mut server::Http3, Error> {
         match self {
             Self::Server(server) => Ok(server),
             Self::Client(_) => Err(NOT_HTTP),
         }
     }
 
-    fn client(&mut self) -> Result<&mut client::Http3, Error> {
+    pub(in crate::bind) fn client(&mut self) -> Result<&mut client::Http3, Error> {
         match self {
             Self::Client(client) => Ok(client),
             Self::Server(_) => Err(NOT_HTTP),
@@ -261,7 +263,7 @@ impl<S: Socket> Connection<S> {
     }
 
     /// Calls `call` until it gives a value, as [`poll_http`](Self::poll_http) says.
-    async fn http<T>(
+    pub(in crate::bind) async fn http<T>(
         &self,
         stream: Option<Stream>,
         mut call: impl FnMut(&mut Core, &mut quic::Connection, Instant) -> Result<Option<T>, Error>,
@@ -466,8 +468,8 @@ impl<S: Socket> Server<S> {
 /// the handler finished its response. An exchange that drops ends its handler: a response that is
 /// not finished is cancelled, so the client sees it incomplete.
 pub struct Exchange<S: Socket> {
-    connection: Connection<S>,
-    stream: Stream,
+    pub(in crate::bind) connection: Connection<S>,
+    pub(in crate::bind) stream: Stream,
     head: RequestHead,
     /// The outcome of the request body, after the read that gave it.
     end: Option<Outcome>,
@@ -782,7 +784,7 @@ impl<S: Socket> Respond for Exchange<S> {
 /// awaits the progress that it needs. Clones share the connection, and each request can go to a
 /// task of its own.
 pub struct Client<S: Socket> {
-    connection: Connection<S>,
+    pub(in crate::bind) connection: Connection<S>,
 }
 
 impl<S: Socket> Clone for Client<S> {
@@ -835,7 +837,7 @@ impl<S: Socket> Client<S> {
         Ok(self.sent(self.connection.http(None, send).await?))
     }
 
-    fn sent(&self, stream: Stream) -> Sent<S> {
+    pub(in crate::bind) fn sent(&self, stream: Stream) -> Sent<S> {
         Sent {
             connection: self.connection.clone(),
             stream,
@@ -870,8 +872,8 @@ impl<S: Socket> Client<S> {
 /// [`client::Http3`] for its stream. It holds its connection. A request that drops before its end
 /// resets its stream, and the connection goes on.
 pub struct Sent<S: Socket> {
-    connection: Connection<S>,
-    stream: Stream,
+    pub(in crate::bind) connection: Connection<S>,
+    pub(in crate::bind) stream: Stream,
     /// The outcome of the response body, after the read that gave it.
     end: Option<Outcome>,
 }

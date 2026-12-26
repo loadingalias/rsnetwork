@@ -128,7 +128,7 @@ impl<B: Spawn<Connection = client::Http>> Http<B> {
 /// connection. A client that drops before its close resets the connection.
 #[derive(Debug)]
 pub struct Http1<B: Transport<Connection: Carry<client::Http1>>> {
-    transport: Box<B>,
+    pub(super) transport: Box<B>,
 }
 
 impl<B: Transport<Connection = client::Http1>> Http1<B> {

@@ -6,8 +6,9 @@ use core::num::NonZeroU64;
 use rstypes::buffer::Buffer as _;
 use rstypes::capacity::Budget;
 
-use super::{Head, Refusal, Section};
+use super::{Head, Refusal, Request, Section};
 use crate::hpack::{Decoder, Limits};
+use crate::value::MethodKind;
 
 const LIMITS: Limits = Limits {
     table_bytes: 4096,
@@ -45,6 +46,20 @@ fn checked<T>(lines: &[(&[u8], &[u8])], section: Section, end: impl FnOnce(&mut 
     end(&mut head)
 }
 
+/// Ends the head of a request to a server with no extended CONNECT.
+fn plain(head: &mut Head) -> Result<Request, Refusal> {
+    head.request(false)
+}
+
+/// The pseudo-header fields of an extended CONNECT request (RFC 8441, section 4).
+const EXTENDED: [(&[u8], &[u8]); 5] = [
+    (b":method", b"CONNECT"),
+    (b":scheme", b"https"),
+    (b":authority", b"server.test"),
+    (b":path", b"/chat"),
+    (b":protocol", b"websocket"),
+];
+
 /// The request pseudo-header fields of RFC 9113, section 8.3.1, and then `fields`.
 fn get(fields: &[(&'static [u8], &'static [u8])]) -> Vec<(&'static [u8], &'static [u8])> {
     let mut lines: Vec<(&[u8], &[u8])> = vec![
@@ -59,7 +74,7 @@ fn get(fields: &[(&'static [u8], &'static [u8])]) -> Vec<(&'static [u8], &'stati
 
 #[test]
 fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
-    let malformed: [(&str, Lines); 24] = [
+    let malformed: [(&str, Lines); 27] = [
         ("an uppercase name", get(&[(b"Accept", b"x")])),
         ("a name that is not a token", get(&[(b"a b", b"x")])),
         ("a value with whitespace at its start", get(&[(b"accept", b" x")])),
@@ -81,7 +96,13 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
                 (b":authority", b"a"),
             ],
         ),
-        ("an unknown pseudo-header", get(&[(b":protocol", b"websocket")])),
+        ("an unknown pseudo-header", get(&[(b":other", b"x")])),
+        ("a :protocol of GET", get(&[(b":protocol", b"websocket")])),
+        ("a :protocol with no :path", [&EXTENDED[..3], &EXTENDED[4..]].concat()),
+        (
+            "a :protocol that is not a token",
+            [&EXTENDED[..4], &[(b":protocol", b"web socket")]].concat(),
+        ),
         ("a :status", get(&[(b":status", b"200")])),
         ("two :path", get(&[(b":path", b"/")])),
         (
@@ -129,7 +150,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         ),
     ];
     for (case, lines) in malformed {
-        let checked = checked(&lines, Section::Request, Head::request);
+        let checked = checked(&lines, Section::Request, |head| head.request(true));
         assert!(matches!(checked, Err(Refusal::Malformed)), "{case}");
     }
 
@@ -140,7 +161,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
             (b"content-length", b"5"),
         ]),
         Section::Request,
-        Head::request,
+        plain,
     )
     .unwrap();
     assert_eq!(head.method().as_bytes(), b"GET");
@@ -165,7 +186,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         (b"host", b"h.test"),
     ];
     assert_eq!(
-        checked(&lines, Section::Request, Head::request)
+        checked(&lines, Section::Request, plain)
             .unwrap()
             .authority()
             .unwrap()
@@ -174,9 +195,16 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
     );
     // A CONNECT request has only its method and its authority, which is its target.
     let lines: Vec<(&[u8], &[u8])> = vec![(b":method", b"CONNECT"), (b":authority", b"a.test:443")];
-    let connect = checked(&lines, Section::Request, Head::request).unwrap();
+    let connect = checked(&lines, Section::Request, plain).unwrap();
     assert_eq!(connect.target().as_bytes(), b"a.test:443");
     assert!(connect.scheme().is_none());
+    assert!(connect.protocol().is_none());
+    // An extended CONNECT request has each of them, and only a server that enabled it takes one.
+    let extended = checked(&EXTENDED, Section::Request, |head| head.request(true)).unwrap();
+    assert_eq!(extended.protocol(), Some(&b"websocket"[..]));
+    assert_eq!(extended.target().as_bytes(), b"/chat");
+    let refused = checked(&EXTENDED, Section::Request, plain);
+    assert!(matches!(refused, Err(Refusal::Malformed)));
     // An asterisk is the target of OPTIONS for the server as a whole.
     let lines: Vec<(&[u8], &[u8])> = vec![
         (b":method", b"OPTIONS"),
@@ -184,7 +212,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         (b":authority", b"a"),
         (b":path", b"*"),
     ];
-    checked(&lines, Section::Request, Head::request).unwrap();
+    checked(&lines, Section::Request, plain).unwrap();
 }
 
 #[test]
@@ -208,7 +236,14 @@ fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
         panic!("a final response")
     };
     assert_eq!((head.status().code(), head.length()), (200, Some(7)));
-    assert_eq!(head.bodiless().length(), Some(0));
+    // The method of the request can change the length (RFC 9110, sections 9.3.2 and 9.3.6).
+    for (method, length) in [
+        (MethodKind::Other, Some(7)),
+        (MethodKind::Head, Some(0)),
+        (MethodKind::Connect, None),
+    ] {
+        assert_eq!(head.clone().answering(method).length(), length, "{method:?}");
+    }
     // A 204 response has no body, whatever its fields say.
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"204")];
     let Ok(head) = checked(&lines, Section::Response, Head::response) else {

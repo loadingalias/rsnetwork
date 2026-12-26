@@ -62,6 +62,7 @@ const H2: h2::Limits = h2::Limits {
     settings: h2::Settings {
         max_concurrent_streams: 100,
         max_header_list_size: 16 * 1024,
+        enable_connect_protocol: false,
         ..h2::Settings::INITIAL
     },
     ..server::Limits::DEFAULT.h2
