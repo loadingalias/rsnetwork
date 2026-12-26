@@ -26,7 +26,10 @@ use crate::drive::{Ecn, Error, Kind, TurnLimits, Work};
 pub(super) const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused QUIC recovery state");
 const PATHS_SPENT: Error = Error::new(Kind::Overload, "the QUIC connection used each of its path tags");
 const GRANULARITY: Duration = Duration::from_millis(1);
-const INITIAL_RTT: Duration = Duration::from_millis(333);
+/// The round-trip time before the first sample. It gives a first probe timeout of 300 ms, as in
+/// Chrome and Firefox. The 333 ms that RFC 9002 recommends (section 6.2.2) give 1 s: after some
+/// losses in a row, a server forgets the handshake in the silence between two probes.
+const INITIAL_RTT: Duration = Duration::from_millis(100);
 const PACKET_THRESHOLD: u64 = 3;
 /// The marked datagrams that test the ECN of a path (RFC 9000, section 13.4.2.1).
 const TRIAL_DATAGRAMS: u8 = 10;
@@ -47,7 +50,8 @@ pub struct RecoveryStats {
     pub smoothed_rtt: Option<Duration>,
     /// The packets declared lost across all packet number spaces.
     pub packets_lost: u64,
-    /// The probe packets sent after a probe timeout.
+    /// The probe packets sent. Each probe timeout, and each early resend of handshake data, sends at
+    /// most two datagrams of them.
     pub probes_sent: u64,
     /// The state of ECN validation on this path.
     pub ecn: EcnState,

@@ -137,7 +137,7 @@ impl Connection {
     /// Builds one datagram of the packets that wait into `out`, and charges it to the active path.
     fn next(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<usize>, Failure> {
         let room = self.room().min(out.len());
-        let pad = self.spaces[0].keys.is_some() && (self.spaces[0].probe || self.has_data(Level::Initial));
+        let pad = self.spaces[0].keys.is_some() && (self.spaces[0].probe > 0 || self.has_data(Level::Initial));
         if self.paths.active.amplification_credit.is_some() && (room == 0 || (pad && room < DATAGRAM_MIN)) {
             self.amplification_blocked();
             return Ok(None);
@@ -158,7 +158,7 @@ impl Connection {
     /// drops larger datagrams still carries the probe.
     fn room(&self) -> usize {
         let path = &self.paths.active;
-        let size = if self.spaces.iter().any(|space| space.probe) {
+        let size = if self.spaces.iter().any(|space| space.probe > 0) {
             DATAGRAM_MIN
         } else {
             path.mtu.size()
@@ -219,7 +219,7 @@ impl Connection {
 
     fn wants(&self, level: Level, admitted: bool) -> bool {
         let space = &self.spaces[level as usize];
-        self.sealing(level).is_some() && (space.ranges.due || space.probe || (self.has_data(level) && admitted))
+        self.sealing(level).is_some() && (space.ranges.due || space.probe > 0 || (self.has_data(level) && admitted))
     }
 
     /// Builds a datagram of the packets that wait, at most one for each level.
@@ -240,7 +240,8 @@ impl Connection {
             return Ok(None);
         };
         let initial = wanted[0]
-            && (matches!(self.end, End::Client { .. }) || self.has_data(Level::Initial) || self.spaces[0].probe);
+            && (matches!(self.end, End::Client { .. }) || self.has_data(Level::Initial) || self.spaces[0].probe > 0);
+        let probes = self.paths.active.probes;
         let mut at = 0;
         let mut handshake_sent = false;
         for level in Level::ALL {
@@ -261,6 +262,9 @@ impl Connection {
         // section 4.9.1).
         if handshake_sent && matches!(self.end, End::Client { .. }) && !self.spaces[0].discarded {
             self.discard(Level::Initial);
+        }
+        if self.paths.active.probes > probes {
+            self.probed()?;
         }
         Ok(Some(at))
     }
@@ -649,7 +653,7 @@ impl Connection {
     ) -> Result<Option<usize>, Failure> {
         let (number, number_len) = self.number(level)?;
         let space = &self.spaces[level as usize];
-        let admitted = space.probe || (admitted && self.paths.active.room() >= out.len() as u64);
+        let admitted = space.probe > 0 || (admitted && self.paths.active.room() >= out.len() as u64);
         if close.is_none() {
             self.key_limit(level, now)?;
         }
@@ -745,7 +749,7 @@ impl Connection {
                     self.channels.write(&mut output);
                     self.streams.write(&mut output);
                 }
-                if space.probe && output.room() == after_ack {
+                if space.probe > 0 && output.room() == after_ack {
                     let _fits = output.builder.frame(&Frame::Ping);
                 }
             }
@@ -795,7 +799,7 @@ impl Connection {
                 },
             )?;
             if eliciting {
-                if core::mem::take(&mut space.probe) {
+                if space.probe > 0 {
                     self.paths.active.probes = self.paths.active.probes.saturating_add(1);
                 }
                 if core::mem::take(&mut self.received) {

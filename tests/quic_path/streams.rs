@@ -715,14 +715,14 @@ fn a_probe_backs_off_without_declaring_loss_and_an_ack_releases_the_retained_reg
     let deadline = |connection: &mut Connection, time| connection.drive(time).1.deadline.map(|d| d.instant());
     assert_eq!(deadline(&mut pair.client, ms(26)), Some(ms(27)));
     pair.client.drive(ms(27));
-    // The probe sends the frames of the oldest packet again, and the window admits those of the
-    // packet after it (RFC 9002, section 6.2.4). No packet is lost at a probe timeout.
+    // Two probes send the frames of the two oldest packets again (RFC 9002, section 6.2.4). No
+    // packet is lost at a probe timeout.
     let first_probe = sent_at(&mut pair.client, ms(27));
     assert_eq!(first_probe.len(), 2);
     let path = pair.client.recovery();
     assert_eq!(
         (path.packets_lost, path.probes_sent, path.congestion_window),
-        (0, 1, 12_000)
+        (0, 2, 12_000)
     );
     let probed = first_probe.iter().map(|d| d.len() as u64).sum::<u64>();
     assert_eq!(path.bytes_in_flight, in_flight + probed);
@@ -751,19 +751,19 @@ fn a_probe_backs_off_without_declaring_loss_and_an_ack_releases_the_retained_reg
 }
 
 #[test]
-fn a_full_congestion_window_admits_one_probe_and_counts_its_bytes() {
+fn a_full_congestion_window_admits_two_probes_and_counts_their_bytes() {
     let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);
     let stream = pair.open(Direction::Unidirectional);
     pair.client.send(stream, region(0, 24_000), true).unwrap();
     assert_eq!(sent_at(&mut pair.client, ms(1)).len(), 10);
     let time = pair.client.drive(ms(1)).1.deadline.unwrap().instant();
     pair.client.drive(time);
-    let probe = sent_at(&mut pair.client, time);
-    assert_eq!(probe.iter().map(Vec::len).collect::<Vec<_>>(), [1200]);
+    let probes = sent_at(&mut pair.client, time);
+    assert_eq!(probes.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 1200]);
     let path = pair.client.recovery();
     assert_eq!(
         (path.bytes_in_flight, path.congestion_window, path.packets_lost),
-        (13_200, 12_000, 0)
+        (14_400, 12_000, 0)
     );
 }
 
@@ -1464,8 +1464,8 @@ fn an_unreliable_datagram_that_waits_drops_with_its_count_when_the_path_returns_
         pair.client.send_unreliable(region(0, 1300)).unwrap();
     }
     let stream = pair.open(Direction::Bidirectional);
-    pair.client.send(stream, region(0, 5000), true).unwrap();
-    let done = pair.run_until(now(), |pair| pair.at_server.complete(stream, 5000));
+    pair.client.send(stream, region(0, 10_000), true).unwrap();
+    let done = pair.run_until(now(), |pair| pair.at_server.complete(stream, 10_000));
     // The datagrams that waited do not fit a path of 1,200 bytes. They dropped, so the stream
     // went on, and a new one of this size refuses.
     assert!(pair.client.unreliable_room().is_some_and(|room| room < 1200));
@@ -1634,7 +1634,7 @@ fn a_path_that_starts_to_drop_large_datagrams_returns_to_1200_bytes_in_three_pro
         }
     }
     assert!(pair.at_server.complete(stream, 60_000));
-    assert_eq!(pair.client.recovery().probes_sent - probes, 3);
+    assert_eq!(pair.client.recovery().probes_sent - probes, 3 * 2);
     assert_eq!(pair.largest, 1200);
 }
 

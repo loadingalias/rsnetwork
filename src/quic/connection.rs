@@ -231,8 +231,8 @@ const DATAGRAM_MAX: usize = 65_527;
 /// The bytes of the destination connection ID of the first Initial packet of a client: at least
 /// 8 (RFC 9000, section 7.2).
 const ORIGINAL_CID_BYTES: usize = 8;
-/// The probe timeout before the first round-trip sample: the initial RTT of 333 ms and four times
-/// its half as variation (RFC 9002, sections 6.2.2 and 6.2.4).
+/// The probe timeout of a path with no round-trip sample in the validation of a path (RFC 9000,
+/// section 8.2.4): 333 ms, and four times its half as variation (RFC 9002, section 6.2.2).
 const PTO_INITIAL: Duration = Duration::from_millis(999);
 /// The code of the CRYPTO_ERROR range: the TLS alert follows it (RFC 9001, section 4.8).
 const CRYPTO_ERROR: u64 = 0x100;
@@ -299,15 +299,6 @@ enum Alarm {
     SideProbe(super::SideFlow),
 }
 
-/// The one resend of the Initial data of a connection before its probe timeout (RFC 9002, section
-/// 6.2.3): a sign that the peer did not get that data makes it due, and the next turn sends it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hurry {
-    Unused,
-    Due,
-    Spent,
-}
-
 /// The packets that arrive ahead of their keys and wait for them (RFC 9001, sections 4.1.4 and
 /// 5.7): the client data after its Finished message, the Handshake data before the ServerHello,
 /// and the early data before the rest of the ClientHello. The peer sends a packet past the limit
@@ -320,6 +311,7 @@ struct Ahead {
     kind: PacketKind,
     path: Path,
     ecn: Ecn,
+    received_at: Instant,
     _storage: Permit,
 }
 
@@ -339,7 +331,10 @@ struct Space {
     history: History,
     /// Lost stream and CRYPTO ranges that still need a packet.
     retry: VecDeque<DataRange>,
-    probe: bool,
+    /// The next datagrams that are probes with a packet of this space.
+    probe: u8,
+    /// The space sent its data again before its probe timeout.
+    hurried: bool,
     /// The keys are gone: each later packet of the space drops.
     discarded: bool,
     /// The charge of the keys of the level, which the connection takes before rustls starts, and
@@ -359,7 +354,8 @@ impl Space {
             ranges: Received::new(window, budget),
             history: History::new(),
             retry: VecDeque::new(),
-            probe: false,
+            probe: 0,
+            hurried: false,
             discarded: false,
             credit: budget.credit(0),
         }
@@ -891,8 +887,6 @@ pub struct Connection {
     handshake_done: bool,
     /// A PING frame waits for the next 1-RTT packet.
     ping: bool,
-    /// The one resend of the Initial data before its probe timeout (RFC 9002, section 6.2.3).
-    hurry: Hurry,
     /// The packets that wait for their keys, in the order of their arrival.
     ahead: Vec<Ahead>,
     /// The interval of the keep-alive, and the time of its last PING.
@@ -1379,7 +1373,6 @@ impl Connection {
             handshake_deadline: Some(after(now, limits.handshake_timeout)?),
             received: false,
             non_probing: None,
-            hurry: Hurry::Unused,
             ahead: Vec::new(),
             confirmed: false,
             handshake_done: false,
@@ -2138,7 +2131,7 @@ impl Connection {
             ));
         }
         self.check_clock(now)?;
-        let control = self.spaces.iter().any(|space| space.probe || space.ranges.due)
+        let control = self.spaces.iter().any(|space| space.probe > 0 || space.ranges.due)
             || (self.paths.active.room() >= self.datagram_bytes() as u64
                 && (self.ping
                     || self.handshake_done

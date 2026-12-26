@@ -973,14 +973,19 @@ fn a_probe_timeout_of_a_client_sends_its_client_hello_again() {
         (Limits::DEFAULT, Limits::DEFAULT),
     );
     // The first flight has the ClientHello in two datagrams, and the path loses both.
-    assert_eq!(Pair::send(&mut pair.client, at(0)).len(), 2);
-    // At its probe timeout, the client sends the frames of its two oldest packets with no
-    // acknowledgement again (RFC 9002, section 6.2.4). No datagram of the server arrived.
-    let now = pair.client.drive(at(0)).1.deadline.expect("a probe timeout").instant();
-    let _timers = pair.client.drive(now);
-    let probes = Pair::send(&mut pair.client, now);
-    assert_eq!(probes.len(), 2, "the ClientHello has two datagrams");
-    for datagram in probes {
+    let (mut now, mut flight) = (at(0), Pair::send(&mut pair.client, at(0)));
+    assert_eq!(flight.len(), 2);
+    // Each probe timeout sends both again, also when they pass the window of ten datagrams (RFC
+    // 9002, sections 6.2.4 and 7.5). The first timeout is at 300 ms, and each one doubles.
+    for timeout in [300, 900, 2100, 4500, 9300].map(at) {
+        let deadline = pair.client.drive(now).1.deadline.map(|deadline| deadline.instant());
+        assert_eq!(deadline, Some(timeout));
+        now = timeout;
+        let _timers = pair.client.drive(now);
+        flight = Pair::send(&mut pair.client, now);
+        assert_eq!(flight.len(), 2, "the ClientHello has two datagrams");
+    }
+    for datagram in flight {
         pair.deliver(datagram, now);
     }
     // The server has the whole ClientHello: it sends its ServerHello and its flight. An
@@ -1061,6 +1066,100 @@ fn a_client_sends_its_client_hello_again_at_once_when_a_handshake_packet_comes_f
         2,
         "the ClientHello has two datagrams"
     );
+}
+
+#[test]
+fn a_client_sends_its_last_flight_again_at_once_one_time_when_the_server_repeats_its_flight() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(0));
+    }
+    for datagram in Pair::send(pair.server(), at(0)) {
+        Pair::give(&mut pair.client, datagram, at(250));
+    }
+    // The path loses the last flight of the client. The probe timeout of the client is after both
+    // timeouts of the server, because the client measured a round trip of 250 ms.
+    assert!(!Pair::send(&mut pair.client, at(250)).is_empty());
+    let [first, second] = [at(300), at(900)].map(|now| {
+        let _timers = pair.server().drive(now);
+        for datagram in Pair::send(pair.server(), now) {
+            Pair::give(&mut pair.client, datagram, now);
+        }
+        Pair::send(&mut pair.client, now)
+    });
+    // The first repeat shows that the server did not get the flight, so the client sends it again
+    // (RFC 9002, section 6.2.3). The second one gets only acknowledgements, so two ends that
+    // repeat their data cannot answer each other with no end.
+    assert!(
+        second.iter().all(|datagram| datagram.len() < 60),
+        "the client sent its flight two times"
+    );
+    for datagram in first {
+        pair.deliver(datagram, at(900));
+    }
+    assert!(pair.server().is_confirmed());
+}
+
+#[test]
+fn the_second_probe_of_the_last_client_flight_completes_the_handshake_alone() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(0));
+    }
+    for datagram in Pair::send(pair.server(), at(0)) {
+        Pair::give(&mut pair.client, datagram, at(10));
+    }
+    // The path loses the last flight of the client, and then its first probe.
+    assert!(!Pair::send(&mut pair.client, at(10)).is_empty());
+    let now = pair.client.drive(at(10)).1.deadline.expect("a probe timeout").instant();
+    let _timers = pair.client.drive(now);
+    let second = Pair::send(&mut pair.client, now)
+        .into_iter()
+        .nth(1)
+        .expect("two probes");
+    pair.deliver(second, now);
+    assert!(pair.server().is_confirmed());
+}
+
+#[test]
+fn the_wait_of_a_packet_for_its_keys_does_not_change_the_round_trip_time() {
+    let mut pair = Pair::new(
+        &client_config(CA, Resumption::Off),
+        server_config(SERVER, &[], Resumption::Off),
+        (Limits::DEFAULT, Limits::DEFAULT),
+    );
+    // Each direction takes 5 ms.
+    for datagram in Pair::send(&mut pair.client, at(0)) {
+        pair.deliver(datagram, at(5));
+    }
+    for datagram in Pair::send(pair.server(), at(5)) {
+        Pair::give(&mut pair.client, datagram, at(10));
+    }
+    let flight = Pair::send(&mut pair.client, at(10));
+    pair.client.ping();
+    // The PING arrives in time. The Finished message, which gives the server its keys, comes 100
+    // ms late.
+    for datagram in Pair::send(&mut pair.client, at(10)) {
+        pair.deliver(datagram, at(15));
+    }
+    for datagram in flight {
+        pair.deliver(datagram, at(115));
+    }
+    for datagram in Pair::send(pair.server(), at(115)) {
+        Pair::give(&mut pair.client, datagram, at(120));
+    }
+    // The acknowledgement of the PING tells the wait of 100 ms (RFC 9000, section 13.2.5).
+    let recovery = pair.client.recovery();
+    assert_eq!(recovery.latest_rtt, Some(Duration::from_millis(110)));
+    assert_eq!(recovery.smoothed_rtt, Some(Duration::from_millis(10)));
 }
 
 #[test]

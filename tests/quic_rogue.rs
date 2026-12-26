@@ -1631,11 +1631,15 @@ fn each_challenge_has_new_data_and_the_answer_to_an_earlier_one_validates_the_pa
         at = server.drive(at).1.deadline.expect("a probe timeout").instant();
         server.drive(at);
     }
-    let [first, second] = rogue.challenges[..] else {
-        panic!("two challenges, not {}", rogue.challenges.len())
+    // The timeout has two probes, each with a challenge.
+    let [first, second, third] = rogue.challenges[..] else {
+        panic!("three challenges, not {}", rogue.challenges.len())
     };
-    assert_ne!(first, second, "each PATH_CHALLENGE frame has its own data");
-    // The path is slow: the answer to the first challenge comes after the second one went out.
+    assert!(
+        first != second && second != third && first != third,
+        "each PATH_CHALLENGE frame has its own data"
+    );
+    // The path is slow: the answer to the first challenge comes after the others went out.
     let answer = rogue.data(&[Frame::PathResponse { data: first }]);
     let len = server.local_cid().as_bytes().len();
     let mut datagrams = Datagrams::new(Backing::from(answer), None, len);

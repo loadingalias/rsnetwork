@@ -158,6 +158,7 @@ binding adds these charges:
 | Part | Charge | When |
 | --- | --- | --- |
 | Slots of a server endpoint | 40 bytes for each of `EndpointLimits::connections_max`, to the budget of the listener | `Endpoint::server` |
+| Server connection | Its value, about 10 KB, to the budget of the listener. When it is idle, its engine state is about 18 KB more, in its own budget | When the listener takes the connection, until its end |
 | Output region of the driver | 64 KiB, to the budget of the `Pools` of the endpoint | `Endpoint::server` and `Endpoint::client` |
 | Client connection | Its engine and its slot, to its budget | `Endpoint::connect` |
 | State of a connection on an endpoint | Its streams and the calls that wait, to the budget of the connection | When the endpoint takes the connection |
