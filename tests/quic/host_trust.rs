@@ -46,7 +46,8 @@ fn a_quic_handshake_waits_for_the_verdict_of_the_host_and_names_its_service() {
 fn a_quic_handshake_with_no_verdict_ends_at_the_deadline_of_its_retrieval() {
     let (trust, _evaluations) = held();
     let mut pair = waiting(&trust.with_retrieval(Duration::from_secs(5)));
-    // The probe timer comes before the deadline, and the wait goes on.
+    // The probe timeout comes before the deadline, and the wait goes on.
+    let _probe_timeout = pair.client.drive(at(4_999));
     let (_, turn) = pair.client.drive(at(4_999));
     assert_eq!(
         (turn.progress, turn.deadline.map(|deadline| deadline.instant())),

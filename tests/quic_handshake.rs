@@ -587,6 +587,7 @@ fn an_idle_connection_reaches_its_idle_deadline_with_no_peer_traffic() {
     let route = path(CLIENT_PORT, SERVER_PORT);
     let mut client = Connection::client(&config, "server.test", route, limits, &budget(), at(0)).unwrap();
     assert!(!Pair::send(&mut client, at(0)).is_empty());
+    let _probe_timeout = client.drive(at(4_999));
     let (_, turn) = client.drive(at(4_999));
     assert_eq!(turn.progress, Progress::Blocked(rsnetwork::drive::Blocked::Input));
     assert_eq!(turn.deadline.map(|deadline| deadline.instant()), Some(at(5_000)));
@@ -622,6 +623,7 @@ fn a_handshake_that_does_not_confirm_by_its_deadline_ends() {
     let route = path(CLIENT_PORT, SERVER_PORT);
     let mut client = Connection::client(&config, "server.test", route, limits, &budget(), at(0)).unwrap();
     Pair::send(&mut client, at(0));
+    let _probe_timeout = client.drive(at(1_999));
     assert_eq!(
         client.drive(at(1_999)).1.deadline.map(|deadline| deadline.instant()),
         Some(at(2_000))
@@ -981,7 +983,10 @@ fn a_probe_timeout_of_a_client_sends_its_client_hello_again() {
         let deadline = pair.client.drive(now).1.deadline.map(|deadline| deadline.instant());
         assert_eq!(deadline, Some(timeout));
         now = timeout;
-        let _timers = pair.client.drive(now);
+        // The probes wait for the next `transmit`, so a host that drives only after its last one
+        // must not wait for a later timer.
+        let deadline = pair.client.drive(now).1.deadline.map(|deadline| deadline.instant());
+        assert_eq!(deadline, Some(now));
         flight = Pair::send(&mut pair.client, now);
         assert_eq!(flight.len(), 2, "the ClientHello has two datagrams");
     }

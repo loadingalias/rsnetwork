@@ -903,6 +903,9 @@ pub struct Connection {
     pending: Option<Pending>,
     /// Work waits for the next call: a limit of a turn stopped it, or the call gave an event.
     more: bool,
+    /// A drive ended a timer, read a frame, or ran rustls after the last transmit, so the next
+    /// deadline is now: its output waits.
+    worked: bool,
     /// The time of the last run of the timers in a receive.
     timed: Option<Instant>,
     /// The CRYPTO data on which the last rustls call made no progress: its level, its bytes in
@@ -1391,6 +1394,7 @@ impl Connection {
             wait: None,
             pending: None,
             more: false,
+            worked: false,
             timed: None,
             stall: None,
             message: 0,

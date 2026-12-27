@@ -60,6 +60,7 @@ impl Connection {
         if self.outcome.is_some() {
             return Ok(None);
         }
+        self.worked = false;
         let send = SendAt {
             now,
             mark,

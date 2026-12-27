@@ -1465,8 +1465,9 @@ impl<S: Socket> Driver<S> {
                 ready!(S::proceed(cx));
                 continue;
             }
+            // The timer of a runtime can take 1 ms for a deadline that is now.
             if let Some(at) = deadline
-                && S::expired(cx, Deadline::at(at), timer.as_mut())?
+                && (at.as_nanos() <= now.as_nanos() || S::expired(cx, Deadline::at(at), timer.as_mut())?)
             {
                 continue;
             }

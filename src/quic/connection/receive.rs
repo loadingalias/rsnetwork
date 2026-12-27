@@ -117,6 +117,9 @@ impl Connection {
     /// the next event. Call it at the deadline of the last turn, when the poll of
     /// [`capacity_wait`](Self::capacity_wait) is ready, after the last [`transmit`](Self::transmit),
     /// and again while it gives an event or [`Progress::Pending`].
+    ///
+    /// The deadline is `now` when the call ended a timer, or went on with the handshake or a packet.
+    /// Its output waits, so call [`transmit`](Self::transmit) again at once.
     pub fn drive(&mut self, now: Instant) -> (Option<Event>, Turn) {
         let mut work = Work::default();
         self.more = false;
@@ -131,16 +134,19 @@ impl Connection {
         // A scan that a limit of the turn stopped goes on in the next turn, and so does a packet
         // whose keys came.
         self.more |= work.reached(&self.limits.turn) || (event.is_none() && self.reopen(&mut work, now));
+        self.worked |= work.frames > 0;
         let mut turn = self.turn();
-        // The host drives again at once after `Pending`, and that turn gives the deadline.
-        if turn.progress != Progress::Pending {
-            match self.deadline() {
+        match turn.progress {
+            // The host drives again at once after `Pending`, and that turn gives the deadline.
+            Progress::Pending | Progress::Terminal(_) => {}
+            Progress::Blocked(_) if core::mem::take(&mut self.worked) => turn.deadline = Some(Deadline::at(now)),
+            Progress::Blocked(_) => match self.deadline() {
                 Ok(at) => turn.deadline = at.map(Deadline::at),
                 Err(error) => {
                     self.outcome = Some(Err(error));
                     turn = self.turn();
                 }
-            }
+            },
         }
         (event, turn)
     }
@@ -203,10 +209,9 @@ impl Connection {
 
     /// The earliest timer of the connection.
     fn deadline(&self) -> Result<Option<Instant>, Error> {
-        if self.outcome.is_some() {
-            return Ok(None);
-        }
         if let Some(ending) = &self.ending {
+            // An end with no period ends when its frame is out, and at the handshake deadline at
+            // the latest.
             return Ok(ending.until.or(self.handshake_deadline));
         }
         let previous = self
@@ -318,12 +323,13 @@ impl Connection {
             return Ok(());
         }
         self.check_clock(now)?;
+        if !reached(self.deadline()?, now)? {
+            return Ok(());
+        }
+        // A timer that ended counts as a frame, because both can make output.
+        work.add(0, 1);
         if let Some(ending) = self.ending {
-            // An end with no period ends when its frame is out, and at the handshake deadline at
-            // the latest.
-            if reached(ending.until.or(self.handshake_deadline), now)? {
-                self.outcome = Some(ending.outcome);
-            }
+            self.outcome = Some(ending.outcome);
             return Ok(());
         }
         if reached(self.paths.active.pacing_wait, now)? {

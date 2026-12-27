@@ -750,7 +750,7 @@ impl TurnLimits {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Work {
     bytes: u64,
-    frames: usize,
+    pub(crate) frames: usize,
     visits: usize,
 }
 

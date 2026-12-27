@@ -708,3 +708,31 @@ fn a_connection_that_ends_while_its_handshake_waits_for_capacity_holds_back_no_o
     servers[1].drive(now());
     assert!(servers[1].capacity_wait().is_none());
 }
+
+/// The units come back between the last `transmit` of the host and the `drive` that gives it its
+/// deadline, as from another thread. That call runs the handshake, so the host has no wait: it sends
+/// the flight at once, and only then waits for a timer.
+#[test]
+fn a_handshake_that_goes_on_after_the_last_transmit_gives_the_host_no_wait() {
+    let (client_config, server_config) = configs(&Profile::new("late units"));
+    let (roomy, memory) = [1 << 24; 2]
+        .map(|units| Budget::new(NonZeroU64::new(units).unwrap()))
+        .into();
+    let route = path(4301, 443);
+    let mut client = Connection::client(&client_config, "server.test", route, Limits::DEFAULT, &roomy, now()).unwrap();
+    let hello = send(CLIENT_END, &mut client);
+    let header = Header::parse(V1, &hello[0], 0).unwrap();
+    let route = path(443, 4301);
+    let mut server = Connection::server(&server_config, &header, route, Limits::DEFAULT, &memory, now()).unwrap();
+    let held = memory.reserve(memory.available() - 32 * 1024).unwrap();
+    for datagram in hello {
+        give(SERVER_END, &mut server, datagram);
+    }
+    let deadline = |server: &mut Connection| server.drive(now()).1.deadline.unwrap().instant();
+    assert_ne!(deadline(&mut server), now(), "the handshake waits for capacity");
+    send(SERVER_END, &mut server);
+    drop(held);
+    assert_eq!(deadline(&mut server), now());
+    assert!(!send(SERVER_END, &mut server).is_empty());
+    assert_ne!(deadline(&mut server), now());
+}

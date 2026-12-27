@@ -170,8 +170,17 @@ Some network drivers break an offload. rsnetwork finds two such faults while it 
 
 `host::udp::Udp` has the same calls with no `.await`: `udp.send(&socket, &mut batch)` and
 `udp.recv(&socket, &mut region)`. They give `WouldBlock` when the socket cannot write or has no
-datagram. Wait in your poller, and call again. For a send, call again with the same batch. See
-[drive a connection from your own event loop](caller-driven.md).
+datagram. Wait in your poller, and call again. For a send, call again with the same batch.
+
+Each turn of your loop has this order:
+
+1. Give each receive to `connection.receive`.
+2. Send until `transmit` gives `None`.
+3. Call `connection.drive(now)` until it gives no event and no `Progress::Pending`. After a call of
+   your application that writes, go back to step 2.
+4. Wait for a datagram, for the deadline of the last `drive`, and for what its
+   [`Progress`](drive.md#the-result-of-a-drive) names. When that deadline is `now`, output waits: go
+   back to step 2 with no wait.
 
 ## Check the path
 
