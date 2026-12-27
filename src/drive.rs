@@ -333,6 +333,8 @@ pub struct Outbound {
     admitted: usize,
     /// The bytes in those regions that still await kernel acceptance.
     admitted_bytes: u64,
+    /// An ordered driver takes the regions, and sends each one on its own.
+    ordered: bool,
     /// The bytes that the queue took, since it was made.
     pushed: u64,
     /// The bytes that the transport accepted, since the queue was made.
@@ -385,6 +387,7 @@ impl Outbound {
             offered: 0,
             admitted: 0,
             admitted_bytes: 0,
+            ordered: false,
             pushed: 0,
             accepted: Accepted::default(),
         })
@@ -444,6 +447,12 @@ impl Outbound {
         Ok(())
     }
 
+    /// Whether an ordered driver took a region of the queue: it sends each region on its own.
+    #[cfg(feature = "tls")]
+    pub(crate) fn is_ordered(&self) -> bool {
+        self.ordered
+    }
+
     /// The bytes that the queue took, since it was made.
     pub(crate) fn pushed(&self) -> u64 {
         self.pushed
@@ -454,17 +463,12 @@ impl Outbound {
         self.accepted
     }
 
-    /// Takes the next region for a caller that uses each of its bytes at once, as a TLS seal does:
-    /// the queue counts them as accepted. Also tells whether the region holds body bytes. Gives
-    /// `None` while a host has the next region.
+    /// The first region that no host took, and whether it holds body bytes, for a caller that uses
+    /// its bytes at once, as a TLS seal does: [`consume`](Self::consume) then takes them.
     #[cfg(feature = "tls")]
-    pub(crate) fn take(&mut self) -> Option<(Lease, bool)> {
-        if self.offered > 0 {
-            return None;
-        }
-        let taken = self.regions.pop_front_if(|front| front.region.is_some())?;
-        self.accepted.add(taken.len as u64, taken.payload);
-        taken.region.map(|region| (region, taken.payload))
+    pub(crate) fn front(&self) -> Option<(&Lease, bool)> {
+        let front = self.regions.front()?;
+        Some((front.region.as_ref()?, front.payload))
     }
 
     /// Offers the next region in stream order, after each region that the driver owns and each offer
@@ -511,6 +515,7 @@ impl Outbound {
         self.admitted_bytes = self.admitted_bytes.strict_add(len as u64);
         self.admitted += count;
         self.offered -= count;
+        self.ordered = true;
         Ok(self.accepted.bytes.strict_add(self.admitted_bytes))
     }
 
@@ -544,7 +549,7 @@ impl Outbound {
     }
 
     /// Advances a checked prefix over at most the queue's region limit and returns the number of retired regions.
-    fn consume(&mut self, mut bytes: u64) -> usize {
+    pub(crate) fn consume(&mut self, mut bytes: u64) -> usize {
         let before = self.regions.len();
         while bytes != 0 {
             let front = self
@@ -846,7 +851,7 @@ impl Blocked {
 }
 
 /// The wait of a connection for capacity of its budget, which starts when the budget cannot pay for
-/// a head, a trailer section, a header block, or a step of a TLS handshake.
+/// a head, a trailer section, a header block, a step of a TLS handshake, or a TLS record.
 /// [`Io::capacity_wait`](crate::host::Io::capacity_wait) lends it, and so does a QUIC connection.
 ///
 /// The connections that wait for one budget go on in the order of their first polls. A release gives
@@ -929,7 +934,7 @@ impl CapacityWait {
     pub(crate) fn buffer(&mut self, len: usize, units: u64) -> Result<Option<(Vec<u8>, Permit)>, Error> {
         const ABOVE: Error = Error::new(
             Kind::Overload,
-            "the budget is smaller than the join of one head, trailer section, or header block",
+            "the budget is smaller than one head, trailer section, header block, or TLS record",
         );
         let Some(charge) = self.permit(units, ABOVE)? else {
             return Ok(None);
@@ -938,7 +943,7 @@ impl CapacityWait {
         bytes.try_reserve_exact(len).map_err(|_| {
             Error::new(
                 Kind::Overload,
-                "the allocator refused the join of a head, a trailer section, or a header block",
+                "the allocator refused a head, a trailer section, a header block, or a TLS record",
             )
         })?;
         Ok(Some((bytes, charge)))
@@ -965,6 +970,16 @@ impl CapacityWait {
     /// The wait, while the budget did not give what the connection needs.
     pub(crate) fn waiting(&mut self) -> Option<&mut Self> {
         matches!(self.need, Need::Units { .. }).then_some(self)
+    }
+
+    /// The first of the `waits` of one connection. Each other one gives up its place until the next
+    /// drive, because the task polls only the first one.
+    #[cfg(feature = "tls")]
+    pub(crate) fn first<const N: usize>(waits: [Option<&mut Self>; N]) -> Option<&mut Self> {
+        let mut waits = waits.into_iter().flatten();
+        let first = waits.next();
+        waits.for_each(Self::stop);
+        first
     }
 
     /// Ends the wait: the place of the connection in the order goes, and the units that the budget

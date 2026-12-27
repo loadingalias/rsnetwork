@@ -2,6 +2,7 @@
 //! NewSessionTicket and the application data of the server, the application data of the client,
 //! and the `close_notify` of each end. Each opens and seals byte for byte at its sequence number.
 
+use rstypes::buffer::{Backing, WriteLoan};
 use rustls::ConnectionTrafficSecrets;
 use rustls::crypto::cipher::{AeadKey, Iv};
 
@@ -98,15 +99,16 @@ fn the_rfc_8448_application_records_seal_byte_for_byte() {
         let mut protection = protection(end.key, end.iv);
         for (content, plaintext, record) in end.records {
             let record = hex(record);
-            let mut out = vec![0xaa];
-            out.reserve_exact(record.len());
-            let capacity = out.capacity();
-            // Two parts seal as one record: the parts do not change the bytes.
-            let (first, second) = plaintext.split_at(plaintext.len() / 2);
-            protection.seal(content, &[first, second], &mut out).unwrap();
-            assert_eq!(out[0], 0xaa, "the seal keeps the bytes before the record");
-            assert_eq!(&out[1..], &record[..]);
-            assert_eq!(out.capacity(), capacity, "the seal writes into the reserved capacity");
+            let mut region = Vec::with_capacity(1 + record.len());
+            region.push(0xaa);
+            let mut out = WriteLoan::new(Backing::from(region));
+            protection.seal(content, &plaintext, &mut out).unwrap();
+            assert_eq!(out.filled(), &record[..]);
+            assert_eq!(
+                out.into_inner().as_ref()[0],
+                0xaa,
+                "the seal keeps the bytes before the record"
+            );
         }
     }
 }

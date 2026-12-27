@@ -175,11 +175,11 @@ pub trait Engine: sealed::Sealed {
         queue(inbound, region, endpoint, capacity)
     }
 
-    /// Seals the output that waits for the transport into a slot of `pool`, the pool of the host,
-    /// and queues it in `outbound`, when the host asks for output. Gives the progress that the
-    /// seal made: [`Progress::Pending`] after it took plaintext, so the engine can go on, and
-    /// [`Progress::Terminal`] when the end of the engine is in the queue. The default seals
-    /// nothing: only a TLS engine seals records.
+    /// Seals the next output that waits for the transport into one region, for example a slot of
+    /// `pool`, the pool of the host, and queues it in `outbound`, when the host asks for output.
+    /// Gives the progress that the seal made: [`Progress::Pending`] after it took plaintext, so the
+    /// engine can go on, and [`Progress::Terminal`] when the end of the engine is in the queue. The
+    /// default seals nothing: only a TLS engine seals records.
     fn seal(&mut self, _outbound: &mut Outbound, _pool: &mut Pool) -> Option<Progress> {
         None
     }
@@ -381,9 +381,9 @@ pub trait Io: sealed::Sealed {
 
     /// The next region to give to the transport, after the ones that it gave before. Take several
     /// for one gather write. Report them with [`ack`](Self::ack) or [`admit`](Self::admit), which
-    /// name the last one. A TLS connection seals the plaintext that waits into a slot of `pool`, the
-    /// pool of the host, now: several records share one slot. Give the pool from which your sends
-    /// take their regions, for example a pool slot or a registered buffer.
+    /// name the last one. A TLS connection now seals the next records that wait into one region: a
+    /// free slot of `pool`, the pool of the host, or else a region that its budget pays for. Give the
+    /// pool from which your sends take their regions, for example a pool slot or a registered buffer.
     fn output(&mut self, pool: &mut Pool) -> Option<Output>;
 
     /// Acknowledges that the transport accepted the first `accepted` bytes of the offers through
@@ -410,7 +410,8 @@ pub trait Io: sealed::Sealed {
     /// The wait of the connection for capacity of its budget, or `None` when it needs none. Poll it
     /// in each wait of the connection, whatever [`wait`](Self::wait) names: output that waits can
     /// hide [`Blocked::Capacity`]. To keep the connection with no more polls,
-    /// [`stop`](CapacityWait::stop) the wait.
+    /// [`stop`](CapacityWait::stop) the wait. TLS output waits so when it finds no region: take the
+    /// [`output`](Self::output) again when the wait is ready, or when a slot returns to the pool.
     fn capacity_wait(&mut self) -> Option<&mut CapacityWait>;
 
     /// Gives the end of the connection when it can drop, and `None` before that: drive on, and
@@ -620,19 +621,20 @@ impl<E: Engine> Io for Connection<E> {
     fn reset(&mut self) {
         self.inbound.reset();
         self.reset = true;
+        leave_order(self);
     }
 
-    /// A TLS engine seals its waiting plaintext into a slot of `pool` first. A slot that holds
-    /// no record goes back at once. When the pool has no slot that holds a record, the records go
-    /// into the own output of the connection. After the seal took plaintext, the connection waits
-    /// for nothing: drive it again.
+    /// When no region waits, a TLS engine seals the next one. After the seal took plaintext, the
+    /// connection waits for nothing: drive it again.
     fn output(&mut self, pool: &mut Pool) -> Option<Output> {
-        if !matches!(self.wait, Wait::Ended(_)) {
-            match self.engine.seal(&mut self.outbound, pool) {
-                Some(Progress::Terminal(end)) => self.wait = Wait::Ended(end),
-                Some(_) => self.wait = Wait::Now,
-                None => {}
-            }
+        let waiting = self.outbound.submit();
+        if waiting.is_some() || self.reset || matches!(self.wait, Wait::Ended(_)) {
+            return waiting;
+        }
+        match self.engine.seal(&mut self.outbound, pool) {
+            Some(Progress::Terminal(end)) => self.wait = Wait::Ended(end),
+            Some(_) => self.wait = Wait::Now,
+            None => {}
         }
         self.outbound.submit()
     }

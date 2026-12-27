@@ -73,7 +73,7 @@ use record::{CONTENT_MAX, Content, HEADER, PROTECTED_MAX, Protection, TAG, Viola
 use rscrypto_rustls::kx_group::{P256Group, X25519Group, X25519MlKem768Group};
 use rscrypto_rustls::replay::{self, ScopedRandom};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolEmpty, PoolError, WriteLoan};
-use rstypes::capacity::{Budget, Credit};
+use rstypes::capacity::{Budget, Credit, Permit};
 use rustls::client::danger::ServerVerifier;
 use rustls::client::{ClientHandshake, ClientSessionStore, EchStatus, verify_server_name};
 use rustls::crypto::kx::SupportedKxGroup;
@@ -113,7 +113,7 @@ use crate::drive::{
     Work,
 };
 use crate::host::{Engine, try_copy};
-use crate::message::{LEASE_REFUSED, charged, lease_size};
+use crate::message::{self, LEASE_REFUSED, charged, lease_size};
 use crate::time::Instant;
 
 /// The largest TLS 1.3 record that a peer can send: a 5-byte header, 2^14 bytes of plaintext,
@@ -1070,8 +1070,14 @@ const KEY_UPDATE_NOT_REQUESTED: [u8; 5] = [KEY_UPDATE, 0, 0, 1, 0];
 /// The bytes of a handshake message header: its type and its 3-byte length.
 const MESSAGE_HEADER: usize = 4;
 /// The alert levels (RFC 8446, section 6).
-const WARNING: u8 = 1;
 const FATAL: u8 = 2;
+/// The content of the alert `close_notify`: a warning, and then its number.
+const CLOSE_NOTIFY: [u8; 2] = [1, 0];
+/// The bytes that a record adds to its content: its header, its content type, and its tag. The
+/// record layer adds no padding.
+const OVERHEAD: usize = HEADER + 1 + TAG;
+/// The room of a record besides its content: a KeyUpdate can go before it.
+const ROOM: usize = 2 * OVERHEAD + KEY_UPDATE_NOT_REQUESTED.len();
 
 /// The record layer of one end after the handshake.
 struct Records {
@@ -1117,19 +1123,19 @@ impl Records {
         })
     }
 
-    /// Seals one record of type `content` into `out`. First, it sends a KeyUpdate when the peer
-    /// asked for one, or when the key reached its limit.
-    fn seal(&mut self, content: Content, plaintext: &[&[u8]], out: &mut Out<'_>) -> Result<(), Error> {
+    /// Seals one record of type `content` into `out`, which has [`ROOM`] besides the content. First,
+    /// it sends a KeyUpdate when the peer asked for one, or when the key reached its limit.
+    fn seal(&mut self, content: Content, plaintext: &[u8], out: &mut WriteLoan<Backing>) -> Result<(), Error> {
         if self.update || self.tx.seq().saturating_add(1) >= self.tx_limit {
             self.update_tx(out)?;
         }
-        seal(&mut self.tx, content, plaintext, out)
+        self.tx.seal(content, plaintext, out)
     }
 
     /// Sends a KeyUpdate under the old key, and then seals with the new key. The KeyUpdate does
     /// not ask the peer for one: only the key of this end changes.
-    fn update_tx(&mut self, out: &mut Out<'_>) -> Result<(), Error> {
-        seal(&mut self.tx, Content::Handshake, &[&KEY_UPDATE_NOT_REQUESTED], out)?;
+    fn update_tx(&mut self, out: &mut WriteLoan<Backing>) -> Result<(), Error> {
+        self.tx.seal(Content::Handshake, &KEY_UPDATE_NOT_REQUESTED, out)?;
         self.tx = self.kernel.update_tx()?;
         self.update = false;
         Ok(())
@@ -1233,64 +1239,17 @@ impl Records {
     }
 }
 
-/// Seals one record with `tx` into `out`: into the region of the host when it takes the record,
-/// and else after the own bytes, which it charges first.
-fn seal(tx: &mut Protection, content: Content, plaintext: &[&[u8]], out: &mut Out<'_>) -> Result<(), Error> {
-    const REFUSED: Error = Error::new(Kind::Unsupported, "the cipher refused to seal a TLS record");
-    let len: usize = plaintext.iter().map(|part| part.len()).sum();
-    let size = HEADER + len + 1 + TAG;
-    if let Some(room) = out.host_room()
-        && let Some(host) = out.host.as_mut()
-    {
-        if room >= size {
-            return tx.seal_into(content, plaintext, &mut host.loan).map_err(|_| REFUSED);
+/// The next record of this end: the first `plaintext` that waits, while a mark is free. After the last
+/// one, the `close_notify` that the connection owes. Also gives whether the record holds body bytes.
+fn next_record<'a>(plaintext: &'a Outbound, sent: &Sent, notify: bool) -> Option<(Content, &'a [u8], bool)> {
+    match plaintext.front() {
+        Some((region, payload)) if sent.free() > 0 => {
+            let bytes = region.bytes();
+            Some((Content::Data, &bytes[..bytes.len().min(CONTENT_MAX)], payload))
         }
-        // The record does not fit: the region ends, and the next records go after the own bytes.
-        host.full = true;
+        None if notify => Some((Content::Alert, &CLOSE_NOTIFY, false)),
+        _ => None,
     }
-    out.own.reserve(size, OUTPUT_REFUSED)?;
-    tx.seal(content, plaintext, &mut out.own.bytes).map_err(|_| REFUSED)?;
-    out.own.settle(OUTPUT_REFUSED)
-}
-
-/// The output of one seal: the region of the host, when the engine holds one and its own bytes
-/// are empty, and else its own bytes. The records of the region go out before the own bytes.
-struct Out<'a> {
-    own: &'a mut Bytes,
-    host: &'a mut Option<Host>,
-}
-
-impl Out<'_> {
-    /// The spare capacity of the region of the host, when the next record goes there.
-    fn host_room(&self) -> Option<usize> {
-        self.host
-            .as_ref()
-            .filter(|host| !host.full && self.own.bytes.is_empty())
-            .map(Host::room)
-    }
-}
-
-/// A region of the host, which the engine seals its next records into.
-struct Host {
-    loan: WriteLoan<Backing>,
-    /// The region takes no more records: the next one did not fit.
-    full: bool,
-}
-
-impl Host {
-    /// The spare capacity of the region.
-    fn room(&self) -> usize {
-        self.loan.capacity() - self.loan.filled().len()
-    }
-}
-
-/// The smallest region of the host: a record of one byte of data.
-const HOST_MIN: usize = HEADER + 1 + 1 + TAG;
-
-/// The outputs that wait for a place in the output queue: the region of the host with records,
-/// and the own bytes.
-fn waiting(host: &Option<Host>, own: &Bytes) -> usize {
-    usize::from(host.as_ref().is_some_and(|host| !host.loan.filled().is_empty())) + usize::from(!own.bytes.is_empty())
 }
 
 /// The end of the handshake message that starts `bytes`: its header and its body. A partial
@@ -1751,10 +1710,9 @@ pub struct Tls<E> {
     /// The facts of the last received region.
     endpoint: Option<Endpoint>,
     capacity: u64,
+    /// The output of rustls, and the alert of a fault, until the output queue has a place.
     written: Bytes,
-    /// The region of the host for the next records.
-    host: Option<Host>,
-    /// The plaintext regions that the record layer sealed, until the transport accepts them.
+    /// The data records that the transport has not accepted.
     sent: Sent,
     copies: Copies,
     /// The peer sent `close_notify`.
@@ -1915,7 +1873,6 @@ impl<E: Engine> Tls<E> {
             endpoint: None,
             capacity: 0,
             written,
-            host: None,
             sent,
             copies: Copies::default(),
             notified: false,
@@ -2093,7 +2050,7 @@ impl<E: Engine> Tls<E> {
             Progress::Blocked(blocked)
         } else if more || work.reached(&self.limits.turn) {
             Progress::Pending
-        } else if waiting(&self.host, &self.written) > 0 {
+        } else if !self.written.bytes.is_empty() {
             Progress::Blocked(Blocked::Output)
         } else {
             match inner.map(|turn| turn.progress) {
@@ -2106,9 +2063,14 @@ impl<E: Engine> Tls<E> {
     }
 
     /// The progress of an engine that ended: it waits until its last bytes are in the queue. After
-    /// a reset of the transport, no byte can go, so it waits for none. It never waits for capacity.
+    /// a reset of the transport, no byte can go, so it waits for none. Only the plaintext that is
+    /// left, with its `close_notify`, can still wait for capacity.
     fn ending(&mut self, inbound: &Inbound, end: Result<(), Error>) -> Progress {
-        self.held.wait = None;
+        if (inbound.is_reset() || !self.notify)
+            && let Some(wait) = &mut self.held.wait
+        {
+            wait.stop();
+        }
         if inbound.is_reset() || self.queued() {
             Progress::Terminal(end)
         } else {
@@ -2118,20 +2080,21 @@ impl<E: Engine> Tls<E> {
 
     /// Whether the last bytes of an engine that ended are in the queue.
     fn queued(&self) -> bool {
-        waiting(&self.host, &self.written) == 0 && !self.notify
+        self.written.bytes.is_empty() && !self.notify
     }
 
     /// The error of `fault`. When the fault names an alert and the record layer has its keys,
     /// this end seals the alert first, so that it goes out before the end. During the handshake,
     /// rustls wrote its own alert before it refused.
     fn fail(&mut self, fault: Fault) -> Error {
-        if let (Some(alert), Phase::Records(records)) = (fault.alert, &mut self.phase) {
-            // The connection ends with the error also when its alert cannot go.
-            let mut out = Out {
-                own: &mut self.written,
-                host: &mut self.host,
-            };
-            let _unsent = records.seal(Content::Alert, &[&[FATAL, alert.0]], &mut out);
+        // The connection ends with the error also when its alert cannot go.
+        if let (Some(alert), Phase::Records(records)) = (fault.alert, &mut self.phase)
+            && self.written.reserve(ROOM + 2, OUTPUT_REFUSED).is_ok()
+        {
+            let mut loan = WriteLoan::new(Backing::from(core::mem::take(&mut self.written.bytes)));
+            if records.seal(Content::Alert, &[FATAL, alert.0], &mut loan).is_ok() {
+                self.written.bytes = Vec::try_from(loan.into_inner()).unwrap_or_default();
+            }
         }
         fault.error
     }
@@ -2475,113 +2438,77 @@ impl<E: Engine> Tls<E> {
         }
     }
 
-    /// Seals the plaintext output of the inner engine, until a limit of the turn stops it or the
-    /// output queue has no place for more ciphertext.
-    fn encrypt(&mut self, outbound: &Outbound, work: &mut Work) -> Result<(), Error> {
-        let Phase::Records(records) = &mut self.phase else {
+    /// Seals the next records of this end into one region, and queues it: the plaintext that waits,
+    /// while a mark is free, and then the `close_notify` that the connection owes. The queue has a
+    /// place.
+    ///
+    /// The region is a free slot of `pool` that holds the next record. With no such slot, it is a
+    /// region of the connection for all that waits, or on a short budget for one record. When the
+    /// budget cannot pay for that one, the connection waits for it. An ordered driver sends each
+    /// region on its own, so there a slot must hold all that waits, unless the budget is short.
+    fn seal_region(&mut self, outbound: &mut Outbound, pool: &mut Pool) -> Result<(), Error> {
+        let (Phase::Records(records), Some(wait)) = (&mut self.phase, &mut self.held.wait) else {
             return Ok(());
         };
-        let mut out = Out {
-            own: &mut self.written,
-            host: &mut self.host,
+        let next = next_record(&self.outbound, &self.sent, self.notify).map(|(_, content, _)| content.len());
+        // A KeyUpdate that the peer asked for goes out also when no record waits.
+        let Some(content) = next.or_else(|| records.update.then_some(0)) else {
+            return Ok(());
         };
-        // A KeyUpdate that the peer asked for goes out also when no plaintext waits.
+        let one = ROOM + content;
+        let waiting = self.outbound.outstanding();
+        let bytes = usize::try_from(waiting.bytes)
+            .unwrap_or(usize::MAX)
+            .min(self.sent.free().saturating_mul(CONTENT_MAX));
+        let headers = (waiting.regions + bytes / CONTENT_MAX) * OVERHEAD;
+        let all = bytes.saturating_add(ROOM + CLOSE_NOTIFY.len() + headers);
+        let least = if outbound.is_ordered() { all } else { one };
+        let mut slot = pool.acquire().ok().filter(|slot| slot.capacity() >= one);
+        let own = |(bytes, charge)| (Backing::from(bytes), Some(charge));
+        let (region, charge) = if let Some(slot) = slot.take_if(|slot| slot.capacity() >= least) {
+            (slot, None)
+        } else if let Some(all) = message::region(all, &self.budget) {
+            own(all)
+        } else if let Some(slot) = slot {
+            (slot, None)
+        } else if let Some(one) = wait.buffer(one, lease_size::<Permit>(one))? {
+            own(one)
+        } else {
+            return Ok(());
+        };
+        wait.stop();
+        let mut loan = WriteLoan::new(region);
+        while let Some((content, bytes, payload)) = next_record(&self.outbound, &self.sent, self.notify)
+            && loan.capacity() - loan.filled().len() >= ROOM + bytes.len()
+        {
+            let len = bytes.len();
+            records.seal(content, bytes, &mut loan)?;
+            if content == Content::Alert {
+                self.notify = false;
+                break;
+            }
+            self.outbound.consume(len as u64);
+            let end = outbound.pushed().strict_add(loan.filled().len() as u64);
+            self.sent.push(end, len, payload);
+            self.copies.encrypted += len as u64;
+        }
         if records.update {
-            records.update_tx(&mut out)?;
+            records.update_tx(&mut loan)?;
         }
-        // The offset of the ciphertext after the output that the queue took.
-        let offset = |out: &Out<'_>| {
-            let host = out.host.as_ref().map_or(0, |host| host.loan.filled().len());
-            outbound.pushed().strict_add((host + out.own.bytes.len()) as u64)
+        let region = loan.into_inner();
+        let sealed = match charge {
+            None => Some(Lease::from(region)),
+            Some(charge) => Vec::try_from(region).ok().and_then(|bytes| charged(bytes, charge)),
         };
-        // A region of the host can end inside a plaintext region, which then has two marks.
-        while !work.reached(&self.limits.turn) && self.sent.free() >= 2 {
-            if outbound.free() < waiting(out.host, out.own) {
-                break;
-            }
-            let Some((region, payload)) = self.outbound.take() else {
-                break;
-            };
-            let plaintext = region.bytes();
-            let mut rest = plaintext;
-            let (mut start, mut len, mut record) = (offset(&out), 0, 0);
-            let mut into_host = out.host_room().is_some();
-            while !rest.is_empty() {
-                let chunk = match out.host_room() {
-                    Some(room) if room >= HOST_MIN => rest.len().min(CONTENT_MAX).min(room - HEADER - 1 - TAG),
-                    // A region that cannot take one more byte of data ends.
-                    Some(_) => {
-                        if let Some(host) = out.host.as_mut() {
-                            host.full = true;
-                        }
-                        rest.len().min(CONTENT_MAX)
-                    }
-                    None => rest.len().min(CONTENT_MAX),
-                };
-                // The records of a mark are in one output, each of `record` bytes but the last.
-                if into_host != out.host_room().is_some() && len > 0 {
-                    self.sent.push(start, offset(&out), len, record, payload);
-                    (start, len) = (offset(&out), 0);
-                }
-                into_host = out.host_room().is_some();
-                if len == 0 {
-                    record = chunk;
-                }
-                let (part, after) = rest.split_at(chunk);
-                records.seal(Content::Data, &[part], &mut out)?;
-                len += chunk;
-                rest = after;
-            }
-            self.sent.push(start, offset(&out), len, record, payload);
-            self.copies.encrypted += plaintext.len() as u64;
-            work.add(plaintext.len(), plaintext.len().div_ceil(CONTENT_MAX));
-        }
+        let pushed = outbound.push(sealed.ok_or(LEASE_REFUSED)?);
+        assert!(pushed.is_ok(), "a queue with a free place takes each region");
         Ok(())
     }
 
-    /// Seals the plaintext that waits, and then the `close_notify` that the connection owes: into
-    /// a free slot of `pool` when the connection owes no bytes of its own before them, and else
-    /// into its own output.
-    fn seal_waiting(&mut self, outbound: &Outbound, pool: &mut Pool) -> Result<(), Error> {
-        if !matches!(self.phase, Phase::Records(_)) {
-            return Ok(());
-        }
-        if self.host.is_none()
-            && self.written.bytes.is_empty()
-            && !self.outbound.outstanding().is_empty()
-            && let Ok(slot) = pool.acquire()
-            && slot.capacity() >= HOST_MIN
-        {
-            self.host = Some(Host {
-                loan: WriteLoan::new(slot),
-                full: false,
-            });
-        }
-        self.encrypt(outbound, &mut Work::default())?;
-        if self.notify
-            && self.outbound.outstanding().is_empty()
-            && let Phase::Records(records) = &mut self.phase
-        {
-            let mut out = Out {
-                own: &mut self.written,
-                host: &mut self.host,
-            };
-            records.seal(Content::Alert, &[&[WARNING, 0]], &mut out)?;
-            self.notify = false;
-        }
-        Ok(())
-    }
-
-    /// Gives the written ciphertext to the output queue, when it has a place: the region of the
-    /// host first, and then the own bytes. When the allocator refuses the lease of the own bytes,
-    /// their records are gone, so the connection ends, with no `close_notify` after them.
+    /// Gives the output of rustls, or the alert of a fault, to the output queue, when it has a
+    /// place. When the allocator refuses the lease of the bytes, they are gone, so the connection
+    /// ends, with no `close_notify` after them.
     fn flush(&mut self, outbound: &mut Outbound) {
-        if outbound.free() > 0
-            && let Some(host) = self.host.take_if(|host| !host.loan.filled().is_empty())
-        {
-            let pushed = outbound.push(Lease::from(host.loan.into_inner()));
-            assert!(pushed.is_ok(), "a queue with a free place takes each region");
-        }
         if self.written.bytes.is_empty() || outbound.free() == 0 {
             return;
         }
@@ -2708,20 +2635,20 @@ impl<E: Engine> Tls<E> {
         )
     }
 
-    /// For nested TLS, only bytes in complete outer records count as accepted.
+    /// Seals at most one region, when the queue has a place. The transport accepted `accepted`
+    /// bytes: for nested TLS, only bytes in complete outer records count.
     fn seal_records(&mut self, outbound: &mut Outbound, pool: &mut Pool, accepted: u64) -> Option<Progress> {
         self.sent.settle(accepted);
+        self.flush(outbound);
         let encrypted = self.copies.encrypted;
         // After a fault, only its alert goes.
         if (self.end.is_none() || self.notify)
-            && let Err(error) = self.seal_waiting(outbound, pool)
+            && outbound.free() > 0
+            && let Err(error) = self.seal_region(outbound, pool)
         {
             self.notify = false;
             self.end = Some(Err(error));
         }
-        self.flush(outbound);
-        // A slot that holds no record goes back to its pool at once.
-        drop(self.host.take_if(|host| host.loan.filled().is_empty()));
         match self.end {
             Some(end) => self.queued().then_some(Progress::Terminal(end)),
             None => (self.copies.encrypted > encrypted).then_some(Progress::Pending),
@@ -2762,13 +2689,14 @@ impl<E: Engine> Engine for Tls<E> {
         }
     }
 
-    /// The parts of the connection run in turn, so at most one waits: the TLS of a proxy, the exchange
-    /// with it, the handshake, and then the engine.
+    /// The proxy goes first, and then the TLS of this end, and then the engine: output that goes
+    /// gives units back.
     fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        let tunnel = self.tunnel.as_deref_mut().and_then(tunnel::Tunnel::capacity_wait);
-        tunnel
-            .or_else(|| self.held.wait.as_mut().and_then(CapacityWait::waiting))
-            .or_else(|| self.engine.capacity_wait())
+        CapacityWait::first([
+            self.tunnel.as_deref_mut().and_then(tunnel::Tunnel::capacity_wait),
+            self.held.wait.as_mut().and_then(CapacityWait::waiting),
+            self.engine.capacity_wait(),
+        ])
     }
 
     fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
@@ -2819,8 +2747,8 @@ impl<E: Engine> Engine for Tls<E> {
         Ok(Some(region.backing))
     }
 
-    /// The plaintext that waits for its seal, while the connection has no end, and the records
-    /// that wait for a place in the queue.
+    /// The plaintext that waits for its seal, while it can still go, and the output of rustls that
+    /// waits for a place in the queue.
     fn unqueued_bytes(&self) -> u64 {
         let outer = self
             .tunnel
@@ -2830,15 +2758,12 @@ impl<E: Engine> Engine for Tls<E> {
         if self.tunnel.as_ref().is_some_and(|t| t.connect.is_some()) {
             return outer;
         }
-        let plaintext = if self.end.is_none() {
+        let plaintext = if self.end.is_none() || self.notify {
             self.outbound.outstanding().bytes
         } else {
             0
         };
-        let host = self.host.as_ref().map_or(0, |host| host.loan.filled().len());
-        outer
-            .strict_add(plaintext)
-            .strict_add((host + self.written.bytes.len()) as u64)
+        outer.strict_add(plaintext).strict_add(self.written.bytes.len() as u64)
     }
 
     fn seal(&mut self, outbound: &mut Outbound, pool: &mut Pool) -> Option<Progress> {

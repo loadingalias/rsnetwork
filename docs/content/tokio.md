@@ -131,8 +131,8 @@ example the `Server` and its clients. `new` makes no pool:
   slots, so a steady exchange allocates nothing. A slot smaller than `tls::RECORD_BYTES_MAX` cannot
   hold a record: the connection then allocates a region of its own for each receive. See
   [input regions from the pool of the host](tls.md#input-regions-from-the-pool-of-the-host).
-- When each slot of its thread is in use, a connection receives into a region of its own. The
-  budget pays for it until the last view of its bytes drops. When the budget cannot pay, the
+- When each slot of its thread is in use, a connection receives and seals into regions of its own. The
+  budget pays for each one until the last view of its bytes drops. When the budget cannot pay, the
   connection waits until a slot returns, and loses no byte. The calls that wait take the returned
   slots in their order.
 

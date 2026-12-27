@@ -289,17 +289,16 @@ fn an_accepted_stream_ends_at_its_handshake_timeout() {
 fn a_write_that_crosses_the_end_of_a_slot_of_the_host_goes_on_in_order_and_counts_whole_records() {
     let (mut client, mut server) = pair(false);
     run(&mut client, &mut server);
-    // A slot of 20,000 bytes takes one full record of 16,384 bytes and one record that fills its
-    // rest: 20,000 - 16,406 - 22 = 3,572 bytes. The rest of the write goes into the output of the
-    // engine. The slot goes back to the pool when its backing drops, so the output takes it at
-    // this address.
+    // A slot of 20,000 bytes takes one full record of 16,384 bytes. The next one goes into the next
+    // region: a small record in the rest of the slot would cost more than the bytes that it saves.
+    // The slot goes back to the pool when its backing drops, so the output takes it at this address.
     let mut pool = Pool::new(&budget(), NonZeroU32::MIN, Layout::array::<u8>(20_000).unwrap()).unwrap();
     let address = pool.acquire().unwrap().as_ptr().addr();
     let data: Vec<u8> = (0..40_000_u32).map(|index| (index % 251) as u8).collect();
     client.write(&Lease::from(data.clone()), at(0)).unwrap();
     let first = client.output(&mut pool).unwrap();
     assert_eq!(first.region.bytes().as_ptr().addr(), address);
-    assert_eq!(first.region.initialized(), 20_000);
+    assert_eq!(first.region.initialized(), 5 + RECORD + 1 + 16);
     let received = Received {
         region: Lease::from(first.region.bytes().to_vec()),
         endpoint: ENDPOINT,
@@ -307,7 +306,7 @@ fn a_write_that_crosses_the_end_of_a_slot_of_the_host_goes_on_in_order_and_count
     };
     server.receive(received).unwrap();
     client.ack(first.id, first.region.initialized()).unwrap();
-    assert_eq!(client.sent(), RECORD as u64 + 3_572);
+    assert_eq!(client.sent(), RECORD as u64);
     let (mut bytes, outcome) = run(&mut client, &mut server);
     assert!(outcome.is_none());
     assert_eq!(client.sent(), 40_000);

@@ -32,7 +32,7 @@ use rsasync::timer::{Reason as Storage, Timer};
 use rsnetwork::bind::{self, Hold, Share, Transport, ZeroCopy};
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Outstanding};
 use rsnetwork::host::shared::{self, Turn};
-use rsnetwork::host::{Io, Pools, Wait};
+use rsnetwork::host::{Io, Pools, SlotWait, Wait};
 use rsnetwork::time::{Deadline, Instant};
 
 use crate::Clock;
@@ -111,12 +111,14 @@ pub(crate) struct Link {
 
 /// What a connection waits for: input of the stream (`input`), room in the send queue for an
 /// output of `room` bytes, the kernel to take the byte before the offset `settled`, the decision
-/// of the host trust service (`verdict`), capacity of the budget (`capacity`), or `deadline`.
+/// of the host trust service (`verdict`), capacity of the budget (`capacity`), a slot that returns
+/// to the pool of the thread (`slot`), or `deadline`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Interest {
     input: bool,
     verdict: bool,
     capacity: bool,
+    slot: bool,
     room: Option<usize>,
     settled: Option<u64>,
     deadline: Option<Deadline>,
@@ -132,6 +134,7 @@ impl shared::Interest for Interest {
         (self.input || !other.input)
             && (self.verdict || !other.verdict)
             && (self.capacity || !other.capacity)
+            && (self.slot || !other.slot)
             && first(self.room, other.room)
             && first(self.settled, other.settled)
             && first(self.deadline.map(at), other.deadline.map(at))
@@ -217,8 +220,9 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
     type Connection = C;
     type Stream = S;
     type Interest = Interest;
-    /// The value of a call whose output waits for room in the send queue.
-    type Call<T> = Option<T>;
+    /// The value of a call whose output waits for room in the send queue, and the wait of the call
+    /// for a slot of the pool of its thread.
+    type Call<T> = (Option<T>, SlotWait);
     type Timer = Armed;
 
     fn new(connection: C, stream: S, pools: Pools) -> io::Result<Self> {
@@ -234,23 +238,23 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
     }
 
     /// A call that gave its value with output that the send queue has no room for keeps the value
-    /// in `kept`, and gives it when the queue took that output: a write returns when rsasync owns
+    /// in `state`, and gives it when the queue took that output: a write returns when rsasync owns
     /// its bytes. A call that queued no output, such as a read, gives its value at once. With
     /// another call that waits, a call that queued output also gives its value at once, and the
     /// call that waits moves that output into the send queue.
     fn turn<T>(
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
-        kept: &mut Option<T>,
+        state: &mut (Option<T>, SlotWait),
         hold: Hold,
     ) -> Result<Turn<T, Interest>, Error> {
-        self.turn_at(call, kept, hold, Clock.now())
+        self.turn_at(call, state, hold, Clock.now())
     }
 
     fn turn_at<T>(
         &mut self,
         call: &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
-        kept: &mut Option<T>,
+        state: &mut (Option<T>, SlotWait),
         hold: Hold,
         now: Instant,
     ) -> Result<Turn<T, Interest>, Error> {
@@ -264,7 +268,7 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             // still call: such a call gives what a call after the release gives.
             return Ok(Turn::Done(call(connection, now)?, None));
         };
-        link.turn(stream, connection, (call, kept), hold, now)
+        link.turn(stream, connection, (call, state), hold, now)
     }
 
     /// The stream and its send queue keep the waker of the latest poll. The connection takes what
@@ -275,7 +279,7 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
         cx: &mut Context<'_>,
         interest: Interest,
         timer: Pin<&mut Armed>,
-        _: &mut Option<T>,
+        (_, slot): &mut (Option<T>, SlotWait),
     ) -> Result<bool, Error> {
         let Self {
             connection,
@@ -318,6 +322,12 @@ impl<S: Tcp, C: Io> Transport for Socket<S, C> {
             return Ok(true);
         }
         if interest.capacity && connection.capacity_wait().is_none_or(|wait| wait.poll(cx).is_ready()) {
+            return Ok(true);
+        }
+        if !interest.slot {
+            // A call that waits for no slot takes no turn from a call that waits.
+            slot.end();
+        } else if link.pools.poll_slot(cx, slot)? {
             return Ok(true);
         }
         interest
@@ -524,9 +534,9 @@ impl Link {
         &mut self,
         stream: &mut S,
         connection: &mut C,
-        (call, kept): (
+        (call, (kept, slot)): (
             &mut impl FnMut(&mut C, Instant) -> Result<Option<T>, Error>,
-            &mut Option<T>,
+            &mut (Option<T>, SlotWait),
         ),
         hold: Hold,
         now: Instant,
@@ -559,7 +569,7 @@ impl Link {
             return Ok(Turn::Done(Some(value), None));
         }
         let before = (hold == Hold::Owner).then(|| connection.wait());
-        self.send(stream, connection)?;
+        self.send(stream, connection, slot)?;
         let wait = connection.wait();
         moved |= matches!(wait, Wait::Linger { .. }) && self.linger(stream, connection);
         if let Some((value, owes)) = given {
@@ -601,10 +611,13 @@ impl Link {
             Wait::Linger { deadline } => (true, false, Some(deadline)),
             Wait::Ended(_) => (false, false, None),
         };
+        let capacity = connection.capacity_wait().is_some();
         Some(Interest {
             input: input && self.reading && self.held.is_none(),
             verdict,
-            capacity: connection.capacity_wait().is_some(),
+            capacity,
+            // TLS output that waits for capacity can also go into a slot.
+            slot: capacity && self.pools.with(|pool| pool.acquire().is_err()) == Ok(true),
             room: self.full,
             // The next byte that the kernel takes moves the connection.
             settled: (settles && self.accepted < self.admitted).then(|| self.accepted + 1),
@@ -638,12 +651,12 @@ impl Link {
 
     /// Puts each output of the connection into the send queue, in stream order, until the queue
     /// has no room. Refuses when the stream has another home.
-    fn send<S: Tcp, C: Io>(&mut self, stream: &mut S, connection: &mut C) -> Result<(), Error> {
+    fn send<S: Tcp, C: Io>(&mut self, stream: &mut S, connection: &mut C, slot: &mut SlotWait) -> Result<(), Error> {
         if self.failed {
             return Ok(());
         }
         let (mut admitted, mut full) = (self.admitted, None);
-        let refused = self.pools.with(|pool| {
+        let refused = self.pools.pump(slot, |pool| {
             while let Some(output) = connection.output(pool) {
                 let len = output.region.initialized();
                 match stream.admit(output.region) {

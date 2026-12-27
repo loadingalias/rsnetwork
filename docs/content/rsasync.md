@@ -376,6 +376,8 @@ HTTP/1.1 request, a reset that found no room, or the close.
 For a TLS stream or an HTTP/1.1 connection, the following rules apply.
 
 - A write waits for space in the send queue. It returns when the queue accepts all the bytes or TLS records.
+  Over TLS, the connection seals at most one record of 16 KiB for each entry of its `queue` before the
+  kernel accepts them. So a longer write also waits for the kernel.
 - A TLS write during the handshake drives it to completion. The request deadline also applies to the handshake in `client::Http1::send`.
 - The connection tracks the bytes that the kernel accepts without a system call. Over TLS, it counts only
   [complete records](tls-stream.md#write-progress). The peer can still have unread data.

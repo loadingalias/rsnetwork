@@ -27,7 +27,7 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | `Inbound` queue | `limit` entries of a received region | `Inbound::new(limit, &budget)` |
 | `Outbound` queue | `limit` entries of an output region | `Outbound::new(limit, &budget)` |
 | Chunk-size line pool of an engine | A pool of one 16-byte slot for each `Outbound` entry | `Server::new` and `Client::new` |
-| Wait for capacity | Its place in the order of the budget, which the first poll of a wait allocates | `h1::Server::new`, `h1::Client::new`, and `h2::Connection::new`. Also at the start of a TLS or QUIC handshake, until the handshake completes |
+| Wait for capacity | Its place in the order of the budget, which the first poll of a wait allocates | `h1::Server::new`, `h1::Client::new`, and `h2::Connection::new`. Also at the start of a TLS connection, and at the start of a QUIC handshake, until that handshake completes |
 | Join of a head or a trailer section that continues in the next received region | `head_bytes` or `trailer_bytes`, and the one allocation of the lease that owns the join | When the section continues in a later region, until the last view of it drops |
 | HPACK decoder | Its dynamic table and the room of one entry in progress: see [HPACK](hpack.md#limits) | `hpack::Decoder::new(limits, &budget)` |
 | Received head of HTTP/2 or HTTP/3 | `max_header_list_size` while its section decodes, then its own bytes and the one allocation of its lease | Each header section, until the application drops the head |
@@ -37,7 +37,7 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | HTTP/2 connection | Its HPACK decoder of at least 4096 bytes, its HPACK encoder, a stream table of `max_concurrent_streams` entries, three lists of as many 4-byte identifiers (the send scheduler: its turns, its groups, and the streams whose `Sent` event waits), three lists of as many 8-byte records (the reset streams that hold a slot, the last closed streams, and the priorities of idle streams of RFC 9218), and a frame pool of one 64-byte slot for each `Outbound` entry and one more | `h2::Connection::new` |
 | Join of an HTTP/2 header block that does not decode in place | Its bytes for a block in one frame, or `work` for a block that continues: see [HTTP/2](http2.md#header-blocks) | When the block arrives, until its decode |
 | TLS input region | Nothing when it is a slot of the receive pool of the host. Else a pool of one slot of `input_bytes`: when the host pool has slots smaller than `tls::RECORD_BYTES_MAX`, for a partial record that finds no free slot, and for read-only received bytes | When a receive needs a region, until the last view of its plaintext and the writable rest of the region drop |
-| TLS sealed regions | One 32-byte mark for each entry of the plaintext output queue: the record layer seals no more regions before the transport accepts their records | `Tls::client` and `Tls::server` |
+| TLS sealed records | One 24-byte mark for each entry of the plaintext output queue: the record layer seals no more records of data before the transport accepts these | `Tls::client` and `Tls::server` |
 | Server regions | A pool of two slots of `head_bytes`, for response heads and trailer sections, in each version | `server::Http::plain` and `server::Http::tls` |
 | Client request regions | A pool of `head_bytes` slots for request heads: one for HTTP/1.1, two for HTTP/2 | `client::Http1` and `client::Http2` constructors |
 | HTTP/2 stream table of the client and the server | One entry for each of `max_concurrent_streams` | `client::Http2` constructors, and `server::Http` when it selects HTTP/2 |
@@ -47,7 +47,7 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | WebSocket message that arrives | Its region, which grows with the bytes that arrive: at most two times their number, and never more than [`message_bytes`](websocket.md#limits) and a header | When its bytes arrive, until the last view of the message drops |
 | TLS output in a slot of the host pool | Nothing: your host charges the pool | `Io::output(&mut pool)` |
 | Receive regions of `host::Tcp` and of the bindings | Nothing: you charge their pools to the budget that you give `Pool::new` or `Pools::new`. On rsasync, the budget of the runtime pays for the [receive buffers](rsasync.md#prerequisites). TLS connections take their input regions from them. A binding with no free slot charges [one region more](tokio.md#receive-regions) | The pool that you give `Tcp::pump`, and the pools that you give `new` of each type of a binding |
-| TLS own ciphertext output | Its capacity, and the one allocation of the lease that owns it. Before a call of rustls, also twice the bytes that the call can write. Records use it only when the pool of the host has no free slot, and for the handshake and the alerts | When the connection writes, until the transport releases the last view |
+| TLS own ciphertext output | Its capacity, and the one allocation of the lease that owns it. Before a call of rustls, also twice the bytes that the call can write. The handshake uses it. Records use it when the pool of the host has no free slot, and with an [ordered driver](adapters.md#give-output-to-an-ordered-driver) when a slot does not hold all that waits: at most one record for each entry of the plaintext output queue | When the connection writes, until the transport releases the last view |
 | Join of a TLS handshake message after the handshake that arrives in two or more records | Its bytes, at most `input_bytes` | When the message continues in a later record, until the message is complete |
 | TLS handshake | The state of rustls that the configuration fixes, and a bound of what rustls keeps of the messages of the peer: see [TLS handshakes](#tls-handshakes) | `Tls::client` and `Tls::server`, until the handshake completes |
 | Call of rustls during a TLS handshake | Its working memory: see [TLS handshakes](#tls-handshakes) | Before the call, until it returns |
@@ -80,6 +80,10 @@ When the budget cannot pay now for a join or a call of rustls, the turn is
   gives the place up, also when the application keeps the connection.
 - A need that is larger than the whole budget ends the connection with `Kind::Overload`, because no
   release can pay for it.
+
+TLS output waits in the same order when no slot of the pool is free and the budget cannot pay for
+the region of one record. No turn names this wait, because the connection seals when you take its
+output. A slot that returns to the pool also ends it.
 
 Each call of the Tokio and rsasync bindings waits so, also when the connection has no deadline. A
 binding of your own polls the wait that `Io::capacity_wait()` lends: see

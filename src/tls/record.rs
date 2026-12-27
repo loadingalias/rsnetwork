@@ -4,7 +4,6 @@
 //! rustls gives the traffic keys of each direction when the handshake completes, and after each
 //! KeyUpdate. The ciphers of rscrypto keep them, and clear them when they drop.
 
-use core::iter;
 use core::ops::Range;
 
 use rscrypto::aead::Nonce96;
@@ -13,6 +12,8 @@ use rscrypto::{AeadGather, Aes128Gcm, Aes128GcmKey, Aes256Gcm, Aes256GcmKey, Cha
 use rstypes::buffer::{Backing, WriteLoan};
 use rustls::ConnectionTrafficSecrets;
 use rustls::error::AlertDescription;
+
+use crate::drive::{Error, Kind};
 
 #[cfg(test)]
 mod tests;
@@ -225,98 +226,53 @@ impl Protection {
         })
     }
 
-    /// Seals one record of type `content` after the bytes of `out`: the parts of `plaintext` in
-    /// their order, at most [`CONTENT_MAX`] bytes. The caller reserved the capacity of the
-    /// record, so `out` does not grow. Refuses, and adds nothing, when the cipher refuses.
-    pub(super) fn seal(&mut self, content: Content, plaintext: &[&[u8]], out: &mut Vec<u8>) -> Result<(), SealRefused> {
-        let (header, inner) = record_header(plaintext)?;
-        let kind = [content as u8];
-        let parts = plaintext.iter().copied().chain(iter::once(&kind[..]));
+    /// Seals one record of type `content` into the spare capacity of `out`: `plaintext`, at most
+    /// [`CONTENT_MAX`] bytes. The caller checked that the record fits, and a cipher refuses only a
+    /// length above the limits of a record. A refusal ends the connection, because it can leave a
+    /// part of the record in `out`.
+    pub(super) fn seal(
+        &mut self,
+        content: Content,
+        plaintext: &[u8],
+        out: &mut WriteLoan<Backing>,
+    ) -> Result<(), Error> {
+        assert!(
+            plaintext.len() <= CONTENT_MAX,
+            "a sealed record holds at most one record of content"
+        );
+        // The content, its type, and the tag. The length fits in the 2 bytes of the header.
+        let inner = plaintext.len() + 1;
+        let [high, low] = u16::try_from(inner + TAG).map_err(|_| REFUSED)?.to_be_bytes();
+        let header = [OUTER[0], OUTER[1], OUTER[2], high, low];
+        let parts = [plaintext, &[content as u8]];
         let nonce = self.nonce();
-        let start = out.len();
-        out.extend_from_slice(&header);
-        let sealed = match &self.cipher {
+        (out.fill_from(&header) == HEADER).ok_or(REFUSED)?;
+        let tag = match &self.cipher {
             Cipher::Aes128(cipher) => seal(cipher, &nonce, &header, parts, inner, out),
             Cipher::Aes256(cipher) => seal(cipher, &nonce, &header, parts, inner, out),
             Cipher::ChaCha(cipher) => seal(cipher, &nonce, &header, parts, inner, out),
-        };
-        if sealed.is_err() {
-            out.truncate(start);
-            return Err(SealRefused);
-        }
+        }?;
+        (out.fill_from(&tag) == TAG).ok_or(REFUSED)?;
         // The caller sends a KeyUpdate before the limit of the key, which is below the end of the
         // sequence numbers.
-        self.seq = self.seq.checked_add(1).ok_or(SealRefused)?;
-        Ok(())
-    }
-
-    /// Seals one record of type `content` into the spare capacity of `out`, a region of the host,
-    /// as [`seal`](Self::seal) does into a `Vec`. Refuses when the spare capacity is too small for
-    /// the record. The caller checked that room, and a cipher refuses only a length above the
-    /// limits of a record, so a refusal leaves at most a part of the record in `out`, and the
-    /// connection ends.
-    pub(super) fn seal_into(
-        &mut self,
-        content: Content,
-        plaintext: &[&[u8]],
-        out: &mut WriteLoan<Backing>,
-    ) -> Result<(), SealRefused> {
-        let (header, inner) = record_header(plaintext)?;
-        if out.capacity() - out.filled().len() < HEADER + inner + TAG {
-            return Err(SealRefused);
-        }
-        let kind = [content as u8];
-        let parts = plaintext.iter().copied().chain(iter::once(&kind[..]));
-        let nonce = self.nonce();
-        put(out, &header)?;
-        let tag = match &self.cipher {
-            Cipher::Aes128(cipher) => seal_spare(cipher, &nonce, &header, parts, inner, out),
-            Cipher::Aes256(cipher) => seal_spare(cipher, &nonce, &header, parts, inner, out),
-            Cipher::ChaCha(cipher) => seal_spare(cipher, &nonce, &header, parts, inner, out),
-        }?;
-        put(out, &tag)?;
-        self.seq = self.seq.checked_add(1).ok_or(SealRefused)?;
+        self.seq = self.seq.checked_add(1).ok_or(REFUSED)?;
         Ok(())
     }
 }
 
-/// The header of the record that seals `plaintext`, at most [`CONTENT_MAX`] bytes, and the length
-/// of its inner plaintext: the content and its type.
-fn record_header(plaintext: &[&[u8]]) -> Result<([u8; HEADER], usize), SealRefused> {
-    let len: usize = plaintext.iter().map(|part| part.len()).sum();
-    assert!(
-        len <= CONTENT_MAX,
-        "a sealed record holds at most one record of content"
-    );
-    // The content, its type, and the tag. The length fits in the 2 bytes of the header.
-    let inner = len + 1;
-    let [high, low] = u16::try_from(inner + TAG).map_err(|_| SealRefused)?.to_be_bytes();
-    Ok(([OUTER[0], OUTER[1], OUTER[2], high, low], inner))
-}
+/// The refusal of a cipher or of a region with no room.
+const REFUSED: Error = Error::new(Kind::Unsupported, "the cipher refused to seal a TLS record");
 
-/// Writes `bytes` at the start of the spare capacity of `out`.
-fn put(out: &mut WriteLoan<Backing>, bytes: &[u8]) -> Result<(), SealRefused> {
-    let written = out.fill_with(|spare| match spare.get_mut(..bytes.len()) {
-        Some(spare) => spare.write_copy_of_slice(bytes),
-        None => &mut [],
-    });
-    if written == bytes.len() {
-        Ok(())
-    } else {
-        Err(SealRefused)
-    }
-}
-
-/// Encrypts the parts of `plaintext`, `len` bytes, into the start of the spare capacity of `out`,
-/// and gives the tag.
-fn seal_spare<'a, A: AeadGather<Nonce = Nonce96>>(
+/// Encrypts the two parts of `plaintext`, `len` bytes, into the start of the spare capacity of
+/// `out`, and gives the tag.
+fn seal<A: AeadGather<Nonce = Nonce96>>(
     cipher: &A,
     nonce: &Nonce96,
     aad: &[u8],
-    plaintext: impl IntoIterator<Item = &'a [u8]>,
+    plaintext: [&[u8]; 2],
     len: usize,
     out: &mut WriteLoan<Backing>,
-) -> Result<[u8; TAG], SealRefused> {
+) -> Result<[u8; TAG], Error> {
     let mut tag = None;
     let written = out.fill_with(|spare| {
         let Some(spare) = spare.get_mut(..len) else {
@@ -330,13 +286,9 @@ fn seal_spare<'a, A: AeadGather<Nonce = Nonce96>>(
             Err(_) => &mut [],
         }
     });
-    let tag = tag.filter(|_| written == len).ok_or(SealRefused)?;
-    tag.as_ref().try_into().map_err(|_| SealRefused)
+    let tag = tag.filter(|_| written == len).ok_or(REFUSED)?;
+    tag.as_ref().try_into().map_err(|_| REFUSED)
 }
-
-/// The cipher refused to seal a record.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SealRefused;
 
 /// The ranges in each part of the bytes `range` of a record whose first `seam` bytes are in its
 /// first part, and whose other bytes are in its second part.
@@ -376,21 +328,4 @@ fn open<A: AeadGather<Nonce = Nonce96>>(
 ) -> Result<(), ()> {
     let tag = A::tag_from_slice(tag).map_err(|_| ())?;
     cipher.decrypt_in_place_segments(nonce, aad, text, &tag).map_err(|_| ())
-}
-
-/// Seals the parts of `plaintext`, `len` bytes, with `cipher` after the bytes of `out`, and then
-/// its tag.
-fn seal<'a, A: AeadGather<Nonce = Nonce96>>(
-    cipher: &A,
-    nonce: &Nonce96,
-    aad: &[u8],
-    plaintext: impl IntoIterator<Item = &'a [u8]>,
-    len: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), ()> {
-    let tag = cipher
-        .encrypt_gather_append(nonce, aad, plaintext, len, out)
-        .map_err(|_| ())?;
-    out.extend_from_slice(tag.as_ref());
-    Ok(())
 }

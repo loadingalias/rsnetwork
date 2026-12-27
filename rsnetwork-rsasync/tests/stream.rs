@@ -80,7 +80,8 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
         .await
     }
 
-    const PAYLOAD: usize = 32 * RECORD;
+    // Less than the core seals ahead of the kernel, so the write returns while the peer reads nothing.
+    const PAYLOAD: usize = 6 * RECORD;
     // A paused reader can still receive the full payload in the TCP buffers. Limit both sockets.
     const BUFFER: u32 = 16 * 1024;
     let (addresses, address) = mpsc::channel();

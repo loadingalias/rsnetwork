@@ -368,9 +368,10 @@ let mut client = client::Http1::tls(&config, "example.com", (client::Limits::DEF
 - The connection runs the handshake, sends `close_notify`, and tells a `close_notify` of the peer
   from an end of the stream with no `close_notify`. The pump moves only ciphertext.
 - The pump gives the same pool to each output: the connection seals the waiting plaintext into
-  a free slot, several records in one slot, so they go out in one write. After a steady exchange,
-  the send path allocates nothing too. With no free slot, the records go into the own output of
-  the connection, so a send never waits.
+  free slots, several records in one slot, and they go out in one write. After a steady exchange,
+  the send path allocates nothing too. With no free slot, the records go into a region that the
+  connection allocates. When the budget cannot pay for it, the pump gives `Wait` with `capacity`
+  and `slot`: the first of them that comes lets the output go.
 - A write of the application that meets a full plaintext queue refuses with `Kind::Overload`:
   pump, so that the queue goes out, and write again.
 

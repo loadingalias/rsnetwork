@@ -1,8 +1,9 @@
-//! A TLS connection over `host::Tcp` takes its input regions from the receive pool of the loop.
+//! A TLS connection over `host::Tcp` takes its input and output regions from the pool of the loop.
 //! The test is a loop with two TLS streams on one in-memory socket pair and one pool. The rules: a
-//! steady exchange allocates no input region; a connection keeps a slot only while received bytes
-//! wait in it, so an idle connection holds none; a pool with no free slot holds back the read and
-//! loses no byte; and a connection that holds a slot never waits for a second one.
+//! steady exchange allocates no region; a connection keeps a slot only while received bytes wait in
+//! it, so an idle connection holds none; a pool with no free slot holds back the read and loses no
+//! byte; a connection that holds a slot never waits for a second one; and output that no slot and no
+//! budget can take waits, and only a bounded part of it is sealed before the transport takes it.
 
 #![cfg(feature = "tcp")]
 
@@ -11,6 +12,7 @@ use core::cell::RefCell;
 use core::mem::MaybeUninit;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroUsize};
+use core::task::{Context, Waker};
 use std::collections::VecDeque;
 use std::io::{self, IoSlice};
 use std::rc::Rc;
@@ -18,14 +20,13 @@ use std::sync::Arc;
 
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::capacity::Credit;
-use rsnetwork::drive::{Inbound, Kind, Outbound, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, Limits as HeadLimits};
-use rsnetwork::host::{Connection, Io as _, Next, Socket, Tcp};
+use rsnetwork::capacity::{Budget, Permit};
+use rsnetwork::drive::{Kind, TurnLimits};
+use rsnetwork::host::{Io as _, Next, Socket, Tcp};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer,
-    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Tls, Trust,
+    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Trust,
 };
 
 mod counting;
@@ -58,21 +59,6 @@ const LIMITS: StreamLimits = StreamLimits {
     },
     queue: NonZeroUsize::new(16).unwrap(),
     handshake_timeout: None,
-};
-
-const HEAD: HeadLimits = HeadLimits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 1024,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
 };
 
 /// The query and the answer of one exchange, as in a database protocol.
@@ -225,11 +211,16 @@ fn configs() -> (ClientConfig, ServerConfig) {
 
 /// A client and a server stream after their handshake, on one loop with `pool`.
 fn connected(pool: &mut Pool) -> (End, End) {
+    connected_with(pool, LIMITS, &budget())
+}
+
+/// As [`connected`], with the `limits` and the `memory` of the client.
+fn connected_with(pool: &mut Pool, limits: StreamLimits, memory: &Budget) -> (End, End) {
     let (client, server) = configs();
     let clock = now().domain();
     let (near, far) = Pipe::pair();
     let mut client = End {
-        stream: Stream::connect(&client, "server.test", LIMITS, clock, &budget()).unwrap(),
+        stream: Stream::connect(&client, "server.test", limits, clock, memory).unwrap(),
         tcp: Tcp::new(near).unwrap(),
     };
     let mut server = End {
@@ -252,27 +243,30 @@ fn each_slot_free(pool: &mut Pool, slots: usize) -> bool {
     free.len() == slots
 }
 
+/// The smallest queues hold one region, which is enough for an exchange.
 #[test]
 fn a_steady_exchange_sends_and_receives_in_slots_of_the_pool_with_no_allocation() {
-    let mut pool = pool(4);
-    let (mut client, mut server) = connected(&mut pool);
-    let (query, answer) = (Lease::from(&QUERY[..]), Lease::from(&ANSWER[..]));
-    let mut buffer = Vec::with_capacity(4096);
-    let ((), count) = allocations(|| {
-        for _ in 0..200 {
-            client.stream.write(&query, now()).unwrap();
-            client.pump(&mut pool);
-            server.pump(&mut pool);
-            assert_eq!(server.receive(&mut buffer), QUERY.len());
-            assert_eq!(buffer, QUERY);
-            server.stream.write(&answer, now()).unwrap();
-            server.pump(&mut pool);
-            client.pump(&mut pool);
-            assert_eq!(client.receive(&mut buffer), ANSWER.len());
-            assert_eq!(buffer, ANSWER);
-        }
-    });
-    assert_eq!(count, 0, "a steady exchange allocated");
+    for queue in [NonZeroUsize::MIN, LIMITS.queue] {
+        let mut pool = pool(4);
+        let (mut client, mut server) = connected_with(&mut pool, StreamLimits { queue, ..LIMITS }, &budget());
+        let (query, answer) = (Lease::from(&QUERY[..]), Lease::from(&ANSWER[..]));
+        let mut buffer = Vec::with_capacity(4096);
+        let ((), count) = allocations(|| {
+            for _ in 0..200 {
+                client.stream.write(&query, now()).unwrap();
+                client.pump(&mut pool);
+                server.pump(&mut pool);
+                assert_eq!(server.receive(&mut buffer), QUERY.len());
+                assert_eq!(buffer, QUERY);
+                server.stream.write(&answer, now()).unwrap();
+                server.pump(&mut pool);
+                client.pump(&mut pool);
+                assert_eq!(client.receive(&mut buffer), ANSWER.len());
+                assert_eq!(buffer, ANSWER);
+            }
+        });
+        assert_eq!(count, 0, "a steady exchange with a queue of {queue} allocated");
+    }
 }
 
 #[test]
@@ -300,8 +294,8 @@ fn an_own_output_whose_lease_the_allocator_refuses_ends_the_connection_with_over
     // With no free slot, the write seals into the own output.
     let held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
     client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
-    // The one allocation of the lease of the own output: its bytes and its credit.
-    let lease = Lease::owner_layout::<(Vec<u8>, Credit)>();
+    // The one allocation of the lease of the own output: its bytes and their charge.
+    let lease = Lease::owner_layout::<(Vec<u8>, Permit)>();
     counting::REFUSE.set(Some(lease));
     let output = client.stream.output(&mut pool);
     counting::REFUSE.set(None);
@@ -312,79 +306,73 @@ fn an_own_output_whose_lease_the_allocator_refuses_ends_the_connection_with_over
     drop(held);
 }
 
+/// Both come back in a moment, so the connection must not end.
 #[test]
-fn a_record_after_own_output_that_waits_goes_after_it() {
-    let mut pool = pool(2);
-    let (client_config, server_config) = configs();
-    let (budget, clock, queue) = (budget(), now().domain(), LIMITS.queue);
-    // A client of the low-level calls: a plaintext queue of 16 regions, and a ciphertext queue of
-    // 2, so its own output can wait behind a full queue while the record layer still seals.
-    let plaintext = (
-        Inbound::new(queue, &budget).unwrap(),
-        Outbound::new(queue, &budget).unwrap(),
-    );
-    let engine = Client::new(HEAD, BODY, LIMITS.tls.turn, &plaintext.1, &budget).unwrap();
-    let tls = Tls::client(&client_config, "server.test", engine, plaintext, LIMITS.tls, &budget).unwrap();
-    let two = NonZeroUsize::new(2).unwrap();
-    let ciphertext = (
-        Inbound::new(two, &budget).unwrap(),
-        Outbound::new(two, &budget).unwrap(),
-    );
-    let mut client = Connection::new(tls, ciphertext.0, ciphertext.1, Some(clock)).unwrap();
-    let (near, far) = Pipe::pair();
-    let wire = Rc::clone(&near.outbox);
-    let mut near = Tcp::new(near).unwrap();
-    let mut server = End {
-        stream: Stream::accept(&server_config, LIMITS, clock, &budget).unwrap(),
-        tcp: Tcp::new(far).unwrap(),
-    };
-    let mut turn = |client: &mut Connection<Tls<Client>>, server: &mut End, pool: &mut Pool| {
-        client.drive(Some(now())).unwrap();
-        near.pump(client, pool).unwrap();
-        server.pump(pool);
-    };
-    for _ in 0..64 {
-        turn(&mut client, &mut server, &mut pool);
-    }
-    assert!(server.stream.negotiated().is_some(), "the handshake did not complete");
-    let write = |client: &mut Connection<Tls<Client>>, bytes: &'static [u8]| {
-        let pushed = client.parts().0.parts().1.push(Lease::from(bytes));
-        assert!(pushed.is_ok(), "the plaintext queue has a place");
-    };
-    // With no free slot, each write seals into the own output. An ordered driver admits each
-    // output, and the kernel accepts none of them yet, so the ciphertext queue fills.
-    let held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
-    let (mut queries, mut admitted) = (0, 0);
-    loop {
-        write(&mut client, &QUERY);
-        queries += 1;
-        let Some(output) = client.output(&mut pool) else { break };
-        wire.borrow_mut().extend(output.region.bytes());
-        admitted = client.admit(output.id).unwrap();
-    }
-    // The last query waits in the own output, behind the full queue. A free slot is there for the
-    // answer, which must go after the query.
-    drop(held);
-    write(&mut client, &ANSWER);
-    assert!(client.output(&mut pool).is_none(), "the queue is full");
-    // The kernel accepts each admitted byte, and the driver takes the next outputs at once, with
-    // no drive between, as a write loop does.
-    client.accept_through(admitted).unwrap();
-    while let Some(output) = client.output(&mut pool) {
-        wire.borrow_mut().extend(output.region.bytes());
-        client.ack(output.id, output.region.initialized()).unwrap();
-    }
-    let (mut received, mut buffer) = (Vec::new(), Vec::with_capacity(4096));
-    for _ in 0..64 {
-        turn(&mut client, &mut server, &mut pool);
-        while server.receive(&mut buffer) > 0 {
-            received.extend_from_slice(&buffer);
+fn output_with_no_free_slot_on_a_full_budget_waits_for_the_first_that_returns() {
+    for returns in ["a slot", "the budget"] {
+        let (mut pool, memory) = (pool(4), budget());
+        let (mut client, mut server) = connected_with(&mut pool, LIMITS, &memory);
+        let mut held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
+        let mut rest = Some(memory.reserve(memory.available()).unwrap());
+        client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+        let next = client.pump(&mut pool);
+        assert!(
+            matches!(
+                next,
+                Next::Wait {
+                    slot: true,
+                    capacity: true,
+                    ..
+                }
+            ),
+            "the client gave {next:?}"
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(client.stream.capacity_wait().unwrap().poll(&mut cx).is_pending());
+        if returns == "a slot" {
+            drop(held.pop());
+        } else {
+            rest = None;
+            assert!(client.stream.capacity_wait().unwrap().poll(&mut cx).is_ready());
         }
+        client.pump(&mut pool);
+        held.clear();
+        server.pump(&mut pool);
+        let mut buffer = Vec::with_capacity(4096);
+        assert_eq!(
+            (server.receive(&mut buffer), &buffer[..]),
+            (QUERY.len(), &QUERY[..]),
+            "{returns} gave the output no region"
+        );
+        drop(rest);
     }
-    let mut expected = QUERY.repeat(queries);
-    expected.extend_from_slice(&ANSWER);
-    assert_eq!(queries, 3, "the queue took two queries, and the third waits");
-    assert_eq!(received, expected, "the records came out of their order");
+}
+
+/// An ordered driver, such as rsasync, sends each region on its own. So a small write goes into a slot
+/// with no allocation, also while the driver owns a region, and a large write goes into one region.
+/// The rest of the large write waits as plaintext, with no copy.
+#[test]
+fn an_ordered_driver_gets_small_writes_in_slots_and_a_large_write_in_one_bounded_region() {
+    let mut pool = pool(4);
+    let (mut client, _server) = connected(&mut pool);
+    let query = Lease::from(&QUERY[..]);
+    let mut owned = [const { None }; 3];
+    let ((), count) = allocations(|| {
+        for place in &mut owned {
+            client.stream.write(&query, now()).unwrap();
+            let output = client.stream.output(&mut pool).unwrap();
+            client.stream.admit(output.id).unwrap();
+            *place = Some(output.region);
+        }
+    });
+    assert_eq!(count, 0, "a small write allocated");
+    client.stream.write(&Lease::from(vec![b'd'; 1 << 20]), now()).unwrap();
+    let output = client.stream.output(&mut pool).unwrap();
+    client.stream.admit(output.id).unwrap();
+    // One record for each entry of the queue: 3 of the 16 entries hold the small writes. A record
+    // adds a 5-byte header, its content type, and a 16-byte tag to its 16 KiB.
+    assert_eq!(output.region.initialized(), 13 * (16 * 1024 + 5 + 1 + 16));
+    assert!(client.stream.output(&mut pool).is_none(), "the client sealed more");
 }
 
 #[test]

@@ -235,8 +235,7 @@ read them.
 
 `accepted` counts body bytes, never the head, the chunk framing, or the frame headers of HTTP/2.
 Over TCP the count is exact. Over TLS a record counts when the transport accepted each of its
-bytes, so the count is in whole records of at most 16 KiB. When the key changes inside one write,
-which is rare, the bytes of that write count when its last record went.
+bytes, so the count is in whole records of at most 16 KiB.
 
 On HTTP/1.1, `delivery` gives the delivery of the last exchange until the next request. On
 HTTP/2, it gives the delivery of the stream until you close it, and then `None`. A client that

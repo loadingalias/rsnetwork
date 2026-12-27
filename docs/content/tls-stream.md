@@ -124,8 +124,9 @@ If TCP input ends inside a record, the read returns `Kind::Partial` with
 complete records that the transport accepted. Each record holds at most 16 KiB.
 Neither count tells you how much the peer read.
 
-The stream seals at most one written region for each entry of its queue before the transport
-accepts its records. Then `write` refuses with `Kind::Overload` until output goes.
+The stream seals at most one record, of at most 16 KiB, for each entry of its queue before the
+transport accepts them. The written regions after them wait as views, with no copy. When the queue
+is full, `write` refuses with `Kind::Overload` until output goes.
 
 ## Evidence
 

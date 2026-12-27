@@ -111,11 +111,13 @@ impl<E: Engine> Connection<Tls<E>> {
 
 impl Tunnel {
     pub(super) fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        let outer = self.outer.as_mut().and_then(|tls| tls.capacity_wait());
-        outer.or_else(|| match &mut self.connect {
-            Some(Connect::Http(connect)) => connect.capacity_wait(),
-            _ => None,
-        })
+        CapacityWait::first([
+            self.outer.as_mut().and_then(|tls| tls.capacity_wait()),
+            match &mut self.connect {
+                Some(Connect::Http(connect)) => connect.capacity_wait(),
+                _ => None,
+            },
+        ])
     }
 
     pub(super) fn drive<E: Engine>(

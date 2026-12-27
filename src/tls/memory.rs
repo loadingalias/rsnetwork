@@ -306,8 +306,9 @@ impl Promised {
 pub(crate) struct Held {
     budget: Budget,
     credit: Credit,
-    /// The wait for the units of the next call. It goes at the hand-off, and when the connection
-    /// ends: a place that it kept would stop each connection behind it.
+    /// The wait for the units of the next call, and after the handshake over TCP for those of the
+    /// next records. It stops when the connection ends: a place that it kept would hold back each
+    /// connection behind it. QUIC drops it after the handshake.
     pub(crate) wait: Option<CapacityWait>,
     /// The state that the configuration fixes, until the hand-off.
     state: u64,
@@ -398,7 +399,6 @@ impl Held {
 
     /// At the hand-off: the state of the kernel connection, with `peer` bytes of chain that it keeps.
     pub(crate) fn hand_off(&mut self, kernel: u64, peer: u64) {
-        self.wait = None;
         self.state = 0;
         self.chain = 0;
         self.sessions = 0;

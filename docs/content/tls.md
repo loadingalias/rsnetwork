@@ -306,10 +306,11 @@ see [send HTTP/1.1 and HTTP/2 requests with a deadline](client.md). For a server
 does, and ALPN selects HTTP/1.1 or HTTP/2: see [serve HTTP/1.1 and HTTP/2 requests](server.md). For a protocol other than HTTP, `tls::Stream` gives
 a byte stream over TLS: see [send a byte stream over TLS](tls-stream.md).
 
-The record layer seals at most one plaintext region for each entry of the plaintext output queue
-before the transport accepts its records. Then it waits until the transport accepts output. Thus
-the bytes in flight stay bounded, and the server can tell which body bytes the transport
-accepted.
+The record layer seals at most one record of data, of at most 16 KiB, for each entry of the plaintext
+output queue before the transport accepts them. The plaintext after them waits as views of your
+regions, with no copy. So with the default queue of 16 entries, a body part of any size costs a
+connection at most about 256 KiB of ciphertext. The server can also tell which body bytes the
+transport accepted.
 
 ## Receive forms and their copies
 
@@ -358,22 +359,31 @@ nothing. Receive into a region of the host: its bytes follow that record, and no
 
 A drive queues the plaintext of the engine. The connection seals it into records when the
 transport asks for output, with `Connection::output(&mut pool)`. `pool` is the pool of the host,
-for example the receive pool of the loop, or a pool of registered buffers of io_uring:
+for example the receive pool of the loop, or a pool of registered buffers of io_uring. Each call
+gives one region:
 
-1. `output(&mut pool)` takes a free slot of the pool, and seals each waiting record into it. Several
-   records share one slot, so they go out in one write. A sent byte costs only its encryption.
+1. `output(&mut pool)` takes a free slot of the pool, and seals each waiting record that fits into it.
+   Several records share one slot. A sent byte costs only its encryption.
 2. The slot comes back as an `Output`, at its address. It returns to the pool when the transport
    releases its last view.
-3. A slot that holds no record goes back at once, so an idle connection holds no slot.
+3. The next call seals the records after them into the next region. Take several outputs, and send
+   them with one gather write.
 
-When the next record does not fit in the rest of a slot, the slot ends, and the records after it go
-into the own output of the connection, in their order. A record of data can end early to fill the
-slot. With no free slot, or with slots smaller than a record of one byte (23 bytes), the records go
-into the own output of the connection, which its budget charges, so a send never waits for a slot.
-The handshake flights and the alerts go into the own output too. A record never goes out before
-bytes of the own output that waited ahead of it. `close_notify` goes after the last plaintext that
-the engine queued. `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` take the
-pool in the same call.
+With no free slot, or with slots that cannot hold the next record, the connection seals into a region
+of its own, which its budget charges:
+
+- The region holds all the records that wait, or one record when the budget cannot pay for more.
+- When the budget cannot pay for one record, the output
+  [waits for capacity](limits.md#wait-for-capacity), and the connection does not end. A slot that
+  returns to the pool also ends this wait.
+
+An [ordered driver](adapters.md#give-output-to-an-ordered-driver) sends each region on its own. There
+the connection takes a slot only when the slot holds all the records that wait. Else they go into one
+region of the connection, and leave with one send.
+
+The handshake flights go into regions of the connection too. `close_notify` goes after the last
+plaintext that the engine queued. `client::Http1`, `client::Http2`, `server::Http`, and
+`tls::Stream` take the pool in the same call.
 
 `handshake` counts the bytes of a handshake message after the handshake, for example a session
 ticket, that arrives in two or more records or received regions. These parts join in a buffer of
@@ -532,7 +542,7 @@ When the engine ends, the connection sends `close_notify` before its terminal tu
 | --- | --- |
 | `input_bytes` | The capacity of each input region that the connection allocates, at least `RECORD_BYTES_MAX` (16 645 bytes). A connection allocates one only when the receive pool of the host cannot give a slot: see [input regions from the pool of the host](#input-regions-from-the-pool-of-the-host). It also bounds the largest handshake message: rustls joins a message of the handshake in the input region, and the record layer joins a message after the handshake in a buffer of at most this size |
 | `key_records_max` | The most records that one key of this end encrypts, at least 2: the last of them is a KeyUpdate. `u64::MAX` gives the confidentiality limit of the suite. A smaller value changes the key more often |
-| `turn` | The bytes and records that one drive decrypts and encrypts |
+| `turn` | The bytes and records that one drive decrypts |
 
 `Tls::client` and `Tls::server` refuse with `Kind::Misuse` when `input_bytes` is smaller than
 `RECORD_BYTES_MAX`, or `key_records_max` is smaller than 2.

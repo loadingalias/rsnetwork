@@ -1,9 +1,10 @@
 //! The send and close checks of the rsasync binding (N108 on the local workers, N109 on the
 //! movable pool): a write returns when the send queue of the stream took its output, and the
 //! driver sends it in order with no further call; a write that finds no room waits, and completes
-//! one time; a reset reaches the write and the close that wait; a server that drops ends its
-//! handlers; and handlers that wait with each receive buffer stop no other connection (N140). Each
-//! case runs in each mode, on a runtime of its own.
+//! one time; a TLS write that a full budget holds back goes on with a slot that returns (N142); a
+//! reset reaches the write and the close that wait; a server that drops ends its handlers; and
+//! handlers that wait with each receive buffer stop no other connection (N140). Each case runs in
+//! each mode, on a runtime of its own.
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
@@ -27,11 +28,13 @@ use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Waker};
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::task::Wake;
 use std::thread;
 use std::time::Instant;
 
@@ -39,7 +42,9 @@ use rsasync::driver::TcpOptions;
 use rsasync::runtime::ReceiveBuffers;
 use rsnetwork::body::Part;
 use rsnetwork::buffer::{Buffer as _, Lease};
+use rsnetwork::capacity::Budget;
 use rsnetwork::client::Request;
+use rsnetwork::host::Pools;
 use rsnetwork::tls::{self, StreamLimits};
 use rsnetwork::value::{Authority, Method, Target};
 use rsnetwork_rsasync::Clock;
@@ -94,6 +99,15 @@ impl Drop for Resource {
     }
 }
 
+/// A waker that records its wake.
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Waits on this thread until `released`, at most [`PATIENCE`].
 fn released(released: &AtomicBool) {
     let start = Instant::now();
@@ -113,9 +127,12 @@ each_mode! {
         mode::connect_with(address, options).await
     }
 
-    /// A TLS client stream before its handshake, and the task of its server, which gives the server
-    /// stream after the handshake. The server socket has a small receive buffer.
-    async fn tls_connect() -> (Stream<mode::Tcp>, rsasync::task::JoinHandle<Stream<mode::Tcp>>) {
+    /// A TLS client stream before its handshake, on `memory` and `pools`, and the task of its server,
+    /// which gives the server stream after the handshake. The server socket has a small receive buffer.
+    async fn tls_connect(
+        memory: &Budget,
+        pools: Pools,
+    ) -> (Stream<mode::Tcp>, rsasync::task::JoinHandle<Stream<mode::Tcp>>) {
         let options = TcpOptions {
             receive_buffer: Some(KERNEL_BUFFER),
             ..TcpOptions::default()
@@ -129,16 +146,18 @@ each_mode! {
             stream
         });
         let config = support::client_config();
-        let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), &support::budget()).unwrap();
-        (
-            Stream::new(core, connect(address).await, support::pools()).unwrap(),
-            serving,
-        )
+        let core = tls::Stream::connect(&config, "server.test", LIMITS, Clock.domain(), memory).unwrap();
+        (Stream::new(core, connect(address).await, pools).unwrap(), serving)
     }
 
     /// A TLS client stream and its server, after their handshake.
     async fn tls_pair() -> (Stream<mode::Tcp>, Stream<mode::Tcp>) {
-        let (mut client, serving) = tls_connect().await;
+        tls_pair_on(&support::budget(), support::pools()).await
+    }
+
+    /// As [`tls_pair`], with a client on `memory` and `pools`.
+    async fn tls_pair_on(memory: &Budget, pools: Pools) -> (Stream<mode::Tcp>, Stream<mode::Tcp>) {
+        let (mut client, serving) = tls_connect(memory, pools).await;
         client.handshake().await.unwrap();
         (client, serving.await.unwrap())
     }
@@ -232,8 +251,8 @@ each_mode! {
 
     #[test]
     fn a_tls_write_returns_when_the_send_queue_has_each_of_its_records_also_before_the_handshake() {
-        // One write of more plaintext than the core seals at once (16 outputs, about 256 KiB): the
-        // server reads in a task of its own, and the client makes no call after the write.
+        // One write of more plaintext than the core seals ahead of the kernel: the server reads in a
+        // task of its own, and the client makes no call after the write.
         mode::run(|| async {
             const LENGTH: usize = 1 << 20;
             let (mut client, mut server) = tls_pair().await;
@@ -247,12 +266,37 @@ each_mode! {
         // handshake before it returns.
         mode::run(|| async {
             const LENGTH: usize = 4096;
-            let (mut client, serving) = tls_connect().await;
+            let (mut client, serving) = tls_connect(&support::budget(), support::pools()).await;
             let reading = mode::spawn(async move { read_all(&mut serving.await.unwrap(), LENGTH).await });
             client.write(&Lease::from(region(1, LENGTH))).await.unwrap();
             let bytes = within(reading).await.unwrap();
             assert!(bytes == region(1, LENGTH), "the stream came out of its order");
             drop(client);
+        });
+    }
+
+    #[test]
+    fn a_tls_write_that_a_full_budget_holds_back_goes_out_in_a_slot_that_returns() {
+        mode::run(|| async {
+            let memory = support::budget();
+            let pools = Pools::new(&memory, NonZeroU32::MIN, Layout::array::<u8>(tls::RECORD_BYTES_MAX).unwrap());
+            let (mut client, mut server) = tls_pair_on(&memory, pools.clone()).await;
+            // Another connection of the worker has the only slot, and the budget has no unit.
+            let slot = pools.with(|pool| pool.acquire().unwrap()).unwrap();
+            let rest = memory.reserve(memory.available()).unwrap();
+            let data = Lease::from(&b"data"[..]);
+            let mut write = pin!(client.write(&data));
+            // The write waits with a waker of the test, so only a wake of the write tells that it
+            // can go on.
+            let woken = Arc::new(Woken(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&woken));
+            let waits = write.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(waits.is_pending(), "the write found a region");
+            drop(slot);
+            assert!(woken.0.load(Ordering::Relaxed), "the returned slot woke no write");
+            drop(rest);
+            within(write).await.unwrap();
+            assert_eq!(read_all(&mut server, 4).await, b"data");
         });
     }
 

@@ -211,9 +211,9 @@ pub enum Next {
         read: bool,
         /// Wait until the socket can write.
         write: bool,
-        /// Wait until a slot returns to the pool: the connection waits for input, and each slot
-        /// is in use. [`Pool::arm`] wakes the loop at the next return. The connection holds no
-        /// slot while it waits.
+        /// Wait until a slot returns to the pool: the connection waits for input or for capacity,
+        /// and each slot is in use. [`Pool::arm`] wakes the loop at the next return. The connection
+        /// holds no slot while it waits.
         slot: bool,
         /// Wait until [`Io::poll_verdict`] is ready: the host trust service decided on the server
         /// of a TLS client with `tls::Trust::Host`, or the parent of an attached channel told it
@@ -342,12 +342,14 @@ impl<S: Socket> Tcp<S> {
         if moved || again || self.held.is_some() {
             return Ok(Next::Now);
         }
+        let capacity = connection.capacity_wait().is_some();
         Ok(Next::Wait {
             read: input && !starved,
             write: self.short,
-            slot: input && starved,
+            // TLS output that waits for capacity can also go into a slot.
+            slot: starved || capacity && pool.acquire().is_err(),
             verdict,
-            capacity: connection.capacity_wait().is_some(),
+            capacity,
             deadline,
         })
     }
