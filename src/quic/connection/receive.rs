@@ -439,8 +439,7 @@ impl Connection {
                 Record::Limit(_) | Record::Control(_, _) => self.streams.lost_control(record),
                 Record::Channel(channel, frame) => self.channels.lost(channel, frame),
                 Record::Range(range) => {
-                    let places = (retry.len(), retry.capacity(), size_of::<DataRange>());
-                    if grow(places, credit, |n| retry.try_reserve_exact(n).is_ok()).is_err() {
+                    if grow(retry, 1, credit).is_err() {
                         return false;
                     }
                     retry.push_back(range);

@@ -17,7 +17,7 @@ use crate::time::{Deadline, Instant};
 use crate::value::MethodKind;
 
 use super::frame::{self, Integer, Kind as Frame, Part, Stream, StreamType};
-use super::send::{CONTROL, CRITICAL_STREAMS, DECODER, ENCODER, Output, integer};
+use super::send::{CONTROL, CRITICAL_STREAMS, DECODER, ENCODER, HEADER, Output, URGENCIES, integer};
 
 /// Local limits for an HTTP/3 connection. QUIC owns stream and connection flow control.
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +28,9 @@ pub struct Limits {
     pub field_section_bytes: usize,
     /// Aggregate capacity of blocked field sections and the stream bytes held behind them.
     pub blocked_bytes: usize,
-    /// Bytes for SETTINGS, each control frame with one identifier, and each outgoing critical stream buffer.
+    /// Bytes for SETTINGS, each control frame with one identifier, and each outgoing critical
+    /// stream buffer. The connection also keeps room for one frame of this size. Thus a response
+    /// head that fits in it goes out while the budget is full.
     pub control_bytes: usize,
     /// Local QPACK decoder limits, including the maximum decoded field size.
     pub decoder: qpack::Limits,
@@ -222,7 +224,7 @@ pub enum Event {
     Body(StreamId, BodyPart),
     /// The peer stopped reading this direction with its application code. A server gives it only
     /// after the request of the stream: a stop before it rejects the request with
-    /// [`Code::RequestRejected`], which ends its body as a reset.
+    /// [`Code::RequestRejected`], which ends its body as cancelled.
     Stopped(StreamId, u64),
     /// The peer began or narrowed graceful shutdown. This is the first excluded identifier.
     GoAway(u64),
@@ -246,15 +248,17 @@ pub(super) fn misuse(reason: &'static str) -> Error {
     HostError::new(Kind::Misuse, reason).into()
 }
 
-/// A copy of `data` in a slot of `pool`, or in a region of its own, charged to `budget`, when the
-/// pool has no free slot. `data` fits in a slot.
-pub(super) fn copy(data: &[u8], pool: &mut Pool, budget: &Budget) -> Option<Lease> {
-    if let Ok(slot) = pool.acquire() {
+/// A copy of `data` in a slot of `headers`, when it fits and one is free, or in a region of its own
+/// that the first of `budgets` with room pays for.
+pub(super) fn copy(data: &[u8], headers: &mut Pool, budgets: [&Budget; 2]) -> Option<Lease> {
+    if data.len() <= HEADER
+        && let Ok(slot) = headers.acquire()
+    {
         let mut out = WriteLoan::new(slot);
-        assert_eq!(out.fill_from(data), data.len(), "the data fits in a slot");
+        out.fill_from(data);
         return Some(Lease::from(out.into_inner()));
     }
-    copied(data, budget)
+    budgets.into_iter().find_map(|budget| copied(data, budget))
 }
 
 pub(super) struct Scratch {
@@ -269,8 +273,8 @@ impl Scratch {
             charge,
         })
     }
-    pub(super) fn drain(&mut self, pool: &mut Pool, budget: &Budget) -> Option<Lease> {
-        let lease = copy(self.loan.filled(), pool, budget)?;
+    pub(super) fn drain(&mut self, headers: &mut Pool, budgets: [&Budget; 2]) -> Option<Lease> {
+        let lease = copy(self.loan.filled(), headers, budgets)?;
         let mut buffer = mem::replace(&mut self.loan, WriteLoan::new(Vec::new())).into_inner();
         buffer.clear();
         self.loan = WriteLoan::new(buffer);
@@ -374,6 +378,8 @@ enum Unblock {
 /// needs at most 6 bytes, `u=7, i`, so a longer value is ignored, as a value that does not parse
 /// is, and the engine keeps no more of it.
 const PRIORITY_VALUE_MAX: usize = 64;
+/// The places for the SETTINGS identifiers above 63, which extensions and reserved settings use.
+const LARGE_SETTINGS_MAX: usize = 8;
 
 /// The PRIORITY_UPDATE that the control stream of the client carries now.
 struct Update {
@@ -422,8 +428,8 @@ pub struct Connection {
     control: frame::Decoder,
     settings: Settings,
     settings_seen: u64,
-    /// Identifiers above 63 need storage only until the end of SETTINGS.
-    large_settings: Option<(Vec<u64>, Permit)>,
+    /// The first identifiers above 63 in the SETTINGS of the peer, or 0 for a free place.
+    large_settings: [u64; LARGE_SETTINGS_MAX],
     pub(super) peer: Option<Settings>,
     pub(super) peer_goaway: Option<u64>,
     pub(super) local_goaway: Option<u64>,
@@ -509,7 +515,8 @@ impl Connection {
             Side::Client => 0,
         };
         let (retained, retained_charge) = storage(retained_max, budget).ok_or(ROOM)?;
-        transport.promise_http3(limits.settings().map(|(_, value)| value))?;
+        let settings = limits.settings().map(|(_, value)| value);
+        transport.promise_http3(settings, CRITICAL_STREAMS, URGENCIES)?;
         Ok(Self {
             side,
             limits,
@@ -530,7 +537,7 @@ impl Connection {
             }),
             settings: Settings::default(),
             settings_seen: 0,
-            large_settings: None,
+            large_settings: [0; LARGE_SETTINGS_MAX],
             peer: None,
             peer_goaway: None,
             local_goaway: None,
@@ -681,7 +688,7 @@ impl Connection {
         }
         if !self.out.started() {
             // QUIC gives no event before the parameters of the peer, so no input waits here.
-            let early = self.early && q.streams_left(Direction::Unidirectional) >= CRITICAL_STREAMS;
+            let early = self.early && q.streams_left(Direction::Unidirectional) >= CRITICAL_STREAMS as u64;
             if q.peer_parameters().is_none() && !early {
                 return Ok(Step::Wait);
             }
@@ -728,7 +735,7 @@ impl Connection {
                 if r.suffix.is_some() || r.suffix_fin {
                     let fin = mem::take(&mut r.suffix_fin);
                     let Some(bytes) = r.suffix.take().map_or_else(|| Some(empty()), Scratch::lease) else {
-                        return Ok(self.refuse(q, i, Code::ExcessiveLoad)?.map_or(Step::Again, Step::Event));
+                        return Ok(self.shed(q, i)?.map_or(Step::Again, Step::Event));
                     };
                     self.input = Some(Input {
                         id,
@@ -868,7 +875,7 @@ impl Connection {
                     self.byte_turn,
                 ) {
                     Ok(used) => r.at += used,
-                    Err(_) => return self.refuse(q, i, Code::ExcessiveLoad),
+                    Err(_) => return self.shed(q, i),
                 }
             }
             if r.at == r.bytes.initialized() {
@@ -953,16 +960,18 @@ impl Connection {
                         .expect("a field section lies in the input")
                 } else {
                     if state.join.is_none() {
-                        state.join = Some(Scratch::new(state.section_len, &self.budget)?);
+                        state.join = Scratch::new(state.section_len, &self.budget).ok();
                     }
-                    let join = state.join.as_mut().expect("the header has a join");
+                    let Some(join) = &mut state.join else {
+                        return self.shed(q, i);
+                    };
                     assert_eq!(join.loan.fill_from(bytes), bytes.len());
                     if !end {
                         return Ok(None);
                     }
-                    match state.join.take().expect("the last part ends the join").lease() {
+                    match state.join.take().and_then(Scratch::lease) {
                         Some(section) => section,
-                        None => return self.refuse(q, i, Code::ExcessiveLoad),
+                        None => return self.shed(q, i),
                     }
                 };
                 return self.decode(q, i, section);
@@ -997,15 +1006,9 @@ impl Connection {
             Ok(()) => {}
             Err(qpack::DecodeError::Blocked) => {
                 let size = section.initialized();
-                if size > self.limits.blocked_bytes - self.blocked_used {
-                    return self.refuse(q, i, Code::ExcessiveLoad);
-                }
-                let Ok(mut owned) = Scratch::new(size, &self.budget) else {
-                    return self.refuse(q, i, Code::ExcessiveLoad);
-                };
-                assert_eq!(owned.loan.fill_from(section.bytes()), section.initialized());
-                let Some(blocked) = owned.lease() else {
-                    return self.refuse(q, i, Code::ExcessiveLoad);
+                let fits = size <= self.limits.blocked_bytes - self.blocked_used;
+                let Some(blocked) = fits.then(|| copied(section.bytes(), &self.budget)).flatten() else {
+                    return self.shed(q, i);
                 };
                 self.blocked_used += size;
                 self.requests[i].blocked = Some(blocked);
@@ -1058,7 +1061,8 @@ impl Connection {
         match result {
             Ok(e) => Ok(e),
             Err(Refusal::Malformed) => self.refuse(q, i, Code::Message),
-            Err(Refusal::TooLarge | Refusal::Capacity) => self.refuse(q, i, Code::ExcessiveLoad),
+            Err(Refusal::TooLarge) => self.refuse(q, i, Code::ExcessiveLoad),
+            Err(Refusal::Capacity) => self.shed(q, i),
         }
     }
 
@@ -1095,6 +1099,22 @@ impl Connection {
             s.loan.filled().len() as u64
         }))
     }
+    /// Ends request `i`, for which this end has no room. A server that did not give the request up
+    /// did no work for it, so its client can send it again (RFC 9114, section 4.1.1).
+    fn shed(&mut self, q: &mut quic::Connection, i: usize) -> Result<Option<Event>, Error> {
+        let fresh = self.side == Side::Server && self.requests[i].recv == Phase::Head;
+        self.refuse(
+            q,
+            i,
+            if fresh {
+                Code::RequestRejected
+            } else {
+                Code::RequestCancelled
+            },
+        )
+    }
+
+    /// Ends both directions of request `i` with `c`, and gives the end of its body.
     fn refuse(&mut self, q: &mut quic::Connection, i: usize, c: Code) -> Result<Option<Event>, Error> {
         let id = self.requests[i].id;
         let held = self.cancel_decode(i)?;
@@ -1107,12 +1127,10 @@ impl Connection {
         r.recv = Phase::End;
         r.send = Phase::End;
         r.settled = true;
-        let outcome = if c == Code::RequestIncomplete {
-            Outcome::Truncated
-        } else if c == Code::Message {
-            Outcome::Malformed
-        } else {
-            Outcome::Reset(Some(c as u64))
+        let outcome = match c {
+            Code::RequestIncomplete => Outcome::Truncated,
+            Code::Message => Outcome::Malformed,
+            _ => Outcome::Cancelled,
         };
         Ok(Some(Event::Body(id, BodyPart::End(outcome))))
     }
@@ -1156,36 +1174,28 @@ impl Connection {
         Ok(Some(Event::Body(id, BodyPart::End(Outcome::Reset(Some(code))))))
     }
 
+    /// Takes one setting of the peer. The check for a repeated identifier is optional (RFC 9114,
+    /// section 7.2.4), so a large one that finds no place has no check.
     fn setting(&mut self, id: u64, value: u64) -> Result<(), Error> {
-        if id < 64 {
-            let bit = 1 << id;
-            if self.settings_seen & bit != 0 {
-                return Err(Code::Settings.into());
-            }
-            self.settings_seen |= bit;
-            match id {
-                1 => self.settings.qpack.table_bytes = value,
-                6 => self.settings.field_section_bytes = Some(value),
-                7 => self.settings.qpack.blocked_streams = value,
-                8 if value > 1 => return Err(Code::Settings.into()),
-                8 => self.settings.enable_connect_protocol = value == 1,
-                _ => {}
-            }
+        let repeated = if id < 64 {
+            let seen = self.settings_seen;
+            self.settings_seen |= 1 << id;
+            seen == self.settings_seen
         } else {
-            // A further large identifier needs at least two bytes and its value needs one.
-            let left = usize::try_from(self.control.left()).map_err(|_| Code::ExcessiveLoad)?;
-            let (ids, _) = match &mut self.large_settings {
-                Some(seen) => seen,
-                None if left < 3 => return Ok(()),
-                None => self
-                    .large_settings
-                    .insert(storage(1 + left / 3, &self.budget).ok_or(ROOM)?),
-            };
-            let Err(at) = ids.binary_search(&id) else {
-                return Err(Code::Settings.into());
-            };
-            assert!(ids.len() < ids.capacity());
-            ids.insert(at, id);
+            let mut places = self.large_settings.iter_mut();
+            let place = places.find(|seen| **seen == 0 || **seen == id);
+            place.is_some_and(|seen| mem::replace(seen, id) == id)
+        };
+        if repeated {
+            return Err(Code::Settings.into());
+        }
+        match id {
+            1 => self.settings.qpack.table_bytes = value,
+            6 => self.settings.field_section_bytes = Some(value),
+            7 => self.settings.qpack.blocked_streams = value,
+            8 if value > 1 => return Err(Code::Settings.into()),
+            8 => self.settings.enable_connect_protocol = value == 1,
+            _ => {}
         }
         Ok(())
     }
@@ -1401,7 +1411,6 @@ impl Connection {
                         )
                     )
                 {
-                    self.large_settings = None;
                     self.encoder.set_peer(self.settings.qpack).map_err(|_| Code::Settings)?;
                     self.peer = Some(self.settings);
                     event = Some(Event::Settings(self.settings));

@@ -1,7 +1,7 @@
 //! Admission and ordered output for the three critical streams and each request.
 
 use core::alloc::Layout;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::VecDeque;
 
 use super::connection::{Code, Connection, Error, Limits, Phase, ROOM, Scratch, copy, empty, misuse, send_priority};
@@ -11,7 +11,7 @@ use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
 use crate::drive::storage;
 use crate::h2::message;
-use crate::message::{LEASE_REFUSED, charged, region};
+use crate::message::{LEASE_REFUSED, charged, lease_size, region};
 use crate::priority::Priority;
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
@@ -22,16 +22,17 @@ pub(super) const CONTROL: usize = 0;
 pub(super) const ENCODER: usize = 1;
 pub(super) const DECODER: usize = 2;
 /// The unidirectional streams that each end opens first (RFC 9114, section 6.2).
-pub(super) const CRITICAL_STREAMS: u64 = 3;
+pub(super) const CRITICAL_STREAMS: usize = 3;
+/// The QUIC urgencies in use: 0 for the critical streams, and those of [`send_priority`].
+pub(super) const URGENCIES: usize = 9;
 const PREFIX_ROOM: usize = HEADER + 22;
 /// The room of the header of a frame: its type and its length, two variable-length integers.
-const HEADER: usize = 16;
+pub(super) const HEADER: usize = 16;
 pub(super) const REQUEST_PRIORITY: quic::Priority = send_priority(Priority::DEFAULT);
 
 struct Critical {
     id: Option<StreamId>,
     bytes: Scratch,
-    reserve: Pool,
     waiting: bool,
     busy: bool,
     staged: u64,
@@ -42,8 +43,6 @@ impl Critical {
         Ok(Self {
             id: None,
             bytes: Scratch::new(cap, budget)?,
-            reserve: Pool::new(budget, NonZeroU32::MIN, Layout::array::<u8>(cap).map_err(|_| ROOM)?)
-                .map_err(|_| ROOM)?,
             waiting: false,
             busy: false,
             staged: 0,
@@ -59,7 +58,7 @@ struct Write {
 }
 
 pub(super) struct Output {
-    critical: [Critical; 3],
+    critical: [Critical; CRITICAL_STREAMS],
     writes: VecDeque<Write>,
     _places: Permit,
     attempts: usize,
@@ -68,17 +67,26 @@ pub(super) struct Output {
     /// Encoder-stream bytes promised to field sections and not yet admitted to QUIC.
     encoder_pending: u64,
     encoder_room: usize,
-    /// A slot for the header of a DATA frame for each place of `writes`. A header with no free
-    /// slot copies into a region of its own.
+    /// A slot of [`HEADER`] bytes for each place of `writes`: for the header of a DATA frame, and
+    /// for a few bytes of a critical stream. Other bytes copy into a region of their own.
     headers: Pool,
+    /// The part of the budget that only the frames of this connection use, while the budget is
+    /// full: it has room for one frame of [`Limits::control_bytes`]. The units of a frame come
+    /// back when the peer acknowledged it.
+    reserve: Budget,
+    _reserve: Permit,
+    /// The units of a frame that found no room, until the reserve has them.
+    starved: Option<u64>,
 }
 impl Output {
     pub(super) fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
-        let count = limits.requests.checked_add(3).ok_or(ROOM)?;
+        let count = limits.requests.checked_add(CRITICAL_STREAMS).ok_or(ROOM)?;
         let (writes, places) = storage::<Write>(count, budget).ok_or(ROOM)?;
         let writes = VecDeque::from(writes);
         let slots = u32::try_from(count).ok().and_then(NonZeroU32::new).ok_or(ROOM)?;
         let headers = Pool::new(budget, slots, Layout::new::<[u8; HEADER]>()).map_err(|_| ROOM)?;
+        let units = NonZeroU64::new(lease_size::<Permit>(limits.control_bytes)).ok_or(ROOM)?;
+        let charge = budget.reserve(units.get().saturating_add(Budget::ALLOCATION_BYTES));
         Ok(Self {
             critical: [
                 Critical::new(limits.control_bytes, budget)?,
@@ -93,7 +101,20 @@ impl Output {
             encoder_pending: 0,
             encoder_room: 0,
             headers,
+            _reserve: charge.map_err(|_| ROOM)?,
+            reserve: Budget::try_new(units).map_err(|_| ROOM)?,
+            starved: None,
         })
+    }
+    /// A frame of `bytes` bytes found no room. Gives `false` when the reserve can hold it: then
+    /// [`Connection::regained`] tells when. Refuses a larger frame.
+    fn starve(&mut self, bytes: usize) -> Result<bool, Error> {
+        let units = lease_size::<Permit>(bytes);
+        if units > self.reserve.bound() {
+            return Err(ROOM.into());
+        }
+        self.starved = Some(units);
+        Ok(false)
     }
     pub(super) fn started(&self) -> bool {
         self.critical[DECODER].id.is_some()
@@ -131,7 +152,7 @@ impl Connection {
         if q.protocol() != Some(b"h3") {
             return Err(misuse("HTTP/3 requires the negotiated ALPN name h3"));
         }
-        if q.streams_left(Direction::Unidirectional) < CRITICAL_STREAMS {
+        if q.streams_left(Direction::Unidirectional) < CRITICAL_STREAMS as u64 {
             return Err(Code::StreamCreation.into());
         }
         let limit = usize::try_from(q.local_limits().send_bytes_max).unwrap_or(usize::MAX);
@@ -273,16 +294,12 @@ impl Connection {
         {
             return Ok(None);
         }
-        if let Some(id) = q.open_early(Direction::Bidirectional)? {
-            if let Err(error) = q.set_priority(id, REQUEST_PRIORITY) {
-                q.abort_stream(id, Code::RequestCancelled as u64)?;
-                q.close_stream(id)?;
-                return Err(error.into());
-            }
+        let id = q.open_early(Direction::Bidirectional)?;
+        if let Some(id) = id {
+            q.set_priority(id, REQUEST_PRIORITY)?;
             self.insert(id, self.requests.len());
-            return Ok(Some(id));
         }
-        Ok(None)
+        Ok(id)
     }
 
     /// Queues request or response fields, an informational response, or trailers in message order.
@@ -323,6 +340,18 @@ impl Connection {
         lines: impl Fn() -> I,
         end: bool,
     ) -> Result<(), Error> {
+        Ok(self.try_lines(id, lines, end)?.ok_or(ROOM)?)
+    }
+
+    /// Queues the field section of `lines` on request `id`, or gives `false` while the budget is
+    /// full and the frames before it use the reserve: [`regained`](Self::regained) tells when to
+    /// call again.
+    pub(crate) fn try_lines<'a, I: Iterator<Item = FieldLine<'a>>>(
+        &mut self,
+        id: StreamId,
+        lines: impl Fn() -> I,
+        end: bool,
+    ) -> Result<bool, Error> {
         self.live()?;
         let i = self.index(id)?;
         let r = &self.requests[i];
@@ -376,7 +405,10 @@ impl Connection {
         }
         let needed = self.encoder.needed(lines());
         let cap = PREFIX_ROOM.checked_add(needed).ok_or(ROOM)?;
-        let (mut bytes, charge) = region(cap, &self.budget).ok_or(ROOM)?;
+        let own = || region(cap, &self.out.reserve);
+        let Some((mut bytes, charge)) = region(cap, &self.budget).or_else(own) else {
+            return self.out.starve(cap);
+        };
         bytes.resize(PREFIX_ROOM, 0);
         let mut section = WriteLoan::new(bytes);
         let credit = self.out.encoder_room;
@@ -431,7 +463,14 @@ impl Connection {
         r.queued = true;
         r.method = method;
         r.send = if end { Phase::End } else { next };
-        Ok(())
+        Ok(true)
+    }
+
+    /// Whether a frame found no room before and there is room for it now, so each request can send
+    /// again.
+    pub(crate) fn regained(&mut self) -> bool {
+        let Output { starved, reserve, .. } = &mut self.out;
+        starved.take_if(|units| reserve.available() >= *units).is_some()
     }
 
     /// Queues one DATA frame of any length. Its payload keeps its original backing until QUIC
@@ -459,7 +498,11 @@ impl Connection {
         }
         .write(&mut header)
         .map_err(|_| ROOM)?;
-        let first = copy(&header[..n], &mut self.out.headers, &self.budget).ok_or(ROOM)?;
+        let budgets = [&self.budget, &self.out.reserve];
+        let Some(first) = copy(&header[..n], &mut self.out.headers, budgets) else {
+            self.out.starve(n)?;
+            return Err(ROOM.into());
+        };
         self.log_frame(
             true,
             id,
@@ -559,12 +602,18 @@ impl Connection {
 
     pub(super) fn flush(&mut self, q: &mut quic::Connection) -> Result<(), Error> {
         for k in [CONTROL, DECODER, ENCODER] {
-            let c = &mut self.out.critical[k];
+            let Output {
+                critical,
+                headers,
+                reserve,
+                ..
+            } = &mut self.out;
+            let c = &mut critical[k];
             if c.busy || c.bytes.loan.filled().is_empty() {
                 continue;
             }
             let id = c.id.expect("the critical streams started");
-            let Some(first) = c.bytes.drain(&mut c.reserve, &self.budget) else {
+            let Some(first) = c.bytes.drain(headers, [&self.budget, reserve]) else {
                 c.waiting = true;
                 continue;
             };

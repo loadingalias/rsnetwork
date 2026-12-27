@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use quic_path::*;
 use rsnetwork::buffer::Buffer as _;
-use rsnetwork::capacity::{Budget, Permit};
+use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Ecn;
 use rsnetwork::quic::frame::Direction;
 use rsnetwork::quic::{
@@ -216,11 +216,6 @@ fn a_flood_of_new_handshakes_leaves_an_established_upload_within_1_percent() {
         calm.abs_diff(flooded) * 100 <= calm,
         "{flooded} bytes beside the flood, {calm} with none"
     );
-}
-
-/// Another owner of `budget` takes each unit but `free`.
-fn squeeze(budget: &Budget, free: u64) -> Permit {
-    budget.reserve(budget.available().saturating_sub(free)).unwrap()
 }
 
 #[test]

@@ -187,6 +187,21 @@ can always send, and repeat what was lost. While the budget has no room for more
 A connection whose budget stays full can still reach a deadline, for example
 `Limits::handshake_timeout`.
 
+### HTTP/3 on a full budget
+
+A full budget can refuse one request, and it does not end an HTTP/3 connection. At its start, the
+connection takes the room for its control stream and its two QPACK streams. It also takes one
+reserve of `h3::Limits::control_bytes`, 4 KiB by default. While the budget has no room:
+
+- A response head, a trailer section, or a `100` that fits in the reserve goes out. The next one
+  goes after the client acknowledged it. Until then, `respond` gives `false`, and the same call of
+  a binding waits. A larger head refuses with `Kind::Overload`.
+- A body goes out, because its bytes are your regions.
+- A server rejects each new request with `H3_REQUEST_REJECTED`. The client gets
+  `client::UNPROCESSED`, and it can [send the request again](redirects.md#send-a-request-again).
+- A client refuses a new request, or the response head of one, with `Kind::Overload`. Its other
+  requests go on.
+
 ## Default limits
 
 Each connection type has a default, so a client or a server needs no limit of its own. Each

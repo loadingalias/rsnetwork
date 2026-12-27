@@ -81,16 +81,10 @@ impl Flows {
         if self.spaces.len() >= usize::from(self.limit) || self.next > VARINT_MAX {
             return Err(Error::new(Kind::Overload, "the QUIC side flows reached their limit"));
         }
-        let spaces = &mut self.spaces;
-        grow(
-            (spaces.len(), spaces.capacity(), size_of::<Space>()),
-            &mut self.credit,
-            |n| spaces.try_reserve_exact(n).is_ok(),
-        )
-        .map_err(|_| NO_ROOM)?;
+        grow(&mut self.spaces, 1, &mut self.credit).map_err(|_| NO_ROOM)?;
         let id = SideFlow(self.next);
         self.next += 1;
-        spaces.push(Space {
+        self.spaces.push(Space {
             id,
             next: 0,
             history: History::new(),

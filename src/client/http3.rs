@@ -22,6 +22,7 @@ use crate::watch::{Ends, Waits, Watch};
 const MALFORMED: Error = Error::new(Kind::Malformed, "the server sent a malformed response");
 const SHORT: Error = misuse("the body is shorter than the length of the request");
 const TOO_LARGE: Error = Error::new(Kind::Overload, "the body is longer than its limit");
+const HEAD_REFUSED: Error = Error::new(Kind::Overload, "a limit or the budget refused the response head");
 const CANCELLED: Error = Error::new(Kind::Cancelled, "the application cancelled the request");
 const PARTIAL: Error = Error::new(Kind::Partial, "the stream ended before the end of the request");
 
@@ -361,8 +362,8 @@ impl Http3 {
 
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. QUIC takes a
     /// region larger than its send limit in parts. Refuses with [`Kind::Overload`] while the frame
-    /// before waits for QUIC, so drive first, and with [`Kind::Misuse`] when `data` passes the
-    /// length of the request.
+    /// before waits for QUIC or the budget is full, so drive first, and with [`Kind::Misuse`] when
+    /// `data` passes the length of the request.
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         let len = data.initialized() as u64;
         let out = self.body(stream, now)?.1;
@@ -379,9 +380,11 @@ impl Http3 {
             self.blocked(stream);
             return Err(CHUNK_WAITS);
         };
+        self.h3
+            .data(self.exchanges[index].id, data, false)
+            .inspect_err(|_| self.blocked(stream))?;
         let exchange = &mut self.exchanges[index];
         exchange.waits.went(&self.watch, stream);
-        self.h3.data(exchange.id, data, false)?;
         exchange.chunk = true;
         exchange.out.written += len;
         self.pump(q, now)
@@ -399,8 +402,9 @@ impl Http3 {
     }
 
     /// Ends the request body of `stream` with `trailers`. Gives `false` while the frame before
-    /// waits for QUIC: drive, and call again. Refuses as [`finish`](Self::finish) does, and with
-    /// [`Kind::Misuse`] for a connection-specific field.
+    /// waits for QUIC, or while the budget is full and other frames use the reserve of the
+    /// connection ([`h3::Limits::control_bytes`]): drive, and call again. Refuses as
+    /// [`finish`](Self::finish) does, and with [`Kind::Misuse`] for a connection-specific field.
     pub fn finish_with_trailers(
         &mut self,
         q: &mut quic::Connection,
@@ -419,8 +423,11 @@ impl Http3 {
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
+        if !self.h3.try_lines(exchange.id, || message::lines(trailers), true)? {
+            self.blocked(stream);
+            return Ok(false);
+        }
         exchange.waits.went(&self.watch, stream);
-        self.h3.lines(exchange.id, || message::lines(trailers), true)?;
         exchange.chunk = true;
         exchange.out.finished = true;
         exchange.out.ended = true;
@@ -710,6 +717,9 @@ impl Http3 {
             }
             match step {
                 Step::Wait => {
+                    if self.h3.regained() {
+                        self.exchanges.iter_mut().for_each(|exchange| exchange.changed = true);
+                    }
                     // QUIC gives this end no event of its own close: the client ends here.
                     if self.closing && self.h3.drained() {
                         let _closed = q.close(Code::NoError as u64, now);
@@ -833,6 +843,7 @@ impl Http3 {
                 let error = match outcome {
                     Outcome::Reset(Some(code)) if code == Code::RequestRejected as u64 => super::UNPROCESSED,
                     Outcome::Reset(_) => Error::new(Kind::Uncertain, "the server reset the stream before the response"),
+                    Outcome::Cancelled => HEAD_REFUSED,
                     _ => MALFORMED,
                 };
                 exchange.end(error, outcome);

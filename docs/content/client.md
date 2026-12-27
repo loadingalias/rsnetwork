@@ -368,6 +368,7 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | The server selected a protocol other than HTTP/1.1 over TLS | `Unsupported` | `the server selected a protocol other than HTTP/1.1` |
 | The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |
 | HTTP/2: the server reset the stream before the response head | `Uncertain` | `the server reset the stream before the response` |
+| The response head is over a limit, or the budget has no room for it | `Overload` | `the response head is larger than the list limit` or `the budget refused the response head` on HTTP/2, and `a limit or the budget refused the response head` on HTTP/3 |
 | HTTP/2: the server did not process the request | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY. These are the constants `client::UNPROCESSED` and `client::UNPROCESSED_AFTER_GOAWAY`: [send a request again](redirects.md#send-a-request-again) |
 | HTTP/2: a request after the close, after a GOAWAY, or after the end | `Misuse` | `the connection takes no more requests: make a new client` |
 | HTTP/2: a malformed response section | `Malformed` | `the server sent a malformed response` |

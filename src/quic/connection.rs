@@ -2056,20 +2056,23 @@ impl Connection {
     }
 
     /// Adds `settings`, the limits of the HTTP/3 SETTINGS of this end, to the limits that a
-    /// server keeps beside each session. Refuses with [`Kind::Misuse`] after the first datagram of
-    /// a server that permits early data, because the ClientHello chooses its session with them.
-    pub(crate) fn promise_http3(&mut self, settings: [u64; 4]) -> Result<(), Error> {
-        let Some(promised) = &mut self.held.promised else {
-            return Ok(());
-        };
-        if self.traffic.received_datagrams != 0 {
-            return Err(Error::new(
-                Kind::Misuse,
-                "a QUIC server that permits early data needs its HTTP/3 state before its first datagram",
-            ));
+    /// server keeps beside each session. Makes room for the `streams` unidirectional streams that
+    /// HTTP/3 opens and for its `urgencies`, so a full budget refuses none of them later.
+    ///
+    /// Refuses with [`Kind::Misuse`] after the first datagram of a server that permits early data,
+    /// because the ClientHello chooses its session with the settings, and with [`Kind::Overload`]
+    /// when the budget cannot pay.
+    pub(crate) fn promise_http3(&mut self, settings: [u64; 4], streams: usize, urgencies: usize) -> Result<(), Error> {
+        if let Some(promised) = &mut self.held.promised {
+            if self.traffic.received_datagrams != 0 {
+                return Err(Error::new(
+                    Kind::Misuse,
+                    "a QUIC server that permits early data needs its HTTP/3 state before its first datagram",
+                ));
+            }
+            promised.http3 = Some(settings);
         }
-        promised.http3 = Some(settings);
-        Ok(())
+        self.streams.reserve(streams, urgencies)
     }
 
     /// Derives `output.len()` bytes of keying material with `label` and `context` from the
@@ -2377,7 +2380,7 @@ impl Connection {
     }
 
     pub(crate) fn send_room(
-        &self,
+        &mut self,
         id: StreamId,
         storage_reserve: usize,
         flow_reserve: u64,

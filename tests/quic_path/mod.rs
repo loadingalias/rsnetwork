@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
-use rsnetwork::capacity::Budget;
+use rsnetwork::capacity::{Budget, Permit};
 use rsnetwork::diagnostic::Sinks;
 use rsnetwork::drive::{Ecn, Progress};
 use rsnetwork::quic::frame::Direction;
@@ -59,6 +59,11 @@ impl TimeProvider for At {
 
 pub(crate) fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 26).unwrap())
+}
+
+/// Another owner of `budget` takes each unit but `free`.
+pub(crate) fn squeeze(budget: &Budget, free: u64) -> Permit {
+    budget.reserve(budget.available().saturating_sub(free)).unwrap()
 }
 
 pub(crate) fn now() -> Instant {

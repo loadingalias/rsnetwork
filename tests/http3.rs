@@ -17,11 +17,12 @@ type Net = quic_path::Memory;
 
 use std::assert_matches;
 
-use quic_path::{Pair, Setup, budget, driven_at, give_at, ms, sent_at};
+use quic_path::{Pair, Setup, budget, driven_at, give_at, ms, sent_at, squeeze};
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
+use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::Kind;
+use rsnetwork::drive::{Kind, queued};
 use rsnetwork::h3::{self, Code};
 use rsnetwork::message::{RequestHead, ResponseHead, Stream, Version};
 use rsnetwork::quic::{self, frame::Direction};
@@ -48,16 +49,24 @@ impl Duo {
 
     /// A pair whose client has the limits `limits`.
     fn of(limits: h3::Limits) -> Self {
+        let (mut duo, _) = Self::unstarted(limits);
+        duo.transport(ms(0));
+        duo
+    }
+
+    /// A pair before its first frame, and the budgets of the client and of the server.
+    fn unstarted(limits: h3::Limits) -> (Self, [Budget; 2]) {
         let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
         let clock = ms(0).domain();
-        let mut duo = Self {
-            client: client::Http3::new(&mut pair.client, limits, BODY_BYTES, clock, &budget()).unwrap(),
-            server: Http3::new(&mut pair.server, h3::Limits::default(), BODY_BYTES, clock, &budget()).unwrap(),
+        let budgets = [pair.client_budget, pair.server_budget];
+        let [ours, theirs] = &budgets;
+        let duo = Self {
+            client: client::Http3::new(&mut pair.client, limits, BODY_BYTES, clock, ours).unwrap(),
+            server: Http3::new(&mut pair.server, h3::Limits::default(), BODY_BYTES, clock, theirs).unwrap(),
             cq: pair.client,
             sq: pair.server,
         };
-        duo.transport(ms(0));
-        duo
+        (duo, budgets)
     }
 
     /// Each end drives at `now`, as its host does, and the datagrams move until both are quiet.
@@ -182,6 +191,37 @@ impl Duo {
         self.answer(stream, b"done", now);
         self.response(sent, now).unwrap();
         assert_matches!(self.collect(sent, now), (body, Collect::Complete(None)) if body == b"done");
+    }
+
+    /// Answers the requests of `due` and each new one in the milliseconds `during`. It tries a
+    /// response that waits again only when its stream changed, as a host does.
+    fn serve(&mut self, mut due: Vec<Stream>, during: core::ops::Range<u64>) {
+        // One head takes nearly the whole reserve of a connection on a full budget.
+        let large = [b'x'; 3900];
+        let fields = [Field::new(b"x-large", &large).unwrap()];
+        let response = Response {
+            fields: &fields,
+            ..ok(Some(4))
+        };
+        let mut waiting = Vec::new();
+        for at in during.step_by(20).map(ms) {
+            while let Some((stream, _)) = self.server.request(&mut self.sq, at).unwrap() {
+                due.push(stream);
+            }
+            for stream in due.drain(..) {
+                if !self.server.respond(&mut self.sq, stream, &response, at).unwrap() {
+                    waiting.push(stream);
+                    continue;
+                }
+                let body = Lease::from(&b"done"[..]);
+                self.server.write(&mut self.sq, stream, &body, at).unwrap();
+                self.server.finish(&mut self.sq, stream, at).unwrap();
+            }
+            self.transport(at);
+            self.server
+                .changed(|stream| due.extend(waiting.extract_if(.., |waits| *waits == stream)));
+        }
+        assert!(due.is_empty() && waiting.is_empty(), "{waiting:?} wait for a change");
     }
 
     /// Sends a whole response of `body` to `stream`.
@@ -936,6 +976,43 @@ fn a_reset_of_one_stream_leaves_the_order_of_the_others() {
     duo.server.close(requests[0]);
     duo.flight(ms(0));
     assert_eq!(duo.heads(&streams[1..], ms(0)), [true, false]);
+}
+
+/// Another owner takes the budget of both ends, and leaves less than 8 KiB, before the first frame
+/// of HTTP/3. A request can wait, and it can meet a refusal, after which its client can send it
+/// again. The owner comes back when the application of the server has eight requests. Each response
+/// arrives whole.
+#[test]
+fn a_full_budget_ends_no_connection_and_loses_no_response_of_the_server() {
+    let priorities: [&'static [Field<'static>]; 8] = ["u=0", "u=1", "u=2", "u=3", "u=4", "u=5", "u=6", "u=7"]
+        .map(|value| &*vec![Field::new(b"priority", value.as_bytes()).unwrap()].leak());
+    for free in (0..8192).step_by(128) {
+        let (mut duo, budgets) = Duo::unstarted(h3::Limits::default());
+        let full = budgets.each_ref().map(|budget| squeeze(budget, free));
+        duo.transport(ms(0));
+        let mut sent = Vec::new();
+        for fields in priorities {
+            let stream = duo.client.send(&mut duo.cq, &prioritized(b"/", fields), later(), ms(0));
+            sent.extend(queued(stream).unwrap().flatten());
+        }
+        duo.serve(Vec::new(), 0..500);
+        drop(full);
+        duo.serve(Vec::new(), 500..2000);
+        for stream in sent {
+            if let Some(head) = queued(duo.client.response(&mut duo.cq, stream, ms(2000))).unwrap() {
+                assert!(head.is_some(), "{stream:?} waits with {free} units");
+                assert_matches!(duo.collect(stream, ms(2000)), (body, Collect::Complete(None)) if body == b"done");
+            }
+        }
+        let sent = priorities.map(|fields| duo.send(&prioritized(b"/", fields), later(), ms(2000)));
+        let requests = sent.map(|_| duo.request(ms(2000)).0);
+        let _full = squeeze(&budgets[1], free);
+        duo.serve(requests.to_vec(), 2000..2500);
+        for stream in sent {
+            duo.response(stream, ms(2500)).unwrap();
+            assert_matches!(duo.collect(stream, ms(2500)), (body, Collect::Complete(None)) if body == b"done");
+        }
+    }
 }
 
 /// The next exchange that `mount` gives, with the transport between the tries.

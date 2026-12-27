@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rscrypto::HmacSha256Tag;
 use rstypes::buffer::{Buffer as _, Lease};
-use rstypes::capacity::{Budget, Credit};
+use rstypes::capacity::{Budget, Credit, Permit};
 use rstypes::time::{Deadline, Instant};
 
 use super::frame::{self, Frame};
@@ -242,10 +242,12 @@ struct Entry {
     owed: u8,
     asked: u8,
     acknowledged: u8,
+    /// The charge of the facts.
+    _charge: Permit,
 }
 
-/// The charge of one entry: its place, and the allocation of its facts with its two counts.
-const ENTRY_BYTES: usize = size_of::<Entry>() + size_of::<([usize; 2], Mutex<Known>)>();
+/// The allocation of the facts of one entry, with its two counts.
+const FACTS_BYTES: u64 = size_of::<([usize; 2], Mutex<Known>)>() as u64;
 
 /// The sequences of the channels of the peer that this end saw: each one below `next`, without
 /// the ranges of `unseen`.
@@ -353,12 +355,8 @@ impl Channels {
 
     /// Makes the entry of channel `id` at `at`. A refusal changes nothing.
     fn insert(&mut self, at: usize, id: ChannelId, held: bool) -> Result<(), Refused> {
-        let entries = &mut self.entries;
-        grow(
-            (entries.len(), entries.capacity(), ENTRY_BYTES),
-            &mut self.credit,
-            |more| entries.try_reserve_exact(more).is_ok(),
-        )?;
+        grow(&mut self.entries, 1, &mut self.credit)?;
+        let charge = self.credit.split(FACTS_BYTES).map_err(|_| Refused::Budget)?;
         let entry = Entry {
             id,
             held,
@@ -367,6 +365,7 @@ impl Channels {
             owed: 0,
             asked: 0,
             acknowledged: 0,
+            _charge: charge,
         };
         self.entries.insert(at, entry);
         Ok(())
@@ -450,12 +449,7 @@ impl Channels {
         if self.count(peer) >= 2 * max || self.seen.unseen.len() as u64 > max {
             return Err(Refused::Bound);
         }
-        let unseen = &mut self.seen.unseen;
-        grow(
-            (unseen.len(), unseen.capacity(), size_of::<Range<u64>>()),
-            &mut self.credit,
-            |more| unseen.try_reserve_exact(more).is_ok(),
-        )?;
+        grow(&mut self.seen.unseen, 1, &mut self.credit)?;
         self.insert(at, id, false)?;
         self.seen.mark(id.sequence());
         if self.retired {

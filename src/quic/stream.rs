@@ -512,6 +512,8 @@ pub(super) struct Streams {
     free: u32,
     /// The identifier and the entry of each stream in use, sorted.
     index: VecDeque<(u64, u32)>,
+    /// The places of `slots` and `index` that only a stream of this end takes.
+    reserved: usize,
     remote: [Remote; 2],
     local: [Local; 2],
     /// The initial send limit of a stream of the peer, of a bidirectional stream of this end,
@@ -602,6 +604,7 @@ impl Streams {
             slots: Vec::new(),
             free: NONE,
             index: VecDeque::new(),
+            reserved: 0,
             remote: [remote(config.streams[0]), remote(config.streams[1])],
             local: [local; 2],
             peer_stream_bytes: [0; 3],
@@ -736,19 +739,11 @@ impl Streams {
     fn create(&mut self, id: StreamId) -> Result<u32, Refused> {
         let local = id.initiator() == self.side;
         let both = id.direction() == Direction::Bidirectional;
-        let index = &mut self.index;
-        grow(
-            (index.len(), index.capacity(), size_of::<(u64, u32)>()),
-            &mut self.credit,
-            |more| index.try_reserve_exact(more).is_ok(),
-        )?;
+        // A stream of the peer leaves the reserved places free.
+        let places = 1 + if local { 0 } else { self.reserved };
+        grow(&mut self.index, places, &mut self.credit)?;
         if self.free == NONE {
-            let slots = &mut self.slots;
-            grow(
-                (slots.len(), slots.capacity(), size_of::<Stream>()),
-                &mut self.credit,
-                |more| slots.try_reserve_exact(more).is_ok(),
-            )?;
+            grow(&mut self.slots, places, &mut self.credit)?;
         }
         let recv = (both || !local).then(|| Recv {
             window: Window::new(self.config.stream_bytes),
@@ -830,11 +825,7 @@ impl Streams {
             return Ok(None);
         }
         // The stream opens, and it can leave one more range of streams that have no frame yet.
-        grow(
-            (unused.len(), unused.capacity(), size_of::<Range<u64>>()),
-            &mut self.credit,
-            |more| unused.try_reserve_exact(more).is_ok(),
-        )?;
+        grow(unused, 1, &mut self.credit)?;
         let slot = self.create(id)?;
         let remote = &mut self.remote[direction];
         match passed {
@@ -931,12 +922,7 @@ impl Streams {
         match self.levels.binary_search_by_key(&urgency, |level| level.urgency) {
             Ok(at) => Ok(at),
             Err(at) => {
-                let levels = &mut self.levels;
-                grow(
-                    (levels.len(), levels.capacity(), size_of::<Level>()),
-                    &mut self.credit,
-                    |more| levels.try_reserve_exact(more).is_ok(),
-                )?;
+                grow(&mut self.levels, 1, &mut self.credit)?;
                 self.levels.insert(
                     at,
                     Level {
@@ -1430,7 +1416,31 @@ impl Streams {
         let id = StreamId::of(self.side, direction, local.next);
         self.create(id).map_err(|_| NO_ROOM)?;
         self.local[direction as usize].next += 1;
+        if direction == Direction::Unidirectional {
+            self.reserved = self.reserved.saturating_sub(1);
+        }
         Ok(Some(id))
+    }
+
+    /// Makes room for the next `streams` unidirectional streams of this end, for `urgencies`
+    /// urgencies, and for the first regions, so none of them needs the budget when it comes.
+    pub(super) fn reserve(&mut self, streams: usize, urgencies: usize) -> Result<(), Error> {
+        let credit = &mut self.credit;
+        grow(&mut self.index, streams, credit)
+            .and_then(|_| grow(&mut self.slots, streams, credit))
+            .and_then(|_| grow(&mut self.levels, urgencies, credit))
+            .and_then(|_| grow(&mut self.regions, 1, credit))
+            .map_err(|_| NO_ROOM)?;
+        self.reserved = streams;
+        Ok(())
+    }
+
+    /// Makes room for one more region.
+    fn region_room(&mut self) -> Result<(), Refused> {
+        if self.region_free == NONE {
+            grow(&mut self.regions, 1, &mut self.credit)?;
+        }
+        Ok(())
     }
 
     /// The streams of `direction` that this end can open under the limit of the peer.
@@ -1450,9 +1460,10 @@ impl Streams {
         Ok(send.max.saturating_sub(send.offset + send.queued))
     }
 
-    /// The available send bytes after a reservation for other streams. An ended direction gives `None`.
+    /// The available send bytes after a reservation for other streams: none while the budget has no
+    /// room for one more region. An ended direction gives `None`.
     pub(super) fn send_room(
-        &self,
+        &mut self,
         id: StreamId,
         storage_reserve: usize,
         flow_reserve: u64,
@@ -1469,6 +1480,9 @@ impl Streams {
                 .min(self.connection_credit().saturating_sub(flow_reserve))
                 .min(send.max.saturating_sub(send.offset + send.queued))
         };
+        if bytes == 0 || self.region_room().is_err() {
+            return Ok(Some(0));
+        }
         Ok(Some(usize::try_from(bytes).unwrap_or(usize::MAX)))
     }
 
@@ -1509,15 +1523,7 @@ impl Streams {
         let urgency = send.priority.urgency;
         if len > 0 {
             self.level(urgency).map_err(|_| NO_ROOM)?;
-            if self.region_free == NONE {
-                let regions = &mut self.regions;
-                grow(
-                    (regions.len(), regions.capacity(), size_of::<Region>()),
-                    &mut self.credit,
-                    |more| regions.try_reserve_exact(more).is_ok(),
-                )
-                .map_err(|_| NO_ROOM)?;
-            }
+            self.region_room().map_err(|_| NO_ROOM)?;
             let region = Region {
                 lease: Some(data),
                 offset,
@@ -1742,13 +1748,7 @@ impl Streams {
         if self.unreliable_bytes + len as u64 > bound {
             return Err(Error::new(Kind::Overload, "the queue of unreliable datagrams is full"));
         }
-        let queue = &mut self.unreliable;
-        grow(
-            (queue.len(), queue.capacity(), size_of::<Lease>()),
-            &mut self.credit,
-            |more| queue.try_reserve_exact(more).is_ok(),
-        )
-        .map_err(|_| NO_ROOM)?;
+        grow(&mut self.unreliable, 1, &mut self.credit).map_err(|_| NO_ROOM)?;
         self.unreliable_bytes += len as u64;
         self.unreliable.push_back(data);
         Ok(())

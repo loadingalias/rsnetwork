@@ -45,21 +45,54 @@ pub(super) enum Refused {
     Budget,
 }
 
-/// Makes room for at least one more item in a vector or a queue that is full, of `len` items and
-/// `capacity` places of `item` bytes each: it charges the new places to `credit`, and then
-/// `reserve` allocates that many more. Gives the bytes that it charged.
-pub(super) fn grow(
-    (len, capacity, item): (usize, usize, usize),
-    credit: &mut Credit,
-    reserve: impl FnOnce(usize) -> bool,
-) -> Result<u64, Refused> {
-    if len < capacity {
+/// A vector or a queue of the engine, which [`grow`] makes larger.
+pub(super) trait Table {
+    /// The bytes of one entry.
+    const ENTRY_BYTES: usize;
+
+    /// The entries of the table, and the entries that its memory holds.
+    fn places(&self) -> (usize, usize);
+
+    /// Takes memory for exactly `more` entries after the last one. Gives `false` on a refusal.
+    fn reserve(&mut self, more: usize) -> bool;
+}
+
+impl<T> Table for Vec<T> {
+    const ENTRY_BYTES: usize = size_of::<T>();
+
+    fn places(&self) -> (usize, usize) {
+        (self.len(), self.capacity())
+    }
+
+    fn reserve(&mut self, more: usize) -> bool {
+        self.try_reserve_exact(more).is_ok()
+    }
+}
+
+impl<T> Table for VecDeque<T> {
+    const ENTRY_BYTES: usize = size_of::<T>();
+
+    fn places(&self) -> (usize, usize) {
+        (self.len(), self.capacity())
+    }
+
+    fn reserve(&mut self, more: usize) -> bool {
+        self.try_reserve_exact(more).is_ok()
+    }
+}
+
+/// Makes room in `table` for `count` more entries. A table with too little memory gets at least as
+/// much again, and `credit` pays for it first. Gives the bytes that it charged.
+pub(super) fn grow<T: Table>(table: &mut T, count: usize, credit: &mut Credit) -> Result<u64, Refused> {
+    let (len, capacity) = table.places();
+    let free = capacity - len;
+    if count <= free {
         return Ok(0);
     }
-    let more = capacity.max(4);
-    let bytes = (more * item) as u64;
+    let more = capacity.max(4).max(count - free);
+    let bytes = (more * T::ENTRY_BYTES) as u64;
     credit.charge(bytes).map_err(|_| Refused::Budget)?;
-    if !reserve(more) {
+    if !table.reserve(free + more) {
         let refunded = credit.refund(bytes);
         assert!(refunded.is_ok(), "a credit refunds what it charged");
         return Err(Refused::Budget);
@@ -248,11 +281,7 @@ impl Reassembly {
             Ok(at) => return Ok(pages[at].1 as usize),
             Err(at) => at,
         };
-        reorder.charged += grow(
-            (pages.len(), pages.capacity(), size_of::<(u64, u32)>()),
-            &mut self.credit,
-            |more| pages.try_reserve_exact(more).is_ok(),
-        )?;
+        reorder.charged += grow(pages, 1, &mut self.credit)?;
         let index = self.page()?;
         reorder.pages.insert(at, (number, index));
         Ok(index as usize)
@@ -275,12 +304,7 @@ impl Reassembly {
             *free = page;
             index
         } else {
-            let pages = &mut self.pages;
-            grow(
-                (pages.len(), pages.capacity(), size_of::<Page>()),
-                &mut self.credit,
-                |more| pages.try_reserve_exact(more).is_ok(),
-            )?;
+            grow(&mut self.pages, 1, &mut self.credit)?;
             self.pages.push(page);
             u32::try_from(self.pages.len() - 1).map_err(|_| Refused::Bound)?
         };
@@ -296,12 +320,7 @@ impl Reassembly {
                 return Ok(backing);
             }
         }
-        let pools = &mut self.pools;
-        grow(
-            (pools.len(), pools.capacity(), size_of::<Pool>()),
-            &mut self.credit,
-            |more| pools.try_reserve_exact(more).is_ok(),
-        )?;
+        grow(&mut self.pools, 1, &mut self.credit)?;
         let layout = Layout::new::<[u8; PAGE]>();
         // A budget with little room gives a smaller pool.
         let mut slots = self.slots.clamp(POOL_PAGES_MIN, self.bound.max(POOL_PAGES_MIN));

@@ -337,7 +337,7 @@ A clean FIN yields `Outcome::Complete` with any trailers. A reset carries its st
 Call `cancel` to abandon a request. Call `retire` when both directions end. A pending send acknowledgement gives `Ok(false)`.
 
 A peer can stop a response before the server engine gave `Event::Request` for its stream. The server did no work for that request, so the engine rejects it with `H3_REQUEST_REJECTED`.
-It gives that reset as the end of the body, and no `Event::Request`. After `Event::Request`, a stop gives `Event::Stopped`.
+It gives `Outcome::Cancelled` as the end of the body, and no `Event::Request`. After `Event::Request`, a stop gives `Event::Stopped`.
 An event of a stream that the engine closed before changes nothing, so a host can hold events. [RFC 9114, section 4.1.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1)
 
 ## Limits and shutdown
@@ -352,17 +352,17 @@ A DATA frame can be larger than the send limit of QUIC. QUIC takes the frame in 
 
 | Limit | Default | What it bounds |
 | --- | --- | --- |
-| `h3::Limits::control_bytes` | 4 KiB | Each incoming SETTINGS, GOAWAY, MAX_PUSH_ID or CANCEL_PUSH payload. Each outgoing critical stream has a buffer and a reserved send region of this size. |
+| `h3::Limits::control_bytes` | 4 KiB | Each incoming SETTINGS, GOAWAY, MAX_PUSH_ID or CANCEL_PUSH payload. Each outgoing critical stream has a buffer of this size. The connection has one reserve of this size for its frames, for the time when [the budget is full](limits.md#http3-on-a-full-budget). |
 | `h3::Limits::blocked_bytes` | 256 KiB | The combined capacity of blocked field sections and bytes held behind them. Both buffers count while a buffer grows. |
 | `decoder.blocked_streams` | 16 | The advertised count also fits the request limit, the QUIC visit limit, and one two-byte section prefix per slot. |
 | `quic::Limits::turn` | 1 MiB, 4096 frames, 16,384 visits | Each drive call reads a bounded input slice. It handles one control-frame part or up to `frames` QPACK instructions. A feedback scan visits at most `visits` sections. |
 
 The connection checks the declared control frame length before it checks the width of a single identifier.
-For SETTINGS identifiers above 63, the connection can reserve temporary space to detect duplicates.
-Allow up to `8 × floor(control_bytes / 3)` additional bytes per connection, or 10,920 bytes at the default limit.
-The connection releases this space when SETTINGS completes.
+It finds a repeated SETTINGS identifier below 64, and among the first eight above 63.
 
-A byte-limit refusal for blocked data resets that request with `H3_EXCESSIVE_LOAD`. Other requests can continue.
+When `blocked_bytes` or the budget has no room for a received message, only its request ends, with `Outcome::Cancelled`.
+A server that did not give `Event::Request` for it rejects it with `H3_REQUEST_REJECTED`, so the client can send it again.
+After that event, and on a client, the code is `H3_REQUEST_CANCELLED`. A field section above its limit gives `H3_EXCESSIVE_LOAD`.
 Exceeding the advertised blocked-stream count closes the connection with `QPACK_DECOMPRESSION_FAILED`.
 Invalid encoder or decoder instructions close it with the corresponding QPACK stream error.
 On `Step::Again`, resume with the same input slot. A cancellation can need several turns after its last byte arrives. [QPACK limits](qpack.md#limits)

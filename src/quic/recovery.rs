@@ -425,8 +425,7 @@ impl Received {
     /// range leaves, and each number below its end counts as received (RFC 9000, section 13.2.3).
     fn keep(&mut self, at: usize, range: Range<u64>) {
         let older = &mut self.older;
-        let places = (older.len(), older.capacity(), size_of::<Range<u64>>());
-        if grow(places, &mut self.credit, |n| older.try_reserve_exact(n).is_ok()).is_ok() {
+        if grow(older, 1, &mut self.credit).is_ok() {
             older.insert(at, range);
         } else if at == 0 {
             self.floor = range.end;
@@ -564,8 +563,7 @@ impl Records {
             }
         };
         let Rest { records, charge } = &mut **rest;
-        let places = (records.len(), records.capacity(), size_of::<Record>());
-        grow(places, charge, |n| records.try_reserve_exact(n).is_ok()).ok()?;
+        grow(records, 1, charge).ok()?;
         records.push(record);
         Some(())
     }
@@ -715,14 +713,10 @@ impl Slots {
     /// Adds the next block, or gives `false` when the budget has no room for it.
     fn grow(&mut self, credit: &mut Credit) -> bool {
         let blocks = &mut self.blocks;
-        let places = (blocks.len(), blocks.capacity(), size_of::<Vec<Slot>>());
         let (count, mut block) = (Self::FIRST << blocks.len(), Vec::new());
         let grown = blocks.len() < Self::BLOCKS_MAX
-            && grow(places, credit, |n| blocks.try_reserve_exact(n).is_ok()).is_ok()
-            && grow((count, count, size_of::<Slot>()), credit, |n| {
-                block.try_reserve_exact(n).is_ok()
-            })
-            .is_ok();
+            && grow(blocks, 1, credit).is_ok()
+            && grow(&mut block, count, credit).is_ok();
         if grown {
             blocks.push(block);
         }

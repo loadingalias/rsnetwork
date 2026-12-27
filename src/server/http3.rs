@@ -309,7 +309,9 @@ impl Http3 {
 
     /// Sends the head of `response` to the request of `stream`, as
     /// [`Http::respond`](super::Http::respond) does. Gives `false` while the frame before waits for
-    /// QUIC: drive, and respond again.
+    /// QUIC, or while the budget is full and other frames use the reserve of the connection
+    /// ([`h3::Limits::control_bytes`]): drive, and respond again. Refuses with [`Kind::Overload`]
+    /// when the budget is full and the head is larger than the reserve.
     pub fn respond(
         &mut self,
         q: &mut quic::Connection,
@@ -369,7 +371,9 @@ impl Http3 {
                 .chain(length_line)
         };
         let end = bodiless || (length == Some(0) && end == BodyEnd::Length);
-        self.h3.lines(exchange.id, lines, end)?;
+        if !self.h3.try_lines(exchange.id, lines, end)? {
+            return Ok(false);
+        }
         let (start, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
         exchange.expect = Expect::None;
         if switches {
@@ -392,8 +396,8 @@ impl Http3 {
 
     /// Queues `data` as the next bytes of the response body of `stream`, with no copy. QUIC takes a
     /// region larger than its send limit in parts. Refuses with [`Kind::Overload`] while the frame
-    /// before waits for QUIC, so drive first, and with [`Kind::Misuse`] when `data` passes the
-    /// length of the response.
+    /// before waits for QUIC or the budget is full, so drive first, and with [`Kind::Misuse`] when
+    /// `data` passes the length of the response.
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.writable(now)?;
         let len = data.initialized() as u64;
@@ -411,11 +415,12 @@ impl Http3 {
             self.blocked(stream);
             return Err(CHUNK_WAITS);
         };
+        let id = self.exchanges[index].id;
+        let (before, _) = self.h3.sent(id).ok_or(NOT_OPEN)?;
+        self.h3.data(id, data, false).inspect_err(|_| self.blocked(stream))?;
+        let (after, _) = self.h3.sent(id).ok_or(NOT_OPEN)?;
         let exchange = &mut self.exchanges[index];
         exchange.waits.went(&self.watch, stream);
-        let (before, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
-        self.h3.data(exchange.id, data, false)?;
-        let (after, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
         exchange.chunk = true;
         if let Some(out) = &mut exchange.out {
             out.written += len;
@@ -438,9 +443,9 @@ impl Http3 {
         self.pump(q, now)
     }
 
-    /// Ends the response body of `stream` with `trailers`. Gives `false` while the frame before
-    /// waits for QUIC: drive, and call again. Refuses as [`finish`](Self::finish) does, and with
-    /// [`Kind::Misuse`] for a connection-specific field.
+    /// Ends the response body of `stream` with `trailers`. Gives `false` while
+    /// [`respond`](Self::respond) does: drive, and call again. Refuses as [`finish`](Self::finish)
+    /// does, and with [`Kind::Misuse`] for a connection-specific field.
     pub fn finish_with_trailers(
         &mut self,
         q: &mut quic::Connection,
@@ -459,8 +464,11 @@ impl Http3 {
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
+        if !self.h3.try_lines(exchange.id, || message::lines(trailers), true)? {
+            self.blocked(stream);
+            return Ok(false);
+        }
         exchange.waits.went(&self.watch, stream);
-        self.h3.lines(exchange.id, || message::lines(trailers), true)?;
         exchange.chunk = true;
         if let Some(out) = &mut exchange.out {
             out.finished = true;
@@ -680,6 +688,9 @@ impl Http3 {
             }
             match step {
                 Step::Wait => {
+                    if self.h3.regained() {
+                        self.exchanges.iter_mut().for_each(|exchange| exchange.changed = true);
+                    }
                     if self.shutdown.is_some() && self.h3.drained() {
                         self.close_quic(q, now);
                     }
@@ -748,8 +759,10 @@ impl Http3 {
             if credit > 0 {
                 h3.release(q, id, credit)?;
             }
-            if exchange.expect == Expect::Owed && !exchange.chunk {
-                h3.lines(id, || core::iter::once(line(b":status", b"100")), false)?;
+            if exchange.expect == Expect::Owed
+                && !exchange.chunk
+                && h3.try_lines(id, || core::iter::once(line(b":status", b"100")), false)?
+            {
                 exchange.expect = Expect::None;
                 exchange.chunk = true;
             }

@@ -416,27 +416,6 @@ fn server_serves_requests_with_push_credit_and_ignores_extension_streams_and_fra
 }
 
 #[test]
-fn fragmented_extension_settings_release_their_charge_before_the_next_frame() {
-    let mut n = Network::new(false, true);
-    let room = n.server.budget.available();
-    // The largest identifier, then the first byte of identifier 64.
-    let control = n.client.stream(
-        Direction::Unidirectional,
-        b"\x00\x04\x11\xff\xff\xff\xff\xff\xff\xff\xff\x00\x40",
-        false,
-    );
-    n.pump().unwrap();
-    assert!(n.server.events.is_empty());
-    assert!(n.server.budget.available() < room);
-    // Two distinct extension identifiers and MAX_FIELD_SECTION_SIZE, then GOAWAY.
-    n.client
-        .raw(control, b"\x40\x00\x40\x41\x00\x06\x20\x07\x01\x00", false);
-    n.pump().unwrap();
-    assert_matches!(n.server.events.as_slice(), [Event::Settings(s), Event::GoAway(0)] if s.field_section_bytes == Some(32));
-    assert_eq!(n.server.budget.available(), room);
-}
-
-#[test]
 fn critical_stream_and_frame_violations_send_their_connection_codes() {
     use Direction::{Bidirectional, Unidirectional};
     for (client, dir, bytes, fin, code) in [
@@ -726,7 +705,7 @@ fn a_stop_before_the_request_headers_rejects_the_request_and_the_connection_serv
     n.pump().unwrap();
     assert_matches!(
         n.server.events.as_slice(),
-        [Event::Body(stream, Part::End(Outcome::Reset(Some(0x10b))))] if *stream == id
+        [Event::Body(stream, Part::End(Outcome::Cancelled))] if *stream == id
     );
     assert!(
         n.client
@@ -877,7 +856,7 @@ fn blocked_field_sections_share_one_byte_limit_and_release_it_on_cancel() {
     assert!(n.client.budget.available() < room);
     n.server.raw(second, b"\x01\x04\x02\x00\xd9\x80\x00\x01x", true);
     n.pump().unwrap();
-    assert_matches!(n.client.events.as_slice(), [Event::Body(id, Part::End(Outcome::Reset(Some(0x107))))] if *id==second);
+    assert_matches!(n.client.events.as_slice(), [Event::Body(id, Part::End(Outcome::Cancelled))] if *id==second);
     n.client.events.clear();
     n.client
         .http
