@@ -36,7 +36,8 @@ connection, the protocol, and the reason of each case.
    `finish`, `response`, `next`, `read_into`, `collect`, and the others. `response` follows each
    redirect, and a failure before the head sends the request again when the rules allow it.
    `report()` gives the report of the selection of the last attempt.
-5. Call `close(drain)` at the end.
+5. Call `close(drain)` at the end. At `drain`, it closes the HTTP/2 and HTTP/3 connections that still
+   carry a request. A request on HTTP/1.1 goes on until its own deadline.
 
 ```rust,ignore
 use rsnetwork::bind::auto::Config;
@@ -56,6 +57,9 @@ let mut sent = client.send(follow, &mut operation).await?;
 let head = sent.response().await?;
 println!("{:?} because {:?}", sent.report().version, sent.report().reason);
 ```
+
+With the `websocket` feature, `client.websocket(scheme, request, egress, &mut operation)` opens a
+[WebSocket](websocket.md#open-a-socket) on a connection of the same pool, or on one of its own.
 
 - A pooled connection that takes the request comes first. Before the client gives it, one turn
   with no wait reads what the peer sent, so a connection that the peer closed while it waited

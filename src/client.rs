@@ -210,7 +210,7 @@ impl Hints {
 const NO_TUNNEL: Error = Error::new(Kind::Unsupported, "the client opens no tunnel");
 
 /// The refusal of a protocol on a stream that the server did not enable.
-const NO_PROTOCOL: Error = Error::new(Kind::Unsupported, "the server did not enable extended CONNECT");
+pub(crate) const NO_PROTOCOL: Error = Error::new(Kind::Unsupported, "the server did not enable extended CONNECT");
 
 /// The place of the client in the current exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -230,7 +230,7 @@ impl<B: Share<Connection = crate::server::Http>> Duplex for server::Exchange<B> 
 pub type Answered<X, R = X> = (ResponseHead, Result<Socket<X>, R>);
 
 /// The answer `head` of the server to `opening`, on `exchange`, which `share` makes the carrier.
-async fn answered<X: Duplex, R>(
+pub(super) async fn answered<X: Duplex, R>(
     opening: Opening<'_>,
     head: ResponseHead,
     exchange: R,
@@ -245,6 +245,12 @@ async fn answered<X: Duplex, R>(
 
 /// The connection of an HTTP/1.1 client that carries a [`Socket`]. It ends with the socket.
 pub struct Upgraded<B: Share<Connection: Carry<client::Http1> + Streams>>(Handle<B>);
+
+impl<B: Share<Connection: Carry<client::Http1> + Streams>> Upgraded<B> {
+    pub(super) fn new(client: Http1<B>) -> Self {
+        Self(Handle::of(*client.transport))
+    }
+}
 
 impl<B: Share<Connection: Carry<client::Http1> + Streams>> fmt::Debug for Upgraded<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -283,13 +289,22 @@ impl<B: Share<Connection: Carry<client::Http1> + Streams>> Http1<B> {
         request: Request<'_>,
         deadline: impl Into<ResponseDeadline>,
     ) -> Result<Answered<Upgraded<B>, Self>, Error> {
-        let (opening, deadline) = (Opening::new(request)?, deadline.into());
+        let opening = Opening::new(request)?;
+        self.send_opening(&opening, deadline.into()).await?;
+        let head = self.response().await?;
+        answered(opening, head, self, Upgraded::new).await
+    }
+
+    /// Sends `opening`, as [`send`](Self::send) sends a request.
+    pub(super) async fn send_opening(
+        &mut self,
+        opening: &Opening<'_>,
+        deadline: ResponseDeadline,
+    ) -> Result<(), Error> {
         let sent = super::until(&mut *self.transport, |client, now| {
             Ok(opening.send_http1(client.carried(), deadline, now)?.then_some(()))
         });
-        sent.await?.ok_or(ENDED)?;
-        let head = self.response().await?;
-        answered(opening, head, self, |client| Upgraded(Handle::of(*client.transport))).await
+        sent.await?.ok_or(ENDED)
     }
 }
 
@@ -325,13 +340,22 @@ impl<B: Spawn> Http2<B> {
         request: Request<'_>,
         deadline: impl Into<ResponseDeadline>,
     ) -> Result<Answered<Exchange<B>>, Error> {
-        let (opening, deadline) = (Opening::new(request)?, deadline.into());
+        let opening = Opening::new(request)?;
+        let mut exchange = self.send_opening(&opening, deadline.into()).await?;
+        let head = exchange.response().await?;
+        answered(opening, head, exchange, core::convert::identity).await
+    }
+
+    /// Sends `opening` on a new stream, as [`send`](Self::send) sends a request.
+    pub(super) async fn send_opening(
+        &self,
+        opening: &Opening<'_>,
+        deadline: ResponseDeadline,
+    ) -> Result<Exchange<B>, Error> {
         let sent = self.open(deadline.lifetime(), |client, now| {
             opening.send_http2(client, deadline, now)
         });
-        let mut exchange = self.exchange(sent.await?);
-        let head = exchange.response().await?;
-        answered(opening, head, exchange, core::convert::identity).await
+        Ok(self.exchange(sent.await?))
     }
 }
 
@@ -418,13 +442,22 @@ mod multiplexed {
             request: Request<'_>,
             deadline: impl Into<ResponseDeadline>,
         ) -> Result<Answered<http3::Sent<S>>, Error> {
-            let (opening, deadline) = (Opening::new(request)?, deadline.into());
+            let opening = Opening::new(request)?;
+            let mut exchange = self.send_opening(&opening, deadline.into()).await?;
+            let head = exchange.response().await?;
+            answered(opening, head, exchange, core::convert::identity).await
+        }
+
+        /// Sends `opening` on a new stream, as [`send`](Self::send) sends a request.
+        pub(in crate::bind) async fn send_opening(
+            &self,
+            opening: &Opening<'_>,
+            deadline: ResponseDeadline,
+        ) -> Result<http3::Sent<S>, Error> {
             let sent = self.connection.http(None, |core, transport, now| {
                 opening.send_http3(core.client()?, transport, deadline, now)
             });
-            let mut exchange = self.sent(sent.await?);
-            let head = exchange.response().await?;
-            answered(opening, head, exchange, core::convert::identity).await
+            Ok(self.sent(sent.await?))
         }
     }
 }

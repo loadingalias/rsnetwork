@@ -1,5 +1,5 @@
-//! WebSockets on Tokio (N610) over loopback, on HTTP/1.1, HTTP/2, and HTTP/3: one handler serves the
-//! sockets of each version, and the cases of `tests/binding/websocket.rs` hold on each one.
+//! WebSockets on Tokio (N610, N623) over loopback, on HTTP/1.1, HTTP/2, and HTTP/3: one handler serves
+//! the sockets of each version, and the cases of `tests/binding/websocket.rs` hold on each one.
 #![cfg(test)]
 #![cfg(feature = "websocket")]
 #![cfg(any(
@@ -24,19 +24,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rsnetwork::bind::websocket::{Answered, Duplex, Socket};
+use rsnetwork::client::select::Versions;
 use rsnetwork::drive::{Error, Kind};
+use rsnetwork::message::Version::{Http2 as H2, Http3 as H3, Http11 as H1};
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::Cleartext;
 use rsnetwork::value::{Authority, Target};
 use rsnetwork::websocket::{self, Accept, Code, Message, Request};
 use rsnetwork::{client, server, tls};
-use rsnetwork_tokio::client::{Http1, Http2};
+use rsnetwork_tokio::client::{Client, Dialer, Http1, Http2};
 use rsnetwork_tokio::quic::{Endpoint, Http3Client, Settings};
 use rsnetwork_tokio::server::{Exchange, Http, Server};
-use rsnetwork_tokio::{Clock, Pools};
+use rsnetwork_tokio::{Blocking, Clock, Pools};
 use sockets::{ACCEPT, AWAY, open, settings};
 use support::{PATIENCE, Transport, budget, on_each_runtime};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::LocalSet;
 
 fn datagrams() -> Pools {
@@ -152,14 +154,8 @@ fn a_silent_peer_ends_the_socket_and_each_send_that_waits() {
     on_each_version!(silent, &AWAY);
 }
 
-/// Sends each message back until the client closes.
 async fn echo(exchange: Exchange) -> Result<(), Error> {
-    if let Some(socket) = exchange.websocket(&ACCEPT).await? {
-        while let Some(message) = socket.next().await? {
-            socket.send(&message).await?;
-        }
-    }
-    Ok(())
+    sockets::reply(exchange.websocket(&ACCEPT).await?).await
 }
 
 async fn greet<X: Duplex, R: Debug>(answered: Result<Answered<X, R>, Error>) {
@@ -199,6 +195,49 @@ fn one_handler_serves_the_sockets_of_each_version_over_tls() {
         http3.close().await.unwrap();
         let report = server.close(Clock.deadline(PATIENCE)).await;
         assert_eq!((report.accepted, report.failed, report.aborted), (3, 0, 0));
+    });
+}
+
+#[test]
+fn one_call_of_the_automatic_client_opens_a_socket_on_each_server() {
+    on_each_runtime(|| async {
+        const BOTH: &[&[u8]] = &[b"h2", b"http/1.1"];
+        for (protocols, connect, versions, took, accepted) in [
+            (BOTH, true, Versions::TCP, [(H2, false), (H2, true), (H2, true)], 1),
+            (BOTH, false, Versions::TCP, [(H2, false), (H1, false), (H2, true)], 3),
+            (
+                &BOTH[1..],
+                true,
+                Versions::TCP,
+                [(H1, false), (H1, true), (H1, false)],
+                2,
+            ),
+            (BOTH, true, Versions::only(H3), [(H3, false), (H3, true), (H3, true)], 1),
+        ] {
+            let endpoint = http3_server(Settings::SERVER);
+            let make = move || {
+                let mut limits = server::Limits::DEFAULT;
+                limits.h2.settings.enable_connect_protocol = connect;
+                let config = support::server_with(protocols, tls::KeyExchangeProfile::Default);
+                server::Http::tls(&config, (limits, support::TLS), Clock.domain(), &budget())
+            };
+            // One port gives both servers.
+            let listener = TcpListener::bind(endpoint.local_addr()).await.unwrap();
+            let port = endpoint.local_addr().port();
+            let connections = NonZeroUsize::new(4).unwrap();
+            let mut server = Server::serve(listener, connections, support::pools(&budget()), make, echo);
+            server.serve_http3(endpoint, Duration::from_secs(60), echo);
+            let blocking = Blocking::new(NonZeroUsize::MIN);
+            let dialer = Dialer::new(blocking, Some(Endpoint::client(udp(), datagrams()).unwrap()));
+            let config = sockets::config(
+                support::client_with(&[b"h3"], tls::KeyExchangeProfile::Default),
+                versions,
+            );
+            let client = Client::new(dialer, config, support::pools(&budget())).unwrap();
+            tokio::spawn(sockets::automatic(client, port, took)).await.unwrap();
+            let report = server.close(Clock.deadline(PATIENCE)).await;
+            assert_eq!((report.accepted, report.failed, report.aborted), (accepted, 0, 0));
+        }
     });
 }
 

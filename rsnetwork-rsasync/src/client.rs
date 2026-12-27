@@ -79,7 +79,7 @@ pub type Http<S> = rsnetwork::bind::client::Http<Socket<S, rsnetwork::client::Ht
 pub type Selected<S> = rsnetwork::bind::client::Selected<Socket<S, rsnetwork::client::Http>>;
 
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-pub use auto::{Client, Dialer, Sent};
+pub use auto::*;
 
 /// The automatic client on rsasync.
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
@@ -189,4 +189,9 @@ mod auto {
     /// One request of a [`Client`] in flight, across its redirects and its attempts, with the
     /// calls of each version.
     pub type Sent<'a, S> = bind::auto::Sent<'a, Dialer<S>>;
+
+    /// A WebSocket that [`Client::websocket`](bind::auto::Client::websocket) opened, on a connection
+    /// of each version.
+    #[cfg(feature = "websocket")]
+    pub type WebSocket<S> = bind::websocket::Socket<bind::auto::Upgraded<Dialer<S>>>;
 }

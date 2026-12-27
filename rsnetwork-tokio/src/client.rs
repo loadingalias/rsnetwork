@@ -203,7 +203,7 @@ pub type Selected = rsnetwork::bind::client::Selected<Socket<rsnetwork::client::
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-pub use auto::{Client, Dialer, Sent};
+pub use auto::*;
 
 /// The automatic client on Tokio.
 #[cfg(any(
@@ -300,4 +300,9 @@ mod auto {
     /// One request of a [`Client`] in flight, across its redirects and its attempts, with the
     /// calls of each version.
     pub type Sent<'a> = bind::auto::Sent<'a, Dialer>;
+
+    /// A WebSocket that [`Client::websocket`](bind::auto::Client::websocket) opened, on a connection
+    /// of each version.
+    #[cfg(feature = "websocket")]
+    pub type WebSocket = bind::websocket::Socket<bind::auto::Upgraded<Dialer>>;
 }

@@ -65,15 +65,19 @@ async fn route(exchange: Exchange, adapter: Adapter, router: Router) -> Result<(
 
 ## Open a socket
 
+One call of the [automatic client](selection.md#the-automatic-client) opens a socket on each version:
+
 ```rust
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use rsnetwork::value::{Authority, Target};
+use rsnetwork::client::Operation;
+use rsnetwork::value::{Authority, Scheme, Target};
 use rsnetwork::websocket::{ChaCha20Rng, Code, Limits, Request};
 use rsnetwork_tokio::Clock;
-use rsnetwork_tokio::client::Http1;
+use rsnetwork_tokio::client::Client;
 
-async fn greet(client: Http1) -> Result<(), Box<dyn std::error::Error>> {
+async fn greet(client: &Client) -> Result<(), Box<dyn std::error::Error>> {
     let request = Request {
         authority: Authority::new(b"chat.example")?,
         target: Target::new(b"/room/7")?,
@@ -82,8 +86,10 @@ async fn greet(client: Http1) -> Result<(), Box<dyn std::error::Error>> {
         limits: Limits::DEFAULT,
         entropy: ChaCha20Rng::try_generate()?,
     };
-    // The deadline is only for the answer of the server.
-    let (head, answer) = client.websocket(request, Clock.deadline(Duration::from_secs(10))).await?;
+    // The deadline covers the lookup, the connection, and the answer of the server.
+    let attempts = NonZeroUsize::new(8).ok_or("no attempt")?;
+    let mut operation = Operation::new(Clock.deadline(Duration::from_secs(10)), attempts);
+    let (head, answer) = client.websocket(Scheme::new(b"wss")?, request, None, &mut operation).await?;
     let Ok(socket) = answer else {
         return Err(format!("the server answered {}", head.status().code()).into());
     };
@@ -96,11 +102,32 @@ async fn greet(client: Http1) -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The socket takes the first of these:
+
+1. A stream of an HTTP/2 or HTTP/3 connection of the pool whose server enabled extended CONNECT.
+2. An idle HTTP/1.1 connection of the pool.
+3. A new connection that offers only HTTP/1.1. It serves no other request.
+
+- `socket.exchange().report()` gives the version, the address, and the reason.
+- When the policy of the client has no HTTP/1.1, the socket takes or makes a connection as a request
+  does. It refuses with `Kind::Unsupported` when the server did not enable extended CONNECT.
+- The third parameter is the [egress policy](redirects.md#the-egress-policy) of the socket.
+- The client follows no redirect. An answer that opens no socket gives its head and `Err(sent)`, the
+  request in flight, which gives the body.
+- Through a [proxy](proxies.md), `wss` opens a tunnel, and so does `ws` through a SOCKS5 proxy. An HTTP
+  proxy gets a `ws` request itself, and must carry its upgrade.
+- Drop a socket after its end. Until then, it holds its stream, and `close(drain)` of the client waits
+  for it. A socket on HTTP/1.1 owns its connection, and the client does not wait for it.
+
+### Open a socket on one connection
+
+Each client of one version also has the call `websocket(request, deadline)`. The deadline is only for
+the answer of the server.
+
 - `Http1::websocket` takes the whole connection. `Http2::websocket` and `http3::Client::websocket`
-  take one stream. They refuse with `Kind::Unsupported` when the server does not allow extended
+  take one stream. They refuse with `Kind::Unsupported` when the server did not enable extended
   CONNECT: then open the socket on an HTTP/1.1 connection.
 - A socket on HTTP/3 ends when its `Endpoint` drops.
-- The [automatic client](selection.md#the-automatic-client) opens no socket.
 
 ## Send and receive
 
@@ -114,9 +141,9 @@ Each call takes `&socket`, so one task can wait in `next` while others send.
   frame of the peer. After it, a client waits at most 2 seconds for the end of the stream.
 - A socket that drops before its end cuts its stream.
 
-In a task, name the socket type `rsnetwork_tokio::server::WebSocket` or
-`rsnetwork_rsasync::server::WebSocket<S>`. The compiler cannot prove `Send` for the future of a
-function that is generic over `Duplex`.
+In a task, name the socket type. Each module `server` and `client` of a binding has `WebSocket`, for
+example `rsnetwork_tokio::client::WebSocket` or `rsnetwork_rsasync::server::WebSocket<S>`. The compiler
+cannot prove `Send` for the future of a function that is generic over `Duplex`.
 
 ## Limits
 
