@@ -1192,13 +1192,11 @@ impl host::Connection<Channel> {
         if let Some(outcome) = channel.received {
             return Some(Part::End(outcome));
         }
-        let data = inbound.take_front()?.region;
+        let mut data = inbound.take_front()?.region;
         // The drive ended a channel whose final size is below the read point.
         let left = channel.told.final_size.map_or(u64::MAX, |size| size - channel.read);
-        let data = match usize::try_from(left) {
-            Ok(left) if left < data.initialized() => data.view(..left)?,
-            _ => data,
-        };
+        let left = usize::try_from(left).unwrap_or(usize::MAX);
+        data.narrow(..left.min(data.initialized()))?;
         channel.part = data.initialized() as u64;
         Some(Part::Data(data))
     }

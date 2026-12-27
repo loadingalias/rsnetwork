@@ -353,5 +353,6 @@ not go, as `host::Tcp::close` does.
 
 The binding reads the socket with Tokio's own calls, so Tokio sees each read and write and wakes
 the task when the socket is ready again: see [readiness hosts](adapters.md#readiness-hosts).
-On Linux and macOS, a read that leaves room in its region took each byte of the socket. The
-binding then reads again only at the next event of the socket, so one event costs one receive call.
+On Linux and macOS, a read that leaves room in its region took each byte of the socket, and a write
+that moves only a part of its bytes filled it. The binding then waits for the next event of the socket,
+so one event costs one system call.

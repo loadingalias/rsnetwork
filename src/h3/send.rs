@@ -682,11 +682,11 @@ impl Connection {
                 self.requests[i].queued = false;
             }
         } else {
-            w.first = if n == len {
-                w.second.take().expect("the frame has another region")
+            if n == len {
+                w.first = w.second.take().expect("the frame has another region");
             } else {
-                w.first.view(n..).expect("the unsent suffix lies in its region")
-            };
+                w.first.narrow(n..).expect("the unsent suffix lies in its region");
+            }
             self.out.writes.push_back(w);
         }
         self.out.wake();

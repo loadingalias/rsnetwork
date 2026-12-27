@@ -23,9 +23,10 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 2. Call `connection.drive(now)` until it gives no event, with the time of your host as `now`.
    Answer each event, for example a request, with the engine and the output queue that
    `connection.parts()` gives.
-3. Write each output that `connection.output(&mut pool)` gives to the socket, and acknowledge the bytes
-   that the socket accepted with `connection.ack(id, accepted)`. Give `0` when the socket accepted
-   no byte.
+3. Write the outputs that `connection.output(&mut pool)` gives to the socket, one at a time or several
+   with one gather write. Acknowledge the bytes that the socket accepted with
+   `connection.ack(id, accepted)`, where `id` names the last output of the write. Give `0` when the
+   socket accepted no byte.
 4. Wait as `connection.wait()` tells, then go to step 1.
 
 | `Wait` | Next action |
@@ -48,7 +49,7 @@ trait `host::Io`: import it with `use rsnetwork::host::Io as _;`. In each turn o
 Wait only for the cause that `blocked` names. A socket can almost always take output, so a loop
 that also waits for that while the engine waits for input wakes at once, again and again. Write
 each output that `connection.output(&mut pool)` gives in any wait. Wait for the socket to take more output
-only when it accepted part of an output.
+only when it accepted part of a write.
 
 The wait comes from the last turn. A deadline that the engine starts on a turn, also with no new
 input, is in the wait of that turn, so set your timer after each drive, not only after a receive.
@@ -170,8 +171,8 @@ Prerequisites:
 To run a connection over the socket:
 
 1. Make the socket with `Tcp::new(stream)`. It sets the stream to nonblocking mode and sets
-   `TCP_NODELAY`, because each output region is its own write. It refuses with the `io::Error` of
-   the stream.
+   `TCP_NODELAY`, because each write has all the output that is ready. It refuses with the
+   `io::Error` of the stream.
 2. In each turn, call the connection, for example `client.response(now)` or `server.request(now)`.
    Only these calls drive it.
 3. Call `tcp.pump(&mut connection, &mut pool)` with the pool of the loop, and do what its `Next`
@@ -204,8 +205,9 @@ shutdown of the server.
 
 ### What a pump does
 
-A pump writes each output until the socket takes only part of one. Then it checks the wait.
-It reads once if the connection waits for input or lingers.
+A pump writes the output until the socket takes only part of a write. One system call takes up to 16
+regions, so a head, its body, and the frames between them go out together. Then the pump checks the
+wait. It reads once if the connection waits for input or lingers.
 
 | The socket gives | The pump |
 | --- | --- |
@@ -213,7 +215,7 @@ It reads once if the connection waits for input or lingers.
 | The end of the stream | Calls `end_input`: a body with a length that did not end ends `Outcome::Truncated` |
 | An error, for example a reset or a refused write | Calls `reset`: a body that did not end ends `Outcome::Reset(None)` |
 | `WouldBlock` on a read | Gives `Wait` with `read` |
-| Part of an output, or `WouldBlock` on a write | Acknowledges the exact bytes, and gives `Wait` with `write` |
+| Part of a write, or `WouldBlock` on a write | Acknowledges the exact bytes, and gives `Wait` with `write` |
 | `Interrupted` | Gives `Now` |
 
 At `Wait::Linger` of a [server](server.md#linger), after the last output, the pump shuts down the
@@ -222,6 +224,9 @@ peer reads each byte and then the end of the stream.
 
 `pump` refuses with `Kind::Overload` when the connection cannot pay for its input region. It
 writes the output first. Release capacity, and pump again.
+
+A write to a socket that the peer closed gives an error, because a Rust program ignores `SIGPIPE`.
+A C program that calls your code must ignore this signal itself.
 
 ### Receive regions
 

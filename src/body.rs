@@ -181,12 +181,14 @@ impl Consumer {
     /// [`read_into`](Self::read_into) does: also for a reader that has a slice, such as the read
     /// traits of a runtime.
     pub(crate) fn read_with(&mut self, fill: impl FnOnce(&[u8]) -> usize) -> Read<'_> {
-        if let Some(waiting) = &self.waiting {
+        if let Some(waiting) = &mut self.waiting {
             let copied = fill(waiting.bytes());
             if copied == 0 {
                 return Read::Full;
             }
-            self.waiting = waiting.view(copied..).filter(|rest| rest.initialized() > 0);
+            if waiting.narrow(copied..).is_none_or(|()| waiting.initialized() == 0) {
+                self.waiting = None;
+            }
             self.delivered += copied as u64;
             return Read::Bytes(copied);
         }
@@ -235,7 +237,7 @@ impl Consumer {
         let mut waiting = self.waiting.take()?;
         if waiting.initialized() > max {
             self.waiting = waiting.view(max..);
-            waiting = waiting.view(..max)?;
+            waiting.narrow(..max)?;
         }
         self.delivered += waiting.initialized() as u64;
         Some(waiting)

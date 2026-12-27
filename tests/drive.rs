@@ -2,6 +2,7 @@
 //! and errors with no peer text. Each expected address, length, and byte comes from the bytes that
 //! the test gives, not from the code under test.
 
+use core::iter;
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use rsnetwork::buffer::{Buffer as _, Lease};
@@ -55,7 +56,7 @@ fn an_acknowledgement_that_names_no_outstanding_bytes_refuses_and_changes_nothin
     let first = outbound.submit().unwrap();
     assert_eq!(outbound.ack(first.id, 11), Err(AckError::TooLarge));
     assert_eq!(outbound.ack(foreign, 0), Err(AckError::Unknown));
-    assert!(outbound.submit().is_none(), "the first output is still outstanding");
+    assert!(outbound.submit().is_none(), "the host has the only region");
 
     outbound.ack(first.id, 4).unwrap();
     assert_eq!(outbound.ack(first.id, 4), Err(AckError::Duplicate));
@@ -65,6 +66,51 @@ fn an_acknowledgement_that_names_no_outstanding_bytes_refuses_and_changes_nothin
     assert_eq!(second.region.as_ptr(), first.region.as_ptr().wrapping_add(4));
     outbound.ack(second.id, 6).unwrap();
     assert!(outbound.submit().is_none(), "the queue is empty");
+}
+
+/// A gather write takes three regions in one call, and the kernel can take any prefix of them. For
+/// each count, the next offers give exactly the bytes after it: a peer reads each byte one time.
+#[test]
+fn a_gather_write_of_several_offers_keeps_exactly_the_bytes_that_the_transport_did_not_take() {
+    let parts: [&[u8]; 3] = [b"HEAD", b"abcdef", b"!"];
+    let bytes = parts.concat();
+    for accepted in 0..=bytes.len() {
+        let mut queue = Outbound::new(LIMIT, &budget()).unwrap();
+        parts.iter().for_each(|&part| queue.push(Lease::from(part)).unwrap());
+        let offers: Vec<_> = iter::from_fn(|| queue.submit()).collect();
+        assert!(offers.iter().map(|offer| offer.region.bytes()).eq(parts));
+        assert_eq!(queue.ack(offers[2].id, bytes.len() + 1), Err(AckError::TooLarge));
+        queue.ack(offers[2].id, accepted).unwrap();
+        assert_eq!(queue.ack(offers[2].id, 0), Err(AckError::Duplicate));
+        let rest: Vec<_> = iter::from_fn(|| queue.submit()).collect();
+        let rest: Vec<_> = rest.iter().flat_map(|offer| offer.region.bytes()).copied().collect();
+        assert_eq!(rest, bytes[accepted..]);
+    }
+}
+
+/// A report can name an earlier offer than the last one. A whole acceptance keeps the later offers
+/// with the host. A short one takes them back, because the stream has no gap. An ordered driver
+/// admits the offers that remain with one report, which gives the end of the last one.
+#[test]
+fn a_report_of_an_earlier_offer_keeps_the_later_ones_only_when_the_transport_took_it_whole() {
+    let mut queue = Outbound::new(LIMIT, &budget()).unwrap();
+    for part in [&b"HEAD"[..], b"abcdef", b"!"] {
+        queue.push(Lease::from(part)).unwrap();
+    }
+    let offers: Vec<_> = iter::from_fn(|| queue.submit()).collect();
+    queue.ack(offers[0].id, 4).unwrap();
+    assert_eq!(queue.outstanding().submitted, Some(offers[2].id));
+    queue.ack(offers[1].id, 2).unwrap();
+    assert_eq!(queue.ack(offers[2].id, 1), Err(AckError::Duplicate));
+
+    let offers: Vec<_> = iter::from_fn(|| queue.submit()).collect();
+    assert!(offers.iter().map(|offer| offer.region.bytes()).eq([&b"cdef"[..], b"!"]));
+    assert_eq!(queue.admit(offers[1].id), Ok(11));
+    assert_eq!(queue.admit(offers[0].id), Err(AckError::Duplicate));
+    let admitted = queue.outstanding();
+    assert_eq!((admitted.admitted_regions, admitted.admitted_bytes), (2, 5));
+    queue.accept_through(11).unwrap();
+    assert!(queue.outstanding().is_empty());
 }
 
 /// The driver can refuse a body while its head is in flight. Only the accepted prefix frees space.

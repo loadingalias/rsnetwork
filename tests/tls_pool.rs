@@ -12,7 +12,7 @@ use core::mem::MaybeUninit;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroUsize};
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, IoSlice};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -128,11 +128,12 @@ impl Socket for Pipe {
         Ok(read)
     }
 
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
         let mut outbox = self.outbox.borrow_mut();
-        assert!(outbox.len() + bytes.len() <= WIRE, "the transport has its capacity");
-        outbox.extend(bytes);
-        Ok(bytes.len())
+        let len = parts.iter().map(|part| part.len()).sum();
+        assert!(outbox.len() + len <= WIRE, "the transport has its capacity");
+        parts.iter().for_each(|part| outbox.extend(&part[..]));
+        Ok(len)
     }
 
     fn shutdown_write(&mut self) -> io::Result<()> {

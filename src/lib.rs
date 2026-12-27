@@ -51,9 +51,12 @@
 //! caller's codec. The `websocket` feature adds `websocket`: WebSockets of the clients and the
 //! servers on each version.
 
-// The TCP binding reads into uninitialized memory with no zeroing, and aborts a connection with a
-// reset. Each feature leaves when std makes it stable.
-#![cfg_attr(feature = "tcp", feature(read_buf, core_io_borrowed_buf, tcp_linger))]
+// The TCP binding reads into uninitialized memory with no zeroing, takes the outputs of one write
+// from an iterator, and aborts a connection with a reset. Each feature leaves when std makes it stable.
+#![cfg_attr(
+    feature = "tcp",
+    feature(read_buf, core_io_borrowed_buf, iter_next_chunk, tcp_linger)
+)]
 // The proxy configuration and QUIC listener must return an error if allocation fails.
 #![feature(allocator_ext)]
 // A client keeps its TLS state when the version that ALPN selected replaces the handshake engine.

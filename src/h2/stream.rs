@@ -1052,7 +1052,7 @@ impl Streams {
                 core::mem::replace(data, Lease::from(&[][..]))
             } else {
                 let part = data.view(..len)?;
-                *data = data.view(len..)?;
+                data.narrow(len..)?;
                 part
             };
             self.window -= sent;

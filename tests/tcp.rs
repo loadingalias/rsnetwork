@@ -10,11 +10,15 @@
 #![feature(tcp_linger)]
 
 use core::alloc::Layout;
+use core::cell::Cell;
+use core::mem::MaybeUninit;
+use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::assert_matches;
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{self, ErrorKind, IoSlice, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
@@ -25,7 +29,7 @@ use rsnetwork::drive::Outstanding;
 use rsnetwork::drive::{Inbound, Kind, Outbound, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::h2;
-use rsnetwork::host::{Connection, Io, Next, Tcp, Wait};
+use rsnetwork::host::{self, Connection, Io, Next, Tcp, Wait};
 use rsnetwork::message::{self, ResponseHead, Version};
 use rsnetwork::server::{self, Cleartext, Delivery, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
@@ -1012,4 +1016,71 @@ fn a_socket_whose_pool_is_in_use_waits_for_a_returned_slot_until_the_views_drop(
         }
     }
     assert!(body > 0 && client.delivered() == 1000);
+}
+
+/// A std TCP stream that counts the system calls that write.
+struct Counted(TcpStream, Rc<Cell<usize>>);
+
+impl host::Socket for Counted {
+    fn open(&mut self) -> io::Result<(SocketAddr, SocketAddr)> {
+        host::Socket::open(&mut self.0)
+    }
+
+    fn read<'a>(&mut self, spare: &'a mut [MaybeUninit<u8>]) -> io::Result<&'a mut [u8]> {
+        host::Socket::read(&mut self.0, spare)
+    }
+
+    fn write(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.1.update(|writes| writes + 1);
+        host::Socket::write(&mut self.0, parts)
+    }
+
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        self.0.shutdown_write()
+    }
+
+    fn reset_at_close(&mut self) -> io::Result<()> {
+        self.0.reset_at_close()
+    }
+}
+
+/// A handler that writes a chunked body in three parts gives eleven output regions: the head, and a
+/// size line, the part, and a line end for each chunk. All of them go out in one system call, in
+/// their order. One call for each region costs the server and the network several times the work of
+/// the response.
+#[test]
+fn a_chunked_response_that_is_ready_goes_out_in_one_write() {
+    let clock = Clock::new();
+    let (near, mut peer) = sockets();
+    let (budget, writes) = (budget(), Rc::new(Cell::new(0)));
+    let mut server = server::Http::plain(SERVER, CLOCK, &budget).unwrap();
+    let (mut socket, mut pool) = (Tcp::new(Counted(near, writes.clone())).unwrap(), pool(&budget));
+    peer.write_all(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
+    let stream = loop {
+        if let Some((stream, _)) = server.request(clock.now()).unwrap() {
+            break stream;
+        }
+        clock.guard();
+        socket.pump(&mut server, &mut pool).unwrap();
+    };
+    let response = Response {
+        status: Status::new(200).unwrap(),
+        fields: &[],
+        length: None,
+    };
+    assert!(server.respond(stream, &response, clock.now()).unwrap());
+    for part in [&b"one"[..], b"two and", b"three"] {
+        server.write(stream, &Lease::from(part), clock.now()).unwrap();
+    }
+    server.finish(stream, clock.now()).unwrap();
+    socket.pump(&mut server, &mut pool).unwrap();
+    assert_eq!(writes.get(), 1);
+    let expected = b"HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\n\r\n\
+        3\r\none\r\n7\r\ntwo and\r\n5\r\nthree\r\n0\r\n\r\n";
+    let mut bytes = [0; 256];
+    let count = peer.read(&mut bytes).unwrap();
+    assert_eq!(
+        bytes[..count].escape_ascii().to_string(),
+        expected.escape_ascii().to_string()
+    );
 }

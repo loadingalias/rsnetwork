@@ -7,9 +7,10 @@
 //! stays with its owner for the next drive. The engine keeps a received byte after the call only
 //! through a [`Lease`] view of its backing, never through a reference.
 //!
-//! Output goes through an [`Outbound`] queue. A socket can acknowledge the bytes it accepted
-//! from one [`Output`]. An ordered driver can admit several outputs and later report the exact
-//! prefix the kernel accepted. In each case the queue retains the remaining bytes at their original address.
+//! Output goes through an [`Outbound`] queue. A socket takes one [`Output`], or several for one gather
+//! write, and acknowledges the bytes it accepted. An ordered driver can admit several outputs and later
+//! report the exact prefix the kernel accepted. In each case the queue retains the remaining bytes at
+//! their original address.
 //!
 //! Each holder of a region keeps its own view: the queue, the transport, and the engine. The
 //! backing stays alive and charged once while any view of it lives, and the last view releases it
@@ -248,7 +249,7 @@ impl Inbound {
         if len == front.region.initialized() {
             self.regions.pop_front();
         } else {
-            front.region = front.region.view(len..).ok_or(AckError::TooLarge)?;
+            front.region.narrow(len..).ok_or(AckError::TooLarge)?;
         }
         Ok(())
     }
@@ -312,9 +313,10 @@ impl fmt::Debug for Output {
 
 /// The output regions of one engine that the transport has not accepted, in their order.
 ///
-/// The host takes each [`Output`] with [`submit`](Self::submit). A direct socket reports its
-/// accepted bytes with [`ack`](Self::ack). An ordered driver can take responsibility for the
-/// region with [`admit`](Self::admit) and report kernel progress with [`accept_through`](Self::accept_through).
+/// The host takes each [`Output`] with [`submit`](Self::submit), several for one gather write. A
+/// direct socket reports its accepted bytes with [`ack`](Self::ack). An ordered driver can take
+/// responsibility for the regions with [`admit`](Self::admit) and report kernel progress with
+/// [`accept_through`](Self::accept_through).
 ///
 /// The queue holds at most the number of regions that [`new`](Self::new) sets, and it reserves
 /// their space there, charged to the caller's budget. Thus a push never allocates.
@@ -325,8 +327,8 @@ pub struct Outbound {
     _charge: Permit,
     /// The identifier of the next output.
     next: u64,
-    /// The current offer at index `admitted`, until the host accepts, refuses, or admits it.
-    outstanding: Option<ActionId>,
+    /// The number of regions after the admitted ones that the host took, and did not report.
+    offered: usize,
     /// The number of leading regions that the driver owns and the kernel has not fully accepted.
     admitted: usize,
     /// The bytes in those regions that still await kernel acceptance.
@@ -380,7 +382,7 @@ impl Outbound {
             limit: limit.get(),
             _charge: charge,
             next: 0,
-            outstanding: None,
+            offered: 0,
             admitted: 0,
             admitted_bytes: 0,
             pushed: 0,
@@ -398,12 +400,12 @@ impl Outbound {
         self.limit - self.regions.len()
     }
 
-    /// Reports all pending output, the current offer, and the portion that the driver already owns.
+    /// Reports all pending output, the last offer, and the portion that the driver already owns.
     pub fn outstanding(&self) -> Outstanding {
         Outstanding {
             regions: self.regions.len(),
             bytes: self.pushed - self.accepted.bytes,
-            submitted: self.outstanding,
+            submitted: (self.offered > 0).then(|| ActionId(self.next - 1)),
             admitted_regions: self.admitted,
             admitted_bytes: self.admitted_bytes,
             unqueued_bytes: 0,
@@ -457,7 +459,7 @@ impl Outbound {
     /// `None` while a host has the next region.
     #[cfg(feature = "tls")]
     pub(crate) fn take(&mut self) -> Option<(Lease, bool)> {
-        if self.outstanding.is_some() {
+        if self.offered > 0 {
             return None;
         }
         let taken = self.regions.pop_front_if(|front| front.region.is_some())?;
@@ -465,28 +467,26 @@ impl Outbound {
         taken.region.map(|region| (region, taken.payload))
     }
 
-    /// Offers the next region in stream order. The driver already owns each region before it.
-    ///
-    /// Gives `None` until the host reports the previous offer, or when no region remains to offer.
+    /// Offers the next region in stream order, after each region that the driver owns and each offer
+    /// before it. Gives `None` when no region remains to offer. For one gather write, take several.
     pub fn submit(&mut self) -> Option<Output> {
-        if self.outstanding.is_some() {
-            return None;
-        }
-        let region = self.regions.get(self.admitted)?.region.clone()?;
+        let region = self.regions.get(self.admitted + self.offered)?.region.clone()?;
         let id = ActionId(self.next);
         self.next = self.next.checked_add(1)?;
-        self.outstanding = Some(id);
+        self.offered += 1;
         Some(Output { id, region })
     }
 
-    /// Acknowledges that the transport accepted the first `accepted` bytes of output `id`.
+    /// Acknowledges that the transport accepted the first `accepted` bytes of the offers through
+    /// output `id`: of that output alone, or after a gather write, of each output of it.
     ///
     /// Give `0` when the transport accepted no byte, also when it refused the submission. The
-    /// queue keeps a view of the bytes after the accepted ones for the next output. Refuses, and
-    /// changes nothing, if the action is invalid or the count exceeds its bytes. A positive count
-    /// requires kernel acceptance of all earlier regions. A refusal can always return the current offer.
+    /// queue keeps a view of the bytes after the accepted ones for the next output. Then each later
+    /// offer comes again too. Refuses, and changes nothing, if the action is invalid or the count
+    /// exceeds its bytes. A positive count requires kernel acceptance of all earlier regions. A
+    /// refusal can always return the offers.
     pub fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {
-        let len = self.offered_len(id)?;
+        let (count, len) = self.offers(id)?;
         if accepted > len {
             return Err(AckError::TooLarge);
         }
@@ -494,20 +494,23 @@ impl Outbound {
             return Err(AckError::OutOfOrder);
         }
         self.consume(accepted as u64);
-        self.outstanding = None;
+        self.offered = if accepted < len { 0 } else { self.offered - count };
         Ok(())
     }
 
-    /// Records that the ordered driver took the whole offered region. Gives its ending byte offset.
+    /// Records that the ordered driver took the whole regions of the offers through output `id`.
+    /// Gives their ending byte offset.
     ///
-    /// The host can now submit the next region. The queue counts the bytes until kernel
-    /// acceptance, and drops its lease of them: the driver owns the region.
+    /// The queue counts the bytes until kernel acceptance, and drops its leases of them: the driver
+    /// owns the regions.
     pub fn admit(&mut self, id: ActionId) -> Result<u64, AckError> {
-        let len = self.offered_len(id)?;
-        self.regions[self.admitted].region = None;
+        let (count, len) = self.offers(id)?;
+        for queued in self.regions.range_mut(self.admitted..self.admitted + count) {
+            queued.region = None;
+        }
         self.admitted_bytes = self.admitted_bytes.strict_add(len as u64);
-        self.admitted += 1;
-        self.outstanding = None;
+        self.admitted += count;
+        self.offered -= count;
         Ok(self.accepted.bytes.strict_add(self.admitted_bytes))
     }
 
@@ -526,11 +529,17 @@ impl Outbound {
         Ok(())
     }
 
-    fn offered_len(&self, id: ActionId) -> Result<usize, AckError> {
-        match self.outstanding {
-            Some(offered) if offered == id => Ok(self.regions[self.admitted].len),
-            _ if id.0 < self.next => Err(AckError::Duplicate),
-            _ => Err(AckError::Unknown),
+    /// The number and the bytes of the offers through output `id`. The offers have the last
+    /// identifiers that the queue gave.
+    fn offers(&self, id: ActionId) -> Result<(usize, usize), AckError> {
+        if id.0 >= self.next {
+            return Err(AckError::Unknown);
+        }
+        let offered = self.regions.range(self.admitted..self.admitted + self.offered);
+        let through = (self.next - self.offered as u64..=id.0).zip(offered);
+        match through.fold((0, 0), |(count, len), (_, queued)| (count + 1, len + queued.len)) {
+            (0, _) => Err(AckError::Duplicate),
+            offers => Ok(offers),
         }
     }
 
@@ -549,7 +558,7 @@ impl Outbound {
             } else {
                 front.len -= take;
                 if let Some(region) = &mut front.region {
-                    *region = region.view(take..).expect("the suffix is within the region");
+                    region.narrow(take..).expect("the suffix is within the region");
                 }
             }
             bytes -= take as u64;
@@ -563,7 +572,7 @@ impl fmt::Debug for Outbound {
         f.debug_struct("Outbound")
             .field("regions", &self.regions.len())
             .field("limit", &self.limit)
-            .field("outstanding", &self.outstanding)
+            .field("offered", &self.offered)
             .field("admitted", &self.admitted)
             .finish_non_exhaustive()
     }
@@ -577,7 +586,7 @@ pub struct Outstanding {
     pub regions: usize,
     /// The bytes of these regions.
     pub bytes: u64,
-    /// The current offer that awaits an acknowledgement or admission.
+    /// The last offer that awaits an acknowledgement or admission.
     pub submitted: Option<ActionId>,
     /// The leading regions that the driver owns and the kernel has not fully accepted.
     pub admitted_regions: usize,

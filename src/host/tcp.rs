@@ -1,9 +1,10 @@
 //! The binding of a caller-driven host to a nonblocking TCP socket.
 
+use core::iter;
 use core::mem::MaybeUninit;
 use core::net::SocketAddr;
 use core::time::Duration;
-use std::io::{self, BorrowedBuf, ErrorKind, Read as _};
+use std::io::{self, BorrowedBuf, ErrorKind, IoSlice, Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Pool, WriteLoan};
@@ -12,6 +13,9 @@ use rstypes::time::Deadline;
 use super::{Io, Wait};
 use crate::drive::{Ecn, Endpoint, Error, Outstanding, Received};
 
+/// The most output regions of one write.
+const GATHER_MAX: usize = 16;
+
 /// The calls of a nonblocking TCP socket that [`Tcp`] makes. A std [`TcpStream`] has them. A
 /// binding implements them for the socket of its runtime, for example a runtime that must see
 /// each read and write to know when the socket is ready again.
@@ -19,16 +23,17 @@ use crate::drive::{Ecn, Endpoint, Error, Outstanding, Received};
 /// Each call returns at once. A socket that cannot move a byte now refuses with
 /// [`ErrorKind::WouldBlock`].
 pub trait Socket {
-    /// Makes the socket ready for [`Tcp`]: nonblocking, with `TCP_NODELAY`, because each output
-    /// region is its own write. Gives the address of the peer and the address of this end.
+    /// Makes the socket ready for [`Tcp`]: nonblocking, with `TCP_NODELAY`, because each write has all
+    /// the output that is ready. Gives the address of the peer and the address of this end.
     fn open(&mut self) -> io::Result<(SocketAddr, SocketAddr)>;
 
     /// Reads into `spare` with no zeroing, and gives the bytes that it read: the start of
     /// `spare`. No byte means the end of input.
     fn read<'a>(&mut self, spare: &'a mut [MaybeUninit<u8>]) -> io::Result<&'a mut [u8]>;
 
-    /// Writes the first bytes of `bytes`, and gives how many.
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize>;
+    /// Writes the first bytes of `parts`, which follow each other, with one system call, and gives how
+    /// many.
+    fn write(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize>;
 
     /// Shuts down the write side: the peer reads the end of the stream after the last byte.
     fn shutdown_write(&mut self) -> io::Result<()>;
@@ -50,8 +55,12 @@ impl Socket for TcpStream {
         Ok(buffer.into_filled_mut())
     }
 
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        io::Write::write(self, bytes)
+    fn write(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        match parts {
+            // A plain send costs the kernel less than a gather of one part.
+            [part] => io::Write::write(self, part),
+            parts => self.write_vectored(parts),
+        }
     }
 
     fn shutdown_write(&mut self) -> io::Result<()> {
@@ -80,10 +89,11 @@ impl Socket for TcpStream {
 ///   A read that gives no byte gives back the rest of its slot, and so does a pump that does not
 ///   read, so an idle connection holds no slot. The end of input goes to [`Io::end_input`], and a
 ///   failure of the socket goes to [`Io::reset`].
-/// - **Send.** A pump writes each output until the socket takes only part of one, and acknowledges
-///   the exact bytes. A TLS connection seals its waiting records into a slot of the pool when the
-///   pump takes the output, so several records go out in one write. [`new`](Self::new) sets
-///   `TCP_NODELAY`, because each output region is its own write.
+/// - **Send.** A pump writes the output, at most 16 regions with each system call, until the socket
+///   takes only part of a write, and acknowledges the exact bytes. So a head, its body, and the frames
+///   between them go out in one write. A TLS connection seals its waiting records into a slot of the
+///   pool when the pump takes the output. [`new`](Self::new) sets `TCP_NODELAY`, because no later
+///   write can join the output that is ready.
 /// - **Linger.** At [`Wait::Linger`], after the last output, a pump shuts down the write side of
 ///   the socket one time.
 /// - **Close.** At the release of the connection, a pump shuts down the write side after the
@@ -183,7 +193,7 @@ pub struct Tcp<S = TcpStream> {
     failed: bool,
     /// The write side of the socket is shut down.
     shut: bool,
-    /// The socket took only part of the last output.
+    /// The socket took only part of the last write.
     short: bool,
 }
 
@@ -442,16 +452,26 @@ impl<S: Socket> Tcp<S> {
         };
     }
 
-    /// Writes each output until the socket takes only part of one. The output queue bounds the
+    /// Writes the output until the socket takes only part of a write. The output queue bounds the
     /// writes. Gives whether the socket took a byte or failed, and whether a signal interrupted a
     /// write.
     fn write<C: Io>(&mut self, connection: &mut C, pool: &mut Pool) -> (bool, bool) {
         self.short = false;
         let (mut moved, mut interrupted) = (false, false);
-        while let Some(output) = connection.output(pool) {
-            let bytes = output.region.bytes();
-            let (accepted, failed) = match self.socket.write(bytes) {
-                Ok(0) if !bytes.is_empty() => (0, true),
+        loop {
+            let ready = iter::from_fn(|| connection.output(pool)).next_chunk::<GATHER_MAX>();
+            let outputs = ready.map_or_else(|fewer| fewer, IntoIterator::into_iter);
+            let outputs = outputs.as_slice();
+            let Some(last) = outputs.last() else {
+                break;
+            };
+            let (mut parts, mut len) = ([IoSlice::new(&[]); GATHER_MAX], 0);
+            for (part, output) in parts.iter_mut().zip(outputs) {
+                *part = IoSlice::new(output.region.bytes());
+                len += part.len();
+            }
+            let (accepted, failed) = match self.socket.write(&parts[..outputs.len()]) {
+                Ok(0) => (0, true),
                 Ok(accepted) => (accepted, false),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => (0, false),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {
@@ -461,14 +481,14 @@ impl<S: Socket> Tcp<S> {
                 Err(_) => (0, true),
             };
             connection
-                .ack(output.id, accepted)
-                .expect("the socket accepts at most the bytes of the output that it took");
+                .ack(last.id, accepted)
+                .expect("the socket accepts at most the bytes of the outputs that it took");
             moved |= accepted > 0 || failed;
             if failed {
                 self.fail(connection);
                 break;
             }
-            if accepted < bytes.len() {
+            if accepted < len {
                 self.short = !interrupted;
                 break;
             }

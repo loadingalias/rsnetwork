@@ -110,8 +110,8 @@ A readiness host, for example epoll, kqueue, or Tokio, tells when a socket can r
   `receive`. When the engine cannot take a region now, `receive` and `received` give it back: drive
   first. A TLS engine lends slots of `pool`, so give it the pool from which your reads take their
   regions.
-- Write each output when it comes. Wait for the socket to be writable only after it accepted a part
-  of an output.
+- Write the outputs when they come, all that are ready with one gather write. Wait for the socket to
+  be writable only after it accepted a part of a write.
 
 `host::Tcp` is this loop for a TCP socket: see [what a pump does](caller-driven.md#what-a-pump-does).
 A host whose connections run on several threads gives each pump the pool of its thread with

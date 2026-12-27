@@ -379,17 +379,19 @@ pub trait Io: sealed::Sealed {
     /// comes or goes after this.
     fn reset(&mut self);
 
-    /// The next region to give to the transport. Report each offer with [`ack`](Self::ack) or
-    /// [`admit`](Self::admit). A TLS connection seals the plaintext that waits into a slot of
-    /// `pool`, the pool of the host, now: several records share one slot. Give the pool from
-    /// which your sends take their regions, for example a pool slot or a registered buffer.
+    /// The next region to give to the transport, after the ones that it gave before. Take several
+    /// for one gather write. Report them with [`ack`](Self::ack) or [`admit`](Self::admit), which
+    /// name the last one. A TLS connection seals the plaintext that waits into a slot of `pool`, the
+    /// pool of the host, now: several records share one slot. Give the pool from which your sends
+    /// take their regions, for example a pool slot or a registered buffer.
     fn output(&mut self, pool: &mut Pool) -> Option<Output>;
 
-    /// Acknowledges that the transport accepted the first `accepted` bytes of output `id`.
+    /// Acknowledges that the transport accepted the first `accepted` bytes of the offers through
+    /// output `id`. The next output gives the bytes after them.
     fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError>;
 
-    /// Records driver ownership of this whole region and returns its ending byte offset.
-    /// The driver can now take the next output before the kernel accepts this one.
+    /// Records driver ownership of the whole regions of the offers through output `id`, and returns
+    /// their ending byte offset.
     fn admit(&mut self, id: ActionId) -> Result<u64, AckError>;
 
     /// Reports the total bytes the kernel accepted since the first output on this connection.

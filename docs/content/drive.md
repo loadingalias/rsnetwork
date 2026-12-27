@@ -15,7 +15,8 @@ An engine runs in drives. A drive is one bounded synchronous call. In each drive
    place, with no copy.
 2. The engine acknowledges the exact prefix that it consumed. Each byte after that prefix stays in
    the queue, at its address, for the next drive.
-3. The engine pushes its output regions into its `Outbound` queue. The host offers them in order and reports kernel acceptance.
+3. The engine pushes its output regions into its `Outbound` queue. The host takes them in order, several
+   for one gather write, and reports the bytes that the transport accepted.
 4. The drive gives a `Turn`: what the engine needs next, and its next deadline.
 
 A region is a `Lease` from `rsnetwork::buffer`. Each holder of a region keeps its own view of the
@@ -103,11 +104,11 @@ A `Received` is one received region with its facts:
 | `Outbound::new(limit, &budget)` | A queue for at most `limit` regions, with their memory charged to `budget` and reserved. `Err` with `Kind::Overload`, and no allocation, if the budget or the memory refuses |
 | `push(region)` | Adds the region after the others. It returns the region if the queue is full or the ending byte offset exceeds `u64`. The queue drops empty regions |
 | `limit()`, `free()` | The most regions that the queue holds, and the number that it can take now |
-| `submit()` | Offers the next region in stream order. It returns `None` while an offer needs a result or when no region remains to offer |
-| `ack(id, accepted)` | Acknowledges that the transport accepted the first `accepted` bytes of output `id`. The next output gives the bytes after them, at the same address, with no copy |
-| `admit(id)` | Records that the driver took the whole offered region. Returns its ending byte offset and makes the next region available. The queue drops its lease of the region and counts its bytes until `accept_through` reports them |
+| `submit()` | Offers the next region in stream order, after each offer before it. For one gather write, take several offers. It returns `None` when no region remains to offer |
+| `ack(id, accepted)` | Acknowledges that the transport accepted the first `accepted` bytes of the offers through output `id`. After a gather write, name its last output. The next output gives the bytes after them, at the same address, with no copy |
+| `admit(id)` | Records that the driver took the whole regions of the offers through output `id`. Returns the ending byte offset of the last one. The queue drops its leases of the regions and counts their bytes until `accept_through` reports them |
 | `accept_through(end)` | Records the kernel-accepted prefix from the start of this queue, in bytes. The prefix can cross several regions. Repeated or older offsets add no bytes |
-| `outstanding()` | Gives the total pending regions and bytes, the current offer ID, and the admitted regions and bytes within those totals. Its `unqueued_bytes` is 0: the `outstanding()` of a connection adds the bytes that its engine holds before the queue, for example TLS plaintext that waits for its seal |
+| `outstanding()` | Gives the total pending regions and bytes, the ID of the last offer, and the admitted regions and bytes within those totals. Its `unqueued_bytes` is 0: the `outstanding()` of a connection adds the bytes that its engine holds before the queue, for example TLS plaintext that waits for its seal |
 | `accepted()` | The bytes that the transport accepted since the start of this queue: all (`bytes`), and only body bytes (`payload`). Both also grow inside a region, so two calls measure a slow peer. TLS records count as framing |
 
 Give `ack(id, 0)` when the transport refused the submission or accepted no byte. The bytes stay
@@ -117,9 +118,9 @@ An invalid report returns an `AckError` and preserves the queue.
 
 | `AckError` | Cause |
 | --- | --- |
-| `Duplicate` | The host already reported the result of this offer |
+| `Duplicate` | The host already reported the result of this offer, or a short count of an earlier offer took it back |
 | `Unknown` | This queue has never issued the identifier. Use each identifier only on its own connection |
-| `TooLarge` | The count exceeds the offered region, or the reported prefix exceeds the last admitted byte |
+| `TooLarge` | The count exceeds the bytes of the offers, or the reported prefix exceeds the last admitted byte |
 | `OutOfOrder` | A positive `ack` names an offer after a region that still awaits kernel acceptance |
 
 If your binding matches every `AckError` variant, add a branch for `OutOfOrder`.
