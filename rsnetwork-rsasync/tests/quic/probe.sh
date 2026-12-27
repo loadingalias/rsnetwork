@@ -8,7 +8,7 @@
 #
 # Run it from the checkout as the local recipe of an ephemeral pair target:
 #
-#   DEV_MACHINE_AWS_PLACEMENT_GROUP=dev-machines-Placement-0IP54JA2PNQH DEV_MACHINE_MAX_LEASE_MINUTES=90 \
+#   DEV_MACHINE_AWS_PLACEMENT_GROUP=<group> DEV_MACHINE_MAX_LEASE_MINUTES=90 \
 #     ~/dev-machines/dev-machine run rsnetwork aws-pair-x64 --ephemeral --execute --local \
 #     env PROBE_TARGET=aws-pair-x64 bash rsnetwork-rsasync/tests/quic/probe.sh
 #
