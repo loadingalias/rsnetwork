@@ -52,6 +52,15 @@ impl Receive {
         }
     }
 
+    /// A buffer that ignores each frame.
+    pub(super) fn closed(budget: &Budget) -> Self {
+        Self {
+            base: u64::MAX,
+            consumed: u64::MAX,
+            ..Self::new(budget)
+        }
+    }
+
     /// Takes the data of a CRYPTO frame at `offset`. Data that rustls consumed is ignored.
     pub(super) fn insert(&mut self, offset: u64, data: &[u8]) -> Result<(), Refused> {
         let end = offset.checked_add(data.len() as u64).ok_or(Refused::Bound)?;

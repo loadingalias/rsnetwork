@@ -227,18 +227,29 @@ impl Connection {
         self.sealing(level).is_some() && (space.ranges.due || space.probe > 0 || (self.has_data(level) && admitted))
     }
 
-    /// Builds a datagram of the packets that wait, at most one for each level.
+    /// Whether the store has a slot for a packet of `level`. No probe timeout finds the loss of a
+    /// packet that elicits no ACK, or of a 1-RTT packet before the handshake is confirmed. Such a
+    /// packet leaves the last slot free, so a full store always gets a slot back.
+    fn place(&mut self, level: Level, eliciting: bool) -> bool {
+        let found = (eliciting || self.spaces[level as usize].history.pto_start().is_some())
+            && (level != Level::Data || self.confirmed);
+        self.paths.place(usize::from(!found))
+    }
+
+    /// Builds a datagram of the packets that wait, at most one for each level. A packet with data
+    /// waits for a slot in the store of sent packets: the next ACK gives one, or the budget does.
     fn datagram(&mut self, out: &mut [u8], now: Instant, mark: Ecn) -> Result<Option<usize>, Failure> {
         // Only an ACK settles a bare ACK, so bare ACKs that waited one probe timeout send a PING,
         // which brings one (RFC 9000, section 13.2.4).
         if self.one_rtt.is_some() && self.spaces[Level::Data as usize].history.stale(&self.paths, now) {
             self.ping = true;
         }
-        let data = Level::ALL.into_iter().any(|level| self.has_data(level));
+        let data = Level::ALL
+            .into_iter()
+            .any(|level| self.has_data(level) && self.place(level, true));
         let path = &mut self.paths.active;
         let admitted = data && path.paced(out.len() as u64, now)?;
-        let limited = data || self.sides.waiting() || path.room() < out.len() as u64;
-        path.controller.limited(now, limited);
+        path.limited(now, data || self.sides.waiting() || path.room() < out.len() as u64);
         let send = SendAt { now, mark, admitted };
         let wanted = Level::ALL.map(|level| self.wants(level, admitted));
         let Some(last) = wanted.iter().rposition(|&wanted| wanted) else {
@@ -269,7 +280,7 @@ impl Connection {
             self.discard(Level::Initial);
         }
         if self.paths.active.probes > probes {
-            self.probed()?;
+            self.probed();
         }
         Ok(Some(at))
     }
@@ -501,9 +512,6 @@ impl Connection {
         if written.is_err() || output.builder.pad_to(size).is_err() {
             return Ok(None);
         }
-        if output.refused {
-            return Err(Failure::local(recovery::NO_ROOM));
-        }
         let Output { builder, records, .. } = output;
         let len = self.seal(Level::Data, builder, (number, dcid), now)?;
         self.sent_to(peer, dcid);
@@ -522,7 +530,7 @@ impl Connection {
                 eliciting: true,
                 records,
             },
-        )?;
+        );
         Ok(Some(len))
     }
 
@@ -636,10 +644,10 @@ impl Connection {
         else {
             return Ok(None);
         };
-        if !path.paced(size as u64, send.now)? {
+        let to = (path.addresses.peer, path.remote_cid);
+        if !path.paced(size as u64, send.now)? || !self.place(Level::Data, true) {
             return Ok(None);
         }
-        let to = (path.addresses.peer, path.remote_cid);
         let sent = self.single(&mut out[..size], to, &[Frame::Ping], Some(Record::Mtu(size)), send)?;
         if sent.is_some() {
             self.paths.active.mtu.sent(size);
@@ -660,8 +668,9 @@ impl Connection {
         SendAt { now, mark, admitted }: SendAt,
     ) -> Result<Option<usize>, Failure> {
         let (number, number_len) = self.number(level)?;
-        let space = &self.spaces[level as usize];
-        let admitted = space.probe > 0 || (admitted && self.paths.active.room() >= out.len() as u64);
+        let admitted = close.is_none()
+            && self.place(level, true)
+            && (self.spaces[level as usize].probe > 0 || (admitted && self.paths.active.room() >= out.len() as u64));
         if close.is_none() {
             self.key_limit(level, now)?;
         }
@@ -692,9 +701,6 @@ impl Connection {
         let full_pad = full.then_some((DATAGRAM_MIN, level));
         let Ok(builder) = Builder::new(V1, out, header, number, number_len) else {
             return Ok(None);
-        };
-        let overflow = |_: packet::BuildError| {
-            Failure::local(Error::new(Kind::Unsupported, "a QUIC frame did not fit its packet"))
         };
         let mut output = Output::new(builder, &self.budget);
         let room = output.room();
@@ -744,12 +750,10 @@ impl Connection {
                     && let Some((offset, data)) = send.next(output.room() - CRYPTO_FRAME_HEAD)
                 {
                     let len = data.len();
-                    output
-                        .track(
-                            &Frame::Crypto { offset, data },
-                            Record::Range(DataRange::Crypto { offset, len }),
-                        )
-                        .map_err(overflow)?;
+                    let record = Record::Range(DataRange::Crypto { offset, len });
+                    if output.track(&Frame::Crypto { offset, data }, record).is_err() {
+                        break;
+                    }
                     send.sent(len);
                 }
                 if level == Level::Data {
@@ -757,14 +761,12 @@ impl Connection {
                     self.channels.write(&mut output);
                     self.streams.write(&mut output);
                 }
-                if space.probe > 0 && output.room() == after_ack {
-                    let _fits = output.builder.frame(&Frame::Ping);
-                }
+            }
+            // A probe with no slot is a PING with no record: its ACK shows which packets are lost.
+            if space.probe > 0 && output.room() == after_ack {
+                let _fits = output.builder.frame(&Frame::Ping);
             }
             eliciting = after_ack != output.room();
-            if output.refused {
-                return Err(Failure::local(recovery::NO_ROOM));
-            }
             // A packet that took no frame, because none fits, waits for the next datagram.
             if output.room() == room && pad.is_none_or(|(min, last)| min == 0 || level != last) {
                 return Ok(None);
@@ -777,7 +779,12 @@ impl Connection {
         if let Some((minimum, last)) = pad
             && (level == last || before_pad < COALESCED_ROOM)
         {
-            builder.pad_to(minimum).map_err(overflow)?;
+            builder.pad_to(minimum).map_err(|_| {
+                Failure::local(Error::new(
+                    Kind::Unsupported,
+                    "the padding of a QUIC datagram did not fit it",
+                ))
+            })?;
         }
         let in_flight = eliciting || builder.room() < before_pad;
         let len = self.seal(level, builder, (number, dcid), now)?;
@@ -788,14 +795,17 @@ impl Connection {
         // only then (RFC 9002, section 7.6.2). It can also be the largest number in an ACK that
         // covers a live elicitor. Bare ACKs back to back share one record, and a record that
         // waits too long gets a PING into the next packet of its space.
-        let space = &mut self.spaces[level as usize];
-        if close.is_none() && (in_flight || !space.history.extend(&mut self.paths, number, now, mark)) {
+        let history = &mut self.spaces[level as usize].history;
+        if close.is_none()
+            && (in_flight || !history.extend(&mut self.paths, number, now, mark))
+            && self.place(level, eliciting)
+        {
             let bytes = if in_flight {
                 recovery::datagram(len).map_err(Failure::local)?
             } else {
                 0
             };
-            space.history.insert(
+            self.spaces[level as usize].history.insert(
                 &mut self.paths,
                 Sent {
                     mark,
@@ -805,14 +815,14 @@ impl Connection {
                     eliciting,
                     records,
                 },
-            )?;
-            if eliciting {
-                if space.probe > 0 {
-                    self.paths.active.probes = self.paths.active.probes.saturating_add(1);
-                }
-                if core::mem::take(&mut self.received) {
-                    self.last_activity = now;
-                }
+            );
+        }
+        if eliciting {
+            if self.spaces[level as usize].probe > 0 {
+                self.paths.active.probes = self.paths.active.probes.saturating_add(1);
+            }
+            if core::mem::take(&mut self.received) {
+                self.last_activity = now;
             }
         }
         Ok(Some(len))

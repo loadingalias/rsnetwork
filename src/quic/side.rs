@@ -110,7 +110,7 @@ impl Flows {
         let mut space = self.spaces.remove(index);
         self.sweep = None;
         self.waiting -= usize::from(space.waiting);
-        space.history.discard(paths);
+        space.history.discard(paths, |_| true);
         if self.notify_probe == Some(id) {
             self.notify_probe = None;
         }
@@ -137,14 +137,15 @@ impl Flows {
             ));
         }
         let path = &mut paths.active;
-        if control_pending || !path.allows(bytes) || !path.paced(bytes, now)? {
+        // The last slot is for the connection, whose own probe timeout gets it back.
+        if control_pending || !path.allows(bytes) || !path.paced(bytes, now)? || !paths.place(1) {
             if !core::mem::replace(&mut space.waiting, true) {
                 self.waiting += 1;
             }
             return Ok(None);
         }
         let number = space.next;
-        let (ecn, _) = path.mark(now);
+        let (ecn, _) = paths.active.mark(now);
         space.history.insert(
             paths,
             Sent {
@@ -155,7 +156,7 @@ impl Flows {
                 records: Records::default(),
                 mark: ecn,
             },
-        )?;
+        );
         space.history.ect_sent += u64::from(ecn == Ecn::Ect0);
         paths.active.charge(bytes);
         paths.active.marked(ecn, 1, now);
@@ -178,7 +179,7 @@ impl Flows {
         ack: &Ack<'_>,
         delay: Duration,
         now: Instant,
-        limited: bool,
+        waiting: bool,
     ) -> Result<(), Error> {
         let index = self.index(id)?;
         let space = &mut self.spaces[index];
@@ -189,14 +190,14 @@ impl Flows {
                 "the QUIC side acknowledgement has invalid packet numbers or counts",
             ));
         }
-        paths.active.controller.limited(now, limited);
+        let limited = paths.active.limited(now, waiting);
         let work = &mut Work::default();
         let acked = space
             .history
             .ack(ack, paths, now, delay, (work, &CALL), |_| {})?
             .expect("a call has no visit limit");
         let delivered = acked.eliciting;
-        let congestion = space.history.detect(paths, now, (work, &CALL), |_, _| {}, |_| Ok(()))?;
+        let congestion = space.history.detect(paths, now, (work, &CALL), |_, _| {}, |_| true)?;
         paths.active.acknowledged(acked, now, limited && !congestion);
         if let Some(at) = space.history.loss_time
             && self.deadline.is_none_or(|old| old.as_nanos() > at.as_nanos())
@@ -268,9 +269,7 @@ impl Flows {
             // A scan that a limit stopped is due at once, so the sweep stops at its flow.
             let stopped = !work.visit(limits) || {
                 if due(&space.history) {
-                    space
-                        .history
-                        .detect(paths, now, (work, limits), |_, _| {}, |_| Ok(()))?;
+                    space.history.detect(paths, now, (work, limits), |_, _| {}, |_| true)?;
                 }
                 due(&space.history)
             };

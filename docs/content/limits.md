@@ -89,8 +89,8 @@ lends it: drive the connection when its poll is ready.
 Do not hold the units that a connection waits for while your task awaits that connection. For
 example, drop the parts of a body first. Else only a deadline of the connection ends the wait.
 
-A QUIC connection waits only for a call of rustls. It ends with `Kind::Overload` when the budget
-cannot pay at once for the record of a packet or for the handshake data of the peer.
+A QUIC connection waits so only for a call of rustls. Its packets do not wait in this order: see
+[QUIC on a full budget](#quic-on-a-full-budget).
 
 ## TLS handshakes
 
@@ -170,6 +170,22 @@ binding adds these charges:
 | Write through a read or write trait | The copied bytes, at most 64 KiB | Each write, until the peer acknowledges its bytes |
 | Connection IDs | `Limits::connection_ids_max` IDs in each direction, in the state of the connection | `quic::Connection::client`, and each connection of a listener |
 | Receive regions of an endpoint | Nothing: you charge its `Pools` to the budget that you give `Pools::new` | The pool of the thread of the driver |
+
+### QUIC on a full budget
+
+A full budget makes a QUIC connection slower, and does not end it. A connection takes the room for
+the records of four sent packets and for four lost ranges of each packet space at its start. So it
+can always send, and repeat what was lost. While the budget has no room for more:
+
+- The connection has only as many packets in flight as it has records. The next acknowledgement
+  makes room for the next packet.
+- It takes stream data in order. It does not take data out of order, a new stream, or handshake
+  data. The peer sends them again, and `Connection::reassembly_refused()` counts their packets.
+- After the handshake, it drops the session tickets of the server. The next connection to that
+  server then makes a full handshake.
+
+A connection whose budget stays full can still reach a deadline, for example
+`Limits::handshake_timeout`.
 
 ## Default limits
 

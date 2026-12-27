@@ -299,7 +299,7 @@ impl Connection {
         {
             // The frames of each 0-RTT packet go out again, under the new limits.
             let space = &mut self.spaces[Level::Data as usize];
-            space.history.discard(&mut self.paths);
+            space.history.discard(&mut self.paths, |_| true);
             space.retry.clear();
             self.streams.rewind();
         }
@@ -323,10 +323,10 @@ impl Connection {
             self.handshake_done = true;
             if let (Some(issuer), End::Server { config, .. }) = (&self.issuer, &self.end) {
                 let now = config.time_provider.current_time().ok_or(endpoint::TIME)?.as_secs();
-                self.ids.token = Some(tls::scoped(self.stream.as_ref(), || {
-                    issuer.repeat(now, self.random, &self.budget)
-                })?);
-                self.ids.send_token = true;
+                // The token only spares the client a round trip in a later connection.
+                let token = tls::scoped(self.stream.as_ref(), || issuer.repeat(now, self.random, &self.budget));
+                self.ids.token = token.ok();
+                self.ids.send_token = self.ids.token.is_some();
             }
             self.confirm();
         }

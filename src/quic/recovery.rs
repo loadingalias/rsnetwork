@@ -3,7 +3,6 @@
 //! of sent packets, and each packet counts only for the path that sent it (RFC 9000, section 9.4):
 //! its acknowledgement, its congestion mark, and its loss change no other path.
 
-use core::alloc::Layout;
 use core::ops::Range;
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -33,6 +32,9 @@ const INITIAL_RTT: Duration = Duration::from_millis(100);
 /// The time at the pacing rate that one batch holds, in nanoseconds.
 const BATCH: u64 = 1_000_000;
 const PACKET_THRESHOLD: u64 = 3;
+/// The datagrams that a sender can send at a probe timeout (RFC 9002, section 6.2.4). The
+/// ClientHello with a hybrid key share has two.
+pub(super) const PROBES: u8 = 2;
 /// The marked datagrams that test the ECN of a path (RFC 9000, section 13.4.2.1).
 const TRIAL_DATAGRAMS: u8 = 10;
 
@@ -99,6 +101,8 @@ pub(super) struct PathState {
     reset_rtt: bool,
     pub(super) ack_delay_max: Duration,
     flight: u64,
+    /// The largest flight so far.
+    flight_max: u64,
     minimum: Option<Duration>,
     latest: Duration,
     smoothed: Duration,
@@ -130,6 +134,7 @@ impl PathState {
             reset_rtt: false,
             ack_delay_max: Duration::from_millis(25),
             flight: 0,
+            flight_max: 0,
             minimum: None,
             latest: INITIAL_RTT,
             smoothed: INITIAL_RTT,
@@ -250,6 +255,7 @@ impl PathState {
 
     fn sent(&mut self, bytes: u64, now: Instant) {
         self.flight += bytes;
+        self.flight_max = self.flight_max.max(self.flight);
         if bytes != 0 {
             self.departure = now
                 .as_nanos()
@@ -286,6 +292,15 @@ impl PathState {
                 self.ecn = EcnState::Unknown;
             }
         }
+    }
+
+    /// Tells the controller whether the window limits the sender, and gives it. With `waiting`, data
+    /// waits, or the window has no room. A window of twice the largest flight or more limits no
+    /// sender, so it does not grow (RFC 9002, section 7.8): the host or the budget is slower.
+    pub(super) fn limited(&mut self, now: Instant, waiting: bool) -> bool {
+        let limited = waiting && self.controller.window < 2 * self.flight_max;
+        self.controller.limited(now, limited);
+        limited
     }
 
     pub(super) fn acknowledged(&mut self, ack: Acked, now: Instant, grow: bool) {
@@ -326,9 +341,13 @@ impl PathState {
     }
 }
 
-/// Received packet numbers in ascending, disjoint ranges. Only gaps consume additional entries.
+/// Received packet numbers: the newest range, and the older ones in ascending, disjoint ranges. Only
+/// a gap takes memory.
 pub(super) struct Received {
-    ranges: VecDeque<Range<u64>>,
+    newest: Range<u64>,
+    older: VecDeque<Range<u64>>,
+    /// Each number below it counts as received.
+    floor: u64,
     largest_at: Option<Instant>,
     window: u64,
     credit: Credit,
@@ -339,7 +358,9 @@ pub(super) struct Received {
 impl Received {
     pub(super) fn new(window: u64, budget: &Budget) -> Self {
         Self {
-            ranges: VecDeque::new(),
+            newest: 0..0,
+            older: VecDeque::new(),
+            floor: 0,
             largest_at: None,
             window,
             credit: budget.credit(0),
@@ -349,51 +370,47 @@ impl Received {
     }
 
     pub(super) fn largest(&self) -> Option<u64> {
-        self.ranges.back().map(|last| last.end - 1)
+        self.newest.end.checked_sub(1)
     }
 
     pub(super) fn seen(&self, number: u64) -> bool {
-        let Some(last) = self.ranges.back() else { return false };
-        if number >= last.end {
-            return false;
-        }
-        number < last.end.saturating_sub(self.window)
-            || self
-                .ranges
-                .get(self.ranges.partition_point(|r| r.end <= number))
-                .is_some_and(|r| r.start <= number)
+        let older = |number| self.older.get(self.older.partition_point(|r| r.end <= number));
+        number < self.newest.end
+            && (number >= self.newest.start || number < self.floor || older(number).is_some_and(|r| r.start <= number))
     }
 
     /// Commits a packet only after the engine accepts all its frames.
-    pub(super) fn accept(&mut self, number: u64, now: Instant, eliciting: bool, mark: Ecn) -> Result<(), Error> {
-        if self.largest().is_none_or(|largest| number > largest) {
-            let floor = (number + 1).saturating_sub(self.window);
-            while self.ranges.front().is_some_and(|r| r.end <= floor) {
-                self.ranges.pop_front();
-            }
-            if let Some(first) = self.ranges.front_mut() {
-                first.start = first.start.max(floor);
-            }
-            self.largest_at = Some(now);
-        }
-        let at = self.ranges.partition_point(|r| r.end < number);
+    pub(super) fn accept(&mut self, number: u64, now: Instant, eliciting: bool, mark: Ecn) {
         let end = number + 1;
-        if self.ranges.get(at).is_some_and(|r| r.end == number) {
-            self.ranges[at].end = end;
-            if self.ranges.get(at + 1).is_some_and(|r| r.start == end) {
-                self.ranges[at].end = self.ranges.remove(at + 1).expect("the next range exists").end;
+        if end > self.newest.end {
+            self.largest_at = Some(now);
+            if number == self.newest.end {
+                self.newest.end = end;
+            } else {
+                let last = core::mem::replace(&mut self.newest, number..end);
+                if !last.is_empty() {
+                    self.keep(self.older.len(), last);
+                }
             }
-        } else if self.ranges.get(at).is_some_and(|r| r.start == end) {
-            self.ranges[at].start = number;
+            self.floor = self.floor.max(end.saturating_sub(self.window));
+            self.newest.start = self.newest.start.max(self.floor);
+            while self.older.pop_front_if(|r| r.end <= self.floor).is_some() {}
+            if let Some(first) = self.older.front_mut() {
+                first.start = first.start.max(self.floor);
+            }
+        } else if end == self.newest.start {
+            let joined = self.older.pop_back_if(|r| r.end == number);
+            self.newest.start = joined.map_or(number, |r| r.start);
         } else {
-            let ranges = &mut self.ranges;
-            grow(
-                (ranges.len(), ranges.capacity(), size_of::<Range<u64>>()),
-                &mut self.credit,
-                |n| ranges.try_reserve_exact(n).is_ok(),
-            )
-            .map_err(|_| NO_ROOM)?;
-            ranges.insert(at, number..end);
+            let at = self.older.partition_point(|r| r.end < number);
+            let next = at + usize::from(self.older.get(at).is_some_and(|r| r.end == number));
+            let joins = self.older.get(next).is_some_and(|r| r.start == end);
+            match (next > at, joins) {
+                (true, true) => self.older[at].end = self.older.remove(next).expect("the next range exists").end,
+                (true, false) => self.older[at].end = end,
+                (false, true) => self.older[at].start = number,
+                (false, false) => self.keep(at, number..end),
+            }
         }
         match mark {
             Ecn::Ect0 => self.ecn.ect0 += 1,
@@ -402,7 +419,21 @@ impl Received {
             Ecn::NotEct => {}
         }
         self.due |= eliciting;
-        Ok(())
+    }
+
+    /// Keeps `range` as the older range `at`. When the budget has no room for one more, the oldest
+    /// range leaves, and each number below its end counts as received (RFC 9000, section 13.2.3).
+    fn keep(&mut self, at: usize, range: Range<u64>) {
+        let older = &mut self.older;
+        let places = (older.len(), older.capacity(), size_of::<Range<u64>>());
+        if grow(places, &mut self.credit, |n| older.try_reserve_exact(n).is_ok()).is_ok() {
+            older.insert(at, range);
+        } else if at == 0 {
+            self.floor = range.end;
+        } else {
+            self.floor = older.pop_front().expect("a range is before the new one").end;
+            older.insert(at - 1, range);
+        }
     }
 
     /// Writes the newest ranges that fit. The delay uses the default exponent of three.
@@ -420,8 +451,7 @@ impl Received {
     }
 
     fn encode(&self, out: &mut [u8], delay: u64) -> Option<usize> {
-        let mut ranges = self.ranges.iter().rev();
-        let first = ranges.next()?;
+        let (first, ranges) = (&self.newest, self.older.iter().rev());
         let marked = self.ecn != EcnCounts::default();
         let tail = if marked {
             varint_len(self.ecn.ect0)? + varint_len(self.ecn.ect1)? + varint_len(self.ecn.ce)?
@@ -517,36 +547,47 @@ impl Records {
         matches!(self.first, Some(Record::Mtu(_)))
     }
 
-    fn push(&mut self, record: Record, budget: &Budget) -> Result<(), Error> {
+    /// Adds `record`, or gives `None` when the budget has no room for it. The first record of a
+    /// packet needs none.
+    fn push(&mut self, record: Record, budget: &Budget) -> Option<()> {
         if self.first.is_none() {
             self.first = Some(record);
-            return Ok(());
+            return Some(());
         }
         let rest = match &mut self.rest {
             Some(rest) => rest,
             empty @ None => {
                 let mut charge = budget.credit(0);
-                charge.charge(size_of::<Rest>() as u64).map_err(|_| NO_ROOM)?;
+                charge.charge(size_of::<Rest>() as u64).ok()?;
                 let records = Vec::new();
-                empty.insert(Box::try_new(Rest { records, charge }).map_err(|_| NO_ROOM)?)
+                empty.insert(Box::try_new(Rest { records, charge }).ok()?)
             }
         };
         let Rest { records, charge } = &mut **rest;
-        grow((records.len(), records.capacity(), size_of::<Record>()), charge, |n| {
-            records.try_reserve_exact(n).is_ok()
-        })
-        .map_err(|_| NO_ROOM)?;
+        let places = (records.len(), records.capacity(), size_of::<Record>());
+        grow(places, charge, |n| records.try_reserve_exact(n).is_ok()).ok()?;
         records.push(record);
-        Ok(())
+        Some(())
+    }
+
+    /// Gives the records to `take` in their order, up to one that it refuses, and keeps that one
+    /// and each later one. Gives whether `take` took each record.
+    fn give(&mut self, mut take: impl FnMut(Record) -> bool) -> bool {
+        self.first.take_if(|record| take(*record));
+        self.first.is_none()
+            && self.rest.as_deref_mut().is_none_or(|Rest { records, .. }| {
+                let taken = records.iter().take_while(|record| take(**record)).count();
+                records.drain(..taken);
+                records.is_empty()
+            })
     }
 }
 
-/// Writes a frame and keeps its delivery record only if it fits.
+/// Writes a frame and keeps its delivery record only if both fit.
 pub(super) struct Output<'a, 'b> {
     pub(super) builder: Builder<'b>,
     pub(super) records: Records,
     budget: &'a Budget,
-    pub(super) refused: bool,
 }
 
 impl<'a, 'b> Output<'a, 'b> {
@@ -555,7 +596,6 @@ impl<'a, 'b> Output<'a, 'b> {
             builder,
             budget,
             records: Records::default(),
-            refused: false,
         }
     }
 
@@ -563,12 +603,15 @@ impl<'a, 'b> Output<'a, 'b> {
         self.builder.room()
     }
 
+    /// Refuses, and writes nothing, when the packet has no room for `frame`, or the budget has none
+    /// for `record`. A packet with no record yet takes one on each budget.
     pub(super) fn track(&mut self, frame: &Frame<'_>, record: Record) -> Result<(), BuildError> {
+        let room = self.room();
         self.builder.frame(frame)?;
-        if !self.refused && self.records.push(record, self.budget).is_err() {
-            self.refused = true;
-        }
-        Ok(())
+        self.records.push(record, self.budget).ok_or_else(|| {
+            self.builder.undo(room);
+            BuildError::Full
+        })
     }
 }
 
@@ -640,6 +683,8 @@ struct Slots {
 
 impl Slots {
     const FIRST: usize = 4;
+    /// The most blocks: each index of their slots is below [`NONE`].
+    const BLOCKS_MAX: usize = 30;
 
     fn address(at: u32) -> (usize, usize) {
         let key = at as usize + Self::FIRST;
@@ -663,28 +708,33 @@ impl Slots {
         Some(&mut self.blocks[block][index])
     }
 
-    fn push(&mut self, slot: Slot, credit: &mut Credit) -> Result<u32, Error> {
-        let at = u32::try_from(self.len).ok().filter(|&at| at != NONE).ok_or(NO_ROOM)?;
-        let (block, index) = Self::address(at);
-        if index == 0 {
-            let blocks = &mut self.blocks;
-            grow((blocks.len(), blocks.capacity(), size_of::<Vec<Slot>>()), credit, |n| {
-                blocks.try_reserve_exact(n).is_ok()
+    fn capacity(&self) -> usize {
+        Self::FIRST * ((1 << self.blocks.len()) - 1)
+    }
+
+    /// Adds the next block, or gives `false` when the budget has no room for it.
+    fn grow(&mut self, credit: &mut Credit) -> bool {
+        let blocks = &mut self.blocks;
+        let places = (blocks.len(), blocks.capacity(), size_of::<Vec<Slot>>());
+        let (count, mut block) = (Self::FIRST << blocks.len(), Vec::new());
+        let grown = blocks.len() < Self::BLOCKS_MAX
+            && grow(places, credit, |n| blocks.try_reserve_exact(n).is_ok()).is_ok()
+            && grow((count, count, size_of::<Slot>()), credit, |n| {
+                block.try_reserve_exact(n).is_ok()
             })
-            .map_err(|_| NO_ROOM)?;
-            let count = Self::FIRST << block;
-            let bytes = Layout::array::<Slot>(count).map_err(|_| NO_ROOM)?.size() as u64;
-            credit.charge(bytes).map_err(|_| NO_ROOM)?;
-            let mut entries = Vec::new();
-            if entries.try_reserve_exact(count).is_err() {
-                credit.refund(bytes).expect("the new block owns its charge");
-                return Err(NO_ROOM);
-            }
-            blocks.push(entries);
+            .is_ok();
+        if grown {
+            blocks.push(block);
         }
-        self.blocks[block].push(slot);
+        grown
+    }
+
+    /// Adds `slot` where [`Store::place`] made room for it.
+    fn push(&mut self, slot: Slot) -> u32 {
+        let at = u32::try_from(self.len).expect("the blocks hold fewer than 2^32 slots");
+        self.blocks[Self::address(at).0].push(slot);
         self.len += 1;
-        Ok(at)
+        at
     }
 }
 
@@ -754,20 +804,34 @@ impl Gap {
 struct Store {
     slots: Slots,
     free: u32,
+    /// The slots that hold a packet.
+    live: usize,
     last: u32,
     tail: Gap,
     credit: Credit,
 }
 
 impl Store {
-    fn new(budget: &Budget) -> Self {
-        Self {
-            slots: Slots::default(),
+    /// A store with its first block, so a connection can send on each budget that admitted it.
+    fn new(budget: &Budget) -> Result<Self, Error> {
+        let (mut slots, mut credit) = (Slots::default(), budget.credit(0));
+        if !slots.grow(&mut credit) {
+            return Err(NO_ROOM);
+        }
+        Ok(Self {
+            slots,
             free: NONE,
+            live: 0,
             last: NONE,
             tail: Gap::default(),
-            credit: budget.credit(0),
-        }
+            credit,
+        })
+    }
+
+    /// Whether the store has a slot for one more packet, and `spare` slots after it. It grows when it
+    /// has too few and the budget has room.
+    fn place(&mut self, spare: usize) -> bool {
+        self.live + spare < self.slots.capacity() || self.slots.grow(&mut self.credit)
     }
 
     /// Slot `at`, when it holds live bare ACKs of the path `path`. A loss run goes past them
@@ -828,15 +892,22 @@ pub(super) struct Paths {
 }
 
 impl Paths {
-    pub(super) fn new(active: PathState, budget: &Budget) -> Self {
-        Self {
-            store: Store::new(budget),
+    /// Refuses with [`Kind::Overload`] when the budget cannot pay for the first sent packets.
+    pub(super) fn new(active: PathState, budget: &Budget) -> Result<Self, Error> {
+        Ok(Self {
+            store: Store::new(budget)?,
             active,
             validation: None,
             probe: None,
             off_path: None,
             next: 1,
-        }
+        })
+    }
+
+    /// Whether one more sent packet has a slot, with `spare` free slots after it.
+    /// [`History::insert`] needs it.
+    pub(super) fn place(&mut self, spare: usize) -> bool {
+        self.store.place(spare)
     }
 
     /// Makes `next` the active path, and gives the path before it. No packet that went out
@@ -1011,7 +1082,8 @@ impl History {
         self.last_sent.filter(|_| self.elicitors > 0)
     }
 
-    pub(super) fn insert(&mut self, paths: &mut Paths, packet: Sent) -> Result<(), Error> {
+    /// Keeps `packet`, for which [`Paths::place`] gave a slot.
+    pub(super) fn insert(&mut self, paths: &mut Paths, packet: Sent) {
         let (number, bytes, eliciting, time) = (packet.number, packet.bytes, packet.eliciting, packet.time);
         let (store, path) = (&mut paths.store, &mut paths.active);
         let (previous, path_previous, tail) = (self.last, store.last, store.tail);
@@ -1035,8 +1107,10 @@ impl History {
             *free = slot(packet);
             at
         } else {
-            store.slots.push(slot(packet), &mut store.credit)?
+            assert!(store.place(0), "the caller asked for a slot");
+            store.slots.push(slot(packet))
         };
+        store.live += 1;
         store.tail = Gap::default();
         if let Some(last) = store.slots.get_mut(store.last) {
             last.path_next = at;
@@ -1053,7 +1127,6 @@ impl History {
         }
         self.last = at;
         path.sent(u64::from(bytes), time);
-        Ok(())
     }
 
     /// Adds the bare ACK `number`, which left at `now` with `mark`, to the slot of the bare ACKs
@@ -1108,6 +1181,7 @@ impl History {
         let (left, right, gap, sampled) = (slot.path_previous, slot.path_next, slot.gap(), slot.sampled);
         let sender = slot.path;
         store.free = at;
+        store.live -= 1;
         // A walk goes to older packets, and a scan to newer ones.
         if self.near == at {
             self.near = previous;
@@ -1173,41 +1247,48 @@ impl History {
         packet
     }
 
-    /// Takes the records of the oldest ack-eliciting packet of the active path that has some, at
-    /// a probe timeout: the probe then carries its frames again (RFC 9002, section 6.2.4). The
-    /// packet stays in the store with no record. So it is not lost (section 6.2), and its
-    /// acknowledgement or its loss still counts for the round-trip time and the window. A probe
-    /// of the datagram size keeps its record. A limit of the turn ends the search with no record.
-    pub(super) fn take_oldest(&mut self, paths: &mut Paths, (work, limits): (&mut Work, &TurnLimits)) -> Records {
-        let Paths { store, active, .. } = paths;
-        let mut at = self.first;
-        while let Some(slot) = store.slots.get_mut(at)
+    /// Gives `lost` the records of the [`PROBES`] oldest ack-eliciting packets of the active path that
+    /// have some, at a probe timeout: the probes then carry their frames again (RFC 9002, section
+    /// 6.2.4). Such a packet stays in the store with no record. So it is not lost (section 6.2), and
+    /// its acknowledgement or its loss still counts for the round-trip time and the window. It leaves
+    /// only when the store has too few slots for the probes. A probe of the datagram size keeps its
+    /// record. A record that `lost` refuses and a limit of the turn end the search.
+    pub(super) fn take_oldest(
+        &mut self,
+        paths: &mut Paths,
+        (work, limits): (&mut Work, &TurnLimits),
+        mut lost: impl FnMut(Record) -> bool,
+    ) {
+        let (mut at, mut left) = (self.first, PROBES);
+        while left > 0
+            && let Some(slot) = paths.store.slots.get_mut(at)
             && work.visit(limits)
         {
-            let sent = slot.path == active.id;
-            if let Some(packet) = slot.packet.as_mut()
-                && sent
-                && packet.eliciting
-                && packet.records.first.is_some()
-                && !packet.records.probe()
-            {
-                return core::mem::take(&mut packet.records);
+            let (next, sent) = (slot.next, slot.path == paths.active.id);
+            let packet = slot.packet.as_mut().filter(|packet| sent && packet.eliciting);
+            if let Some(records) = packet.map(|packet| &mut packet.records).filter(|r| !r.probe()) {
+                left -= u8::from(records.iter().next().is_some());
+                if !records.give(&mut lost) {
+                    return;
+                }
+                if !paths.place(usize::from(PROBES) - 1) {
+                    self.remove(paths, at, Settlement::Discarded);
+                }
             }
-            at = slot.next;
+            at = next;
         }
-        Records::default()
     }
 
-    /// Drops each packet of the space, with no sign of congestion.
-    pub(super) fn discard(&mut self, paths: &mut Paths) {
-        while self.take(paths).is_some() {}
-    }
-
-    /// Drops the oldest packet of the space, as [`discard`](Self::discard) does, and gives the
-    /// records of its frames.
-    pub(super) fn take(&mut self, paths: &mut Paths) -> Option<Records> {
+    /// Drops the packets of the space from the oldest, with no sign of congestion, after `lost` took
+    /// their records. A packet with a record that `lost` refuses stays, with each later one.
+    pub(super) fn discard(&mut self, paths: &mut Paths, mut lost: impl FnMut(Record) -> bool) {
         (self.walk, self.scan) = (None, None);
-        (self.first != NONE).then(|| self.remove(paths, self.first, Settlement::Discarded).records)
+        while let Some(slot) = paths.store.slots.get_mut(self.first)
+            && let Some(packet) = &mut slot.packet
+            && packet.records.give(&mut lost)
+        {
+            self.remove(paths, self.first, Settlement::Discarded);
+        }
     }
 
     /// Checks the ECN counts of an ACK frame for the active path `path`. `marked` of its marked
@@ -1401,14 +1482,16 @@ impl History {
     /// is newer. A packet of another path waits for the time threshold of its own path. An
     /// acknowledgement that came on a faster path is no sign of its loss. Only a packet of the
     /// active path is a sign of congestion on it. A limit of the turn can stop the scan: the loss
-    /// timer of the space is then due at once, and the next scan goes on from there.
+    /// timer of the space is then due at once, and the next scan goes on from there. A packet with a
+    /// record that `lost` refuses is not lost yet, and ends the scan: the next acknowledgement or
+    /// the next probe timeout finds it again.
     pub(super) fn detect(
         &mut self,
         paths: &mut Paths,
         now: Instant,
         (work, limits): (&mut Work, &TurnLimits),
         gone: impl Fn(u64, bool),
-        mut lost: impl FnMut(Record) -> Result<(), Error>,
+        mut lost: impl FnMut(Record) -> bool,
     ) -> Result<bool, Error> {
         let previous_collapse = paths.active.collapsed;
         let mut congestion = false;
@@ -1451,29 +1534,35 @@ impl History {
                 at = next;
                 continue;
             }
-            if current && packet.bytes > 0 && !packet.records.probe() {
-                congestion |= paths.active.controller.congestion(packet.time, now);
-                paths.active.lost = paths.active.lost.saturating_add(1);
-                large = Some(large.unwrap_or(true) && packet.bytes as usize > DATAGRAM_MIN);
-            }
-            gone(packet.number, reordered);
-            let packet = self.remove(paths, at, Settlement::Lost);
-            at = next;
-            for record in packet.records.iter() {
-                match record {
-                    Record::Mtu(size) => {
-                        if let Some(owner) = paths.owner(sender) {
-                            owner.mtu.probe_lost(size);
-                        }
-                    }
-                    Record::Challenge if current => {
-                        if let Some(validation) = &mut paths.validation {
+            let (time, bytes, probe) = (packet.time, packet.bytes, packet.records.probe());
+            let Paths { store, validation, .. } = &mut *paths;
+            let packet = store.slots.get_mut(at).and_then(|slot| slot.packet.as_mut());
+            let records = &mut packet.expect("the packet has a slot").records;
+            let queued = probe
+                || records.give(|record| match record {
+                    Record::Challenge => {
+                        if let Some(validation) = validation.as_mut().filter(|_| current) {
                             validation.send = true;
                         }
+                        true
                     }
-                    Record::Challenge => {}
-                    record => lost(record)?,
-                }
+                    record => lost(record),
+                });
+            if !queued {
+                break;
+            }
+            if current && bytes > 0 && !probe {
+                congestion |= paths.active.controller.congestion(time, now);
+                paths.active.lost = paths.active.lost.saturating_add(1);
+                large = Some(large.unwrap_or(true) && bytes as usize > DATAGRAM_MIN);
+            }
+            let packet = self.remove(paths, at, Settlement::Lost);
+            at = next;
+            gone(packet.number, reordered);
+            if let Some(Record::Mtu(size)) = packet.records.first
+                && let Some(owner) = paths.owner(sender)
+            {
+                owner.mtu.probe_lost(size);
             }
         }
         self.loss_time = waiting;

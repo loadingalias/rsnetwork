@@ -34,9 +34,9 @@ const NONE: u32 = u32::MAX;
 /// The zeros that fill the bytes of a page that went up in order before they came here.
 static ZEROS: [u8; PAGE] = [0; PAGE];
 
-/// Why a store did not take data. A refused STREAM frame is not received: its packet gets no
-/// acknowledgement, and the peer sends its frames again. Refused CRYPTO data closes the connection
-/// with `CRYPTO_BUFFER_EXCEEDED`.
+/// Why a store did not take data. A packet with a refused STREAM frame is not received: it gets no
+/// acknowledgement, and the peer sends its frames again. CRYPTO data past its bound closes the
+/// connection with `CRYPTO_BUFFER_EXCEEDED`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refused {
     /// The data passed a bound of the store: its pages, its bytes, or its ranges.

@@ -68,6 +68,8 @@ with the fault off. It never comes from the code under test.
 | ECN and pacing | `quic_streams`: `a_valid_ce_mark_reduces_cubic_once_and_a_cleared_mark_disables_ecn`, `after_a_silence_the_initial_window_leaves_together_and_then_each_datagram_at_its_deadline`, `a_batch_holds_one_millisecond_of_the_pacing_rate_and_the_next_waits_for_its_departure`; `quic_handshake`: `the_last_client_flight_leaves_when_the_flight_of_the_server_arrives` | RFC 9000, section 13.4, and RFC 9002, sections 7.1 and 7.7: after a silence, the initial window leaves together, so a request or a short response does not wait. The rate of the path paces the datagrams after it. |
 | Idle ends | `quic_handshake`: `an_idle_connection_reaches_its_idle_deadline_with_no_peer_traffic`; `quic_conformance`: `an_idle_end_takes_the_deadline_of_new_work_at_once_and_acts_at_it` | With no traffic, the next deadline is the idle timeout, and the end ends at it (RFC 9000, section 10.1). Work from the application gives an earlier deadline at once. The probe leaves at that deadline and not before it (RFC 9002, section 6.2). |
 | Fairness under overload | `quic_conformance`: `connections_that_share_a_bottleneck_each_get_their_fair_share_within_25_percent` | Four connections share a bottleneck of 600 KB/s with a 24 KB drop-tail queue, on a 40 ms round trip. After the first 5 s, each connection gets its fair share within 25% for 20 s. |
+| Full budget | `quic_conformance`: `a_full_budget_slows_a_connection_and_ends_it_at_no_point_of_its_life` | Another owner leaves both ends 0 to 8 KiB of their budgets, for one second of the handshake and then for the rest of the connection, with 5% loss. The handshake completes, and eight streams give each byte once and in order in both directions. |
+| Host slower than its window | `quic_conformance`: `a_window_that_the_host_does_not_use_does_not_grow` | A host with data that waits sends four datagrams in each round trip. The congestion window stays at its initial ten datagrams (RFC 9002, section 7.8). |
 | Flood of new handshakes | `quic_conformance`: `a_flood_of_new_handshakes_leaves_an_established_upload_within_1_percent`; `quic_handshake`: `full_handshake_admission_still_routes_an_established_connection_and_releases_removed_slots` | 1,000 handshakes in each second, each from a new address, pass the Retry threshold of the listener. An established upload on an uplink of 1 MB/s keeps its bytes within 1% of a run with no flood. |
 | Worker routes | `quic_handshake`: `the_connection_ids_of_one_connection_share_no_visible_field`, `one_live_listener_holds_each_worker_and_a_listener_of_another_worker_resets_no_live_connection`; `quic_workers` of `rsnetwork-rsasync`: `a_datagram_that_reaches_another_worker_goes_to_the_worker_of_its_connection`, `a_full_forward_queue_drops_and_counts_each_region_and_the_connection_recovers` (macOS), `a_client_that_rebinds_reaches_another_worker_and_its_connection_goes_on_at_its_own_worker`, `a_server_whose_worker_cannot_make_its_listener_serves_on_no_worker` (Linux) | Each connection ID names its worker in one encrypted block: at each byte position, the eight IDs of one connection take more than one value. A listener routes a packet of another worker of the same keys to that worker (`Route::Forward`), with no reset. A datagram that reaches another worker goes to the worker of its connection, and a full queue drops and counts each region. |
 
@@ -82,9 +84,10 @@ gives their checks.
 
 `tests/quic_path/mod.rs` holds the path. A `Pair` is a client and a server after their handshake,
 with one `Link` in each direction. The handshake runs on a path with no delay and no fault, and
-then the links of its `Setup` apply. The tests on a pair are in `tests/quic_path/streams.rs`
+then the links of its `Setup` apply. `Pair::start` gives a pair before its handshake, which then
+runs on the links of its `Setup`. The tests on a pair are in `tests/quic_path/streams.rs`
 (the binary `quic_streams`) and `tests/quic_path/cells.rs` (four cells of `quic_conformance`). The
-flood cell runs its own loop in `tests/quic_conformance.rs`.
+other cells of `quic_conformance` are in `tests/quic_conformance.rs`.
 
 | Field | Effect |
 | --- | --- |

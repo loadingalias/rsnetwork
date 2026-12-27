@@ -43,7 +43,8 @@ fn connection(budget: &Budget, rtt: Duration) -> Paths {
     let mut paths = Paths::new(
         PathState::new(route(1), ConnectionId::EMPTY, 1200, CongestionControl::Cubic),
         budget,
-    );
+    )
+    .unwrap();
     paths.active.sample(rtt, Duration::ZERO, at(0));
     paths
 }
@@ -85,7 +86,7 @@ fn an_acknowledgement_of_a_packet_of_the_path_that_the_connection_left_is_no_fee
     let mut paths = connection(&budget, Duration::from_millis(20));
     let mut history = History::new();
     // A marked packet leaves on the first path. Then the new path sends only an acknowledgement.
-    history.insert(&mut paths, packet(0, at(0), Ecn::Ect0)).unwrap();
+    history.insert(&mut paths, packet(0, at(0), Ecn::Ect0));
     history.ect_sent = 1;
     migrate(&mut paths, Duration::from_millis(20));
     let bare = Sent {
@@ -93,7 +94,7 @@ fn an_acknowledgement_of_a_packet_of_the_path_that_the_connection_left_is_no_fee
         eliciting: false,
         ..packet(1, at(10), Ecn::NotEct)
     };
-    history.insert(&mut paths, bare).unwrap();
+    history.insert(&mut paths, bare);
     let before = paths.active.stats();
     // The peer acknowledges both packets, and reports a congestion mark on the marked one.
     let acked = history
@@ -141,10 +142,10 @@ fn a_packet_of_the_path_that_the_connection_left_is_lost_at_the_time_threshold_o
     // The first path has a round trip of 100 ms, and the new path one of 8 ms.
     let mut paths = connection(&budget, Duration::from_millis(100));
     let mut history = History::new();
-    history.insert(&mut paths, packet(0, at(0), Ecn::NotEct)).unwrap();
+    history.insert(&mut paths, packet(0, at(0), Ecn::NotEct));
     migrate(&mut paths, Duration::from_millis(8));
     for number in 1..=4 {
-        history.insert(&mut paths, packet(number, at(10), Ecn::NotEct)).unwrap();
+        history.insert(&mut paths, packet(number, at(10), Ecn::NotEct));
     }
     // The acknowledgement of packets 2 to 4 comes on the fast path, before the answer for packet 0
     // can come from the slow one. Packet 1 is three packets below the largest on its own path.
@@ -164,7 +165,7 @@ fn a_packet_of_the_path_that_the_connection_left_is_lost_at_the_time_threshold_o
             at(20),
             (&mut Work::default(), &UNBOUNDED),
             |_, _| {},
-            |_| Ok(()),
+            |_| true,
         )
         .unwrap();
     let fallback = |paths: &Paths| paths.validation.as_ref().unwrap().fallback.stats().bytes_in_flight;
@@ -174,13 +175,7 @@ fn a_packet_of_the_path_that_the_connection_left_is_lost_at_the_time_threshold_o
     let due = at(0).checked_add(Duration::from_micros(112_500)).unwrap();
     assert_eq!(history.loss_time, Some(due));
     history
-        .detect(
-            &mut paths,
-            due,
-            (&mut Work::default(), &UNBOUNDED),
-            |_, _| {},
-            |_| Ok(()),
-        )
+        .detect(&mut paths, due, (&mut Work::default(), &UNBOUNDED), |_, _| {}, |_| true)
         .unwrap();
     assert_eq!(fallback(&paths), 0);
     assert_eq!(
@@ -197,8 +192,8 @@ fn a_loss_run_of_the_path_that_the_connection_left_does_not_join_a_loss_on_the_n
     let mut paths = connection(&budget, rtt);
     let mut history = History::new();
     // The first path loses its last two packets.
-    history.insert(&mut paths, packet(0, at(1), Ecn::NotEct)).unwrap();
-    history.insert(&mut paths, packet(1, at(2), Ecn::NotEct)).unwrap();
+    history.insert(&mut paths, packet(0, at(1), Ecn::NotEct));
+    history.insert(&mut paths, packet(1, at(2), Ecn::NotEct));
     history
         .ack(
             &ack(&[2, 5, 0, 0, 0]),
@@ -215,14 +210,14 @@ fn a_loss_run_of_the_path_that_the_connection_left_does_not_join_a_loss_on_the_n
             at(3),
             (&mut Work::default(), &UNBOUNDED),
             |_, _| {},
-            |_| Ok(()),
+            |_| true,
         )
         .unwrap();
     assert_eq!(paths.active.stats().packets_lost, 2);
     // One second later, the new path loses its first packet. That is one loss, and no persistent
     // congestion: persistent congestion needs a run of losses on one path (RFC 9002, section 7.6).
     migrate(&mut paths, rtt);
-    history.insert(&mut paths, packet(6, at(1000), Ecn::NotEct)).unwrap();
+    history.insert(&mut paths, packet(6, at(1000), Ecn::NotEct));
     history
         .ack(
             &ack(&[2, 9, 0, 0, 0]),
@@ -239,7 +234,7 @@ fn a_loss_run_of_the_path_that_the_connection_left_does_not_join_a_loss_on_the_n
             at(1001),
             (&mut Work::default(), &UNBOUNDED),
             |_, _| {},
-            |_| Ok(()),
+            |_| true,
         )
         .unwrap();
     let path = paths.active.stats();
@@ -257,7 +252,7 @@ fn one_old_packet_and_a_million_number_span_fit_the_live_entry_budget() {
         peer: address,
     };
     let state = PathState::new(addresses, ConnectionId::EMPTY, 1200, CongestionControl::Cubic);
-    let mut path = Paths::new(state, &budget);
+    let mut path = Paths::new(state, &budget).unwrap();
     let time = Instant::new(ClockDomain::new(1, Suspend::Pauses), 0);
     let packet = |number| Sent {
         number,
@@ -267,15 +262,11 @@ fn one_old_packet_and_a_million_number_span_fit_the_live_entry_budget() {
         eliciting: true,
         records: Records::default(),
     };
-    history.insert(&mut path, packet(0)).unwrap();
+    history.insert(&mut path, packet(0));
     for number in (1..1_000_000).step_by(2) {
-        history
-            .insert(&mut path, packet(number))
-            .expect("the live entries fit one KiB");
+        history.insert(&mut path, packet(number));
         let middle = history.last;
-        history
-            .insert(&mut path, packet(number + 1))
-            .expect("the live entries fit one KiB");
+        history.insert(&mut path, packet(number + 1));
         assert_eq!(history.remove(&mut path, middle, Settlement::Delivered).number, number);
         assert_eq!(
             history.remove(&mut path, history.last, Settlement::Delivered).number,
@@ -363,7 +354,7 @@ fn a_probe_of_the_datagram_size_settles_on_its_path_after_the_connection_left_th
             records,
             ..packet(0, at(1), Ecn::NotEct)
         };
-        history.insert(&mut paths, probe).unwrap();
+        history.insert(&mut paths, probe);
         // The connection moves, and the probe settles while its path is the fallback path.
         migrate(&mut paths, rtt);
         let acked: &[u8] = if delivered { &[2, 0, 0, 0, 0] } else { &[2, 5, 0, 0, 0] };
@@ -383,7 +374,7 @@ fn a_probe_of_the_datagram_size_settles_on_its_path_after_the_connection_left_th
                 at(1000),
                 (&mut Work::default(), &UNBOUNDED),
                 |_, _| {},
-                |_| Ok(()),
+                |_| true,
             )
             .unwrap();
         // The search of that path goes on when the connection returns: no probe waits with no end.

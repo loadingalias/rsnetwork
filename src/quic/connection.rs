@@ -56,8 +56,10 @@ use super::packet::ProtectionVersion::V1;
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
 use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, PreferredAddress, Sender};
 use super::path::{Path, Probe, Validation, Wait};
-use super::reassembly::Refused;
-use super::recovery::{self, DataRange, History, Output, PathState, Paths, Received, Record, RecoveryStats, Sent};
+use super::reassembly::{Refused, grow};
+use super::recovery::{
+    self, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats, Sent,
+};
 use super::stream::{self, Event, Priority, Segment, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
 use crate::diagnostic::capture::Datagram;
@@ -129,10 +131,10 @@ pub struct Limits {
     pub streams_uni_max: u64,
     /// The bytes of the pages that hold stream data that arrived out of order, for each stream
     /// together. A page has 4 KiB and covers a fixed range of its stream, so a piece with no
-    /// neighbor counts as one page. The engine does not take a packet whose data needs more: it
-    /// sends no acknowledgement for it, the peer sends its data again, and
-    /// [`Connection::reassembly_refused`] counts it. A bound of the window of the connection and
-    /// two pages for each stream refuses nothing that the windows admit.
+    /// neighbor counts as one page. The engine does not take data that needs more: its packet gets
+    /// no acknowledgement, the peer sends the data again, and [`Connection::reassembly_refused`]
+    /// counts the packet. A bound of the window of the connection and two pages for each stream
+    /// refuses nothing that the windows admit.
     pub reassembly_bytes_max: u64,
     /// The bytes of unreliable datagrams (RFC 9221) that wait to go out at one time, or `None`
     /// for a connection that sends and takes none.
@@ -247,6 +249,8 @@ const KEYS_BYTES: u64 = 2 * memory::RECORD_KEY + 2 * memory::HEADER_KEY;
 /// and Handshake levels, and for the data space the keys of this phase, the keys of the next
 /// one, the secrets, and a previous key. So no key that rustls gives arrives with no charge.
 const LEVEL_KEYS: [u64; 3] = [KEYS_BYTES, KEYS_BYTES, 3 * KEYS_BYTES];
+/// The first growth of the queue of lost ranges.
+const RETRY_BYTES: u64 = 4 * size_of::<DataRange>() as u64;
 /// The 0-RTT keys of one end: one packet key and one header key.
 const EARLY_KEYS: u64 = memory::RECORD_KEY + memory::HEADER_KEY;
 /// The events of one rustls call that the engine keeps room for: a flight of the server, its key
@@ -338,7 +342,7 @@ struct Space {
     /// The keys are gone: each later packet of the space drops.
     discarded: bool,
     /// The charge of the keys of the level, which the connection takes before rustls starts, and
-    /// of the lost ranges in `retry`.
+    /// of the lost ranges in `retry`. It has the units of the first ranges from the start.
     credit: Credit,
 }
 
@@ -357,7 +361,7 @@ impl Space {
             probe: 0,
             hurried: false,
             discarded: false,
-            credit: budget.credit(0),
+            credit: budget.credit(RETRY_BYTES),
         }
     }
 
@@ -916,7 +920,7 @@ pub struct Connection {
     channels: Channels,
     /// The opened packet whose frames the engine reads, after a frame that gave an event.
     reading: Option<Reading>,
-    /// The packets that the engine did not take: it had no room for their stream data.
+    /// The packets with a frame that the engine had no room for.
     refused: u64,
     /// The capture of each datagram of this end, or `None`.
     capture: Option<Sink<Capture>>,
@@ -940,6 +944,8 @@ struct Reading {
     eliciting: bool,
     first_datagram: Option<usize>,
     accepted: bool,
+    /// The engine had no room for a frame, so the packet gets no acknowledgement.
+    refused: bool,
 }
 
 impl fmt::Debug for Connection {
@@ -1313,11 +1319,11 @@ impl Connection {
         output
             .charge((EVENTS * size_of::<QuicEvent>()) as u64)
             .map_err(|_| OUTPUT_REFUSED)?;
-        let mut events = Vec::new();
-        events.try_reserve_exact(EVENTS).map_err(|_| OUTPUT_REFUSED)?;
         let mut spaces: [Space; 3] = core::array::from_fn(|_| Space::new(budget, window));
         for (space, keys) in spaces.iter_mut().zip(LEVEL_KEYS) {
-            space.credit.charge(keys).map_err(|_| KEYS_REFUSED)?;
+            space.credit.charge(keys + RETRY_BYTES).map_err(|_| KEYS_REFUSED)?;
+            let idle = space.credit.refund(RETRY_BYTES);
+            assert!(idle.is_ok(), "a credit refunds what it charged");
         }
         let idle = limits.idle_timeout;
         if let Some(timeout) = idle {
@@ -1330,6 +1336,9 @@ impl Connection {
         };
         let mut active = PathState::new(path, remote_cid, limits.datagram_bytes_max, limits.congestion_control);
         active.amplification_credit = (side == Side::Server).then_some(0);
+        let paths = Paths::new(active, budget)?;
+        let mut events = Vec::new();
+        events.try_reserve_exact(EVENTS).map_err(|_| OUTPUT_REFUSED)?;
         Ok(Self {
             end,
             tls,
@@ -1341,7 +1350,7 @@ impl Connection {
             kept: budget.credit(0),
             events,
             spaces,
-            paths: Paths::new(active, budget),
+            paths,
             answers: [None; 2],
             fitted: usize::MAX,
             sides: super::side::Flows::new(budget, limits.side_flows_max),
@@ -2121,7 +2130,8 @@ impl Connection {
     }
 
     /// Admits one complete side datagram for immediate transmission, including headers and its tag.
-    /// Apply its returned ECN codepoint. A full window, a pacing deadline, or waiting parent control gives `None`.
+    /// Apply its returned ECN codepoint. A full window, a pacing deadline, waiting parent control, or a budget
+    /// with no room for the record of the datagram gives `None`.
     /// Drive the parent at its deadline. [`Event::SideProbe`] identifies a flow that needs fresh feedback from the peer.
     pub fn admit_side(
         &mut self,
@@ -2514,7 +2524,7 @@ impl Connection {
         self.streams.unreliable(data, self.frame_room())
     }
 
-    /// The packets that this end did not take, because their stream data found no room in
+    /// The packets with stream data or handshake data that found no room in
     /// [`Limits::reassembly_bytes_max`] or the budget. Each of them got no acknowledgement, so the
     /// peer sends its frames again.
     pub const fn reassembly_refused(&self) -> u64 {

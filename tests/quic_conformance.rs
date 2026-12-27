@@ -1,29 +1,28 @@
 //! The QUIC conformance cells of the core (N310) on the deterministic path of `quic_path`: the four
 //! cells on a pair of `quic_path/cells.rs`, in memory, and here an established transfer under a
-//! flood of new handshakes. Each expected result comes from the RFC or from a run of the same
-//! engines with the flood or the fault off, never from the code under test. The other cells are
-//! path tests of their own engine tasks: the conformance page of the documentation names each one.
+//! flood of new handshakes, a connection on a full budget, and a host that is slower than its window
+//! (N718). Each expected result comes from the RFC or from a run of the same engines with the flood
+//! or the fault off, never from the code under test. The other cells are path tests of their own
+//! engine tasks: the conformance page of the documentation names each one.
 #![cfg(feature = "os-entropy")]
 
 #[path = "quic_path/cells.rs"]
 mod cells;
-#[expect(
-    dead_code,
-    reason = "the cells do not read the client budget, which only the path tests of `streams.rs` read"
-)]
+#[expect(dead_code, reason = "the QUIC suites share the path and its impairment profiles")]
 mod quic_path;
 
 /// The datagrams of each pair move in memory.
 type Net = quic_path::Memory;
 
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
+use core::slice;
 use core::time::Duration;
 use std::sync::Arc;
 
 use quic_path::*;
 use rsnetwork::buffer::Buffer as _;
-use rsnetwork::capacity::Budget;
+use rsnetwork::capacity::{Budget, Permit};
 use rsnetwork::drive::Ecn;
 use rsnetwork::quic::frame::Direction;
 use rsnetwork::quic::{
@@ -31,6 +30,7 @@ use rsnetwork::quic::{
     StreamId,
 };
 use rsnetwork::time::Instant;
+use rsnetwork::tls::Resumption;
 
 /// The server address of the flood cell, and the address of the flood datagram `index`.
 fn flood_address(index: u32) -> SocketAddr {
@@ -216,4 +216,79 @@ fn a_flood_of_new_handshakes_leaves_an_established_upload_within_1_percent() {
         calm.abs_diff(flooded) * 100 <= calm,
         "{flooded} bytes beside the flood, {calm} with none"
     );
+}
+
+/// Another owner of `budget` takes each unit but `free`.
+fn squeeze(budget: &Budget, free: u64) -> Permit {
+    budget.reserve(budget.available().saturating_sub(free)).unwrap()
+}
+
+#[test]
+fn a_full_budget_slows_a_connection_and_ends_it_at_no_point_of_its_life() {
+    const LEN: usize = 8 << 10;
+    let link = Link {
+        delay: Duration::from_millis(10),
+        loss_per_mille: 50,
+        ..Link::default()
+    };
+    // Each step leaves room for one more thing that a connection keeps for its peer or for its own
+    // packets: handshake data, the record of a packet, the list of its frames, and a lost range.
+    for free in (0..8192).step_by(256) {
+        let sessions = Resumption::Process(NonZeroUsize::new(4).unwrap());
+        let configs = configs_with(Some(free), b"test", sessions, Default::default());
+        let setup = Setup {
+            seed: Some(free),
+            up: link.clone(),
+            down: link.clone(),
+            ..Setup::default()
+        };
+        let mut pair = Pair::start(&configs, setup, usize::MAX);
+        // The handshake waits for one second, and then for no other owner.
+        let taken = [&pair.client_budget, &pair.server_budget].map(|budget| squeeze(budget, free));
+        let at = run_together(slice::from_mut(&mut pair), now(), ms(1000));
+        drop(taken);
+        let at = pair.run_until(at, |pair| pair.client.negotiated().is_some());
+        // The client has no room for its session tickets and for more than its first packets. The
+        // server has the state of a busy connection when the other owner comes back.
+        let streams = [(); 8].map(|()| pair.open(Direction::Bidirectional));
+        for stream in streams {
+            assert_eq!(feed(&mut pair.client, stream, 0, LEN, LEN / 4), LEN);
+        }
+        let _client = squeeze(&pair.client_budget, free);
+        let at = pair.run_until(at, |pair| {
+            streams.iter().all(|stream| pair.at_server.bytes(*stream) > 0)
+        });
+        for stream in streams {
+            assert_eq!(feed(&mut pair.server, stream, 0, LEN, LEN / 4), LEN);
+        }
+        let _server = squeeze(&pair.server_budget, free);
+        pair.run_until(at, |pair| {
+            let complete = |received: &Received| streams.iter().all(|stream| received.complete(*stream, LEN));
+            complete(&pair.at_client) && complete(&pair.at_server)
+        });
+    }
+}
+
+#[test]
+fn a_window_that_the_host_does_not_use_does_not_grow() {
+    // Data waits at all times, and the host sends four datagrams in each round trip of 20 ms.
+    let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);
+    let stream = pair.open(Direction::Unidirectional);
+    feed(&mut pair.client, stream, 0, 1 << 20, 1 << 18);
+    let mut out = [0; 4 * 1200];
+    for round in 1..=100 {
+        let at = ms(20 * round);
+        driven_at(&mut pair.client, at);
+        let sent = pair.client.transmit(&mut out, SEGMENTS, at).unwrap().unwrap();
+        for datagram in out[..sent.len].chunks(sent.segment_bytes) {
+            let events = give_at(&mut pair.server, datagram, at);
+            pair.at_server.take(&mut pair.server, events, |_| true);
+        }
+        for datagram in sent_at(&mut pair.server, at) {
+            give_at(&mut pair.client, &datagram, ms(20 * round + 19));
+        }
+    }
+    assert!(pair.at_server.bytes(stream) > 100 * 4000);
+    // The initial window of ten datagrams (RFC 9002, sections 7.2 and 7.8).
+    assert_eq!(pair.client.recovery().congestion_window, 12_000);
 }

@@ -370,10 +370,10 @@ impl Connection {
                     self.detect_loss(level, now, work)?;
                 }
                 Alarm::SideLoss => self.sides.timers(&mut self.paths, now, (work, &self.limits.turn))?,
-                Alarm::Probe(level) => self.probe(level, work)?,
+                Alarm::Probe(level) => self.probe(level, work),
                 Alarm::SideProbe(flow) => {
                     self.sides.probe(flow, now);
-                    self.probe(Level::Data, work)?;
+                    self.probe(Level::Data, work);
                 }
             }
         }
@@ -381,78 +381,83 @@ impl Connection {
     }
 
     /// A probe timeout of `level` ended (RFC 9002, section 6.2.4).
-    fn probe(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
-        self.resend(level, work)?;
+    fn probe(&mut self, level: Level, work: &mut Work) {
+        self.resend(level, work);
         let path = &mut self.paths.active;
         path.backoff = path.backoff.saturating_add(1);
         path.mtu.timed_out();
-        Ok(())
     }
 
     /// Makes the next [`PROBES`] datagrams probes, with a packet of `level` and of each other space
     /// with data in flight (RFC 9002, sections 6.2.3 and 6.2.4).
-    fn resend(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
+    fn resend(&mut self, level: Level, work: &mut Work) {
         for other in Level::ALL {
             let in_flight = self.spaces[other as usize].history.pto_start().is_some();
             if other == level || (in_flight && self.sealing(other).is_some()) {
                 self.spaces[other as usize].probe = PROBES;
-                self.requeue_oldest(other, work)?;
+                self.requeue_oldest(other, work);
             }
         }
-        Ok(())
     }
 
     /// A probe datagram left. A space with nothing more to send repeats its oldest data in the
     /// next one, so the loss of one datagram does not cost a probe timeout. A PING goes one time.
-    pub(super) fn probed(&mut self) -> Result<(), Error> {
+    pub(super) fn probed(&mut self) {
         for level in Level::ALL {
             let space = &mut self.spaces[level as usize];
             space.probe = space.probe.saturating_sub(1);
             if space.probe > 0 && !self.has_data(level) {
-                self.requeue_oldest(level, &mut Work::default())?;
+                self.requeue_oldest(level, &mut Work::default());
                 self.spaces[level as usize].probe = u8::from(self.has_data(level));
             }
         }
-        Ok(())
     }
 
     /// Queues the frames of the oldest packets of `level` that wait for their acknowledgement, one
     /// packet for each probe, and the challenge of a path that waits for its validation.
-    fn requeue_oldest(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
-        for _ in 0..PROBES {
-            let history = &mut self.spaces[level as usize].history;
-            let records = history.take_oldest(&mut self.paths, (work, &self.limits.turn));
-            self.requeue(level, &records)?;
-        }
+    fn requeue_oldest(&mut self, level: Level, work: &mut Work) {
+        let turn = self.limits.turn;
+        let (history, paths, _, again) = self.sent(level);
+        history.take_oldest(paths, (work, &turn), again);
         if let Some(validation) = &mut self.paths.validation {
             validation.send = true;
         }
-        Ok(())
     }
 
-    /// Queues the frames of `records`, which left at `level`, for a new packet.
-    fn requeue(&mut self, level: Level, records: &recovery::Records) -> Result<(), Error> {
+    /// The sent packets of `level`, their paths, the trace, and the call that queues the frame of a
+    /// record for a new packet: its packet is lost, or a probe sends it again. The call gives
+    /// `false`, and changes nothing, when the budget has no room for a lost range.
+    fn sent(&mut self, level: Level) -> (&mut History, &mut Paths, Option<&Trace>, impl FnMut(Record) -> bool) {
         let space = &mut self.spaces[level as usize];
-        for record in records.iter() {
-            again(
-                record,
-                &mut self.ids,
-                (&mut self.streams, &mut self.channels),
-                &mut self.handshake_done,
-                (&mut space.retry, &mut space.credit),
-            )?;
-        }
-        Ok(())
+        let (retry, credit) = (&mut space.retry, &mut space.credit);
+        let again = |record| {
+            match record {
+                record @ (Record::IssueId(_) | Record::RetireId(_) | Record::NewToken) => self.ids.lost(record),
+                // The recovery layer takes these records.
+                Record::Challenge | Record::Mtu(_) => {}
+                Record::HandshakeDone => self.handshake_done = true,
+                Record::Limit(_) | Record::Control(_, _) => self.streams.lost_control(record),
+                Record::Channel(channel, frame) => self.channels.lost(channel, frame),
+                Record::Range(range) => {
+                    let places = (retry.len(), retry.capacity(), size_of::<DataRange>());
+                    if grow(places, credit, |n| retry.try_reserve_exact(n).is_ok()).is_err() {
+                        return false;
+                    }
+                    retry.push_back(range);
+                }
+            }
+            true
+        };
+        (&mut space.history, &mut self.paths, self.qlog.as_ref(), again)
     }
 
     /// The peer did not get the data of `level` in flight: sends it again before the probe timeout,
     /// one time for each level (RFC 9002, section 6.2.3).
-    fn hurry(&mut self, level: Level, work: &mut Work) -> Result<(), Error> {
+    fn hurry(&mut self, level: Level, work: &mut Work) {
         let space = &mut self.spaces[level as usize];
         if space.history.pto_start().is_some() && !core::mem::replace(&mut space.hurried, true) {
-            self.resend(level, work)?;
+            self.resend(level, work);
         }
-        Ok(())
     }
 
     /// Keeps a copy of `packet` of `kind`, which arrived on `path` ahead of its keys, while fewer
@@ -474,7 +479,7 @@ impl Connection {
             && !handshake.discarded
             && initial.receive.consumed() == initial.received
         {
-            self.hurry(Level::Initial, work)?;
+            self.hurry(Level::Initial, work);
         }
         let bytes = packet.bytes();
         if self.ahead.len() == AHEAD_MAX || self.spaces[Level::of(kind) as usize].discarded {
@@ -570,8 +575,8 @@ impl Connection {
             }
             delay = self.ack_delay(ack.delay);
         }
-        let limited = self.limited();
-        self.paths.active.controller.limited(now, limited);
+        let waiting = self.limited();
+        let limited = self.paths.active.limited(now, waiting);
         let space = &mut self.spaces[level as usize];
         let turn = (&mut *work, &self.limits.turn);
         let Some(acked) = space
@@ -604,14 +609,14 @@ impl Connection {
     }
 
     fn detect_loss(&mut self, level: Level, now: Instant, work: &mut Work) -> Result<bool, Error> {
-        let space = &mut self.spaces[level as usize];
         let early = match self.end {
             End::Client { early_sent, .. } if level == Level::Data => early_sent,
             _ => 0,
         };
-        let qlog = &self.qlog;
+        let turn = self.limits.turn;
+        let (history, paths, trace, again) = self.sent(level);
         let gone = |number, reordered| {
-            if let Some(trace) = qlog {
+            if let Some(trace) = trace {
                 let kind = if number < early {
                     PacketKind::ZeroRtt
                 } else {
@@ -620,20 +625,7 @@ impl Connection {
                 trace.lost(now, kind, number, reordered);
             }
         };
-        let (ids, done) = (&mut self.ids, &mut self.handshake_done);
-        let (streams, channels) = (&mut self.streams, &mut self.channels);
-        let waiting = (&mut space.retry, &mut space.credit);
-        space
-            .history
-            .detect(&mut self.paths, now, (work, &self.limits.turn), gone, |record| {
-                again(
-                    record,
-                    ids,
-                    (&mut *streams, &mut *channels),
-                    done,
-                    (&mut *waiting.0, &mut *waiting.1),
-                )
-            })
+        history.detect(paths, now, (work, &turn), gone, again)
     }
 
     /// Opens one packet, which arrived on `path`, and reads its frames.
@@ -674,19 +666,18 @@ impl Connection {
                 && !token.is_empty()
                 && token.len() <= CLIENT_TOKEN_MAX
                 && packet::retry_is_valid(V1, packet.bytes(), &self.original_cid)
+                && let Ok(token) = self.copy_token(&packet.bytes()[token.clone()])
             {
-                let token = self.copy_token(&packet.bytes()[token.clone()])?;
                 let space = &mut self.spaces[0];
-                space.history.discard(&mut self.paths);
+                space.history.discard(&mut self.paths, |_| true);
                 space.retry.clear();
                 space.install(packet::initial_keys(V1, scid, Side::Client));
                 space.send.rewind();
                 space.probe = 0;
                 // The server dropped the 0-RTT packets too (RFC 9000, section 17.2.3), so their
                 // frames go out again.
-                while let Some(records) = self.spaces[Level::Data as usize].history.take(&mut self.paths) {
-                    self.requeue(Level::Data, &records)?;
-                }
+                let (history, paths, _, again) = self.sent(Level::Data);
+                history.discard(paths, again);
                 // The connection starts again, with the connection ID of the Retry packet.
                 self.paths.switch(PathState::new(
                     path,
@@ -905,6 +896,7 @@ impl Connection {
             eliciting: false,
             first_datagram: None,
             accepted: false,
+            refused: false,
         });
         Ok(())
     }
@@ -931,8 +923,9 @@ impl Connection {
     }
 
     /// Reads the frames of the opened packet, up to a frame that gives an event: the rest waits
-    /// for the next call. A frame whose stream data or state finds no room ends the packet, which
-    /// is then not received.
+    /// for the next call. A packet with a frame whose data or state finds no room is not received,
+    /// but the engine takes its other frames. The data in order among them can be all that the peer
+    /// needs to go on.
     fn frames(&mut self, work: &mut Work) -> Result<Option<Event>, Failure> {
         let Some(mut reading) = self.reading.take() else {
             return Ok(None);
@@ -943,9 +936,11 @@ impl Connection {
         loop {
             let bytes = reading.payload.bytes().get(reading.at..).unwrap_or_default();
             if bytes.is_empty() {
-                if !reading.accepted && !self.spaces[level as usize].discarded {
+                if reading.refused {
+                    self.refused = self.refused.saturating_add(1);
+                } else if !reading.accepted && !self.spaces[level as usize].discarded {
                     let ranges = &mut self.spaces[level as usize].ranges;
-                    ranges.accept(reading.number, reading.received_at, reading.eliciting, reading.ecn)?;
+                    ranges.accept(reading.number, reading.received_at, reading.eliciting, reading.ecn);
                     // The peer moved: its newest packet that is not a probe came on another path.
                     // A probe with a higher number can arrive before it (RFC 9000, section 9.3).
                     if level == Level::Data
@@ -1012,8 +1007,8 @@ impl Connection {
                     Ok(None)
                 }
                 Frame::Crypto { offset, data } => {
-                    self.crypto(level, offset, data, work)?;
-                    Ok(None)
+                    let taken = self.crypto(level, offset, data, work)?;
+                    taken.then_some(None).ok_or(Stop::Refused(Refused::Budget))
                 }
                 // A close of the application is only in 1-RTT packets (RFC 9000, section 12.4).
                 Frame::ConnectionClose { frame_type: None, .. } if handshake_level => {
@@ -1188,40 +1183,41 @@ impl Connection {
                 Err(Stop::Violation(code, frame_type)) => {
                     return Err(Failure::transport(code, frame_type, VIOLATION));
                 }
-                Err(Stop::Refused(_)) => {
-                    self.refused = self.refused.saturating_add(1);
-                    return Ok(None);
-                }
+                Err(Stop::Refused(_)) => reading.refused = true,
             }
         }
     }
 
     /// Takes the CRYPTO data of a frame of `level`. Data at a level below the one that rustls
-    /// reads must not pass the data that arrived there (RFC 9001, section 4.1.3).
-    fn crypto(&mut self, level: Level, offset: u64, data: &[u8], work: &mut Work) -> Result<(), Failure> {
+    /// reads must not pass the data that arrived there (RFC 9001, section 4.1.3). Gives `false` when
+    /// the budget has no room for handshake data. With no room after the handshake, this end drops
+    /// the frame and each later one: they carry only session tickets (RFC 9000, section 7.5).
+    fn crypto(&mut self, level: Level, offset: u64, data: &[u8], work: &mut Work) -> Result<bool, Failure> {
         let end = offset.saturating_add(data.len() as u64);
         // A peer that sends its handshake data again did not get the data that this end sent after it.
         if level != Level::Data && !data.is_empty() && end <= self.spaces[level as usize].receive.consumed() {
-            self.hurry(level, work)?;
+            self.hurry(level, work);
         }
         let space = &mut self.spaces[level as usize];
         if (level as usize) < (self.read as usize) && end > space.received {
             return Err(Failure::transport(ErrorCode::PROTOCOL_VIOLATION, 0x06, VIOLATION));
         }
-        space.received = space.received.max(end);
-        space.receive.insert(offset, data).map_err(|refused| {
-            Failure::transport(
-                ErrorCode::CRYPTO_BUFFER_EXCEEDED,
-                0x06,
-                match refused {
-                    Refused::Bound => Error::new(
+        match space.receive.insert(offset, data) {
+            Ok(()) => space.received = space.received.max(end),
+            Err(Refused::Bound) => {
+                return Err(Failure::transport(
+                    ErrorCode::CRYPTO_BUFFER_EXCEEDED,
+                    0x06,
+                    Error::new(
                         Kind::Overload,
                         "the CRYPTO data of the peer passed the buffer bound of its level",
                     ),
-                    Refused::Budget => Error::new(Kind::Overload, "the budget refused the CRYPTO data of the peer"),
-                },
-            )
-        })
+                ));
+            }
+            Err(Refused::Budget) if level == Level::Data => space.receive = crypto::Receive::closed(&self.budget),
+            Err(Refused::Budget) => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Confirms the handshake: the handshake keys and the handshake deadline go.
@@ -1239,7 +1235,7 @@ impl Connection {
             self.initial_token = None;
         }
         let space = &mut self.spaces[level as usize];
-        space.history.discard(&mut self.paths);
+        space.history.discard(&mut self.paths, |_| true);
         self.paths.active.backoff = 0;
         let refunded = self.output.refund(space.send.bytes());
         assert!(refunded.is_ok(), "the output charge holds each CRYPTO message");
@@ -1257,34 +1253,4 @@ impl Connection {
     pub(super) fn pto(&self) -> Duration {
         self.paths.active.pto(self.ack_delay_max())
     }
-}
-
-/// The datagrams that a sender can send at a probe timeout (RFC 9002, section 6.2.4). The
-/// ClientHello with a hybrid key share has two.
-const PROBES: u8 = 2;
-
-/// Queues the frame of `record` for a new packet: its packet is lost, or a probe sends it again.
-fn again(
-    record: Record,
-    ids: &mut Ids,
-    (streams, channels): (&mut Streams, &mut Channels),
-    handshake_done: &mut bool,
-    (retry, credit): (&mut VecDeque<DataRange>, &mut Credit),
-) -> Result<(), Error> {
-    match record {
-        record @ (Record::IssueId(_) | Record::RetireId(_) | Record::NewToken) => ids.lost(record),
-        // The recovery layer takes these records.
-        Record::Mtu(_) | Record::Challenge => {}
-        Record::HandshakeDone => *handshake_done = true,
-        Record::Limit(_) | Record::Control(_, _) => streams.lost_control(record),
-        Record::Channel(channel, frame) => channels.lost(channel, frame),
-        Record::Range(range) => {
-            super::super::reassembly::grow((retry.len(), retry.capacity(), size_of::<DataRange>()), credit, |n| {
-                retry.try_reserve_exact(n).is_ok()
-            })
-            .map_err(|_| recovery::NO_ROOM)?;
-            retry.push_back(range);
-        }
-    }
-    Ok(())
 }

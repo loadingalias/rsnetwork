@@ -844,6 +844,11 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Takes back the frames that came after the packet had `room` bytes for frames.
+    pub(super) const fn undo(&mut self, room: usize) {
+        self.end = self.out.len() - TAG - room;
+    }
+
     /// Pads the payload with PADDING frames, so that the sealed packet has at least `len` bytes,
     /// for example 1,200 bytes for a datagram with an Initial packet of a client (RFC 9000, section
     /// 14.1). Refuses when the output has no room for it.

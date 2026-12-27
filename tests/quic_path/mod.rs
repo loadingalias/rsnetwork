@@ -511,6 +511,8 @@ pub(crate) struct Pair {
     pub(crate) largest: usize,
     /// The budget of the client connection.
     pub(crate) client_budget: Budget,
+    /// The budget of the server connection.
+    pub(crate) server_budget: Budget,
     pub(crate) up: Link,
     pub(crate) down: Link,
     marking: Marking,
@@ -545,34 +547,41 @@ impl Pair {
     }
 
     pub(crate) fn build(setup: Setup, path_bytes: usize, protocol: &[u8]) -> Self {
-        let (client_config, server_config) = configs_with(setup.seed, protocol, Resumption::Off, setup.sinks.clone());
+        let configs = configs_with(setup.seed, protocol, Resumption::Off, setup.sinks.clone());
+        let (up, down) = (setup.up.clone(), setup.down.clone());
+        let ideal = Setup {
+            up: Link::default(),
+            down: Link::default(),
+            ..setup
+        };
+        let mut pair = Self::start(&configs, ideal, path_bytes);
+        pair.run(|_| true);
+        assert!(pair.client.is_confirmed() && pair.server.is_confirmed());
+        (pair.up, pair.down) = (up, down);
+        pair
+    }
+
+    /// A client and a server before their handshake, with the first datagrams of the client on the
+    /// path of `setup`.
+    pub(crate) fn start(
+        (client_config, server_config): &(ClientConfig, ServerConfig),
+        setup: Setup,
+        path_bytes: usize,
+    ) -> Self {
         let route = Path {
             local: client_address(4301),
             peer: SERVER_ADDRESS,
         };
-        let client_budget = budget();
-        let mut client_end = Connection::client(
-            &client_config,
-            "server.test",
-            route,
-            setup.client,
-            &client_budget,
-            now(),
-        )
-        .unwrap();
-        let first = sent(&mut client_end);
+        let (client_budget, server_budget) = (budget(), budget());
+        let mut client =
+            Connection::client(client_config, "server.test", route, setup.client, &client_budget, now()).unwrap();
+        let first = sent(&mut client);
         let header = Header::parse(V1, &first[0], 0).unwrap();
-        let route = from_server(client_address(4301));
-        let mut server_end =
-            Connection::server(&server_config, &header, route, setup.server, &budget(), now()).unwrap();
-        for datagram in &first {
-            assert!(give(&mut server_end, datagram).is_empty());
-        }
-        let faults = root(setup.seed.unwrap_or(0)).child(b"path\0\0\0\0", 0);
-        let client_end_path = client_end.path();
+        let back = from_server(client_address(4301));
+        let server = Connection::server(server_config, &header, back, setup.server, &server_budget, now()).unwrap();
         let mut pair = Self {
-            client: client_end,
-            server: server_end,
+            client,
+            server,
             at_client: Received::default(),
             at_server: Received::default(),
             seen: client_address(4301),
@@ -581,23 +590,18 @@ impl Pair {
             dropped: Vec::new(),
             largest: 0,
             client_budget,
-            up: Link::default(),
-            down: Link::default(),
+            server_budget,
+            up: setup.up,
+            down: setup.down,
             marking: setup.marking,
-            faults,
+            faults: root(setup.seed.unwrap_or(0)).child(b"path\0\0\0\0", 0),
             wire: Wire::default(),
             net: crate::Net::default(),
-            transcript: setup.seed.map(|_| {
-                let path = client_end_path;
-                first
-                    .iter()
-                    .map(|datagram| (0, End::Client, path, datagram.clone()))
-                    .collect()
-            }),
+            transcript: setup.seed.map(|_| Vec::new()),
         };
-        pair.run(|_| true);
-        assert!(pair.client.is_confirmed() && pair.server.is_confirmed());
-        (pair.up, pair.down) = (setup.up, setup.down);
+        for datagram in first {
+            pair.enter(End::Client, route, datagram, Ecn::NotEct, now());
+        }
         pair
     }
 

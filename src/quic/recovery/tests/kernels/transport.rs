@@ -18,7 +18,7 @@ fn window(live: u64) -> (History, Paths) {
     let mut paths = connection(&budget(), Duration::from_millis(20));
     let mut history = History::new();
     for number in 0..live {
-        history.insert(&mut paths, packet(number, at(0), Ecn::NotEct)).unwrap();
+        history.insert(&mut paths, packet(number, at(0), Ecn::NotEct));
     }
     (history, paths)
 }
@@ -49,7 +49,7 @@ fn cycle(history: &mut History, paths: &mut Paths, next: &mut u64, slots: &mut [
         black_box(history.remove(paths, slot, Settlement::Delivered));
     }
     for _ in &*slots {
-        history.insert(paths, packet(*next, at(0), Ecn::NotEct)).unwrap();
+        history.insert(paths, packet(*next, at(0), Ecn::NotEct));
         *next += 1;
     }
     black_box(history.elicitors);
@@ -84,7 +84,7 @@ pub(super) fn packets(c: &mut Criterion) {
     }
     for gap in [4096, 65536] {
         let (mut history, mut paths) = window(1);
-        history.insert(&mut paths, packet(gap, at(0), Ecn::NotEct)).unwrap();
+        history.insert(&mut paths, packet(gap, at(0), Ecn::NotEct));
         let successor = |first| number(&paths, paths.store.slots.get(first).unwrap().next);
         assert_eq!(successor(history.first), gap);
         group.throughput(Throughput::Elements(1));
