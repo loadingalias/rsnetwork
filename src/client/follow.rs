@@ -77,7 +77,8 @@ const EGRESS: Error = Error::new(
 
 /// The application policy for each destination of a request: whether it can go to the
 /// authority of the scheme, at the addresses of the authority. A redirect asks with no address,
-/// before the lookup. The host asks again with the addresses before each connection.
+/// before the lookup. The host asks again with the addresses before each new connection, and with
+/// the address of a pooled one.
 pub type Egress<'a> = &'a (dyn Fn(Scheme<'_>, Authority<'_>, &[SocketAddr]) -> bool + Sync);
 
 /// Whether a redirect from `https` to `http` is followed.
@@ -318,7 +319,9 @@ impl<'a> Follow<'a> {
     }
 
     /// Checks the destination of the request now against the egress policy, with `addresses`, the
-    /// addresses of its authority. Call it before each connection. Refuses with [`Kind::Trust`].
+    /// addresses of its authority. Call it before each new connection. Call it for each connection
+    /// of a pool too, with [`Pool::peer`](super::pool::Pool::peer): a request with another policy,
+    /// or with none, can have made it. Refuses with [`Kind::Trust`].
     pub fn admits(&self, addresses: &[SocketAddr]) -> Result<(), Error> {
         match self.rules.egress {
             Some(egress) if !egress(self.scheme(), self.request().authority, addresses) => Err(EGRESS),

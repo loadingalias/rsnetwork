@@ -519,9 +519,10 @@ impl<D: Dialer> Client<D> {
     /// A connection of the pool that takes the request comes first, with no handshake. Else the
     /// request waits for the race of another request of its origin, or for a stream of an
     /// HTTP/2 or HTTP/3 connection of its origin, or races a new connection, as the selection
-    /// page says. Before each new connection, the egress policy of `follow` sees its addresses.
-    /// Gives the request in flight: send its body with [`Sent::write`], and read the response
-    /// with its other calls. [`Sent::report`] says which connection it took, and why.
+    /// page says. The egress policy of `follow` sees the addresses of each new connection, and the
+    /// address of a pooled one. Gives the request in flight: send its body with [`Sent::write`],
+    /// and read the response with its other calls. [`Sent::report`] says which connection it took,
+    /// and why.
     ///
     /// The request follows the rules of `follow`: [`Sent::response`] follows each redirect, and
     /// a failure before the response head sends the request again when
@@ -625,9 +626,16 @@ impl<D: Dialer> Client<D> {
             }
             // A request that drops before its start gives its place back.
             let placed = DropGuard::new(id, |id| self.with(|inner| inner.give_back(id, None, D::Tcp::now())));
-            let leg = match early {
-                Some(sent) => Ok(Leg::Http3(sent)),
-                None => self.start(conn, &request, operation).await,
+            // Another request, with another egress policy or none, can have made a pooled connection.
+            let admitted = match (report.selected, &route) {
+                (Selected::New(_), _) => Ok(()),
+                (_, Some(proxy)) if proxy.resolution() == proxy::Resolution::Proxy => follow.admits(&[]),
+                _ => follow.admits(&[report.peer]),
+            };
+            let leg = match (admitted, early) {
+                (Err(error), _) => Err((Some(conn), error)),
+                (_, Some(sent)) => Ok(Leg::Http3(sent)),
+                _ => self.start(conn, &request, operation).await,
             };
             let id = DropGuard::dismiss(placed);
             let leg = match leg {
@@ -1051,7 +1059,10 @@ impl<D: Dialer> Client<D> {
         let now = D::Tcp::now();
         self.with(|inner| {
             let origin = origin(https, authority, proxy_id, &inner.config.partition, &inner.network);
-            let (report, late) = inner.selector.finish(&origin, reason, race, version, now)?;
+            let (mut report, late) = inner.selector.finish(&origin, reason, race, version, now)?;
+            if let Some(address) = address {
+                report.peer = SocketAddr::new(address, port(authority));
+            }
             // A TCP connect takes one round trip. The host has no loss counts of TCP.
             if let Some(connect) = connect {
                 inner.selector.measured(&origin, Way::Tcp, connect, (0, 0), now);
@@ -1076,20 +1087,16 @@ impl<D: Dialer> Client<D> {
                     _charge: charge,
                 });
             }
-            let peer = match report.selected {
-                Selected::New(peer) => Some(peer),
-                Selected::Pooled(_) => None,
-            };
-            let peer = peer.expect("a race gives a new connection");
             let held = match &conn {
                 Conn::Http1(_) => Conn::Http1(None),
                 Conn::Http2(client) => Conn::Http2(client.clone()),
                 Conn::Http3(client) => Conn::Http3(client.clone()),
             };
             let capacity = capacity(&inner.config, version);
+            let _evicted = inner.pool.evict();
             let id = inner
                 .pool
-                .insert(&origin.key(version), peer, exchange, capacity, held, now)
+                .insert(&origin.key(version), report.peer, exchange, capacity, held, now)
                 .map_err(|(error, _)| error)?;
             inner.wake();
             Ok(((id, conn, report), sent))

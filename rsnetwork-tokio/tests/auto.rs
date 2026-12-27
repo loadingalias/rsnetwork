@@ -39,7 +39,7 @@ use rsnetwork::body::Collect;
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::client::Request;
 use rsnetwork::client::establish::{Dial, Operation};
-use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
+use rsnetwork::client::follow::{Body, Egress, Follow, Replay, Rules};
 use rsnetwork::client::pool::{self, KeyExchange};
 use rsnetwork::client::select::{self, Policy, Reason, Selected, Versions};
 use rsnetwork::drive::{Error, Kind};
@@ -319,6 +319,28 @@ async fn ask<D: rsnetwork::bind::auto::Dialer, T>(
     Ok(found)
 }
 
+/// Sends a GET to `server.test` at `port` under the egress policy `egress`, and drops its response.
+async fn send_under<D: rsnetwork::bind::auto::Dialer>(
+    client: &rsnetwork::bind::auto::Client<D>,
+    port: u16,
+    egress: Egress<'_>,
+) -> Result<(), Kind> {
+    let authority = format!("server.test:{port}");
+    let request = Request {
+        authority: Authority::new(authority.as_bytes()).unwrap(),
+        ..support::get()
+    };
+    let rules = Rules {
+        egress: Some(egress),
+        ..Rules::default()
+    };
+    let marks = (Body::Retained, Replay::Never);
+    let follow = Follow::new(rules, Scheme::HTTPS, &request, marks, &budget()).unwrap();
+    let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
+    let sent = client.send(follow, &mut operation).await;
+    sent.map(drop).map_err(|error| error.kind())
+}
+
 /// The rules of a request to the origin of `scheme`, with the default limits, whose body goes
 /// again and which no failure sends again with an unknown outcome.
 fn follow<'a>(scheme: Scheme<'_>, request: &Request<'a>) -> Follow<'a> {
@@ -535,6 +557,36 @@ fn a_request_at_the_stream_limit_waits_and_opens_no_second_connection() {
         assert_eq!(second.await.unwrap(), Ok((Version::Http2, Reason::Pooled, true)));
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(accepted(origin).await.accepted, 1);
+    });
+}
+
+#[test]
+fn a_request_to_a_new_origin_takes_the_place_of_the_oldest_idle_connection_of_a_full_pool() {
+    on_each_runtime(|| async {
+        let origins = [
+            serve(None, None).await,
+            serve(None, None).await,
+            serve(None, None).await,
+        ];
+        let [first, second, third] = [0, 1, 2].map(|at: usize| origins[at].port);
+        let mut config = config(Versions::TCP, LONG, PATIENCE);
+        config.pool.connections_max = NonZeroUsize::new(2).unwrap();
+        let client = start(config, false);
+        for (port, pooled) in [
+            (first, false),
+            (second, false),
+            (first, true),
+            // The connection to the second origin leaves.
+            (third, false),
+            (first, true),
+            (second, false),
+        ] {
+            assert_eq!(get(&client, port, b"/").await.map(|got| got.2), Ok(pooled));
+        }
+        client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        for origin in origins {
+            accepted(origin).await;
+        }
     });
 }
 

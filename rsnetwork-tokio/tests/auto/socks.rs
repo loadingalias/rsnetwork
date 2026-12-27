@@ -21,7 +21,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::{
-    LONG, PATIENCE, accepted, budget, config, follow, get, on_each_runtime, pools, serve, serve_plain, support,
+    LONG, PATIENCE, accepted, budget, config, follow, get, on_each_runtime, pools, send_under, serve, serve_plain,
+    support,
 };
 
 /// Answers each lookup with loopback, from no resolver, and records the name.
@@ -136,6 +137,18 @@ fn the_resolution_mode_decides_which_names_the_client_looks_up() {
                     Ok((Version::Http2, Reason::Proxy, pooled))
                 );
             }
+            // The egress policy of a pooled tunnel sees the address that the client resolved, and
+            // never the address of the proxy.
+            let own = SocketAddr::from((Ipv4Addr::LOCALHOST, origin.port));
+            let known = if resolution == Resolution::Local {
+                &[own][..]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                send_under(&client, origin.port, &|_, _, addresses| addresses == known).await,
+                Ok(())
+            );
             client.close(Clock.deadline(PATIENCE)).await.unwrap();
             let request = tokio::time::timeout(PATIENCE, peer).await.unwrap().unwrap();
             let port = origin.port.to_be_bytes();

@@ -13,8 +13,9 @@ connections of several versions and a new connection, see
 
 1. Make one pool for each TLS configuration. The trust roots, client identity, key exchange and [cipher suites](tls.md#choose-cipher-suites) apply to the whole pool.
 2. For each request, call `acquire` with the key of the request.
-3. If it gives `None`, make a connection, and give it to `insert`. The insert counts the exchange
-   of the request on the connection.
+3. If it gives `None`, make a connection. Call `evict`, and close the connection that it gives: a
+   full pool then has a place. Give the new connection to `insert`, which counts the exchange of
+   the request on it.
 4. At the end of the exchange, call `release`. If the connection cannot carry another exchange,
    call `remove`.
 5. Call `expire` at the time that `deadline` gives, and close each connection that it gives.
@@ -89,6 +90,10 @@ The pool stores only the ID. Never put credentials in the partition.
 - It is younger than `Limits::lifetime`.
 - It is from after the last `retire`.
 
+`peer(id)` gives the remote address of a connection. When the request has an
+[egress policy](redirects.md#the-egress-policy), check this address with it. After a refusal, call
+`release`: the connection stays for other requests.
+
 `holds(&key, need, now)` gives `true` when a connection of the key has each property but a free
 place: a request can wait for its place, as the automatic client does for HTTP/2 and HTTP/3.
 
@@ -127,6 +132,10 @@ close, and `expire(now)` gives one connection to close for each call, or `None` 
 due. Call it again while it gives a connection and your turn has time. Each call is a bounded step,
 also with thousands of idle connections. The pool starts no task and no timer.
 
+When the pool holds `Limits::connections_max` connections, `evict()` gives the connection that has no
+exchange for the longest time. The [automatic client](selection.md#the-automatic-client) calls it
+before each new connection goes in, so idle connections never refuse a request to a new origin.
+
 ## Change the trust roots, the client identity, or the profile
 
 Call `retire(drain)`, and make each new connection with the new configuration.
@@ -144,7 +153,7 @@ slots for each call.
 
 | Field of `Limits` | Default | Meaning |
 | --- | --- | --- |
-| `connections_max` | 256 | The connections that the pool holds. An insert above it refuses with `Kind::Overload`, and gives the connection back |
+| `connections_max` | 256 | The connections that the pool holds. `evict` makes room with the connection that has no exchange for the longest time. When each connection has an exchange, an insert refuses with `Kind::Overload`, and gives the connection back |
 | `idle` | 90 s | The time that a connection with no exchange stays |
 | `lifetime` | None | The age after which a connection takes no new exchange. Set it when the addresses of a name change, for example behind a load balancer |
 

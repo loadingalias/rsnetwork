@@ -1,5 +1,6 @@
 //! Redirects and new attempts of the automatic client (N526), on the wire of loopback servers.
 
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
@@ -10,7 +11,7 @@ use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::client::Request;
 use rsnetwork::client::establish::Operation;
 use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
-use rsnetwork::client::select::Versions;
+use rsnetwork::client::select::{Reason, Versions};
 use rsnetwork::drive::Kind;
 use rsnetwork::message::Version;
 use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
@@ -18,7 +19,9 @@ use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::server::{Exchange, Server};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{LONG, PATIENCE, budget, client, fetch, follow, on_each_runtime, pools, support};
+use super::{
+    LONG, PATIENCE, accepted, budget, client, fetch, follow, get, on_each_runtime, pools, send_under, serve, support,
+};
 
 /// A server over TLS on loopback whose handler records whether each request has `authorization`,
 /// and answers each one with `location`, or with `ok`.
@@ -85,6 +88,31 @@ fn a_redirect_to_another_origin_drops_authorization_on_the_wire() {
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
         for server in [source, target] {
             server.close(Clock.deadline(PATIENCE)).await;
+        }
+    });
+}
+
+#[test]
+fn a_pooled_connection_serves_no_request_whose_egress_policy_refuses_its_address() {
+    on_each_runtime(|| async {
+        for (versions, version) in [
+            (Versions::TCP, Version::Http2),
+            (Versions::only(Version::Http11), Version::Http11),
+        ] {
+            let origin = serve(None, None).await;
+            let client = client(versions, false, LONG, PATIENCE);
+            // A request with no policy makes the connection.
+            get(&client, origin.port, b"/").await.unwrap();
+            let server = [SocketAddr::from((Ipv4Addr::LOCALHOST, origin.port))];
+            let refused = send_under(&client, origin.port, &|_, _, addresses| addresses != server).await;
+            assert_eq!(refused, Err(Kind::Trust), "{version:?}");
+            // The refused request gave the connection back.
+            assert_eq!(
+                get(&client, origin.port, b"/").await,
+                Ok((version, Reason::Pooled, true))
+            );
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+            assert_eq!(accepted(origin).await.accepted, 1);
         }
     });
 }

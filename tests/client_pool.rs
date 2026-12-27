@@ -253,18 +253,24 @@ fn an_idle_connection_stays_for_its_idle_time_and_an_old_one_takes_no_new_exchan
 }
 
 #[test]
-fn the_pool_refuses_a_connection_above_its_bound_and_a_key_that_it_cannot_hold() {
+fn a_full_pool_makes_room_only_with_its_oldest_idle_connection_and_refuses_a_key_that_it_cannot_hold() {
     let mut pool = pool(2, None);
     let origin = key("server.test", b"");
-    for number in 0..2 {
+    let ids = [0, 1].map(|number| {
         pool.insert(&origin, PEER, KeyExchange::Hybrid, ONE, number, at(0))
-            .unwrap();
-    }
-    // Above the bound, the refusal gives the connection back.
+            .unwrap()
+    });
+    // Each connection has an exchange: the refusal gives the new one back.
+    assert_eq!(pool.evict(), None);
     assert_matches!(
         pool.insert(&origin, PEER, KeyExchange::Hybrid, ONE, 2, at(0)),
         Err((error, 2)) if error.kind() == Kind::Overload
     );
+    // The connection that was idle first leaves, and with a free place, none leaves.
+    for id in [ids[1], ids[0]] {
+        assert_eq!(pool.release(id, at(1)), None);
+    }
+    assert_eq!((pool.evict(), pool.evict()), (Some(1), None));
     // A partition above 32 bytes, and a scheme with no port of its own and none in the authority.
     let long = [0; 33];
     let refused = [

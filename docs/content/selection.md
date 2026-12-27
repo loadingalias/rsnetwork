@@ -238,6 +238,7 @@ If the policy requires HTTP/3, `plan` returns `Kind::Unsupported` before any att
 | Part | Meaning |
 | --- | --- |
 | `version` | The version of the connection |
+| `peer` | The remote address of the connection, for example for a log. Through a SOCKS5 proxy with [local resolution](proxies.md), the automatic client gives the address of the origin. Through each other proxy, it is the address of the proxy |
 | `selected` | `Selected::Pooled(id)`, or `Selected::New(address)` |
 | `reason` | Why the selection gave this connection |
 | `tried()` | Each candidate that started, with its `Outcome`: `Connected` with its time, `Failed` with its error, or `Unanswered` with its start |

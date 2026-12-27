@@ -13,8 +13,9 @@ for you.
 
 1. Make one `Follow` for each request: `Follow::new(rules, scheme, &request, (body, replay),
    &budget)`. The target of the request is in the origin form, for example `/a/b?q`.
-2. Before each connection, call `admits(&addresses)` with the addresses of the authority. It
-   applies your egress policy.
+2. Before each new connection, call `admits(&addresses)` with the addresses of the authority. For
+   a connection of a [pool](pool.md), call it with the address that `Pool::peer` gives. It applies
+   your egress policy.
 3. Send `follow.request()` to `follow.scheme()` and its authority. Send the body when
    `sends_body()` gives `true`. Send the request as
    [early data](http3.md#send-a-request-as-early-data) only while `replay()` gives `Replay::Early`.
@@ -65,7 +66,9 @@ Give the `Follow` of each request to `bind::auto::Client::send(follow, &mut oper
 example `rsnetwork_tokio::client::Client`. The client then does steps 2 to 5 for you:
 
 - Before each new connection, it asks `admits` with each address that the connection can go to.
-  On a proxy route, it gives the address of the origin only for local resolution.
+  For a pooled connection, it asks with the address of that connection. After a refusal, the
+  connection stays in the pool for other requests. On a proxy route, `admits` gets the address of
+  the origin only with local resolution.
 - `Sent::response` follows each redirect, and gives the final head. The client asks the proxy
   policy again for the new origin.
 - A failure before the response head, in `write`, `finish`, `informational`, or `response`,
@@ -81,8 +84,9 @@ example `rsnetwork_tokio::client::Client`. The client then does steps 2 to 5 for
   the keys of early data come from the key exchange of an earlier connection.
 
 The tests in `rsnetwork-tokio/tests/auto/redirects.rs` run each rule over loopback on Tokio:
-the credentials that a redirect drops on the wire, a stream that a server refused at its
-shutdown, and a POST after a close, with and without `Replay::Safe`.
+the credentials that a redirect drops on the wire, an egress policy on a pooled connection, a
+stream that a server refused at its shutdown, and a POST after a close, with and without
+`Replay::Safe`.
 
 ## Redirects
 
@@ -138,8 +142,10 @@ It gives `false` for a destination that a request must not reach, for example an
 (server-side request forgery).
 
 - At each redirect, `response` asks it with no address, before the lookup.
-- Before each connection, `admits(&addresses)` asks it with the addresses of the authority. Call
-  it after each lookup, so a name that resolves to an internal address refuses.
+- Before each new connection, `admits(&addresses)` asks it with the addresses of the authority.
+  Call it after each lookup, so a name that resolves to an internal address refuses.
+- For a pooled connection, `admits` asks it with the address of the connection. A request with
+  another policy, or with none, can have made that connection.
 
 A refusal is `Kind::Trust`.
 

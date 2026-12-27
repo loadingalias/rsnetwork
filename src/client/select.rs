@@ -263,6 +263,10 @@ pub enum Selected {
 pub struct Report {
     /// The version of the connection.
     pub version: Version,
+    /// The remote address of the connection. Through a SOCKS5 proxy with
+    /// [`Resolution::Local`](super::proxy::Resolution), the automatic client gives the address of
+    /// the origin. Through each other proxy, it is the address of the proxy.
+    pub peer: SocketAddr,
     /// The connection.
     pub selected: Selected,
     /// Why the selection gave it.
@@ -596,6 +600,7 @@ impl Selector {
         })?;
         Some(Report {
             version,
+            peer: pool.peer(id).expect("the pool gave the connection"),
             selected: Selected::Pooled(id),
             reason: if origin.proxy.is_some() {
                 Reason::Proxy
@@ -741,6 +746,7 @@ impl Selector {
         let first = tried.first().map(|(candidate, _)| candidate.transport);
         let report = Report {
             version,
+            peer: winner.address,
             selected: Selected::New(winner.address),
             reason: if first == Some(winner.transport) {
                 reason

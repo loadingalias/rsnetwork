@@ -7,7 +7,8 @@
 //!    more exchange, or `None`. For HTTP/2 and HTTP/3, [`coalesce`](Pool::coalesce) then looks for
 //!    a connection of another name of the same server.
 //! 2. With `None`, the host makes a connection and gives it to [`insert`](Pool::insert), which
-//!    counts the exchange of the request on it.
+//!    counts the exchange of the request on it. Before it, [`evict`](Pool::evict) makes room in a
+//!    full pool.
 //! 3. At the end of the exchange, the host calls [`release`](Pool::release), or
 //!    [`remove`](Pool::remove) when the connection cannot carry another one.
 //! 4. The host calls [`expire`](Pool::expire) at the [`deadline`](Pool::deadline) of the pool, and
@@ -78,7 +79,8 @@ const ROOM: Error = Error::new(Kind::Overload, "the budget refused a connection 
 /// The bounds of a [`Pool`].
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// The connections that the pool holds at most. An insert above it refuses.
+    /// The connections that the pool holds at most. An insert above it refuses, and
+    /// [`Pool::evict`] makes room.
     pub connections_max: NonZeroUsize,
     /// The time that a connection with no exchange stays in the pool.
     pub idle: Duration,
@@ -306,6 +308,13 @@ impl<C> Pool<C> {
         self.entry(id).map(|entry| &mut entry.connection)
     }
 
+    /// The remote address of the connection of `id`, from its insert, or `None` after it left the
+    /// pool. An egress policy checks it before a request goes on the connection
+    /// ([`Follow::admits`](super::follow::Follow::admits)).
+    pub fn peer(&mut self, id: Id) -> Option<SocketAddr> {
+        self.entry(id).map(|entry| entry.peer)
+    }
+
     fn key(&self, slot: u32) -> &[u8] {
         self.slots[slot as usize].as_ref().map_or(&[], |entry| &entry.key)
     }
@@ -408,6 +417,14 @@ impl<C> Pool<C> {
         Some(self.lease(slot))
     }
 
+    /// Takes the connection with no exchange for the longest time out of a full pool, and gives it
+    /// back for its close. Call it before each [`insert`](Self::insert), which then has a place.
+    /// Gives `None` while the pool has a free place, and when each connection has an exchange.
+    pub fn evict(&mut self) -> Option<C> {
+        let (id, _) = self.oldest().filter(|_| self.free.is_empty())?;
+        self.remove(id)
+    }
+
     /// Puts `connection` in the pool under `key`, and counts the exchange of its first request on
     /// it. `peer` is its remote address, `exchange` the key exchange that its handshake reports,
     /// and `capacity` the exchanges that it carries at one time: 1 for HTTP/1.1, and the stream
@@ -508,6 +525,14 @@ impl<C> Pool<C> {
         None
     }
 
+    /// The connection with no exchange for the longest time.
+    fn oldest(&self) -> Option<(Id, &Entry<C>)> {
+        let slot = self.idle[0];
+        let entry = self.slots.get(slot as usize)?.as_ref()?;
+        let serial = entry.serial;
+        Some((Id { slot, serial }, entry))
+    }
+
     /// Takes the connection of `slot` out of the idle list, if it is there.
     fn unlink(&mut self, slot: u32) {
         let Some(entry) = self.slots[slot as usize].as_mut() else {
@@ -562,12 +587,10 @@ impl<C> Pool<C> {
     /// exchange, and each such connection at the drain deadline. Each call does a bounded step, so
     /// call it again while it gives a connection and the turn of the host has time.
     pub fn expire(&mut self, now: Instant) -> Option<C> {
-        let first = self.idle[0];
-        if let Some(entry) = self.slots.get(first as usize).and_then(Option::as_ref)
+        if let Some((id, entry)) = self.oldest()
             && (entry.epoch != self.epoch || now.as_nanos() >= entry.until.as_nanos())
         {
-            let serial = entry.serial;
-            return self.remove(Id { slot: first, serial });
+            return self.remove(id);
         }
         let (drain, from) = self.drain.filter(|(drain, _)| drain.is_reached(now) == Ok(true))?;
         let end = self.slots_end();
@@ -590,9 +613,8 @@ impl<C> Pool<C> {
     /// When to call [`expire`](Self::expire) next: the end of the oldest idle time, or the drain
     /// deadline of a [`retire`](Self::retire), which stays until its sweep ends.
     pub fn deadline(&self) -> Option<Deadline> {
-        let idle = self.slots.get(self.idle[0] as usize).and_then(Option::as_ref);
         [
-            idle.map(|entry| Deadline::at(entry.until)),
+            self.oldest().map(|(_, entry)| Deadline::at(entry.until)),
             self.drain.map(|(drain, _)| drain),
         ]
         .into_iter()
