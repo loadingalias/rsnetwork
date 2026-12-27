@@ -149,6 +149,7 @@ impl Flows {
                 eliciting: true,
                 records: Records::default(),
                 mark: ecn,
+                batched: false,
             },
         );
         space.history.ect_sent += u64::from(ecn == Ecn::Ect0);

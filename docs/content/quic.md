@@ -23,7 +23,7 @@ rsnetwork is in development. See the [supported platforms](platforms.md).
   `quic::Endpoint`, with its `EndpointLimits` and the `quic::Limits` of each connection. To serve
   one address from several threads, see
   [serve one address on several workers](#serve-one-address-on-several-workers).
-- `Pools` for the receive regions. Give slots of 64 KiB: on Linux, one coalesced receive (GRO)
+- `Pools` for the receive regions. Give slots of 64 KiB: on Linux and Windows, one coalesced receive
   fills up to 64 KiB, and the endpoint drops a receive that its slot truncates.
 - A budget for each connection: see [limits](limits.md#quic).
 
@@ -371,7 +371,7 @@ no cryptography of its own, and installs no provider for the process.
 | Call | Counts |
 | --- | --- |
 | `Connection::traffic()` | The datagrams and bytes that the connection sent and received since its start, on each path. The bytes are UDP payloads |
-| `Connection::recovery()` | The delivery state of the current path: the round-trip time, the congestion window, the bytes in flight, the packets lost, the probes, and the ECN state and the counts that the peer reported |
+| `Connection::recovery()` | The delivery state of the current path: the round-trip time, the congestion window, the bytes in flight, the packets lost, the probes, whether [segmented sends](quic-datagrams.md#faulty-network-drivers) arrive, and the ECN state and the counts that the peer reported |
 
 The counters of `recovery()` start again on each new path. After the end of a connection, both
 calls give the values at its end, until the close of the endpoint.
@@ -555,12 +555,13 @@ async fn serve_on_each_worker(
   of each worker, and the task of each connection after its handler returns. A drop of the server
   cancels each task.
 
-macOS gives each datagram of a reuse-port group to the socket that bound last, so the server is
-only on Linux. On another binding, or with your own threads, make the group yourself:
-`Workers::new(workers, places, pools.budget())` with the number of workers, and for each worker
-`Endpoint::server_in(socket, listener, &workers, pools)` with its listener. `workers.report(worker)`
-gives its counts. `server_in` refuses with `Kind::Misuse` when the worker number of the listener
-is not below the number of workers, or when another endpoint of the group has other keys.
+macOS gives each datagram of a reuse-port group to the socket that bound last, and Windows has no
+such group, so the server is only on Linux. On another binding, or with your own threads, make the
+group yourself: `Workers::new(workers, places, pools.budget())` with the number of workers, and for
+each worker `Endpoint::server_in(socket, listener, &workers, pools)` with its listener.
+`workers.report(worker)` gives its counts. `server_in` refuses with `Kind::Misuse` when the worker
+number of the listener is not below the number of workers, or when another endpoint of the group has
+other keys.
 
 `rsnetwork-rsasync/tests/quic_workers.rs` checks the forward path. On macOS, two workers bind one
 address one after the other. On Linux, a client moves until another worker takes its datagrams.

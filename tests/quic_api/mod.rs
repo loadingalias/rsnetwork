@@ -293,7 +293,7 @@ impl Relay {
         let address = socket.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || relay(Udp::new(socket).unwrap(), server, &faults, &stopped));
+        let thread = std::thread::spawn(move || relay(&socket, server, &faults, &stopped));
         Self {
             address,
             stop,
@@ -316,12 +316,13 @@ impl Drop for Relay {
     }
 }
 
-fn relay(mut udp: Udp, server: SocketAddr, faults: &Faults, stop: &AtomicBool) {
+fn relay(socket: &UdpSocket, server: SocketAddr, faults: &Faults, stop: &AtomicBool) {
+    let mut udp = Udp::new(socket).unwrap();
     let local = udp.local_addr();
     let (mut client, mut up, mut down) = (None, 0, 0);
     while !stop.load(Ordering::Relaxed) {
         let mut region = WriteLoan::new(Vec::with_capacity(64 * 1024));
-        let received = match udp.recv(&mut region) {
+        let received = match udp.recv(socket, &mut region) {
             Ok(Arrival::Received(received)) => received,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_micros(100));
@@ -360,7 +361,7 @@ fn relay(mut udp: Udp, server: SocketAddr, faults: &Faults, stop: &AtomicBool) {
         };
         let mut out = Outgoing::new(region.into_inner(), addresses).unwrap();
         while !out.is_empty() && !stop.load(Ordering::Relaxed) {
-            match out.send_with(|batch| udp.send(batch)) {
+            match out.send_with(|batch| udp.send(socket, batch)) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
                 sent => {
                     sent.unwrap();
@@ -490,26 +491,28 @@ pub(crate) async fn the_negotiated_evidence_names_the_group_the_protocol_and_the
 }
 
 pub(crate) async fn statistics_count_the_traffic_the_losses_and_the_ce_marks_of_the_path<B: Binding>() {
+    // Windows refuses a send with a CE mark.
+    let marks = cfg!(not(windows));
     let (client_config, server_config) = configs();
     let server = B::server(listener(&server_config, Limits::DEFAULT)).await;
     let relay = Relay::start(
         server.local_addr(),
         Faults {
             drop: 20,
-            mark: 30,
+            mark: if marks { 30 } else { usize::MAX },
             ..Faults::default()
         },
     );
     let client = B::client().await;
     let (at_client, at_server) = connect::<B>(&client, &server, relay.address(), &client_config, Limits::DEFAULT).await;
     let before = at_server.traffic().unwrap();
-    // The server sends 512 KiB: the relay drops one datagram, and marks the later ones.
+    // The server sends 512 KiB: the relay drops one datagram, and marks later ones.
     echo::<B>(&at_client, &at_server, b"get", 512 * 1024).await;
     let (traffic, recovery) = (at_server.traffic().unwrap(), at_server.recovery().unwrap());
     assert!(traffic.sent_bytes >= before.sent_bytes + 512 * 1024, "{traffic:?}");
     assert!(traffic.received_datagrams > before.received_datagrams, "{traffic:?}");
     assert!(recovery.packets_lost >= 1, "{recovery:?}");
-    assert!(recovery.ecn_counts.ce >= 1, "{recovery:?}");
+    assert_eq!(recovery.ecn_counts.ce >= 1, marks, "{recovery:?}");
     assert!(recovery.smoothed_rtt.is_some(), "{recovery:?}");
     assert!(at_client.traffic().unwrap().received_bytes >= 512 * 1024);
     drop(relay);

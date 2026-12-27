@@ -184,7 +184,7 @@ macro_rules! cases {
             datagram_suite::oversized::<Rsasync<$socket>>();
         }
         #[test]
-        fn a_bulk_transfer_goes_in_segmented_sends_and_coalesced_receives_on_linux() {
+        fn a_bulk_transfer_uses_the_offloads_of_the_system() {
             datagram_suite::bulk();
         }
     };

@@ -58,7 +58,7 @@ use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, Preferred
 use super::path::{Path, Probe, Validation, Wait};
 use super::reassembly::{Refused, grow};
 use super::recovery::{
-    self, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats, Sent,
+    self, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats, Segmentation, Sent,
 };
 use super::stream::{self, Event, Priority, Segment, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
@@ -770,6 +770,8 @@ struct SendAt {
     now: Instant,
     mark: Ecn,
     admitted: bool,
+    /// Whether the datagram follows another one in its batch.
+    batched: bool,
 }
 
 /// The caller consumes this address proof on its next connection to the same service.
@@ -797,13 +799,7 @@ impl AddressToken {
 }
 
 /// The calls of the token store of a client endpoint of a binding.
-#[cfg(all(
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(feature = "udp")]
 impl AddressToken {
     /// The hash of the server name that the token is for.
     pub(crate) const fn service(&self) -> [u8; 32] {
@@ -1514,13 +1510,7 @@ impl Connection {
 
     /// The hash of the server name of a client that has no address token and sent no Initial:
     /// the name of the token that it can still use.
-    #[cfg(all(
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(feature = "udp")]
     pub(crate) fn token_service(&self) -> Option<[u8; 32]> {
         match self.end {
             End::Client { service, .. } if self.initial_token.is_none() && self.spaces[0].next == 0 => Some(service),
@@ -1616,13 +1606,7 @@ impl Connection {
     }
 
     /// Whether the connection has a connection ID of the peer that no path uses.
-    #[cfg(all(
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(feature = "udp")]
     pub(crate) fn has_spare(&self) -> bool {
         self.spare().is_some()
     }
@@ -2344,16 +2328,7 @@ impl Connection {
     }
 
     /// The budget that the connection charges.
-    #[cfg(any(
-        feature = "websocket",
-        all(
-            feature = "udp",
-            any(
-                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                all(target_os = "macos", target_arch = "aarch64")
-            )
-        )
-    ))]
+    #[cfg(any(feature = "websocket", feature = "udp"))]
     pub(crate) const fn budget(&self) -> &Budget {
         &self.budget
     }

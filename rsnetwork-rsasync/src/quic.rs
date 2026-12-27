@@ -14,9 +14,9 @@
 //!
 //! A [`Socket`] receives into the regions of the pools of its endpoint, and the transport opens
 //! each region in place, with no copy. Its receive keeps its region while it waits. Each batch goes
-//! from the output region of the socket in one operation: a segmented send on Linux (GSO), and
-//! one datagram for each segment on macOS. [`Socket::report`] counts each send and receive from
-//! the results of the kernel.
+//! from the output region of the socket in one operation: a segmented send on Linux (GSO) and
+//! Windows (USO), and one datagram for each segment on macOS. [`Socket::report`] counts each send
+//! and receive from the results of the host.
 
 use core::mem;
 use core::net::SocketAddr;
@@ -29,12 +29,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rsasync::buffer::{Backing, Lease};
 use rsasync::driver::{Datagram, Datagrams, Reason, Refused, UdpOptions};
 use rsasync::task::JoinHandle;
-use rsasync::udp::{BATCH, SendError};
+use rsasync::udp::BATCH;
 pub use rsnetwork::bind::quic::http3::Settings;
 use rsnetwork::bind::quic::{self as bind, Outgoing};
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Report, SEGMENTS_MAX};
-use rsnetwork::host::{Io, Pools};
+use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Plan, Report};
+use rsnetwork::host::{Io, Pools, udp};
 use rsnetwork::quic;
 use rsnetwork::time::{Deadline, Instant};
 
@@ -54,20 +54,18 @@ pub use server::Server;
 #[derive(Debug)]
 pub struct Socket<S> {
     socket: S,
-    local: SocketAddr,
-    report: Report,
-    /// The path refused a segmented send: each datagram goes alone.
-    emulated: bool,
+    path: udp::Udp,
     /// The datagrams of the send that waits, which the socket keeps between two polls.
     datagrams: Datagrams,
-    /// The bytes and the segment size of the send that waits, from its start to its end.
-    sending: Option<(usize, usize)>,
+    /// The send that waits, from its start to its end.
+    sending: Option<Plan>,
     /// The output region that a send holds comes back here when the kernel ends with it.
     home: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 /// `options` with the options of a QUIC socket: the packet metadata, don't-fragment, and on Linux
-/// the coalesced receive.
+/// the coalesced receive. On Windows it stays off: some network drivers there merge datagrams and
+/// do not tell their size, and rsasync has no call that turns it off again.
 fn quic_options(options: UdpOptions) -> UdpOptions {
     UdpOptions {
         metadata: true,
@@ -118,10 +116,8 @@ impl<S: Udp> Socket<S> {
     /// for a QUIC endpoint.
     pub(crate) fn adopt(socket: S) -> Self {
         Self {
-            local: socket.local_addr(),
+            path: udp::Udp::configured(socket.local_addr()),
             socket,
-            report: Report::default(),
-            emulated: false,
             datagrams: Datagrams::with_capacity(BATCH),
             sending: None,
             home: Arc::new(Mutex::new(None)),
@@ -131,27 +127,16 @@ impl<S: Udp> Socket<S> {
     /// The counts of the sends and receives of the socket, from the results of the kernel: a
     /// segmented send and a coalesced receive show that the offload ran.
     pub const fn report(&self) -> Report {
-        self.report
+        self.path.report()
     }
 
     /// Starts the send of the datagrams of `out`, with its region: one segmented datagram, or
     /// one datagram for each segment, at most [`BATCH`].
-    fn start(&mut self, out: &mut Outgoing) -> io::Result<()> {
+    fn start(&mut self, out: &mut Outgoing) -> io::Result<Plan> {
         let addresses = out.addresses();
         let waiting = out.waiting();
-        let len = waiting.len();
-        let segment = addresses.segment.map_or(len, NonZeroUsize::get);
-        let segmented = len > segment && bind::Socket::segments(self).get() > 1;
-        let size = if segmented {
-            Some(u16::try_from(segment).map_err(|_| io::ErrorKind::InvalidInput)?)
-        } else {
-            None
-        };
-        let (bytes, step) = if segmented {
-            (len.min(segment * SEGMENTS_MAX.get()), len)
-        } else {
-            (len.min(segment * BATCH), segment)
-        };
+        let plan = self.path.plan(waiting.len(), addresses.segment);
+        let step = if plan.size.is_some() { plan.bytes } else { plan.segment };
         let lent = Lent {
             region: out.lend(),
             home: Arc::clone(&self.home),
@@ -162,8 +147,8 @@ impl<S: Udp> Socket<S> {
             return Err(io::ErrorKind::OutOfMemory.into());
         };
         let transmit = addresses.transmit(&[]);
-        for at in (0..bytes).step_by(step) {
-            let Some(contents) = lease.view(waiting.start + at..waiting.start + bytes.min(at + step)) else {
+        for at in (0..plan.bytes).step_by(step) {
+            let Some(contents) = lease.view(waiting.start + at..waiting.start + plan.bytes.min(at + step)) else {
                 // The batch is not in the region: give the region back, and send nothing.
                 drop(lease);
                 self.datagrams.clear();
@@ -173,13 +158,13 @@ impl<S: Udp> Socket<S> {
             self.datagrams.push(Datagram {
                 contents,
                 destination: transmit.destination,
-                segment_size: size,
+                segment_size: plan.size,
                 ecn: transmit.ecn,
                 source: transmit.source,
             });
         }
-        self.sending = Some((bytes, segment));
-        Ok(())
+        self.sending = Some(plan);
+        Ok(plan)
     }
 }
 
@@ -197,15 +182,11 @@ impl<S: Udp> bind::Socket for Socket<S> {
     }
 
     fn local_addr(&self) -> SocketAddr {
-        self.local
+        self.path.local_addr()
     }
 
     fn segments(&self) -> NonZeroUsize {
-        if cfg!(target_os = "linux") && !self.emulated {
-            SEGMENTS_MAX
-        } else {
-            NonZeroUsize::MIN
-        }
+        self.path.segments()
     }
 
     /// The receive keeps the region while it waits, and gives it back with its datagrams.
@@ -215,21 +196,17 @@ impl<S: Udp> bind::Socket for Socket<S> {
             Err(refused) => return refused_start(cx, &refused),
         };
         *region = Some(buffer);
-        Poll::Ready(self.report.arrival(self.local, &received?))
+        Poll::Ready(self.path.arrival(&received?))
     }
 
     /// The send holds the region until the kernel ends with it.
     fn poll_send(&mut self, cx: &mut Context<'_>, out: &mut Outgoing) -> Poll<io::Result<usize>> {
-        if self.sending.is_none() {
-            self.start(out)?;
-        }
+        let plan = match self.sending {
+            Some(plan) => plan,
+            None => self.start(out)?,
+        };
         let polled = ready!(self.socket.poll_send_batch(cx, &mut self.datagrams));
-        let (bytes, segment) = self.sending.take().unwrap_or_default();
-        let segmented = self
-            .datagrams
-            .datagrams()
-            .first()
-            .is_some_and(|first| first.segment_size.is_some());
+        self.sending = None;
         // The last view of the region drops here, so the region is back at home.
         self.datagrams.clear();
         out.restore(lock(&self.home).take().unwrap_or_default());
@@ -237,35 +214,9 @@ impl<S: Udp> bind::Socket for Socket<S> {
             Ok(sent) => sent,
             Err(refused) => return refused_start(cx, &refused),
         };
-        Poll::Ready(match sent {
-            Ok(sent) if segmented && sent > 0 => {
-                let datagrams = bytes.div_ceil(segment);
-                self.report.offloaded_datagrams = self.report.offloaded_datagrams.saturating_add(datagrams as u64);
-                out.advance(bytes);
-                Ok(datagrams)
-            }
-            Ok(sent) => {
-                let count = if self.emulated || bytes > segment {
-                    &mut self.report.emulated_datagrams
-                } else {
-                    &mut self.report.plain_datagrams
-                };
-                *count = count.saturating_add(sent as u64);
-                out.advance(bytes.min(sent * segment));
-                Ok(sent)
-            }
-            Err(error) if SendError::of(&error) == Some(SendError::NoSegmentation) => {
-                self.emulated = true;
-                Ok(0)
-            }
-            // The datagram does not go: QUIC counts it as lost (RFC 8899).
-            Err(error) if SendError::of(&error) == Some(SendError::TooLarge) => {
-                self.report.oversized_datagrams = self.report.oversized_datagrams.saturating_add(1);
-                out.advance(segment);
-                Ok(0)
-            }
-            Err(error) => Err(error),
-        })
+        let (passed, datagrams) = self.path.sent(plan, sent)?;
+        out.advance(passed);
+        Poll::Ready(Ok(datagrams))
     }
 
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Armed>) -> Result<bool, Error> {

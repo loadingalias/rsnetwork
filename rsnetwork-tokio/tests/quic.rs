@@ -1,10 +1,6 @@
 //! The raw QUIC API on Tokio (N313), through its public calls only: an endpoint on a UDP socket of
 //! each end, over loopback, on a current-thread and on a multi-thread runtime.
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #![feature(future_join)]
 
 #[path = "../../tests/quic_api/mod.rs"]

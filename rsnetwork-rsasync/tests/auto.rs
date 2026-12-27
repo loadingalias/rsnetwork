@@ -2,10 +2,6 @@
 //! UDP, over loopback. One server of the mode serves HTTP/1.1 and HTTP/2 over TLS and HTTP/3 on one
 //! port, and advertises it in `alt-svc`.
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #![feature(tcp_linger)]
 
 #[path = "../../tests/binding/early.rs"]

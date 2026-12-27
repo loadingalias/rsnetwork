@@ -1,10 +1,6 @@
 //! The gRPC client of both rsasync modes against independent servers (`tests/grpc/run.sh`).
 #![cfg(test)]
 #![cfg(feature = "grpc")]
-#![cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 // The proxy of the support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 

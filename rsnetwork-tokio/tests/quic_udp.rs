@@ -1,10 +1,6 @@
 //! The QUIC datagram contract on Tokio sockets, and the path tests and conformance cells of
 //! `quic_path` with each datagram through these sockets (N311).
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 
 #[path = "../../tests/quic_path/cells.rs"]
 mod cells;
@@ -95,6 +91,6 @@ fn a_datagram_above_the_send_buffer_is_passed_and_counted_and_the_next_one_goes(
 }
 
 #[test]
-fn a_bulk_transfer_goes_in_segmented_sends_and_coalesced_receives_on_linux() {
+fn a_bulk_transfer_uses_the_offloads_of_the_system() {
     datagram_suite::bulk();
 }

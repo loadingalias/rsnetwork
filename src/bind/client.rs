@@ -271,14 +271,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
 }
 
 /// The checks of the automatic client (`bind::auto`) on a connection that waits in its pool.
-#[cfg(all(
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "tls", feature = "udp"))]
 impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Whether the connection takes a request now: two turns with no wait read what the peer
     /// sent, so a connection that the peer closed while it waited ends. Between them, the
@@ -313,14 +306,7 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     }
 }
 
-#[cfg(all(
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "tls", feature = "udp"))]
 impl<B: Spawn> Http2<B> {
     /// Whether the connection takes no new request.
     pub(crate) fn ended(&self) -> bool {

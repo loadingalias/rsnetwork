@@ -2,15 +2,7 @@
 //! socket of `host::udp`, bound to the port that the resolver draws, to a server on loopback, and
 //! a cut answer again over TCP with `dns::Exchange` on `host::Tcp`. The test is the host and the
 //! server, in one thread: each call of the host is nonblocking.
-#![cfg(all(
-    feature = "dns",
-    feature = "udp",
-    feature = "tcp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#![cfg(all(feature = "dns", feature = "udp", feature = "tcp"))]
 
 use core::alloc::Layout;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -144,7 +136,8 @@ fn a_lookup_runs_over_the_udp_sockets_of_the_host_and_a_cut_answer_completes_ove
                 ports.push(local.port());
                 let opened = match UdpSocket::bind(local) {
                     Ok(bound) => {
-                        sockets.insert(socket, Udp::new(bound).unwrap());
+                        let udp = Udp::new(&bound).unwrap();
+                        sockets.insert(socket, (bound, udp));
                         Opened::Bound
                     }
                     Err(error) if error.kind() == io::ErrorKind::AddrInUse => Opened::PortInUse,
@@ -153,14 +146,14 @@ fn a_lookup_runs_over_the_udp_sockets_of_the_host_and_a_cut_answer_completes_ove
                 resolver.opened(socket, opened);
             }
             Action::Send { socket, peer, bytes } => {
-                let udp = sockets.get_mut(&socket).unwrap();
+                let (bound, udp) = sockets.get_mut(&socket).unwrap();
                 let endpoint = Endpoint {
                     local: udp.local_addr(),
                     peer,
                     ecn: Ecn::NotEct,
                     segment: None,
                 };
-                assert_eq!(udp.send(&mut Batch::new(bytes, endpoint).unwrap()).unwrap(), 1);
+                assert_eq!(udp.send(bound, &mut Batch::new(bytes, endpoint).unwrap()).unwrap(), 1);
                 // The server answers each query from the port that sent it.
                 let mut query = [0; 512];
                 let (len, from) = server.recv_from(&mut query).unwrap();
@@ -178,9 +171,9 @@ fn a_lookup_runs_over_the_udp_sockets_of_the_host_and_a_cut_answer_completes_ove
             }
             Action::Done { result, .. } => break result,
             Action::Wait { .. } => {
-                for (socket, udp) in &mut sockets {
+                for (socket, (bound, udp)) in &mut sockets {
                     let mut region = WriteLoan::new(Vec::with_capacity(2048));
-                    match udp.recv(&mut region) {
+                    match udp.recv(bound, &mut region) {
                         Ok(Arrival::Received(received)) => {
                             resolver.receive(*socket, received.endpoint.peer, region.filled(), now);
                         }

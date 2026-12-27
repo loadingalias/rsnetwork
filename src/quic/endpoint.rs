@@ -9,13 +9,7 @@ use core::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
-#[cfg(all(
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(feature = "udp")]
 pub(crate) use keys::CID_BYTES;
 use keys::Claim;
 pub use keys::{ENDPOINT_WORKERS_MAX, EndpointKeys, REDEEMED_BYTES_DEFAULT};
@@ -84,13 +78,7 @@ pub struct Handle {
     generation: u64,
 }
 
-#[cfg(all(
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(feature = "udp")]
 impl Handle {
     /// The slot of the connection: below the largest number of live connections of its listener.
     pub(crate) fn slot(self) -> usize {
@@ -322,13 +310,7 @@ impl Endpoint {
     }
 
     /// The worker number of this listener, and its keys.
-    #[cfg(all(
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(feature = "udp")]
     pub(crate) const fn worker(&self) -> (u64, &Arc<EndpointKeys>) {
         (self.worker, &self.keys)
     }
@@ -547,13 +529,7 @@ impl Endpoint {
     }
 
     /// The largest number of live connections, and the budget of the listener.
-    #[cfg(all(
-        feature = "udp",
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))]
+    #[cfg(feature = "udp")]
     pub(crate) fn capacity(&self) -> (usize, &Budget) {
         (usize::from(self.limits.connections_max), &self.budget)
     }

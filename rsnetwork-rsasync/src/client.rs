@@ -78,11 +78,9 @@ pub type Http<S> = rsnetwork::bind::client::Http<Socket<S, rsnetwork::client::Ht
 /// The client of the version that the server selected on an [`Http`].
 pub type Selected<S> = rsnetwork::bind::client::Selected<Socket<S, rsnetwork::client::Http>>;
 
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use auto::*;
 
 /// The automatic client on rsasync.
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod auto {
     use core::net::SocketAddr;
     use std::io;

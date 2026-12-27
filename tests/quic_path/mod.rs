@@ -117,7 +117,7 @@ pub(crate) const SEGMENTS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Each datagram that `connection` sends at `at`, with its path, from batches of at most
 /// [`SEGMENTS`] datagrams in 64 KB, as a host with segmentation offload sends them.
 pub(crate) fn routed_at(connection: &mut Connection, at: Instant) -> Vec<(Path, Vec<u8>)> {
-    let sent = batches(connection, at, Marking::Off);
+    let sent = batches(connection, at, Marking::Off, &Link::default());
     sent.into_iter().map(|(path, datagram, _)| (path, datagram)).collect()
 }
 
@@ -132,8 +132,9 @@ pub(crate) enum Marking {
 }
 
 /// Each datagram that `connection` sends at `at`, with its path and its mark, in batches as
-/// [`routed_at`] sends them.
-fn batches(connection: &mut Connection, at: Instant, marking: Marking) -> Vec<(Path, Vec<u8>, Ecn)> {
+/// [`routed_at`] sends them, and through the network driver of `link`.
+fn batches(connection: &mut Connection, at: Instant, marking: Marking, link: &Link) -> Vec<(Path, Vec<u8>, Ecn)> {
+    let whole = if link.splits { 1 } else { usize::MAX };
     let mut datagrams = Vec::new();
     let mut out = vec![0; 65_536];
     for _ in 0..8192 {
@@ -144,7 +145,7 @@ fn batches(connection: &mut Connection, at: Instant, marking: Marking) -> Vec<(P
         let Some(sent) = sent.unwrap() else {
             return datagrams;
         };
-        let batch = out[..sent.len].chunks(sent.segment_bytes);
+        let batch = out[..sent.len].chunks(sent.segment_bytes).take(whole);
         datagrams.extend(batch.map(|datagram| (sent.path, datagram.to_vec(), sent.ecn)));
     }
     panic!("a connection sends at most 8,192 batches at once");
@@ -324,6 +325,8 @@ pub(crate) struct Link {
     pub(crate) late: Duration,
     pub(crate) marks: Marks,
     pub(crate) bottleneck: Option<Bottleneck>,
+    /// The network driver of the sender loses each datagram after the first one of a segmented send.
+    pub(crate) splits: bool,
 }
 
 /// What a link does with the ECN mark of a datagram.
@@ -623,7 +626,7 @@ impl Pair {
             let events = driven_at(&mut self.client, at);
             let mut quiet = events.is_empty();
             self.at_client.take(&mut self.client, events, &releases);
-            for (path, datagram, mark) in batches(&mut self.client, at, self.marking) {
+            for (path, datagram, mark) in batches(&mut self.client, at, self.marking, &self.up) {
                 quiet = false;
                 self.enter(End::Client, path, datagram, mark, at);
             }
@@ -631,7 +634,7 @@ impl Pair {
             let events = driven_at(&mut self.server, at);
             quiet &= events.is_empty();
             self.at_server.take(&mut self.server, events, &releases);
-            for (path, datagram, mark) in batches(&mut self.server, at, self.marking) {
+            for (path, datagram, mark) in batches(&mut self.server, at, self.marking, &self.down) {
                 quiet = false;
                 if path.peer == self.seen {
                     self.enter(End::Server, path, datagram, mark, at);

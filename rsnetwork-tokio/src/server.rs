@@ -60,18 +60,7 @@ pub type StreamExchange = rsnetwork::bind::server::Exchange<Socket<Core>>;
 
 /// One exchange of a [`Server`], which its handler serves: HTTP/1.1 or HTTP/2 over TCP, or
 /// HTTP/3 over QUIC. Each call has the rules of the exchange of its version.
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 pub type Exchange = rsnetwork::bind::quic::http3::Any<Socket<Core>, crate::udp::Udp>;
-
-/// One exchange of a [`Server`], which its handler serves: HTTP/1.1 or HTTP/2 over TCP.
-#[cfg(not(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-)))]
-pub type Exchange = StreamExchange;
 
 /// A WebSocket that the handler of a server accepted with `Exchange::websocket`, over HTTP/1.1,
 /// HTTP/2, or HTTP/3. This handler sends each message back:
@@ -95,17 +84,6 @@ pub type Exchange = StreamExchange;
 #[cfg(feature = "websocket")]
 pub type WebSocket = rsnetwork::bind::websocket::Socket<Exchange>;
 
-/// The exchange of `exchange` for the handler of a server.
-fn any(exchange: StreamExchange) -> Exchange {
-    cfg_select! {
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        ) => Exchange::Stream(exchange),
-        _ => exchange,
-    }
-}
-
 /// A server connection that the tasks of a [`Server`] serve: over TCP, or over QUIC.
 trait Serves: Send + 'static {
     /// The next request, or `None` when the connection takes no more requests.
@@ -126,7 +104,7 @@ trait Serves: Send + 'static {
 
 impl Serves for Http {
     async fn next(&mut self) -> Result<Option<Exchange>, Error> {
-        Ok(self.request().await?.map(any))
+        Ok(self.request().await?.map(Exchange::Stream))
     }
 
     fn budget(&self) -> Budget {
@@ -180,18 +158,9 @@ pub struct Report {
 pub struct Server {
     task: Option<JoinHandle<Report>>,
     close: watch::Sender<Option<Deadline>>,
-    /// The HTTP/3 endpoint that each response over TCP advertises. Where QUIC has no binding, the
-    /// sender drops at once, so no response advertises.
-    #[cfg(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
+    /// The HTTP/3 endpoint that each response over TCP advertises.
     advert: Arc<watch::Sender<Option<AltSvc>>>,
     /// The accept task of HTTP/3, and its endpoint, which the close of the server closes.
-    #[cfg(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
     http3: Option<(JoinHandle<Report>, crate::quic::Endpoint)>,
 }
 
@@ -229,15 +198,7 @@ impl Server {
         Self {
             task: Some(task),
             close,
-            #[cfg(any(
-                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                all(target_os = "macos", target_arch = "aarch64")
-            ))]
             advert,
-            #[cfg(any(
-                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                all(target_os = "macos", target_arch = "aarch64")
-            ))]
             http3: None,
         }
     }
@@ -257,21 +218,11 @@ impl Server {
             Ok(report) => report,
             Err(error) => panic::resume_unwind(error.into_panic()),
         };
-        cfg_select! {
-            any(
-                all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-                all(target_os = "macos", target_arch = "aarch64")
-            ) => self.close_http3(report).await,
-            _ => report,
-        }
+        self.close_http3(report).await
     }
 
     /// Joins the HTTP/3 accept task of the close, closes its endpoint after each connection
     /// drained, and adds its counts to `report`.
-    #[cfg(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
     async fn close_http3(&mut self, report: Report) -> Report {
         let Some((task, endpoint)) = &mut self.http3 else {
             return report;
@@ -298,10 +249,6 @@ impl Server {
     /// connections of the endpoint too, and closes it.
     ///
     /// [`Endpoint::http3_server`]: crate::quic::Endpoint::http3_server
-    #[cfg(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
     pub fn serve_http3<H, F>(&mut self, endpoint: crate::quic::Endpoint, max_age: Duration, handler: H)
     where
         H: Fn(Exchange) -> F + Send + Sync + 'static,
@@ -611,10 +558,6 @@ fn shutdown(connection: &impl Serves, deadline: Option<Deadline>) {
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 impl Serves for crate::quic::Http3 {
     async fn next(&mut self) -> Result<Option<Exchange>, Error> {
         Ok(self.request().await?.map(Exchange::Quic))
@@ -638,10 +581,6 @@ impl Serves for crate::quic::Http3 {
 }
 
 /// An event of the HTTP/3 accept task.
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 enum Arrival {
     Accepted(Result<crate::quic::Http3, Error>),
     Ended(Result<Ended, JoinError>),
@@ -651,10 +590,6 @@ enum Arrival {
 
 /// Accepts the HTTP/3 connections of `endpoint` until the close of the server, and then drains
 /// and joins them. When the accepts end, the server advertises the endpoint no more.
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 async fn accept_http3<H, F>(
     endpoint: crate::quic::Endpoint,
     handler: Arc<H>,

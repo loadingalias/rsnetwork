@@ -4,10 +4,6 @@
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
-#![cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 // The proxy of the support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 
@@ -19,14 +15,13 @@
 mod support;
 
 use core::num::NonZeroUsize;
-use std::assert_matches;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::TcpStream;
 use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
-use rsasync::runtime::{GroupError, Runtime};
+use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::local::{Accept, Placement, Server};
@@ -162,7 +157,8 @@ fn serve_refuses_a_connection_limit_whose_places_the_workers_cannot_allocate() {
     let handler = |_: rsnetwork_rsasync::server::Exchange<rsasync::local::TcpStream>| async { Ok(()) };
     let address = "127.0.0.1:0".parse().unwrap();
     let serve = Server::serve(&mut handle, address, accept, support::pools(), make, handler);
-    assert_matches!(runtime.block_on(serve).unwrap(), Err(GroupError::Allocation));
+    let refused = runtime.block_on(serve).unwrap().unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::OutOfMemory);
     assert!(
         !runtime.shutdown().expired(),
         "each operation ended in the grace period"

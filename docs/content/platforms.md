@@ -9,13 +9,13 @@ rsnetwork is in development.
 | --- | --- | --- | --- |
 | Linux on x86_64 and aarch64, with glibc or musl | Yes | Yes, on io_uring or epoll | Yes |
 | macOS on aarch64 | Yes | Yes, on kqueue | Yes |
+| Windows on x86_64 | Yes | Yes, on I/O completion ports | Yes |
 
 "Yes" means each protocol: HTTP/1.1, HTTP/2, HTTP/3, QUIC, and TLS streams.
 
 **Other targets:**
 
-- **Windows on x86_64 and aarch64.** `rsnetwork` and `rsnetwork-tokio` build there with no QUIC and
-  no HTTP/3, and `rsnetwork-rsasync` is empty. Only [host trust](host-trust.md) and the
+- **Windows on aarch64.** Each package builds. Only [host trust](host-trust.md) and the
   [anchors of the system](tls.md#trust-the-anchors-of-the-system) have run there.
 - **WebAssembly.** The protocol core builds, and
   [its QUIC tests run in Wasmtime](quic-conformance.md#run-the-quic-tests-on-webassembly).
@@ -23,16 +23,17 @@ rsnetwork is in development.
 
 ## What each platform gives
 
-| | Linux | macOS |
-| --- | --- | --- |
-| QUIC sends | Up to 64 datagrams in one segmented send (GSO) | Each datagram is a send of its own |
-| QUIC receives | Many datagrams in one receive (GRO) | Each datagram is a receive of its own |
-| ECN marks, the local address of a datagram, and path MTU discovery | Yes | Yes |
-| The TCP connections of a server on several local workers of rsasync | One listener for each worker, and the kernel selects the worker | One listener, which gives each connection to the worker with the fewest |
-| The QUIC connections of a server on several local workers of rsasync | One socket for each worker, and the kernel selects the worker | One worker gets each connection |
-| [Host trust](host-trust.md) | No | Yes |
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| QUIC sends | Up to 64 datagrams in one segmented send (GSO) | Each datagram is a send of its own | Up to 64 datagrams in one segmented send (USO) |
+| QUIC receives | Many datagrams in one receive (GRO) | Each datagram is a receive of its own | Many datagrams in one receive (URO), and on rsasync one |
+| ECN marks, the local address of a datagram, and path MTU discovery | Yes | Yes | Yes |
+| The TCP connections of a server on several local workers of rsasync | One listener for each worker, and the kernel selects the worker | One listener, which gives each connection to the worker with the fewest | As on macOS |
+| The QUIC connections of a server on several local workers of rsasync | One socket for each worker, and the kernel selects the worker | One worker gets each connection | As on macOS |
+| [Host trust](host-trust.md) | No | Yes | Yes |
 
 [The report of a UDP socket](quic-datagrams.md#the-report) counts what its datagram path did.
+[Faulty network drivers](quic-datagrams.md#faulty-network-drivers) lose no connection.
 
 ## io_uring or epoll
 

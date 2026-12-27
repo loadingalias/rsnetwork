@@ -9,23 +9,23 @@
 //! other arguments are those of `cases.rs`. `WORKERS` in the environment sets the workers, 4 by
 //! default. `ALPN=h2` makes the server accept HTTP/2 in place of HTTP/1.1, for the probe of N234.
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 #[path = "../../../tests/h1/cases.rs"]
 mod cases;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 fn main() -> cases::Result<()> {
     linux::main()
 }
 
-/// The endpoint runs only on Linux, on x86_64 and aarch64: `tests/h1/run.sh` runs its peers there,
+/// The endpoint runs only on Linux: `tests/h1/run.sh` runs its peers there,
 /// and its `local` mode is the listener group, which is only on Linux.
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(target_os = "linux"))]
 fn main() -> Result<(), &'static str> {
-    Err("the interop endpoint runs only on Linux, on x86_64 and aarch64")
+    Err("the interop endpoint runs only on Linux")
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_os = "linux")]
 mod linux {
     use core::alloc::Layout;
     use core::net::SocketAddr;

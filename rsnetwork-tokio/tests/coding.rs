@@ -41,6 +41,7 @@ fn a_gzip_body_decodes_from_its_received_parts_and_a_coded_range_never_decodes()
                 }
                 exchange.finish().await.unwrap();
             }
+            server.close().await.unwrap();
         });
         let mut client = support::client(Transport::Plain, address).await;
         client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();

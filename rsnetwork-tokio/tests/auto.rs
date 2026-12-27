@@ -4,10 +4,6 @@
 //! case in `alt-svc`: the endpoint, a relay that delays each datagram, or a socket that never
 //! answers.
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 
 #[path = "../../tests/binding/early.rs"]
 mod early;

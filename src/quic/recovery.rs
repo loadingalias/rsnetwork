@@ -57,10 +57,24 @@ pub struct RecoveryStats {
     /// The probe packets sent. Each probe timeout, and each early resend of handshake data, sends at
     /// most two datagrams of them.
     pub probes_sent: u64,
+    /// Whether this path delivers segmented sends.
+    pub segmentation: Segmentation,
     /// The state of ECN validation on this path.
     pub ecn: EcnState,
     /// The marks that the peer reported in validated feedback across all flows.
     pub ecn_counts: EcnCounts,
+}
+
+/// Whether the path delivers segmented sends (GSO on Linux, USO on Windows). A faulty network driver
+/// loses the datagrams after the first one of each batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segmentation {
+    /// The peer confirmed no such datagram yet.
+    Unknown,
+    /// The peer confirmed one.
+    Capable,
+    /// The path lost such datagrams in two trials and delivered none. Each datagram now goes alone.
+    Failed,
 }
 
 /// Whether the peer has confirmed the ECN marks sent on this path.
@@ -93,6 +107,10 @@ pub(super) struct PathState {
     /// The virtual end of the last paced transmission, in clock nanoseconds.
     departure: u64,
     pub(super) pacing_wait: Option<Instant>,
+    pub(super) segmentation: Segmentation,
+    /// When the first loss after the first datagram of a batch showed: a batch that left later is the
+    /// second trial.
+    batch_lost: Option<Instant>,
     ecn: EcnState,
     trial_datagrams: u8,
     first_mark: Option<Instant>,
@@ -126,6 +144,8 @@ impl PathState {
             controller: Controller::new(DATAGRAM_MIN as u64, algorithm),
             departure: 0,
             pacing_wait: None,
+            segmentation: Segmentation::Unknown,
+            batch_lost: None,
             ecn: EcnState::Testing,
             trial_datagrams: 0,
             first_mark: None,
@@ -197,6 +217,7 @@ impl PathState {
             smoothed_rtt: self.minimum.map(|_| self.smoothed),
             packets_lost: self.lost,
             probes_sent: self.probes,
+            segmentation: self.segmentation,
             ecn: self.ecn,
             ecn_counts: self.ecn_counts,
         }
@@ -291,6 +312,15 @@ impl PathState {
             if self.trial_datagrams == TRIAL_DATAGRAMS {
                 self.ecn = EcnState::Unknown;
             }
+        }
+    }
+
+    /// Takes the loss, found at `now`, of a datagram that followed another one in its batch and left
+    /// at `sent`. Loss on the network can take one batch, but not each one.
+    fn batch_lost(&mut self, sent: Instant, now: Instant) {
+        let first = *self.batch_lost.get_or_insert(now);
+        if self.segmentation == Segmentation::Unknown && sent.as_nanos() > first.as_nanos() {
+            self.segmentation = Segmentation::Failed;
         }
     }
 
@@ -621,6 +651,8 @@ pub(super) struct Sent {
     pub(super) eliciting: bool,
     pub(super) records: Records,
     pub(super) mark: Ecn,
+    /// Whether the datagram followed another one in its batch.
+    pub(super) batched: bool,
 }
 
 /// The bytes of a datagram as a sent packet keeps them. Refuses a length that no datagram has.
@@ -1420,6 +1452,9 @@ impl History {
                         if packet.bytes as usize > DATAGRAM_MIN {
                             path.mtu.large_acknowledged();
                         }
+                        if packet.batched {
+                            path.segmentation = Segmentation::Capable;
+                        }
                     } else {
                         walk.elsewhere += marks;
                     }
@@ -1528,7 +1563,7 @@ impl History {
                 at = next;
                 continue;
             }
-            let (time, bytes, probe) = (packet.time, packet.bytes, packet.records.probe());
+            let (time, bytes, probe, batched) = (packet.time, packet.bytes, packet.records.probe(), packet.batched);
             let Paths { store, validation, .. } = &mut *paths;
             let packet = store.slots.get_mut(at).and_then(|slot| slot.packet.as_mut());
             let records = &mut packet.expect("the packet has a slot").records;
@@ -1549,6 +1584,9 @@ impl History {
                 congestion |= paths.active.controller.congestion(time, now);
                 paths.active.lost = paths.active.lost.saturating_add(1);
                 large = Some(large.unwrap_or(true) && bytes as usize > DATAGRAM_MIN);
+                if batched {
+                    paths.active.batch_lost(time, now);
+                }
             }
             let packet = self.remove(paths, at, Settlement::Lost);
             at = next;

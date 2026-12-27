@@ -96,6 +96,13 @@ enum Need {
 }
 
 /// What the next action of a lookup asks of its turn.
+#[cfg_attr(
+    target_pointer_width = "32",
+    expect(
+        clippy::large_enum_variant,
+        reason = "as for `Need`: the turn takes the value at once"
+    )
+)]
 enum Next {
     Open(SocketId, SocketAddr),
     Connect(StreamId, SocketAddr, Result<Exchange, Error>),

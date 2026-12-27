@@ -2,13 +2,7 @@
 //! `tests/dns_api` against a DNS server on loopback. Each case runs in a task of a current-thread
 //! and of a multi-thread runtime, so its lookups are tasks that the runtime can move.
 #![cfg(test)]
-#![cfg(all(
-    feature = "dns",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#![cfg(feature = "dns")]
 #![feature(future_join)]
 
 #[path = "../../tests/dns_api/mod.rs"]

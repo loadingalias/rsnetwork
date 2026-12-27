@@ -18,7 +18,8 @@ The raw QUIC API runs in both modes too, on the UDP sockets of rsasync: see
 address on each local worker: see [serve one address on several workers](quic.md#serve-one-address-on-several-workers).
 
 rsnetwork is in development. Both modes run on the [supported platforms](platforms.md): on
-[io_uring or epoll](platforms.md#io_uring-or-epoll) on Linux, and on kqueue on macOS.
+[io_uring or epoll](platforms.md#io_uring-or-epoll) on Linux, on kqueue on macOS, and on I/O
+completion ports on Windows.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
@@ -59,11 +60,11 @@ placement, and the report of the close names it too.
 | `Placement` | How the workers get their connections | `Topology` |
 | --- | --- | --- |
 | `ListenerGroup` (only on Linux, and the default there) | One listener on each worker, in one reuse-port group. The kernel gives each connection to a worker by a hash of its addresses, with no step between threads | `ListenerGroup { workers }` |
-| `Acceptor` (the default on macOS) | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections, which adopts its descriptor: one step between threads for each connection | `Acceptor { workers }` |
+| `Acceptor` (the default on macOS and Windows) | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections, which adopts its descriptor: one step between threads for each connection | `Acceptor { workers }` |
 
-macOS gives each connection of a reuse-port group to the listener that bound last, so a listener
-group there serves on one worker. Thus `Placement::ListenerGroup` and `Topology::ListenerGroup` are
-only on Linux, and code that names them needs `#[cfg(target_os = "linux")]`.
+macOS gives each connection of a reuse-port group to the listener that bound last, and Windows has no
+such group. Thus `Placement::ListenerGroup` and `Topology::ListenerGroup` are only on Linux, and code
+that names them needs `#[cfg(target_os = "linux")]`.
 
 On Linux, choose `Acceptor` for a few long connections, for example a service with a few
 clients that each keep one connection: the hash of a reuse-port group can put two of them on one
@@ -85,11 +86,11 @@ new connections at a higher load is not measured.
 
 - At most `connections_max` connections run at a time on each worker. Another connection waits in
   the backlog of the listener.
-- `serve` refuses with an `rsasync::runtime::GroupError` when the server cannot start: the error
-  of the bind, or of a spawn on a worker. Each listener that bound closed before the error.
+- `serve` refuses with an `io::Error` when the server cannot start: the error of the bind, or of a
+  spawn on a worker. Each listener that bound closed before the error.
 - Each worker allocates the places of `connections_max` connections before any worker accepts.
   When one worker cannot, for example with `NonZeroUsize::MAX`, `serve` refuses with
-  `GroupError::Allocation`, and no connection was accepted.
+  `ErrorKind::OutOfMemory`, and no connection was accepted.
 - For each accepted stream, `make` gives a server of the core, made with `Clock.domain()`.
 - `handler` runs once for each request, with its `server::Exchange<rsasync::local::TcpStream>`, on
   the worker of the connection. Each worker has its own copy of `make` and of `handler`. On
@@ -158,9 +159,9 @@ With port 0, the local mode binds UDP first. When a TCP socket already holds tha
 another one, at most 8 times. The movable mode takes the port of your TCP listener, so UDP must be
 free on it.
 
-Local workers share endpoint keys. Each has a UDP socket and keeps the connections that it accepts.
-On Linux, the kernel distributes datagrams. On macOS, the last socket to bind receives them.
-Use `server.forwards(worker)` to read the forwarding and drop counts.
+On Linux, each local worker has a UDP socket and keeps the connections that it accepts. The kernel
+distributes the datagrams, and `server.forwards(worker)` gives the forwarding and drop counts.
+On macOS and Windows, one UDP socket on worker 0 takes each QUIC connection.
 The movable pool uses one UDP socket and worker number zero for its endpoint.
 
 The connection limit applies separately to TCP and QUIC, per local worker or across the movable pool.
@@ -393,7 +394,8 @@ output, including `close_notify`, then closes the socket.
 If the runtime stops with output pending, the connection resets. The peer can receive all
 the expected bytes without a [clean TLS end](tls-stream.md#the-end-of-a-stream).
 On macOS, the kernel can discard a reset after data that the peer did not acknowledge.
-The peer can then wait until it writes or its deadline expires.
+The peer can then wait until it writes or its deadline expires. On Windows, a reset discards the
+bytes that the peer did not read yet.
 
 ## Blocking jobs
 
@@ -432,19 +434,3 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 | `Cancelled` | `the worker of the stream stopped` | None: the runtime stopped |
 
 See [errors](errors.md) for each kind.
-
-## Migrate from the `local` paths
-
-Before the movable mode, each type of the binding was in the module `local`. Now one type serves
-both modes, with the stream as its parameter. `new` infers the stream, so most call sites change
-only their imports.
-
-| Before | Now |
-| --- | --- |
-| `local::client::Http1` | `client::Http1<rsasync::local::TcpStream>` |
-| `local::tls::Stream` | `tls::Stream<rsasync::local::TcpStream>` |
-| `local::Socket<C>` | `Socket<rsasync::local::TcpStream, C>` |
-| `local::server::Http`, `Exchange`, `Incoming`, `TowerReader` | The same names in `server`, with the parameter `rsasync::local::TcpStream` |
-| `local::server::Server` | `local::Server` |
-| `local::server::Topology`, `Report` | `server::Topology`, `server::Report` |
-| `local::Server::serve(&mut handle, address, connections_max, pools, make, handler)`, and `serve_http` and `serve_tower` with the same `connections_max` | The same calls with `local::Accept::new(connections_max)` in its place |

@@ -44,7 +44,6 @@ pub(crate) mod sealed {
     /// share: with no lock on a local worker, and with a lock on the movable pool.
     pub trait Stream: Sized {
         /// The UDP socket that runs in the same mode.
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         type Datagram: crate::Udp;
         /// A cell that the handles of one connection share.
         type Cell<X>;
@@ -88,7 +87,6 @@ pub(crate) mod sealed {
 /// The calls of the stream of `$mode`, which have the same names in both modes.
 macro_rules! calls {
     ($mode:ident, $spawn:ident) => {
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         type Datagram = $mode::UdpSocket;
 
         fn spawn_client<C>(driver: Driver<Socket<Self, C>>) -> Result<JoinHandle<Result<(), Error>>, Error>

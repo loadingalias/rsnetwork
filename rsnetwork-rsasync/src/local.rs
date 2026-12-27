@@ -18,16 +18,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
-use rsasync::runtime::{GroupError, Handle, WorkerId};
+use rsasync::runtime::{Handle, WorkerId};
 use rsasync::task::{JoinHandle, SpawnRefused, spawn_local};
-use rsnetwork::drive::Error;
+use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
 use rsnetwork::time::Deadline;
 
 use crate::Clock;
 use crate::hand::Hand;
+use crate::movable::spawn_refusal;
 use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topology};
+use crate::socket::refusal;
+
+pub(crate) const ENDED: Error = Error::new(Kind::Cancelled, "a worker stopped before the start of the server");
 
 /// How a local server accepts its connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,14 +60,15 @@ impl Accept {
 pub enum Placement {
     /// One listener on each worker, in one reuse-port group: the kernel gives each connection to
     /// a worker by a hash of its addresses, with no step between threads. The default on Linux.
-    /// macOS gives each connection of a reuse-port group to the last listener, so this placement
-    /// is only on Linux.
+    /// macOS gives each connection of a reuse-port group to the last listener, and Windows has no
+    /// such group, so this placement is only on Linux.
     #[cfg(target_os = "linux")]
     #[default]
     ListenerGroup,
     /// One listener on worker 0. Its accept task gives each connection to the worker with the
     /// fewest live connections, which adopts its descriptor: one step between threads for each
-    /// connection, and an even spread also of a few long connections. The default on macOS.
+    /// connection, and an even spread also of a few long connections. The default on macOS and
+    /// Windows.
     #[cfg_attr(not(target_os = "linux"), default)]
     Acceptor,
 }
@@ -78,7 +83,7 @@ pub enum Placement {
 /// gets a task on its worker.
 /// If no task slot is free, the connection task runs that handler before it takes another request.
 ///
-/// Use `serve` for TCP. Where QUIC is available, `serve_all` adds a UDP listener and its driver.
+/// Use `serve` for TCP. `serve_all` adds a UDP listener and its driver.
 /// The limit of `connections_max` applies to each transport on each worker.
 /// [`close`](Self::close) stops the accepts, drains each connection, and joins each task. A
 /// server that drops before its close cancels each task, and each connection resets.
@@ -88,7 +93,6 @@ pub struct Server {
     topology: Topology,
     tasks: Vec<JoinHandle<Counts>>,
     signal: Arc<Signal>,
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) http3: Option<server::all::Group>,
 }
 
@@ -103,9 +107,11 @@ impl Server {
     /// connection, and the connection drives the rest of its delivery after the exchange drops.
     /// Each worker has its own copy of `make` and of `handler`.
     ///
-    /// Refuses with the [`GroupError`] of the bind, or of a spawn on a worker: each listener that
-    /// bound closed before the error. Refuses with [`GroupError::Allocation`] when a worker cannot
-    /// allocate the places of `connections_max` connections. Then no worker accepted a connection.
+    /// Refuses with the error of the system when it refuses the bind, for example
+    /// [`AddrInUse`](io::ErrorKind::AddrInUse). Refuses with
+    /// [`OutOfMemory`](io::ErrorKind::OutOfMemory) when a worker cannot allocate the places of
+    /// `connections_max` connections, and with an [`Error`] in the [`io::Error`] when the runtime
+    /// refuses a task. Then no worker accepted a connection, and the address is free again.
     pub async fn serve<M, H, F>(
         handle: &mut Handle,
         address: SocketAddr,
@@ -113,7 +119,7 @@ impl Server {
         pools: Pools,
         make: M,
         handler: H,
-    ) -> Result<Self, GroupError>
+    ) -> io::Result<Self>
     where
         M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
         H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
@@ -139,7 +145,7 @@ impl Server {
         connections_max: NonZeroUsize,
         (pools, make): (Pools, M),
         handler: H,
-    ) -> Result<Self, GroupError>
+    ) -> io::Result<Self>
     where
         M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
         H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
@@ -160,7 +166,8 @@ impl Server {
                 )
             }
         };
-        let group = handle.tcp_group(address, TcpOptions::default(), serve).await?;
+        let group = handle.tcp_group(address, TcpOptions::default(), serve).await;
+        let group = group.map_err(crate::quic::group::group_error)?;
         let local_addr = group.local_addr();
         let tasks = group.into_tasks();
         // A call that drops before the start refuses it, so each task ends.
@@ -173,12 +180,11 @@ impl Server {
             for task in tasks {
                 let _ended = task.await;
             }
-            return Err(GroupError::Allocation);
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
         Ok(Self {
             local_addr,
             topology: Topology::ListenerGroup { workers },
-            #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
             http3: None,
             tasks,
             signal,
@@ -193,14 +199,14 @@ impl Server {
         connections_max: NonZeroUsize,
         (pools, make): (Pools, M),
         handler: H,
-    ) -> Result<Self, GroupError>
+    ) -> io::Result<Self>
     where
         M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
         H: Fn(Exchange<TcpStream>) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), Error>> + 'static,
     {
         let workers = handle.workers();
-        let hand = Arc::new(Hand::new(workers, connections_max).ok_or(GroupError::Allocation)?);
+        let hand = Arc::new(Hand::new(workers, connections_max).ok_or(io::ErrorKind::OutOfMemory)?);
         // The accept task of each worker, and then the acceptor.
         let signal = Arc::new(Signal::new(workers.saturating_add(1)));
         let start = Arc::new(Start::new(workers));
@@ -212,7 +218,7 @@ impl Server {
         let mut tasks = Vec::new();
         tasks
             .try_reserve_exact(workers as usize + 1)
-            .map_err(|_| GroupError::Allocation)?;
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         for index in 0..workers {
             let worker = WorkerId::new(index);
             let (hand, signal, start) = (Arc::clone(&hand), Arc::clone(&signal), Arc::clone(&start));
@@ -226,26 +232,25 @@ impl Server {
                     (signal, start, index as usize),
                 )
             });
-            tasks.push(task.map_err(|refused| GroupError::Spawn(worker, refused.reason()))?);
+            tasks.push(task.map_err(|refused| io::Error::other(spawn_refusal(refused.reason())))?);
         }
         // The acceptor binds only after each worker holds its places.
         if !start.wait().await {
-            return Err(GroupError::Allocation);
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
         let first = WorkerId::new(0);
         let (given, signal_given) = (Arc::clone(&hand), Arc::clone(&signal));
         // A factory or a task that drops before the bind tells the call that waits for it.
         let unbound = DropGuard::new(Arc::clone(&hand), move |hand: Arc<Hand>| {
-            hand.bound(Err(GroupError::Ended(first)));
+            hand.bound(Err(io::Error::other(ENDED)));
         });
         let task = handle.spawn_on(first, move || give(address, given, signal_given, unbound));
-        tasks.push(task.map_err(|refused| GroupError::Spawn(first, refused.reason()))?);
+        tasks.push(task.map_err(|refused| io::Error::other(spawn_refusal(refused.reason())))?);
         let local_addr = poll_fn(|cx| hand.poll_bound(cx)).await?;
         drop(DropGuard::dismiss(started));
         Ok(Self {
             local_addr,
             topology: Topology::Acceptor { workers },
-            #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
             http3: None,
             tasks,
             signal,
@@ -268,7 +273,7 @@ impl Server {
         make: M,
         adapter: rsnetwork::http::Adapter,
         handler: H,
-    ) -> Result<Self, GroupError>
+    ) -> io::Result<Self>
     where
         M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
         H: Fn(rsnetwork::http::Request<server::Incoming<TcpStream>>) -> F + Clone + Send + 'static,
@@ -295,7 +300,7 @@ impl Server {
         make: M,
         adapter: rsnetwork::http::Adapter,
         service: T,
-    ) -> Result<Self, GroupError>
+    ) -> io::Result<Self>
     where
         M: Fn() -> Result<Core, Error> + Clone + Send + 'static,
         T: rsnetwork::tower::Service<
@@ -326,7 +331,6 @@ impl Server {
     /// not end drops with its handler, so it resets, and its task ends too. So when the close
     /// returns, no task of the server holds its state. Gives what the server did.
     pub async fn close(mut self, deadline: Deadline) -> Report {
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         if let Some(group) = &self.http3 {
             group.stop(deadline);
         }
@@ -335,7 +339,6 @@ impl Server {
         while let Some(task) = self.tasks.pop() {
             counts.join(task).await;
         }
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         if let Some(group) = &mut self.http3 {
             group.join(&mut counts).await;
         }
@@ -566,14 +569,9 @@ async fn give(
     signal: Arc<Signal>,
     unbound: DropGuard<Arc<Hand>, impl FnOnce(Arc<Hand>)>,
 ) -> Counts {
-    let first = WorkerId::new(0);
     let bound = match TcpListener::bind(address, TcpOptions::default()) {
-        Ok(bind) => match bind.await {
-            Ok(Ok(listener)) => Ok(listener),
-            Ok(Err(error)) => Err(GroupError::Bind(first, error)),
-            Err(_) => Err(GroupError::Ended(first)),
-        },
-        Err(refused) => Err(GroupError::Refused(first, refused.reason())),
+        Ok(bind) => bind.await.unwrap_or_else(|_| Err(io::Error::other(ENDED))),
+        Err(refused) => Err(io::Error::other(refusal(refused.reason()))),
     };
     drop(DropGuard::dismiss(unbound));
     let mut listener = match bound {

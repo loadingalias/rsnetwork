@@ -256,7 +256,8 @@ as an `Outstanding`:
   resets the connection. Thus the peer cannot read the close as the end of the data, for example
   of a body that the close delimits. The `Outstanding` tells what did not go. On macOS, the kernel
   of the peer can drop a reset that follows bytes that it did not acknowledge yet. The peer then
-  reads no end until it writes, or until its own deadline expires.
+  reads no end until it writes, or until its own deadline expires. On Windows, a reset discards the
+  bytes that the peer did not read yet.
 
 ### Example
 

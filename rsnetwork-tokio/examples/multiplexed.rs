@@ -111,8 +111,7 @@ fn report(line: &str) {
     println!("{line}");
 }
 
-/// Runs each case: first on one HTTP/2 connection, and then, where QUIC has a binding, on one
-/// HTTP/3 connection. The body of `/idle` of each connection waits until the last case of that
+/// Runs each case: first on one HTTP/2 connection, and then on one HTTP/3 connection. The body of `/idle` of each connection waits until the last case of that
 /// connection.
 async fn run() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -124,26 +123,14 @@ async fn run() -> Result<()> {
         large: watch::Sender::new(0),
         saw,
     });
-    let (server, config, budget) = serve(listener, &signals)?;
+    let (mut server, config, budget) = serve(listener, &signals)?;
     report(&trust_failure(address).await?);
     let h2 = connect(address, CA).await?;
     cases(&h2, "h2", &signals, &mut seen).await?;
-    cfg_select! {
-        any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        ) => {
-            let mut server = server;
-            let quic = http3::serve(&mut server, &config, &budget, &signals)?;
-            let (endpoint, h3) = http3::run(quic, &signals, &mut seen).await?;
-            report(&shutdown(server, h2, Some(h3), &signals).await?);
-            endpoint.close(0).await?;
-        }
-        _ => {
-            drop((config, budget));
-            report(&shutdown(server, h2, None::<Http2>, &signals).await?);
-        }
-    }
+    let quic = http3::serve(&mut server, &config, &budget, &signals)?;
+    let (endpoint, h3) = http3::run(quic, &signals, &mut seen).await?;
+    report(&shutdown(server, h2, h3, &signals).await?);
+    endpoint.close(0).await?;
     Ok(())
 }
 
@@ -404,47 +391,36 @@ async fn timeout(client: &impl Client, version: &str, seen: &mut mpsc::Unbounded
 /// The close of the server waits for `/drain` of each connection, which is in flight, and each
 /// connection refuses a new request. Then the clients end their connections, and the close joins
 /// each task of the server.
-async fn shutdown<C: Client>(server: Server, h2: Http2, h3: Option<C>, signals: &Signals) -> Result<String> {
-    let mut drains = (h2.send(&get(b"/drain")?, deadline()).await?, None);
-    drains.0.response().await?;
-    if let Some(h3) = &h3 {
-        let mut drain = h3.send(&get(b"/drain")?, deadline()).await?;
-        drain.response().await?;
-        drains.1 = Some(drain);
-    }
+async fn shutdown(server: Server, h2: Http2, h3: impl Client, signals: &Signals) -> Result<String> {
+    let mut on_h2 = h2.send(&get(b"/drain")?, deadline()).await?;
+    let mut on_h3 = h3.send(&get(b"/drain")?, deadline()).await?;
+    on_h2.response().await?;
+    on_h3.response().await?;
     let mut closing = pin!(server.close(Clock.deadline(PATIENCE)));
     // The first poll of the close stops the accepts, and each connection starts to drain.
     let waiting = poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx).is_pending())).await;
     check(waiting, "the close waits for /drain")?;
     // The server did not process the request, so the client can send it on a new connection.
-    let mut refused = vec![refusal(&h2).await?];
-    if let Some(h3) = &h3 {
-        refused.push(refusal(h3).await?);
-    }
-    for refused in refused {
+    for refused in [refusal(&h2).await?, refusal(&h3).await?] {
         check(
             matches!(refused.kind(), Kind::Misuse | Kind::Overload),
             "a new request after the close is not processed",
         )?;
     }
     signals.drain.send_replace(true);
-    drained(&mut drains.0).await?;
-    if let Some(drain) = &mut drains.1 {
-        drained(drain).await?;
-    }
-    drop(drains);
+    drained(&mut on_h2).await?;
+    drained(&mut on_h3).await?;
+    drop((on_h2, on_h3));
     // The HTTP/2 connection of the trust failure ended with its error. The HTTP/3 one ended in
     // its handshake, before the server accepted it.
     let expected = Report {
-        accepted: 2 + u64::from(h3.is_some()),
+        accepted: 3,
         refused: 0,
         failed: 1,
         aborted: 0,
     };
     h2.close().await?;
-    if let Some(h3) = h3 {
-        h3.close().await?;
-    }
+    h3.close().await?;
     let closed = closing.await;
     check(closed == expected, "the report of the server")?;
     Ok(format!(
@@ -730,11 +706,7 @@ fn check(holds: bool, what: &str) -> Result<()> {
     }
 }
 
-/// HTTP/3 on a QUIC endpoint of loopback, on the targets where QUIC has a binding.
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
+/// HTTP/3 on a QUIC endpoint of loopback.
 mod http3 {
     use std::net::UdpSocket;
 

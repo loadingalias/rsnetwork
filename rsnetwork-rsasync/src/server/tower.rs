@@ -14,10 +14,7 @@ use crate::tcp::Tcp;
 
 /// The request reader of a mounted Tower service. Its exchange owns the connection.
 pub struct TowerReader<S: Tcp> {
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     body: super::AnyIncoming<S>,
-    #[cfg(not(any(target_os = "linux", target_arch = "aarch64")))]
-    body: Incoming<S>,
     /// The timer of the read that waits.
     timer: Armed,
 }
@@ -25,13 +22,10 @@ pub struct TowerReader<S: Tcp> {
 impl<S: Tcp> TowerReader<S> {
     /// The reader of `body`.
     pub(crate) const fn new(body: Incoming<S>) -> Self {
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
-        let body = super::AnyIncoming::Stream(body);
-        Self { body, timer: None }
+        Self::from_body(super::AnyIncoming::Stream(body))
     }
 
     /// Use this reader with `exchange.mount_tower` in a `serve_all` handler.
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     pub const fn from_body(body: super::AnyIncoming<S>) -> Self {
         Self { body, timer: None }
     }

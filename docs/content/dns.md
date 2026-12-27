@@ -117,8 +117,8 @@ async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
   rsasync, a lookup is `Send`, so it can run in each task. On a local worker of rsasync, the
   resolver stays on its worker.
 - **Pools.** The query sockets receive into the slots of `pools`, and a TCP connection takes its
-  regions there too. Give slots of 64 KiB: on Linux, a socket of Tokio can coalesce answers into
-  one receive of up to 64 KiB. A lookup that waits for an answer keeps one slot for each socket.
+  regions there too. Give slots of 64 KiB: a socket can coalesce answers into one receive of up to
+  64 KiB. A lookup that waits for an answer keeps one slot for each socket.
 - **Cancel.** Drop the future of a lookup to cancel it: its sockets and its TCP connections close
   in the drop, and its slot is free for the next lookup.
 - **Errors.** A lookup gives the errors of [the table below](#errors). It refuses with

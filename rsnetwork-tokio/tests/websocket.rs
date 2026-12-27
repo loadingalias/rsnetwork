@@ -2,10 +2,6 @@
 //! the sockets of each version, and the cases of `tests/binding/websocket.rs` hold on each one.
 #![cfg(test)]
 #![cfg(feature = "websocket")]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #![feature(future_join)]
 
 #[path = "../../tests/binding/websocket.rs"]

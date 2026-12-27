@@ -1,9 +1,10 @@
 # Move QUIC datagrams through a UDP socket
 
 A QUIC `Connection` of the core gives and takes datagrams, and owns no socket. The datagram path
-moves them through a UDP socket that you own. On Linux it sends with segmentation offload and
-receives with coalescing (GSO and GRO). It carries the ECN mark and the local address of each
-datagram, reports a truncated receive, and sets the don't-fragment option for path MTU discovery.
+moves them through a UDP socket that you own. On Linux and Windows it sends with segmentation
+offload and receives with coalescing (GSO and GRO, USO and URO). It carries the ECN mark and the
+local address of each datagram, reports a truncated receive, and sets the don't-fragment option for
+path MTU discovery.
 
 rsnetwork is in development. To run streams and datagrams of a protocol over
 QUIC on Tokio or rsasync, with no loop of your own, see [run a protocol over QUIC](quic.md).
@@ -22,7 +23,7 @@ its datagrams.
 The caller-driven and the Tokio socket run the same datagram code, the driver-free datagram I/O of
 the runtime family (`rssocket::udp`), and neither starts a task or a thread. The rsasync socket
 sends and receives through the driver of its worker, which reads and writes the same packet
-metadata: see [on rsasync](#on-rsasync). On Linux, each socket uses GSO and GRO: see
+metadata: see [on rsasync](#on-rsasync) and
 [what each platform gives](platforms.md#what-each-platform-gives).
 
 ## Open the socket
@@ -32,15 +33,16 @@ metadata: see [on rsasync](#on-rsasync). On Linux, each socket uses GSO and GRO:
    example with `socket2::Socket::set_send_buffer_size`. macOS refuses a datagram above the send
    buffer, which holds 9,216 bytes by default (`net.inet.udp.maxdgram`). Paths on the internet
    carry about 1,500 bytes, so most applications skip this step.
-3. Make the datagram socket with `Udp::new(socket)`. On Tokio, call it inside a runtime with I/O
-   on. It sets the socket nonblocking, asks for the ECN mark and the local address of each
-   received datagram, sets don't-fragment, and on Linux turns on GRO. It refuses with the
-   `io::Error` of the first option that the socket refuses.
+3. On Tokio, make the datagram socket with `Udp::new(socket)`, inside a runtime with I/O on. In
+   your own loop, `Udp::new(&socket)` makes the state of your socket, and each later call takes the
+   socket too. Both set the socket nonblocking, ask for the ECN mark and the local address of each
+   received datagram, set don't-fragment, and turn on GRO or URO. They refuse with the `io::Error` of
+   the first option that the socket refuses, and with `Unsupported` on a target with no datagram path.
 
 ## Send
 
 `udp.transmit(&mut connection, &mut buffer, now)` asks the connection for its next batch: up to
-the segment limit of the socket, 64 datagrams on Linux and 1 on macOS, in at most
+the segment limit of the socket, 64 datagrams on Linux and Windows and 1 on macOS, in at most
 `BATCH_BYTES_MAX` (65,507) bytes of `buffer`. It gives `None` when the connection has nothing to
 send. Send each batch until `batch.remaining()` is empty, and then ask for the next one.
 
@@ -79,7 +81,7 @@ batch drops never goes. On Tokio, dropping the future of `send` keeps the batch.
 ## Receive
 
 `udp.recv(&mut region)` reads one receive into the capacity of `region`, a `WriteLoan`: one
-datagram, or on Linux the datagrams of one coalesced receive. The capacity needs no initialized
+datagram, or the datagrams of one coalesced receive. The capacity needs no initialized
 byte, so nothing writes zeros first. The loan records the bytes of a complete receive only. 64 KiB
 holds the largest receive.
 
@@ -123,15 +125,29 @@ receive show that the offload ran:
 
 | Field | Count |
 | --- | --- |
-| `offloaded_datagrams` | Datagrams sent in segmented sends (Linux GSO) |
+| `offloaded_datagrams` | Datagrams sent in segmented sends (GSO, USO) |
 | `emulated_datagrams` | Datagrams sent one at a time where a segmented send was not possible: a batch of several on macOS, and each send after the host refused segmentation |
 | `plain_datagrams` | Datagrams sent alone |
-| `coalesced_receives`, `coalesced_datagrams` | Receives with more than one datagram (Linux GRO), and their datagrams |
+| `coalesced_receives`, `coalesced_datagrams` | Receives with more than one datagram (GRO, URO), and their datagrams |
 | `plain_receives` | Receives of one datagram |
+| `unsized_receives` | The plain receives on Windows above 1,472 bytes: see [faulty network drivers](#faulty-network-drivers) |
 | `truncated_receives` | Receives that did not fit |
 | `oversized_datagrams` | Datagrams that the host refused as too large |
 
 On macOS, each datagram goes alone and arrives alone: macOS has no segmentation offload.
+
+## Faulty network drivers
+
+Some network drivers break an offload. rsnetwork finds two such faults while it runs:
+
+- **A driver loses each datagram of a segmented send after the first one.** The acknowledgements of
+  the peer show it, for each path of a connection. `connection.recovery().segmentation` is `Unknown`
+  until the peer confirms such a datagram, and then `Capable`. After the loss of two batches it is
+  `Failed`, and each datagram goes alone. Each probe and the handshake of a client go alone too, so
+  the fault delays no connect.
+- **A driver merges received datagrams and does not tell their size**, on Windows. The socket turns
+  its coalesced receive off at the first receive above 1,472 bytes with no segment size. QUIC sends
+  the lost data again. A jumbo datagram has the same effect.
 
 ## On rsasync
 
@@ -140,20 +156,21 @@ On macOS, each datagram goes alone and arrives alone: macOS has no segmentation 
 [run QUIC on rsasync](quic.md#run-quic-on-rsasync). It has no send and receive calls of its own.
 
 - `Socket::bind(address, options).await` binds it, with the packet metadata, don't-fragment, and on
-  Linux GRO added to your `rsasync::driver::UdpOptions`. To send datagrams above 9,216 bytes on
-  macOS, set `send_buffer` in the options.
+  Linux GRO added to your `rsasync::driver::UdpOptions`. URO stays off on Windows, because no call
+  can turn it off after the bind. To send datagrams above 9,216 bytes on macOS, set `send_buffer`
+  in the options.
 - Each receive goes into a region of the pools of the endpoint, which the kernel writes and the
   transport opens in place, with no copy. The receive keeps its region while it waits.
-- Each batch goes in one operation from the output region of the endpoint: one segmented datagram
-  on Linux, and on macOS one datagram for each segment. The send holds the region until the kernel
-  ends with it. This costs one small allocation, the count of the holders of the region, for each
-  batch of up to 64 KiB, and no copy.
+- Each batch goes in one operation from the output region of the endpoint: one segmented send on
+  Linux and Windows, and on macOS one datagram for each segment. The send holds the region until
+  the kernel ends with it. This costs one small allocation, the count of the holders of the region,
+  for each batch of up to 64 KiB, and no copy.
 
 ## On your own event loop
 
-`host::udp::Udp` has the same calls with no `.await`. `send` and `recv` give `WouldBlock` when the
-socket cannot write or has no datagram. Register the socket with your poller through `AsFd`, wait,
-and call again. For a send, call again with the same batch. See
+`host::udp::Udp` has the same calls with no `.await`: `udp.send(&socket, &mut batch)` and
+`udp.recv(&socket, &mut region)`. They give `WouldBlock` when the socket cannot write or has no
+datagram. Wait in your poller, and call again. For a send, call again with the same batch. See
 [drive a connection from your own event loop](caller-driven.md).
 
 ## Check the path
@@ -162,9 +179,9 @@ and call again. For a send, call again with the same batch. See
 and `quic_udp_movable.rs` check the datagram path of each host:
 a wildcard server that replies from each destination, the zone of a link-local destination on
 macOS, a truncated receive, a segmented batch with its marks and boundaries, a refused large
-datagram on macOS, and a bulk transfer that uses GSO and GRO on Linux. They also run each QUIC
-path test and conformance cell through the sockets: see
-[the QUIC conformance suite](quic-conformance.md#use-the-suite-in-a-binding).
+datagram on macOS, a receive with no segment size on Windows, and a bulk transfer that uses the
+offloads of the system. They also run each QUIC path test and conformance cell through the sockets:
+see [the QUIC conformance suite](quic-conformance.md#use-the-suite-in-a-binding).
 
 ```sh
 cargo xtask test -E 'binary(quic_udp) | binary(quic_udp_local) | binary(quic_udp_movable)'

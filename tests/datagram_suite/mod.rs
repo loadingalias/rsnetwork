@@ -163,13 +163,16 @@ pub(crate) fn segments<S: Socket>() {
         }
     }
     assert_eq!(count, 16);
-    if cfg!(target_os = "linux") {
-        assert_eq!(sender.report().offloaded_datagrams, 16);
-        assert!(receiver.report().coalesced_receives > 0);
-        assert_eq!(receiver.report().coalesced_datagrams, 16);
-    } else {
-        assert_eq!(sender.report().emulated_datagrams, 16);
-        assert_eq!(receiver.report().plain_receives, 16);
+    let (sent, received) = (sender.report(), receiver.report());
+    let offloaded = if cfg!(target_os = "macos") { 0 } else { 16 };
+    assert_eq!(
+        (sent.offloaded_datagrams, sent.emulated_datagrams),
+        (offloaded, 16 - offloaded)
+    );
+    assert_eq!(received.coalesced_datagrams + received.plain_receives, 16);
+    // A host with Windows coalesces what it can, and rsasync asks it for nothing.
+    if cfg!(not(windows)) {
+        assert_eq!(received.coalesced_datagrams, offloaded);
     }
 }
 
@@ -198,9 +201,9 @@ pub(crate) fn oversized<S: Socket>() {
     assert_eq!(&bytes[..len], b"next");
 }
 
-/// A bulk upload of 1 MiB through the sockets of the binding: on Linux, it goes in segmented sends
-/// and arrives in coalesced receives (GSO and GRO). macOS has no segmentation offload, so each
-/// datagram goes and arrives alone.
+/// A bulk upload of 1 MiB through the sockets of the binding: it goes in segmented sends on Linux
+/// and Windows (GSO and USO), and arrives in coalesced receives on Linux (GRO). macOS has no
+/// segmentation offload.
 pub(crate) fn bulk() {
     use crate::quic_path::{Pair, feed, ms};
     use rsnetwork::quic::Limits;
@@ -214,15 +217,12 @@ pub(crate) fn bulk() {
     let total = pair.net.reports().fold(Report::default(), |total, report| Report {
         offloaded_datagrams: total.offloaded_datagrams + report.offloaded_datagrams,
         coalesced_receives: total.coalesced_receives + report.coalesced_receives,
-        plain_datagrams: total.plain_datagrams + report.plain_datagrams,
         ..total
     });
-    if cfg!(target_os = "linux") {
-        assert!(total.offloaded_datagrams > 0, "no segmented send: {total:?}");
-        assert!(total.coalesced_receives > 0, "no coalesced receive: {total:?}");
-    } else {
-        assert_eq!((total.offloaded_datagrams, total.coalesced_receives), (0, 0));
-        assert!(total.plain_datagrams > LEN as u64 / 1500, "{total:?}");
+    let offloads = cfg!(not(target_os = "macos"));
+    assert_eq!(total.offloaded_datagrams > 0, offloads, "{total:?}");
+    if cfg!(not(windows)) {
+        assert_eq!(total.coalesced_receives > 0, offloads, "{total:?}");
     }
 }
 

@@ -15,6 +15,9 @@ use crate::drive::{Ecn, Endpoint, Error, Outstanding, Received};
 
 /// The most output regions of one write.
 const GATHER_MAX: usize = 16;
+/// The most bytes of one write. Windows accepts a whole write when its send buffer has room for one
+/// byte, so a larger write would leave more bytes in the kernel for a slow peer, which no budget counts.
+const WRITE_BYTES_MAX: usize = 1 << 20;
 
 /// The calls of a nonblocking TCP socket that [`Tcp`] makes. A std [`TcpStream`] has them. A
 /// binding implements them for the socket of its runtime, for example a runtime that must see
@@ -469,7 +472,8 @@ impl<S: Socket> Tcp<S> {
             };
             let (mut parts, mut len) = ([IoSlice::new(&[]); GATHER_MAX], 0);
             for (part, output) in parts.iter_mut().zip(outputs) {
-                *part = IoSlice::new(output.region.bytes());
+                let bytes = output.region.bytes();
+                *part = IoSlice::new(&bytes[..bytes.len().min(WRITE_BYTES_MAX - len)]);
                 len += part.len();
             }
             let (accepted, failed) = match self.socket.write(&parts[..outputs.len()]) {

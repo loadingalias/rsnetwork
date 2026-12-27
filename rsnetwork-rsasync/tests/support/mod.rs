@@ -33,7 +33,6 @@ use rsnetwork::tls::{
 };
 use rsnetwork_rsasync::client::{Http1, Http2};
 use rsnetwork_rsasync::server::Http;
-#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
 use rsnetwork_rsasync::server::{AnyExchange, Http3Listener};
 use rsnetwork_rsasync::{Clock, Tcp};
 
@@ -41,7 +40,6 @@ use rsnetwork_rsasync::{Clock, Tcp};
 mod common;
 pub(crate) use common::*;
 
-#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod datagrams;
 
 /// The Tower service returns the native request body, with its trailers.
@@ -457,7 +455,6 @@ pub(crate) mod local {
         runtime.block_on(serve).unwrap().unwrap()
     }
 
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn serve_all<M, H, F>(http3: Http3Listener<M>, handler: H) -> (Runtime, Server)
     where
         M: Fn(u64) -> Result<rsnetwork::quic::Endpoint, rsnetwork::drive::Error> + Clone + Send + 'static,
@@ -552,7 +549,6 @@ pub(crate) mod movable {
 
     /// A listener on a loopback port that is free for UDP too. The kernel gives a port that is free
     /// for TCP only: another test can hold the UDP port of the same number.
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     async fn shared_listener() -> Listener {
         for _ in 0..16 {
             let (listener, address) = listener().await;
@@ -563,7 +559,6 @@ pub(crate) mod movable {
         panic!("no TCP port of 16 had a free UDP port of the same number");
     }
 
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn serve_all<M, H, F>(http3: Http3Listener<M>, handler: H) -> (Runtime, Server)
     where
         M: Fn(u64) -> Result<rsnetwork::quic::Endpoint, rsnetwork::drive::Error>,

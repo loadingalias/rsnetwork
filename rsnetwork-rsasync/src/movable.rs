@@ -42,7 +42,6 @@ pub struct Server {
     local_addr: SocketAddr,
     task: Option<JoinHandle<Counts>>,
     signal: Arc<Signal>,
-    #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) http3: Option<server::all::Group>,
 }
 
@@ -87,7 +86,6 @@ impl Server {
         Ok(Self {
             local_addr,
             task: Some(task),
-            #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
             http3: None,
             signal,
         })
@@ -166,7 +164,6 @@ impl Server {
     /// returns, no task of the server holds its state. A close that drops before it returns
     /// cancels each task, as a drop of the server does. Gives what the server did.
     pub async fn close(mut self, deadline: Deadline) -> Report {
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         if let Some(group) = &self.http3 {
             group.stop(deadline);
         }
@@ -175,7 +172,6 @@ impl Server {
         if let Some(task) = self.task.take() {
             counts.join(task).await;
         }
-        #[cfg(any(target_os = "linux", target_arch = "aarch64"))]
         if let Some(group) = &mut self.http3 {
             group.join(&mut counts).await;
         }

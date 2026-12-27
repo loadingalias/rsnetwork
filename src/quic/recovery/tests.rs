@@ -69,6 +69,7 @@ fn packet(number: u64, time: Instant, mark: Ecn) -> Sent {
         bytes: 1200,
         eliciting: true,
         records: Records::default(),
+        batched: false,
     }
 }
 
@@ -261,6 +262,7 @@ fn one_old_packet_and_a_million_number_span_fit_the_live_entry_budget() {
         bytes: 1200,
         eliciting: true,
         records: Records::default(),
+        batched: false,
     };
     history.insert(&mut path, packet(0));
     for number in (1..1_000_000).step_by(2) {

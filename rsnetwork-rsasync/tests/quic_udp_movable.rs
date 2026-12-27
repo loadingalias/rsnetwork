@@ -1,9 +1,5 @@
 //! The QUIC datagram contract and the path cells on the UDP sockets of the movable mode (N319).
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 // The support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 

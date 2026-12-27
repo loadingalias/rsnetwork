@@ -305,7 +305,8 @@ so the peer cannot read the cut as the end of the data. Its output that did not 
 connection with exchanges resets when its last handle drops before its close. An exchange that
 drops ends only its own stream: see [the calls](#the-calls). On macOS, the kernel of the peer can
 drop a reset that follows bytes that it did not acknowledge yet. The peer then reads no end until
-it writes, or until its own deadline expires.
+it writes, or until its own deadline expires. On Windows, a reset discards the bytes that the peer
+did not read yet.
 
 ## Blocking jobs and host lookups
 

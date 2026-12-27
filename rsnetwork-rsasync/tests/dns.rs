@@ -2,13 +2,7 @@
 //! `tests/dns_api` against a DNS server on loopback, in the local and the movable mode. A movable
 //! case runs in a movable task, so its lookups can move between the workers.
 #![cfg(test)]
-#![cfg(all(
-    feature = "dns",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#![cfg(feature = "dns")]
 // The support resets a connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 #![feature(future_join)]

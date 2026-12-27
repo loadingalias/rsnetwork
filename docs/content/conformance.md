@@ -19,12 +19,12 @@ The suite runs the server and client engines on the caller-driven host, in memor
 socket and no runtime. With the `tcp` feature, which `cargo xtask test` turns on, it also runs each
 vector over a loopback TCP socket through `host::Tcp`. `cargo xtask test` also runs the suite of
 the [Tokio binding](tokio.md), `-p rsnetwork-tokio -E 'binary(h1_conformance)'`: each vector over a
-loopback socket on a current-thread and on a multi-thread runtime. On Linux and macOS, it also runs
-the suite of the [rsasync binding](rsasync.md), `-p rsnetwork-rsasync -E 'binary(h1_conformance)'`:
-each vector over a loopback stream with receive buffers of 64 KiB and of one byte, on a local
-stream, on a stream as the acceptor of a local server gives it, and on a movable stream in a
-movable task. A failure names the vector, its RFC sections, and the schedule or the seed. It shows the result of the run, and for a schedule also
-the result of the whole input.
+loopback socket on a current-thread and on a multi-thread runtime. It also runs the suite of the
+[rsasync binding](rsasync.md), `-p rsnetwork-rsasync -E 'binary(h1_conformance)'`: each vector over a
+loopback stream with receive buffers of 64 KiB and of one byte, on a local stream, on a stream as
+the acceptor of a local server gives it, and on a movable stream in a movable task. A failure names
+the vector, its RFC sections, and the schedule or the seed. It shows the result of the run, and for a
+schedule also the result of the whole input.
 
 The [fuzz targets](../../fuzz/README.md) drive the same engines with coverage-guided input, and
 they check the same rule: each cut of the input gives the result of the whole input.

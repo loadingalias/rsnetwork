@@ -11,14 +11,7 @@ use rstypes::buffer::Lease;
 use rstypes::capacity::Budget;
 
 use super::client::{Carry, ENDED, Exchange, Http1, Http2, Spawn};
-#[cfg(all(
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "tls", feature = "udp"))]
 use super::quic::{self, http3};
 use super::{Handle, Share, server};
 use crate::client::{self, ResponseDeadline};
@@ -360,14 +353,7 @@ impl<B: Spawn> Http2<B> {
 }
 
 /// The exchanges of HTTP/3, and the one of a server for each version.
-#[cfg(all(
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "tls", feature = "udp"))]
 mod multiplexed {
     use super::*;
 

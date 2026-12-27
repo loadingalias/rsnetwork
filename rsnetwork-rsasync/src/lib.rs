@@ -1,6 +1,7 @@
 //! The rsasync binding of rsnetwork: the protocol engines of the core on the workers of an
 //! rsasync runtime, in its two modes.
 //!
+//! - `client::Client` sends each request over HTTP/1.1, HTTP/2, or HTTP/3, from one pool.
 //! - `client::Http1`, `client::Http2`, `server::Http`, and `tls::Stream` are the connections of
 //!   the core on a TCP stream of rsasync. Each HTTP/2 client starts one driver task in the
 //!   mode of the stream and joins it at close. The driver moves the bytes of all exchanges.
@@ -11,20 +12,20 @@
 //!   one listener on each worker, in one reuse-port group, or from one acceptor that gives each
 //!   connection to the worker with the fewest live connections (`local::Placement`).
 //!   `movable::Server` serves each connection in a movable task. Both servers join their tasks on close.
-//! - On Linux and macOS aarch64, `quic::Endpoint` drives raw QUIC or HTTP/3 on UDP.
-//!   Use `connect_http3` for a client. Use `Server::serve_all` in either mode to serve
-//!   HTTP/1.1, HTTP/2 and HTTP/3 with one handler on the same port.
+//! - `quic::Endpoint` drives raw QUIC or HTTP/3 on UDP. Use `connect_http3` for a client. Use
+//!   `Server::serve_all` in either mode to serve HTTP/1.1, HTTP/2 and HTTP/3 with one handler on
+//!   the same port.
 //! - `Clock` is the clock of each connection: the native clock of the timers of each worker.
 //! - `Blocking` runs blocking jobs, for example host lookups, on the blocking service of the
 //!   runtime.
 //!
-//! The binding serves where the workers of rsasync run: on Linux and macOS, on x86_64 and aarch64.
-//! It has its items only on these targets. The binding starts no runtime and no thread: call it in
-//! a task of a worker, or in the root of `Runtime::block_on`.
+//! The binding serves where the workers of rsasync run: on Linux, macOS, and Windows, on x86_64 and
+//! aarch64. It has its items only on these targets. The binding starts no runtime and no thread:
+//! call it in a task of a worker, or in the root of `Runtime::block_on`.
 
 // The crate has its items only where the workers of rsasync run.
 #![cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 // A mount on the movable pool states that the response body of a handler reads in a `Send`
@@ -34,29 +35,22 @@
 
 mod blocking;
 pub mod client;
-#[cfg(all(
-    feature = "dns",
-    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
-))]
+#[cfg(feature = "dns")]
 pub mod dns;
 mod hand;
 pub mod local;
 pub mod movable;
-// QUIC on the targets of the datagram path of the core.
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub mod quic;
 pub mod server;
 mod socket;
 mod tcp;
 pub mod tls;
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 mod udp;
 
 pub use blocking::Blocking;
 pub use clock::Clock;
 pub use socket::Socket;
 pub use tcp::Tcp;
-#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 pub use udp::Udp;
 
 mod clock {

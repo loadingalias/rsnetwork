@@ -1,25 +1,28 @@
-//! Bind a QUIC socket on each worker. Start the drivers only after all workers have their resources.
+//! Bind a QUIC socket on each worker, or on worker 0 where the system does not spread the datagrams
+//! of a port. Start the drivers only after all workers have their resources.
 
 use core::cell::RefCell;
 use core::mem::DropGuard;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use std::io;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use rsasync::driver::UdpOptions;
 use rsasync::local::UdpSocket;
-use rsasync::runtime::{GroupError, Handle, WorkerId};
+#[cfg(target_os = "linux")]
+use rsasync::runtime::GroupError;
+use rsasync::runtime::{Handle, WorkerId};
 use rsasync::task::{JoinHandle, spawn_local};
 use rsnetwork::bind::quic as bind;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::quic;
 
-use super::{Endpoint, Settings, Socket, Task, quic_options};
+use super::{Endpoint, Settings, Socket, Task};
 use crate::local::Start;
 use crate::movable::spawn_refusal;
-use crate::socket::refusal;
 
 /// The places of the forward queue of each worker. A queued region holds a slot of the pools of
 /// the worker that received it, so the bound keeps a slow worker from holding each slot of
@@ -45,17 +48,22 @@ where
     F: Future + 'static,
     F::Output: Default + Send + 'static,
 {
-    let count = handle.workers();
+    let count = if cfg!(target_os = "linux") {
+        handle.workers()
+    } else {
+        handle.workers().min(1)
+    };
     let workers = NonZeroUsize::new(count as usize).ok_or(NO_WORKER)?;
     let workers = bind::Workers::new(workers, FORWARD_PLACES, pools.budget())?;
     let start = Arc::new(Start::new(count));
     let failed = Arc::new(Mutex::new(None));
+    let bound = Arc::new(OnceLock::new());
     let serve = {
-        let (workers, start, failed) = (workers.clone(), start.clone(), failed.clone());
-        move |worker: WorkerId, socket: UdpSocket| {
+        let (workers, start, failed, bound) = (workers.clone(), start.clone(), failed.clone(), bound.clone());
+        move |worker: WorkerId, socket: Result<Socket<UdpSocket>, Error>| {
             let (start, failed) = (start.clone(), failed.clone());
-            let made = make(u64::from(worker.index())).and_then(|listener| {
-                let socket = Socket::adopt(socket);
+            let made = socket.and_then(|socket| {
+                let listener = make(u64::from(worker.index()))?;
                 let (inner, driver) = match settings {
                     Some(http) => bind::Endpoint::http3_server_in(socket, listener, &workers, http, pools.clone())?,
                     None => bind::Endpoint::server_in(socket, listener, &workers, pools.clone())?,
@@ -64,6 +72,7 @@ where
                     inner,
                     task: Rc::new(RefCell::new(Task(None))),
                 };
+                bound.get_or_init(|| endpoint.local_addr());
                 let run = prepare(worker.index() as usize, endpoint.clone())?;
                 let gate = start.clone();
                 let task = spawn_local(async move { if gate.wait().await { driver.run().await } else { Ok(()) } })
@@ -91,12 +100,22 @@ where
             }
         }
     };
-    let group = handle
-        .udp_group(address, quic_options(options), serve)
-        .await
-        .map_err(group_error)?;
-    let address = group.local_addr();
-    let tasks = group.into_tasks();
+    #[cfg(target_os = "linux")]
+    let tasks = {
+        let serve = move |worker, socket| serve(worker, Ok(Socket::adopt(socket)));
+        let group = handle.udp_group(address, super::quic_options(options), serve).await;
+        group.map_err(|error| start_error(group_error(error)))?.into_tasks()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let tasks = {
+        let first = WorkerId::new(0);
+        let serve = move || async move { serve(first, Socket::bind(address, options).await).await };
+        vec![
+            handle
+                .spawn_on(first, serve)
+                .map_err(|refused| spawn_refusal(refused.reason()))?,
+        ]
+    };
     let starting = DropGuard::new(start, |start| start.report(false));
     if !starting.wait().await {
         for task in tasks {
@@ -105,16 +124,28 @@ where
         return Err(failed.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(NO_ROOM));
     }
     drop(DropGuard::dismiss(starting));
-    Ok((address, workers, tasks))
+    Ok((bound.get().copied().unwrap_or(address), workers, tasks))
 }
 
-/// The error of a group that did not start.
-pub(crate) fn group_error(error: GroupError) -> Error {
+/// The error of the system or of the library in the error of a group that did not start.
+#[cfg(target_os = "linux")]
+pub(crate) fn group_error(error: GroupError) -> io::Error {
     match error {
-        GroupError::Spawn(_, reason) => spawn_refusal(reason),
-        GroupError::Refused(_, reason) => refusal(reason),
-        GroupError::Bind(..) => Error::new(Kind::Unsupported, "a worker could not bind the address of the server"),
-        GroupError::Ended(_) => Error::new(Kind::Cancelled, "a worker stopped before the start of the server"),
-        _ => NO_ROOM,
+        GroupError::Bind(_, error) => error,
+        GroupError::Spawn(_, reason) => io::Error::other(spawn_refusal(reason)),
+        GroupError::Refused(_, reason) => io::Error::other(crate::socket::refusal(reason)),
+        GroupError::Ended(_) => io::Error::other(crate::local::ENDED),
+        _ => io::ErrorKind::OutOfMemory.into(),
     }
+}
+
+/// The error of the library for `error`, with which a server on local workers did not start.
+pub(crate) fn start_error(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return NO_ROOM;
+    }
+    error.downcast().unwrap_or(Error::new(
+        Kind::Unsupported,
+        "a worker could not bind the address of the server",
+    ))
 }

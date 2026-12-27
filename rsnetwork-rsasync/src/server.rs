@@ -23,11 +23,9 @@ use crate::hand::Hand;
 use crate::tcp::Tcp;
 use crate::{Socket, socket};
 
-#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod all;
-#[cfg(all(feature = "http", any(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(feature = "http")]
 pub use all::AnyIncoming;
-#[cfg(any(target_os = "linux", target_arch = "aarch64"))]
 pub use all::{AnyExchange, Http3Listener};
 
 #[cfg(feature = "tower")]

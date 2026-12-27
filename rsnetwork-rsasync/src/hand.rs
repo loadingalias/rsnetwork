@@ -12,15 +12,17 @@ use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
+use std::io;
+#[cfg(not(windows))]
 use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket as OwnedFd;
 use std::sync::{Mutex, PoisonError};
-
-use rsasync::runtime::GroupError;
 
 use crate::server::wake_at;
 
 /// The result of the bind of the listener of the acceptor.
-type Bound = Result<SocketAddr, GroupError>;
+type Bound = io::Result<SocketAddr>;
 
 /// The hand-off between the acceptor and the workers of one local server.
 pub(crate) struct Hand {

@@ -8,10 +8,6 @@
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
-#![cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 // A peer resets its connection with `SO_LINGER` 0.
 #![feature(tcp_linger)]
 
@@ -44,6 +40,7 @@ use rsnetwork::body::Part;
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::Request;
+use rsnetwork::drive::Kind;
 use rsnetwork::host::Pools;
 use rsnetwork::tls::{self, StreamLimits};
 use rsnetwork::value::{Authority, Method, Target};
@@ -352,32 +349,29 @@ each_mode! {
                 }
             })
             .await;
-            // The write after it waits too, and the reset of the peer ends it with an error.
-            let mut failed = None;
-            while failed.is_none() {
+            // A later write waits too, and the reset of the peer ends it with an error. The kernel can
+            // take more bytes before the reset arrives, so the writes go on until one fails.
+            let mut reset = Some(reset);
+            let error = loop {
                 let data = Lease::from(region(index, SIZE));
                 let mut write = pin!(client.write(&data));
                 index += 1;
-                if let Some(written) = once(write.as_mut()).await {
-                    written.unwrap();
-                    continue;
+                let written = match once(write.as_mut()).await {
+                    Some(written) => written,
+                    None => {
+                        if let Some(reset) = reset.take() {
+                            reset.send(()).unwrap();
+                        }
+                        within(write).await
+                    }
+                };
+                if let Err(error) = written {
+                    break error;
                 }
-                // The write waits for the kernel only when the kernel takes no more bytes: after a
-                // pause, it still waits.
-                rsasync::task::timer(Clock.deadline(Duration::from_millis(50)))
-                    .unwrap()
-                    .await
-                    .unwrap();
-                if let Some(written) = once(write.as_mut()).await {
-                    written.unwrap();
-                    continue;
-                }
-                reset.send(()).unwrap();
-                failed = Some(within(write).await);
-            }
+            };
             assert!(
-                failed.unwrap().is_err(),
-                "a write after the reset of the peer succeeded"
+                reset.is_none() && matches!(error.kind(), Kind::Partial | Kind::Uncertain),
+                "{error:?} is not the error of the reset"
             );
         });
         let (regions, body) = peer.join().unwrap();

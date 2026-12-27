@@ -64,6 +64,7 @@ impl Connection {
             now,
             mark,
             admitted: false,
+            batched: false,
         };
         if self.ending.is_none() {
             self.fit();
@@ -116,11 +117,12 @@ impl Connection {
         }
         let segment = self.room();
         let mut at = 0;
-        for _ in 0..segments {
+        for _ in 0..if self.alone() { 1 } else { segments } {
             let Some(rest) = out.get_mut(at..at + segment) else {
                 break;
             };
-            let Some(len) = self.next(rest, send)? else {
+            let batched = at > 0;
+            let Some(len) = self.next(rest, SendAt { batched, ..send })? else {
                 break;
             };
             at += len;
@@ -147,7 +149,7 @@ impl Connection {
             self.amplification_blocked();
             return Ok(None);
         }
-        let Some(len) = self.datagram(&mut out[..room], send.now, send.mark)? else {
+        let Some(len) = self.datagram(&mut out[..room], send)? else {
             let active = &self.paths.active;
             if room < DATAGRAM_MIN && active.pacing_wait.is_none() && active.room() >= room as u64 {
                 self.amplification_blocked();
@@ -163,13 +165,22 @@ impl Connection {
     /// drops larger datagrams still carries the probe.
     fn room(&self) -> usize {
         let path = &self.paths.active;
-        let size = if self.spaces.iter().any(|space| space.probe > 0) {
-            DATAGRAM_MIN
-        } else {
-            path.mtu.size()
-        };
+        let size = if self.probing() { DATAGRAM_MIN } else { path.mtu.size() };
         path.amplification_credit
             .map_or(size, |credit| size.min(usize::try_from(credit).unwrap_or(usize::MAX)))
+    }
+
+    /// Whether a probe of a timeout waits.
+    fn probing(&self) -> bool {
+        self.spaces.iter().any(|space| space.probe > 0)
+    }
+
+    /// Whether each datagram goes alone: on a path that loses segmented sends, and where such a loss
+    /// would cost a probe timeout, which is a probe or the handshake of a client.
+    fn alone(&self) -> bool {
+        self.paths.active.segmentation == Segmentation::Failed
+            || self.probing()
+            || (!self.confirmed && matches!(self.end, End::Client { .. }))
     }
 
     fn amplification_blocked(&mut self) {
@@ -238,7 +249,8 @@ impl Connection {
 
     /// Builds a datagram of the packets that wait, at most one for each level. A packet with data
     /// waits for a slot in the store of sent packets: the next ACK gives one, or the budget does.
-    fn datagram(&mut self, out: &mut [u8], now: Instant, mark: Ecn) -> Result<Option<usize>, Failure> {
+    fn datagram(&mut self, out: &mut [u8], send: SendAt) -> Result<Option<usize>, Failure> {
+        let now = send.now;
         // Only an ACK settles a bare ACK, so bare ACKs that waited one probe timeout send a PING,
         // which brings one (RFC 9000, section 13.2.4).
         if self.one_rtt.is_some() && self.spaces[Level::Data as usize].history.stale(&self.paths, now) {
@@ -250,7 +262,7 @@ impl Connection {
         let path = &mut self.paths.active;
         let admitted = data && path.paced(out.len() as u64, now)?;
         path.limited(now, data || self.sides.waiting() || path.room() < out.len() as u64);
-        let send = SendAt { now, mark, admitted };
+        let send = SendAt { admitted, ..send };
         let wanted = Level::ALL.map(|level| self.wants(level, admitted));
         let Some(last) = wanted.iter().rposition(|&wanted| wanted) else {
             return Ok(None);
@@ -529,6 +541,7 @@ impl Connection {
                 bytes: recovery::datagram(len).map_err(Failure::local)?,
                 eliciting: true,
                 records,
+                batched: false,
             },
         );
         Ok(Some(len))
@@ -665,7 +678,12 @@ impl Connection {
         out: &mut [u8],
         mut pad: Option<(usize, Level)>,
         close: Option<Close>,
-        SendAt { now, mark, admitted }: SendAt,
+        SendAt {
+            now,
+            mark,
+            admitted,
+            batched,
+        }: SendAt,
     ) -> Result<Option<usize>, Failure> {
         let (number, number_len) = self.number(level)?;
         let admitted = close.is_none()
@@ -814,6 +832,7 @@ impl Connection {
                     bytes,
                     eliciting,
                     records,
+                    batched: batched && in_flight,
                 },
             );
         }

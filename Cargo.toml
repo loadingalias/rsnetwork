@@ -27,7 +27,7 @@ rstypes = { git = "https://github.com/loadingalias/rsasync", branch = "main", de
 # TLS 1.3 suites, hybrid and classical key exchange, WebPKI signature checks, including ML-DSA, and
 # HPKE for Encrypted Client Hello.
 rscrypto-rustls = { version = "0.3.0", default-features = false, features = ["sha2", "hmac", "hkdf", "aes-gcm", "chacha20poly1305", "x25519", "ml-kem", "p256-ecdh", "ecdsa-p256", "ecdsa-p384", "ed25519", "rsa", "ml-dsa", "chacha20-rng", "ech"], optional = true }
-# The hash of the indexes of the HPACK and QPACK encoders (N221), in every build. With `tls`, also
+# The hash of the indexes of the HPACK and QPACK encoders, in every build. With `tls`, also
 # the seeded generator of a replayable run (`tls::Entropy::Seeded`), and the ciphers of the record
 # layer of the core: the three suites of the provider.
 rscrypto = { workspace = true, features = ["rapidhash"] }
@@ -43,9 +43,9 @@ rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["web
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"], optional = true }
 rscrypto_rustls = { package = "rscrypto-rustls", version = "0.3.0", default-features = false, features = ["os-entropy"], optional = true }
 
-# The driver-free datagram I/O of the runtime family (the `udp` feature), on the targets of
-# `host::udp`. It has no dependency of its own.
-[target.'cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+# The driver-free datagram I/O of the runtime family (the `udp` feature), on the targets whose
+# datagram calls it has: `src/host/udp.rs` has the same list. It has no dependency of its own.
+[target.'cfg(all(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "windows"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 rssocket = { git = "https://github.com/loadingalias/rsasync", branch = "main", optional = true }
 
 [features]
@@ -71,7 +71,7 @@ os-entropy = ["tls", "dep:rscrypto_rustls"]
 tcp = []
 # The operating system resolver on a host's blocking service.
 os-resolver = []
-# The DNS stub resolver with HTTPS records (`dns`, N503): an engine with no socket and no clock.
+# The DNS stub resolver with HTTPS records (`dns`): an engine with no socket and no clock.
 # Its query IDs, source ports and cache key come from the generator of rscrypto.
 dns = ["rscrypto/chacha20-rng", "rscrypto/siphash"]
 # HTTP content coding, gzip and `deflate`, from rscodec (`coding`). Off by default.
@@ -100,7 +100,7 @@ httparse = "1.10.1"
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tokio = { version = "1.54.1", features = ["rt", "net"] }
-# The send buffer of the sockets of the QUIC socket tests (N311): macOS refuses a datagram above it.
+# The send buffer of the sockets of the QUIC socket tests: macOS refuses a datagram above it.
 socket2 = "0.6.5"
 
 # The proof runs the parser on the io_uring driver of rsasync, from its Git
@@ -134,7 +134,7 @@ name = "h1_interop_caller"
 path = "tests/h1/caller_driven.rs"
 required-features = ["tcp", "os-entropy"]
 
-# The instructions of the core HTTP/2 server for each response, on macOS (N235). Not a test.
+# The instructions of the core HTTP/2 server for each response, on macOS. Not a test.
 [[bench]]
 name = "core_cost"
 harness = false
@@ -282,6 +282,6 @@ overflow-checks = true
 
 # A kernel measurement (`benches/kernels/run.py`) builds the crate as one codegen unit. Else a
 # change in one module can move an unrelated kernel by a few percent through the partition of the
-# crate into units (N327).
+# crate into units.
 [profile.bench]
 codegen-units = 1

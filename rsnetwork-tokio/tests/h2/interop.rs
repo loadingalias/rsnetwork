@@ -216,24 +216,8 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         move |exchange: Exchange| handle(exchange, Arc::clone(&shutdown), Arc::clone(&both))
     };
     let connections = NonZeroUsize::new(256).expect("not zero");
-    #[cfg_attr(
-        not(any(
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-            all(target_os = "macos", target_arch = "aarch64")
-        )),
-        expect(unused_mut, reason = "only a target with QUIC adds HTTP/3")
-    )]
     let mut server = Server::serve(listener, connections, pools(&budget())?, make, handler.clone());
-    #[cfg(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
     server.serve_http3(http3(&quic, address)?, Duration::from_secs(60), handler);
-    #[cfg(not(any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )))]
-    drop((quic, handler));
     shutdown.notified().await;
     let report = server.close(Clock.deadline(Duration::from_secs(10))).await;
     line(&format!(
@@ -244,10 +228,6 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
 }
 
 /// An HTTP/3 endpoint on the UDP port of `address`, with the TLS configuration `config`.
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 fn http3(config: &ServerConfig, address: SocketAddr) -> Result<rsnetwork_tokio::quic::Endpoint> {
     use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
     use rsnetwork_tokio::quic::{Endpoint, Settings};

@@ -33,36 +33,14 @@ use crate::host::shared::{self, Interest as _, Sealed as _, Step, Streams, Turn,
 use crate::host::{Io, Pools, leave_order};
 use crate::time::{Deadline, Instant};
 
-#[cfg(all(
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "tls", feature = "udp"))]
 pub mod auto;
 pub mod client;
-#[cfg(all(
-    feature = "dns",
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "dns", feature = "tls", feature = "udp"))]
 pub mod dns;
 #[cfg(feature = "grpc")]
 pub mod grpc;
-#[cfg(all(
-    feature = "tls",
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(all(feature = "tls", feature = "udp"))]
 pub mod quic;
 pub mod server;
 #[cfg(feature = "tls")]

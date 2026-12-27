@@ -12,7 +12,7 @@ use std::io;
 use std::sync::Arc;
 
 use rsasync::driver::UdpOptions;
-use rsasync::runtime::{GroupError, Handle};
+use rsasync::runtime::Handle;
 use rsasync::task::{CancelHandle, JoinHandle, spawn_local, spawn_movable, spawn_movable_spread};
 use rsnetwork::bind::quic::{Forwards, Workers, http3};
 use rsnetwork::capacity::Budget;
@@ -174,7 +174,9 @@ enum Conflict {
 }
 
 impl local::Server {
-    /// Serve HTTP/1.1, HTTP/2 and HTTP/3 on one port. Each worker has a UDP socket.
+    /// Serve HTTP/1.1, HTTP/2 and HTTP/3 on one port. On Linux, each worker has a UDP socket. On
+    /// macOS and Windows, which do not spread the datagrams of a port, worker 0 has the UDP socket
+    /// and each QUIC connection.
     /// The connection limit applies separately to TCP and QUIC on each worker.
     /// Use [`Self::close`] to drain both transports and join their tasks.
     ///
@@ -276,11 +278,11 @@ impl local::Server {
         })
         .await;
         let conflict = match &tcp {
-            Err(GroupError::Bind(_, error)) if error.kind() == io::ErrorKind::AddrInUse => Conflict::Tcp,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => Conflict::Tcp,
             _ => Conflict::None,
         };
         let (mut server, udp) = udp
-            .start(tcp.map_err(group::group_error))
+            .start(tcp.map_err(group::start_error))
             .await
             .map_err(|error| (conflict, error))?;
         server.http3 = Some(udp);

@@ -18,7 +18,7 @@ use rsnetwork::quic::frame::{Ack, Direction, Frame};
 use rsnetwork::quic::packet::Datagrams;
 use rsnetwork::quic::{
     CongestionControl, Connection, EcnState, Event, Limits, Path, PeerClose, Priority, RecoveryStats,
-    STREAM_REGIONS_MAX, StreamId,
+    STREAM_REGIONS_MAX, Segmentation, StreamId,
 };
 use rsnetwork::time::Instant;
 
@@ -1152,6 +1152,55 @@ fn a_large_window_fills_a_batch_to_the_segment_limit_of_the_host() {
         let segments = NonZeroUsize::new(segments).unwrap();
         let batch = pair.server.transmit(&mut out, segments, us(11_000)).unwrap().unwrap();
         assert_eq!((batch.len, batch.segment_bytes), (segments.get() * 1200, 1200));
+    }
+}
+
+/// A client and a server after a handshake on a path whose network drivers lose segmented sends in
+/// the directions of `up` and `down`, and the time.
+fn behind_faulty_drivers(up: bool, down: bool) -> (Pair, Instant) {
+    let link = |splits| Link {
+        delay: Duration::from_millis(10),
+        splits,
+        ..Link::default()
+    };
+    let setup = Setup {
+        up: link(up),
+        down: link(down),
+        ..Setup::default()
+    };
+    let mut pair = Pair::start(&configs(None), setup, usize::MAX);
+    let at = pair.run_until(now(), |pair| pair.client.is_confirmed());
+    (pair, at)
+}
+
+#[test]
+fn a_driver_that_loses_segmented_sends_costs_a_client_no_probe_and_then_gets_each_datagram_alone() {
+    let (mut pair, mut at) = behind_faulty_drivers(true, false);
+    assert_eq!(pair.client.recovery().probes_sent, 0);
+    let mut transfer = || {
+        let stream = pair.open(Direction::Unidirectional);
+        feed(&mut pair.client, stream, 0, 200_000, 200_000);
+        at = pair.run_until(at, |pair| {
+            pair.at_server.complete(stream, 200_000) && pair.client.recovery().bytes_in_flight == 0
+        });
+        pair.client.recovery()
+    };
+    let trial = transfer();
+    assert_eq!(trial.segmentation, Segmentation::Failed);
+    // The driver loses no datagram that goes alone.
+    assert_eq!(transfer().packets_lost, trial.packets_lost);
+}
+
+#[test]
+fn a_server_keeps_segmented_sends_after_one_lost_flight_and_ends_them_after_two() {
+    for (repaired, state) in [(true, Segmentation::Capable), (false, Segmentation::Failed)] {
+        let (mut pair, at) = behind_faulty_drivers(false, true);
+        assert_eq!(pair.server.recovery().segmentation, Segmentation::Unknown);
+        pair.down.splits = !repaired;
+        let stream = pair.server.open(Direction::Unidirectional).unwrap().unwrap();
+        feed(&mut pair.server, stream, 0, 200_000, 200_000);
+        pair.run_until(at, |pair| pair.at_client.complete(stream, 200_000));
+        assert_eq!(pair.server.recovery().segmentation, state);
     }
 }
 

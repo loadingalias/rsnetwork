@@ -97,13 +97,7 @@ mod resolver;
 pub mod shared;
 #[cfg(feature = "tcp")]
 mod tcp;
-#[cfg(all(
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(feature = "udp")]
 pub mod udp;
 
 pub use pools::{Pools, SlotWait};

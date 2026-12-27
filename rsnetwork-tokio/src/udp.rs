@@ -4,8 +4,8 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
+use std::io;
 use std::sync::{Arc, Mutex};
-use std::{io, net::UdpSocket};
 
 use rsnetwork::bind::quic::{Outgoing, Socket};
 use rsnetwork::buffer::{Backing, BufferMut, WriteLoan};
@@ -13,7 +13,8 @@ use rsnetwork::drive::Error;
 pub use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received, Report};
 use rsnetwork::host::{Io, udp};
 use rsnetwork::time::{Deadline, Instant};
-use tokio::io::{Interest, unix::AsyncFd};
+use tokio::io::Interest;
+use tokio::net::UdpSocket;
 use tokio::time::Sleep;
 
 use crate::Clock;
@@ -21,41 +22,45 @@ use crate::Clock;
 /// A UDP socket registered with Tokio. Each operation uses the caller-driven datagram path.
 #[derive(Debug)]
 pub struct Udp {
-    socket: AsyncFd<udp::Udp>,
+    socket: UdpSocket,
+    path: udp::Udp,
 }
 
 impl Udp {
     /// Configures a bound UDP socket and registers it with the current runtime.
-    pub fn new(socket: UdpSocket) -> io::Result<Self> {
-        let socket = udp::Udp::new(socket)?;
-        // SAFETY: Udp owns its socket until drop. Its methods never replace or close that descriptor.
-        #[expect(unsafe_code, reason = "the registration owns the same socket until deregistration")]
-        let socket = unsafe { AsyncFd::register(socket) }?;
-        Ok(Self { socket })
+    pub fn new(socket: std::net::UdpSocket) -> io::Result<Self> {
+        Ok(Self {
+            path: udp::Udp::new(&socket)?,
+            socket: UdpSocket::from_std(socket)?,
+        })
     }
 
     /// The socket's local address, segment limit, transmission builder, and observed counts.
-    pub fn path(&self) -> &udp::Udp {
-        self.socket.get_ref()
+    pub const fn path(&self) -> &udp::Udp {
+        &self.path
     }
 
-    /// Waits for room, then sends whole datagrams. The batch keeps each remaining datagram.
-    /// Dropping the wait preserves the batch.
+    /// Waits for room, then sends whole datagrams, as [`udp::Udp::send`] does. The batch keeps each
+    /// remaining datagram. Dropping the wait preserves the batch.
     pub async fn send(&mut self, batch: &mut Batch<'_>) -> io::Result<usize> {
-        if batch.remaining().is_empty() {
-            return Ok(0);
-        }
-        self.socket
-            .async_io_mut(Interest::WRITABLE, |socket| socket.send(batch))
-            .await
+        let Self { socket, path } = self;
+        socket.async_io(Interest::WRITABLE, || path.send(socket, batch)).await
     }
 
     /// Waits for one receive into the capacity of `region`, as [`udp::Udp::recv`] does, and reports
     /// its datagram boundaries, addresses, ECN, or truncation.
     pub async fn recv<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> io::Result<Arrival> {
-        self.socket
-            .async_io_mut(Interest::READABLE, |socket| socket.recv(region))
-            .await
+        let Self { socket, path } = self;
+        socket.async_io(Interest::READABLE, || path.recv(socket, region)).await
+    }
+}
+
+/// The result of `call`, an operation on a ready socket, or `None` when it would block: `try_io`
+/// then cleared the readiness, so the next wait registers the waker.
+fn done<T>(call: io::Result<T>) -> Option<io::Result<T>> {
+    match call {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+        done => Some(done),
     }
 }
 
@@ -74,21 +79,22 @@ impl Socket for Udp {
     }
 
     fn local_addr(&self) -> SocketAddr {
-        self.socket.get_ref().local_addr()
+        self.path.local_addr()
     }
 
     fn segments(&self) -> NonZeroUsize {
-        self.socket.get_ref().segments()
+        self.path.segments()
     }
 
     /// Receives in the call, so the region stays in `region` while the socket waits.
     fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut Option<Backing>) -> Poll<io::Result<Arrival>> {
+        let Self { socket, path } = self;
         loop {
-            let mut ready = ready!(self.socket.poll_read_ready_mut(cx))?;
+            ready!(socket.poll_recv_ready(cx))?;
             let mut loan = WriteLoan::new(region.take().ok_or(io::ErrorKind::InvalidInput)?);
-            let received = ready.try_io(|socket| socket.get_mut().recv(&mut loan));
+            let received = socket.try_io(Interest::READABLE, || path.recv(socket, &mut loan));
             *region = Some(loan.into_inner());
-            if let Ok(received) = received {
+            if let Some(received) = done(received) {
                 return Poll::Ready(received);
             }
         }
@@ -96,9 +102,11 @@ impl Socket for Udp {
 
     /// Sends in the call, so the region stays in `out`.
     fn poll_send(&mut self, cx: &mut Context<'_>, out: &mut Outgoing) -> Poll<io::Result<usize>> {
+        let Self { socket, path } = self;
         loop {
-            let mut ready = ready!(self.socket.poll_write_ready_mut(cx))?;
-            if let Ok(sent) = ready.try_io(|socket| out.send_with(|batch| socket.get_mut().send(batch))) {
+            ready!(socket.poll_send_ready(cx))?;
+            let sent = socket.try_io(Interest::WRITABLE, || out.send_with(|batch| path.send(socket, batch)));
+            if let Some(sent) = done(sent) {
                 return Poll::Ready(sent);
             }
         }

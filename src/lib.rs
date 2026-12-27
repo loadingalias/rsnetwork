@@ -6,8 +6,8 @@
 //! each exchange. [`priority`] is the priority of a response (RFC 9218), which HTTP/2 and HTTP/3
 //! schedule by.
 //!
-//! [`client`] and [`server`] are the application API: an HTTP/1.1 client and an HTTP/2 client, and
-//! one server for HTTP/1.1 and HTTP/2. Each is one connection with no I/O.
+//! [`client`] and [`server`] are the application API: a client for each version, one server for
+//! HTTP/1.1 and HTTP/2, and one for HTTP/3. Each is one connection with no I/O.
 //!
 //! [`h1`] is HTTP/1.1, with HTTP/1.0 peers, for servers and clients: a server engine and a client
 //! engine, and the parsers and writers that they use. It does no I/O, so any runtime or event

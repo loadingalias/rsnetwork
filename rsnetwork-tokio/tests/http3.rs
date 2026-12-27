@@ -2,10 +2,6 @@
 //! version with one handler and advertises HTTP/3, and the mounts. Each case runs over loopback,
 //! on a current-thread and on a multi-thread runtime.
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #![feature(future_join)]
 
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]

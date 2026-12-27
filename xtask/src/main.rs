@@ -97,6 +97,10 @@ const WASI_TARGET: &str = "wasm32-wasip1";
 /// entropy and its time from the caller. The tests need a system.
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
+/// The Windows target of `check` on each host (N712). The tests of the core build C, which needs a
+/// Windows host, so this lints the bindings and their tests, with the library of the core under them.
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+
 /// The crates that the default `tls` feature adds: rustls, the rscrypto provider, and their
 /// dependencies. None builds C, and only rscrypto does cryptography (N101). A new crate here needs
 /// the approval of the user.
@@ -146,9 +150,9 @@ const TOKIO_CLOSURE: &[&str] = &[
 const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rssocket"];
 
 /// The packages with code only on Linux: the io_uring proof of the core (`tests/cross_boundary.rs`),
-/// the listener group of the rsasync binding (N130), and the segmentation offload of the datagram
-/// path, which the Tokio binding builds with its datagram tests (N311). On another Unix host,
-/// `check` also lints and documents them for [`LINUX_TARGET`].
+/// the listener group of the rsasync binding (N130), and in each of the three the tests of what
+/// only Linux does. On another Unix host, `check` also lints and documents them for
+/// [`LINUX_TARGET`].
 const LINUX_PACKAGES: &[&str] = &["rsnetwork", "rsnetwork-rsasync", "rsnetwork-tokio"];
 
 /// The Linux target of `check` on another host. `rust-toolchain.toml` installs it. A Linux test run
@@ -325,8 +329,9 @@ impl Repo {
     /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on all
     /// targets of `rsnetwork` in its default, TLS-only, and protocol-only builds, so `cargo test`
     /// compiles in each, on the default build of each binding, on `rsnetwork` and its tests for
-    /// [`WASI_TARGET`], and on the library for [`WASM_TARGET`]. On a host other than Linux, the
-    /// lints and rustdoc also run on [`LINUX_PACKAGES`] for [`LINUX_TARGET`].
+    /// [`WASI_TARGET`], on the library for [`WASM_TARGET`], and on the bindings for
+    /// [`WINDOWS_TARGET`]. On a host other than Linux, the lints and rustdoc also run on
+    /// [`LINUX_PACKAGES`] for [`LINUX_TARGET`].
     fn check(&self, args: &[String]) -> Result<(), Failure> {
         let scope = scope(args);
         step("fmt --check", &mut self.cargo(&["fmt", "--all", "--check"]))?;
@@ -374,20 +379,24 @@ impl Repo {
                 "--quiet",
             ]),
         )?;
-        for (target, selection) in [(WASI_TARGET, "--all-targets"), (WASM_TARGET, "--lib")] {
+        for (target, selection) in [
+            (WASI_TARGET, &["--package", "rsnetwork", "--all-targets"][..]),
+            (WASM_TARGET, &["--package", "rsnetwork", "--lib"]),
+            (
+                WINDOWS_TARGET,
+                &[
+                    "--package",
+                    "rsnetwork-tokio",
+                    "--package",
+                    "rsnetwork-rsasync",
+                    "--all-targets",
+                ],
+            ),
+        ] {
             step(
                 &format!("clippy {target}"),
-                &mut self.cargo(&[
-                    "clippy",
-                    "--locked",
-                    "--package",
-                    "rsnetwork",
-                    selection,
-                    "--all-features",
-                    "--target",
-                    target,
-                    "--quiet",
-                ]),
+                self.cargo(&["clippy", "--locked", "--all-features", "--target", target, "--quiet"])
+                    .args(selection),
             )?;
         }
         step(

@@ -7,10 +7,6 @@
 // Clippy applies `allow-unwrap-in-tests` and `allow-panic-in-tests` to the helpers of a test
 // outside `tests/` of the workspace root only under `cfg(test)`.
 #![cfg(test)]
-#![cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 
 #[path = "../../tests/conformance/mod.rs"]
 #[expect(
@@ -24,7 +20,6 @@ use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -79,7 +74,7 @@ impl Carry for Transport {
                 let ran = runtime.block_on(async move {
                     let (near, far) = if handed { handed_pair().await } else { pair() };
                     let probe = near.try_clone().unwrap();
-                    let stream = rsasync::local::TcpStream::adopt(OwnedFd::from(near)).unwrap();
+                    let stream = rsasync::local::TcpStream::adopt(near.into()).unwrap();
                     carried(stream, probe, far, run).await
                 });
                 (runtime, ran.unwrap())
@@ -90,7 +85,7 @@ impl Carry for Transport {
                     let task = rsasync::task::spawn_movable(async move {
                         let (near, far) = pair();
                         let probe = near.try_clone().unwrap();
-                        let stream = rsasync::movable::TcpStream::adopt(OwnedFd::from(near)).unwrap();
+                        let stream = rsasync::movable::TcpStream::adopt(near.into()).unwrap();
                         carried(stream, probe, far, run).await
                     });
                     let task = task.unwrap();
@@ -158,6 +153,8 @@ async fn carried<S: Tcp, E: Engine>(
     far: TcpStream,
     (connection, input, progress, mut answer): Run<E, impl FnMut(&mut Connection<E>, Option<E::Event>) -> bool>,
 ) -> (Vec<u8>, Vec<Step>, Result<(), Kind>) {
+    // On Windows, an adopted stream keeps the blocking mode of its socket.
+    probe.set_nonblocking(true).unwrap();
     // A plain connection seals no record: one small slot.
     let pools = Pools::new(
         &Budget::new(NonZeroU64::new(1 << 20).unwrap()),

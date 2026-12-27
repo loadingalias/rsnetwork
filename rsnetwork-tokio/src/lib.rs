@@ -1,6 +1,7 @@
 //! The Tokio binding of rsnetwork: the protocol engines of the core on the Tokio runtime of the
 //! application.
 //!
+//! - [`client::Client`] sends each request over HTTP/1.1, HTTP/2, or HTTP/3, from one pool.
 //! - [`client::Http1`], [`client::Http2`], [`server::Http`], and [`tls::Stream`] are the
 //!   connections of the core on a Tokio TCP socket. Each HTTP/2 client starts one driver task
 //!   and joins it at close. Each stream has a handle that can move to another task.
@@ -11,8 +12,7 @@
 //!   socket and joins at its close. Its connections and streams are handles that tasks share, and
 //!   the streams implement the read and write traits of Tokio, also of `futures-io` with that
 //!   feature. An endpoint that `quic::Endpoint::http3_server` makes carries HTTP/3, and
-//!   [`server::Server`] serves it with the handler of its TCP connections. The module is on Linux
-//!   (x86_64 and aarch64) and macOS (aarch64).
+//!   [`server::Server`] serves it with the handler of its TCP connections.
 //! - [`Pools`] give the receive regions of each connection, and the regions that TLS seals its
 //!   records into: one pool for each thread, which the connections that the thread drives share.
 //! - [`Blocking`] admits blocking jobs, for example host lookups, under a bound, before they go to
@@ -97,27 +97,13 @@
 
 mod blocking;
 pub mod client;
-#[cfg(all(
-    feature = "dns",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(feature = "dns")]
 pub mod dns;
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 pub mod quic;
 pub mod server;
 mod socket;
 mod stream;
 pub mod tls;
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 pub mod udp;
 
 use core::pin::Pin;

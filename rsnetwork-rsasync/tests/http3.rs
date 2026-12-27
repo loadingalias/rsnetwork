@@ -1,9 +1,5 @@
 //! HTTP/3 over loopback on both rsasync runtimes.
 #![cfg(test)]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #![feature(future_join, tcp_linger)]
 
 #[expect(dead_code, reason = "these cases use the runtimes, TLS fixtures and HTTP clients")]
@@ -164,10 +160,12 @@ fn a_worker_or_tcp_bind_failure_releases_every_udp_socket_before_returning() {
     let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = occupied.local_addr().unwrap();
     let make = listeners(&support::server_with(&[b"h3"]));
+    // Each worker has a listener on Linux. Elsewhere one socket on the first worker takes each connection.
+    let last = u64::from(cfg!(target_os = "linux"));
     for failure in [Kind::Overload, Kind::Unsupported] {
         let make = make.clone();
         let udp = Http3Listener::new(settings(), pools(), move |worker| {
-            if worker == 1 && failure == Kind::Overload {
+            if worker == last && failure == Kind::Overload {
                 return Err(Error::new(Kind::Overload, "no room for this listener"));
             }
             make(worker)

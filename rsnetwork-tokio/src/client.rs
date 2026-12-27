@@ -199,17 +199,9 @@ pub type Http = rsnetwork::bind::client::Http<Socket<rsnetwork::client::Http>>;
 /// The client of the version that the server selected on an [`Http`].
 pub type Selected = rsnetwork::bind::client::Selected<Socket<rsnetwork::client::Http>>;
 
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 pub use auto::*;
 
 /// The automatic client on Tokio.
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 mod auto {
     use core::net::SocketAddr;
     use std::io;

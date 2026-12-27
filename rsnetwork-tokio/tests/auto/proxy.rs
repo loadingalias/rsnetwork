@@ -213,7 +213,7 @@ fn a_redirect_from_a_tls_forward_proxy_rechecks_the_route_and_sends_no_proxy_cre
             let response =
                 format!("HTTP/1.1 302 Found\r\nlocation: https://server.test:{port}/next\r\ncontent-length: 0\r\n\r\n");
             wire.write(&Lease::from(response.into_bytes())).await.unwrap();
-            wire.finish().await.unwrap();
+            wire.close().await.unwrap();
         });
         let request = Request {
             authority: Authority::new(b"unresolved.invalid").unwrap(),

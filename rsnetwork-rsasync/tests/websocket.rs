@@ -2,10 +2,6 @@
 //! `tests/binding/websocket.rs` on HTTP/1.1, HTTP/2, and HTTP/3.
 #![cfg(test)]
 #![cfg(feature = "websocket")]
-#![cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #![feature(future_join, tcp_linger)]
 
 #[path = "../../tests/binding/websocket.rs"]

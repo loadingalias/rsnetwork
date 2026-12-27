@@ -9,107 +9,79 @@
 
 #![feature(future_join)]
 
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
 #[path = "../../tests/quic_protocol/mod.rs"]
 mod protocol;
 
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-fn main() -> protocol::Result<()> {
-    example::main()
+use core::future::poll_fn;
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::pin::{Pin, pin};
+use core::task::Poll;
+use core::time::Duration;
+
+use rsasync::driver::UdpOptions;
+use rsasync::local::UdpSocket;
+use rsasync::runtime::Runtime;
+use rsnetwork::drive::Error;
+use rsnetwork::host::Pools;
+use rsnetwork::quic;
+use rsnetwork::time::Instant;
+use rsnetwork_rsasync::Clock;
+use rsnetwork_rsasync::quic::{Endpoint, Socket};
+
+use protocol::{Binding, Result};
+
+const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+fn main() -> Result<()> {
+    let runtime = Runtime::builder().build()?;
+    runtime.block_on(protocol::main::<Local>())??;
+    // Each endpoint joined its driver task, so the shutdown finds no operation that still runs.
+    if runtime.shutdown().expired() {
+        return Err("an operation still ran at the shutdown".into());
+    }
+    Ok(())
 }
 
-/// The QUIC endpoint of the binding runs only on the targets of its UDP socket.
-#[cfg(not(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-)))]
-fn main() -> Result<(), &'static str> {
-    Err("the QUIC endpoint of rsasync runs only on Linux, on x86_64 and aarch64, and on macOS aarch64")
-}
+/// The local mode of the rsasync binding: each endpoint and its driver task stay on the
+/// worker that made them, here the root of `Runtime::block_on`.
+struct Local;
 
-#[cfg(any(
-    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(target_os = "macos", target_arch = "aarch64")
-))]
-mod example {
-    use core::future::poll_fn;
-    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use core::pin::{Pin, pin};
-    use core::task::Poll;
-    use core::time::Duration;
+impl Binding for Local {
+    type Socket = Socket<UdpSocket>;
+    type Endpoint = Endpoint<UdpSocket>;
 
-    use rsasync::driver::UdpOptions;
-    use rsasync::local::UdpSocket;
-    use rsasync::runtime::Runtime;
-    use rsnetwork::drive::Error;
-    use rsnetwork::host::Pools;
-    use rsnetwork::quic;
-    use rsnetwork::time::Instant;
-    use rsnetwork_rsasync::Clock;
-    use rsnetwork_rsasync::quic::{Endpoint, Socket};
-
-    use super::protocol::{self, Binding, Result};
-
-    const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-
-    pub(super) fn main() -> Result<()> {
-        let runtime = Runtime::builder().build()?;
-        runtime.block_on(protocol::main::<Local>())??;
-        // Each endpoint joined its driver task, so the shutdown finds no operation that still runs.
-        if runtime.shutdown().expired() {
-            return Err("an operation still ran at the shutdown".into());
-        }
-        Ok(())
+    async fn server(listener: quic::Endpoint, pools: Pools) -> Result<Self::Endpoint> {
+        let socket = Socket::bind(LOOPBACK, UdpOptions::default()).await?;
+        Ok(Endpoint::server(socket, listener, pools)?)
     }
 
-    /// The local mode of the rsasync binding: each endpoint and its driver task stay on the
-    /// worker that made them, here the root of `Runtime::block_on`.
-    struct Local;
+    async fn client(pools: Pools) -> Result<Self::Endpoint> {
+        let socket = Socket::bind(LOOPBACK, UdpOptions::default()).await?;
+        Ok(Endpoint::client(socket, pools)?)
+    }
 
-    impl Binding for Local {
-        type Socket = Socket<UdpSocket>;
-        type Endpoint = Endpoint<UdpSocket>;
+    async fn close(endpoint: &Self::Endpoint) -> core::result::Result<(), Error> {
+        endpoint.close(0).await
+    }
 
-        async fn server(listener: quic::Endpoint, pools: Pools) -> Result<Self::Endpoint> {
-            let socket = Socket::bind(LOOPBACK, UdpOptions::default()).await?;
-            Ok(Endpoint::server(socket, listener, pools)?)
-        }
+    /// rsasync has a timer and no timeout, so this races `future` against the timer.
+    async fn timeout<F: Future>(duration: Duration, future: F) -> Result<Option<F::Output>> {
+        let mut future = pin!(future);
+        let mut timer = rsasync::task::timer(Clock.deadline(duration)).map_err(|_| "the worker has no free timer")?;
+        Ok(poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(Some(output));
+            }
+            if Pin::new(&mut timer).poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await)
+    }
 
-        async fn client(pools: Pools) -> Result<Self::Endpoint> {
-            let socket = Socket::bind(LOOPBACK, UdpOptions::default()).await?;
-            Ok(Endpoint::client(socket, pools)?)
-        }
-
-        async fn close(endpoint: &Self::Endpoint) -> core::result::Result<(), Error> {
-            endpoint.close(0).await
-        }
-
-        /// rsasync has a timer and no timeout, so this races `future` against the timer.
-        async fn timeout<F: Future>(duration: Duration, future: F) -> Result<Option<F::Output>> {
-            let mut future = pin!(future);
-            let mut timer =
-                rsasync::task::timer(Clock.deadline(duration)).map_err(|_| "the worker has no free timer")?;
-            Ok(poll_fn(|cx| {
-                if let Poll::Ready(output) = future.as_mut().poll(cx) {
-                    return Poll::Ready(Some(output));
-                }
-                if Pin::new(&mut timer).poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                Poll::Pending
-            })
-            .await)
-        }
-
-        fn now() -> Instant {
-            Clock.now()
-        }
+    fn now() -> Instant {
+        Clock.now()
     }
 }
 

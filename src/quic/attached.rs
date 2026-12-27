@@ -1235,13 +1235,7 @@ impl host::Connection<Channel> {
 }
 
 /// What a binding asks before it locks the parent.
-#[cfg(all(
-    feature = "udp",
-    any(
-        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(feature = "udp")]
 impl host::Connection<Channel> {
     /// Whether the peer or the parent ended the channel early.
     pub(crate) fn is_over(&self) -> bool {

@@ -11,6 +11,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  NEXTEST_PROFILE: ci
   RUSTUP_AUTO_INSTALL: "0"
 
 jobs:
@@ -31,3 +32,31 @@ jobs:
       - name: Trust tests
         shell: pwsh
         run: tests/trust/run.ps1
+
+  tests:
+    name: tests
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: pwsh
+        run: rustup set default-host aarch64-pc-windows-msvc && rustup toolchain install
+
+      - name: Install cargo-nextest
+        shell: pwsh
+        run: |
+          $pin = Select-String -Path .config/nextest.toml -Pattern '^nextest-version = \{ required = "([^"]+)"'
+          cargo install --locked "cargo-nextest@$($pin.Matches[0].Groups[1].Value)"
+
+      # The records of a run name the build of Windows and the host of the compiler.
+      - name: Versions
+        shell: pwsh
+        run: cmd /c ver && rustc -vV
+
+      - name: cargo xtask test
+        shell: pwsh
+        run: cargo xtask test
