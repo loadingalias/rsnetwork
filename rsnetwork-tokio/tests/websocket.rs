@@ -15,6 +15,7 @@ use core::future::join;
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
+use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -210,15 +211,21 @@ fn one_call_of_the_automatic_client_opens_a_socket_on_each_server() {
             ),
             (BOTH, true, Versions::only(H3), [(H3, false), (H3, true), (H3, true)], 1),
         ] {
-            let endpoint = http3_server(Settings::SERVER);
             let make = move || {
                 let mut limits = server::Limits::DEFAULT;
                 limits.h2.settings.enable_connect_protocol = connect;
                 let config = support::server_with(protocols, tls::KeyExchangeProfile::Default);
                 server::Http::tls(&config, (limits, support::TLS), Clock.domain(), &budget())
             };
-            // One port gives both servers.
-            let listener = TcpListener::bind(endpoint.local_addr()).await.unwrap();
+            // One port gives both servers. The kernel gives a port that is free for UDP only: another
+            // process can hold the TCP port of the same number.
+            let mut endpoint = http3_server(Settings::SERVER);
+            let listener = loop {
+                match TcpListener::bind(endpoint.local_addr()).await {
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => endpoint = http3_server(Settings::SERVER),
+                    bound => break bound.unwrap(),
+                }
+            };
             let port = endpoint.local_addr().port();
             let connections = NonZeroUsize::new(4).unwrap();
             let mut server = Server::serve(listener, connections, support::pools(&budget()), make, echo);

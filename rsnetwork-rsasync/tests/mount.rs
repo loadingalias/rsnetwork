@@ -26,16 +26,15 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
-use core::time::Duration;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, ThreadId};
 
 use rsasync::runtime::Runtime;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::Lease;
-use rsnetwork::drive::{Error, Kind};
-use rsnetwork::http::{Adapter, Body, Request, Response};
+use rsnetwork::drive::Error;
+use rsnetwork::http::{Adapter, Body, Request, Response, Version};
 use rsnetwork::server::Http as Core;
 use rsnetwork::tower::{Body as _, BodyError, RequestBody, Service};
 use rsnetwork::value::{Field, Method, Target};
@@ -76,13 +75,32 @@ impl Upload {
         }
     }
 
-    /// Reads `body`, the body of `/upload`, in a mounted HTTP handler.
-    async fn read(self, mut body: impl Body) -> Result<(), Error> {
-        assert!(matches!(body.next().await?, Part::Data(bytes) if bytes.as_ref() == b"prefix"));
-        self.seen.raise();
-        assert!(matches!(body.next().await?, Part::End(Outcome::Reset(Some(CANCEL)))));
-        self.ended.raise();
-        Ok(())
+    /// The mounted HTTP handler. It reads the body of `/upload`, whose reset has a code on HTTP/2 only.
+    async fn handle(self, request: Request<impl Body>) -> Result<Response<()>, Error> {
+        if request.uri().path() == "/upload" {
+            let cancelled = (request.version() == Version::HTTP_2).then_some(CANCEL);
+            let mut body = request.into_body();
+            assert!(matches!(body.next().await?, Part::Data(bytes) if bytes.as_ref() == b"prefix"));
+            self.seen.raise();
+            assert!(matches!(body.next().await?, Part::End(Outcome::Reset(code)) if code == cancelled));
+            self.ended.raise();
+        }
+        Ok(Response::new(()))
+    }
+
+    /// Sends the prefix of a chunked upload to the server at `address`, and resets the HTTP/1.1
+    /// connection when the handler read the prefix. Then the handler reads the reset.
+    fn reset(self, runtime: &Runtime, address: SocketAddr) {
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        std::io::Write::write_all(
+            &mut socket,
+            b"POST /upload HTTP/1.1\r\nhost: server.test\r\ntransfer-encoding: chunked\r\n\r\n6\r\nprefix\r\n",
+        )
+        .unwrap();
+        runtime.block_on(within(self.seen.reach(1))).unwrap();
+        support::reset_at_close(&socket);
+        drop(socket);
+        runtime.block_on(within(self.ended.reach(1))).unwrap();
     }
 
     /// Opens an HTTP/2 connection to the server at `address` from the root of `runtime`, sends the
@@ -243,37 +261,6 @@ fn on_a_worker(sightings: &Receiver<ThreadId>) {
     );
 }
 
-/// Sends a part of a chunked body to the server at `address`, and then resets the connection.
-fn reset_mid_body(address: SocketAddr) {
-    let mut socket = std::net::TcpStream::connect(address).unwrap();
-    std::io::Write::write_all(
-        &mut socket,
-        b"POST / HTTP/1.1\r\nhost: server.test\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
-    )
-    .unwrap();
-    thread::sleep(Duration::from_millis(50));
-    support::reset_at_close(&socket);
-    drop(socket);
-}
-
-/// Reads `body` to its end, and sends the outcome to `ends`.
-async fn read_to_end(mut body: impl Body, ends: Sender<Result<Outcome, Kind>>) {
-    let end = loop {
-        match body.next().await {
-            Ok(Part::Data(_)) => {}
-            Ok(Part::End(outcome)) => break Ok(outcome),
-            Err(error) => break Err(error.kind()),
-        }
-    };
-    ends.send(end).unwrap();
-}
-
-/// Checks that the body of [`reset_mid_body`] ended as reset.
-fn ended_as_reset(ended: &Receiver<Result<Outcome, Kind>>) {
-    let end = ended.recv_timeout(PATIENCE).unwrap();
-    assert!(matches!(end, Ok(Outcome::Reset(_))), "the body ended {end:?}");
-}
-
 mod local {
     use rsnetwork_rsasync::local::{Accept, Server};
     use rsnetwork_rsasync::server::Incoming;
@@ -291,6 +278,16 @@ mod local {
             .block_on(serve(handle, "127.0.0.1:0".parse().unwrap()))
             .unwrap()
             .unwrap()
+    }
+
+    /// A server with the mounted HTTP handler of `upload`, on the connections that `make` makes.
+    fn uploads(runtime: &Runtime, upload: &Upload, make: fn() -> Result<Core, Error>) -> Server {
+        let upload = upload.clone();
+        server(runtime, |mut handle, address| async move {
+            let handler = move |request: Request<Incoming<support::local::Tcp>>| upload.clone().handle(request);
+            let (accept, pools) = (Accept::new(NonZeroUsize::MIN), support::pools());
+            Server::serve_http(&mut handle, address, accept, pools, make, adapter(), handler).await
+        })
     }
 
     #[test]
@@ -355,29 +352,9 @@ mod local {
     #[test]
     fn a_reset_ends_the_request_body_of_a_mounted_handler_as_interrupted() {
         let runtime = support::local::runtime();
-        let (ends, ended) = mpsc::channel();
-        let server = server(&runtime, |mut handle, address| async move {
-            let handler = move |request: Request<Incoming<support::local::Tcp>>| {
-                let ends = ends.clone();
-                async move {
-                    read_to_end(request.into_body(), ends).await;
-                    Ok(Response::new(()))
-                }
-            };
-            let pools = support::pools();
-            Server::serve_http(
-                &mut handle,
-                address,
-                Accept::new(NonZeroUsize::MIN),
-                pools,
-                make,
-                adapter(),
-                handler,
-            )
-            .await
-        });
-        reset_mid_body(server.local_addr());
-        ended_as_reset(&ended);
+        let upload = Upload::new();
+        let server = uploads(&runtime, &upload, make);
+        upload.reset(&runtime, server.local_addr());
         runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
         drop(runtime.shutdown());
     }
@@ -407,20 +384,7 @@ mod local {
     fn a_mounted_http_handler_reads_the_code_of_an_http2_reset_and_a_sibling_stream_completes() {
         let runtime = support::local::runtime();
         let upload = Upload::new();
-        let read = upload.clone();
-        let server = server(&runtime, |mut handle, address| async move {
-            let handler = move |request: Request<Incoming<support::local::Tcp>>| {
-                let read = read.clone();
-                async move {
-                    if request.uri().path() == "/upload" {
-                        read.read(request.into_body()).await?;
-                    }
-                    Ok(Response::new(()))
-                }
-            };
-            let (accept, pools) = (Accept::new(NonZeroUsize::MIN), support::pools());
-            Server::serve_http(&mut handle, address, accept, pools, make_h2, adapter(), handler).await
-        });
+        let server = uploads(&runtime, &upload, make_h2);
         upload.interrupt(&runtime, server.local_addr());
         runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
         drop(runtime.shutdown());
@@ -454,6 +418,15 @@ mod movable {
             .unwrap()
     }
 
+    /// A server with the mounted HTTP handler of `upload`, on the connections that `make` makes.
+    fn uploads(runtime: &Runtime, upload: &Upload, make: fn() -> Result<Core, Error>) -> Server {
+        let upload = upload.clone();
+        let handler = move |request: Request<Incoming<support::movable::Tcp>>| upload.clone().handle(request);
+        server(runtime, |listener| {
+            Server::serve_http(listener, NonZeroUsize::MIN, support::pools(), make, adapter(), handler)
+        })
+    }
+
     #[test]
     fn a_mounted_http_handler_streams_the_request_body_and_its_trailers_back_on_a_worker() {
         let runtime = support::movable::runtime();
@@ -475,19 +448,9 @@ mod movable {
     #[test]
     fn a_reset_ends_the_request_body_of_a_mounted_handler_as_interrupted() {
         let runtime = support::movable::runtime();
-        let (ends, ended) = mpsc::channel();
-        let server = server(&runtime, |listener| {
-            let handler = move |request: Request<Incoming<support::movable::Tcp>>| {
-                let ends = ends.clone();
-                async move {
-                    read_to_end(request.into_body(), ends).await;
-                    Ok(Response::new(()))
-                }
-            };
-            Server::serve_http(listener, NonZeroUsize::MIN, support::pools(), make, adapter(), handler)
-        });
-        reset_mid_body(server.local_addr());
-        ended_as_reset(&ended);
+        let upload = Upload::new();
+        let server = uploads(&runtime, &upload, make);
+        upload.reset(&runtime, server.local_addr());
         runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
         drop(runtime.shutdown());
     }
@@ -507,26 +470,7 @@ mod movable {
     fn a_mounted_http_handler_reads_the_code_of_an_http2_reset_and_a_sibling_stream_completes() {
         let runtime = support::movable::runtime();
         let upload = Upload::new();
-        let read = upload.clone();
-        let server = server(&runtime, |listener| {
-            let handler = move |request: Request<Incoming<support::movable::Tcp>>| {
-                let read = read.clone();
-                async move {
-                    if request.uri().path() == "/upload" {
-                        read.read(request.into_body()).await?;
-                    }
-                    Ok(Response::new(()))
-                }
-            };
-            Server::serve_http(
-                listener,
-                NonZeroUsize::MIN,
-                support::pools(),
-                make_h2,
-                adapter(),
-                handler,
-            )
-        });
+        let server = uploads(&runtime, &upload, make_h2);
         upload.interrupt(&runtime, server.local_addr());
         runtime.block_on(server.close(Clock.deadline(PATIENCE))).unwrap();
         drop(runtime.shutdown());
