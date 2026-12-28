@@ -636,7 +636,7 @@ fn fields_keep_their_order_and_name_case_from_parse_to_write() {
     assert_eq!(remaining.count(), 2);
     let fields: Vec<Field<'_>> = head.fields().collect();
     let mut out = WriteLoan::new(Vec::with_capacity(256));
-    write_head(&mut out, Status::new(200).unwrap(), &fields, Framing::Length(0)).unwrap();
+    write_head(&mut out, Status::OK, &fields, Framing::Length(0)).unwrap();
     assert_eq!(
         out.into_inner(),
         b"HTTP/1.1 200 \r\nHost: a\r\nX-Tag: a\r\nx-tag: b\r\nX-TAG: c\r\ncontent-length: 0\r\n\r\n"
@@ -683,7 +683,7 @@ fn heads_and_chunks_have_the_exact_framing() {
     );
 
     let mut out = WriteLoan::new(Vec::with_capacity(256));
-    write_head(&mut out, Status::new(200).unwrap(), &[], Framing::Chunked).unwrap();
+    write_head(&mut out, Status::OK, &[], Framing::Chunked).unwrap();
     begin_chunk(&mut out, NonZeroUsize::new(26).unwrap()).unwrap();
     assert_eq!(out.fill_from(b"abcdefghijklmnopqrstuvwxyz"), 26);
     end_chunk(&mut out).unwrap();
@@ -709,11 +709,11 @@ fn heads_and_chunks_have_the_exact_framing() {
 fn a_refused_write_writes_nothing() {
     let expected = b"HTTP/1.1 200 \r\ncontent-length: 0\r\n\r\n";
     let mut out = WriteLoan::new(region(expected.len()));
-    write_head(&mut out, Status::new(200).unwrap(), &[], Framing::Length(0)).unwrap();
+    write_head(&mut out, Status::OK, &[], Framing::Length(0)).unwrap();
     assert_eq!(out.filled(), expected);
     let mut out = WriteLoan::new(region(expected.len() - 1));
     assert_eq!(
-        write_head(&mut out, Status::new(200).unwrap(), &[], Framing::Length(0)),
+        write_head(&mut out, Status::OK, &[], Framing::Length(0)),
         Err(WriteError::Full {
             needed: expected.len(),
             available: expected.len() - 1
@@ -1005,6 +1005,6 @@ fn request_heads_and_close_framed_responses_have_the_exact_bytes() {
 
     let close = [Field::new(b"connection", b"close").unwrap()];
     let mut out = WriteLoan::new(Vec::with_capacity(256));
-    write_head(&mut out, Status::new(200).unwrap(), &close, Framing::Close).unwrap();
+    write_head(&mut out, Status::OK, &close, Framing::Close).unwrap();
     assert_eq!(out.into_inner(), b"HTTP/1.1 200 \r\nconnection: close\r\n\r\n");
 }

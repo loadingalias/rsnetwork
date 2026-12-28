@@ -13,7 +13,7 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
-use super::{AltSvc, BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response};
+use super::{BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
@@ -895,7 +895,7 @@ impl Http {
         }
         let switches = response.switches(method)?;
         message::sendable(fields)?;
-        let bodiless = method == MethodKind::Head || (!switches && matches!(status.code(), 204 | 304));
+        let bodiless = response.bodiless(method);
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
         let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
@@ -903,9 +903,12 @@ impl Http {
             .filter(|_| !matches!(status.code(), 204 | 304))
             .map(|length| line(b"content-length", h1::digits(length, 10, &mut length_digits)));
         let mut value = [0; 40];
-        let alt_svc = AltSvc::field(&self.advertised, fields, &mut value).map(|field| line(field.name, field.value));
+        let alt_svc = self
+            .advertised
+            .as_ref()
+            .and_then(|advert| advert.field(fields, &mut value));
         let lines = core::iter::once(status_line)
-            .chain(alt_svc)
+            .chain(alt_svc.map(|field| line(field.name, field.value)))
             .chain(message::lines(fields))
             .chain(length_line);
         let end_stream = bodiless || (length == Some(0) && end == BodyEnd::Length);

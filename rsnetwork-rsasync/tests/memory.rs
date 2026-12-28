@@ -27,10 +27,11 @@ use std::time::Instant;
 
 use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
+use rsnetwork::value::Status;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::local::{Accept, Server};
 use rsnetwork_rsasync::server::Exchange;
-use support::{PATIENCE, Transport, ok};
+use support::{PATIENCE, Transport};
 
 /// The bytes that the process allocated, and the bytes that it freed.
 static ALLOCATED: AtomicU64 = AtomicU64::new(0);
@@ -125,9 +126,7 @@ fn a_server_keeps_no_memory_of_the_connections_that_ended() {
         let address = "127.0.0.1:0".parse().unwrap();
         let make = || Ok(support::core_server(Transport::Plain));
         let handler = |mut exchange: Exchange<rsasync::local::TcpStream>| async move {
-            exchange.respond(&ok(Some(2))).await?;
-            exchange.write(&Lease::from(&b"ok"[..])).await?;
-            exchange.finish().await
+            exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
         };
         let connections_max = NonZeroUsize::new(4).unwrap();
         Server::serve(

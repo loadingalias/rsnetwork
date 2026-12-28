@@ -204,7 +204,7 @@ fn get() -> client::Request<'static> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length,
     }
@@ -344,7 +344,7 @@ fn each_hook_event_of_http1_over_tls_comes_once_at_its_code_point() {
     };
     let response = |direction, fields| Head::Response {
         direction,
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields,
     };
     let selected = |connection| Event::Selected {
@@ -450,7 +450,7 @@ fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_fi
 #[test]
 fn over_tls_a_partial_delivery_counts_only_the_records_whose_bytes_each_went() {
     // Over TLS a record counts when each of its bytes went: two full records and 100 bytes of the
-    // third give two records of the body.
+    // third give the head and the body bytes of two records.
     let mut client = tls_client(&[b"http/1.1"]);
     let mut server = tls(&[b"http/1.1"]);
     let (stream, _) = handshake(&mut client, &mut server);
@@ -476,7 +476,8 @@ fn over_tls_a_partial_delivery_counts_only_the_records_whose_bytes_each_went() {
     };
     assert_matches!(server.delivery(stream), Some(Delivery::Sending { accepted: 0, .. }));
     server.accept_through(prefix).unwrap();
-    let accepted = 2 * RECORD as u64;
+    let head = b"HTTP/1.1 200 \r\ncontent-length: 65536\r\n\r\n";
+    let accepted = (2 * RECORD - head.len()) as u64;
     assert_eq!(
         server.delivery(stream),
         Some(Delivery::Sending {
@@ -799,7 +800,7 @@ fn a_response_before_the_100_refuses_the_body_and_its_read_ends_cancelled() {
     );
     let (stream, _) = server.request(at(0)).unwrap().expect("a request");
     let streamed = Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length: None,
     };
@@ -823,7 +824,7 @@ fn an_accept_before_the_response_sends_100_and_the_body_comes_after_the_head() {
     let (stream, _) = server.request(at(0)).unwrap().expect("a request");
     assert!(server.accept(stream, at(0)).unwrap());
     let streamed = Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length: None,
     };

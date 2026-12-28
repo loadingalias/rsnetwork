@@ -7,8 +7,8 @@
 #   each worker (`ALPN=h2 WORKERS=2 h1_interop_rsasync server local`, route `/1k`).
 # - `hyper`: hyper with h2 and tokio-rustls in its fastest configuration (`benches/rivals/hyper`).
 #
-# The rsnetwork servers build with frame pointers and line tables for the profile. Node 2 runs
-# Nighthawk, the load generator of Envoy, at the digest below: open loop at a fixed rate, one
+# Each server builds with the release profile of the hyper rival, and none sends a `date` field.
+# Node 2 runs Nighthawk, the load generator of Envoy, at the digest below: open loop at a fixed rate, one
 # connection of at most 100 streams for each of its event loops, TLS 1.3 to `server.test` with ALPN
 # `h2`. The traffic uses the private addresses of the pair. The security group of the pair must let
 # node 2 reach TCP port 8443 of node 1.
@@ -26,13 +26,11 @@
 # 2. Five windows at 70% of the saturation with X25519, with 15 and then with 60 connections.
 # 3. One window at that rate with X25519MLKEM768 and 15 connections.
 # 4. One window at that rate with X25519 and 15 connections that counts the events of the server
-#    with `perf stat` for 10 seconds. It counts the send and receive system calls, the calls of
-#    `io_uring_enter` and the requests that they submit, the futex calls, and the context switches
-#    (N235). It estimates responses from the achieved rate and the elapsed time that perf reports.
+#    with `perf stat` for 10 seconds. It counts the instructions and the cycles, the send and
+#    receive system calls, the calls of `io_uring_enter` and the requests that they submit, the futex
+#    calls, and the context switches (N235). It estimates responses from the achieved rate and the
+#    elapsed time that perf reports.
 # 5. One window at the saturation with 60 connections: its server CPUs show the CPUs that stay idle.
-# 6. For an rsnetwork server, an inclusive profile at 70% with 15 connections: `perf record` of
-#    20 s with call graphs, and the functions above 3% with their children, with no inlined frame
-#    and no frame of the runtime that only wraps the next one.
 #
 # With `PROBE_COST=1`, the probe gives the cost record of N239 instead: each server runs at the
 # fixed rate `PROBE_RATE_<server>` (for example `PROBE_RATE_tokio=154680`), with no saturation
@@ -66,10 +64,14 @@ workers="$(tr ',' '\n' <<<"$cpus" | wc -l | tr -d ' ')"
 connections_cost="${PROBE_CONNECTIONS:-15}"
 pin="${PROBE_GENERATOR_CPUS:+--cpuset-cpus $PROBE_GENERATOR_CPUS}"
 rates="${PROBE_RATES:-20000 40000 60000 80000 100000 130000 160000 200000 240000 280000 320000 360000}"
-# The events of the counted window of N235: the sends and the receives of each I/O path, the
-# submissions of io_uring, the futex calls of the locks, and the context switches.
-events=duration_time,syscalls:sys_enter_sendto,syscalls:sys_enter_sendmsg,syscalls:sys_enter_writev,syscalls:sys_enter_write,syscalls:sys_enter_recvfrom,syscalls:sys_enter_read,syscalls:sys_enter_io_uring_enter,io_uring:io_uring_submit_req,syscalls:sys_enter_futex,context-switches
+# The events of the counted window of N235: the instructions and the cycles of the server and of the
+# kernel, the sends and the receives of each I/O path, the submissions of io_uring, the futex calls
+# of the locks, and the context switches.
+events=duration_time,instructions:u,cycles:u,instructions:k,cycles:k,syscalls:sys_enter_sendto,syscalls:sys_enter_sendmsg,syscalls:sys_enter_writev,syscalls:sys_enter_write,syscalls:sys_enter_recvfrom,syscalls:sys_enter_read,syscalls:sys_enter_io_uring_enter,io_uring:io_uring_submit_req,syscalls:sys_enter_futex,context-switches
 image=envoyproxy/nighthawk-dev@sha256:49354226f58b00d5a4c7b3fe8eef63dc9f725fa48ce3686b31043f88f0802dad
+
+# The profile of the hyper rival.
+build='CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
 
 hosts="$(~/dev-machines/dev-machine nodes rsnetwork "$target" --live | sed -n 's/^[0-9][0-9]*=//p')"
 server="$(sed -n 1p <<<"$hosts")"
@@ -99,13 +101,17 @@ for group in X25519 X25519MLKEM768; do
 	on "$client" "cat > /tmp/tls-$group.json" <<<"$tls"
 done
 on "$server" "command -v perf > /dev/null || (sudo apt-get -qq update && sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-tools-\$(uname -r) linux-tools-common > /dev/null); perf --version"
-on "$server" 'cd ~/rsnetwork && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
+on "$server" "cd ~/rsnetwork && $build" &
+builds=$!
+on "$server" 'cd ~/rsnetwork/benches/rivals/hyper && cargo build --quiet --release --locked' &
+builds+=" $!"
 if [ -n "${PROBE_BASE:-}" ]; then
 	echo "base: $(git rev-parse "$PROBE_BASE")"
 	git archive "$PROBE_BASE" | on "$server" 'rm -rf ~/rsnetwork-base && mkdir ~/rsnetwork-base && tar -x -C ~/rsnetwork-base'
-	on "$server" 'cd ~/rsnetwork-base && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS="-C force-frame-pointers=yes" cargo build --quiet --release --locked -p rsnetwork-tokio --example h2_interop -p rsnetwork-rsasync --example h1_interop_rsasync'
+	on "$server" "cd ~/rsnetwork-base && $build" &
+	builds+=" $!"
 fi
-on "$server" 'cd ~/rsnetwork/benches/rivals/hyper && cargo build --quiet --release --locked'
+for pid in $builds; do wait "$pid"; done
 ticks="$(on "$server" 'getconf CLK_TCK')"
 # Each event of the counted window must exist on the server host.
 on "$server" "sudo perf stat -x, -e $events -- true 2>&1 >/dev/null | cut -d, -f1,3"
@@ -142,7 +148,7 @@ if counts:
     for line in counts.splitlines():
         if line.count(",") >= 2:
             value, unit, event, *_ = line.split(",")
-            events[event.split(":")[-1]] = float(value)
+            events[event.removeprefix("syscalls:").removeprefix("io_uring:")] = float(value)
     responses = achieved * events.pop("duration_time") / 1e9
     print("COUNTS for each response: " + " ".join("%s=%.3f" % (k, v / responses) for k, v in events.items()))
 '
@@ -250,14 +256,5 @@ for name in $servers; do
 	window "$rate" X25519 15 counted
 	echo "== $name at the saturation with 60 connections"
 	window "$((saturation - saturation % 60))" X25519 60
-
-	if [ "$name" != hyper ]; then
-		echo "== $name inclusive profile at $rate"
-		load "$rate" 35 &
-		load_pid=$!
-		sleep 8
-		on "$server" "cd /tmp && sudo perf record -q -F 499 -g -p $pid -o /tmp/probe.perf -- sleep 20 > /dev/null 2>&1; sudo perf report -q -i /tmp/probe.perf --stdio --children --sort symbol --percent-limit 3 -g none 2> /dev/null | grep -E '^ +[0-9]' | grep -v -E '\(inlined\)|0x0000|catch_unwind|poll_future|poll_inner|thread_start|__rust_begin|Harness<|Core<|Box<dyn|with_budget|enter_runtime|blocking::|Scoped<' | head -80 | cut -c1-220"
-		wait "$load_pid"
-	fi
 	on "$server" "grep -c ERROR /tmp/probe-$name.log || true; sudo kill $pid || true; sleep 1"
 done

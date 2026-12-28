@@ -83,7 +83,7 @@ fn until_close(listener: tokio::net::TcpListener) {
                 if let Some(ServerEvent::Request(_)) = connection.drive(Some(now))? {
                     let (server, plaintext) = connection.parts().0.parts();
                     let head = Backing::from(Vec::with_capacity(256));
-                    let ok = Status::new(200).unwrap();
+                    let ok = Status::OK;
                     server.respond(plaintext, ok, &[], Framing::Close, head)?;
                     server.send(plaintext, &Lease::from(UNTIL_CLOSE))?;
                     server.finish(plaintext)?;
@@ -291,9 +291,10 @@ fn a_close_after_the_exchange_sends_close_notify_and_releases_the_client() {
         let serving = tokio::spawn(async move {
             let mut server = support::server(Transport::Tls, &listener).await;
             let mut exchange = server.request().await.unwrap().expect("a request");
-            exchange.respond(&ok(Some(4))).await.unwrap();
-            exchange.write(&Lease::from(&b"done"[..])).await.unwrap();
-            exchange.finish().await.unwrap();
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"done"[..]))
+                .await
+                .unwrap();
             drop(exchange);
             assert!(server.request().await.unwrap().is_none());
             server.close().await.unwrap()
@@ -463,9 +464,10 @@ fn lookup_and_connect_share_the_work_budget_with_the_ensuing_http_exchange() {
         let peer = tokio::spawn(async move {
             let mut server = support::server(Transport::Plain, &listener).await;
             let mut exchange = server.request().await.unwrap().unwrap();
-            exchange.respond(&ok(Some(2))).await.unwrap();
-            exchange.write(&Lease::from(&b"ok"[..])).await.unwrap();
-            exchange.finish().await.unwrap();
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+                .await
+                .unwrap();
             exchange
         });
         let resolver = rsnetwork_tokio::Blocking::new(NonZeroUsize::MIN);
@@ -538,9 +540,10 @@ fn a_tls_client_takes_the_version_that_the_server_selects_and_its_request_comple
             let serving = tokio::spawn(async move {
                 let mut server = support::server(Transport::Tls, &listener).await;
                 let mut exchange = server.request().await.unwrap().expect("a request");
-                exchange.respond(&ok(Some(2))).await.unwrap();
-                exchange.write(&Lease::from(&b"ok"[..])).await.unwrap();
-                exchange.finish().await.unwrap();
+                exchange
+                    .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+                    .await
+                    .unwrap();
                 drop(exchange);
                 assert!(server.request().await.unwrap().is_none());
                 server.close().await.unwrap()

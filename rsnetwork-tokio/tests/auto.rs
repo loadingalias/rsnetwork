@@ -167,7 +167,7 @@ async fn serve(h3: Option<Endpoint>, alt_svc: Option<u16>) -> Origin {
                     .collect();
                 fields.extend(pad.iter().map(|pad| Field::new(b"x-pad", pad).unwrap()));
                 let response = Response {
-                    status: Status::new(200).unwrap(),
+                    status: Status::OK,
                     fields: &fields,
                     length: Some(2),
                 };
@@ -212,7 +212,7 @@ fn serve_plain(listener: tokio::net::TcpListener) -> Server {
             "the origin received proxy credentials"
         );
         let response = Response {
-            status: Status::new(200).unwrap(),
+            status: Status::OK,
             fields: &[],
             length: Some(2),
         };

@@ -59,11 +59,11 @@ mod tunnel;
 
 use core::alloc::Layout;
 use core::error::Error as _;
-use core::fmt;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use core::{fmt, iter};
 use std::borrow::Cow;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -1125,7 +1125,12 @@ impl Records {
 
     /// Seals one record of type `content` into `out`, which has [`ROOM`] besides the content. First,
     /// it sends a KeyUpdate when the peer asked for one, or when the key reached its limit.
-    fn seal(&mut self, content: Content, plaintext: &[u8], out: &mut WriteLoan<Backing>) -> Result<(), Error> {
+    fn seal<'a>(
+        &mut self,
+        content: Content,
+        plaintext: impl Iterator<Item = &'a [u8]> + Clone,
+        out: &mut WriteLoan<Backing>,
+    ) -> Result<(), Error> {
         if self.update || self.tx.seq().saturating_add(1) >= self.tx_limit {
             self.update_tx(out)?;
         }
@@ -1135,7 +1140,8 @@ impl Records {
     /// Sends a KeyUpdate under the old key, and then seals with the new key. The KeyUpdate does
     /// not ask the peer for one: only the key of this end changes.
     fn update_tx(&mut self, out: &mut WriteLoan<Backing>) -> Result<(), Error> {
-        self.tx.seal(Content::Handshake, &KEY_UPDATE_NOT_REQUESTED, out)?;
+        self.tx
+            .seal(Content::Handshake, iter::once(&KEY_UPDATE_NOT_REQUESTED[..]), out)?;
         self.tx = self.kernel.update_tx()?;
         self.update = false;
         Ok(())
@@ -1239,16 +1245,12 @@ impl Records {
     }
 }
 
-/// The next record of this end: the first `plaintext` that waits, while a mark is free. After the last
-/// one, the `close_notify` that the connection owes. Also gives whether the record holds body bytes.
-fn next_record<'a>(plaintext: &'a Outbound, sent: &Sent, notify: bool) -> Option<(Content, &'a [u8], bool)> {
-    match plaintext.front() {
-        Some((region, payload)) if sent.free() > 0 => {
-            let bytes = region.bytes();
-            Some((Content::Data, &bytes[..bytes.len().min(CONTENT_MAX)], payload))
-        }
-        None if notify => Some((Content::Alert, &CLOSE_NOTIFY, false)),
-        _ => None,
+/// The type and the length of the next record of this end: the `plaintext` that waits, while a mark is
+/// free. After all of it, the `close_notify` that the connection owes.
+fn next_record(plaintext: &Outbound, sent: &Sent, notify: bool) -> Option<(Content, usize)> {
+    match usize::try_from(plaintext.outstanding().bytes).unwrap_or(usize::MAX) {
+        0 => notify.then_some((Content::Alert, CLOSE_NOTIFY.len())),
+        bytes => (sent.free() > 0).then_some((Content::Data, bytes.min(CONTENT_MAX))),
     }
 }
 
@@ -2092,7 +2094,10 @@ impl<E: Engine> Tls<E> {
             && self.written.reserve(ROOM + 2, OUTPUT_REFUSED).is_ok()
         {
             let mut loan = WriteLoan::new(Backing::from(core::mem::take(&mut self.written.bytes)));
-            if records.seal(Content::Alert, &[FATAL, alert.0], &mut loan).is_ok() {
+            if records
+                .seal(Content::Alert, iter::once(&[FATAL, alert.0][..]), &mut loan)
+                .is_ok()
+            {
                 self.written.bytes = Vec::try_from(loan.into_inner()).unwrap_or_default();
             }
         }
@@ -2450,17 +2455,16 @@ impl<E: Engine> Tls<E> {
         let (Phase::Records(records), Some(wait)) = (&mut self.phase, &mut self.held.wait) else {
             return Ok(());
         };
-        let next = next_record(&self.outbound, &self.sent, self.notify).map(|(_, content, _)| content.len());
+        let next = next_record(&self.outbound, &self.sent, self.notify).map(|(_, len)| len);
         // A KeyUpdate that the peer asked for goes out also when no record waits.
         let Some(content) = next.or_else(|| records.update.then_some(0)) else {
             return Ok(());
         };
         let one = ROOM + content;
-        let waiting = self.outbound.outstanding();
-        let bytes = usize::try_from(waiting.bytes)
+        let bytes = usize::try_from(self.outbound.outstanding().bytes)
             .unwrap_or(usize::MAX)
             .min(self.sent.free().saturating_mul(CONTENT_MAX));
-        let headers = (waiting.regions + bytes / CONTENT_MAX) * OVERHEAD;
+        let headers = bytes.div_ceil(CONTENT_MAX) * OVERHEAD;
         let all = bytes.saturating_add(ROOM + CLOSE_NOTIFY.len() + headers);
         let least = if outbound.is_ordered() { all } else { one };
         let mut slot = pool.acquire().ok().filter(|slot| slot.capacity() >= one);
@@ -2478,18 +2482,18 @@ impl<E: Engine> Tls<E> {
         };
         wait.stop();
         let mut loan = WriteLoan::new(region);
-        while let Some((content, bytes, payload)) = next_record(&self.outbound, &self.sent, self.notify)
-            && loan.capacity() - loan.filled().len() >= ROOM + bytes.len()
+        while let Some((content, len)) = next_record(&self.outbound, &self.sent, self.notify)
+            && loan.capacity() - loan.filled().len() >= ROOM + len
         {
-            let len = bytes.len();
-            records.seal(content, bytes, &mut loan)?;
             if content == Content::Alert {
+                records.seal(content, iter::once(&CLOSE_NOTIFY[..]), &mut loan)?;
                 self.notify = false;
                 break;
             }
+            records.seal(content, self.outbound.first(len), &mut loan)?;
             self.outbound.consume(len as u64);
             let end = outbound.pushed().strict_add(loan.filled().len() as u64);
-            self.sent.push(end, len, payload);
+            self.sent.push(end, self.outbound.accepted());
             self.copies.encrypted += len as u64;
         }
         if records.update {

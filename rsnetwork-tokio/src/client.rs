@@ -165,7 +165,7 @@ pub type Exchange = rsnetwork::bind::client::Exchange<Socket<rsnetwork::client::
 /// # // The server answers each call with the message `ReadResponse { data: "blob" }`.
 /// # let server = Server::serve(listener, connections, pools.clone(), make, |mut exchange| async move {
 /// #     let typed = [Field::new(b"content-type", b"application/grpc").expect("valid")];
-/// #     let status = value::Status::new(200).expect("valid");
+/// #     let status = value::Status::OK;
 /// #     exchange.respond_streaming(&Response { status, fields: &typed, length: None }).await?;
 /// #     while let Part::Data(_) = exchange.next().await? {}
 /// #     exchange.write(&Lease::from(&b"\0\0\0\0\x06\x52\x04blob"[..])).await?;

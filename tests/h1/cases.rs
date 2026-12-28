@@ -209,9 +209,10 @@ pub(crate) trait Client: Sized {
 pub(crate) trait Exchange {
     fn head(&self) -> &RequestHead;
     async fn respond(&mut self, response: &Response<'_>) -> core::result::Result<(), Error>;
+    /// Sends a whole response with the body `data`.
+    async fn respond_with(&mut self, status: Status, data: &Lease) -> core::result::Result<(), Error>;
     async fn write(&mut self, data: &Lease) -> core::result::Result<(), Error>;
     async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> core::result::Result<(), Error>;
-    async fn finish(&mut self) -> core::result::Result<(), Error>;
     async fn next(&mut self) -> core::result::Result<Part, Error>;
     fn negotiated(&mut self) -> String;
 }
@@ -227,7 +228,7 @@ fn field(name: &'static [u8], value: &'static [u8]) -> Field<'static> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).expect("a valid status"),
+        status: Status::OK,
         fields: &[],
         length,
     }
@@ -235,8 +236,7 @@ fn ok(length: Option<u64>) -> Response<'static> {
 
 /// Serves one exchange on its route, and prints the error of a route that failed.
 pub(crate) async fn route<E: Exchange>(mut exchange: E) -> core::result::Result<(), Error> {
-    let path = exchange.head().target().as_bytes().to_vec();
-    let result = match path.as_slice() {
+    let result = match exchange.head().target().as_bytes() {
         b"/echo" => echo(&mut exchange).await,
         b"/trailers" => {
             exchange.respond(&ok(None)).await?;
@@ -245,32 +245,25 @@ pub(crate) async fn route<E: Exchange>(mut exchange: E) -> core::result::Result<
         }
         b"/" => {
             discard(&mut exchange).await?;
-            exchange.respond(&ok(Some(16))).await?;
-            exchange.write(&Lease::from(&b"rsnetwork http/1"[..])).await?;
-            exchange.finish().await
+            exchange
+                .respond_with(Status::OK, &Lease::from(&b"rsnetwork http/1"[..]))
+                .await
         }
-        // The small response of the probes (N211, N234): 1024 bytes of one static region.
+        // The small response of the probes (N211, N234): 1024 bytes of one static region. As the
+        // rival does, it does not read the request body.
         b"/1k" => {
             static KIB: [u8; 1024] = [b'k'; 1024];
-            discard(&mut exchange).await?;
-            exchange.respond(&ok(Some(1024))).await?;
-            exchange.write(&Lease::from(&KIB[..])).await?;
-            exchange.finish().await
+            exchange.respond_with(Status::OK, &Lease::from(&KIB[..])).await
         }
         _ => {
             discard(&mut exchange).await?;
-            let missing = Response {
-                status: Status::new(404).expect("a valid status"),
-                fields: &[],
-                length: Some(0),
-            };
-            exchange.respond(&missing).await
+            exchange.respond_with(Status::NOT_FOUND, &Lease::from(&b""[..])).await
         }
     };
     if let Err(error) = &result {
         line(&format!(
             "ERROR {} {:?} {error}",
-            String::from_utf8_lossy(&path),
+            String::from_utf8_lossy(exchange.head().target().as_bytes()),
             error.kind()
         ));
     }

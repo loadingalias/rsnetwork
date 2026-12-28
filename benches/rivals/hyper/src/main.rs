@@ -58,7 +58,7 @@ async fn serve(address: SocketAddr, acceptor: TlsAcceptor) -> Result<(), Box<dyn
                 return;
             };
             let mut builder = http2::Builder::new(TokioExecutor::new());
-            builder.max_concurrent_streams(STREAMS);
+            builder.max_concurrent_streams(STREAMS).auto_date_header(false);
             if let Err(error) = builder.serve_connection(TokioIo::new(tls), service_fn(respond)).await {
                 println!("ERROR {error}");
             }

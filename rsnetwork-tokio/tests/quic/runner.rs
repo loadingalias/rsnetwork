@@ -305,7 +305,7 @@ async fn serve_http3(root: &Path, mut exchange: Exchange<Udp>) -> Result<()> {
     let length = file.metadata()?.len();
     exchange
         .respond_streaming(&Response {
-            status: Status::new(200)?,
+            status: Status::OK,
             fields: &[],
             length: Some(length),
         })

@@ -58,7 +58,7 @@
 //!     if let ServerEvent::Request(_) = event {
 //!         let (server, outbound) = connection.parts();
 //!         let head = Backing::from(Vec::with_capacity(256));
-//!         server.respond(outbound, Status::new(200)?, &[], Framing::Length(5), head)?;
+//!         server.respond(outbound, Status::OK, &[], Framing::Length(5), head)?;
 //!         server.send(outbound, &Lease::from(b"hello".to_vec()))?;
 //!         server.finish(outbound)?;
 //!     }

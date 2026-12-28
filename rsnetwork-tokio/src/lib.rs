@@ -37,7 +37,7 @@
 //! use rsnetwork::buffer::{Lease, WriteLoan};
 //! use rsnetwork::capacity::Budget;
 //! use rsnetwork::client::{self, Request};
-//! use rsnetwork::server::{self, Response};
+//! use rsnetwork::server;
 //! use rsnetwork::value::{Authority, Method, Status, Target};
 //! use rsnetwork_tokio::server::Server;
 //! use rsnetwork_tokio::{Clock, Pools};
@@ -46,7 +46,6 @@
 //! // Each thread has 16 receive regions of 16 KiB, charged to the budget at its first use.
 //! let slot = Layout::array::<u8>(16 * 1024)?;
 //! let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
-//! let ok = Status::new(200)?;
 //!
 //! let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 //! runtime.block_on(async {
@@ -58,11 +57,8 @@
 //!         move || server::Http::plain(server::Limits::DEFAULT, Clock.domain(), &budget)
 //!     };
 //!     let connections = NonZeroUsize::new(1024).expect("not zero");
-//!     let server = Server::serve(listener, connections, pools.clone(), make, move |mut exchange| async move {
-//!         let hello = Response { status: ok, fields: &[], length: Some(5) };
-//!         exchange.respond(&hello).await?;
-//!         exchange.write(&Lease::from(&b"hello"[..])).await?;
-//!         exchange.finish().await
+//!     let server = Server::serve(listener, connections, pools.clone(), make, |mut exchange| async move {
+//!         exchange.respond_with(Status::OK, &[], &Lease::from(&b"hello"[..])).await
 //!     });
 //!
 //!     let core = client::Http1::plain(client::Limits::DEFAULT, Clock.domain(), &budget)?;
@@ -77,7 +73,7 @@
 //!     };
 //!     // One deadline covers the response head and each byte of the body.
 //!     client.send(&request, Clock.deadline(Duration::from_secs(5))).await?;
-//!     assert_eq!(client.response().await?.status(), ok);
+//!     assert_eq!(client.response().await?.status(), Status::OK);
 //!     let mut region = WriteLoan::new(Vec::with_capacity(64));
 //!     assert!(matches!(client.collect(&mut region).await?, Collect::Complete(None)));
 //!     assert_eq!(region.filled(), b"hello");

@@ -23,10 +23,11 @@ use std::thread::{self, ThreadId};
 
 use rsasync::runtime::Runtime;
 use rsnetwork::buffer::Lease;
+use rsnetwork::value::Status;
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::local::{Accept, Placement, Server};
 use rsnetwork_rsasync::server::{Report, Topology};
-use support::{PATIENCE, Transport, ok};
+use support::{PATIENCE, Transport};
 
 /// The local workers of the runtime, each with its own listener.
 const WORKERS: u32 = 2;
@@ -59,9 +60,7 @@ fn serve(placement: Placement) -> (Report, BTreeMap<Vec<u8>, Vec<ThreadId>>) {
             async move {
                 let target = exchange.head().target().as_bytes().to_vec();
                 seen.send((target, thread::current().id())).unwrap();
-                exchange.respond(&ok(Some(2))).await?;
-                exchange.write(&Lease::from(&b"ok"[..])).await?;
-                exchange.finish().await
+                exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
             }
         };
         Server::serve(

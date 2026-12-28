@@ -38,7 +38,7 @@ assert_eq!(authority.port(), Some(8080));
 
 // The case of a scheme has no meaning. A status is in 100 to 599.
 assert_eq!(Scheme::new(b"HTTPS")?, Scheme::HTTPS);
-assert_eq!(Status::new(404)?.code(), 404);
+assert_eq!(Status::NOT_FOUND.code(), 404);
 assert!(Status::new(600).is_err());
 ```
 

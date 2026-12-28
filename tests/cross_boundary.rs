@@ -121,7 +121,7 @@ fn respond<B: BufferMut>(parser: &mut RequestParser, received: &[u8], out: &mut 
                     core::ptr::eq(&raw const received[body.clone()], target),
                     "the parser read in place"
                 );
-                (Status::new(200).unwrap(), body)
+                (Status::OK, body)
             }
             Err(error) => (error.status(), 0..0),
         };

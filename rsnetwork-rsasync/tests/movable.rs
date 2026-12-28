@@ -31,10 +31,10 @@ use rsnetwork::body::{Collect, Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::Request;
 use rsnetwork::drive::Kind;
-use rsnetwork::value::Target;
+use rsnetwork::value::{Status, Target};
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::server::Exchange;
-use support::{Count, PATIENCE, Transport, get, leave, ok, within};
+use support::{Count, PATIENCE, Transport, get, leave, within};
 
 /// The movable workers of the pipelined case: the calls of each connection run on several of them.
 const WORKERS: u32 = 4;
@@ -158,9 +158,7 @@ fn an_http2_connection_whose_task_moves_to_another_worker_completes_each_of_its_
                 if exchange.head().target().as_bytes() != b"/first" {
                     release.reach(1).await;
                 }
-                exchange.respond(&ok(Some(2))).await?;
-                exchange.write(&Lease::from(&b"ok"[..])).await?;
-                exchange.finish().await
+                exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
             }
         }
     };
@@ -229,9 +227,7 @@ fn each_pipelined_request_gets_its_response_while_the_calls_of_its_connection_ru
         .build()
         .unwrap();
     let handler = |mut exchange: Exchange<support::movable::Tcp>| async move {
-        exchange.respond(&ok(Some(2))).await?;
-        exchange.write(&Lease::from(&b"ok"[..])).await?;
-        exchange.finish().await
+        exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
     };
     let server = support::movable::serve(&runtime, NonZeroUsize::new(CONNECTIONS).unwrap(), handler);
     let address = server.local_addr();

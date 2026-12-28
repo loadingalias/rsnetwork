@@ -151,7 +151,7 @@ impl Socket for TcpStream {
 /// loop {
 ///     // Call each connection: only its calls drive it.
 ///     if let Some((stream, _head)) = server.request(now())? {
-///         let hello = Response { status: Status::new(200)?, fields: &[], length: Some(5) };
+///         let hello = Response { status: Status::OK, fields: &[], length: Some(5) };
 ///         answered = server.respond(stream, &hello, now())?;
 ///         server.write(stream, &Lease::from(b"hello".to_vec()), now())?;
 ///         server.finish(stream, now())?;

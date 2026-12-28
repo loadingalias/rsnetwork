@@ -24,9 +24,9 @@ use rsasync::driver::Backend;
 use rsasync::driver::TcpOptions;
 use rsasync::event::Event;
 use rsasync::runtime::{Builder, ReceiveBuffers, Runtime};
-use rsnetwork::client::{self};
+use rsnetwork::client;
 use rsnetwork::host::Pools;
-use rsnetwork::server::{self};
+use rsnetwork::server;
 use rsnetwork::tls::{
     CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, RECORD_BYTES_MAX, Resumption,
     ServerConfig, ServerOptions, Trust,

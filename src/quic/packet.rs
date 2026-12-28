@@ -12,6 +12,7 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::ops::Range;
 
+use rscrypto::traits::ct::with_data_independent_timing;
 use rscrypto_rustls::quic as provider;
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rustls::crypto::SecureRandom;
@@ -475,7 +476,7 @@ impl<'a> Protected<'a> {
         };
         let (first, rest) = packet.split_first_mut().expect("a header has its first byte");
         let numbers = &mut rest[number - 1..number - 1 + NUMBER_MAX];
-        if key.decrypt_in_place(&sample, first, numbers).is_err() {
+        if with_data_independent_timing(|| key.decrypt_in_place(&sample, first, numbers)).is_err() {
             return Err(OpenError::Short);
         }
         let number_len = usize::from(*first & 0x3) + 1;
@@ -537,7 +538,7 @@ impl Unmasked<'_> {
         let (datagrams, header) = self.inner.take().expect("the packet is there until it leaves");
         let packet = datagrams.bytes_mut(header.end());
         let (head, payload) = packet.split_at_mut(self.payload.start);
-        let opened = key.decrypt_in_place(self.number, head, payload, None);
+        let opened = with_data_independent_timing(|| key.decrypt_in_place(self.number, head, payload, None));
         let plaintext = opened.map(<[u8]>::len);
         let bytes = datagrams.take(header.end());
         let plaintext = plaintext.map_err(|_| OpenError::Authentication)?;
@@ -880,9 +881,7 @@ impl<'a> Builder<'a> {
         let payload_at = self.at + self.number_len;
         let (head, rest) = self.out[..end].split_at_mut(payload_at);
         let (payload, tag) = rest.split_at_mut(self.end - payload_at);
-        let sealed = keys
-            .packet
-            .encrypt_in_place(self.number, head, payload, None)
+        let sealed = with_data_independent_timing(|| keys.packet.encrypt_in_place(self.number, head, payload, None))
             .map_err(|_| BuildError::Seal)?;
         tag.copy_from_slice(sealed.as_ref());
         let sample_at = self.at + NUMBER_MAX;
@@ -891,8 +890,7 @@ impl<'a> Builder<'a> {
             .expect("the sample is in the packet");
         let (first, rest) = self.out.split_first_mut().expect("a header has its first byte");
         let numbers = &mut rest[self.at - 1..self.at - 1 + self.number_len];
-        keys.header
-            .encrypt_in_place(&sample, first, numbers)
+        with_data_independent_timing(|| keys.header.encrypt_in_place(&sample, first, numbers))
             .map_err(|_| BuildError::Seal)?;
         Ok(end)
     }

@@ -104,7 +104,7 @@ fn echo(
         };
         let body = Lease::from(region.into_inner());
         let response = if complete {
-            Response { status: Status::new(200)?, fields: &[], length: Some(body.initialized() as u64) }
+            Response { status: Status::OK, fields: &[], length: Some(body.initialized() as u64) }
         } else {
             Response { status: Status::new(413)?, fields: &[], length: Some(0) }
         };
@@ -121,9 +121,9 @@ fn echo(
 }
 ```
 
-A declared length ends the body at its last byte, so a response with the length `Some(0)` finishes at `respond`.
-On HTTP/2, the DATA frame of the last byte ends the stream, and a response to HEAD or a status of 204 or 304 also finishes at `respond`.
-Call `finish` for other responses, including an HTTP/1 response to HEAD with a positive representation length.
+A response with the length `Some(0)`, a response to HEAD, and a status of 204 or 304 finish at `respond`. Call `finish` for each other response.
+A declared length ends the body at its last byte. On HTTP/2, the DATA frame of that byte ends the stream.
+On a binding, `exchange.respond_with(status, &fields, &data)` sends a whole response with one call: the head with the length of `data`, the body, and its end.
 To send HTTP/2 trailers after a body of declared length, use `respond_streaming`, then `finish_with_trailers`.
 An unknown length selects chunks on HTTP/1.1. On HTTP/1.0, the body ends at connection close. On HTTP/2, it ends with the stream.
 
@@ -246,16 +246,14 @@ each body byte and the end of the stream. See [HTTP/3](http3.md#serve-and-send-f
 
 ## Advertise HTTP/3
 
-`advertise(Some(AltSvc { port, max_age }))` makes each later response head of the connection carry
-`alt-svc: h3=":<port>"; ma=<seconds>` (RFC 7838; RFC 9114, section 3.1.1). A client then learns
-that the same host serves HTTP/3 on that UDP port. `advertise(None)` stops it. A response whose
-fields have their own `alt-svc` field keeps it, and gets no second one. Give an endpoint only
-while it accepts connections. [rsasync](rsasync.md#serve-all-three-http-versions) and
+Make one `Arc<Advertisement>` for the TCP connections of a server, and give it to `advertise` on
+each one. It starts with no endpoint. `advertisement.set(Some(AltSvc { port, max_age }))` makes each
+later response head carry `alt-svc: h3=":<port>"; ma=<seconds>` (RFC 7838; RFC 9114, section
+3.1.1). A client then learns that the same host serves HTTP/3 on that UDP port.
+`advertisement.set(None)` stops it on each connection. A response whose fields have their own
+`alt-svc` field keeps it, and gets no second one. Give an endpoint only while it accepts
+connections. [rsasync](rsasync.md#serve-all-three-http-versions) and
 [Tokio](http3.md#serve-http3-on-tokio) manage the field for their combined servers.
-
-For a group of TCP connections, make one `Arc::new(Advertisement::new(alt_svc))`.
-Call `advertise_while(advertisement.clone())` on each connection.
-Call `advertisement.withdraw()` when the listener stops. Each later response omits the automatic field.
 
 ## Cancel
 

@@ -187,7 +187,7 @@ fn exchange(client: &mut client::Http, server: &mut Http) -> Vec<u8> {
         length: Some(0),
     };
     let ok = Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length: Some(2),
     };

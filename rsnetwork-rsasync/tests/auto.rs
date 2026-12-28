@@ -30,13 +30,13 @@ use rsnetwork::drive::{Error, Kind};
 use rsnetwork::message::Version;
 use rsnetwork::quic;
 use rsnetwork::tls::ClientConfig;
-use rsnetwork::value::{Authority, Field, Scheme, Target};
+use rsnetwork::value::{Authority, Field, Scheme, Status, Target};
 use rsnetwork_rsasync::client::{Client, Dialer};
 use rsnetwork_rsasync::quic::{Endpoint, Settings};
 use rsnetwork_rsasync::server::{AnyExchange, Http3Listener};
 use rsnetwork_rsasync::{Blocking, Clock, Tcp, Udp};
 use support::datagrams::{bound, listeners};
-use support::{Count, PATIENCE, SERVER, budget, ok, pools, within};
+use support::{Count, PATIENCE, SERVER, budget, pools, within};
 
 const ROTATED: (&[u8], &[u8]) = (
     include_bytes!("../../tests/tls/rotated.der"),
@@ -87,11 +87,8 @@ async fn answer<S: Tcp>(mut exchange: AnyExchange<S>, script: Script) -> Result<
     let field = value
         .as_ref()
         .map(|value| Field::new(b"alt-svc", value.as_bytes()).unwrap());
-    let mut response = ok(Some(2));
-    response.fields = field.as_slice();
-    exchange.respond(&response).await?;
-    exchange.write(&Lease::from(&b"ok"[..])).await?;
-    exchange.finish().await
+    let ok = Lease::from(&b"ok"[..]);
+    exchange.respond_with(Status::OK, field.as_slice(), &ok).await
 }
 
 /// A relay on loopback that forwards each datagram between one client and the server that the

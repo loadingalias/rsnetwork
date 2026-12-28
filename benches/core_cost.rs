@@ -323,7 +323,7 @@ fn cell(transport: Transport, batch: usize, responses: u64) -> Result<Cost> {
         length: Some(0),
     };
     let ok = Response {
-        status: Status::new(200)?,
+        status: Status::OK,
         fields: &[],
         length: Some(1024),
     };

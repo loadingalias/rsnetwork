@@ -121,8 +121,8 @@ If TCP input ends inside a record, the read returns `Kind::Partial` with
 ## Write progress
 
 `written()` counts the plaintext bytes that `write` accepted. `sent()` counts the plaintext in
-complete records that the transport accepted. Each record holds at most 16 KiB.
-Neither count tells you how much the peer read.
+complete records that the transport accepted. Each record holds at most 16 KiB, and can hold the
+bytes of several writes. Neither count tells you how much the peer read.
 
 The stream seals at most one record, of at most 16 KiB, for each entry of its queue before the
 transport accepts them. The written regions after them wait as views, with no copy. When the queue

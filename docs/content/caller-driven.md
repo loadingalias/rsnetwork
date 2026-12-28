@@ -132,7 +132,7 @@ while let Some(event) = connection.drive(now)? {
     if let ServerEvent::Request(_) = event {
         let (server, outbound) = connection.parts();
         let head = Backing::from(Vec::with_capacity(256));
-        server.respond(outbound, Status::new(200)?, &[], Framing::Length(5), head)?;
+        server.respond(outbound, Status::OK, &[], Framing::Length(5), head)?;
         server.send(outbound, &Lease::from(b"hello".to_vec()))?;
         server.finish(outbound)?;
     }
@@ -310,7 +310,7 @@ let (mut answered, mut response, mut received, mut closed) = (false, None, Vec::
 loop {
     // Call each connection: only its calls drive it.
     if let Some((stream, _head)) = server.request(now())? {
-        let hello = Response { status: Status::new(200)?, fields: &[], length: Some(5) };
+        let hello = Response { status: Status::OK, fields: &[], length: Some(5) };
         answered = server.respond(stream, &hello, now())?;
         server.write(stream, &Lease::from(b"hello".to_vec()), now())?;
         server.finish(stream, now())?;

@@ -12,7 +12,7 @@ use core::task::{Context, Poll, Waker};
 #[cfg(feature = "http")]
 use std::sync::Arc;
 
-use rstypes::buffer::{BufferMut, Lease, WriteLoan};
+use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
@@ -35,7 +35,7 @@ use crate::message::{RequestHead, ResponseHead, Stream};
 use crate::priority::Priority;
 use crate::server::{self, Closed, Delivery, Response};
 use crate::tls::{ExportError, Negotiated};
-use crate::value::Field;
+use crate::value::{Field, MethodKind, Status};
 use crate::{qpack, quic};
 
 const NOT_HTTP: Error = Error::new(Kind::Misuse, "the QUIC connection carries no HTTP/3");
@@ -394,6 +394,16 @@ pub struct Server<S: Socket> {
     connection: Connection<S>,
 }
 
+/// A clone is another handle of the connection, for example to call [`shutdown`](Server::shutdown)
+/// while a task waits in [`request`](Server::request).
+impl<S: Socket> Clone for Server<S> {
+    fn clone(&self) -> Self {
+        Self {
+            connection: self.connection.clone(),
+        }
+    }
+}
+
 impl<S: Socket> fmt::Debug for Server<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Server").finish_non_exhaustive()
@@ -516,6 +526,19 @@ impl<S: Socket> Exchange<S> {
             Ok(core.server()?.respond(transport, stream, response, now)?.then_some(()))
         };
         self.connection.http(Some(stream), respond).await
+    }
+
+    /// Sends a whole response, as [`respond_with`](StreamExchange::respond_with) of the other
+    /// versions does.
+    pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
+        let length = Some(data.initialized() as u64);
+        let response = Response { status, fields, length };
+        self.respond(&response).await?;
+        if length == Some(0) || response.bodiless(MethodKind::of(self.head.method())) {
+            return Ok(());
+        }
+        self.write(data).await?;
+        self.finish().await
     }
 
     /// Sends a streaming head, as [`server::Http3::respond_streaming`] does.
@@ -1091,6 +1114,11 @@ impl<B: Share<Connection = server::Http>, S: Socket> Any<B, S> {
     /// Sends the head of `response`.
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
         each!(self, exchange => exchange.respond(response).await)
+    }
+
+    /// Sends a whole response: its head, with the length of `data`, and `data` as its body.
+    pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
+        each!(self, exchange => exchange.respond_with(status, fields, data).await)
     }
 
     /// Sends a streaming head: on HTTP/1.1, only chunked framing carries trailers.

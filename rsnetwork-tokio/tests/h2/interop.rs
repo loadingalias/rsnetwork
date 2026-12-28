@@ -269,7 +269,7 @@ fn pattern(bytes: usize) -> Vec<u8> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).expect("a valid status"),
+        status: Status::OK,
         fields: &[],
         length,
     }
@@ -304,8 +304,7 @@ async fn route(
             }
         });
     }
-    let path = exchange.head().target().as_bytes().to_vec();
-    match path.as_slice() {
+    match exchange.head().target().as_bytes() {
         b"/echo" => echo(&mut exchange).await,
         b"/trailers" => {
             exchange.respond(&ok(None)).await?;
@@ -333,18 +332,13 @@ async fn route(
             Ok(())
         }
         b"/shutdown" => {
-            exchange.respond(&ok(Some(7))).await?;
-            exchange.write(&Lease::from(&b"closing"[..])).await?;
-            exchange.finish().await?;
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"closing"[..]))
+                .await?;
             shutdown.notify_one();
             Ok(())
         }
-        b"/1k" => {
-            discard(&mut exchange).await?;
-            exchange.respond(&ok(Some(1024))).await?;
-            exchange.write(&Lease::from(&KIB[..])).await?;
-            exchange.finish().await
-        }
+        b"/1k" => exchange.respond_with(Status::OK, &[], &Lease::from(&KIB[..])).await,
         b"/urgency/high" | b"/urgency/low" => {
             both.wait().await;
             exchange.respond(&ok(u64::try_from(URGENCY_BYTES).ok())).await?;
@@ -373,18 +367,15 @@ async fn route(
         }
         b"/" => {
             discard(&mut exchange).await?;
-            exchange.respond(&ok(Some(16))).await?;
-            exchange.write(&Lease::from(&b"rsnetwork h2spec"[..])).await?;
-            exchange.finish().await
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"rsnetwork h2spec"[..]))
+                .await
         }
         _ => {
             discard(&mut exchange).await?;
-            let missing = Response {
-                status: Status::new(404).expect("a valid status"),
-                fields: &[],
-                length: Some(0),
-            };
-            exchange.respond(&missing).await
+            exchange
+                .respond_with(Status::NOT_FOUND, &[], &Lease::from(&b""[..]))
+                .await
         }
     }
 }
@@ -455,7 +446,7 @@ async fn page(exchange: &mut Exchange, html: &'static str) -> core::result::Resu
     discard(exchange).await?;
     let length = u64::try_from(html.len()).map_err(|_| drive::Error::new(Kind::Misuse, "the page length"))?;
     let page = Response {
-        status: Status::new(200).expect("a valid status"),
+        status: Status::OK,
         fields: &[field(b"content-type", b"text/html; charset=utf-8")],
         length: Some(length),
     };

@@ -1018,7 +1018,7 @@ pub(crate) fn serve(input: &[u8], transport: impl Carry, schedule: Schedule) -> 
         send(&mut owed, || {
             let (server, outbound) = connection.parts();
             let head = Backing::from(Vec::with_capacity(256));
-            server.respond(outbound, Status::new(200).unwrap(), &[], Framing::Length(0), head)?;
+            server.respond(outbound, Status::OK, &[], Framing::Length(0), head)?;
             server.finish(outbound)
         })
     });

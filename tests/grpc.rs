@@ -105,7 +105,7 @@ fn request<'a>(metadata: &'a [Field<'a>], message_bytes: u32) -> Request<'a> {
 /// A response head of status 200 with `fields`, whose body stays open for trailers.
 fn head<'a>(fields: &'a [Field<'a>]) -> Response<'a> {
     Response {
-        status: value::Status::new(200).unwrap(),
+        status: value::Status::OK,
         fields,
         length: None,
     }

@@ -134,7 +134,7 @@ fn a_client_and_a_server_exchange_through_memory_with_injected_time() {
     let (engine, outbound) = server.parts();
     let head = Backing::from(Vec::with_capacity(256));
     engine
-        .respond(outbound, Status::new(200).unwrap(), &[], Framing::Length(2), head)
+        .respond(outbound, Status::OK, &[], Framing::Length(2), head)
         .unwrap();
     engine.send(outbound, &Lease::from(b"ok".to_vec())).unwrap();
     engine.finish(outbound).unwrap();
@@ -220,7 +220,7 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
     let (engine, outbound) = server.parts();
     let head = Backing::from(Vec::with_capacity(256));
     engine
-        .respond(outbound, Status::new(200).unwrap(), &[], Framing::Length(0), head)
+        .respond(outbound, Status::OK, &[], Framing::Length(0), head)
         .unwrap();
     engine.finish(outbound).unwrap();
     drive(&mut server, at(1));
@@ -290,7 +290,7 @@ fn a_connection_that_drops_before_its_release_reports_the_outstanding_output() {
     let (engine, outbound) = server.parts();
     let head = Backing::from(Vec::with_capacity(256));
     engine
-        .respond(outbound, Status::new(200).unwrap(), &[], Framing::Chunked, head)
+        .respond(outbound, Status::OK, &[], Framing::Chunked, head)
         .unwrap();
     engine.send(outbound, &Lease::from(b"hello".to_vec())).unwrap();
     engine.finish(outbound).unwrap();

@@ -39,7 +39,7 @@ use rsnetwork::h2::frame::ErrorCode;
 use rsnetwork::priority::{Priority, Urgency};
 use rsnetwork::server::{Closed, Delivery};
 use rsnetwork::tls::RECORD_BYTES_MAX;
-use rsnetwork::value::{Authority, Field, Method, Target};
+use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use rsnetwork_tokio::server::{Exchange, Http, Report, Server};
 use rsnetwork_tokio::{Clock, Pools, Socket};
 use support::{ALERT_RECORD, Held, Last, PATIENCE, Proxy, Transport, ok, on_each_runtime};
@@ -188,9 +188,7 @@ fn a_slow_body_meets_its_deadline_on_its_stream_while_another_task_drives_the_co
                             release.notified().await;
                             return Ok(());
                         }
-                        exchange.respond(&ok(Some(2))).await?;
-                        exchange.write(&Lease::from(&b"ok"[..])).await?;
-                        exchange.finish().await
+                        exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
                     }
                 }
             };
@@ -378,9 +376,7 @@ fn a_stream_that_ends_with_no_call_resets_while_another_stream_waits() {
                             }
                         }
                         release.notified().await;
-                        exchange.respond(&ok(Some(2))).await?;
-                        exchange.write(&Lease::from(&b"ok"[..])).await?;
-                        exchange.finish().await
+                        exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
                     }
                 }
             };
@@ -470,9 +466,10 @@ fn a_close_after_the_exchange_sends_close_notify_and_releases_both_ends() {
         let serving = tokio::spawn(async move {
             let mut server = support::h2_server(Transport::Tls, &listener).await;
             let mut exchange = server.request().await.unwrap().expect("a request");
-            exchange.respond(&ok(Some(4))).await.unwrap();
-            exchange.write(&Lease::from(&b"done"[..])).await.unwrap();
-            exchange.finish().await.unwrap();
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"done"[..]))
+                .await
+                .unwrap();
             drop(exchange);
             assert!(server.request().await.unwrap().is_none());
             server.close().await.unwrap()
@@ -742,9 +739,7 @@ fn a_close_of_the_server_drains_accepted_streams_refuses_new_ones_and_joins_each
                     let proceeding = proceed.notified();
                     started.send(()).unwrap();
                     proceeding.await;
-                    exchange.respond(&ok(Some(2))).await?;
-                    exchange.write(&Lease::from(&b"ok"[..])).await?;
-                    exchange.finish().await
+                    exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
                 }
             }
         };

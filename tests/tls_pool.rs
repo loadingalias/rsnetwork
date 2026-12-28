@@ -270,7 +270,7 @@ fn a_steady_exchange_sends_and_receives_in_slots_of_the_pool_with_no_allocation(
 }
 
 #[test]
-fn writes_before_one_output_seal_into_one_slot_as_one_output() {
+fn writes_before_one_output_seal_into_one_slot_as_one_record() {
     let mut pool = pool(4);
     let (mut client, _server) = connected(&mut pool);
     for _ in 0..3 {
@@ -278,10 +278,10 @@ fn writes_before_one_output_seal_into_one_slot_as_one_output() {
     }
     // A TLS 1.3 record adds a 5-byte header, its content type, and a 16-byte tag.
     let output = client.stream.output(&mut pool).unwrap();
-    assert_eq!(output.region.initialized(), 3 * (5 + QUERY.len() + 1 + 16));
+    assert_eq!(output.region.initialized(), 5 + 3 * QUERY.len() + 1 + 16);
     assert!(
         client.stream.output(&mut pool).is_none(),
-        "one output holds the three records"
+        "one output holds the three writes"
     );
 }
 
@@ -421,11 +421,12 @@ fn a_partial_record_completes_while_the_reader_keeps_the_first(slots: u32) -> u6
     let mut pool = pool(slots);
     let (mut client, mut server) = connected(&mut pool);
     let record = Lease::from(vec![b'r'; 10_000]);
-    client.stream.write(&record, now()).unwrap();
-    client.stream.write(&record, now()).unwrap();
-    // The client seals into its own output, as a peer with no pool does, so each record stays
-    // whole: a slot of the pool would end the second record at its own end.
-    client.pump(&mut small_slots());
+    // The client seals each write into its own output, as a peer with no pool does, so each record
+    // stays whole: a slot of the pool would end the second record at its own end.
+    for _ in 0..2 {
+        client.stream.write(&record, now()).unwrap();
+        client.pump(&mut small_slots());
+    }
     server.pump(&mut pool);
     let Some(Part::Data(first)) = server.stream.next(now()).unwrap() else {
         panic!("the first record did not open");

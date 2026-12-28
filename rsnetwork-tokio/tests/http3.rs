@@ -24,7 +24,7 @@ use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::Delivery;
 use rsnetwork::tls;
-use rsnetwork::value::Target;
+use rsnetwork::value::{Status, Target};
 use rsnetwork_tokio::quic::{Endpoint, Http3, Http3Client, Settings};
 use rsnetwork_tokio::server::{Exchange, Server};
 use rsnetwork_tokio::{Clock, Pools};
@@ -88,9 +88,10 @@ fn a_finished_response_completes_at_the_acknowledgement_and_a_cancel_of_the_clie
         let (server, client, connection, mut accepted) = ends().await;
         let serving = tokio::spawn(async move {
             let mut whole = accepted.request().await.unwrap().unwrap();
-            whole.respond(&ok(Some(5))).await.unwrap();
-            whole.write(&Lease::from(&b"hello"[..])).await.unwrap();
-            whole.finish().await.unwrap();
+            whole
+                .respond_with(Status::OK, &[], &Lease::from(&b"hello"[..]))
+                .await
+                .unwrap();
             let mut cut = accepted.request().await.unwrap().unwrap();
             let length = 3 << 14;
             cut.respond(&ok(Some(length))).await.unwrap();
@@ -146,9 +147,10 @@ fn a_stalled_body_meets_its_deadline_and_another_request_of_the_connection_goes_
             stalled.respond(&ok(Some(10))).await.unwrap();
             stalled.write(&Lease::from(&b"four"[..])).await.unwrap();
             let mut other = accepted.request().await.unwrap().unwrap();
-            other.respond(&ok(Some(2))).await.unwrap();
-            other.write(&Lease::from(&b"ok"[..])).await.unwrap();
-            other.finish().await.unwrap();
+            other
+                .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+                .await
+                .unwrap();
             (accepted, stalled, other)
         });
         let deadline = Clock.deadline(Duration::from_millis(300));

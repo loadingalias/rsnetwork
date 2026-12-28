@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use rsnetwork::body::{Collect, Part};
-use rsnetwork::buffer::{Lease, Pool, WriteLoan};
+use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::{Io, Next, Tcp, Wait};
@@ -28,7 +28,7 @@ use rsnetwork::message::{RequestHead, ResponseHead, Stream};
 use rsnetwork::server::{self, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{RECORD_BYTES_MAX, ServerConfig};
-use rsnetwork::value::Field;
+use rsnetwork::value::{Field, Status};
 
 mod cases;
 
@@ -204,6 +204,23 @@ impl cases::Exchange for Exchange<'_> {
         responded?.ok_or(ENDED)
     }
 
+    async fn respond_with(&mut self, status: Status, data: &Lease) -> core::result::Result<(), Error> {
+        let (stream, length) = (self.stream, Some(data.initialized() as u64));
+        self.respond(&Response {
+            status,
+            fields: &[],
+            length,
+        })
+        .await?;
+        if length == Some(0) {
+            return Ok(());
+        }
+        self.write(data).await?;
+        self.link
+            .until(|server, now| queued(server.finish(stream, now)))?
+            .ok_or(ENDED)
+    }
+
     async fn write(&mut self, data: &Lease) -> core::result::Result<(), Error> {
         let stream = self.stream;
         self.link
@@ -217,13 +234,6 @@ impl cases::Exchange for Exchange<'_> {
             .link
             .until(|server, now| Ok(server.finish_with_trailers(stream, trailers, now)?.then_some(())));
         finished?.ok_or(ENDED)
-    }
-
-    async fn finish(&mut self) -> core::result::Result<(), Error> {
-        let stream = self.stream;
-        self.link
-            .until(|server, now| queued(server.finish(stream, now)))?
-            .ok_or(ENDED)
     }
 
     async fn next(&mut self) -> core::result::Result<Part, Error> {

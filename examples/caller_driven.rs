@@ -98,7 +98,7 @@ fn partial_io() -> Result<&'static str> {
                 ServerEvent::End(Outcome::Complete(None)) => {
                     let length = kept.iter().map(|data| data.bytes().len()).sum::<usize>();
                     let framing = Framing::Length(u64::try_from(length)?);
-                    engine.respond(outbound, Status::new(200)?, &[], framing, head())?;
+                    engine.respond(outbound, Status::OK, &[], framing, head())?;
                     for data in &kept {
                         engine.send(outbound, data)?;
                     }
@@ -165,7 +165,7 @@ fn backpressure() -> Result<&'static str> {
             if let ServerEvent::Request(_) = event {
                 // A one-shot body: the application produces its bytes once, in order.
                 let framing = Framing::from(&Body::OneShot { length: Some(total) });
-                engine.respond(outbound, Status::new(200)?, &[], framing, head())?;
+                engine.respond(outbound, Status::OK, &[], framing, head())?;
                 responding = true;
             }
             Ok(())
@@ -304,7 +304,7 @@ fn cancellation() -> Result<&'static str> {
             if let ServerEvent::Request(_) = event {
                 // A one-shot body of unknown length goes in chunks.
                 let framing = Framing::from(&Body::OneShot { length: None });
-                engine.respond(outbound, Status::new(200)?, &[], framing, head())?;
+                engine.respond(outbound, Status::OK, &[], framing, head())?;
                 responding = true;
             }
             Ok(())
@@ -362,7 +362,7 @@ fn shutdown() -> Result<&'static str> {
         server.drive(clock.now(), |engine, outbound, event| {
             if let ServerEvent::Request(_) = event {
                 let framing = Framing::from(&Body::OneShot { length: None });
-                engine.respond(outbound, Status::new(200)?, &[], framing, head())?;
+                engine.respond(outbound, Status::OK, &[], framing, head())?;
                 responding = true;
             }
             Ok(())

@@ -19,7 +19,7 @@ use rsasync::runtime::Runtime;
 use rsnetwork::bind::auto::Config;
 use rsnetwork::buffer::Lease;
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::server::{self, Response};
+use rsnetwork::server::{self};
 use rsnetwork::time::Deadline;
 use rsnetwork::tls::{self, ServerConfig};
 use rsnetwork::value::{Field, Status};
@@ -63,20 +63,13 @@ impl Binding for Local<'_> {
         let limits = (server::Limits::DEFAULT, tls::Limits::DEFAULT);
         let make = move || server::Http::tls(&tcp, limits, Clock.domain(), &budget);
         let http3 = Http3Listener::new(Settings::SERVER, pools()?, listeners(h3)?);
-        let status = Status::new(200)?;
         let handler = move |mut exchange: AnyExchange<TcpStream>| async move {
             let value = alt_svc.map(|port| format!("h3=\":{port}\""));
             let field = (value.as_deref().map(|value| Field::new(b"alt-svc", value.as_bytes())))
                 .transpose()
                 .map_err(|_| Error::new(Kind::Misuse, "an invalid alt-svc value"))?;
-            let response = Response {
-                status,
-                fields: field.as_slice(),
-                length: Some(2),
-            };
-            exchange.respond(&response).await?;
-            exchange.write(&Lease::from(&b"ok"[..])).await?;
-            exchange.finish().await
+            let ok = Lease::from(&b"ok"[..]);
+            exchange.respond_with(Status::OK, field.as_slice(), &ok).await
         };
         let accept = Accept::new(NonZeroUsize::new(16).ok_or("no connections")?);
         let server = Server::serve_all(&mut handle, LOOPBACK, accept, pools()?, make, http3, handler).await?;

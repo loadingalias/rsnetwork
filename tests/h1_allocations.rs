@@ -34,7 +34,7 @@ fn a_request_and_its_response_head_need_no_allocation_and_no_body_copy() {
         assert_eq!(head.framing(), Framing::Length(5));
         assert_eq!(head.fields().count(), 2);
         let body = received.view(head.consumed()..head.consumed() + 5).unwrap();
-        write_head(&mut out, Status::new(200).unwrap(), &[], Framing::Length(5)).unwrap();
+        write_head(&mut out, Status::OK, &[], Framing::Length(5)).unwrap();
         (head.consumed(), body)
     });
     assert_eq!(count, 0);

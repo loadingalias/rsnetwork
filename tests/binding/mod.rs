@@ -255,7 +255,7 @@ pub(crate) fn get() -> Request<'static> {
 
 pub(crate) fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length,
     }

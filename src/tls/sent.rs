@@ -14,10 +14,8 @@ use crate::drive::{Accepted, Error, reserve};
 struct Mark {
     /// The offset of the ciphertext after the record.
     end: u64,
-    /// The plaintext bytes of the record.
-    len: u64,
-    /// The record holds body bytes.
-    payload: bool,
+    /// The plaintext since the start, through the record.
+    plaintext: Accepted,
 }
 
 /// The data records that the transport has not accepted, and the plaintext of the ones that it
@@ -51,32 +49,25 @@ impl Sent {
         self.max - self.marks.len()
     }
 
-    /// Marks a record of `len` plaintext bytes whose ciphertext ends at `end`. The caller checked
-    /// that a mark is free.
-    pub(super) fn push(&mut self, end: u64, len: usize, payload: bool) {
+    /// Marks a record whose ciphertext ends at `end`, and whose last byte ends `plaintext`. The caller
+    /// checked that a mark is free.
+    pub(super) fn push(&mut self, end: u64, plaintext: Accepted) {
         assert!(self.free() > 0, "the record layer seals data only when a mark is free");
-        self.marks.push_back(Mark {
-            end,
-            len: len as u64,
-            payload,
-        });
+        self.marks.push_back(Mark { end, plaintext });
     }
 
     /// Drops the marks of the records that the transport accepted, when it accepted `accepted`
     /// bytes of the ciphertext.
     pub(super) fn settle(&mut self, accepted: u64) {
         while let Some(mark) = self.marks.pop_front_if(|mark| mark.end <= accepted) {
-            self.done.add(mark.len, mark.payload);
+            self.done = mark.plaintext;
         }
     }
 
     /// The plaintext whose records the transport accepted, when it accepted `accepted` bytes of
     /// the ciphertext. A record counts when each of its bytes went.
     pub(super) fn sent(&self, accepted: u64) -> Accepted {
-        let mut sent = self.done;
-        for mark in self.marks.iter().take_while(|mark| mark.end <= accepted) {
-            sent.add(mark.len, mark.payload);
-        }
-        sent
+        let marks = self.marks.iter().take_while(|mark| mark.end <= accepted);
+        marks.last().map_or(self.done, |mark| mark.plaintext)
     }
 }

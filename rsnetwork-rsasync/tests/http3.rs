@@ -19,6 +19,7 @@ use rsnetwork::drive::{Error, Kind};
 use rsnetwork::message::{ResponseHead, Version};
 use rsnetwork::quic::{self, Limits};
 use rsnetwork::server::Delivery;
+use rsnetwork::value::Status;
 use rsnetwork_rsasync::quic::{Endpoint, Http3, Http3Client, Settings};
 use rsnetwork_rsasync::server::{AnyExchange, Http3Listener};
 use rsnetwork_rsasync::{Clock, Tcp, Udp};
@@ -69,9 +70,10 @@ async fn deadline<S: Udp>() {
 
     let mut quick = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
     let mut whole = connection.request().await.unwrap().unwrap();
-    whole.respond(&ok(Some(2))).await.unwrap();
-    whole.write(&Lease::from(&b"ok"[..])).await.unwrap();
-    whole.finish().await.unwrap();
+    whole
+        .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+        .await
+        .unwrap();
     assert_matches!(slow.read_into(&mut prefix).await, Err(error) if error.kind() == Kind::Deadline);
     assert_eq!(slow.delivered(), 4);
     assert_eq!(quick.response().await.unwrap().status().code(), 200);
@@ -109,14 +111,12 @@ async fn answer<S: Tcp>(mut exchange: AnyExchange<S>) -> Result<(), Error> {
         _ => b"h1",
     };
     assert_matches!(exchange.next().await?, Part::End(Outcome::Complete(None)));
-    let mut response = ok(Some(2));
-    let fields = [rsnetwork::value::Field::new(b"alt-svc", b"clear").unwrap()];
-    if exchange.head().target().as_bytes() == b"/clear" {
-        response.fields = &fields;
-    }
-    exchange.respond(&response).await?;
-    exchange.write(&Lease::from(body)).await?;
-    exchange.finish().await
+    let clear = [rsnetwork::value::Field::new(b"alt-svc", b"clear").unwrap()];
+    let fields = match exchange.head().target().as_bytes() {
+        b"/clear" => &clear[..],
+        _ => &[],
+    };
+    exchange.respond_with(Status::OK, fields, &Lease::from(body)).await
 }
 
 fn check(head: &ResponseHead, version: Version, advertisement: Option<&[u8]>) {

@@ -125,10 +125,12 @@ impl fmt::Debug for Group {
 }
 
 impl Group {
-    /// A TCP failure stops the UDP workers before they can dispatch a request.
-    async fn start<T>(mut self, tcp: Result<T, Error>) -> Result<(T, Self), Error> {
-        if tcp.is_err() {
-            self.stop(Clock.deadline(Duration::ZERO));
+    /// A TCP failure stops the UDP workers before they can dispatch a request. Else the TCP server
+    /// advertises `alt_svc` from here.
+    async fn start<T>(mut self, tcp: Result<T, Error>, alt_svc: AltSvc) -> Result<(T, Self), Error> {
+        match tcp {
+            Ok(_) => self.advert.set(Some(alt_svc)),
+            Err(_) => self.stop(Clock.deadline(Duration::ZERO)),
         }
         self.shared.start.send(self.advert.clone());
         match tcp {
@@ -141,7 +143,7 @@ impl Group {
     }
 
     pub(crate) fn stop(&self, deadline: Deadline) {
-        self.advert.withdraw();
+        self.advert.set(None);
         self.shared.stop.send(deadline);
     }
 
@@ -154,7 +156,7 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        self.advert.withdraw();
+        self.advert.set(None);
         for task in &self.tasks {
             task.cancel();
         }
@@ -264,12 +266,13 @@ impl local::Server {
         .map_err(|error| (Conflict::None, error))?;
         let udp = Group {
             shared,
-            advert: Arc::new(Advertisement::new(AltSvc {
-                port: address.port(),
-                max_age: http3.max_age,
-            })),
+            advert: Arc::default(),
             workers: Some(workers),
             tasks,
+        };
+        let alt_svc = AltSvc {
+            port: address.port(),
+            max_age: http3.max_age,
         };
         let advert = udp.advert.clone();
         let make = move || make().map(|server| advertise(server, &advert));
@@ -282,7 +285,7 @@ impl local::Server {
             _ => Conflict::None,
         };
         let (mut server, udp) = udp
-            .start(tcp.map_err(group::start_error))
+            .start(tcp.map_err(group::start_error), alt_svc)
             .await
             .map_err(|error| (conflict, error))?;
         server.http3 = Some(udp);
@@ -337,26 +340,27 @@ impl movable::Server {
             .map_err(|refused| spawn_refusal(refused.reason()))?;
         let udp = Group {
             shared,
-            advert: Arc::new(Advertisement::new(AltSvc {
-                port: address.port(),
-                max_age: http3.max_age,
-            })),
+            advert: Arc::default(),
             workers: None,
             tasks: vec![task],
+        };
+        let alt_svc = AltSvc {
+            port: address.port(),
+            max_age: http3.max_age,
         };
         let advert = udp.advert.clone();
         let make = move || make().map(|server| advertise(server, &advert));
         let tcp = Self::serve(listener, connections_max, pools, make, move |e| {
             handler(AnyExchange::Stream(e))
         });
-        let (mut server, udp) = udp.start(tcp).await?;
+        let (mut server, udp) = udp.start(tcp, alt_svc).await?;
         server.http3 = Some(udp);
         Ok(server)
     }
 }
 
 fn advertise(mut server: Core, advert: &Arc<Advertisement>) -> Core {
-    server.advertise_while(advert.clone());
+    server.advertise(advert.clone());
     server
 }
 
@@ -370,7 +374,7 @@ async fn accept_quic<S: Tcp>(
 ) -> Counts {
     let tally = DropGuard::new(S::rc(tally), |tally| tally.cancel());
     let advert = poll_fn(|cx| shared.start.poll(index, cx).map_or(Poll::Pending, Poll::Ready)).await;
-    let accepting = DropGuard::new(advert, |advert| advert.withdraw());
+    let accepting = DropGuard::new(advert, |advert| advert.set(None));
     loop {
         let mut accepted = pin!(endpoint.accept_http3());
         let next = poll_fn(|cx| {

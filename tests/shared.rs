@@ -196,7 +196,7 @@ impl Memory {
     /// The server sends a response with no body to the request at `index` of its order.
     fn answer(&mut self, index: usize) {
         let response = Response {
-            status: Status::new(200).unwrap(),
+            status: Status::OK,
             fields: &[],
             length: Some(0),
         };

@@ -56,7 +56,7 @@ use rsnetwork::body::Collect;
 use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::server::{self, Response};
+use rsnetwork::server;
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rsnetwork_tokio::server::Server;
 use rsnetwork_tokio::{Clock, Pools};
@@ -65,7 +65,6 @@ let budget = Budget::new(NonZeroU64::new(1 << 24).expect("not zero"));
 // Each thread has 16 receive regions of 16 KiB, charged to the budget at its first use.
 let slot = Layout::array::<u8>(16 * 1024)?;
 let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
-let ok = Status::new(200)?;
 
 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 runtime.block_on(async {
@@ -78,11 +77,8 @@ runtime.block_on(async {
     };
     let connections = NonZeroUsize::new(1024).expect("not zero");
     // The handler runs once for each request, with its exchange.
-    let server = Server::serve(listener, connections, pools.clone(), make, move |mut exchange| async move {
-        let hello = Response { status: ok, fields: &[], length: Some(5) };
-        exchange.respond(&hello).await?;
-        exchange.write(&Lease::from(&b"hello"[..])).await?;
-        exchange.finish().await
+    let server = Server::serve(listener, connections, pools.clone(), make, |mut exchange| async move {
+        exchange.respond_with(Status::OK, &[], &Lease::from(&b"hello"[..])).await
     });
 
     let core = client::Http1::plain(client::Limits::DEFAULT, Clock.domain(), &budget)?;
@@ -293,7 +289,8 @@ until the exchange drops.
 Without a `Server`, make a connection with `server::Http::new` on a socket that you accepted, take
 each request with `request`, and call `close` when you are done with it. `close` gives the end of
 the connection as a `server::Closed`. Its drain waits for each exchange in flight, so drop or
-finish each exchange first.
+finish each exchange first. A clone of the connection is another handle of it: call its `shutdown`
+while a task waits in `request`.
 
 ## Cancellation and drop
 

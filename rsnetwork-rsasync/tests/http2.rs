@@ -40,7 +40,7 @@ use rsnetwork::h2;
 use rsnetwork::host::Pools;
 use rsnetwork::server::{self, Closed, Delivery};
 use rsnetwork::tls::RECORD_BYTES_MAX;
-use rsnetwork::value::{Method, Target};
+use rsnetwork::value::{Method, Status, Target};
 use rsnetwork_rsasync::server::{Exchange, Http, Report};
 use rsnetwork_rsasync::{Clock, Socket, Tcp, client};
 use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, ok, once, region, within};
@@ -289,9 +289,7 @@ each_mode! {
                         started.raise();
                         proceed.reach(1).await;
                     }
-                    exchange.respond(&ok(Some(2))).await?;
-                    exchange.write(&Lease::from(&b"ok"[..])).await?;
-                    exchange.finish().await
+                    exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
                 }
             }
         };
@@ -684,9 +682,7 @@ each_mode! {
                             release.reach(1).await;
                             return Ok(());
                         }
-                        exchange.respond(&ok(Some(2))).await?;
-                        exchange.write(&Lease::from(&b"ok"[..])).await?;
-                        exchange.finish().await
+                        exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await
                     }
                 }
             };
@@ -822,9 +818,7 @@ each_mode! {
             let serving = mode::spawn(async move {
                 let mut server = mode::h2_server(Transport::Tls, &mut listener).await;
                 let mut exchange = server.request().await.unwrap().expect("a request");
-                exchange.respond(&ok(Some(4))).await.unwrap();
-                exchange.write(&Lease::from(&b"done"[..])).await.unwrap();
-                exchange.finish().await.unwrap();
+                exchange.respond_with(Status::OK, &[], &Lease::from(&b"done"[..])).await.unwrap();
                 drop(exchange);
                 assert!(server.request().await.unwrap().is_none());
                 server.close().await.unwrap()

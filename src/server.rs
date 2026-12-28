@@ -52,7 +52,7 @@ mod http2;
 mod http3;
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::sync::Arc;
@@ -200,7 +200,7 @@ pub struct Linger {
 /// A response head: its status, its fields, and the length of its body.
 #[derive(Clone, Copy, Debug)]
 pub struct Response<'a> {
-    /// The status, for example `Status::new(200)?`. A status of 1xx refuses, but a 101 to an
+    /// The status, for example `Status::OK`. A status of 1xx refuses, but a 101 to an
     /// HTTP/1.1 request that asks to change the protocol.
     pub status: Status,
     /// The fields, in their order. `content-length` and `transfer-encoding` refuse: the length
@@ -224,6 +224,11 @@ impl Response<'_> {
             return Err(misuse("a response that changes the protocol has the length `None`"));
         }
         Ok(switches)
+    }
+
+    /// Whether the response to a request with `method` has no body, whatever its length says.
+    pub(crate) fn bodiless(&self, method: MethodKind) -> bool {
+        method == MethodKind::Head || (matches!(self.status.code(), 204 | 304) && !method.switches(self.status))
     }
 }
 
@@ -267,69 +272,45 @@ pub struct AltSvc {
     pub max_age: Duration,
 }
 
-/// The encoded `alt-svc` field of one HTTP/3 listener. All its TCP connections can share it.
-#[derive(Debug)]
-pub struct Advertisement {
-    value: [u8; 40],
-    len: AtomicUsize,
-}
+/// The HTTP/3 endpoint that the connections of a server advertise, or none. They share it, so a change
+/// reaches the next response of each one.
+#[derive(Debug, Default)]
+pub struct Advertisement(AtomicU64);
 
 impl Advertisement {
-    /// Encode the field once when the listener starts.
-    pub fn new(service: AltSvc) -> Self {
-        let mut value = [0; 40];
-        let len = AtomicUsize::new(service.value(&mut value).len());
-        Self { value, len }
+    /// Advertises `alt_svc` from now on, or no endpoint with `None`. Give an endpoint only while it
+    /// accepts connections.
+    pub fn set(&self, alt_svc: Option<AltSvc>) {
+        // The port has the low 16 bits, and port 0 is no endpoint.
+        let word = alt_svc.map_or(0, |AltSvc { port, max_age }| {
+            max_age.as_secs().min(u64::MAX >> 16) << 16 | u64::from(port)
+        });
+        self.0.store(word, Ordering::Relaxed);
     }
 
-    /// Stop advertising this listener, including on existing connections.
-    pub fn withdraw(&self) {
-        self.len.store(0, Ordering::Relaxed);
-    }
-}
-
-#[derive(Debug)]
-enum Advertised {
-    Fixed(Option<AltSvc>),
-    Shared(Arc<Advertisement>),
-}
-
-impl AltSvc {
-    /// The value of the field, in `out`.
-    fn value(self, out: &mut [u8; 40]) -> &[u8] {
-        let mut port = [0; 20];
-        let mut age = [0; 20];
+    /// The field for a response with `fields`, whose value goes to `out`. Gives `None` with no
+    /// endpoint, and when the handler gave its own `alt-svc` field.
+    fn field<'a>(&self, fields: &[Field<'_>], out: &'a mut [u8; 40]) -> Option<Field<'a>> {
+        let word = self.0.load(Ordering::Relaxed);
+        let port = word & u64::from(u16::MAX);
+        if port == 0 || fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"alt-svc")) {
+            return None;
+        }
+        let (mut port_digits, mut age_digits) = ([0; 20], [0; 20]);
         let parts: [&[u8]; 4] = [
             b"h3=\":",
-            h1::digits(u64::from(self.port), 10, &mut port),
+            h1::digits(port, 10, &mut port_digits),
             b"\"; ma=",
-            h1::digits(self.max_age.as_secs(), 10, &mut age),
+            h1::digits(word >> 16, 10, &mut age_digits),
         ];
         let mut len = 0;
         for part in parts {
             out[len..len + part.len()].copy_from_slice(part);
             len += part.len();
         }
-        &out[..len]
-    }
-
-    /// The field of the advertisement for a response with `fields`, or `None` when the handler
-    /// gave its own `alt-svc` field.
-    fn field<'a>(advertised: &Advertised, fields: &[Field<'_>], out: &'a mut [u8; 40]) -> Option<Field<'a>> {
-        let value = match advertised {
-            Advertised::Fixed(service) => (*service)?.value(out),
-            Advertised::Shared(ad) => {
-                let len = NonZeroUsize::new(ad.len.load(Ordering::Relaxed))?;
-                *out = ad.value;
-                &out[..len.get()]
-            }
-        };
-        if fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"alt-svc")) {
-            return None;
-        }
         Some(Field {
             name: b"alt-svc",
-            value,
+            value: &out[..len],
             never_indexed: false,
         })
     }
@@ -442,7 +423,7 @@ pub struct Http {
     /// The transport failed.
     reset: bool,
     /// The HTTP/3 endpoint that each response advertises.
-    advertised: Advertised,
+    advertised: Option<Arc<Advertisement>>,
     failure: Option<Error>,
     cleanup: Option<Error>,
     /// The connection can drop.
@@ -513,7 +494,7 @@ impl Http {
             lingering: None,
             input_ended: false,
             reset: false,
-            advertised: Advertised::Fixed(None),
+            advertised: None,
             failure: None,
             cleanup: None,
             closed: false,
@@ -642,11 +623,11 @@ impl Http {
         Ok(true)
     }
 
-    /// Sends the head of `response` to the request of `stream`, at `now`. A declared length ends
-    /// the body at its last byte, so a length of `Some(0)` finishes the response here. On HTTP/2,
-    /// the DATA frame of the last byte ends the stream, and a response to HEAD or a status of 204
-    /// or 304 also finishes here. For other responses, send any body bytes with
-    /// [`write`](Self::write), then call [`finish`](Self::finish).
+    /// Sends the head of `response` to the request of `stream`, at `now`. A length of `Some(0)`, a
+    /// request with HEAD, and a status of 204 or 304 finish the response here. For other responses,
+    /// send any body bytes with [`write`](Self::write), then call [`finish`](Self::finish). A
+    /// declared length ends the body at its last byte: on HTTP/2, the DATA frame of that byte ends
+    /// the stream.
     ///
     /// A 101 response to an HTTP/1.1 request that asks to change the protocol, and a 2xx response
     /// to CONNECT, change the protocol of the connection or the stream. Then the body in each
@@ -808,17 +789,11 @@ impl Http {
         }
     }
 
-    /// Advertises the HTTP/3 endpoint `alt_svc` in the `alt-svc` field of each later response head,
-    /// or no endpoint with `None`. A response whose fields have their own `alt-svc` field keeps it,
-    /// and gets no second one. Give an endpoint only while it accepts connections.
-    pub fn advertise(&mut self, alt_svc: Option<AltSvc>) {
-        self.advertised = Advertised::Fixed(alt_svc);
-    }
-
-    /// Applies [`advertise`](Self::advertise) while the endpoint accepts connections.
-    /// Each response head checks the shared state once when the server builds it.
-    pub fn advertise_while(&mut self, advertisement: Arc<Advertisement>) {
-        self.advertised = Advertised::Shared(advertisement);
+    /// Advertises the HTTP/3 endpoint of `advertisement` in the `alt-svc` field of each later response
+    /// head, while it has one. A response whose fields have their own `alt-svc` field keeps it, and
+    /// gets no second one.
+    pub fn advertise(&mut self, advertisement: Arc<Advertisement>) {
+        self.advertised = Some(advertisement);
     }
 
     /// Gives each stream whose exchange changed since the last call: a part or the end of its

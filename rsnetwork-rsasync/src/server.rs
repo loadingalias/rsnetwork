@@ -5,7 +5,7 @@
 
 use core::fmt;
 use core::future::poll_fn;
-use core::mem::DropGuard;
+use core::mem::{DropGuard, replace};
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker, ready};
@@ -527,7 +527,7 @@ fn drained<S: Tcp>(handlers: &HandlersRc<S>, cx: &Context<'_>) -> Poll<()> {
 }
 
 /// The lifetime of a server connection. Only the TCP request loop owns socket progress.
-pub(crate) trait Serves {
+pub(crate) trait Serves: Clone {
     type Exchange;
 
     async fn next(&mut self) -> Result<Option<(Version, Self::Exchange)>, Error>;
@@ -580,17 +580,24 @@ where
     ending.ended = Ended::Aborted;
     let handlers = DropGuard::new(S::rc(S::cell(Handlers::default())), |handlers| cancel::<S>(&handlers));
     let clean = {
-        let close = &ending.close;
-        let mut served = pin!(serve(connection, (handler, spawn), close, &handlers));
-        let mut expiry = None;
+        let control = connection.clone();
+        let mut served = pin!(serve::<S, _, _, _, _, _>(connection, (handler, spawn), &handlers));
+        let (mut closing, mut expiry) = (false, None);
         poll_fn(|cx| {
-            if let Poll::Ready(clean) = served.as_mut().poll(cx) {
-                return Poll::Ready(Some(clean));
+            // The close goes first, so no handler gets a request after it.
+            let close = poll_close::<S>(&ending.close, cx);
+            if let Some(deadline) = close
+                && !replace(&mut closing, true)
+            {
+                // A connection that ended refuses the shutdown, and its next request gives the end.
+                let _refused = control.shutdown(deadline);
             }
-            match poll_close::<S>(close, cx) {
+            match (served.as_mut().poll(cx), close) {
                 // With no free timer, the connection ends now: the close cannot bound it.
-                Some(deadline) if socket::expired(cx, deadline, &mut expiry).unwrap_or(true) => Poll::Ready(None),
-                _ => Poll::Pending,
+                (Poll::Pending, Some(deadline)) if socket::expired(cx, deadline, &mut expiry).unwrap_or(true) => {
+                    Poll::Ready(None)
+                }
+                (served, _) => served.map(Some),
             }
         })
         .await
@@ -606,37 +613,8 @@ where
     };
 }
 
-/// Polls `future` to its end. Each poll first runs `close`, which starts the shutdown of the
-/// connection at the close of the server.
-async fn until_close<T>(future: impl Future<Output = T>, close: &mut impl FnMut(&Context<'_>)) -> T {
-    let mut future = pin!(future);
-    poll_fn(|cx| {
-        close(cx);
-        future.as_mut().poll(cx)
-    })
-    .await
-}
-
-/// Starts the shutdown of `connection` one time, at the close of the server that `close` gives.
-/// `closing` tells whether it started.
-fn shutdown<'a, S: Tcp>(
-    connection: &'a impl Serves,
-    close: &'a CloseRc<S>,
-    closing: &'a mut bool,
-) -> impl FnMut(&Context<'_>) + 'a {
-    move |cx| {
-        if !*closing && let Some(deadline) = poll_close::<S>(close, cx) {
-            *closing = true;
-            // A connection that ended refuses the shutdown, and its next request gives the end.
-            let _refused = connection.shutdown(deadline);
-        }
-    }
-}
-
 /// What a server connection does next.
 enum Next<F: Future, E> {
-    /// The server closes, with this deadline.
-    Close(Deadline),
     /// The handler of a request of HTTP/2 or HTTP/3 had its first poll.
     Polled(Polled<F, E>),
     /// A request of HTTP/1.1.
@@ -646,14 +624,8 @@ enum Next<F: Future, E> {
 }
 
 /// Serves `connection`: it runs `handler` for each request, as [`run`] says, and then drives the
-/// rest of the connection. The close of the server, which `close` gives, starts its shutdown.
-/// Gives whether the connection and each handler ended with no error.
-async fn serve<S, C, H, F, P, R>(
-    mut connection: C,
-    (mut handler, spawn): (H, P),
-    close: &CloseRc<S>,
-    handlers: &HandlersRc<S>,
-) -> bool
+/// rest of the connection. Gives whether the connection and each handler ended with no error.
+async fn serve<S, C, H, F, P, R>(mut connection: C, (mut handler, spawn): (H, P), handlers: &HandlersRc<S>) -> bool
 where
     S: Tcp,
     C: Serves,
@@ -662,16 +634,12 @@ where
     P: Fn(Waiting<F>, Token<S>) -> Result<CancelHandle, R>,
     R: Future<Output = ()>,
 {
-    let (mut failed, mut closing) = (false, false);
+    let mut failed = false;
     let mut first = First::new(&connection.budget());
     loop {
-        // The wait for a request ends at the close of the server, which starts the shutdown.
         let next = {
             let mut request = pin!(connection.next());
             poll_fn(|cx| {
-                if !closing && let Some(deadline) = poll_close::<S>(close, cx) {
-                    return Poll::Ready(Next::Close(deadline));
-                }
                 ready!(first.pace(cx));
                 Poll::Ready(match request.as_mut().poll(cx) {
                     Poll::Ready(Ok(Some((Version::Http2 | Version::Http3, exchange)))) => {
@@ -690,12 +658,6 @@ where
             .await
         };
         let exchange = match next {
-            Next::Close(deadline) => {
-                closing = true;
-                // A connection that ended refuses the shutdown, and its next request gives the end.
-                let _refused = connection.shutdown(deadline);
-                continue;
-            }
             Next::End { failed: ended } => {
                 failed |= ended;
                 break;
@@ -712,8 +674,7 @@ where
             Next::Polled(Polled::Waiting(waiting)) => {
                 let Some(token) = Token::<S>::new(handlers) else {
                     connection.yield_drive();
-                    let handled = until_close(waiting, &mut shutdown::<S>(&connection, close, &mut closing)).await;
-                    failed |= handled.is_err();
+                    failed |= waiting.await.is_err();
                     continue;
                 };
                 let place = token.place;
@@ -728,7 +689,7 @@ where
                     // request comes after it.
                     Err(handling) => {
                         connection.yield_drive();
-                        until_close(handling, &mut shutdown::<S>(&connection, close, &mut closing)).await;
+                        handling.await;
                     }
                 }
                 continue;
@@ -740,12 +701,10 @@ where
             }
             Next::Request(exchange) => exchange,
         };
-        let handled = until_close(handler(exchange), &mut shutdown::<S>(&connection, close, &mut closing)).await;
-        failed |= handled.is_err();
+        failed |= handler(exchange).await.is_err();
     }
     // The connection takes no more requests: each handler ends, and then the connection releases.
-    let drained = poll_fn(|cx| drained::<S>(handlers, cx));
-    until_close(drained, &mut shutdown::<S>(&connection, close, &mut closing)).await;
+    poll_fn(|cx| drained::<S>(handlers, cx)).await;
     failed |= S::with(handlers, |handlers| handlers.failed);
     let closed = connection.close().await;
     !failed && closed.is_ok_and(|closed| closed.result.is_ok())

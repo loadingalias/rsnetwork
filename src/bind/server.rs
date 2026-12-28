@@ -21,7 +21,7 @@ use rstypes::capacity::{Budget, Permit};
 use super::Wait;
 use super::{Handle, Share};
 use crate::body::{Collect, Outcome, Part, Read};
-use crate::buffer::{BufferMut, Lease, WriteLoan};
+use crate::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use crate::drive::{Error, Kind, queued};
 use crate::host::shared::{BodyStep, Registration, Waits};
 use crate::host::{Io as _, Pools};
@@ -31,11 +31,11 @@ use crate::http::tower::{self, ReadBody, RequestBody, Service};
 use crate::http::{self, Adapter, Respond};
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
-use crate::server::{self, AltSvc, Closed, Delivery, Response};
+use crate::server::{self, Closed, Delivery, Response};
 use crate::time::{Deadline, Instant};
 #[cfg(feature = "tls")]
 use crate::tls::{ExportError, Negotiated};
-use crate::value::Field;
+use crate::value::{Field, MethodKind, Status};
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
@@ -204,6 +204,19 @@ pub struct Http<B: Share<Connection = server::Http>> {
     timer: Option<(Pin<Box<B::Timer>>, Permit)>,
 }
 
+/// A clone is another handle of the connection, for example to call [`shutdown`](Http::shutdown) while
+/// a task waits in [`request`](Http::request). It does not own the I/O.
+impl<B: Share<Connection = server::Http>> Clone for Http<B> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            pools: self.pools.clone(),
+            owner: None,
+            timer: None,
+        }
+    }
+}
+
 /// A connection that drops gives up its drive, so a call that waits drives.
 impl<B: Share<Connection = server::Http>> Drop for Http<B> {
     fn drop(&mut self) {
@@ -304,12 +317,6 @@ impl<B: Share<Connection = server::Http>> Http<B> {
         }
     }
 
-    /// Advertises the HTTP/3 endpoint `alt_svc` on each later response, as
-    /// [`server::Http::advertise`] does.
-    pub fn advertise(&self, alt_svc: Option<AltSvc>) {
-        self.handle.change(|server| server.advertise(alt_svc));
-    }
-
     /// Closes the connection with `deadline`, as [`server::Http::shutdown`] does: it drains the
     /// exchanges in flight, and tells the client which requests the server did not process.
     pub fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
@@ -390,14 +397,36 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
         accepted.await?.ok_or(ENDED)
     }
 
-    /// Sends the head of `response`. It waits while the transport holds the heads before, in the
-    /// order of the exchanges that wait. A zero length finishes the response here. On HTTP/2, a
-    /// response to HEAD or a status of 204 or 304 also finishes here. For other responses, send
-    /// any bytes with [`write`](Self::write), then call [`finish`](Self::finish).
+    /// Sends the head of `response`, as [`server::Http::respond`] does. It waits while the
+    /// transport holds the heads before, in the order of the exchanges that wait.
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
         let responded = self.handle.until(Waits::Head(stream), |server, now| {
             Ok(server.respond(stream, response, now)?.then_some(()))
+        });
+        responded.await?.ok_or(ENDED)
+    }
+
+    /// Sends a whole response: its head, with the length of `data`, and `data` as its body, with
+    /// no copy. Then the response is finished. A response to HEAD, or a status of 204 or 304, sends
+    /// only its head. It waits as [`respond`](Self::respond) and [`write`](Self::write) do.
+    pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
+        let stream = self.stream;
+        let length = Some(data.initialized() as u64);
+        let response = Response { status, fields, length };
+        let empty = length == Some(0) || response.bodiless(MethodKind::of(self.head.method()));
+        let mut headed = false;
+        // After the head, only HTTP/1.1 can wait, and it has no other exchange to hold back.
+        let responded = self.handle.until(Waits::Head(stream), |server, now| {
+            headed = headed || server.respond(stream, &response, now)?;
+            if headed && empty {
+                return Ok(Some(()));
+            }
+            if !headed || queued(server.write(stream, data, now))?.is_none() {
+                return Ok(None);
+            }
+            // The body ended at its length, so its end needs no room in the output.
+            server.finish(stream, now).map(Some)
         });
         responded.await?.ok_or(ENDED)
     }

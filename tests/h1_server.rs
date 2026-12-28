@@ -396,13 +396,9 @@ fn after_a_refusal_the_error_response_is_the_last_output() {
     assert_eq!(seen, [request(b"POST", b"/a"), Seen::Malformed]);
     assert_matches!(progress, Progress::Terminal(Err(error)) if error.kind() == Kind::Malformed);
     let head = Backing::from(Vec::with_capacity(256));
-    let response = host.server.respond(
-        &mut host.outbound,
-        Status::new(200).unwrap(),
-        &[],
-        Framing::Length(0),
-        head,
-    );
+    let response = host
+        .server
+        .respond(&mut host.outbound, Status::OK, &[], Framing::Length(0), head);
     assert_eq!(response.map_err(|error| error.kind()), Err(Kind::Misuse));
     assert_eq!(
         host.sent(),
@@ -445,13 +441,7 @@ fn a_body_that_expects_100_waits_for_the_application() {
     host.drive();
     let head = Backing::from(Vec::with_capacity(256));
     host.server
-        .respond(
-            &mut host.outbound,
-            Status::new(200).unwrap(),
-            &[],
-            Framing::Chunked,
-            head,
-        )
+        .respond(&mut host.outbound, Status::OK, &[], Framing::Chunked, head)
         .unwrap();
     assert_eq!(host.drive(), (vec![Seen::Cancelled], WAIT));
     host.receive(b"ok");
@@ -505,7 +495,7 @@ fn a_cancelled_response_ends_with_no_end_of_its_body() {
         host.drive();
         let head = Backing::from(Vec::with_capacity(256));
         host.server
-            .respond(&mut host.outbound, Status::new(200).unwrap(), &[], framing, head)
+            .respond(&mut host.outbound, Status::OK, &[], framing, head)
             .unwrap();
         host.server
             .send(&mut host.outbound, &Lease::from(b"abc".to_vec()))
@@ -546,13 +536,7 @@ fn a_long_chunked_body_sends_with_no_allocation_after_construction() {
     host.drive();
     let head = Backing::from(Vec::with_capacity(256));
     host.server
-        .respond(
-            &mut host.outbound,
-            Status::new(200).unwrap(),
-            &[],
-            Framing::Chunked,
-            head,
-        )
+        .respond(&mut host.outbound, Status::OK, &[], Framing::Chunked, head)
         .unwrap();
     let chunk = Lease::from(b"0123456789".to_vec());
     let mut sent = Vec::with_capacity(64 * 1024);

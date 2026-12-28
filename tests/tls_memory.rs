@@ -277,9 +277,7 @@ impl Pair {
                     let (tls, _) = server.parts();
                     let (server, outbound) = tls.parts();
                     let length = Framing::Length(BODY.len() as u64);
-                    server
-                        .respond(outbound, Status::new(200).unwrap(), &[], length, head)
-                        .unwrap();
+                    server.respond(outbound, Status::OK, &[], length, head).unwrap();
                     server.send(outbound, &body).unwrap();
                     server.finish(outbound).unwrap();
                 });

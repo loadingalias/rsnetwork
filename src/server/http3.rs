@@ -358,7 +358,7 @@ impl Http3 {
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
-        let bodiless = exchange.method == MethodKind::Head || (!switches && matches!(status.code(), 204 | 304));
+        let bodiless = response.bodiless(exchange.method);
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
         let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));

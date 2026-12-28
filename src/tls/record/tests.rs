@@ -102,7 +102,7 @@ fn the_rfc_8448_application_records_seal_byte_for_byte() {
             let mut region = Vec::with_capacity(1 + record.len());
             region.push(0xaa);
             let mut out = WriteLoan::new(Backing::from(region));
-            protection.seal(content, &plaintext, &mut out).unwrap();
+            protection.seal(content, plaintext.chunks(7), &mut out).unwrap();
             assert_eq!(out.filled(), &record[..]);
             assert_eq!(
                 out.into_inner().as_ref()[0],

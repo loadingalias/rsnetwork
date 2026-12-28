@@ -13,7 +13,7 @@ use rsnetwork::drive::Error;
 use rsnetwork::message::{RequestHead, ResponseHead};
 use rsnetwork::server::{self, Response};
 use rsnetwork::time::{ClockDomain, Deadline};
-use rsnetwork::value::Field;
+use rsnetwork::value::{Field, Status};
 use rsnetwork_tokio::server::Server;
 use rsnetwork_tokio::{Clock, Pools};
 
@@ -76,16 +76,16 @@ impl cases::Exchange for Exchange {
         self.0.respond(response).await
     }
 
+    async fn respond_with(&mut self, status: Status, data: &Lease) -> core::result::Result<(), Error> {
+        self.0.respond_with(status, &[], data).await
+    }
+
     async fn write(&mut self, data: &Lease) -> core::result::Result<(), Error> {
         self.0.write(data).await
     }
 
     async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> core::result::Result<(), Error> {
         self.0.finish_with_trailers(trailers).await
-    }
-
-    async fn finish(&mut self) -> core::result::Result<(), Error> {
-        self.0.finish().await
     }
 
     async fn next(&mut self) -> core::result::Result<Part, Error> {

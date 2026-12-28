@@ -9,11 +9,11 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::thread::{self};
+use std::thread;
 
 use rsnetwork::body::Collect;
 use rsnetwork::capacity::Budget;
-use rsnetwork::client::{self};
+use rsnetwork::client;
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
     ServerOptions, Trust,

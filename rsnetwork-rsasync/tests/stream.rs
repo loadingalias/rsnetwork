@@ -331,7 +331,7 @@ each_mode! {
                             ServerEvent::End(_) => {
                                 let (server, plaintext) = connection.parts().0.parts();
                                 let head = Backing::from(Vec::with_capacity(256));
-                                server.respond(plaintext, Status::new(200).unwrap(), &[], Framing::Length(0), head)?;
+                                server.respond(plaintext, Status::OK, &[], Framing::Length(0), head)?;
                                 server.finish(plaintext)?;
                             }
                             _ => {}
@@ -355,7 +355,7 @@ each_mode! {
                 client.write(&Lease::from(vec![7; RECORD])).await.unwrap();
             }
             client.finish().await.unwrap();
-            assert_eq!(client.response().await.unwrap().status(), Status::new(200).unwrap());
+            assert_eq!(client.response().await.unwrap().status(), Status::OK);
             client.close().await.unwrap();
             let copies = serving.await.unwrap();
             // The engine opened each record in the buffer that the kernel selected: no received byte

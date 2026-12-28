@@ -64,8 +64,6 @@ const VALID: u64 = 1_798_761_600;
 const EXPIRED: u64 = 2_114_380_800;
 
 const BODY: &[u8] = b"hello over tls";
-/// The record of `BODY`: its header, the body, its content type, and its tag.
-const BODY_RECORD: usize = 5 + BODY.len() + 1 + 16;
 
 const HEAD: HeadLimits = HeadLimits {
     head_bytes: 1024,
@@ -296,8 +294,8 @@ impl Pair {
     }
 
     /// Sends a GET request to the server, and gives the ciphertext of its response, which the
-    /// client has not received. The body of the response is its last record.
-    fn response(&mut self) -> Vec<u8> {
+    /// client has not received, and the offset of the body in it. The response is one record.
+    fn response(&mut self) -> (Vec<u8>, usize) {
         self.body.clear();
         self.ended = false;
         self.request(&[]);
@@ -311,11 +309,11 @@ impl Pair {
         let mut to_client = VecDeque::new();
         take(&mut self.server, &mut to_client, 1);
         let response: Vec<u8> = to_client.into_iter().flatten().collect();
-        // The header of the last record: application data of `BODY_RECORD` bytes.
-        let body = response.len() - BODY_RECORD;
-        let [high, low] = u16::try_from(BODY_RECORD - 5).unwrap().to_be_bytes();
-        assert_eq!(response[body..body + 5], [23, 3, 3, high, low]);
-        response
+        // The header of a record of application data. Its content type and its tag follow the body.
+        let [high, low] = u16::try_from(response.len() - 5).unwrap().to_be_bytes();
+        assert_eq!(response[..5], [23, 3, 3, high, low]);
+        let body = response.len() - 16 - 1 - BODY.len();
+        (response, body)
     }
 
     fn client_error(&self) -> Option<Error> {
@@ -340,9 +338,7 @@ fn answer(server: &mut Connection<Tls<Server>>, event: ServerEvent) {
         let (server, outbound) = tls.parts();
         let head = Backing::from(Vec::with_capacity(256));
         let length = Framing::Length(BODY.len() as u64);
-        server
-            .respond(outbound, Status::new(200).unwrap(), &[], length, head)
-            .unwrap();
+        server.respond(outbound, Status::OK, &[], length, head).unwrap();
         server.send(outbound, &Lease::from(BODY.to_vec())).unwrap();
         server.finish(outbound).unwrap();
     }
@@ -492,16 +488,15 @@ fn a_record_split_across_two_regions_opens_in_place_with_no_copy() {
         client_config(CA, None, VALID, Resumption::Off),
         server_config(None, Resumption::Off),
     );
-    // The bytes after each seam: in the record of the head, and in the header, the body, the
-    // content type, and the tag of the record of the body.
-    let seams = [BODY_RECORD + 10, BODY_RECORD - 2, BODY_RECORD - 9, BODY_RECORD - 19, 3];
     for receive in [Receive::Lent, Receive::Host] {
         let mut pair = Pair::new(&client, "server.test", &server);
         pair.request(&[]);
         pair.run();
-        for after in seams {
-            let response = pair.response();
-            let (first, second) = response.split_at(response.len() - after);
+        for seam in 0..5 {
+            let (response, body) = pair.response();
+            // In the header, the head, and the body, before the content type, and in the tag.
+            let seam = [2, body - 10, body + 4, body + BODY.len(), response.len() - 3][seam];
+            let (first, second) = response.split_at(seam);
             give(&mut pair.client, first, receive);
             pair.drive_client();
             give(&mut pair.client, second, receive);
@@ -510,7 +505,8 @@ fn a_record_split_across_two_regions_opens_in_place_with_no_copy() {
             assert_eq!(
                 delivered,
                 (None, BODY, true),
-                "{receive:?}, {after} bytes after the seam"
+                "{receive:?}, the seam at {seam} of {}",
+                response.len()
             );
         }
         // Each received byte opened where it arrived: only encryption copied.
@@ -531,11 +527,11 @@ fn a_record_with_a_wrong_tag_in_two_regions_ends_the_connection_and_gives_no_byt
     );
     pair.request(&[]);
     pair.run();
-    let mut response = pair.response();
+    let (mut response, body) = pair.response();
     *response.last_mut().unwrap() ^= 1;
     // The first 4 bytes of the body are in the first region, and the client drives between the
     // regions.
-    let (first, second) = response.split_at(response.len() - BODY_RECORD + 9);
+    let (first, second) = response.split_at(body + 4);
     give(&mut pair.client, first, Receive::Host);
     pair.drive_client();
     give(&mut pair.client, second, Receive::Host);
@@ -558,9 +554,9 @@ fn a_record_in_two_regions_reaches_an_engine_that_takes_one_region_at_a_time() {
     pair.client = client_with_queue(&client, "server.test", LIMITS, 1);
     pair.request(&[]);
     pair.run();
-    let response = pair.response();
+    let (response, body) = pair.response();
     // The body is in both regions, so its plaintext reaches the engine as two regions.
-    let (first, second) = response.split_at(response.len() - BODY_RECORD + 9);
+    let (first, second) = response.split_at(body + 4);
     give(&mut pair.client, first, Receive::Host);
     pair.drive_client();
     give(&mut pair.client, second, Receive::Host);

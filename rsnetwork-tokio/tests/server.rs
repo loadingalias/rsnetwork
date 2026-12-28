@@ -119,6 +119,37 @@ fn a_complete_delivery_needs_each_byte_of_the_response() {
     });
 }
 
+#[test]
+fn a_whole_response_to_head_gives_the_length_of_its_body_and_no_body() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let server = Server::serve(
+            listener,
+            NonZeroUsize::MIN,
+            support::pools(&support::budget()),
+            || Ok(support::core_server(Transport::Plain)),
+            |mut exchange| async move { exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await },
+        );
+        let read = tokio::task::spawn_blocking(move || {
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .write_all(b"HEAD / HTTP/1.1\r\nhost: a\r\n\r\nGET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
+                .unwrap();
+            read_to_end(&mut socket)
+        });
+        let bytes = String::from_utf8(read.await.unwrap()).unwrap();
+        let [head, get, body] = bytes.split("\r\n\r\n").collect::<Vec<_>>().try_into().unwrap();
+        for head in [head, get] {
+            assert!(
+                head.starts_with("HTTP/1.1 200 ") && head.ends_with("content-length: 2"),
+                "{head}"
+            );
+        }
+        assert_eq!(body, "ok");
+        assert_eq!(server.close(Clock.deadline(PATIENCE)).await.failed, 0);
+    });
+}
+
 /// What the close test learns from the server.
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
@@ -143,9 +174,7 @@ fn a_close_drains_the_request_in_flight_refuses_the_one_that_the_handler_did_not
                 let (events, proceed, alive) = (events.clone(), Arc::clone(&proceed), Arc::clone(&alive));
                 async move {
                     let _alive = Held(alive);
-                    exchange.respond(&ok(Some(2))).await?;
-                    exchange.write(&Lease::from(&b"ok"[..])).await?;
-                    exchange.finish().await?;
+                    exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await?;
                     // The close comes before the connection takes `/b`.
                     if exchange.head().target().as_bytes() == b"/a" {
                         events.send(Event::First).unwrap();
@@ -222,9 +251,10 @@ fn over_tls_a_shutdown_sends_close_notify_before_the_linger() {
             let mut server = support::server(Transport::Tls, &listener).await;
             let mut exchange = server.request().await.unwrap().expect("a request");
             server.shutdown(Clock.deadline(Duration::from_secs(5))).unwrap();
-            exchange.respond(&ok(Some(2))).await.unwrap();
-            exchange.write(&Lease::from(&b"ok"[..])).await.unwrap();
-            exchange.finish().await.unwrap();
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+                .await
+                .unwrap();
             drop(exchange);
             assert!(server.request().await.unwrap().is_none());
             server.close().await.unwrap()

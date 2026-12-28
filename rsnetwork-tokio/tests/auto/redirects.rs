@@ -129,9 +129,9 @@ fn a_request_whose_stream_the_server_refused_goes_again_on_its_own() {
             // The second request arrives meanwhile. The shutdown refuses its stream.
             tokio::time::sleep(Duration::from_millis(300)).await;
             first.shutdown(Clock.deadline(PATIENCE)).unwrap();
-            held.respond(&support::ok(Some(2))).await.unwrap();
-            held.write(&Lease::from(&b"ok"[..])).await.unwrap();
-            held.finish().await.unwrap();
+            held.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+                .await
+                .unwrap();
             assert!(
                 first.request().await.unwrap().is_none(),
                 "the application saw the refused request"
@@ -139,9 +139,10 @@ fn a_request_whose_stream_the_server_refused_goes_again_on_its_own() {
             let mut second = support::h2_server(support::Transport::Tls, &listener).await;
             let mut again = second.request().await.unwrap().unwrap();
             assert_eq!(again.head().target().as_bytes(), b"/b");
-            again.respond(&support::ok(Some(2))).await.unwrap();
-            again.write(&Lease::from(&b"ok"[..])).await.unwrap();
-            again.finish().await.unwrap();
+            again
+                .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+                .await
+                .unwrap();
             drop(again);
             first.close().await.unwrap();
             second.close().await.unwrap();

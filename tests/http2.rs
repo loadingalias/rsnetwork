@@ -183,7 +183,7 @@ fn get(target: &'static [u8]) -> Request<'static> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length,
     }
@@ -466,7 +466,7 @@ fn a_complete_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_par
     pair.answer(stream, b"hello", at(0));
     pair.transport(at(0));
     assert_eq!(pair.server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
-    assert_eq!(pair.response(a, at(0)).unwrap().status(), Status::new(200).unwrap());
+    assert_eq!(pair.response(a, at(0)).unwrap().status(), Status::OK);
     assert_matches!(pair.collect(a, at(0)), (body, Collect::Complete(None)) if body == b"hello");
     pair.server.close(stream);
 
@@ -554,7 +554,7 @@ fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
         assert_matches!(pair.client.send(&get(b"/c"), later(), at(0)), Err(error) if error.kind() == Kind::Misuse);
         // The first request drains: its response completes after the GOAWAY.
         pair.answer(stream, b"drained", at(0));
-        assert_eq!(pair.response(a, at(0)).unwrap().status(), Status::new(200).unwrap());
+        assert_eq!(pair.response(a, at(0)).unwrap().status(), Status::OK);
         assert_matches!(pair.collect(a, at(0)), (body, Collect::Complete(None)) if body == b"drained");
         assert_eq!(pair.server.delivery(stream), Some(Delivery::Complete { accepted: 7 }));
         pair.server.close(stream);
@@ -1153,7 +1153,7 @@ fn each_hook_event_of_http2_comes_once_at_its_code_point_and_shows_no_field_valu
     };
     let response = |direction, fields| Head::Response {
         direction,
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields,
     };
     let head = |connection, stream, head| Event::Head {

@@ -31,7 +31,7 @@
 //!
 //! // The case of a scheme has no meaning. A status is in 100 to 599.
 //! assert_eq!(Scheme::new(b"HTTPS")?, Scheme::HTTPS);
-//! assert_eq!(Status::new(404)?.code(), 404);
+//! assert_eq!(Status::NOT_FOUND.code(), 404);
 //! assert!(Status::new(600).is_err());
 //! # Ok::<(), rsnetwork::value::InvalidValue>(())
 //! ```
@@ -309,6 +309,11 @@ impl MethodKind {
 pub struct Status(pub(crate) u16);
 
 impl Status {
+    /// 200 OK.
+    pub const OK: Self = Self(200);
+    /// 404 Not Found.
+    pub const NOT_FOUND: Self = Self(404);
+
     /// Checks a status code, or refuses it.
     pub const fn new(code: u16) -> Result<Self, InvalidValue> {
         if matches!(code, 100..=599) {

@@ -572,9 +572,9 @@ async fn handle(mut exchange: Exchange, signals: Arc<Signals>) -> core::result::
             exchange.finish().await
         }
         b"/quick" => {
-            exchange.respond(&ok(Some(5))).await?;
-            exchange.write(&Lease::from(&b"quick"[..])).await?;
-            exchange.finish().await
+            exchange
+                .respond_with(Status::OK, &[], &Lease::from(&b"quick"[..]))
+                .await
         }
         b"/echo" => {
             exchange.respond(&ok(exchange.head().length())).await?;
@@ -626,13 +626,9 @@ async fn handle(mut exchange: Exchange, signals: Arc<Signals>) -> core::result::
             exchange.finish().await
         }
         _ => {
-            let missing = Response {
-                status: Status::new(404).expect("404 is a status code"),
-                fields: &[],
-                length: Some(0),
-            };
-            exchange.respond(&missing).await?;
-            exchange.finish().await
+            exchange
+                .respond_with(Status::NOT_FOUND, &[], &Lease::from(&b""[..]))
+                .await
         }
     }
 }
@@ -674,7 +670,7 @@ fn get(target: &'static [u8]) -> Result<Request<'static>> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).expect("200 is a status code"),
+        status: Status::OK,
         fields: &[],
         length,
     }

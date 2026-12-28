@@ -31,7 +31,7 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Error;
 use rsnetwork::host::Pools;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
-use rsnetwork::server::{Http, Response};
+use rsnetwork::server::Http;
 use rsnetwork::tls::ServerConfig;
 use rsnetwork::value::Status;
 use rsnetwork_rsasync::local::{Accept, Server};
@@ -52,11 +52,8 @@ async fn start(
         quic::Endpoint::new(&config, keys.clone(), worker, EndpointLimits::default(), Limits::DEFAULT, &budget)
     });
     let accept = Accept::new(NonZeroUsize::MIN);
-    let status = Status::new(200)?;
-    Ok(Server::serve_all(handle, address, accept, tcp, make, listener, move |mut exchange| async move {
-        exchange.respond(&Response { status, fields: &[], length: Some(5) }).await?;
-        exchange.write(&Lease::from(&b"hello"[..])).await?;
-        exchange.finish().await
+    Ok(Server::serve_all(handle, address, accept, tcp, make, listener, |mut exchange| async move {
+        exchange.respond_with(Status::OK, &[], &Lease::from(&b"hello"[..])).await
     }).await?)
 }
 ```
@@ -123,7 +120,6 @@ use rsnetwork::buffer::Lease;
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Error;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
-use rsnetwork::server::Response;
 use rsnetwork::tls::ServerConfig;
 use rsnetwork::value::Status;
 use rsnetwork_tokio::Pools;
@@ -131,10 +127,8 @@ use rsnetwork_tokio::quic::{Endpoint, Settings};
 use rsnetwork_tokio::server::{Exchange, Server};
 
 /// Answers each request with `hello`, on HTTP/1.1, HTTP/2, and HTTP/3.
-async fn hello(mut exchange: Exchange, status: Status) -> Result<(), Error> {
-    exchange.respond(&Response { status, fields: &[], length: Some(5) }).await?;
-    exchange.write(&Lease::from(&b"hello"[..])).await?;
-    exchange.finish().await
+async fn hello(mut exchange: Exchange) -> Result<(), Error> {
+    exchange.respond_with(Status::OK, &[], &Lease::from(&b"hello"[..])).await
 }
 
 /// Adds HTTP/3 on UDP port 443 to `server`. `config` offers the ALPN name `h3`.
@@ -148,8 +142,7 @@ fn add_http3(
     let keys = Arc::new(EndpointKeys::generate(config, 1, REDEEMED_BYTES_DEFAULT)?);
     let listener = quic::Endpoint::new(config, keys, 0, EndpointLimits::default(), Limits::DEFAULT, budget)?;
     let endpoint = Endpoint::http3_server(UdpSocket::bind("0.0.0.0:443")?, listener, settings, pools)?;
-    let ok = Status::new(200)?;
-    server.serve_http3(endpoint, Duration::from_secs(86_400), move |exchange| hello(exchange, ok));
+    server.serve_http3(endpoint, Duration::from_secs(86_400), hello);
     Ok(())
 }
 ```
@@ -163,8 +156,7 @@ From the call of `serve_http3`, each HTTP/1.1 and HTTP/2 response carries
 seconds. A client then learns that it can use HTTP/3 (RFC 7838). A response before the call
 advertises nothing, and so does each response after the endpoint stopped its accepts. A handler
 that sets its own `alt-svc` field keeps it, and the server adds no second one. Without a `Server`,
-call `advertise(Some(AltSvc { port, max_age }))` on a server connection: see
-[advertise HTTP/3](server.md#advertise-http3).
+give each server connection an `Advertisement`: see [advertise HTTP/3](server.md#advertise-http3).
 
 Without a `Server`, take each connection with `endpoint.accept_http3()`, and each request with
 `request()` on it: the calls of `quic::Http3` are those of a server connection on the

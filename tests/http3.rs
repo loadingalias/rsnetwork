@@ -291,7 +291,7 @@ fn get(target: &'static [u8]) -> Request<'static> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length,
     }
@@ -339,7 +339,7 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
     };
     let response = |direction, fields| Head::Response {
         direction,
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields,
     };
     let ready = |connection| {
@@ -426,7 +426,7 @@ fn a_complete_delivery_needs_the_acknowledgement_of_each_byte_and_a_stop_after_t
     );
     duo.transport(ms(0));
     assert_eq!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
-    assert_eq!(duo.response(a, ms(0)).unwrap().status(), Status::new(200).unwrap());
+    assert_eq!(duo.response(a, ms(0)).unwrap().status(), Status::OK);
     assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"hello");
     duo.server.close(stream);
 
@@ -486,7 +486,7 @@ fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
     );
     // The first request drains: its response completes after the GOAWAY.
     duo.answer(stream, b"drained", ms(0));
-    assert_eq!(duo.response(a, ms(0)).unwrap().status(), Status::new(200).unwrap());
+    assert_eq!(duo.response(a, ms(0)).unwrap().status(), Status::OK);
     assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"drained");
     assert_eq!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 7 }));
     duo.server.close(stream);

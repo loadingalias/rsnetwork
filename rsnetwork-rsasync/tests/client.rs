@@ -89,7 +89,7 @@ each_mode! {
                     if let Some(ServerEvent::Request(_)) = connection.drive(Some(now))? {
                         let (server, plaintext) = connection.parts().0.parts();
                         let head = Backing::from(Vec::with_capacity(256));
-                        let ok = Status::new(200).unwrap();
+                        let ok = Status::OK;
                         server.respond(plaintext, ok, &[], Framing::Close, head)?;
                         server.send(plaintext, &Lease::from(UNTIL_CLOSE))?;
                         server.finish(plaintext)?;
@@ -301,9 +301,7 @@ each_mode! {
                 let serving = mode::spawn(async move {
                     let mut server = mode::server(Transport::Tls, &mut listener).await;
                     let mut exchange = server.request().await.unwrap().expect("a request");
-                    exchange.respond(&ok(Some(2))).await.unwrap();
-                    exchange.write(&Lease::from(&b"ok"[..])).await.unwrap();
-                    exchange.finish().await.unwrap();
+                    exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await.unwrap();
                     drop(exchange);
                     assert!(server.request().await.unwrap().is_none());
                     server.close().await.unwrap()
@@ -323,9 +321,7 @@ each_mode! {
             let serving = mode::spawn(async move {
                 let mut server = mode::server(Transport::Tls, &mut listener).await;
                 let mut exchange = server.request().await.unwrap().expect("a request");
-                exchange.respond(&ok(Some(4))).await.unwrap();
-                exchange.write(&Lease::from(&b"done"[..])).await.unwrap();
-                exchange.finish().await.unwrap();
+                exchange.respond_with(Status::OK, &[], &Lease::from(&b"done"[..])).await.unwrap();
                 drop(exchange);
                 assert!(server.request().await.unwrap().is_none());
                 server.close().await.unwrap()

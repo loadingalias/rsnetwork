@@ -653,7 +653,7 @@ impl Route {
             Path::Drain => (ok(Some(7)), 1),
             Path::Missing => (
                 Response {
-                    status: Status::new(404).expect("404 is a status code"),
+                    status: Status::NOT_FOUND,
                     fields: &[],
                     length: Some(0),
                 },
@@ -800,7 +800,7 @@ fn get(target: &'static [u8]) -> Result<Request<'static>> {
 
 fn ok(length: Option<u64>) -> Response<'static> {
     Response {
-        status: Status::new(200).expect("200 is a status code"),
+        status: Status::OK,
         fields: &[],
         length,
     }

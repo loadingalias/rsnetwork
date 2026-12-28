@@ -25,7 +25,6 @@ use rsnetwork::client::Request;
 use rsnetwork::diagnostic::{Capture, Format, KeyLog, Qlog, Sink, Sinks};
 use rsnetwork::h3;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
-use rsnetwork::server::Response;
 use rsnetwork::tls::{
     self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
     Resumption, ServerConfig, ServerOptions, StreamLimits, Trust,
@@ -163,9 +162,9 @@ async fn http3(sinks: Sinks) -> Result<u16> {
     let serving = tokio::spawn(async move {
         let mut connection = server.accept_http3().await?;
         let mut exchange = connection.request().await?.ok_or("the client sent no request")?;
-        exchange.respond(&ok()).await?;
-        exchange.write(&Lease::from(&b"hello"[..])).await?;
-        exchange.finish().await?;
+        exchange
+            .respond_with(Status::OK, &[], &Lease::from(&b"hello"[..]))
+            .await?;
         // The connection ends when the client closes it.
         while connection.request().await?.is_some() {}
         Result::Ok(())
@@ -276,14 +275,6 @@ fn get() -> Result<Request<'static>> {
         fields: &[],
         length: Some(0),
     })
-}
-
-fn ok() -> Response<'static> {
-    Response {
-        status: Status::new(200).expect("200 is a status code"),
-        fields: &[],
-        length: Some(5),
-    }
 }
 
 fn budget() -> Result<Budget> {

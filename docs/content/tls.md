@@ -6,7 +6,8 @@ traffic keys to the record layer of `rsnetwork`. The record layer decrypts each 
 the region that its bytes arrived in, and the engine reads its plaintext as views of that region.
 It encrypts the output of the engine straight into the ciphertext output. All cryptography comes
 from rscrypto: the handshake through the `rscrypto-rustls` provider, and each record directly. Only
-[host trust](host-trust.md) verifies a certificate chain outside rscrypto.
+[host trust](host-trust.md) verifies a certificate chain outside rscrypto. On an Arm64 processor with
+data-independent timing (DIT), each record and each QUIC packet seals and opens with DIT on.
 
 rsnetwork is in development. TLS uses rustls `0.24.0-dev.3`, a development
 release of rustls, until rustls 0.24.0 is released.
@@ -288,7 +289,7 @@ fn serve(
             let (tls, _) = connection.parts();
             let (server, outbound) = tls.parts();
             let head = Backing::from(Vec::with_capacity(256));
-            server.respond(outbound, Status::new(200)?, &[], Framing::Length(5), head)?;
+            server.respond(outbound, Status::OK, &[], Framing::Length(5), head)?;
             server.send(outbound, &Lease::from(b"hello".to_vec()))?;
             server.finish(outbound)?;
         }
@@ -362,8 +363,10 @@ transport asks for output, with `Connection::output(&mut pool)`. `pool` is the p
 for example the receive pool of the loop, or a pool of registered buffers of io_uring. Each call
 gives one region:
 
-1. `output(&mut pool)` takes a free slot of the pool, and seals each waiting record that fits into it.
-   Several records share one slot. A sent byte costs only its encryption.
+1. `output(&mut pool)` takes a free slot of the pool, and seals the waiting plaintext into it. Each
+   record takes the next bytes of the plaintext, at most 16 KiB, also over several writes. So the head
+   and the body of a small response share one record. Several records share one slot. A sent byte
+   costs only its encryption.
 2. The slot comes back as an `Output`, at its address. It returns to the pool when the transport
    releases its last view.
 3. The next call seals the records after them into the next region. Take several outputs, and send

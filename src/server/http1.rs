@@ -3,7 +3,7 @@
 use rstypes::buffer::Lease;
 use rstypes::time::Instant;
 
-use super::{AltSvc, Delivery, Http, Protocol, Response};
+use super::{Delivery, Http, Protocol, Response};
 use crate::body::{Consumer, Outcome};
 use crate::drive::{Accepted, Error, Kind, Outbound, misuse};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
@@ -207,17 +207,21 @@ impl Http {
             return Err(misuse("the request in flight has its response"));
         }
         let Response { status, fields, length } = *response;
-        let switches = response.switches(self.h1().method)?;
+        let method = self.h1().method;
+        let switches = response.switches(method)?;
         let Ok(head) = self.heads.acquire() else {
             return Ok(false);
         };
         let base = self.link.accepted().payload;
         let framing = length.map_or(Framing::Chunked, Framing::Length);
         let mut value = [0; 40];
-        let alt_svc = AltSvc::field(&self.advertised, fields, &mut value);
+        let alt_svc = self
+            .advertised
+            .as_ref()
+            .and_then(|advert| advert.field(fields, &mut value));
         let (engine, outbound) = self.h1_parts();
         engine.respond_with(outbound, status, (alt_svc, fields), framing, head)?;
-        let empty = length == Some(0);
+        let empty = length == Some(0) || response.bodiless(method);
         if empty {
             engine.finish(outbound)?;
         }

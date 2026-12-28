@@ -363,16 +363,6 @@ pub struct Accepted {
     pub payload: u64,
 }
 
-impl Accepted {
-    /// Adds `len` bytes, which are body bytes when `payload` is true.
-    pub(crate) fn add(&mut self, len: u64, payload: bool) {
-        self.bytes = self.bytes.strict_add(len);
-        if payload {
-            self.payload = self.payload.strict_add(len);
-        }
-    }
-}
-
 impl Outbound {
     /// Makes a queue for at most `limit` regions. It charges their memory to `budget` before it
     /// allocates it, and refuses with [`Kind::Overload`], with no allocation, when the budget
@@ -463,12 +453,17 @@ impl Outbound {
         self.accepted
     }
 
-    /// The first region that no host took, and whether it holds body bytes, for a caller that uses
-    /// its bytes at once, as a TLS seal does: [`consume`](Self::consume) then takes them.
+    /// The first `len` bytes of a queue that no host took a region of, for a caller that uses them at
+    /// once, as a TLS seal does: [`consume`](Self::consume) then takes them.
     #[cfg(feature = "tls")]
-    pub(crate) fn front(&self) -> Option<(&Lease, bool)> {
-        let front = self.regions.front()?;
-        Some((front.region.as_ref()?, front.payload))
+    pub(crate) fn first(&self, mut len: usize) -> impl Iterator<Item = &[u8]> + Clone {
+        let regions = self.regions.iter().filter_map(|queued| queued.region.as_ref());
+        regions.map_while(move |region| {
+            let part = region.bytes();
+            let part = &part[..part.len().min(len)];
+            len -= part.len();
+            (!part.is_empty()).then_some(part)
+        })
     }
 
     /// Offers the next region in stream order, after each region that the driver owns and each offer
@@ -557,7 +552,10 @@ impl Outbound {
                 .front_mut()
                 .expect("the accepted prefix fits the queued regions");
             let take = front.len.min(usize::try_from(bytes).unwrap_or(usize::MAX));
-            self.accepted.add(take as u64, front.payload);
+            self.accepted.bytes = self.accepted.bytes.strict_add(take as u64);
+            if front.payload {
+                self.accepted.payload = self.accepted.payload.strict_add(take as u64);
+            }
             if take == front.len {
                 self.regions.pop_front();
             } else {

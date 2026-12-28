@@ -443,7 +443,7 @@ fn a_client_and_a_server_exchange_their_bodies_through_their_sockets_on_each_ver
                     Some(Part::End(outcome)) => {
                         request_end = Some(outcome);
                         let response = Response {
-                            status: Status::new(200).unwrap(),
+                            status: Status::OK,
                             fields: &[],
                             length: Some(length),
                         };
@@ -568,7 +568,7 @@ fn over_tls_a_connection_through_its_socket_copies_no_received_byte() {
                 let (engine, outbound) = tls.parts();
                 let head = Backing::from(Vec::with_capacity(256));
                 engine
-                    .respond(outbound, Status::new(200).unwrap(), &[], Framing::Length(5), head)
+                    .respond(outbound, Status::OK, &[], Framing::Length(5), head)
                     .unwrap();
                 engine.send(outbound, &Lease::from(b"hello".to_vec())).unwrap();
                 engine.finish(outbound).unwrap();
@@ -681,9 +681,7 @@ fn filled(clock: &Clock) -> (Connection<Server>, Socket, TcpStream, usize) {
                 let (engine, outbound) = server.parts();
                 let head = Backing::from(Vec::with_capacity(256));
                 let framing = Framing::Length(length as u64);
-                engine
-                    .respond(outbound, Status::new(200).unwrap(), &[], framing, head)
-                    .unwrap();
+                engine.respond(outbound, Status::OK, &[], framing, head).unwrap();
                 for _ in 0..LARGE_PARTS {
                     engine.send(outbound, &part).unwrap();
                 }
@@ -895,7 +893,7 @@ fn two_http2_ends_that_send_large_bodies_at_the_same_time_each_get_every_byte() 
         length: None,
     };
     let response = Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length: None,
     };
@@ -1064,7 +1062,7 @@ fn a_chunked_response_that_is_ready_goes_out_in_one_write() {
         socket.pump(&mut server, &mut pool).unwrap();
     };
     let response = Response {
-        status: Status::new(200).unwrap(),
+        status: Status::OK,
         fields: &[],
         length: None,
     };

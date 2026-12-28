@@ -11,7 +11,7 @@ use crate::buffer::Lease;
 use crate::drive::{Error, Kind};
 use crate::message::{RequestHead, Version};
 use crate::server;
-use crate::value::{Field, Method};
+use crate::value::{Field, MethodKind};
 
 /// The refusal of a response whose framing forbids the data or the trailers that its body gives.
 const FRAMING: Error = Error::new(Kind::Misuse, "the response framing forbids more data or trailers");
@@ -89,13 +89,13 @@ impl Adapter {
         let (mut parts, mut body) = response.into_parts();
         let version = exchange.head().version();
         let http1 = matches!(version, Version::Http10 | Version::Http11);
-        let bodiless = exchange.head().method() == Method::HEAD || matches!(parts.status.as_u16(), 204 | 304);
         parts.version = version.into();
         let mut remaining;
         {
             let response = Response::from_parts(parts, ());
             let view = self.native_response(&response, body.length())?;
             let mut head = view.head();
+            let bodiless = head.bodiless(MethodKind::of(exchange.head().method()));
             if bodiless || head.length == Some(0) {
                 // The peer can see completion as soon as it receives these headers.
                 if let Some(trailers) = end(exchange, &mut body).await? {
@@ -113,11 +113,7 @@ impl Adapter {
                     exchange.respond_streaming(&head).await?;
                     return exchange.finish_with_trailers(fields.as_slice()).await;
                 }
-                exchange.respond(&head).await?;
-                if http1 && head.length != Some(0) {
-                    exchange.finish().await?;
-                }
-                return Ok(());
+                return exchange.respond(&head).await;
             }
             remaining = if http1 { head.length } else { None };
             exchange.respond(&head).await?;

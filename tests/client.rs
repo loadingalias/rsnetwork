@@ -333,9 +333,7 @@ impl Pair {
                         Peer::Tls(connection) => connection.parts().0.parts(),
                     };
                     let head = Backing::from(Vec::with_capacity(256));
-                    server
-                        .respond(outbound, Status::new(200).unwrap(), &[], reply.framing, head)
-                        .unwrap();
+                    server.respond(outbound, Status::OK, &[], reply.framing, head).unwrap();
                     for part in reply.parts {
                         server.send(outbound, &Lease::from(part)).unwrap();
                     }
@@ -477,7 +475,7 @@ fn a_slow_body_meets_its_original_deadline_with_its_partial_progress() {
         let deadline = Deadline::at(at(1_000));
         send(&mut pair, &get(), deadline, at(0)).unwrap();
         let head = head(&mut pair, at(10));
-        assert_eq!(head.status(), Status::new(200).unwrap(), "{transport:?}");
+        assert_eq!(head.status(), Status::OK, "{transport:?}");
 
         // From here, the application calls only the body.
         let mut region = WriteLoan::new(Vec::with_capacity(256));
@@ -533,9 +531,8 @@ fn over_tls_the_deadline_covers_the_handshake() {
 fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
     let deadline = Deadline::at(at(1_000));
     for &transport in TRANSPORTS {
-        // The body arrives in two parts. The application reads the first, and leaves the second,
-        // 32 bytes, unread. That is within the drain, so the connection carries the next
-        // request, and its response is exactly its own.
+        // The application reads 8 bytes of the body, and leaves 32 bytes unread. That is within the
+        // drain, so the connection carries the next request, and its response is exactly its own.
         let first = Reply {
             framing: Framing::Length(40),
             parts: vec![vec![b'a'; 8], vec![b'b'; 32]],
@@ -544,10 +541,9 @@ fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
         let mut pair = Pair::new(transport, vec![first, Reply::whole(b"second")]);
         send(&mut pair, &get(), deadline, at(0)).unwrap();
         head(&mut pair, at(1));
-        let Some(Part::Data(data)) = pair.client.next(at(1)).unwrap() else {
-            panic!("{transport:?}: the first part of the body has not arrived");
-        };
-        assert_eq!(data.bytes(), [b'a'; 8], "{transport:?}");
+        let mut region = WriteLoan::new(Vec::with_capacity(8));
+        let read = pair.client.read_into(at(1), &mut region).unwrap();
+        assert!(matches!(read, Read::Bytes(8)), "{transport:?}: {read:?}");
         send(&mut pair, &get(), deadline, at(2)).unwrap();
         head(&mut pair, at(3));
         let mut region = WriteLoan::new(Vec::with_capacity(64));

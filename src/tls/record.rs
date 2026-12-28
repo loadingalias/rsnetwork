@@ -4,10 +4,12 @@
 //! rustls gives the traffic keys of each direction when the handshake completes, and after each
 //! KeyUpdate. The ciphers of rscrypto keep them, and clear them when they drop.
 
+use core::iter;
 use core::ops::Range;
 
 use rscrypto::aead::Nonce96;
 use rscrypto::aead::expert::AeadWithNonce as _;
+use rscrypto::traits::ct::with_data_independent_timing;
 use rscrypto::{AeadGather, Aes128Gcm, Aes128GcmKey, Aes256Gcm, Aes256GcmKey, ChaCha20Poly1305, ChaCha20Poly1305Key};
 use rstypes::buffer::{Backing, WriteLoan};
 use rustls::ConnectionTrafficSecrets;
@@ -35,11 +37,10 @@ const OUTER: [u8; 3] = [23, 3, 3];
 
 /// The content type of a record (RFC 8446, section 5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub(super) enum Content {
-    Alert = 21,
-    Handshake = 22,
-    Data = 23,
+    Alert,
+    Handshake,
+    Data,
 }
 
 /// A record that breaks RFC 8446: the alert that this end sends, and the reason of its error.
@@ -226,25 +227,31 @@ impl Protection {
         })
     }
 
-    /// Seals one record of type `content` into the spare capacity of `out`: `plaintext`, at most
-    /// [`CONTENT_MAX`] bytes. The caller checked that the record fits, and a cipher refuses only a
-    /// length above the limits of a record. A refusal ends the connection, because it can leave a
-    /// part of the record in `out`.
-    pub(super) fn seal(
+    /// Seals one record of type `content` into the spare capacity of `out`: the parts of
+    /// `plaintext`, at most [`CONTENT_MAX`] bytes. The caller checked that the record fits, and a
+    /// cipher refuses only a length above the limits of a record. A refusal ends the connection,
+    /// because it can leave a part of the record in `out`.
+    pub(super) fn seal<'a>(
         &mut self,
         content: Content,
-        plaintext: &[u8],
+        plaintext: impl Iterator<Item = &'a [u8]> + Clone,
         out: &mut WriteLoan<Backing>,
     ) -> Result<(), Error> {
+        let len: usize = plaintext.clone().map(<[u8]>::len).sum();
         assert!(
-            plaintext.len() <= CONTENT_MAX,
+            len <= CONTENT_MAX,
             "a sealed record holds at most one record of content"
         );
         // The content, its type, and the tag. The length fits in the 2 bytes of the header.
-        let inner = plaintext.len() + 1;
+        let inner = len + 1;
         let [high, low] = u16::try_from(inner + TAG).map_err(|_| REFUSED)?.to_be_bytes();
         let header = [OUTER[0], OUTER[1], OUTER[2], high, low];
-        let parts = [plaintext, &[content as u8]];
+        let kind: &[u8] = match content {
+            Content::Alert => &[21],
+            Content::Handshake => &[22],
+            Content::Data => &[23],
+        };
+        let parts = plaintext.chain(iter::once(kind));
         let nonce = self.nonce();
         (out.fill_from(&header) == HEADER).ok_or(REFUSED)?;
         let tag = match &self.cipher {
@@ -263,13 +270,13 @@ impl Protection {
 /// The refusal of a cipher or of a region with no room.
 const REFUSED: Error = Error::new(Kind::Unsupported, "the cipher refused to seal a TLS record");
 
-/// Encrypts the two parts of `plaintext`, `len` bytes, into the start of the spare capacity of
-/// `out`, and gives the tag.
-fn seal<A: AeadGather<Nonce = Nonce96>>(
+/// Encrypts the parts of `plaintext`, `len` bytes, into the start of the spare capacity of `out`, and
+/// gives the tag.
+fn seal<'a, A: AeadGather<Nonce = Nonce96>>(
     cipher: &A,
     nonce: &Nonce96,
     aad: &[u8],
-    plaintext: [&[u8]; 2],
+    plaintext: impl Iterator<Item = &'a [u8]>,
     len: usize,
     out: &mut WriteLoan<Backing>,
 ) -> Result<[u8; TAG], Error> {
@@ -278,7 +285,7 @@ fn seal<A: AeadGather<Nonce = Nonce96>>(
         let Some(spare) = spare.get_mut(..len) else {
             return &mut [];
         };
-        match cipher.encrypt_gather_uninit(nonce, aad, plaintext, spare) {
+        match with_data_independent_timing(|| cipher.encrypt_gather_uninit(nonce, aad, plaintext, spare)) {
             Ok((sealed, ciphertext)) => {
                 tag = Some(sealed);
                 ciphertext
@@ -327,5 +334,5 @@ fn open<A: AeadGather<Nonce = Nonce96>>(
     tag: &[u8; TAG],
 ) -> Result<(), ()> {
     let tag = A::tag_from_slice(tag).map_err(|_| ())?;
-    cipher.decrypt_in_place_segments(nonce, aad, text, &tag).map_err(|_| ())
+    with_data_independent_timing(|| cipher.decrypt_in_place_segments(nonce, aad, text, &tag)).map_err(|_| ())
 }
