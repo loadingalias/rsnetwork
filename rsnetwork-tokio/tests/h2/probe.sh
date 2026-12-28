@@ -3,8 +3,9 @@
 # runs each server of PROBE_SERVERS in turn, on CPUs 0 and 1 (`taskset`), with one worker for each:
 #
 # - `tokio`: the interop endpoint on the Tokio binding (`h2_interop server`, route `/1k`).
-# - `rsasync`: the interop endpoint on the local workers of the rsasync binding, one listener on
-#   each worker (`ALPN=h2 WORKERS=2 h1_interop_rsasync server local`, route `/1k`).
+# - `rsasync`: the interop endpoint on the local workers of the rsasync binding, with one acceptor,
+#   as `docs/content/rsasync.md` says for a few long connections
+#   (`ALPN=h2 WORKERS=2 h1_interop_rsasync server acceptor`, route `/1k`).
 # - `hyper`: hyper with h2 and tokio-rustls in its fastest configuration (`benches/rivals/hyper`).
 #
 # Each server builds with the release profile of the hyper rival, and none sends a `date` field.
@@ -209,7 +210,7 @@ for name in $servers; do
 	[ "$binding" = "$name" ] || root=rsnetwork-base
 	case "$binding" in
 	tokio) command='./target/release/examples/h2_interop server' ;;
-	rsasync) command="env ALPN=h2 WORKERS=$workers ./target/release/examples/h1_interop_rsasync server local" ;;
+	rsasync) command="env ALPN=h2 WORKERS=$workers ./target/release/examples/h1_interop_rsasync server acceptor" ;;
 	hyper) command='./benches/rivals/hyper/target/release/rsnetwork-rival-hyper' ;;
 	*) echo "unknown server $name" >&2; exit 1 ;;
 	esac
