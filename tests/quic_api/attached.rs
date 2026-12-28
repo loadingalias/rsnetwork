@@ -104,7 +104,7 @@ pub(crate) async fn a_channel_completes_when_the_peer_read_each_byte_and_then_ca
         uncopied_bytes,
         copied_bytes,
     } = client.zero_copy();
-    assert_eq!(uncopied_bytes + copied_bytes > 0, B::ZERO_COPY);
+    assert_eq!(uncopied_bytes + copied_bytes > 0, B::zero_copy());
 
     server.write(&Lease::from(b"sealed reply".to_vec())).await.unwrap();
     server.finish().await.unwrap();

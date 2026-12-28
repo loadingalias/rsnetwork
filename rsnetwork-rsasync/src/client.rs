@@ -83,7 +83,6 @@ pub use auto::*;
 /// The automatic client on rsasync.
 mod auto {
     use core::net::SocketAddr;
-    use std::io;
 
     use rsnetwork::bind;
     use rsnetwork::client::establish::{ConnectError, Dial, Operation};
@@ -145,7 +144,7 @@ mod auto {
         type Udp = Datagram<S>;
         type Tcp = crate::Socket<S::Stream, rsnetwork::client::Http>;
 
-        fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<S::Stream>> {
+        fn connect(&self, peer: SocketAddr) -> impl Future<Output = Result<S::Stream, ConnectError>> {
             S::connect(peer)
         }
 

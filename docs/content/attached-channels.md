@@ -179,9 +179,11 @@ complete, with the code 0.
 
 ## Send with no copy
 
-On Linux, a channel on a local stream of rsasync uses zero-copy sends: the kernel sends the bytes from
-your region. You set nothing. The channel copies on Tokio, on the caller-driven host, on a movable
-stream of rsasync, on macOS, and to a loopback address.
+On Linux, a channel on a stream of rsasync uses zero-copy sends: the kernel sends the bytes from your
+region. You set nothing. The channel copies on Tokio, on the caller-driven host, on macOS and Windows,
+and to a loopback address. A channel on a movable stream also copies on
+[epoll](platforms.md#io_uring-or-epoll). On io_uring, it copies when its task moved to another worker
+and the kernel still keeps an earlier region.
 
 - Write regions of 64 KiB or more. The channel copies a smaller region, because a copy then costs less
   CPU. Small regions that wait in the queue can reach this size together.

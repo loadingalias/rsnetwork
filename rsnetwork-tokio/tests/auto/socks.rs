@@ -36,7 +36,7 @@ impl auto::Dialer for Recorded {
     type Udp = Udp;
     type Tcp = Socket<rsnetwork::client::Http>;
 
-    async fn connect(&self, peer: SocketAddr) -> io::Result<TcpStream> {
+    async fn connect(&self, peer: SocketAddr) -> Result<TcpStream, ConnectError> {
         self.tokio.connect(peer).await
     }
 

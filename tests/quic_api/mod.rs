@@ -52,7 +52,9 @@ pub(crate) trait Binding: Sized {
     /// An endpoint of the binding, with the calls of the endpoint of the core.
     type Endpoint: Deref<Target = Endpoint<Self::Socket>>;
     /// Whether the streams of [`tcp`](Self::tcp) have zero-copy sends.
-    const ZERO_COPY: bool = false;
+    fn zero_copy() -> bool {
+        false
+    }
 
     /// A server endpoint with `listener` on a UDP socket of `127.0.0.1`.
     async fn server(listener: quic::Endpoint) -> Self::Endpoint;

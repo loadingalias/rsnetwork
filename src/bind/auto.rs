@@ -59,6 +59,7 @@ const ROOM: Error = Error::new(Kind::Overload, "the budget refused the state of 
 const WAITERS: Error = Error::new(Kind::Overload, "too many requests wait for a connection");
 const EXPIRED: Error = Error::new(Kind::Deadline, "the deadline came before a connection was ready");
 const NO_ADDRESS: Error = Error::new(Kind::Unsupported, "the name has no address");
+const UNANSWERED: &str = "no address of the origin answered";
 const NO_QUIC: Error = Error::new(Kind::Unsupported, "the client has no QUIC endpoint");
 const TRAILERS: Error = Error::new(
     Kind::Unsupported,
@@ -107,7 +108,8 @@ pub trait Dialer: Clone {
     type Tcp: super::client::Spawn<Connection = client::Http>;
 
     /// Connects a TCP stream to `peer`. A future that drops closes its socket.
-    fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<<Self::Tcp as Transport>::Stream>>;
+    fn connect(&self, peer: SocketAddr)
+    -> impl Future<Output = Result<<Self::Tcp as Transport>::Stream, ConnectError>>;
 
     /// The addresses of `host` at `port`, from the resolver of the host, at most `dial`
     /// allows. The lookup spends one work unit of `operation`. The client ends the wait at the
@@ -463,11 +465,15 @@ fn capacity(config: &Config, version: Protocol) -> core::num::NonZeroU32 {
     core::num::NonZeroU32::new(streams).unwrap_or(core::num::NonZeroU32::MIN)
 }
 
-/// The error of a race, with the category of the last address.
-fn plain(error: ConnectError) -> Error {
+/// The error of a lookup or of a race. `failed` is its reason, unless this host had no room.
+fn plain(error: ConnectError, failed: &'static str) -> Error {
     match error {
         ConnectError::Operation(error) => error,
-        ConnectError::Io(_) => Error::new(Kind::Unsupported, "no address of the origin answered"),
+        ConnectError::Io(io::ErrorKind::OutOfMemory | io::ErrorKind::TooManyOpenFiles) => Error::new(
+            Kind::Overload,
+            "the host has no memory or no free descriptor for one more connection",
+        ),
+        ConnectError::Io(_) => Error::new(Kind::Unsupported, failed),
     }
 }
 
@@ -580,8 +586,9 @@ impl<D: Dialer> Client<D> {
     ///
     /// Refuses with [`Kind::Misuse`] for a scheme other than `http` and `https` and after the
     /// close, with [`Kind::Deadline`] at the deadline of `operation`, with [`Kind::Trust`] when a
-    /// trust check of a candidate fails or the egress policy refuses, and as the race and the
-    /// client of the connection refuse.
+    /// trust check of a candidate fails or the egress policy refuses, with [`Kind::Unsupported`]
+    /// when no address answers, with [`Kind::Overload`] when the host has no room for one more
+    /// connection, and as the race and the client of the connection refuse.
     pub async fn send<'a>(&self, follow: Follow<'a>, operation: &'a mut Operation) -> Result<Sent<'a, D>, Error> {
         let (leased, report) = loop {
             match self.attempt(&follow, None, operation).await {
@@ -763,14 +770,7 @@ impl<D: Dialer> Client<D> {
                 Err(error) => Poll::Ready(Err(error)),
             },
         });
-        match looked.await? {
-            Ok(addresses) => Ok(found(addresses)),
-            Err(ConnectError::Operation(error)) => Err(error),
-            Err(ConnectError::Io(_)) => Err(Error::new(
-                Kind::Unsupported,
-                "the resolver found no address for the name",
-            )),
-        }
+        (looked.await?.map(found)).map_err(|error| plain(error, "the resolver found no address for the name"))
     }
 
     /// Looks up `name` on the stub resolver of the dialer, or gives `None` when it has none. With
@@ -978,7 +978,7 @@ impl<D: Dialer> Client<D> {
                 (inner.selector).plan(&origin, config.policy, &services, &config.dial, now, &budget)
             })?;
             let reason = plan.reason();
-            let mut race = plan.race(operation, now, &budget).map_err(plain)?;
+            let mut race = (plan.race(operation, now, &budget)).map_err(|error| plain(error, UNANSWERED))?;
             let mut timer = pin!(<D::Tcp as Transport>::Timer::default());
             let tls = |candidate: &Candidate| {
                 let offer = offers.get(candidate.service).and_then(Option::as_ref);
@@ -1013,10 +1013,7 @@ impl<D: Dialer> Client<D> {
                         client::Http::from(client::Http1::plain(config.limits, D::Tcp::now().domain(), &budget)?)
                     };
                     let started = D::Tcp::now();
-                    let stream = dialer
-                        .connect(peer)
-                        .await
-                        .map_err(|error| ConnectError::Io(error.kind()))?;
+                    let stream = dialer.connect(peer).await?;
                     let connect = D::Tcp::now().duration_since(started).unwrap_or_default();
                     let pending =
                         Tls::<D::Tcp>::new(core, stream, pools).map_err(|error| ConnectError::Io(error.kind()))?;
@@ -1081,7 +1078,7 @@ impl<D: Dialer> Client<D> {
                     // the same addresses (RFC 9849, section 6.1.6).
                     let mut offers = offers.iter_mut().flatten().chain([&mut config.tls]);
                     let retry = offers.find_map(|tls| tls.ech_retry().map(|next| *tls = next));
-                    retry.ok_or_else(|| plain(error))?;
+                    retry.ok_or_else(|| plain(error, UNANSWERED))?;
                 }
             }
         };

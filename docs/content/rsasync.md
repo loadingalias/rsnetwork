@@ -85,7 +85,7 @@ the first, and the generator bounded the third. The acceptor accepts on one work
 new connections at a higher load is not measured.
 
 - At most `connections_max` connections run at a time on each worker. Another connection waits in
-  the backlog of the listener.
+  the backlog of the listener. The runtime has [a limit of its own](#set-the-number-of-connections).
 - `serve` refuses with an `io::Error` when the server cannot start: the error of the bind, or of a
   spawn on a worker. Each listener that bound closed before the error.
 - Each worker allocates the places of `connections_max` connections before any worker accepts.
@@ -125,7 +125,8 @@ task.
   `Kind::Misuse` on a thread whose runtime has no movable worker, `Kind::Overload` when the pool
   has no room for the task, and `Kind::Cancelled` when the runtime stops.
 - At most `connections_max` connections run at a time. Another connection waits in the backlog of
-  the listener. `serve` allocates the places of these connections first. When the allocator
+  the listener. The runtime has [a limit of its own](#set-the-number-of-connections).
+- `serve` allocates the places of `connections_max` connections first. When the allocator
   refuses them, for example with `NonZeroUsize::MAX`, the listener closes, and `serve` refuses
   with `Kind::Overload`.
 - `make` runs in the accept task: it must be `Send`. `handler` must be `Clone + Send`, and its
@@ -137,6 +138,35 @@ task.
 
 The tests of `rsnetwork-rsasync/tests/send.rs` and `mount.rs` serve requests on two movable
 workers in this way.
+
+## Set the number of connections
+
+`connections_max` is the limit of one server. The runtime has one more limit, for the connections of
+all its listeners: `runtime.report().connections()`. At each limit, the next client waits in the
+backlog until a connection closes.
+
+| Host | The limit of the runtime, when you set none |
+| --- | --- |
+| No memory limit | 3,072 connections for each worker, and at most three quarters of the files that the process can open (`ulimit -H -n`) |
+| A container with a memory limit | Also at most the full connections that its socket memory holds: 307 in 256 MiB, and 1,228 in 1 GiB |
+
+To serve more connections:
+
+1. Call `Runtime::builder().connections(n)`. Add one for each listener, because an accept that waits
+   for a client counts as a connection. The start gives the workers the task slots and the timers for
+   this number. It refuses with `PlanError::TooManyConnections` when the process cannot have them.
+2. Set `connections_max` to the same number on the movable pool, or to the share of one worker on the
+   local workers.
+3. For HTTP/2, also [size the task table](#size-the-server-task-table).
+
+In a container, do this only for connections that are idle most of the time, such as WebSockets. In
+the kernel, an idle connection takes 4 KiB, and a full one takes 160 KiB. When more connections are
+full than the memory holds, Linux can kill the process.
+
+With `Placement::Acceptor`, the default on macOS and Windows, keep `connections_max` times the number
+of workers below `runtime.report().connections()`. The acceptor gives each connection to another
+worker, and its place in the limit of the runtime is then free again. So with a larger
+`connections_max`, a client above that limit can get a reset. `Report::refused` counts it.
 
 ## Serve all three HTTP versions
 
@@ -199,9 +229,9 @@ the mode of its QUIC endpoint and of its TCP connections.
    `send(follow, &mut operation)`, as on Tokio.
 
 A local client and its connections stay on the worker of its task. A movable client is `Send`.
-The tests in `rsnetwork-rsasync/tests/auto.rs` run the reuse, HTTP/3 after `alt-svc`, a late QUIC
-connection, a QUIC trust failure, the stream limit, an idle close, and the close of the client in each
-mode.
+The tests in `rsnetwork-rsasync/tests/auto.rs` run in each mode. They cover the reuse, HTTP/3 after
+`alt-svc`, a late QUIC connection, a QUIC trust failure, and the stream limit. They also cover an idle
+close, the close of the client, and a runtime with no memory for a connection.
 
 ## HTTP/2: streams in tasks of their own
 
@@ -282,13 +312,15 @@ completes.
 
 ### Size the server task table
 
-Connections and handlers use the same task slots. If the runtime cannot start a connection task,
-the server drops the accepted stream and increments `Report::refused`. The peer can see a reset
-before TLS starts, even below `connections_max`.
+Connections and handlers use the same task slots. Each worker has 4,096 slots, or more when you
+[set the number of connections](#set-the-number-of-connections). That is enough for HTTP/1.1, which
+uses one task for each connection. If the runtime cannot start a connection task, the server drops
+the accepted stream and increments `Report::refused`. The peer can see a reset before TLS starts,
+even below `connections_max`.
 
 For a dedicated HTTP/2 server, allow one slot for the listener, one per connection and one per concurrent stream.
 With 256 connections and 128 streams per connection, this gives `1 + 256 * (1 + 128) = 33,025` slots.
-Set `Runtime::builder().task_slots(...)` for each worker.
+Set `Runtime::builder().task_slots(...)` for each worker, at most 65,536.
 
 - With `Placement::ListenerGroup`, use the connection limit of one worker.
 - With `Placement::Acceptor`, also allow one slot for the acceptor on the first worker.
@@ -425,7 +457,7 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 | Kind | Reason | Recovery |
 | --- | --- | --- |
 | `Overload` | `reset streams hold each stream slot: close one of them, and call again` | One task owns the HTTP/2 connection through a `Socket`. Close each stream whose handler ended: see [handler slots](http2.md#handler-slots) |
-| `Overload` | `the worker has no room for the operation of the stream: call again` | Call again after other operations of the worker ended |
+| `Overload` | `the worker has no room for the operation of the stream: call again` | Call again after other operations of the worker ended. For a new connection of a client, close other connections, or give the runtime more memory: `Builder::budget` and, on Linux, `Builder::socket_memory` |
 | `Overload` | `the worker has no free timer` | Give the runtime more timers |
 | `Partial` | `the transport failed: the connection sends no more bytes` | The output did not go. Make a new connection |
 | `Unsupported` | ``the worker has no receive buffers: build the runtime with `Builder::receive_buffers` `` | Build the runtime with receive buffers |

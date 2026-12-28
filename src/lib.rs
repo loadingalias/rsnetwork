@@ -61,6 +61,8 @@
 #![feature(allocator_ext)]
 // A client keeps its TLS state when the version that ALPN selected replaces the handshake engine.
 #![cfg_attr(feature = "tls", feature(type_changing_struct_update))]
+// The automatic client reports a host with no free descriptor as an overload.
+#![cfg_attr(all(feature = "tls", feature = "udp"), feature(io_error_too_many_open_files))]
 // The HPACK and QPACK encoders zero the free bytes of a block, and then write it in place.
 #![feature(maybe_uninit_fill)]
 // Read unsigned decimal fields from the wire bytes.

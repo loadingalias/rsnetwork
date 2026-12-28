@@ -379,6 +379,7 @@ server selects with ALPN: see [let the server select the version](client.md#let-
 
 | Call | Refusal |
 | --- | --- |
+| `Client::send` of the automatic client | `Kind::Unsupported`: the name has no address, or no address answered. `Kind::Overload`: the budget refused, too many requests wait, or this host has no memory or no free descriptor for one more connection. Call again later, or with more capacity. `Kind::Deadline`: the deadline came. `Kind::Trust`: [a trust failure](#trust-failures), or the egress policy refused |
 | `Selector::new` | `Kind::Overload`: the budget refused the table |
 | `plan` | `Kind::Unsupported`: no address offers a version that the policy allows. `Kind::Overload`: the budget refused. `Kind::Misuse`: `Dial::delay` is below 10 ms |
 | `Plan::race`, `Race::advance` | As the [address race](establishment.md#long-lived-responses-and-failures) refuses. A handshake failure is `ConnectError::Operation`, and a `Kind::Trust` failure ends the race |

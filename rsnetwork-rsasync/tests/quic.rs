@@ -45,7 +45,7 @@ type Movable = Rsasync<rsasync::movable::UdpSocket>;
 
 /// The TCP streams of a mode, and whether they have zero-copy sends to [`host`].
 trait Mode: Udp {
-    const ZERO_COPY: bool;
+    fn zero_copy() -> bool;
     async fn tcp() -> [Tcp<Rsasync<Self>>; 2];
 }
 
@@ -63,7 +63,9 @@ fn host() -> SocketAddr {
 }
 
 impl Mode for rsasync::local::UdpSocket {
-    const ZERO_COPY: bool = cfg!(target_os = "linux");
+    fn zero_copy() -> bool {
+        cfg!(target_os = "linux")
+    }
 
     async fn tcp() -> [rsasync::local::TcpStream; 2] {
         let (mut listener, address) = support::local::listener_at(host(), TcpOptions::default()).await;
@@ -73,7 +75,13 @@ impl Mode for rsasync::local::UdpSocket {
 }
 
 impl Mode for rsasync::movable::UdpSocket {
-    const ZERO_COPY: bool = false;
+    /// On epoll, the send queue of a movable stream copies.
+    fn zero_copy() -> bool {
+        cfg_select! {
+            target_os = "linux" => support::permitted_backend() == rsasync::driver::Backend::IoUring,
+            _ => false,
+        }
+    }
 
     async fn tcp() -> [rsasync::movable::TcpStream; 2] {
         let (mut listener, address) = support::movable::listener_at(host(), TcpOptions::default()).await;
@@ -85,8 +93,10 @@ impl Mode for rsasync::movable::UdpSocket {
 impl<S: Mode> quic_api::Binding for Rsasync<S> {
     type Socket = Socket<S>;
     type Endpoint = Endpoint<S>;
-    const ZERO_COPY: bool = S::ZERO_COPY;
 
+    fn zero_copy() -> bool {
+        S::zero_copy()
+    }
     async fn server(listener: quic::Endpoint) -> Endpoint<S> {
         Endpoint::server(bound().await, listener, pools()).unwrap()
     }

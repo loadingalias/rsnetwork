@@ -311,6 +311,28 @@ each_mode! {
         assert_eq!(script.served.count.load(Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn a_request_refuses_as_overload_while_its_runtime_has_no_memory_for_a_connection() {
+        let (host, server) = serve(SERVER, &script(None));
+        let port = server.local_addr().port();
+        let memory = budget();
+        let runtime = mode::builder().budget(memory.clone()).build().unwrap();
+        let blocking = blocking(&runtime);
+        mode::on(&runtime, within(async move {
+            // The bind of the QUIC endpoint starts the driver of the root, which needs memory too.
+            let client = client::<mode::Udp>(blocking, Versions::TCP, true, LONG, PATIENCE).await;
+            let full = memory.reserve(memory.available()).unwrap();
+            let refused = get(&client, port, b"/").await.unwrap_err();
+            assert_eq!(refused.kind(), Kind::Overload, "{refused}");
+            drop(full);
+            assert_eq!(get(&client, port, b"/").await, Ok((Version::Http2, Reason::Only, false)));
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        }));
+        assert!(!runtime.shutdown().expired());
+        mode::on(&host, async move { server.close(Clock.deadline(PATIENCE)).await });
+        assert!(!host.shutdown().expired());
+    }
+
     /// The root of the fixtures is no anchor of macOS, so its service refuses each chain, in a
     /// blocking job. A binding that misses the verdict ends the request at a deadline.
     #[cfg(target_os = "macos")]

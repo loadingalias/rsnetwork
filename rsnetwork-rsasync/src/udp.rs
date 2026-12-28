@@ -15,6 +15,7 @@ use rsasync::task::{JoinHandle, spawn_local, spawn_movable};
 use rsasync::udp::Received;
 use rsasync::{local, movable};
 use rsnetwork::bind::quic::Driver;
+use rsnetwork::client::establish::ConnectError;
 use rsnetwork::drive::Error;
 
 use crate::quic::Socket;
@@ -39,8 +40,8 @@ pub(crate) type ReceivedFrom = (io::Result<Received>, Backing);
 /// The calls of a socket that the binding uses, which the two modes give with the same meaning.
 pub(crate) mod sealed {
     use super::{
-        Backing, Context, Datagrams, Driver, Error, JoinHandle, Poll, ReceivedFrom, Refused, Socket, SocketAddr,
-        UdpOptions,
+        Backing, ConnectError, Context, Datagrams, Driver, Error, JoinHandle, Poll, ReceivedFrom, Refused, Socket,
+        SocketAddr, UdpOptions,
     };
 
     /// The socket of one mode, the cell of the state that the driver and the handles share, and
@@ -56,8 +57,8 @@ pub(crate) mod sealed {
         /// the system.
         fn bind(address: SocketAddr, options: UdpOptions)
         -> impl Future<Output = Result<std::io::Result<Self>, Error>>;
-        /// A TCP stream of the mode connected to `peer`.
-        fn connect(peer: SocketAddr) -> impl Future<Output = std::io::Result<Self::Stream>>;
+        /// A TCP stream of the mode connected to `peer`, with the refusals of [`bind`](Self::bind).
+        fn connect(peer: SocketAddr) -> impl Future<Output = Result<Self::Stream, ConnectError>>;
         fn local_addr(&self) -> SocketAddr;
         /// Polls the receive that the socket keeps between two polls, into the region of `buffer`.
         fn poll_recv_from(
@@ -89,12 +90,11 @@ macro_rules! calls {
             let bound = $mode::UdpSocket::bind(address, options).map_err(|refused| refusal(refused.reason()))?;
             bound.await.map_err(|_| ENDED)
         }
-        async fn connect(peer: SocketAddr) -> io::Result<$mode::TcpStream> {
+        async fn connect(peer: SocketAddr) -> Result<$mode::TcpStream, ConnectError> {
             let connecting = $mode::TcpStream::connect(peer, rsasync::driver::TcpOptions::default())
-                .map_err(|_| io::Error::other("the worker refused the TCP connect"))?;
-            connecting
-                .await
-                .map_err(|_| io::Error::other("the worker of the TCP connect stopped"))?
+                .map_err(|refused| refusal(refused.reason()))?;
+            let connected = connecting.await.map_err(|_| ENDED)?;
+            connected.map_err(|error| ConnectError::Io(error.kind()))
         }
 
         fn local_addr(&self) -> SocketAddr {
@@ -119,7 +119,7 @@ macro_rules! calls {
     };
 }
 
-/// The refusal of a bind whose worker stopped.
+/// The refusal of a bind or a connect whose worker stopped.
 const ENDED: Error = Error::new(rsnetwork::drive::Kind::Cancelled, "the worker of the socket stopped");
 
 /// The error of a bind that the system refused.

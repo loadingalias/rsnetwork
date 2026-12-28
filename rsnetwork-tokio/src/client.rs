@@ -204,7 +204,6 @@ pub use auto::*;
 /// The automatic client on Tokio.
 mod auto {
     use core::net::SocketAddr;
-    use std::io;
 
     use rsnetwork::bind;
     use rsnetwork::client::establish::{ConnectError, Dial, Operation};
@@ -251,8 +250,9 @@ mod auto {
         type Udp = Udp;
         type Tcp = Socket<rsnetwork::client::Http>;
 
-        async fn connect(&self, peer: SocketAddr) -> io::Result<TcpStream> {
-            TcpStream::connect(peer).await
+        async fn connect(&self, peer: SocketAddr) -> Result<TcpStream, ConnectError> {
+            let connected = TcpStream::connect(peer).await;
+            connected.map_err(|error| ConnectError::Io(error.kind()))
         }
 
         async fn lookup(

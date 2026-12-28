@@ -31,7 +31,7 @@ impl<S: Udp> dns::Socket for Socket<S> {
         Ok(Self::adopt(bound))
     }
 
-    fn connect(peer: SocketAddr) -> impl Future<Output = io::Result<S::Stream>> {
-        S::connect(peer)
+    async fn connect(peer: SocketAddr) -> io::Result<S::Stream> {
+        S::connect(peer).await.map_err(io::Error::other)
     }
 }
