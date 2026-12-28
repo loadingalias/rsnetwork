@@ -152,7 +152,7 @@ members = [".", "rsnetwork-rsasync", "rsnetwork-tokio", "xtask"]
 # The independent router in the adapter tests. Its server and runtime features are off.
 axum = { version = "0.8.9", default-features = false }
 # The codecs and the cryptography of the family. Each package selects its leaf features.
-rscodec = { version = "=0.3.0", default-features = false }
+rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false }
 rscrypto = { version = "0.16.0", default-features = false }
 
 # `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
