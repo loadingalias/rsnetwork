@@ -157,7 +157,11 @@ fn a_worker_or_tcp_bind_failure_releases_every_udp_socket_before_returning() {
 
     let runtime = mode::builder().local_workers(2).build().unwrap();
     let mut handle = runtime.handle().unwrap();
-    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    // The kernel gives a port that is free for TCP only: another test can hold the UDP port.
+    let occupied = (0..16)
+        .map(|_| TcpListener::bind(("127.0.0.1", 0)).unwrap())
+        .find(|tcp| UdpSocket::bind(tcp.local_addr().unwrap()).is_ok())
+        .expect("a port that is free for TCP and UDP");
     let address = occupied.local_addr().unwrap();
     let make = listeners(&support::server_with(&[b"h3"]));
     // Each worker has a listener on Linux. Elsewhere one socket on the first worker takes each connection.
