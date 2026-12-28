@@ -1,26 +1,20 @@
 //! The HTTP/2 client: many requests at a time on one connection.
 
-use core::task::{Context, Poll};
-
-use super::ResponseDeadline;
-use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Hints, Informational, Limits, NO_PROTOCOL, NO_TUNNEL, Request};
-use crate::body::Inflow;
-use crate::body::{Collect, Outcome, Part, Read};
-use crate::drive::{
-    AckError, ActionId, CapacityWait, Endpoint, Error, Inbound, Kind, NOT_OPEN, Outbound, Output, Outstanding,
-    Received, Turn, misuse, queued, storage,
-};
+use super::{Hints, Informational, Limits, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadline};
+use crate::body::{Collect, Inflow, Outcome, Part, Read};
+use crate::drive::{CapacityWait, Error, Inbound, Kind, NOT_OPEN, Outbound, Turn, misuse, queued, storage};
 use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
-use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
+use crate::h2::message::{self, CHUNK_WAITS, Refusal};
 use crate::h2::session::{Breach, Outflow, Session, Step};
 use crate::h2::stream::Prefix;
-use crate::host::{Connection, Engine, Io, Wait};
+use crate::host::{Connection, Engine, Io, Wait, pass_on};
+use crate::hpack::FieldLine;
 use crate::link::{Link, TWO, earliest, heads, queues};
 use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
@@ -104,21 +98,8 @@ impl Exchange {
     /// Ends the exchange with [`Kind::Deadline`] when `now` reached its deadline, and its stream
     /// resets.
     fn lapse(&mut self, now: Instant) -> Result<(), Error> {
-        let Some(deadline) = self.timer() else {
-            return Ok(());
-        };
-        let reached = deadline
-            .is_reached(now)
-            .map_err(|_| misuse("the time is not on the clock of the client"))?;
-        if reached {
-            let reason = if self.head.is_none() {
-                "the deadline came before the response head"
-            } else if self.inflow.ended() {
-                "the deadline came before the end of the request"
-            } else {
-                self.deadline.body_expiry()
-            };
-            let error = Error::new(Kind::Deadline, reason);
+        let progress = (self.head.is_some(), self.inflow.ended());
+        if let Some(error) = self.deadline.lapsed(self.timer(), now, progress)? {
             self.refuse(ErrorCode::CANCEL, error, Outcome::Cancelled);
             self.error = Some(error);
             self.changed = true;
@@ -362,12 +343,12 @@ impl Http2 {
         let mut digits = [0; 20];
         let length_line = length
             .filter(|&length| length > 0)
-            .map(|length| line(b"content-length", h1::digits(length, 10, &mut digits)));
+            .map(|length| FieldLine::new(b"content-length", h1::digits(length, 10, &mut digits)));
         let lines = [
-            line(b":method", method.as_bytes()),
-            line(b":scheme", self.scheme.as_bytes()),
-            line(b":authority", authority.as_bytes()),
-            line(b":path", target.as_bytes()),
+            FieldLine::new(b":method", method.as_bytes()),
+            FieldLine::new(b":scheme", self.scheme.as_bytes()),
+            FieldLine::new(b":authority", authority.as_bytes()),
+            FieldLine::new(b":path", target.as_bytes()),
         ]
         .into_iter()
         .chain(message::lines(front))
@@ -1113,17 +1094,7 @@ impl Io for Http2 {
         }
     }
 
-    fn receive(&mut self, received: Received) -> Result<(), Received> {
-        self.link.receive(received)
-    }
-
-    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
-        self.link.region(pool)
-    }
-
-    fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
-        self.link.received(region, endpoint, capacity)
-    }
+    pass_on!(link);
 
     fn end_input(&mut self) {
         self.link.end_input();
@@ -1132,34 +1103,6 @@ impl Io for Http2 {
     /// Each body in flight ends [`Outcome::Reset`], and the client ends.
     fn reset(&mut self) {
         self.link.reset();
-    }
-
-    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
-        self.link.output(pool)
-    }
-
-    fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {
-        self.link.ack(id, accepted)
-    }
-
-    fn admit(&mut self, id: ActionId) -> Result<u64, AckError> {
-        self.link.admit(id)
-    }
-
-    fn accept_through(&mut self, end: u64) -> Result<(), AckError> {
-        self.link.accept_through(end)
-    }
-
-    fn outstanding(&self) -> Outstanding {
-        self.link.outstanding()
-    }
-
-    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
-        self.link.poll_verdict(cx)
-    }
-
-    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        self.link.capacity_wait()
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted

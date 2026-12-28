@@ -6,40 +6,28 @@
 //! test.
 
 use core::assert_matches;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h2::frame::{ErrorCode, PREFACE};
 use rsnetwork::h2::{Connection, Event, Limits, Message, Refusal, Role, Settings};
 use rsnetwork::hpack::{self, FieldLine};
 use rsnetwork::priority::{Priority, Urgency};
-use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
+use rsnetwork::time::{Deadline, Instant};
 
 mod counting;
 
 use counting::allocations;
 
-const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{ENDPOINT, TURN, at};
 
 /// The time of the host, which most tests keep at the start of their clock.
-const NOW: Option<Instant> = Some(Instant::new(CLOCK, 0));
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
+const NOW: Option<Instant> = Some(at(0));
 
 /// The settings of each endpoint in the tests: a stream limit, a list limit, and the initial
 /// values.
@@ -342,11 +330,7 @@ impl Peer {
 
     /// Opens a stream of a client with the lines of RFC 7541, C.3.1, and then `extra`.
     fn open_with(&mut self, extra: &[FieldLine<'_>], end_stream: bool) -> u32 {
-        let lines = C31_LINES.map(|(name, value)| FieldLine {
-            name: name.as_bytes(),
-            value: value.as_bytes(),
-            never_indexed: false,
-        });
+        let lines = C31_LINES.map(|(name, value)| FieldLine::new(name.as_bytes(), value.as_bytes()));
         let region = Backing::from(Vec::with_capacity(256));
         let lines = lines.into_iter().chain(extra.iter().copied());
         self.connection
@@ -356,11 +340,7 @@ impl Peer {
 
     /// Sends a header section with the single line `name: value` on `stream`.
     fn section(&mut self, stream: u32, name: &str, value: &str, end_stream: bool) -> Result<(), Kind> {
-        let line = FieldLine {
-            name: name.as_bytes(),
-            value: value.as_bytes(),
-            never_indexed: false,
-        };
+        let line = FieldLine::new(name.as_bytes(), value.as_bytes());
         let region = Backing::from(Vec::with_capacity(256));
         self.connection
             .headers(&mut self.outbound, stream, [line].into_iter(), end_stream, region)
@@ -978,7 +958,7 @@ fn settings_with_no_acknowledgement_end_the_connection_at_their_deadline() {
     assert_eq!(prompt.run(), (vec![], WAIT));
     let (_, turn) = late.connection.drive(&mut late.inbound, &mut late.outbound, NOW);
     let deadline = turn.deadline.expect("a deadline").instant();
-    assert_eq!(deadline, Instant::new(CLOCK, 10_000_000_000));
+    assert_eq!(deadline, at(10_000));
     for peer in [&mut late, &mut prompt] {
         peer.now = Some(deadline);
         peer.sent();
@@ -1064,31 +1044,11 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
     // A value of 40000 bytes that Huffman coding does not shorten, so the block has 3 frames.
     let value = vec![b'~'; 40_000];
     let sent = [
-        FieldLine {
-            name: b":method",
-            value: b"GET",
-            never_indexed: false,
-        },
-        FieldLine {
-            name: b":scheme",
-            value: b"http",
-            never_indexed: false,
-        },
-        FieldLine {
-            name: b":path",
-            value: b"/",
-            never_indexed: false,
-        },
-        FieldLine {
-            name: b":authority",
-            value: b"a.test",
-            never_indexed: false,
-        },
-        FieldLine {
-            name: b"x-large",
-            value: &value,
-            never_indexed: false,
-        },
+        FieldLine::new(b":method", b"GET"),
+        FieldLine::new(b":scheme", b"http"),
+        FieldLine::new(b":path", b"/"),
+        FieldLine::new(b":authority", b"a.test"),
+        FieldLine::new(b"x-large", &value),
     ];
     let mut held = Vec::with_capacity(64 * 1024);
     held.extend_from_slice(b"held");
@@ -2289,11 +2249,7 @@ impl Multiplex {
             let stream = match priority(id) {
                 Some(priority) => {
                     let field = priority.field();
-                    let line = FieldLine {
-                        name: field.name(),
-                        value: field.value(),
-                        never_indexed: false,
-                    };
+                    let line = FieldLine::new(field.name(), field.value());
                     multiplex.client.open_with(&[line], bodies == Bodies::Responses)
                 }
                 None => multiplex.client.open(bodies == Bodies::Responses),
@@ -2871,7 +2827,6 @@ fn a_stalled_consumer_holds_back_only_its_own_stream_with_priorities_set() {
 /// as the deadline of its turn.
 #[test]
 fn the_encoder_rests_at_the_rest_delay_after_the_last_stream_and_not_before() {
-    let at = |ms: u64| Instant::new(CLOCK, ms * 1_000_000);
     let mut client = Peer::new(Role::Client, LIMITS);
     // `SETTINGS_HEADER_TABLE_SIZE` (0x1) of 0, and the acknowledgement of the settings of the client.
     client.receive(&[frame(0x4, 0, 0, &[0, 1, 0, 0, 0, 0]).as_slice(), SETTINGS_ACK].concat());

@@ -36,6 +36,74 @@ pub use connection::{Code, Connection, Error, Event, Limits, Settings, Step};
 #[cfg(feature = "tls")]
 pub(crate) use connection::{TURNS_MAX, waits_for};
 
+/// The calls that the client and the server of HTTP/3 share. `$refuses` says when a read refuses.
+#[cfg(feature = "tls")]
+macro_rules! each_end {
+    ($refuses:literal) => {
+        /// Drives the exchanges at `now` with no event: after each turn of QUIC, which can grant
+        /// credit, and at [`deadline`](Self::deadline). Refuses as [`event`](Self::event) does.
+        pub fn drive(&mut self, q: &mut quic::Connection, now: Instant) -> Result<(), Error> {
+            self.check(now)?;
+            self.pump(q, now)
+        }
+
+        /// Copies the next bytes of the received body of `stream` into the free capacity of
+        /// `region`, as many as fit, or gives its outcome after its last byte. [`Read::Wait`]
+        /// means that no byte arrived: read again after the next event of QUIC.
+        #[doc = $refuses]
+        pub fn read_into<B: BufferMut>(
+            &mut self,
+            q: &mut quic::Connection,
+            stream: Stream,
+            now: Instant,
+            region: &mut WriteLoan<B>,
+        ) -> Result<Read<'_>, Error> {
+            let index = self.fill(q, stream, now)?;
+            Ok(self.exchanges[index].inflow.consumer().read_into(region))
+        }
+
+        /// Gives the next part of the received body of `stream` as a view of its received region,
+        /// with no copy, or its end with its outcome, or `None` when no byte arrived. Refuses as
+        /// [`read_into`](Self::read_into) does.
+        pub fn next(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
+            let index = self.fill(q, stream, now)?;
+            Ok(self.exchanges[index].inflow.consumer().next())
+        }
+
+        /// Collects the received body of `stream` into `region`, whose free capacity bounds it.
+        /// Gives [`Collect::More`] while bytes are still to come: collect again after the next
+        /// event of QUIC. Only [`Collect::Complete`] holds a complete body. Refuses as
+        /// [`read_into`](Self::read_into) does.
+        pub fn collect<B: BufferMut>(
+            &mut self,
+            q: &mut quic::Connection,
+            stream: Stream,
+            now: Instant,
+            region: &mut WriteLoan<B>,
+        ) -> Result<Collect, Error> {
+            loop {
+                let index = self.fill(q, stream, now)?;
+                let inflow = &mut self.exchanges[index].inflow;
+                if inflow.waits() {
+                    return Ok(Collect::More);
+                }
+                match inflow.consumer().collect(region) {
+                    Collect::More => {}
+                    collect => return Ok(collect),
+                }
+            }
+        }
+
+        fn find(&self, stream: Stream) -> Option<usize> {
+            self.exchanges
+                .iter()
+                .position(|exchange| exchange.id.get() == stream.0)
+        }
+    };
+}
+#[cfg(feature = "tls")]
+pub(crate) use each_end;
+
 #[cfg(feature = "tls")]
 pub(crate) fn check_transport(limits: &crate::quic::Limits) -> Result<(), crate::drive::Error> {
     if limits.streams_uni_max < 3

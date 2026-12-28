@@ -28,7 +28,7 @@ use rsnetwork::time::Deadline;
 use crate::Clock;
 use crate::hand::Hand;
 use crate::movable::spawn_refusal;
-use crate::server::{self, Counts, Exchange, Http, Report, Signal, Tally, Topology};
+use crate::server::{self, Counts, Event, Exchange, Http, Report, Signal, Tally, Topology};
 use crate::socket::refusal;
 
 pub(crate) const ENDED: Error = Error::new(Kind::Cancelled, "a worker stopped before the start of the server");
@@ -425,34 +425,15 @@ where
         .map_err(SpawnRefused::into_inner)
 }
 
-/// What the accept task of a worker waits for.
-enum Event {
-    Accepted(io::Result<TcpStream>),
-    /// The accept did not run: the listener refused it, or the stream refused its descriptor.
-    Refused,
-    Close,
-}
-
-/// The next connection of `listener`.
-async fn accepted(listener: &mut TcpListener) -> Event {
-    match listener.accept() {
-        Ok(accept) => match accept.await {
-            Ok(accepted) => Event::Accepted(accepted.map(|(stream, _peer)| stream)),
-            Err(_) => Event::Close,
-        },
-        Err(_) => Event::Refused,
-    }
-}
-
 /// The next connection of `source` for the worker with the index `worker`.
-async fn next(source: &mut Source, worker: usize) -> Event {
+async fn next(source: &mut Source, worker: usize) -> Event<TcpStream> {
     match source {
         #[cfg(target_os = "linux")]
-        Source::Listener(listener) => accepted(listener).await,
+        Source::Listener(listener) => server::accepted(listener.accept()).await,
         Source::Inbox(hand) => {
             let fd = poll_fn(|cx| hand.take(worker, cx)).await;
             match TcpStream::adopt(fd) {
-                Ok(stream) => Event::Accepted(Ok(stream)),
+                Ok(stream) => Event::Accepted(stream),
                 // A descriptor that the stream refused closes, and its place goes back.
                 Err(_) => {
                     hand.release(worker);
@@ -491,46 +472,14 @@ where
     };
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(Rc::new(tally), |tally| tally.cancel());
-    loop {
-        let event = {
-            let mut accepted = pin!(next(&mut source, worker));
-            poll_fn(|cx| {
-                if let Some(deadline) = signal.poll(worker, cx) {
-                    tally.close(deadline);
-                    return Poll::Ready(Event::Close);
-                }
-                if tally.full(cx) {
-                    return Poll::Pending;
-                }
-                accepted.as_mut().poll(cx)
-            })
-            .await
-        };
-        match event {
-            Event::Close => break,
-            Event::Refused | Event::Accepted(Err(_)) => tally.refused(),
-            Event::Accepted(Ok(stream)) => {
-                // A place that the connection does not take goes back at the drop of its ending,
-                // which counts the connection as refused: when `make`, the stream, or the spawn
-                // refuses.
-                let Some(ending) = Tally::reserve(&*tally) else {
-                    tally.refused();
-                    continue;
-                };
-                let place = ending.place();
-                let Some(mut connection) = make()
-                    .ok()
-                    .and_then(|server| Http::new(server, stream, pools.clone()).ok())
-                else {
-                    continue;
-                };
-                connection.own_io();
-                if let Ok(task) = spawn_local(server::run(connection, handler.clone(), spawn_handler, ending)) {
-                    tally.started(place, task.cancel_handle());
-                }
-            }
-        }
-    }
+    let serve = move |stream, ending| {
+        let mut connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
+        connection.own_io();
+        let task = spawn_local(server::run(connection, handler.clone(), spawn_handler, ending)).ok()?;
+        Some(task.cancel_handle())
+    };
+    let next = async |source: &mut Source| next(source, worker).await;
+    server::accept(&*tally, (&signal, worker), (&mut source, next), serve).await;
     // No more accepts: the listener closes, or the connections that wait in the inbox close.
     // Each connection ends by the deadline of the close, after its handler. A listener that
     // failed ends the accepts before the close, so the drain gives the close on when it comes.
@@ -598,7 +547,7 @@ async fn give(
         .await;
         let Turn::Place = turn else { break };
         let event = {
-            let mut accept = pin!(accepted(&mut listener));
+            let mut accept = pin!(server::accepted(listener.accept()));
             poll_fn(|cx| {
                 if signal.poll(task, cx).is_some() {
                     return Poll::Ready(Event::Close);
@@ -608,7 +557,7 @@ async fn give(
             .await
         };
         match event {
-            Event::Accepted(Ok(stream)) => match stream.into_fd() {
+            Event::Accepted(stream) => match stream.into_fd() {
                 Ok(fd) => {
                     // The choice comes after the accept, so a connection that ended while the
                     // accept waited counts.
@@ -620,7 +569,7 @@ async fn give(
                 // refused stream closes at its drop.
                 Err(_) => counts.refused = counts.refused.saturating_add(1),
             },
-            Event::Refused | Event::Accepted(Err(_)) => counts.refused = counts.refused.saturating_add(1),
+            Event::Refused => counts.refused = counts.refused.saturating_add(1),
             Event::Close => break,
         }
     }

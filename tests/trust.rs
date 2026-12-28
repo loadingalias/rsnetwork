@@ -5,23 +5,22 @@
 //! in a network namespace with no interface, and again after the host distrusts the root.
 #![cfg(feature = "os-entropy")]
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _};
-use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, Limits as HeadLimits};
+use rsnetwork::drive::Kind;
+use rsnetwork::h1::Client;
 use rsnetwork::host::{Connection, Io as _, Wait};
 use rsnetwork::tls::{
-    Anchors, CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Limits, PemObject as _, Resumption,
-    Source, Tls, Trust, Verifier,
+    Anchors, CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, PemObject as _, Source, Tls, Trust,
+    Verifier,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::{At, budget, clock, own_regions};
+use fixtures::tls::{At, TLS};
+use fixtures::{BODY, ENDPOINT, HEAD, TURN, budget, clock, own_regions, queues};
 
 /// The server of the recorded handshake.
 const NAME: &str = "crates.io";
@@ -37,63 +36,19 @@ const ROOT: &[u8] = include_bytes!("trust/root.pem");
 /// A test root that signs no certificate of the recorded chain: `tls/ca.der`.
 const TEST_CA: &[u8] = include_bytes!("trust/test-ca.pem");
 
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
 /// A client of `NAME` that draws from `SEED`, at the time `now`.
 fn client(trust: Trust<'_>, now: u64) -> Connection<Tls<Client>> {
     let budget = budget();
     let config = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust,
-        identity: None,
-        protocols: &[b"http/1.1"],
-        resumption: Resumption::Off,
-        budget: &budget,
         clock: Arc::new(At(now)),
         entropy: Entropy::Seeded(ChaCha20Rng::from_seed(SEED)),
-        diagnostics: Default::default(),
+        ..ClientOptions::new(trust, &[b"http/1.1"], &budget)
     })
     .unwrap();
-    let queue = NonZeroUsize::new(16).unwrap();
-    let queues = || {
-        (
-            Inbound::new(queue, &budget).unwrap(),
-            Outbound::new(queue, &budget).unwrap(),
-        )
-    };
-    let head = HeadLimits {
-        head_bytes: 1024,
-        fields: 16,
-        name_bytes: 64,
-        value_bytes: 256,
-    };
-    let body = BodyLimits {
-        body_bytes: 1024,
-        drain_bytes: 1024,
-        extension_bytes: 64,
-        trailer_bytes: 256,
-        trailer_fields: 4,
-    };
-    let (inbound, outbound) = queues();
-    let engine = Client::new(head, body, TURN, &outbound, &budget).unwrap();
-    let limits = Limits {
-        input_bytes: 32 * 1024,
-        key_records_max: u64::MAX,
-        turn: TURN,
-    };
-    let tls = Tls::client(&config, NAME, engine, (inbound, outbound), limits, &budget).unwrap();
-    let (inbound, outbound) = queues();
+    let (inbound, outbound) = queues(&budget);
+    let engine = Client::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
+    let tls = Tls::client(&config, NAME, engine, (inbound, outbound), TLS, &budget).unwrap();
+    let (inbound, outbound) = queues(&budget);
     Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
 }
 

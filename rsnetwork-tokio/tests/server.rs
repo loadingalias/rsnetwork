@@ -71,7 +71,10 @@ fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_fi
                 (closed, exchange.delivery(), total)
             });
             let mut client = support::client(transport, address).await;
-            client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client
+                .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+                .await
+                .unwrap();
             client.response().await.unwrap();
             finish.await.unwrap();
             // A client that drops before its release resets the connection.
@@ -108,7 +111,10 @@ fn a_complete_delivery_needs_each_byte_of_the_response() {
             exchange.delivery()
         });
         let mut client = support::client(Transport::Plain, address).await;
-        client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         client.response().await.unwrap();
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         client.collect(&mut region).await.unwrap();
@@ -260,7 +266,10 @@ fn over_tls_a_shutdown_sends_close_notify_before_the_linger() {
             server.close().await.unwrap()
         });
         let mut client = support::client(Transport::Tls, proxy.address).await;
-        client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         client.response().await.unwrap();
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         client.collect(&mut region).await.unwrap();
@@ -357,9 +366,7 @@ fn a_reset_inside_the_request_body_ends_it_reset_not_truncated() {
                 .write_all(b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\nfour")
                 .unwrap();
             resets.recv_timeout(PATIENCE).unwrap();
-            socket2::SockRef::from(&socket)
-                .set_linger(Some(Duration::ZERO))
-                .unwrap();
+            support::reset_at_close(&socket);
         });
         let mut server = support::server(Transport::Plain, &listener).await;
         let mut exchange = server.request().await.unwrap().expect("a request");

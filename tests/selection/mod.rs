@@ -30,8 +30,7 @@ use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::time::Deadline;
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Trust,
+    CertificateDer, ClientConfig, ClientOptions, Identity, PrivateKeyDer, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Scheme, Target};
 
@@ -272,18 +271,10 @@ fn why(reason: Reason) -> &'static str {
 /// The client: the default limits, with idle connections that stay for [`IDLE`], and QUIC
 /// handshakes that give up after `patience`. `server.test` resolves to loopback.
 fn config(versions: Versions, patience: Duration) -> Result<Config> {
-    let tls = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
-        identity: None,
+    let tls = ClientConfig::new(
         // TCP offers `h2` and `http/1.1` as the policy allows.
-        protocols: &[b"h3"],
-        resumption: Resumption::Off,
-        budget: &budget()?,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?;
+        ClientOptions::new(Trust::Roots(&[CertificateDer::from(CA.to_vec())]), &[b"h3"], &budget()?),
+    )?;
     Ok(Config {
         quic_limits: quic::Limits {
             handshake_timeout: patience,
@@ -308,20 +299,14 @@ fn config(versions: Versions, patience: Duration) -> Result<Config> {
 
 /// A server configuration with the certificate and key of `identity`, for `protocols`.
 fn server_config((chain, key): (&[u8], &[u8]), protocols: &[&[u8]]) -> Result<ServerConfig> {
-    Ok(ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
+    Ok(ServerConfig::new(ServerOptions::new(
+        Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec())?,
         },
-        client_roots: None,
         protocols,
-        resumption: Resumption::Off,
-        budget: &budget()?,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+        &budget()?,
+    ))?)
 }
 
 /// The QUIC listener of each worker number, for the HTTP/3 endpoint of a server with `config`.

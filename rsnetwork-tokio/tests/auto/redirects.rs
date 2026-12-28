@@ -66,7 +66,7 @@ fn a_redirect_to_another_origin_drops_authorization_on_the_wire() {
         let request = Request {
             authority: Authority::new(authority.as_bytes()).unwrap(),
             fields: &fields,
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
         let mut sent = client

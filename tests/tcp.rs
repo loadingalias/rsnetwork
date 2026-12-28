@@ -13,106 +13,63 @@ use core::alloc::Layout;
 use core::cell::Cell;
 use core::mem::MaybeUninit;
 use core::net::SocketAddr;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::assert_matches;
 use std::io::{self, ErrorKind, IoSlice, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::Outstanding;
-use rsnetwork::drive::{Inbound, Kind, Outbound, TurnLimits};
+use rsnetwork::drive::{Inbound, Kind, Outbound, Outstanding};
 use rsnetwork::h1::{self, BodyLimits, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::h2;
 use rsnetwork::host::{self, Connection, Io, Next, Tcp, Wait};
 use rsnetwork::message::{self, ResponseHead, Version};
 use rsnetwork::server::{self, Cleartext, Delivery, Linger, Response};
-use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
-use rsnetwork::tls::{
-    ClientConfig, ClientOptions, Copies, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, RECORD_BYTES_MAX,
-    Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Tls, Trust, UnixTime,
-};
+use rsnetwork::time::{ClockDomain, Deadline, Instant};
+use rsnetwork::tls::{Copies, RECORD_BYTES_MAX, Stream, StreamLimits, Tls};
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::certificate;
+use fixtures::tls::{TLS, client_config, server_config};
+use fixtures::{CLIENT_LIMITS, HEAD, QUEUE, SERVER_LIMITS, TURN};
 
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const IDENTITY: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
-
-const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
-
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
+const CLOCK: ClockDomain = fixtures::clock();
 
 const BODY: BodyLimits = BodyLimits {
     body_bytes: 64 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
+    ..fixtures::BODY
 };
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 const H2: h2::Limits = h2::Limits {
     settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
         initial_window_size: 1 << 20,
-        ..h2::Settings::INITIAL
+        ..fixtures::H2.settings
     },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
     connection_window: 8 << 20,
+    ..fixtures::H2
 };
 
 const CLIENT: client::Limits = client::Limits {
-    head: HEAD,
     h2: H2,
     body: BODY,
-    turn: TURN,
-    queue: QUEUE,
+    ..CLIENT_LIMITS
 };
 
 const SERVER: server::Limits = server::Limits {
-    head: HEAD,
     h2: H2,
     body: BODY,
-    turn: TURN,
-    queue: QUEUE,
     head_timeout: Some(Duration::from_secs(30)),
     linger: Linger {
         time: Duration::from_secs(30),
         bytes: 1 << 20,
     },
-    cleartext: Cleartext::Http1,
-};
-
-const TLS: TlsLimits = TlsLimits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
+    ..SERVER_LIMITS
 };
 
 /// The response body of an exchange: 4 MiB in parts of 64 KiB, each a view of one region.
@@ -126,16 +83,6 @@ const LARGE_PART: usize = 8 << 20;
 
 /// The longest time that one test can run before it fails.
 const GUARD: Duration = Duration::from_secs(60);
-
-/// A wall clock that stays at one time, for the validity of the certificates.
-#[derive(Debug)]
-struct At(u64);
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-    }
-}
 
 /// The monotonic clock of the host.
 struct Clock(std::time::Instant);
@@ -212,39 +159,6 @@ fn sockets() -> (TcpStream, TcpStream) {
     let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (far, _) = listener.accept().unwrap();
     (near, far)
-}
-
-fn server_config(protocols: &[&[u8]]) -> ServerConfig {
-    ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(IDENTITY.0)],
-            key: PrivateKeyDer::try_from(IDENTITY.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
-fn client_config(protocols: &[&[u8]]) -> ClientConfig {
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
 }
 
 /// The client of one version, for the tests that run on each: an HTTP/1.1 client, or an HTTP/2

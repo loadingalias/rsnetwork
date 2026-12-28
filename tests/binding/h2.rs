@@ -103,7 +103,7 @@ pub(super) async fn hold_each_slot<B: Transport<Connection = server::Http>>(
 /// Dropping an exchange can send RST_STREAM before TCP resets. This peer resets TCP only.
 pub(super) fn reset_peer(address: SocketAddr, frames: &[u8]) -> TcpStream {
     let mut socket = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
-    socket.set_linger(Some(Duration::ZERO)).unwrap();
+    super::support::reset_at_close(&socket);
     socket.set_write_timeout(Some(PATIENCE)).unwrap();
     socket.write_all(&preface()).unwrap();
     socket.write_all(frames).unwrap();
@@ -208,7 +208,7 @@ where
         drop(server.request().await);
     };
     let ask = async {
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         client.response().await.unwrap();
         client.close().await.unwrap();
     };

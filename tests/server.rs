@@ -9,18 +9,14 @@ mod counting;
 #[cfg(all(feature = "hook", feature = "os-entropy"))]
 mod events;
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
-use core::time::Duration;
 use std::assert_matches;
 
 use rsnetwork::body::{Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Kind, Received, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits};
-use rsnetwork::h2;
+use rsnetwork::drive::{Blocked, Kind};
 use rsnetwork::host::{Io as _, Wait};
-use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
+use rsnetwork::server::{Closed, Delivery, Http, Limits, Response};
 use rsnetwork::time::Deadline;
 use rsnetwork::value::{Field, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
@@ -28,206 +24,40 @@ use rsnetwork::value::{Field, Status};
 use {
     core::task::{Context, Waker},
     rsnetwork::client,
-    rsnetwork::drive::{Inbound, Outbound},
-    rsnetwork::h1::Framing,
+    rsnetwork::drive::{Inbound, Outbound, Received},
+    rsnetwork::h1::{self, Framing},
     rsnetwork::host::Connection,
     rsnetwork::message::{RequestHead, Stream},
-    rsnetwork::tls::{
-        ClientConfig, ClientOptions, Closure, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption,
-        ServerConfig, ServerOptions, Tls, Trust,
-    },
+    rsnetwork::tls::{Closure, Tls},
     rsnetwork::value::{Authority, Method, Target},
-    std::sync::Arc,
 };
 
-#[cfg_attr(
-    feature = "os-entropy",
-    expect(dead_code, reason = "each test file uses some of the fixtures")
-)]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
 #[cfg(feature = "os-entropy")]
-use fixtures::{At, certificate};
-use fixtures::{at, budget, clock, own_regions};
-
-#[cfg(feature = "os-entropy")]
-const CA: &[u8] = include_bytes!("tls/ca.der");
-#[cfg(feature = "os-entropy")]
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-#[cfg(feature = "os-entropy")]
-const VALID: u64 = 1_798_761_600;
-
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
+use fixtures::{
+    BODY, CLIENT_LIMITS, ENDPOINT, HEAD, TURN, get,
+    tls::{TLS, client_config, server_config},
 };
-
-/// The rest of an unread body that the connection drains: at most 64 bytes.
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-/// The linger: at most 1 second and 1000 bytes.
-const LINGER: Linger = Linger {
-    time: Duration::from_secs(1),
-    bytes: 1000,
-};
-
-/// The HTTP/2 connection, which a TLS client can select.
-const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
-        ..h2::Settings::INITIAL
-    },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-
-const LIMITS: Limits = Limits {
-    head: HEAD,
-    h2: H2,
-    body: BODY,
-    turn: TURN,
-    queue: NonZeroUsize::new(16).unwrap(),
-    head_timeout: Some(Duration::from_secs(5)),
-    linger: LINGER,
-    cleartext: Cleartext::Http1,
-};
-
-#[cfg(feature = "os-entropy")]
-const TLS: TlsLimits = TlsLimits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
+use fixtures::{SERVER_LIMITS, at, budget, clock, give, ok, own_regions, take};
 
 /// The content of a full TLS record: 2^14 bytes (RFC 8446, section 5.1).
 const RECORD: usize = 1 << 14;
 
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-#[cfg(feature = "os-entropy")]
-fn server_config(protocols: &[&[u8]]) -> ServerConfig {
-    ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(SERVER.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
-#[cfg(feature = "os-entropy")]
-fn client_config(protocols: &[&[u8]]) -> ClientConfig {
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
 fn plain() -> Http {
-    Http::plain(LIMITS, clock(), &budget()).unwrap()
+    Http::plain(SERVER_LIMITS, clock(), &budget()).unwrap()
 }
 
 #[cfg(feature = "os-entropy")]
 fn tls(protocols: &[&[u8]]) -> Http {
-    Http::tls(&server_config(protocols), (LIMITS, TLS), clock(), &budget()).unwrap()
+    Http::tls(&server_config(protocols), (SERVER_LIMITS, TLS), clock(), &budget()).unwrap()
 }
 
 /// The TLS client of the core, which offers `protocols`.
 #[cfg(feature = "os-entropy")]
 fn tls_client(protocols: &[&[u8]]) -> client::Http1 {
-    let limits = client::Limits {
-        head: HEAD,
-        h2: H2,
-        body: BODY,
-        turn: TURN,
-        queue: NonZeroUsize::new(16).unwrap(),
-    };
-    client::Http1::tls(
-        &client_config(protocols),
-        "server.test",
-        (limits, TLS),
-        clock(),
-        &budget(),
-    )
-    .unwrap()
-}
-
-#[cfg(feature = "os-entropy")]
-fn get() -> client::Request<'static> {
-    client::Request {
-        method: Method::GET,
-        target: Target::new(b"/").unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    }
-}
-
-fn ok(length: Option<u64>) -> Response<'static> {
-    Response {
-        status: Status::OK,
-        fields: &[],
-        length,
-    }
-}
-
-/// Gives `bytes` to the server as one read-only received region.
-fn give(server: &mut Http, bytes: &[u8]) {
-    let received = Received {
-        region: Lease::from(bytes.to_vec()),
-        endpoint: ENDPOINT,
-        capacity: 1 << 20,
-    };
-    assert!(server.receive(received).is_ok(), "the server takes the bytes");
-}
-
-/// The transport accepts each output of the server: gives its bytes.
-fn take(server: &mut Http) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some(output) = server.output(&mut own_regions()) {
-        bytes.extend_from_slice(output.region.bytes());
-        server.ack(output.id, output.region.initialized()).unwrap();
-    }
-    bytes
+    let config = client_config(protocols);
+    client::Http1::tls(&config, "server.test", (CLIENT_LIMITS, TLS), clock(), &budget()).unwrap()
 }
 
 /// Gives `bytes` to the client as one read-only received region. The next call of the client
@@ -245,7 +75,7 @@ fn give_client(client: &mut client::Http1, bytes: &[u8]) {
 /// Moves the bytes between a TLS client and the server until the server gives a request head.
 #[cfg(feature = "os-entropy")]
 fn handshake(client: &mut client::Http1, server: &mut Http) -> (Stream, RequestHead) {
-    assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
+    assert!(client.send(&get(b"/"), Deadline::at(at(60_000)), at(0)).unwrap());
     for _ in 0..16 {
         while let Some(output) = client.output(&mut own_regions()) {
             give(server, output.region.bytes());
@@ -303,7 +133,7 @@ fn each_hook_event_of_http1_over_tls_comes_once_at_its_code_point() {
         rsnetwork::body::Collect::Complete(None)
     );
     // The client cancels the next exchange before its response, and closes.
-    assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
+    assert!(client.send(&get(b"/"), Deadline::at(at(60_000)), at(0)).unwrap());
     client.cancel();
     client.close(at(0)).unwrap();
 
@@ -747,7 +577,7 @@ fn the_linger_discards_late_bytes_and_ends_at_the_end_of_input_its_bytes_or_its_
                 deadline: Deadline::at(at(1_010))
             }
         );
-        give(&mut server, &[b'x'; 600]);
+        give(&mut server, [b'x'; 600]);
         assert!(server.release().is_none(), "the linger discards bytes within its limit");
         server
     };
@@ -756,7 +586,7 @@ fn the_linger_discards_late_bytes_and_ends_at_the_end_of_input_its_bytes_or_its_
     assert_eq!(ended.release().map(|closed| closed.result), Some(Ok(())));
 
     let mut flooded = closing();
-    give(&mut flooded, &[b'x'; 401]);
+    give(&mut flooded, [b'x'; 401]);
     assert_eq!(flooded.release().map(|closed| closed.result), Some(Ok(())));
 
     let mut slow = closing();
@@ -921,7 +751,7 @@ fn over_tls_the_head_timeout_bounds_the_handshake() {
     let mut server = tls(&[b"http/1.1"]);
     assert!(server.request(at(0)).unwrap().is_none());
     // A part of a record header, and then nothing.
-    give(&mut server, &[22, 3, 1]);
+    give(&mut server, [22, 3, 1]);
     assert!(server.request(at(4_999)).unwrap().is_none());
     assert!(server.release().is_none());
     assert!(server.request(at(5_000)).unwrap().is_none());
@@ -935,10 +765,10 @@ fn over_tls_the_head_timeout_bounds_the_handshake() {
 fn over_tls_a_head_in_two_records_waits_for_a_full_budget_and_goes_on_after_a_release() {
     let memory = budget();
     let config = server_config(&[b"http/1.1"]);
-    let mut server = Http::tls(&config, (LIMITS, TLS), clock(), &memory).unwrap();
+    let mut server = Http::tls(&config, (SERVER_LIMITS, TLS), clock(), &memory).unwrap();
     let limits = rsnetwork::tls::StreamLimits {
         tls: TLS,
-        queue: LIMITS.queue,
+        queue: SERVER_LIMITS.queue,
         handshake_timeout: None,
     };
     let config = client_config(&[b"http/1.1"]);
@@ -986,8 +816,8 @@ fn over_tls_a_head_in_two_records_waits_for_a_full_budget_and_goes_on_after_a_re
 fn two_handshakes_and_a_head_that_wait_for_one_budget_go_on_in_the_order_of_their_waits() {
     let memory = budget();
     let config = server_config(&[b"http/1.1"]);
-    let tls = || Http::tls(&config, (LIMITS, TLS), clock(), &memory).unwrap();
-    let mut servers = [tls(), tls(), Http::plain(LIMITS, clock(), &memory).unwrap()];
+    let tls = || Http::tls(&config, (SERVER_LIMITS, TLS), clock(), &memory).unwrap();
+    let mut servers = [tls(), tls(), Http::plain(SERVER_LIMITS, clock(), &memory).unwrap()];
     let mut held = memory.reserve(memory.available()).unwrap();
     let hello = tls_client(&[b"http/1.1"]).output(&mut own_regions()).unwrap().region;
     let parts = [hello.bytes(), hello.bytes(), b"GET / HTTP/1.1\r\n"];
@@ -1037,7 +867,7 @@ fn two_handshakes_and_a_head_that_wait_for_one_budget_go_on_in_the_order_of_thei
 fn over_tls_a_client_that_selects_another_protocol_ends_the_server() {
     let mut client = tls_client(&[b"spdy/3.1"]);
     let mut server = tls(&[b"spdy/3.1", b"http/1.1"]);
-    assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
+    assert!(client.send(&get(b"/"), Deadline::at(at(60_000)), at(0)).unwrap());
     for _ in 0..8 {
         while let Some(output) = client.output(&mut own_regions()) {
             give(&mut server, output.region.bytes());
@@ -1069,7 +899,7 @@ fn over_tls_a_reset_or_an_end_before_the_handshake_completed_ends_the_server_wit
     ] {
         let mut client = tls_client(&[b"http/1.1"]);
         let mut server = tls(&[b"http/1.1"]);
-        assert!(client.send(&get(), Deadline::at(at(60_000)), at(0)).unwrap());
+        assert!(client.send(&get(b"/"), Deadline::at(at(60_000)), at(0)).unwrap());
         // The ClientHello reaches the server, which answers with its flight.
         while let Some(output) = client.output(&mut own_regions()) {
             give(&mut server, output.region.bytes());
@@ -1101,7 +931,7 @@ fn over_tls_a_reset_or_an_end_before_the_handshake_completed_ends_the_server_wit
 fn over_http1_response_trailers_wait_for_a_place_in_a_full_output_queue() {
     let limits = Limits {
         queue: NonZeroUsize::new(15).unwrap(),
-        ..LIMITS
+        ..SERVER_LIMITS
     };
     let mut server = Http::plain(limits, clock(), &budget()).unwrap();
     give(&mut server, b"GET / HTTP/1.1\r\nhost: a\r\n\r\n");

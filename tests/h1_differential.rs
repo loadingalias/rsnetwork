@@ -6,7 +6,6 @@
 //! and `tests/differential/llhttp.txt` keeps its readings. Each disagreement is a refusal by
 //! rsnetwork or a recorded defect of the independent parser in [`RECORDED`].
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,7 +13,7 @@ use std::path::PathBuf;
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
+use rsnetwork::drive::{Inbound, Kind, Outbound, Progress, Received};
 use rsnetwork::h1::{Framing, Server, ServerEvent};
 use rsnetwork::message::Version;
 use rsnetwork::value::Status;
@@ -23,18 +22,9 @@ mod differential;
 
 use differential::{BODY, End, LIMITS, Reading, Verdict, fields, judge, text};
 
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{ENDPOINT, TURN};
 
 /// The head of the request that carries each chunked body of `fuzz/seeds/chunked`.
 const CHUNKED: &[u8] = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";

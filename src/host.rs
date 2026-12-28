@@ -413,6 +413,60 @@ pub trait Io: sealed::Sealed {
     fn release(&self) -> Option<Self::End>;
 }
 
+/// The calls of [`Io`] that a connection passes on to `$inner`, the connection that it holds.
+macro_rules! pass_on {
+    ($inner:ident) => {
+        fn receive(&mut self, received: $crate::drive::Received) -> Result<(), $crate::drive::Received> {
+            self.$inner.receive(received)
+        }
+
+        fn region(
+            &mut self,
+            pool: &mut $crate::buffer::Pool,
+        ) -> Result<Option<$crate::buffer::Backing>, $crate::drive::Error> {
+            self.$inner.region(pool)
+        }
+
+        fn received(
+            &mut self,
+            region: $crate::buffer::Backing,
+            endpoint: $crate::drive::Endpoint,
+            capacity: u64,
+        ) -> Result<(), $crate::buffer::Backing> {
+            self.$inner.received(region, endpoint, capacity)
+        }
+
+        fn output(&mut self, pool: &mut $crate::buffer::Pool) -> Option<$crate::drive::Output> {
+            self.$inner.output(pool)
+        }
+
+        fn ack(&mut self, id: $crate::drive::ActionId, accepted: usize) -> Result<(), $crate::drive::AckError> {
+            self.$inner.ack(id, accepted)
+        }
+
+        fn admit(&mut self, id: $crate::drive::ActionId) -> Result<u64, $crate::drive::AckError> {
+            self.$inner.admit(id)
+        }
+
+        fn accept_through(&mut self, end: u64) -> Result<(), $crate::drive::AckError> {
+            self.$inner.accept_through(end)
+        }
+
+        fn outstanding(&self) -> $crate::drive::Outstanding {
+            self.$inner.outstanding()
+        }
+
+        fn poll_verdict(&self, cx: &mut core::task::Context<'_>) -> core::task::Poll<()> {
+            self.$inner.poll_verdict(cx)
+        }
+
+        fn capacity_wait(&mut self) -> Option<&mut $crate::drive::CapacityWait> {
+            self.$inner.capacity_wait()
+        }
+    };
+}
+pub(crate) use pass_on;
+
 /// One connection that the application drives: an engine and its two queues.
 #[derive(Debug)]
 pub struct Connection<E: Engine> {

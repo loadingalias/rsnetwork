@@ -5,19 +5,14 @@ use core::alloc::Layout;
 use core::net::SocketAddr;
 use core::num::NonZeroU32;
 use core::time::Duration;
-use std::io::{Read as _, Write as _};
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
 use std::thread;
 
 use rsnetwork::body::Collect;
 use rsnetwork::capacity::Budget;
 use rsnetwork::client;
-use rsnetwork::tls::{
-    self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions, Trust,
-};
+use rsnetwork::tls::{self, ClientConfig, ClientOptions, ServerConfig, ServerOptions, Trust};
 use rsnetwork_tokio::{Clock, Pools};
 use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
 
@@ -34,6 +29,15 @@ pub(crate) fn pools(budget: &Budget) -> Pools {
     )
 }
 
+/// Receive regions of 64 KiB, which hold the largest coalesced receive.
+pub(crate) fn datagram_pools() -> Pools {
+    Pools::new(
+        &budget(),
+        NonZeroU32::new(8).unwrap(),
+        Layout::array::<u8>(64 * 1024).unwrap(),
+    )
+}
+
 pub(crate) fn server_config() -> ServerConfig {
     server_profile(tls::KeyExchangeProfile::Default)
 }
@@ -43,23 +47,13 @@ pub(crate) fn server_profile(profile: tls::KeyExchangeProfile) -> ServerConfig {
 }
 
 pub(crate) fn server_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ServerConfig {
-    let (chain, key) = SERVER;
     ServerConfig::new(ServerOptions {
         profile: tls::Profile {
             key_exchange: profile,
             ..Default::default()
         },
-        identity: Identity {
-            chain: vec![CertificateDer::from(chain.to_vec())],
-            key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(identity(SERVER), protocols, &budget())
     })
     .unwrap()
 }
@@ -70,7 +64,7 @@ pub(crate) fn client_config() -> ClientConfig {
 }
 
 pub(crate) fn client_with(protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ClientConfig {
-    client_trust(Trust::Roots(&[CertificateDer::from(CA.to_vec())]), protocols, profile)
+    client_trust(Trust::Roots(&[certificate(CA)]), protocols, profile)
 }
 
 pub(crate) fn client_trust(trust: Trust<'_>, protocols: &[&[u8]], profile: tls::KeyExchangeProfile) -> ClientConfig {
@@ -79,14 +73,8 @@ pub(crate) fn client_trust(trust: Trust<'_>, protocols: &[&[u8]], profile: tls::
             key_exchange: profile,
             ..Default::default()
         },
-        trust,
-        identity: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ClientOptions::new(trust, protocols, &budget())
     })
     .unwrap()
 }
@@ -197,48 +185,7 @@ pub(crate) async fn joined(tasks: usize) {
         .expect("the runtime releases each joined task");
 }
 
-/// Forwards each whole record of `from` to `to` at once, until the end of `from`. In a cut and
-/// in a reset, an alert record waits until the next record, so the last record, `close_notify`,
-/// does not go. Gives the size of the last record.
-fn forward(mut from: TcpStream, mut to: TcpStream, last: Last, resets: Option<&Receiver<()>>) -> Option<usize> {
-    let (mut pending, mut held, mut size): (Vec<u8>, Option<Vec<u8>>, _) = (Vec::new(), None, None);
-    let mut bytes = [0; 64 * 1024];
-    loop {
-        match from.read(&mut bytes) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => pending.extend_from_slice(&bytes[..count]),
-        }
-        while let [_, _, _, high, low, ..] = pending[..] {
-            let end = 5 + usize::from(u16::from_be_bytes([high, low]));
-            if pending.len() < end {
-                break;
-            }
-            let record: Vec<u8> = pending.drain(..end).collect();
-            size = Some(record.len());
-            let before = held.take();
-            let wait = last != Last::Forward && record.len() == ALERT_RECORD;
-            let sent = before
-                .iter()
-                .chain((!wait).then_some(&record))
-                .try_for_each(|bytes| to.write_all(bytes));
-            if sent.is_err() {
-                return size;
-            }
-            if wait {
-                held = Some(record);
-            }
-        }
-    }
-    match last {
-        Last::Forward | Last::Cut => drop(to.shutdown(Shutdown::Write)),
-        Last::Reset => {
-            let resets = resets.expect("the server side can reset");
-            resets.recv_timeout(PATIENCE).expect("the test resets the client");
-            socket2::SockRef::from(&to).set_linger(Some(Duration::ZERO)).unwrap();
-            // The other direction holds a second handle of the socket: its read ends, so it drops
-            // the handle, and the close of the last handle resets the connection.
-            drop(to.shutdown(Shutdown::Read));
-        }
-    }
-    size
+/// Makes the close of `socket` reset its connection.
+pub(crate) fn reset_at_close(socket: &TcpStream) {
+    socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO)).unwrap();
 }

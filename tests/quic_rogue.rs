@@ -34,8 +34,7 @@ use rsnetwork::quic::{
 };
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Group, Handshake, Identity, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Trust,
+    ClientConfig, ClientOptions, Group, Handshake, PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rustls::crypto::{self, CryptoProvider};
 use rustls::enums::ApplicationProtocol;
@@ -47,12 +46,8 @@ use rustls::{ClientSide, RootCertStore, TlsInputBuffer as _, VecInput};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::At;
+use fixtures::tls::{At, CA, SERVER, VALID, certificate, identity};
 
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-/// 2027-01-01, inside the validity of each certificate.
-const VALID: u64 = 1_798_761_600;
 /// The levels of the packets: Initial, Handshake, and 1-RTT.
 const DATA: usize = 2;
 
@@ -395,7 +390,7 @@ impl Rogue {
 /// The configuration of a client that resumes sessions and offers early data.
 fn client_config() -> Arc<rustls::ClientConfig> {
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from(CA.to_vec())).unwrap();
+    roots.add(certificate(CA)).unwrap();
     let mut config =
         rustls::ClientConfig::builder_with_details(Arc::new(rscrypto_rustls::default_provider()), Arc::new(At(VALID)))
             .with_root_certificates(Arc::new(roots))
@@ -461,18 +456,9 @@ fn give_at(connection: &mut Connection, path: Path, datagram: &[u8], at: Instant
 
 fn server_config(budget: &Budget, resumption: Resumption) -> ServerConfig {
     ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"test"],
         resumption,
-        budget,
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"test"], budget)
     })
     .unwrap()
 }
@@ -1275,22 +1261,16 @@ fn early_data_takes_no_unreliable_datagram_and_no_frame_that_only_a_later_packet
 fn a_server_that_takes_only_p_256_adds_one_round_trip_and_gets_an_early_request_one_time() {
     let budget = Budget::new(NonZeroU64::new(1 << 24).unwrap());
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
-        identity: None,
-        protocols: &[b"test"],
         resumption: Resumption::Process(NonZeroUsize::new(8).unwrap()),
-        budget: &budget,
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(Trust::Roots(&[certificate(CA)]), &[b"test"], &budget)
     })
     .unwrap();
     let provider = CryptoProvider {
         kx_groups: Cow::Owned(vec![rscrypto_rustls::kx_group::SECP256R1]),
         ..rscrypto_rustls::default_provider()
     };
-    let chain = crypto::Identity::from_cert_chain(vec![CertificateDer::from(SERVER.0.to_vec())]);
+    let chain = crypto::Identity::from_cert_chain(vec![certificate(SERVER.0)]);
     let key = PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap();
     let mut server = rustls::ServerConfig::builder_with_details(Arc::new(provider), Arc::new(At(VALID)))
         .with_no_client_auth()

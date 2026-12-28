@@ -1,8 +1,10 @@
 //! The response loop of a mounted handler, which each binding shares: it sends the converted head,
 //! drives the body until its terminal outcome, and sends the end only after a complete body.
 
-use core::future::Future;
+use core::future::{Future, poll_fn};
+use core::mem;
 use core::ops::ControlFlow::{self, Break, Continue};
+use core::task::{Context, Poll};
 use std::sync::Arc;
 
 use super::{Adapter, Body, Request, Response, header};
@@ -48,6 +50,60 @@ pub trait Respond {
     fn yield_now(&mut self) -> impl Future<Output = ()> {
         async {}
     }
+}
+
+/// The calls of [`Respond`] that an exchange of a binding has with the same names.
+macro_rules! same_calls {
+    () => {
+        fn head(&self) -> &RequestHead {
+            Self::head(self)
+        }
+
+        async fn accept(&mut self) -> Result<(), Error> {
+            Self::accept(self).await
+        }
+
+        async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
+            Self::respond(self, response).await
+        }
+
+        async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
+            Self::respond_streaming(self, response).await
+        }
+
+        async fn write(&mut self, data: &Lease) -> Result<(), Error> {
+            Self::write(self, data).await
+        }
+
+        async fn finish(&mut self) -> Result<(), Error> {
+            Self::finish(self).await
+        }
+
+        async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
+            Self::finish_with_trailers(self, trailers).await
+        }
+    };
+}
+pub(crate) use same_calls;
+
+/// The regions that a body sends before the other tasks of the thread run.
+const REGIONS_PER_YIELD: u32 = 32;
+
+/// Takes one unit of the cooperative budget of the task with `proceed` for each region, and counts
+/// it in `regions`. After each [`REGIONS_PER_YIELD`] regions, it lets the other tasks of the thread
+/// run, so a body whose regions are ready at once does not hold the thread.
+pub(crate) async fn pace(regions: &mut u32, proceed: impl FnMut(&mut Context<'_>) -> Poll<()>) {
+    poll_fn(proceed).await;
+    *regions = regions.wrapping_add(1);
+    let mut waits = regions.is_multiple_of(REGIONS_PER_YIELD);
+    poll_fn(|cx| {
+        if !mem::take(&mut waits) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 impl Adapter {

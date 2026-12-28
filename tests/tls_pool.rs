@@ -21,12 +21,11 @@ use std::sync::Arc;
 use rsnetwork::body::{Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::{Budget, Permit};
-use rsnetwork::drive::{Kind, TurnLimits};
+use rsnetwork::drive::Kind;
 use rsnetwork::host::{Io as _, Next, Socket, Tcp};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, Limits, PrivateKeyDer,
-    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Trust,
+    ChaCha20Rng, ClientConfig, ClientOptions, Entropy, RECORD_BYTES_MAX, ServerConfig, ServerOptions, Stream,
+    StreamLimits, Trust,
 };
 
 mod counting;
@@ -35,30 +34,15 @@ use counting::allocations;
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::At;
-use fixtures::budget;
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
+use fixtures::tls::{At, CA, SERVER, STREAM, VALID, certificate, identity};
+use fixtures::{at, budget, own_regions};
 
 /// The label of the child stream of each configuration.
 const LABEL: &[u8; 8] = b"tlspool\0";
 
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
-
 const LIMITS: StreamLimits = StreamLimits {
-    tls: Limits {
-        input_bytes: 32 * 1024,
-        key_records_max: u64::MAX,
-        turn: TurnLimits {
-            bytes: 1 << 20,
-            frames: 1 << 10,
-            visits: 1 << 12,
-        },
-    },
-    queue: NonZeroUsize::new(16).unwrap(),
     handshake_timeout: None,
+    ..STREAM
 };
 
 /// The query and the answer of one exchange, as in a database protocol.
@@ -67,10 +51,6 @@ static ANSWER: [u8; 160] = [b'a'; 160];
 
 /// The bytes that each direction of the in-memory transport holds at most.
 const WIRE: usize = 1 << 20;
-
-fn now() -> Instant {
-    Instant::new(ClockDomain::new(1, Suspend::Pauses), 0)
-}
 
 /// One end of an in-memory stream transport, as a nonblocking socket. Each direction has its
 /// capacity before the test starts, so a write allocates nothing.
@@ -139,7 +119,7 @@ struct End {
 
 impl End {
     fn pump(&mut self, pool: &mut Pool) -> Next {
-        self.stream.drive(now()).unwrap();
+        self.stream.drive(at(0)).unwrap();
         self.tcp.pump(&mut self.stream, pool).unwrap()
     }
 
@@ -147,7 +127,7 @@ impl End {
     fn receive(&mut self, buffer: &mut Vec<u8>) -> usize {
         buffer.clear();
         let mut loan = WriteLoan::new(core::mem::take(buffer));
-        let read = match self.stream.read_into(now(), &mut loan).unwrap() {
+        let read = match self.stream.read_into(at(0), &mut loan).unwrap() {
             Read::Bytes(count) => count,
             Read::Wait => 0,
             read => panic!("the stream gave {read:?}"),
@@ -167,43 +147,20 @@ fn pool(slots: u32) -> Pool {
     .unwrap()
 }
 
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn small_slots() -> Pool {
-    Pool::new(&budget(), NonZeroU32::MIN, Layout::new::<u8>()).unwrap()
-}
-
 /// The configuration of each end.
 fn configs() -> (ClientConfig, ServerConfig) {
-    // A seeded generator, so each run replays, and the test needs no generator of the operating
-    // system: it runs also in a build with `tls` and no `os-entropy`.
+    // A seeded generator, so each run replays.
     let root = ChaCha20Rng::from_seed([7; ChaCha20Rng::SEED_SIZE]);
-    let roots = [CertificateDer::from(CA.to_vec())];
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"postgresql"],
-        resumption: Resumption::Off,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::Seeded(root.child(LABEL, 0)),
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"postgresql"], &budget())
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&roots),
-        identity: None,
-        protocols: &[b"postgresql"],
-        resumption: Resumption::Off,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: Entropy::Seeded(root.child(LABEL, 1)),
-        diagnostics: Default::default(),
+        ..ClientOptions::new(Trust::Roots(&[certificate(CA)]), &[b"postgresql"], &budget())
     })
     .unwrap();
     (client, server)
@@ -217,7 +174,7 @@ fn connected(pool: &mut Pool) -> (End, End) {
 /// As [`connected`], with the `limits` and the `memory` of the client.
 fn connected_with(pool: &mut Pool, limits: StreamLimits, memory: &Budget) -> (End, End) {
     let (client, server) = configs();
-    let clock = now().domain();
+    let clock = at(0).domain();
     let (near, far) = Pipe::pair();
     let mut client = End {
         stream: Stream::connect(&client, "server.test", limits, clock, memory).unwrap(),
@@ -253,12 +210,12 @@ fn a_steady_exchange_sends_and_receives_in_slots_of_the_pool_with_no_allocation(
         let mut buffer = Vec::with_capacity(4096);
         let ((), count) = allocations(|| {
             for _ in 0..200 {
-                client.stream.write(&query, now()).unwrap();
+                client.stream.write(&query, at(0)).unwrap();
                 client.pump(&mut pool);
                 server.pump(&mut pool);
                 assert_eq!(server.receive(&mut buffer), QUERY.len());
                 assert_eq!(buffer, QUERY);
-                server.stream.write(&answer, now()).unwrap();
+                server.stream.write(&answer, at(0)).unwrap();
                 server.pump(&mut pool);
                 client.pump(&mut pool);
                 assert_eq!(client.receive(&mut buffer), ANSWER.len());
@@ -274,7 +231,7 @@ fn writes_before_one_output_seal_into_one_slot_as_one_record() {
     let mut pool = pool(4);
     let (mut client, _server) = connected(&mut pool);
     for _ in 0..3 {
-        client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+        client.stream.write(&Lease::from(&QUERY[..]), at(0)).unwrap();
     }
     // A TLS 1.3 record adds a 5-byte header, its content type, and a 16-byte tag.
     let output = client.stream.output(&mut pool).unwrap();
@@ -293,7 +250,7 @@ fn an_own_output_whose_lease_the_allocator_refuses_ends_the_connection_with_over
     let (mut client, _server) = connected(&mut pool);
     // With no free slot, the write seals into the own output.
     let held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
-    client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+    client.stream.write(&Lease::from(&QUERY[..]), at(0)).unwrap();
     // The one allocation of the lease of the own output: its bytes and their charge.
     let lease = Lease::owner_layout::<(Vec<u8>, Permit)>();
     counting::REFUSE.set(Some(lease));
@@ -301,7 +258,7 @@ fn an_own_output_whose_lease_the_allocator_refuses_ends_the_connection_with_over
     counting::REFUSE.set(None);
     assert!(output.is_none());
     assert!(client.stream.output(&mut pool).is_none());
-    let error = client.stream.drive(now()).unwrap_err();
+    let error = client.stream.drive(at(0)).unwrap_err();
     assert_eq!(error.kind(), Kind::Overload);
     drop(held);
 }
@@ -314,7 +271,7 @@ fn output_with_no_free_slot_on_a_full_budget_waits_for_the_first_that_returns() 
         let (mut client, mut server) = connected_with(&mut pool, LIMITS, &memory);
         let mut held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
         let mut rest = Some(memory.reserve(memory.available()).unwrap());
-        client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+        client.stream.write(&Lease::from(&QUERY[..]), at(0)).unwrap();
         let next = client.pump(&mut pool);
         assert!(
             matches!(
@@ -359,14 +316,14 @@ fn an_ordered_driver_gets_small_writes_in_slots_and_a_large_write_in_one_bounded
     let mut owned = [const { None }; 3];
     let ((), count) = allocations(|| {
         for place in &mut owned {
-            client.stream.write(&query, now()).unwrap();
+            client.stream.write(&query, at(0)).unwrap();
             let output = client.stream.output(&mut pool).unwrap();
             client.stream.admit(output.id).unwrap();
             *place = Some(output.region);
         }
     });
     assert_eq!(count, 0, "a small write allocated");
-    client.stream.write(&Lease::from(vec![b'd'; 1 << 20]), now()).unwrap();
+    client.stream.write(&Lease::from(vec![b'd'; 1 << 20]), at(0)).unwrap();
     let output = client.stream.output(&mut pool).unwrap();
     client.stream.admit(output.id).unwrap();
     // One record for each entry of the queue: 3 of the 16 entries hold the small writes. A record
@@ -380,7 +337,7 @@ fn an_idle_connection_holds_no_slot_of_the_pool() {
     let mut pool = pool(4);
     let (mut client, mut server) = connected(&mut pool);
     let mut buffer = Vec::with_capacity(4096);
-    client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+    client.stream.write(&Lease::from(&QUERY[..]), at(0)).unwrap();
     client.pump(&mut pool);
     server.pump(&mut pool);
     assert_eq!(server.receive(&mut buffer), QUERY.len());
@@ -397,7 +354,7 @@ fn a_full_pool_holds_back_the_read_and_loses_no_byte() {
     let mut buffer = Vec::with_capacity(4096);
     let held: Vec<Backing> = core::iter::from_fn(|| pool.acquire().ok()).collect();
     assert_eq!(held.len(), 2);
-    client.stream.write(&Lease::from(&QUERY[..]), now()).unwrap();
+    client.stream.write(&Lease::from(&QUERY[..]), at(0)).unwrap();
     client.pump(&mut pool);
     // No event of the socket can help: the server waits for a slot.
     assert!(matches!(
@@ -424,11 +381,11 @@ fn a_partial_record_completes_while_the_reader_keeps_the_first(slots: u32) -> u6
     // The client seals each write into its own output, as a peer with no pool does, so each record
     // stays whole: a slot of the pool would end the second record at its own end.
     for _ in 0..2 {
-        client.stream.write(&record, now()).unwrap();
-        client.pump(&mut small_slots());
+        client.stream.write(&record, at(0)).unwrap();
+        client.pump(&mut own_regions());
     }
     server.pump(&mut pool);
-    let Some(Part::Data(first)) = server.stream.next(now()).unwrap() else {
+    let Some(Part::Data(first)) = server.stream.next(at(0)).unwrap() else {
         panic!("the first record did not open");
     };
     assert_eq!(first.initialized(), 10_000);

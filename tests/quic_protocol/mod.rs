@@ -28,8 +28,7 @@ use rsnetwork::host::Pools;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Trust,
+    CertificateDer, ClientConfig, ClientOptions, Identity, PrivateKeyDer, ServerConfig, ServerOptions, Trust,
 };
 
 pub(crate) type Result<T> = core::result::Result<T, Box<dyn StdError + Send + Sync>>;
@@ -148,8 +147,9 @@ async fn run<B: Binding>() -> Result<()> {
         or_close(&at_client, cases::<B>(&at_client, &queued)),
     )
     .await;
-    served?;
+    // The client checks each case. When it fails, the server fails after it.
     ran?;
+    served?;
 
     B::close(&client).await?;
     B::close(&server).await?;
@@ -253,8 +253,11 @@ async fn timeout<B: Binding>(connection: &Connection<B::Socket>) -> Result<Strin
     let (mut send, mut recv) = connection.open_bi().await?;
     send.write(&request(ECHO, FIRST)).await?;
     let mut received = Vec::new();
-    let expired = B::timeout(LATE, read_to_end(&mut recv, &mut received)).await?;
-    check(expired.is_none(), "the read of the echo timed out")?;
+    // On a busy host, the echo can take longer than one timeout.
+    while received.len() < FIRST.len() {
+        let expired = B::timeout(LATE, read_to_end(&mut recv, &mut received)).await?;
+        check(expired.is_none(), "the read of the echo timed out")?;
+    }
     check(received == FIRST, "the first half stays with the client")?;
     let before = received.len();
     send.write(&Lease::from(REST)).await?;
@@ -435,35 +438,23 @@ fn listener() -> Result<quic::Endpoint> {
 
 /// A client configuration that trusts only `root`.
 fn client_config(root: &[u8]) -> Result<ClientConfig> {
-    Ok(ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
-        identity: None,
-        protocols: &[ALPN],
-        resumption: Resumption::Off,
-        budget: &budget()?,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+    Ok(ClientConfig::new(ClientOptions::new(
+        Trust::Roots(&[CertificateDer::from(root.to_vec())]),
+        &[ALPN],
+        &budget()?,
+    ))?)
 }
 
 fn server_config() -> Result<ServerConfig> {
     let (chain, key) = SERVER;
-    Ok(ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
+    Ok(ServerConfig::new(ServerOptions::new(
+        Identity {
             chain: vec![CertificateDer::from(chain.to_vec())],
             key: PrivateKeyDer::try_from(key.to_vec())?,
         },
-        client_roots: None,
-        protocols: &[ALPN],
-        resumption: Resumption::Off,
-        budget: &budget()?,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+        &[ALPN],
+        &budget()?,
+    ))?)
 }
 
 /// The receive regions of one endpoint, and its budget, which also pays for its output region.

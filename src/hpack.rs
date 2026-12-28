@@ -70,11 +70,10 @@
 //! let limits = Limits { table_bytes: 4096, list_bytes: 16 * 1024, work: 64 * 1024 };
 //! let mut decoder = Decoder::new(limits, &budget)?;
 //!
-//! let line = |name, value| FieldLine { name, value, never_indexed: false };
 //! let request = [
-//!     line(b":method", b"GET"),
-//!     line(b":path", b"/notes"),
-//!     line(b"authorization", b"Bearer mF_9.B5f-4.1JqM"),
+//!     FieldLine::new(b":method", b"GET"),
+//!     FieldLine::new(b":path", b"/notes"),
+//!     FieldLine::new(b"authorization", b"Bearer mF_9.B5f-4.1JqM"),
 //! ];
 //! let mut out = WriteLoan::new(Backing::from(Vec::with_capacity(256)));
 //! encoder.encode(request.iter().copied(), &mut out)?;
@@ -137,6 +136,17 @@ pub struct FieldLine<'a> {
     /// decoder sets it for each line that the peer sent so. The encoder sends each line with
     /// the mark so, and also each line that the sensitive-field rule selects.
     pub never_indexed: bool,
+}
+
+impl<'a> FieldLine<'a> {
+    /// The field line `name: value` with no mark.
+    pub const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
+        Self {
+            name,
+            value,
+            never_indexed: false,
+        }
+    }
 }
 
 impl fmt::Debug for FieldLine<'_> {

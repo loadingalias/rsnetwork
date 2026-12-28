@@ -5,17 +5,16 @@ use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::client::proxy::{AUTHENTICATION_REQUIRED, Basic, PROXY_TRUST, Proxy, SETUP_DEADLINE, Transport};
 use rsnetwork::client::select::Versions;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Kind, Received};
+use rsnetwork::drive::Kind;
 use rsnetwork::host::Io;
 use rsnetwork::message::Version;
 use rsnetwork::time::Deadline;
-use rsnetwork::tls::{Stream, StreamLimits};
+use rsnetwork::tls::Stream;
 use rsnetwork::value::{Authority, Field, Method, Scheme, Target};
 
-use super::{
-    CLIENT, ENDPOINT, QUEUE, TLS, at, budget, carry, client_config, clock, exchange, own_regions, select, server,
-    server_config,
-};
+use super::{exchange, select, server};
+use crate::fixtures::tls::{STREAM, TLS, client_config, server_config};
+use crate::fixtures::{CLIENT_LIMITS, at, budget, carry, clock, give, own_regions, take};
 
 const BASIC: Basic<'_> = Basic::new(b"u", b"pq");
 const CONNECT: &[u8] =
@@ -37,28 +36,13 @@ fn tunnel(proxy: &Proxy, name: &[u8]) -> client::Http {
     proxy
         .http(
             (Scheme::HTTPS, Authority::new(name).unwrap(), None),
-            &client_config(&budget()),
+            &client_config(&[]),
             Versions::ALL,
-            (CLIENT, TLS),
+            (CLIENT_LIMITS, TLS),
             Deadline::at(at(500)),
             &budget(),
         )
         .unwrap()
-}
-
-fn receive(to: &mut impl Io, region: Lease) {
-    to.receive(Received {
-        region,
-        endpoint: ENDPOINT,
-        capacity: 1 << 20,
-    })
-    .unwrap();
-}
-
-fn take(from: &mut impl Io) -> Lease {
-    let output = from.output(&mut own_regions()).unwrap();
-    from.ack(output.id, output.region.initialized()).unwrap();
-    output.region
 }
 
 #[test]
@@ -73,7 +57,9 @@ fn forwarding_requires_explicit_plaintext_basic_and_keeps_the_origin_and_query()
     let proxy = plain();
     let authority = Authority::new(b"example.test:81").unwrap();
     let deadline = Deadline::at(at(100));
-    let mut client = proxy.http1((authority, None), CLIENT, deadline, &budget()).unwrap();
+    let mut client = proxy
+        .http1((authority, None), CLIENT_LIMITS, deadline, &budget())
+        .unwrap();
     let request = Request {
         method: Method::GET,
         target: Target::new(b"/a%20b?x=1").unwrap(),
@@ -91,7 +77,7 @@ fn forwarding_requires_explicit_plaintext_basic_and_keeps_the_origin_and_query()
     assert!(client.send(&request, deadline, at(0)).unwrap());
     let sent = take(&mut client);
     assert_eq!(sent.bytes(), b"GET http://example.test:81/a%20b?x=1 HTTP/1.1\r\nhost: example.test:81\r\nproxy-authorization: Basic dTpwcQ==\r\n\r\n");
-    receive(&mut client, Lease::from(REQUIRED));
+    give(&mut client, REQUIRED);
     let error = client.response(at(1)).unwrap_err();
     assert_eq!(error, AUTHENTICATION_REQUIRED);
     let shown = format!("{proxy:?} {BASIC:?} {client:?} {error}");
@@ -109,7 +95,9 @@ fn a_forward_proxy_gets_an_empty_path_only_for_server_wide_options() {
     .unwrap();
     let authority = Authority::new(b"example.test").unwrap();
     let deadline = Deadline::at(at(100));
-    let mut client = proxy.http1((authority, None), CLIENT, deadline, &budget()).unwrap();
+    let mut client = proxy
+        .http1((authority, None), CLIENT_LIMITS, deadline, &budget())
+        .unwrap();
     let request = Request {
         method: Method::OPTIONS,
         target: Target::new(b"*").unwrap(),
@@ -124,7 +112,7 @@ fn a_forward_proxy_gets_an_empty_path_only_for_server_wide_options() {
     assert_eq!(client.send(&bad, deadline, at(0)).unwrap_err().kind(), Kind::Misuse);
     assert!(client.send(&request, deadline, at(0)).unwrap());
     assert_eq!(
-        take(&mut client).bytes(),
+        take(&mut client),
         b"OPTIONS http://example.test HTTP/1.1\r\nhost: example.test\r\n\r\n"
     );
 }
@@ -134,15 +122,11 @@ fn connect_credentials_stop_at_the_proxy_for_both_origin_protocols() {
     for (protocol, version) in [(&b"http/1.1"[..], Version::Http11), (b"h2", Version::Http2)] {
         let mut client = tunnel(&plain(), b"server.test");
         assert_eq!(client.version(at(0)), Ok(None));
-        assert_eq!(take(&mut client).bytes(), CONNECT);
-        assert!(client.output(&mut own_regions()).is_none());
-        receive(
-            &mut client,
-            Lease::from(&b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"[..]),
-        );
+        assert_eq!(take(&mut client), CONNECT);
+        give(&mut client, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n");
         assert_eq!(client.version(at(0)), Ok(None));
         assert!(client.output(&mut own_regions()).is_none());
-        receive(&mut client, Lease::from(&b"\r\n"[..]));
+        give(&mut client, b"\r\n");
         let mut origin = server(&[protocol]);
         assert_eq!(select(&mut client, &mut origin), Ok(version));
         assert_eq!(exchange(&mut client, &mut origin), b"ok");
@@ -153,8 +137,8 @@ fn connect_credentials_stop_at_the_proxy_for_both_origin_protocols() {
 fn a_tunnel_refuses_another_authority_and_still_serves_the_original_one() {
     for protocol in [&b"http/1.1"[..], b"h2"] {
         let mut client = tunnel(&plain(), b"server.test:443");
-        assert_eq!(take(&mut client).bytes(), CONNECT);
-        receive(&mut client, Lease::from(OK));
+        assert_eq!(take(&mut client), CONNECT);
+        give(&mut client, OK);
         let mut origin = server(&[protocol]);
         select(&mut client, &mut origin).unwrap();
         for (host, target) in [
@@ -183,33 +167,27 @@ fn a_tunnel_refuses_another_authority_and_still_serves_the_original_one() {
 #[test]
 fn connect_refusal_deadline_and_origin_trust_have_distinct_outcomes() {
     let mut refused = tunnel(&plain(), b"server.test");
-    assert_eq!(take(&mut refused).bytes(), CONNECT);
-    receive(&mut refused, Lease::from(REQUIRED));
+    assert_eq!(take(&mut refused), CONNECT);
+    give(&mut refused, REQUIRED);
     assert_eq!(refused.version(at(1)), Err(AUTHENTICATION_REQUIRED));
     assert!(refused.output(&mut own_regions()).is_none());
     let mut stalled = tunnel(&plain(), b"server.test");
-    assert_eq!(take(&mut stalled).bytes(), CONNECT);
+    assert_eq!(take(&mut stalled), CONNECT);
     assert_eq!(stalled.version(at(499)), Ok(None));
     assert_eq!(stalled.version(at(500)), Err(SETUP_DEADLINE));
     let mut wrong = tunnel(&plain(), b"wrong.test");
-    drop(take(&mut wrong));
-    receive(&mut wrong, Lease::from(OK));
+    assert!(!take(&mut wrong).is_empty());
+    give(&mut wrong, OK);
     let error = select(&mut wrong, &mut server(&[b"h2"])).unwrap_err();
     assert_eq!(error.kind(), Kind::Trust);
     assert_ne!(error, PROXY_TRUST);
 }
 
-const STREAM: StreamLimits = StreamLimits {
-    tls: TLS,
-    queue: QUEUE,
-    handshake_timeout: None,
-};
-
 #[test]
 fn a_tls_proxy_cannot_use_an_origin_certificate_for_its_own_name() {
     let proxy = Proxy::new(
         Authority::new(b"wrong.test:443").unwrap(),
-        Transport::Tls(client_config(&budget())),
+        Transport::Tls(client_config(&[])),
         Some(BASIC),
         &budget(),
     )
@@ -220,7 +198,7 @@ fn a_tls_proxy_cannot_use_an_origin_certificate_for_its_own_name() {
 
 #[test]
 fn a_tls_stream_counts_only_complete_records_that_cross_both_tls_layers() {
-    let config = client_config(&budget());
+    let config = client_config(&[]);
     let proxy = Proxy::new(
         Authority::new(b"server.test:443").unwrap(),
         Transport::Tls(config.clone()),
@@ -232,7 +210,7 @@ fn a_tls_stream_counts_only_complete_records_that_cross_both_tls_layers() {
         .stream(
             (Authority::new(b"server.test").unwrap(), None),
             &config,
-            (CLIENT, STREAM),
+            (CLIENT_LIMITS, STREAM),
             Deadline::at(at(500)),
             &budget(),
         )
@@ -246,17 +224,18 @@ fn a_tls_stream_counts_only_complete_records_that_cross_both_tls_layers() {
         while let Some(out) = client.output(&mut own_regions()) {
             assert_eq!(client.sent(), 0);
             let n = out.region.initialized();
-            receive(&mut proxy, out.region);
+            give(&mut proxy, out.region.bytes());
             client.ack(out.id, n - 1).unwrap();
             assert_eq!(client.sent(), 0);
-            drop(take(&mut client));
+            let last = client.output(&mut own_regions()).unwrap();
+            client.ack(last.id, 1).unwrap();
         }
         while let Some(part) = proxy.next(at(0)).unwrap() {
             let Part::Data(bytes) = part else {
                 panic!("early proxy close")
             };
             if connected {
-                receive(&mut origin, bytes);
+                give(&mut origin, bytes.bytes());
             } else {
                 assert_eq!(bytes.bytes(), CONNECT);
                 proxy.write(&Lease::from(OK), at(0)).unwrap();

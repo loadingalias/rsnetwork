@@ -217,7 +217,7 @@ fn a_redirect_from_a_tls_forward_proxy_rechecks_the_route_and_sends_no_proxy_cre
         });
         let request = Request {
             authority: Authority::new(b"unresolved.invalid").unwrap(),
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(8).unwrap());
         let mut sent = client
@@ -265,7 +265,7 @@ fn tunnel_setup_honors_the_original_deadline_and_releases_the_attempt_on_refusal
             };
             let mut operation = Operation::new(Clock.deadline(duration), NonZeroUsize::new(2).unwrap());
             let error = client
-                .send(follow(Scheme::HTTPS, &support::get()), &mut operation)
+                .send(follow(Scheme::HTTPS, &support::get(b"/")), &mut operation)
                 .await
                 .unwrap_err();
             assert_eq!(error, status.unwrap_or(SETUP_DEADLINE));
@@ -291,7 +291,7 @@ fn an_application_cannot_send_proxy_authorization_in_tunneled_trailers() {
             authority: Authority::new(authority.as_bytes()).unwrap(),
             target: Target::new(b"/hold").unwrap(),
             length: None,
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
         let mut sent = client

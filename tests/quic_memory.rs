@@ -30,8 +30,8 @@ use rsnetwork::quic::{
 };
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    ClientConfig, ClientOptions, Entropy, Handshake, HostTrust, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions, TimeProvider, Trust, UnixTime,
+    ClientConfig, ClientOptions, Handshake, HostTrust, Resumption, ServerConfig, ServerOptions, TimeProvider, Trust,
+    UnixTime,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
@@ -40,16 +40,9 @@ mod fixtures;
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 #[path = "fixtures/host_trust.rs"]
 mod host;
-use fixtures::{At, certificate};
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-const MLDSA_CA: &[u8] = include_bytes!("tls/mldsa-ca.der");
-const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("tls/mldsa-intermediate.der");
-const MLDSA65: (&[u8], &[u8]) = (include_bytes!("tls/mldsa65.der"), include_bytes!("tls/mldsa65.key.der"));
-const MLDSA87: (&[u8], &[u8]) = (include_bytes!("tls/mldsa87.der"), include_bytes!("tls/mldsa87.key.der"));
-/// 2027-01-01, inside the validity of each certificate.
-const VALID: u64 = 1_798_761_600;
+use fixtures::tls::{
+    At, CA, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA65, MLDSA87, SERVER, VALID, certificate, identity, issued,
+};
 
 fn now() -> Instant {
     Instant::new(ClockDomain::new(1, Suspend::Pauses), 0)
@@ -174,43 +167,33 @@ fn reversed(datagrams: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
 /// The configurations of `profile`. They belong to the application: only the sessions of their
 /// stores are charged, to their own budgets.
 fn configs(profile: &Profile) -> (ClientConfig, ServerConfig) {
-    let ((leaf, key), chain, root) = (profile.leaf, &profile.chain, profile.root);
     let names: Vec<Vec<u8>> = (0..profile.names)
         .map(|at| [vec![b'x'; 199], vec![u8::try_from(at).unwrap()]].concat())
         .collect();
     let mut protocols: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
     protocols.push(b"h3");
-    let roots = [certificate(root)];
+    let roots = [certificate(profile.root)];
     let client_config = {
         ClientConfig::new(ClientOptions {
-            profile: Default::default(),
-            trust: profile.host.as_ref().map_or(Trust::Roots(&roots), Trust::Host),
-            identity: None,
-            protocols: &protocols,
             resumption: profile.resumption,
-            budget: &budget(CLIENT_END, 1 << 24),
             clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+            ..ClientOptions::new(
+                profile.host.as_ref().map_or(Trust::Roots(&roots), Trust::Host),
+                &protocols,
+                &budget(CLIENT_END, 1 << 24),
+            )
         })
         .unwrap()
     };
     let server_config = {
-        let mut certificates = vec![certificate(leaf)];
-        certificates.extend(chain.iter().map(|der| certificate(der)));
         ServerConfig::new(ServerOptions {
-            profile: Default::default(),
-            identity: Identity {
-                chain: certificates,
-                key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-            },
-            client_roots: None,
-            protocols: &[b"h3"],
             resumption: profile.resumption,
-            budget: &budget(SERVER_END, 1 << 24),
             clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+            ..ServerOptions::new(
+                issued(profile.leaf, &profile.chain),
+                &[b"h3"],
+                &budget(SERVER_END, 1 << 24),
+            )
         })
         .unwrap()
     };
@@ -473,15 +456,12 @@ fn a_stream_limit_of_10_000_allocates_nothing_for_the_streams_that_are_not_in_us
 #[test]
 fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
     let config = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols: &[b"h3"],
-        resumption: Resumption::Off,
-        budget: &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(
+            Trust::Roots(&[certificate(CA)]),
+            &[b"h3"],
+            &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
+        )
     })
     .unwrap();
     let small = Budget::new(NonZeroU64::new(1024).unwrap());
@@ -502,18 +482,8 @@ fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
         .len;
     let header = Header::parse(V1, &out[..len], 0).unwrap();
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(SERVER.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"h3"],
-        resumption: Resumption::Off,
-        budget: &budget,
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"h3"], &budget)
     })
     .unwrap();
     let (refused, count) =
@@ -593,30 +563,19 @@ fn capacity_that_another_owner_takes_while_rustls_runs_fails_no_handshake() {
     let (client_clock, server_clock) = (Taking::new(&client_budget), Taking::new(&server_budget));
     let sessions = Resumption::Process(NonZeroUsize::new(8).unwrap());
     let client_config = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols: &[b"h3"],
         resumption: sessions,
-        budget: &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
         clock: client_clock.clone(),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(
+            Trust::Roots(&[certificate(CA)]),
+            &[b"h3"],
+            &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
+        )
     })
     .unwrap();
     let server_config = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(SERVER.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"h3"],
         resumption: sessions,
-        budget: &Budget::new(NonZeroU64::new(1 << 20).unwrap()),
         clock: server_clock.clone(),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"h3"], &fixtures::budget())
     })
     .unwrap();
     for squeezed in [&client_clock, &server_clock] {

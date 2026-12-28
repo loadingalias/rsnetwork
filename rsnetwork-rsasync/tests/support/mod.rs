@@ -13,10 +13,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
 use core::time::Duration;
-use std::io::{Read as _, Write as _};
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 use std::thread;
 
 #[cfg(target_os = "linux")]
@@ -27,13 +26,9 @@ use rsasync::runtime::{Builder, ReceiveBuffers, Runtime};
 use rsnetwork::client;
 use rsnetwork::host::Pools;
 use rsnetwork::server;
-use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, RECORD_BYTES_MAX, Resumption,
-    ServerConfig, ServerOptions, Trust,
-};
+use rsnetwork::tls::{ClientConfig, ClientOptions, RECORD_BYTES_MAX, ServerConfig, ServerOptions, Trust};
 use rsnetwork_rsasync::client::{Http1, Http2};
-use rsnetwork_rsasync::server::Http;
-use rsnetwork_rsasync::server::{AnyExchange, Http3Listener};
+use rsnetwork_rsasync::server::{AnyExchange, Http, Http3Listener};
 use rsnetwork_rsasync::{Clock, Tcp};
 
 #[path = "../../../tests/binding/mod.rs"]
@@ -95,21 +90,11 @@ pub(crate) fn server_with(protocols: &[&[u8]]) -> ServerConfig {
     server_as(SERVER, protocols)
 }
 
-/// A server configuration with the certificate and the key of `identity`.
-pub(crate) fn server_as((chain, key): (&[u8], &[u8]), protocols: &[&[u8]]) -> ServerConfig {
+/// A server configuration with the certificate and the key of `leaf`.
+pub(crate) fn server_as(leaf: (&[u8], &[u8]), protocols: &[&[u8]]) -> ServerConfig {
     ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(chain.to_vec())],
-            key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(identity(leaf), protocols, &budget())
     })
     .unwrap()
 }
@@ -120,20 +105,13 @@ pub(crate) fn client_config() -> ClientConfig {
 }
 
 pub(crate) fn client_with(protocols: &[&[u8]]) -> ClientConfig {
-    client_trust(Trust::Roots(&[CertificateDer::from(CA.to_vec())]), protocols)
+    client_trust(Trust::Roots(&[certificate(CA)]), protocols)
 }
 
 pub(crate) fn client_trust(trust: Trust<'_>, protocols: &[&[u8]]) -> ClientConfig {
     ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust,
-        identity: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ClientOptions::new(trust, protocols, &budget())
     })
     .unwrap()
 }
@@ -196,50 +174,9 @@ pub(crate) fn region(index: usize, size: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Forwards each whole record of `from` to `to` at once, until the end of `from`. In a cut and
-/// in a reset, an alert record waits until the next record, so the last record, `close_notify`,
-/// does not go. Gives the size of the last record.
-fn forward(mut from: TcpStream, mut to: TcpStream, last: Last, resets: Option<&Receiver<()>>) -> Option<usize> {
-    let (mut pending, mut held, mut size): (Vec<u8>, Option<Vec<u8>>, _) = (Vec::new(), None, None);
-    let mut bytes = [0; 64 * 1024];
-    loop {
-        match from.read(&mut bytes) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => pending.extend_from_slice(&bytes[..count]),
-        }
-        while let [_, _, _, high, low, ..] = pending[..] {
-            let end = 5 + usize::from(u16::from_be_bytes([high, low]));
-            if pending.len() < end {
-                break;
-            }
-            let record: Vec<u8> = pending.drain(..end).collect();
-            size = Some(record.len());
-            let before = held.take();
-            let wait = last != Last::Forward && record.len() == ALERT_RECORD;
-            let sent = before
-                .iter()
-                .chain((!wait).then_some(&record))
-                .try_for_each(|bytes| to.write_all(bytes));
-            if sent.is_err() {
-                return size;
-            }
-            if wait {
-                held = Some(record);
-            }
-        }
-    }
-    match last {
-        Last::Forward | Last::Cut => drop(to.shutdown(Shutdown::Write)),
-        Last::Reset => {
-            let resets = resets.expect("the server side can reset");
-            resets.recv_timeout(PATIENCE).expect("the test resets the client");
-            to.set_linger(Some(Duration::ZERO)).unwrap();
-            // The other direction holds a second handle of the socket: its read ends, so it drops
-            // the handle, and the close of the last handle resets the connection.
-            drop(to.shutdown(Shutdown::Read));
-        }
-    }
-    size
+/// Makes the close of `socket` reset its connection.
+pub(crate) fn reset_at_close(socket: &TcpStream) {
+    socket.set_linger(Some(Duration::ZERO)).unwrap();
 }
 
 /// The output of `future`, which must come before [`PATIENCE`].

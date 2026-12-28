@@ -3,20 +3,16 @@
 //! exchange, record layer, close, and backing rules, and no second record path.
 
 use core::num::NonZeroUsize;
-use core::task::{Context, Poll};
 use core::time::Duration;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::Budget;
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{ClientConfig, Closure, ExportError, Limits, Negotiated, ServerConfig, Tls};
 use crate::body::{Consumer, Outcome, Part, Read};
-use crate::drive::{
-    AckError, ActionId, Blocked, CapacityWait, Endpoint, Error, Inbound, Kind, Outbound, Output, Outstanding, Progress,
-    Received, Turn, misuse,
-};
-use crate::host::{Connection, Engine, Io, Wait};
+use crate::drive::{Blocked, CapacityWait, Error, Inbound, Kind, Outbound, Progress, Turn, misuse};
+use crate::host::{Connection, Engine, Io, Wait, pass_on};
 use crate::link::{earliest, queues};
 
 /// The limits of a TLS stream, which the caller sets.
@@ -357,17 +353,7 @@ impl Io for Stream {
         }
     }
 
-    fn receive(&mut self, received: Received) -> Result<(), Received> {
-        self.connection.receive(received)
-    }
-
-    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
-        self.connection.region(pool)
-    }
-
-    fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
-        self.connection.received(region, endpoint, capacity)
-    }
+    pass_on!(connection);
 
     /// Records that the transport gives no more bytes. With no `close_notify` before it, the
     /// stream ends `Outcome::Truncated`.
@@ -378,34 +364,6 @@ impl Io for Stream {
     /// The stream ends `Outcome::Reset`, and [`sent`](Self::sent) keeps the bytes that went.
     fn reset(&mut self) {
         self.connection.reset();
-    }
-
-    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
-        self.connection.output(pool)
-    }
-
-    fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {
-        self.connection.ack(id, accepted)
-    }
-
-    fn admit(&mut self, id: ActionId) -> Result<u64, AckError> {
-        self.connection.admit(id)
-    }
-
-    fn accept_through(&mut self, end: u64) -> Result<(), AckError> {
-        self.connection.accept_through(end)
-    }
-
-    fn outstanding(&self) -> Outstanding {
-        self.connection.outstanding()
-    }
-
-    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
-        self.connection.poll_verdict(cx)
-    }
-
-    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        self.connection.capacity_wait()
     }
 
     /// Gives the end of the stream when it can drop: after its end, when the transport accepted

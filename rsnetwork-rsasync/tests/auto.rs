@@ -189,7 +189,7 @@ async fn get<S: Udp>(client: &Client<S>, port: u16, target: &[u8]) -> Result<(Ve
     let request = Request {
         authority: Authority::new(authority.as_bytes()).unwrap(),
         target: Target::new(target).unwrap(),
-        ..support::get()
+        ..support::get(b"/")
     };
     let rules = (Body::Retained, Replay::Never);
     let follow = Follow::new(Rules::default(), Scheme::HTTPS, &request, rules, &budget())?;

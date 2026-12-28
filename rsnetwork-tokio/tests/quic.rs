@@ -29,7 +29,7 @@ use rsnetwork::tls::{ClientConfig, ServerConfig};
 use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream};
 use rsnetwork_tokio::udp::Udp;
 use rsnetwork_tokio::{Clock, Pools};
-use support::{CA, PATIENCE, budget, on_each_runtime};
+use support::{CA, PATIENCE, budget, datagram_pools as pools, on_each_runtime};
 use tokio::net::TcpStream;
 
 /// The Tokio binding, for the cases that each binding shares.
@@ -77,15 +77,6 @@ quic_api::cases!(Tokio, on_each_runtime);
 /// Sends `bytes` on a new stream and echoes `reply` bytes, as [`quic_api::echo`] does.
 async fn echo(from: &Connection, to: &Connection, bytes: &[u8], reply: usize) {
     quic_api::echo::<Tokio>(from, to, bytes, reply).await;
-}
-
-/// Receive regions of 64 KiB, which hold the largest coalesced receive.
-fn pools() -> Pools {
-    Pools::new(
-        &budget(),
-        NonZeroU32::new(8).unwrap(),
-        Layout::array::<u8>(64 * 1024).unwrap(),
-    )
 }
 
 const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("../../tests/tls/mldsa-intermediate.der");

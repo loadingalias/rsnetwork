@@ -288,11 +288,7 @@ pub(crate) fn next_field<'a>(block: &mut &'a [u8]) -> Option<Field<'a>> {
     let (name, rest) = block.split_once(|&byte| byte == b':')?;
     let (value, end) = rest.split_at(byte_position(rest, |b| b == b'\r'));
     *block = end.strip_prefix(b"\r\n")?;
-    Some(Field {
-        name,
-        value: trim_whitespace(value),
-        never_indexed: false,
-    })
+    Some(Field::trusted(name, trim_whitespace(value)))
 }
 
 /// Find the colon and the end of a common field in parallel. Both searches start
@@ -361,11 +357,7 @@ fn field_line<'a>(rest: &mut &'a [u8], limits: &Limits) -> Result<Field<'a>, Par
         return Err(ParseError::Malformed);
     }
     *rest = next;
-    Ok(Field {
-        name,
-        value,
-        never_indexed: false,
-    })
+    Ok(Field::trusted(name, value))
 }
 
 /// A complete oversized line takes precedence over a syntax error.

@@ -9,11 +9,10 @@ use rstypes::capacity::{Budget, Permit};
 use super::table::{Dynamic, STATIC};
 use super::{DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack::Sink;
 use crate::hpack::decoder::{Out, Part, QPACK, Staged, string};
 use crate::hpack::huffman::{Partial, Refused};
-use crate::hpack::integer;
 use crate::hpack::table::{Bytes, OVERHEAD, Table};
+use crate::hpack::{Sink, integer};
 
 /// The QPACK decoder of one connection: the one owner of its dynamic table.
 ///

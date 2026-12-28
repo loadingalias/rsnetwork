@@ -175,7 +175,7 @@ fn plain_http_crosses_the_tunnel_and_a_silent_proxy_ends_at_the_operation_deadli
         let authority = format!("server.test:{}", address.port());
         let request = rsnetwork::client::Request {
             authority: Authority::new(authority.as_bytes()).unwrap(),
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
         let mut sent = client

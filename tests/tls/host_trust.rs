@@ -29,15 +29,8 @@ fn server(leaf: (&[u8], &[u8]), issuers: &[&[u8]]) -> ServerConfig {
     let mut identity = identity(leaf);
     identity.chain.extend(issuers.iter().map(|der| certificate(der)));
     ServerConfig::new(ServerOptions {
-        profile: Profile::default(),
-        identity,
-        client_roots: None,
-        protocols: &[b"http/1.1"],
-        resumption: Resumption::Off,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity, &[b"http/1.1"], &budget())
     })
     .unwrap()
 }
@@ -213,18 +206,9 @@ fn a_handshake_with_no_verdict_ends_with_the_reason_of_the_host() {
 #[test]
 fn host_trust_takes_no_revocation_list_and_offers_no_ml_dsa_signature() {
     let (trust, _evaluations) = held();
-    let options = ClientOptions {
-        profile: Profile::default(),
-        trust: Trust::Host(&trust),
-        identity: None,
-        protocols: &[b"http/1.1"],
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    };
     let list = CertificateRevocationListDer::from(&include_bytes!("crl/crl-root.crl.der")[..]);
+    let budget = budget();
+    let options = ClientOptions::new(Trust::Host(&trust), &[b"http/1.1"], &budget);
     assert_eq!(
         ClientConfig::with_crls(options, [list]).unwrap_err().kind(),
         Kind::Misuse

@@ -3,7 +3,6 @@
 //! expected byte comes from RFC 9112 and RFC 9110, not from the code under test.
 
 use core::assert_matches;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -12,9 +11,9 @@ use std::task::Wake;
 
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Framing, HEAD_TIMEOUT, Limits, RequestParser, Server, ServerEvent};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::drive::{Blocked, Error, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
+use rsnetwork::h1::{BodyLimits, Framing, HEAD_TIMEOUT, RequestParser, Server, ServerEvent};
+use rsnetwork::time::Instant;
 use rsnetwork::value::{Field, Status};
 use rstypes::capacity::{Budget, Permit};
 
@@ -22,36 +21,17 @@ mod counting;
 
 use counting::allocations;
 
-const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{ENDPOINT, HEAD, TURN, at, trailer_lines};
 
 const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
     drain_bytes: 16,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
+    ..fixtures::BODY
 };
 
 /// The time of the host, which the tests keep at the start of their clock.
-const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 8080),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
+const NOW: Option<Instant> = Some(at(0));
 
 /// What the application saw: a request with its method and target, body bytes, or the end with
 /// its trailer lines.
@@ -69,16 +49,7 @@ enum Seen {
 /// the outcome that is not complete.
 fn outcome(outcome: Outcome) -> Seen {
     match outcome {
-        Outcome::Complete(trailers) => Seen::End(
-            trailers
-                .map(|trailers| {
-                    trailers
-                        .fields()
-                        .flat_map(|field| [field.name(), b": ", field.value(), b"\r\n"].concat())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
+        Outcome::Complete(trailers) => Seen::End(trailer_lines(trailers)),
         Outcome::Truncated => Seen::Truncated,
         Outcome::Cancelled => Seen::Cancelled,
         Outcome::Malformed => Seen::Malformed,
@@ -110,7 +81,7 @@ impl Host {
         let outbound = Outbound::new(limit, &queues).unwrap();
         Self {
             inbound: Inbound::new(limit, &queues).unwrap(),
-            server: Server::new(LIMITS, body, turn, &outbound, budget).unwrap(),
+            server: Server::new(HEAD, body, turn, &outbound, budget).unwrap(),
             outbound,
         }
     }
@@ -307,7 +278,7 @@ fn an_http_1_0_client_gets_no_chunks_and_a_close_unless_keep_alive() {
 fn an_http_1_0_request_never_waits_for_100_or_asks_to_upgrade() {
     let bytes = b"POST /chat HTTP/1.0\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
                   Expect: 100-continue\r\nContent-Length: 2\r\n\r\nhi";
-    let head = RequestParser::new(LIMITS).parse(bytes).unwrap().unwrap();
+    let head = RequestParser::new(HEAD).parse(bytes).unwrap().unwrap();
     assert_eq!((head.expects_continue(), head.upgrade()), (false, false));
 
     let mut host = Host::new(BODY);
@@ -705,7 +676,7 @@ fn a_head_across_regions_joins_with_a_charge_and_no_copy_of_its_body() {
         // The charge is the memory that the join holds, and at least the head limit.
         let held = live() - before;
         assert_eq!(idle - budget.available(), held, "cut at {cut}");
-        assert!(held > LIMITS.head_bytes as u64, "cut at {cut}");
+        assert!(held > HEAD.head_bytes as u64, "cut at {cut}");
         drop(events);
         assert_eq!((budget.available(), live()), (idle, before), "cut at {cut}");
     }
@@ -746,12 +717,12 @@ fn a_head_across_regions_joins_with_a_charge_and_no_copy_of_its_body() {
     assert_eq!(request.head().target().as_bytes(), b"/notes");
     let held = live() - before;
     assert_eq!(idle - budget.available(), held);
-    assert!(held > LIMITS.head_bytes as u64);
+    assert!(held > HEAD.head_bytes as u64);
     drop(events);
     assert_eq!((budget.available(), live()), (idle, before));
 
     // The budget pays for the engine, but it is smaller than the join of a 1024-byte head.
-    let mut host = Host::with(BODY, &Budget::new(NonZeroU64::new(LIMITS.head_bytes as u64).unwrap()));
+    let mut host = Host::with(BODY, &Budget::new(NonZeroU64::new(HEAD.head_bytes as u64).unwrap()));
     host.receive(&REQUEST[..10]);
     let (events, progress) = host.drive();
     assert!(events.is_empty());

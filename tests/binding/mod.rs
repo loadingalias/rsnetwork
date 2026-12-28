@@ -8,9 +8,9 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use std::io::{ErrorKind, Read as _};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{self, Sender};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -18,26 +18,21 @@ use rsnetwork::bind::client::{Http, Selected, Spawn};
 use rsnetwork::body::Collect;
 use rsnetwork::buffer::WriteLoan;
 use rsnetwork::capacity::Budget;
+use rsnetwork::client;
 use rsnetwork::client::select::Versions;
-use rsnetwork::client::{self, Request};
-use rsnetwork::drive::TurnLimits;
-use rsnetwork::h1::{self, BodyLimits};
-use rsnetwork::h2;
-use rsnetwork::server::{self, Linger, Response};
-use rsnetwork::tls::{self, TimeProvider, UnixTime};
-use rsnetwork::value::{Authority, Method, Status, Target};
+use rsnetwork::h1::BodyLimits;
+use rsnetwork::server::{self, Linger};
 
-use super::{Clock, client_config, forward, server_config};
+use super::{Clock, client_config, reset_at_close, server_config};
 
-pub(crate) const CA: &[u8] = include_bytes!("../tls/ca.der");
-
-pub(crate) const SERVER: (&[u8], &[u8]) = (
-    include_bytes!("../tls/server.der"),
-    include_bytes!("../tls/server.key.der"),
-);
-
-/// 2027-01-01, inside the validity of each test certificate.
-pub(crate) const VALID: u64 = 1_798_761_600;
+#[expect(dead_code, reason = "the bindings use some of the fixtures")]
+#[path = "../fixtures/base.rs"]
+mod base;
+#[expect(dead_code, reason = "the bindings use some of the certificates")]
+#[path = "../fixtures/tls.rs"]
+mod certificates;
+pub(crate) use base::*;
+pub(crate) use certificates::*;
 
 /// The bytes of a TLS 1.3 alert record: its header, the alert, the content type, and the tag.
 pub(crate) const ALERT_RECORD: usize = 5 + 2 + 1 + 16;
@@ -45,39 +40,10 @@ pub(crate) const ALERT_RECORD: usize = 5 + 2 + 1 + 16;
 /// The longest that a test waits for a peer: it shows a hang, also on a host with a heavy load.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 
-pub(crate) const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
 /// A drain of 64 bytes: the rest of a body within it drains, and a longer rest closes.
 pub(crate) const BODY: BodyLimits = BodyLimits {
     body_bytes: 1 << 26,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-/// The HTTP/2 limits: at most 8 streams at a time.
-pub(crate) const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
-        ..h2::Settings::INITIAL
-    },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-
-pub(crate) const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
+    ..base::BODY
 };
 
 pub(crate) const QUEUE: NonZeroUsize = NonZeroUsize::new(32).unwrap();
@@ -91,27 +57,11 @@ pub(crate) const LINGER: Linger = Linger {
     bytes: 1000,
 };
 
-pub(crate) const TLS: tls::Limits = tls::Limits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
-
 /// TCP, or TLS 1.3 to `server.test`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transport {
     Plain,
     Tls,
-}
-
-/// A wall clock that stays at one time, inside the validity of each certificate.
-#[derive(Debug)]
-pub(crate) struct At;
-
-impl TimeProvider for At {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::from_secs(VALID)))
-    }
 }
 
 pub(crate) fn budget() -> Budget {
@@ -174,7 +124,7 @@ pub(crate) async fn get_on_selected<B: Spawn<Connection = client::Http>>(client:
     let deadline = Clock.deadline(PATIENCE);
     let h2 = match client.select().await.unwrap() {
         Selected::Http2(client) => {
-            let mut exchange = client.send(&get(), deadline).await.unwrap();
+            let mut exchange = client.send(&get(b"/"), deadline).await.unwrap();
             exchange.response().await.unwrap();
             assert!(matches!(
                 exchange.collect(&mut region).await.unwrap(),
@@ -185,7 +135,7 @@ pub(crate) async fn get_on_selected<B: Spawn<Connection = client::Http>>(client:
             true
         }
         Selected::Http1(mut client) => {
-            client.send(&get(), deadline).await.unwrap();
+            client.send(&get(b"/"), deadline).await.unwrap();
             client.response().await.unwrap();
             assert!(matches!(
                 client.collect(&mut region).await.unwrap(),
@@ -200,11 +150,9 @@ pub(crate) async fn get_on_selected<B: Spawn<Connection = client::Http>>(client:
 
 /// The limits of a client of the tests.
 pub(crate) const CLIENT: client::Limits = client::Limits {
-    head: HEAD,
-    h2: H2,
     body: BODY,
-    turn: TURN,
     queue: QUEUE,
+    ..CLIENT_LIMITS
 };
 
 /// A server of the core over `transport` that serves HTTP/2: with prior knowledge over TCP, and
@@ -223,14 +171,11 @@ pub(crate) fn core_h2_server(transport: Transport) -> server::Http {
 /// The limits of a server of the tests.
 pub(crate) fn server_limits() -> server::Limits {
     server::Limits {
-        head: HEAD,
-        h2: H2,
         body: BODY,
-        turn: TURN,
         queue: QUEUE,
         head_timeout: Some(HEAD_TIMEOUT),
         linger: LINGER,
-        cleartext: server::Cleartext::Http1,
+        ..SERVER_LIMITS
     }
 }
 
@@ -240,24 +185,6 @@ pub(crate) fn core_server(transport: Transport) -> server::Http {
     match transport {
         Transport::Plain => server::Http::plain(limits, Clock.domain(), &budget()).unwrap(),
         Transport::Tls => server::Http::tls(&server_config(), (limits, TLS), Clock.domain(), &budget()).unwrap(),
-    }
-}
-
-pub(crate) fn get() -> Request<'static> {
-    Request {
-        method: Method::GET,
-        target: Target::new(b"/").unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    }
-}
-
-pub(crate) fn ok(length: Option<u64>) -> Response<'static> {
-    Response {
-        status: Status::OK,
-        fields: &[],
-        length,
     }
 }
 
@@ -318,6 +245,52 @@ impl Proxy {
     }
 }
 
+/// Forwards each whole record of `from` to `to` at once, until the end of `from`. In a cut and
+/// in a reset, an alert record waits until the next record, so the last record, `close_notify`,
+/// does not go. Gives the size of the last record.
+fn forward(mut from: TcpStream, mut to: TcpStream, last: Last, resets: Option<&Receiver<()>>) -> Option<usize> {
+    let (mut pending, mut held, mut size): (Vec<u8>, Option<Vec<u8>>, _) = (Vec::new(), None, None);
+    let mut bytes = [0; 64 * 1024];
+    loop {
+        match from.read(&mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => pending.extend_from_slice(&bytes[..count]),
+        }
+        while let [_, _, _, high, low, ..] = pending[..] {
+            let end = 5 + usize::from(u16::from_be_bytes([high, low]));
+            if pending.len() < end {
+                break;
+            }
+            let record: Vec<u8> = pending.drain(..end).collect();
+            size = Some(record.len());
+            let before = held.take();
+            let wait = last != Last::Forward && record.len() == ALERT_RECORD;
+            let sent = before
+                .iter()
+                .chain((!wait).then_some(&record))
+                .try_for_each(|bytes| to.write_all(bytes));
+            if sent.is_err() {
+                return size;
+            }
+            if wait {
+                held = Some(record);
+            }
+        }
+    }
+    match last {
+        Last::Forward | Last::Cut => drop(to.shutdown(Shutdown::Write)),
+        Last::Reset => {
+            let resets = resets.expect("the server side can reset");
+            resets.recv_timeout(PATIENCE).expect("the test resets the client");
+            reset_at_close(&to);
+            // The other direction holds a second handle of the socket: its read ends, so it drops
+            // the handle, and the close of the last handle resets the connection.
+            drop(to.shutdown(Shutdown::Read));
+        }
+    }
+    size
+}
+
 /// Reads from `socket` until its end, and gives each byte.
 pub(crate) fn read_to_end(socket: &mut TcpStream) -> Vec<u8> {
     socket.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -332,6 +305,8 @@ pub(crate) fn read_to_end(socket: &mut TcpStream) -> Vec<u8> {
 /// A gRPC call of `method` at `server.test`, which takes messages of at most 1 KiB.
 #[cfg(feature = "grpc")]
 pub(crate) fn grpc_call(method: &'static [u8]) -> rsnetwork::grpc::Request<'static> {
+    use rsnetwork::value::{Authority, Target};
+
     rsnetwork::grpc::Request {
         authority: Authority::new(b"server.test").unwrap(),
         method: Target::new(method).unwrap(),
@@ -350,6 +325,7 @@ pub(crate) async fn grpc_server<B: rsnetwork::bind::Share<Connection = server::H
 ) -> Result<(), rsnetwork::drive::Error> {
     use rsnetwork::body::{Outcome, Part};
     use rsnetwork::buffer::Lease;
+    use rsnetwork::server::Response;
     use rsnetwork::value::Field;
 
     let typed = [Field::new(b"content-type", b"application/grpc").unwrap()];

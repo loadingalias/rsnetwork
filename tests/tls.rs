@@ -6,7 +6,6 @@
 #![cfg(feature = "os-entropy")]
 
 use core::alloc::Layout;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::assert_matches;
 use std::borrow::Cow;
@@ -25,8 +24,8 @@ use rustls::{ConnectionTrafficSecrets, ExtractedSecrets, ServerSide, Tcp, Tls13C
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Ecn, Endpoint, Error, Inbound, Kind, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimits, Server, ServerEvent};
+use rsnetwork::drive::{Error, Inbound, Kind, Outbound, Received, TurnLimits};
+use rsnetwork::h1::{Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
@@ -43,70 +42,20 @@ mod fixtures;
 mod host_trust;
 #[path = "fixtures/suites.rs"]
 mod suites;
-use fixtures::{At, certificate};
-use fixtures::{clock, own_regions};
+use fixtures::tls::{
+    At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, SERVER, TLS, VALID, certificate,
+    identity, issued,
+};
+use fixtures::{ENDPOINT, HEAD, TURN, clock, own_regions, queues};
 
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const OTHER_CA: &[u8] = include_bytes!("tls/other-ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
 const ROTATED: (&[u8], &[u8]) = (include_bytes!("tls/rotated.der"), include_bytes!("tls/rotated.key.der"));
-const CLIENT: (&[u8], &[u8]) = (include_bytes!("tls/client.der"), include_bytes!("tls/client.key.der"));
-// An ML-DSA-65 root and intermediate, and a leaf for `server.test` with each parameter set.
-const MLDSA_CA: &[u8] = include_bytes!("tls/mldsa-ca.der");
-const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("tls/mldsa-intermediate.der");
-const MLDSA44: (&[u8], &[u8]) = (include_bytes!("tls/mldsa44.der"), include_bytes!("tls/mldsa44.key.der"));
-const MLDSA65: (&[u8], &[u8]) = (include_bytes!("tls/mldsa65.der"), include_bytes!("tls/mldsa65.key.der"));
-const MLDSA87: (&[u8], &[u8]) = (include_bytes!("tls/mldsa87.der"), include_bytes!("tls/mldsa87.key.der"));
 
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
 /// 2037-01-01, after the validity of each test certificate.
 const EXPIRED: u64 = 2_114_380_800;
 
 const BODY: &[u8] = b"hello over tls";
 
-const HEAD: HeadLimits = HeadLimits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-const BODY_LIMITS: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 1024,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const LIMITS: Limits = Limits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
 const SESSIONS: Resumption = Resumption::Process(NonZeroUsize::new(8).unwrap());
-
-fn identity((chain, key): (&[u8], &[u8])) -> Identity {
-    Identity {
-        chain: vec![certificate(chain)],
-        key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-    }
-}
 
 fn server_config(client_roots: Option<&[u8]>, resumption: Resumption) -> ServerConfig {
     profile_server(Profile::default(), client_roots, resumption).unwrap()
@@ -120,14 +69,10 @@ fn profile_server(
     let client_roots = client_roots.map(|root| [certificate(root)]);
     ServerConfig::new(ServerOptions {
         profile,
-        identity: identity(SERVER),
         client_roots: client_roots.as_ref().map(|roots| &roots[..]),
-        protocols: &[b"http/1.1"],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"http/1.1"], &budget())
     })
 }
 
@@ -137,29 +82,16 @@ fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: 
 
 fn client_trust(trust: Trust<'_>, identity: Option<Identity>, now: u64, resumption: Resumption) -> ClientConfig {
     ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust,
         identity,
-        protocols: &[b"h2", b"http/1.1"],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(now)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(trust, &[b"h2", b"http/1.1"], &budget())
     })
     .unwrap()
 }
 
 fn now() -> Option<Instant> {
     Some(Instant::new(clock(), 0))
-}
-
-fn queues(budget: &Budget) -> (Inbound, Outbound) {
-    let limit = NonZeroUsize::new(16).unwrap();
-    (
-        Inbound::new(limit, budget).unwrap(),
-        Outbound::new(limit, budget).unwrap(),
-    )
 }
 
 fn budget() -> Budget {
@@ -206,7 +138,7 @@ fn client_with_queue(config: &ClientConfig, name: &str, limits: Limits, places: 
     let budget = budget();
     let inbound = Inbound::new(NonZeroUsize::new(places).unwrap(), &budget).unwrap();
     let outbound = Outbound::new(NonZeroUsize::new(16).unwrap(), &budget).unwrap();
-    let engine = Client::new(HEAD, BODY_LIMITS, TURN, &outbound, &budget).unwrap();
+    let engine = Client::new(HEAD, fixtures::BODY, TURN, &outbound, &budget).unwrap();
     let tls = Tls::client(config, name, engine, (inbound, outbound), limits, &budget).unwrap();
     let (inbound, outbound) = queues(&budget);
     Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
@@ -233,10 +165,10 @@ fn request(client: &mut Connection<Tls<Client>>, fields: &[Field<'_>]) {
 impl Pair {
     fn new(client_config: &ClientConfig, name: &str, server: &ServerConfig) -> Self {
         let server_budget = budget();
-        let client = client(client_config, name, LIMITS);
+        let client = client(client_config, name, TLS);
         let (inbound, outbound) = queues(&server_budget);
-        let engine = Server::new(HEAD, BODY_LIMITS, TURN, &outbound, &server_budget).unwrap();
-        let tls = Tls::server(server, engine, (inbound, outbound), LIMITS, &server_budget).unwrap();
+        let engine = Server::new(HEAD, fixtures::BODY, TURN, &outbound, &server_budget).unwrap();
+        let tls = Tls::server(server, engine, (inbound, outbound), TLS, &server_budget).unwrap();
         let (inbound, outbound) = queues(&server_budget);
         let server = Connection::new(tls, inbound, outbound, Some(clock())).unwrap();
         Self {
@@ -551,7 +483,7 @@ fn a_record_in_two_regions_reaches_an_engine_that_takes_one_region_at_a_time() {
         server_config(None, Resumption::Off),
     );
     let mut pair = Pair::new(&client, "server.test", &server);
-    pair.client = client_with_queue(&client, "server.test", LIMITS, 1);
+    pair.client = client_with_queue(&client, "server.test", TLS, 1);
     pair.request(&[]);
     pair.run();
     let (response, body) = pair.response();
@@ -571,15 +503,12 @@ fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_cer
 
     let config = ClientConfig::with_crls(
         ClientOptions {
-            profile: Default::default(),
-            trust: Trust::Roots(&[certificate(include_bytes!("tls/crl/crl-root.der"))]),
-            identity: None,
-            protocols: &[b"http/1.1"],
-            resumption: Resumption::Off,
-            budget: &budget(),
             clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+            ..ClientOptions::new(
+                Trust::Roots(&[certificate(include_bytes!("tls/crl/crl-root.der"))]),
+                &[b"http/1.1"],
+                &budget(),
+            )
         },
         [
             CertificateRevocationListDer::from(&include_bytes!("tls/crl/crl-root.crl.der")[..]),
@@ -599,15 +528,8 @@ fn caller_supplied_crls_admit_the_current_certificate_and_refuse_the_revoked_cer
             .chain
             .push(certificate(include_bytes!("tls/crl/crl-intermediate.der")));
         let server = ServerConfig::new(ServerOptions {
-            profile: Default::default(),
-            identity: server_identity,
-            client_roots: None,
-            protocols: &[b"http/1.1"],
-            resumption: Resumption::Off,
-            budget: &budget(),
             clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+            ..ServerOptions::new(server_identity, &[b"http/1.1"], &budget())
         })
         .unwrap();
         let mut pair = Pair::new(&config, "localhost", &server);
@@ -652,24 +574,14 @@ fn an_expired_wrong_name_or_unknown_root_certificate_refuses_with_a_trust_error(
 #[test]
 fn each_ml_dsa_certificate_of_the_server_names_its_own_parameter_set() {
     let client = client_config(MLDSA_CA, None, VALID, Resumption::Off);
-    for ((leaf, key), authentication) in [
+    for (leaf, authentication) in [
         (MLDSA44, Authentication::MlDsa44),
         (MLDSA65, Authentication::MlDsa65),
         (MLDSA87, Authentication::MlDsa87),
     ] {
         let server = ServerConfig::new(ServerOptions {
-            profile: Default::default(),
-            identity: Identity {
-                chain: vec![certificate(leaf), certificate(MLDSA_INTERMEDIATE)],
-                key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-            },
-            client_roots: None,
-            protocols: &[b"http/1.1"],
-            resumption: Resumption::Off,
-            budget: &budget(),
             clock: Arc::new(At(VALID)),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
+            ..ServerOptions::new(issued(leaf, &[MLDSA_INTERMEDIATE]), &[b"http/1.1"], &budget())
         })
         .unwrap();
         let mut pair = Pair::new(&client, "server.test", &server);
@@ -678,7 +590,7 @@ fn each_ml_dsa_certificate_of_the_server_names_its_own_parameter_set() {
         assert_eq!(
             evidence.peer,
             Some(rsnetwork::tls::Peer {
-                certificate: leaf,
+                certificate: leaf.0,
                 authentication,
                 trust: rsnetwork::tls::Verifier::Roots,
             })
@@ -718,12 +630,7 @@ fn a_rotated_identity_serves_each_later_handshake_and_a_mismatched_key_keeps_the
     };
     assert_eq!(handshake("rotated.test").map(|error| error.kind()), Some(Kind::Trust));
 
-    let error = server
-        .rotate(Identity {
-            chain: vec![certificate(ROTATED.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        })
-        .unwrap_err();
+    let error = server.rotate(identity((ROTATED.0, SERVER.1))).unwrap_err();
     assert_eq!(error.reason(), "the private key does not match the certificate");
     assert_eq!(handshake("server.test"), None);
 
@@ -832,7 +739,7 @@ fn the_end_of_the_transport_waits_for_the_records_that_a_turn_limit_left() {
     let config = client_config(CA, None, VALID, Resumption::Off);
     let mut pair = Pair::new(&config, "server.test", &server_config(None, Resumption::Off));
     let one = TurnLimits { frames: 1, ..TURN };
-    pair.client = client(&config, "server.test", Limits { turn: one, ..LIMITS });
+    pair.client = client(&config, "server.test", Limits { turn: one, ..TLS });
     drive(&mut pair.client, |_, _| {});
     let mut hello = VecDeque::new();
     take(&mut pair.client, &mut hello, 1);
@@ -911,22 +818,18 @@ fn the_certificate_of_a_peer_covers_only_its_own_names() {
 #[test]
 fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts() {
     // Unused copies of the root make the Certificate message span two records.
-    let mut chain = vec![certificate(SERVER.0)];
-    chain.extend((0..45).map(|_| certificate(CA)));
-    assert!(chain.iter().map(|certificate| certificate.len()).sum::<usize>() > 1 << 14);
+    let identity = issued(SERVER, &[CA; 45]);
+    assert!(
+        identity
+            .chain
+            .iter()
+            .map(|certificate| certificate.len())
+            .sum::<usize>()
+            > 1 << 14
+    );
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain,
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"http/1.1"],
-        resumption: Resumption::Off,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity, &[b"http/1.1"], &budget())
     })
     .unwrap();
     let client = client_config(CA, None, VALID, Resumption::Off);
@@ -943,14 +846,10 @@ fn a_certificate_chain_larger_than_one_record_completes_when_it_arrives_in_parts
 fn profile_client(profile: Profile<'_>, entropy: Entropy, resumption: Resumption) -> Result<ClientConfig, Error> {
     ClientConfig::new(ClientOptions {
         profile,
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols: &[b"http/1.1"],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(Trust::Roots(&[certificate(CA)]), &[b"http/1.1"], &budget())
     })
 }
 
@@ -1038,7 +937,7 @@ fn the_client_hello_advertises_only_the_groups_and_cipher_suites_of_its_profile_
             cipher_suites,
         };
         let config = profile_client(profile, Entropy::System, Resumption::Off).unwrap();
-        let mut connection = client(&config, "server.test", LIMITS);
+        let mut connection = client(&config, "server.test", TLS);
         drive(&mut connection, |_, _| {});
         let mut input = VecInput::default();
         while let Some(output) = connection.output(&mut own_regions()) {
@@ -1068,14 +967,9 @@ fn a_seeded_run_replays_each_byte_of_its_handshake_and_request() {
         let client = profile_client(profile, Entropy::Seeded(root.child(b"client\0\0", 0)), Resumption::Off).unwrap();
         let server = ServerConfig::new(ServerOptions {
             profile,
-            identity: identity(SERVER),
-            client_roots: None,
-            protocols: &[b"http/1.1"],
-            resumption: Resumption::Off,
-            budget: &budget(),
             clock: Arc::new(At(VALID)),
             entropy: Entropy::Seeded(root.child(b"server\0\0", 0)),
-            diagnostics: Default::default(),
+            ..ServerOptions::new(identity(SERVER), &[b"http/1.1"], &budget())
         })
         .unwrap();
         let mut pair = Pair::new(&client, "server.test", &server);
@@ -1235,7 +1129,7 @@ fn a_p256_only_server_can_request_a_share_on_both_full_and_resumed_handshakes() 
     let config = profile_client(Profile::default(), entropy, SESSIONS).unwrap();
     for handshake in [Handshake::Retried, Handshake::ResumedWithRetry] {
         let mut peer = Peer::new(&server);
-        let mut client = client(&config, "server.test", LIMITS);
+        let mut client = client(&config, "server.test", TLS);
         let mut body = Vec::new();
         round(&mut client, &mut peer, &mut body);
         assert_eq!(body, BODY);
@@ -1252,7 +1146,7 @@ fn a_certificate_chain_that_fills_its_input_region_moves_to_a_new_one_and_a_larg
     let config = client_config(CA, None, VALID, Resumption::Off);
     let limits = Limits {
         input_bytes: RECORD_BYTES_MAX,
-        ..LIMITS
+        ..TLS
     };
     // The client receives the flight of the peer in records and regions of 1 KiB.
     let receive = |roots, receive| {
@@ -1284,7 +1178,7 @@ fn a_key_update_that_the_peer_asks_for_changes_both_keys_over_each_suite() {
     let config = client_config(CA, None, VALID, Resumption::Off);
     for suite in SUITES {
         let mut peer = Peer::new(&peer_config(suite, None));
-        let mut client = client(&config, "server.test", LIMITS);
+        let mut client = client(&config, "server.test", TLS);
         let mut body = Vec::new();
         exchange(&mut client, &mut peer, &mut body);
         round(&mut client, &mut peer, &mut body);
@@ -1313,7 +1207,7 @@ fn a_record_of_the_peer_in_two_regions_of_the_host_opens_in_place_over_each_suit
     let config = client_config(CA, None, VALID, Resumption::Off);
     for suite in SUITES {
         let mut peer = Peer::new(&peer_config(suite, None));
-        let mut client = client(&config, "server.test", LIMITS);
+        let mut client = client(&config, "server.test", TLS);
         let mut body = Vec::new();
         exchange(&mut client, &mut peer, &mut body);
         request(&mut client, &[]);
@@ -1339,7 +1233,7 @@ fn a_key_at_its_record_limit_sends_a_key_update_and_the_connection_keeps_working
     let mut peer = Peer::new(&peer_config(TLS13_AES_128_GCM_SHA256, None));
     let limits = Limits {
         key_records_max: 2,
-        ..LIMITS
+        ..TLS
     };
     let mut client = client(&client_config(CA, None, VALID, Resumption::Off), "server.test", limits);
     let mut body = Vec::new();
@@ -1361,7 +1255,7 @@ fn a_session_ticket_in_several_records_joins_and_resumes_the_next_connection() {
     let mut kinds = Vec::new();
     for _ in 0..2 {
         let mut peer = Peer::new(&config);
-        let mut client = client(&client_config, "server.test", LIMITS);
+        let mut client = client(&client_config, "server.test", TLS);
         let mut body = Vec::new();
         exchange(&mut client, &mut peer, &mut body);
         round(&mut client, &mut peer, &mut body);
@@ -1456,7 +1350,7 @@ fn a_long_record_a_wrong_tag_or_an_unknown_content_type_ends_with_malformed_and_
     ];
     for (record, reason, alert) in cases {
         let mut peer = Peer::new(&peer_config(TLS13_AES_128_GCM_SHA256, None));
-        let mut client = client(&config, "server.test", LIMITS);
+        let mut client = client(&config, "server.test", TLS);
         exchange(&mut client, &mut peer, &mut Vec::new());
         let secrets = peer.keys();
         let (mut tx, mut rx) = (Keys::new(&secrets.tx), Keys::new(&secrets.rx));

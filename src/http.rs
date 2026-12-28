@@ -27,6 +27,7 @@ use crate::value::{self, Field, Target};
 pub use driven::{Driven, Incoming, Lent, Mounted};
 pub use native::{Fields, RequestView, ResponseView, UriTarget};
 pub use respond::Respond;
+pub(crate) use respond::{pace, same_calls};
 
 const ROOM: Error = Error::new(
     Kind::Overload,

@@ -69,10 +69,10 @@ impl Peer {
         h.headers(
             id,
             &[
-                field(b":method", b"GET"),
-                field(b":scheme", b"https"),
-                field(b":authority", b"server.test"),
-                field(b":path", b"/"),
+                FieldLine::new(b":method", b"GET"),
+                FieldLine::new(b":scheme", b"https"),
+                FieldLine::new(b":authority", b"server.test"),
+                FieldLine::new(b":path", b"/"),
             ],
             true,
         )
@@ -89,14 +89,6 @@ impl Peer {
         let id = self.quic.open(dir).unwrap().unwrap();
         self.raw(id, data, end);
         id
-    }
-}
-
-fn field<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<'a> {
-    FieldLine {
-        name,
-        value,
-        never_indexed: false,
     }
 }
 
@@ -188,12 +180,12 @@ fn http_conversion_mounts_a_handler_on_the_http3_request_stream() {
     n.client.headers(
         id,
         &[
-            field(b":method", b"RePoRt"),
-            field(b":scheme", b"https"),
-            field(b":authority", b"server.test"),
-            field(b":path", b"/a%2fb?"),
-            field(b"accept", b"one"),
-            field(b"accept", b"two"),
+            FieldLine::new(b":method", b"RePoRt"),
+            FieldLine::new(b":scheme", b"https"),
+            FieldLine::new(b":authority", b"server.test"),
+            FieldLine::new(b":path", b"/a%2fb?"),
+            FieldLine::new(b"accept", b"one"),
+            FieldLine::new(b"accept", b"two"),
         ],
         true,
     );
@@ -292,12 +284,21 @@ fn early_hints_precede_the_final_response_and_goaway_drains_the_request() {
             .is_none()
     );
     for link in [b"</one>".as_slice(), b"</two>"] {
-        n.server
-            .headers(id, &[field(b":status", b"103"), field(b"link", link)], false);
+        n.server.headers(
+            id,
+            &[FieldLine::new(b":status", b"103"), FieldLine::new(b"link", link)],
+            false,
+        );
         n.pump().unwrap();
     }
-    n.server
-        .headers(id, &[field(b":status", b"200"), field(b"content-length", b"3")], false);
+    n.server.headers(
+        id,
+        &[
+            FieldLine::new(b":status", b"200"),
+            FieldLine::new(b"content-length", b"3"),
+        ],
+        false,
+    );
     n.pump().unwrap();
     n.server
         .http
@@ -306,7 +307,7 @@ fn early_hints_precede_the_final_response_and_goaway_drains_the_request() {
         .data(id, &Lease::from(&b"abc"[..]), false)
         .unwrap();
     n.pump().unwrap();
-    n.server.headers(id, &[field(b"x-finished", b"yes")], true);
+    n.server.headers(id, &[FieldLine::new(b"x-finished", b"yes")], true);
     n.pump().unwrap();
     let events = mem::take(&mut n.client.events);
     assert_matches!(events.as_slice(), [
@@ -408,7 +409,7 @@ fn server_serves_requests_with_push_credit_and_ignores_extension_streams_and_fra
     );
     n.pump().unwrap();
     assert_matches!(n.server.events.as_slice(),[Event::Settings(_),Event::Request(stream,head),Event::Body(_,Part::End(Outcome::Complete(None)))] if *stream==id && head.method().as_bytes()==b"GET");
-    n.server.headers(id, &[field(b":status", b"204")], true);
+    n.server.headers(id, &[FieldLine::new(b":status", b"204")], true);
     n.pump().unwrap();
     assert_eq!(n.client.wire.streams[&id.get()], (vec![1, 4, 0, 0, 0xff, 1], true));
     n.client.raw(ctrl, b"\x0d\x01\x01", false);
@@ -593,7 +594,10 @@ fn a_slow_body_reader_releases_exact_credit_and_the_admitted_suffix_finishes() {
     n.pump().unwrap();
     n.server.headers(
         id,
-        &[field(b":status", b"200"), field(b"content-length", b"240")],
+        &[
+            FieldLine::new(b":status", b"200"),
+            FieldLine::new(b"content-length", b"240"),
+        ],
         false,
     );
     n.pump().unwrap();
@@ -667,7 +671,7 @@ fn a_request_crossing_goaway_is_rejected_while_a_malformed_message_is_stream_loc
         true,
     );
     assert_eq!(late.get(), excluded);
-    n.server.headers(accepted, &[field(b":status", b"200")], true);
+    n.server.headers(accepted, &[FieldLine::new(b":status", b"200")], true);
     n.pump().unwrap();
     assert!(
         n.client
@@ -742,7 +746,7 @@ fn goaway_reaches_a_reader_that_holds_connection_credit_and_the_server_budget() 
     );
     let id = n.client.request();
     n.pump().unwrap();
-    n.server.headers(id, &[field(b":status", b"200")], false);
+    n.server.headers(id, &[FieldLine::new(b":status", b"200")], false);
     n.pump().unwrap();
     n.client.events.clear();
     let body = quic_path::region(0, 512);
@@ -805,8 +809,11 @@ fn a_field_section_uses_literals_when_an_insertion_exceeds_encoder_stream_credit
     );
     n.pump().unwrap();
     let value = [b'z'; 80];
-    n.server
-        .headers(id, &[field(b":status", b"200"), field(b"x-result", &value)], true);
+    n.server.headers(
+        id,
+        &[FieldLine::new(b":status", b"200"), FieldLine::new(b"x-result", &value)],
+        true,
+    );
     n.pump().unwrap();
     // Only the stream type and Set Dynamic Table Capacity reach the peer.
     assert_eq!(n.client.wire.streams[&7].0, [2, 0x3f, 0xe1, 1]);
@@ -1020,7 +1027,7 @@ fn cancelling_outstanding_sections_yields_after_two_visits_and_preserves_other_r
     for i in 0..12 {
         n.server.headers(
             ids[i % 2],
-            &[field(b":status", b"103"), field(b"x-source", b"one")],
+            &[FieldLine::new(b":status", b"103"), FieldLine::new(b"x-source", b"one")],
             false,
         );
         n.pump().unwrap();
@@ -1038,8 +1045,11 @@ fn cancelling_outstanding_sections_yields_after_two_visits_and_preserves_other_r
         );
     }
     // This response arrives while cancellation still has sections to visit.
-    n.server
-        .headers(ids[1], &[field(b":status", b"200"), field(b"x-source", b"one")], true);
+    n.server.headers(
+        ids[1],
+        &[FieldLine::new(b":status", b"200"), FieldLine::new(b"x-source", b"one")],
+        true,
+    );
     n.pump().unwrap();
     let response = &n.client.wire.streams[&ids[1].get()];
     assert!(response.1);
@@ -1127,7 +1137,7 @@ fn the_encoder_rests_at_the_rest_delay_after_the_last_request_and_not_before() {
         let id = n.client.request();
         counting::OWNER.set(0);
         n.pump().unwrap();
-        n.server.headers(id, &[field(b":status", b"200")], true);
+        n.server.headers(id, &[FieldLine::new(b":status", b"200")], true);
         n.pump().unwrap();
         for p in [&mut n.client, &mut n.server] {
             assert!(p.http.as_mut().unwrap().retire(&mut p.quic, id).unwrap());

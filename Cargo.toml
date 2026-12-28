@@ -139,7 +139,7 @@ required-features = ["tcp", "os-entropy"]
 name = "core_cost"
 harness = false
 test = false
-required-features = ["tls"]
+required-features = ["os-entropy"]
 
 [lints]
 workspace = true

@@ -53,7 +53,7 @@ fn http_conversion_streams_the_request_body_and_trailers_after_the_handler_retur
             method: Method::new(b"Echo-Body").unwrap(),
             target: Target::new(b"/p%2f?").unwrap(),
             length: None,
-            ..support::get()
+            ..support::get(b"/")
         };
         client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         client.write(&Lease::from(b"after handler".to_vec())).await.unwrap();
@@ -173,7 +173,7 @@ fn http_conversion_delivers_the_peer_reset_code_to_the_request_handler() {
             method: Method::POST,
             target: Target::new(b"/upload").unwrap(),
             length: None,
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut upload = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         upload.write(&Lease::from(b"prefix".to_vec())).await.unwrap();
@@ -190,7 +190,10 @@ fn http_conversion_delivers_the_peer_reset_code_to_the_request_handler() {
             .await;
         }
         drop(upload);
-        let mut other = client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut other = client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         assert_eq!(other.response().await.unwrap().status().code(), 200);
         tokio::time::timeout(PATIENCE, observed.notified()).await.unwrap();
         assert_matches!(other.next().await.unwrap(), Part::End(Outcome::Complete(None)));
@@ -237,7 +240,10 @@ fn http_conversion_exposes_a_reset_after_the_prefix_instead_of_clean_eof() {
             },
         );
         let client = support::h2_client(Transport::Plain, address).await;
-        let mut exchange = client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut exchange = client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         assert_eq!(exchange.response().await.unwrap().status().code(), 200);
         assert_matches!(exchange.next().await.unwrap(), Part::Data(bytes) if bytes.as_ref()==b"prefix");
         read.notify_one();
@@ -272,7 +278,7 @@ fn http_conversion_finishes_empty_http2_responses_and_preserves_the_head_length(
                 .send(
                     &rsnetwork::client::Request {
                         method,
-                        ..support::get()
+                        ..support::get(b"/")
                     },
                     Clock.deadline(PATIENCE),
                 )
@@ -334,7 +340,7 @@ fn http_conversion_delivers_trailers_on_a_body_with_zero_bytes() {
             let head = rsnetwork::client::Request {
                 method: Method::POST,
                 length: None,
-                ..support::get()
+                ..support::get(b"/")
             };
             let trailers = [Field::new(b"x-check", b"present").unwrap()];
             let end = if version == Version::HTTP_2 {
@@ -382,7 +388,10 @@ fn http_conversion_refuses_a_reset_before_empty_http2_headers_can_finish_the_str
             },
         );
         let client = support::h2_client(Transport::Plain, address).await;
-        let mut exchange = client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut exchange = client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         assert_eq!(exchange.response().await.unwrap_err().kind(), Kind::Uncertain);
         drop(exchange);
         client.close().await.unwrap();
@@ -412,7 +421,7 @@ fn http_conversion_sends_a_fixed_length_http1_body_and_serves_the_next_head_requ
                 .send(
                     &rsnetwork::client::Request {
                         method,
-                        ..support::get()
+                        ..support::get(b"/")
                     },
                     Clock.deadline(PATIENCE),
                 )
@@ -466,7 +475,10 @@ fn http_conversion_keeps_a_fixed_length_http1_response_partial_when_its_source_r
             },
         );
         let mut client = support::client(Transport::Plain, address).await;
-        client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         assert_eq!(client.response().await.unwrap().length(), Some(6));
         let mut received = Vec::new();
         while received.len() < 3 {

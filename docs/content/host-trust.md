@@ -30,26 +30,14 @@ from the `Blocking` of your binding. This example uses Tokio, and `rsnetwork_rsa
 the same call:
 
 ```rust
-use std::sync::Arc;
-
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Error;
-use rsnetwork::tls::{ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Resumption, Trust};
+use rsnetwork::tls::{ClientConfig, ClientOptions, Trust};
 use rsnetwork_tokio::Blocking;
 
 fn client_config(blocking: &Blocking, budget: &Budget) -> Result<ClientConfig, Error> {
     let host = blocking.host_trust()?;
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Host(&host),
-        identity: None,
-        protocols: &[b"h2", b"http/1.1"],
-        resumption: Resumption::Off,
-        budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
+    ClientConfig::new(ClientOptions::new(Trust::Host(&host), &[b"h2", b"http/1.1"], budget))
 }
 ```
 

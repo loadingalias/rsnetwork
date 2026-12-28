@@ -747,15 +747,6 @@ pub(crate) fn sendable(fields: &[Field<'_>]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The field line `name: value`, which the encoder can index.
-pub(crate) const fn line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<'a> {
-    FieldLine {
-        name,
-        value,
-        never_indexed: false,
-    }
-}
-
 /// The lines of `fields`, which [`sendable`] passed, each with its mark.
 pub(crate) fn lines<'a>(fields: &'a [Field<'a>]) -> impl Iterator<Item = FieldLine<'a>> + Clone {
     fields.iter().map(|field| FieldLine {

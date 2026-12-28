@@ -314,7 +314,7 @@ each_mode! {
             let body = read_request(&mut socket, regions * SIZE);
             drained.send(()).unwrap();
             resets.recv_timeout(PATIENCE).unwrap();
-            socket.set_linger(Some(Duration::ZERO)).unwrap();
+            support::reset_at_close(&socket);
             (regions, body)
         });
         mode::run(move || async move {

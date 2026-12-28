@@ -31,9 +31,8 @@ use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::drive::Error;
 use rsnetwork::quic::{self, Limits};
 use rsnetwork::time::Instant;
-use rsnetwork_rsasync::Clock;
-use rsnetwork_rsasync::Udp;
 use rsnetwork_rsasync::quic::{Endpoint, Socket};
+use rsnetwork_rsasync::{Clock, Udp};
 use support::datagrams::{bound, pools};
 use support::{leave, within};
 

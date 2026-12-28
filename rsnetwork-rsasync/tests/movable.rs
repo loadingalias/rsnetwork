@@ -111,7 +111,7 @@ fn a_connection_whose_task_moves_to_another_worker_keeps_its_io_and_completes_it
     });
     let taker = support::movable::run(move || async move {
         let mut client = support::movable::client(Transport::Plain, address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         // The call starts its receive on this worker, its home, and waits.
         let home = thread::current().id();
         let (head, taker) = {
@@ -171,15 +171,15 @@ fn an_http2_connection_whose_task_moves_to_another_worker_completes_each_of_its_
         // the release: a wake from the home worker would keep the task there (`leave`).
         let warm = Request {
             target: Target::new(b"/first").unwrap(),
-            ..get()
+            ..get(b"/")
         };
         let mut exchange = client.send(&warm, Clock.deadline(PATIENCE)).await.unwrap();
         within(exchange.response()).await.unwrap();
         let mut region = WriteLoan::new(Vec::with_capacity(8));
         within(exchange.collect(&mut region)).await.unwrap();
         drop(exchange);
-        let mut first = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
-        let mut second = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut first = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut second = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         // The call starts the receive of the connection on this worker, its home, and waits.
         let home = thread::current().id();
         let (head, taker) = {

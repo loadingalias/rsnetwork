@@ -230,7 +230,7 @@ pub(crate) async fn automatic<D: Dialer>(client: Client<D>, port: u16, took: [(V
     let get = async || {
         let request = client::Request {
             authority: opening(&[]).authority,
-            ..support::get()
+            ..support::get(b"/")
         };
         let marks = (Body::Retained, Replay::Never);
         let follow = Follow::new(Rules::default(), Scheme::HTTPS, &request, marks, &budget()).unwrap();

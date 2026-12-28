@@ -17,14 +17,11 @@ use rsnetwork::drive::Error;
 use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::{self, Response};
-use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions, Trust,
-};
+use rsnetwork::tls::{ClientConfig, ClientOptions, Resumption, ServerConfig, ServerOptions, Trust};
 use rsnetwork::value::{Authority, Method, Scheme, Status, Target};
 
 use super::Clock;
-use super::support::{At, CA, PATIENCE, SERVER, budget};
+use super::support::{At, CA, PATIENCE, SERVER, VALID, budget, certificate, identity};
 
 /// The target of each request that the server got, and whether it came as early data.
 pub(super) type Taken = Arc<Mutex<Vec<(&'static str, bool)>>>;
@@ -33,29 +30,14 @@ pub(super) type Taken = Arc<Mutex<Vec<(&'static str, bool)>>>;
 pub(super) fn configs() -> (ClientConfig, ServerConfig) {
     let resumption = Resumption::Process(NonZeroUsize::new(8).unwrap());
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
-        identity: None,
-        protocols: &[b"h3"],
         resumption,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ClientOptions::new(Trust::Roots(&[certificate(CA)]), &[b"h3"], &budget())
     });
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"h3"],
         resumption,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(identity(SERVER), &[b"h3"], &budget())
     });
     (client.unwrap(), server.unwrap())
 }

@@ -16,7 +16,6 @@ use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 
 use rsnetwork::body::{Body, Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
@@ -29,8 +28,7 @@ use rsnetwork::message::{RequestHead, Stream};
 use rsnetwork::server::{self, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
-    self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, Trust,
+    self, CertificateDer, ClientConfig, ClientOptions, Identity, PrivateKeyDer, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -196,17 +194,8 @@ impl Host {
     /// A client for `server.test` that trusts only `root`.
     fn connect(&self, root: &[u8]) -> Result<Client> {
         let budget = budget()?;
-        let config = ClientConfig::new(ClientOptions {
-            profile: Default::default(),
-            trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
-            identity: None,
-            protocols: &[b"http/1.1"],
-            resumption: Resumption::Off,
-            budget: &budget,
-            clock: Arc::new(DefaultTimeProvider),
-            entropy: Entropy::System,
-            diagnostics: Default::default(),
-        })?;
+        let roots = [CertificateDer::from(root.to_vec())];
+        let config = ClientConfig::new(ClientOptions::new(Trust::Roots(&roots), &[b"http/1.1"], &budget))?;
         let limits = client::Limits {
             body: BODY,
             ..client::Limits::DEFAULT
@@ -759,20 +748,15 @@ fn queued(call: core::result::Result<(), Error>) -> core::result::Result<Option<
 
 fn server_config() -> Result<ServerConfig> {
     let (chain, key) = SERVER;
-    Ok(ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(chain.to_vec())],
-            key: PrivateKeyDer::try_from(key.to_vec())?,
-        },
-        client_roots: None,
-        protocols: &[b"http/1.1"],
-        resumption: Resumption::Off,
-        budget: &budget()?,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+    let identity = Identity {
+        chain: vec![CertificateDer::from(chain.to_vec())],
+        key: PrivateKeyDer::try_from(key.to_vec())?,
+    };
+    Ok(ServerConfig::new(ServerOptions::new(
+        identity,
+        &[b"http/1.1"],
+        &budget()?,
+    ))?)
 }
 
 fn server_limits() -> server::Limits {

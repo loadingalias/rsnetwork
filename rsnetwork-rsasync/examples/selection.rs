@@ -19,7 +19,7 @@ use rsasync::runtime::Runtime;
 use rsnetwork::bind::auto::Config;
 use rsnetwork::buffer::Lease;
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::server::{self};
+use rsnetwork::server;
 use rsnetwork::time::Deadline;
 use rsnetwork::tls::{self, ServerConfig};
 use rsnetwork::value::{Field, Status};

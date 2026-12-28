@@ -10,23 +10,24 @@
 //! under test. Where the RFC gives a choice, the vector lists each outcome that it permits. Where
 //! it recommends one outcome, the vector permits only that one.
 
-use core::alloc::Layout;
 use core::fmt;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rsnetwork::body::Outcome as BodyOutcome;
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Error, Inbound, Kind, Outbound, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
+use rsnetwork::drive::{Error, Inbound, Kind, Outbound};
+use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::{ClockDomain, Instant};
 use rsnetwork::value::{Authority, Method, Status, Target};
 
-#[path = "../plumbing/mod.rs"]
-mod plumbing;
+#[expect(dead_code, reason = "the suite uses some of the fixtures")]
+#[path = "../fixtures/base.rs"]
+mod fixtures;
+use fixtures::{HEAD, TURN, own_regions, received, trailer_lines};
 
 /// One message as the application saw it: its head, its body bytes, and the end of its body.
 #[derive(Clone, PartialEq, Eq)]
@@ -823,28 +824,12 @@ pub(crate) fn client() -> Vec<Fetch> {
 
 // The application and the transport in memory, which each runner shares.
 
-pub(crate) const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
 pub(crate) const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
     drain_bytes: 1 << 10,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
+    ..fixtures::BODY
 };
 
-pub(crate) const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-pub(crate) const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
+pub(crate) const CLOCK: ClockDomain = fixtures::clock();
 
 /// The most rounds of one run. A run that needs more makes no progress.
 pub(crate) const ROUNDS: usize = 10_000;
@@ -863,16 +848,7 @@ pub(crate) fn queues() -> (Inbound, Outbound, Budget) {
 /// The end of a body as the application saw it.
 pub(crate) fn end(outcome: BodyOutcome) -> End {
     match outcome {
-        BodyOutcome::Complete(trailers) => End::Complete(
-            trailers
-                .map(|trailers| {
-                    trailers
-                        .fields()
-                        .flat_map(|field| [field.name(), b": ", field.value(), b"\r\n"].concat())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
+        BodyOutcome::Complete(trailers) => End::Complete(trailer_lines(trailers)),
         BodyOutcome::Truncated => End::Truncated,
         BodyOutcome::Malformed => End::Malformed,
         other => panic!("no vector gives {other:?}"),
@@ -932,7 +908,7 @@ pub(crate) fn run<E: Engine>(
             let size = schedule.region(read).min(available - read);
             let region = &input[read..read + size];
             // A full queue gives the region back, and the transport gives it again later.
-            if connection.receive(plumbing::received(region)).is_ok() {
+            if connection.receive(received(region)).is_ok() {
                 progress.set_read(read + size);
                 steps.push(Step::Region(region.to_vec()));
             }
@@ -999,7 +975,7 @@ pub(crate) fn send(owed: &mut bool, queue: impl FnOnce() -> Result<(), Error>) -
 /// request with 200 and no body.
 pub(crate) fn serve(input: &[u8], transport: impl Carry, schedule: Schedule) -> Run {
     let (inbound, outbound, budget) = queues();
-    let server = Server::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
+    let server = Server::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
     let connection = Connection::new(server, inbound, outbound, Some(transport.clock())).unwrap();
     let (seen, mut owed) = (Arc::new(Mutex::new(Seen::default())), false);
     let shown = Arc::clone(&seen);
@@ -1048,7 +1024,7 @@ pub(crate) fn request(client: &mut Client, outbound: &mut Outbound, method: Meth
 /// connection refuses the next request, and the client then sends no more.
 pub(crate) fn fetch(fetch: &Fetch, transport: impl Carry, schedule: Schedule) -> Run {
     let (inbound, mut outbound, budget) = queues();
-    let mut client = Client::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
+    let mut client = Client::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
     let mut requests = fetch.requests.clone().into_iter();
     let (method, length) = requests.next().expect("a client vector has a request");
     request(&mut client, &mut outbound, method).unwrap();
@@ -1221,15 +1197,4 @@ pub(crate) fn same(whole: &Run, run: &Run, schedule: &str) -> Result<(), String>
             String::from_utf8_lossy(&whole.sent),
         ))
     }
-}
-
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
 }

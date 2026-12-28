@@ -2670,19 +2670,10 @@ impl<S: Socket> RecvStream<S> {
         let (shared, key, id, end) = (&self.shared, self.key, self.id, &mut self.end);
         let step = poll_fn(|cx| {
             poll_read::<S, _>(shared, key, id, cx, |inflow| {
-                let read = inflow.consumer().read_into(region);
-                if let Read::Done(outcome) = read {
-                    *end = Some(outcome.clone());
-                }
-                BodyStep::of(&read)
+                BodyStep::keep(&inflow.consumer().read_into(region), end)
             })
-        })
-        .await?;
-        Ok(match step {
-            BodyStep::Bytes(count) => Read::Bytes(count),
-            BodyStep::Full => Read::Full,
-            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
-        })
+        });
+        Ok(step.await?.read(&self.end))
     }
 
     /// Collects the stream into `region`, whose free capacity bounds it. It waits until the

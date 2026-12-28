@@ -91,7 +91,7 @@ fn independent_proxies_carry_each_origin_with_no_credentials_or_http3_at_the_ori
             let authority = format!("server.test:{}", address.port());
             let request = Request {
                 authority: Authority::new(authority.as_bytes()).unwrap(),
-                ..support::get()
+                ..support::get(b"/")
             };
             let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(4).unwrap());
             let mut sent = client

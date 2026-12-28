@@ -5,7 +5,6 @@
 //! drains the accepted streams and refuses new ones, the cancel of one stream ends only that
 //! stream, and a message that breaks RFC 9113, section 8, resets only its stream.
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
@@ -13,204 +12,43 @@ use std::assert_matches;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Received, TurnLimits};
+use rsnetwork::h1::BodyLimits;
 use rsnetwork::h2::frame::ErrorCode;
 use rsnetwork::h2::{self, Connection, Event, Message, Role};
 use rsnetwork::host::{Io, Wait};
 use rsnetwork::hpack::FieldLine;
 use rsnetwork::message::{Stream, Version};
-use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Linger, Response};
+use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Response};
 use rsnetwork::time::{Deadline, Instant};
-use rsnetwork::value::{Authority, Field, Method, Status, Target};
+use rsnetwork::value::{Field, Method, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
 #[cfg(feature = "os-entropy")]
 use {
-    rsnetwork::tls::{
-        ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption, ServerConfig,
-        ServerOptions, Stream as TlsStream, StreamLimits, Trust,
-    },
-    rsnetwork::value::Scheme,
-    std::sync::Arc,
+    rsnetwork::tls::{Stream as TlsStream, StreamLimits},
+    rsnetwork::value::{Scheme, Target},
 };
 
 #[cfg(feature = "hook")]
 mod counting;
 #[cfg(feature = "hook")]
 mod events;
-#[cfg_attr(
-    feature = "os-entropy",
-    expect(dead_code, reason = "each test file uses some of the fixtures")
-)]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
 #[cfg(feature = "os-entropy")]
-use fixtures::{At, certificate};
-use fixtures::{at, budget, clock, own_regions};
-
-#[cfg(feature = "os-entropy")]
-const CA: &[u8] = include_bytes!("tls/ca.der");
-#[cfg(feature = "os-entropy")]
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-#[cfg(feature = "os-entropy")]
-const VALID: u64 = 1_798_761_600;
-
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
+use fixtures::tls::{TLS, client_config, server_config};
+use fixtures::{
+    BODY, CLIENT_LIMITS, ENDPOINT, H2, QUEUE, TURN, at, budget, clock, get, give, later, ok, own_regions, take,
 };
 
-/// A request body of at most 1 MiB.
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-/// Eight streams at a time, and a header list of at most 4 KiB.
-const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
-        ..h2::Settings::INITIAL
-    },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).unwrap();
-
+/// A server of HTTP/2 with prior knowledge.
 const SERVER_LIMITS: Limits = Limits {
-    head: HEAD,
-    h2: H2,
-    body: BODY,
-    turn: TURN,
-    queue: QUEUE,
-    head_timeout: Some(Duration::from_secs(5)),
-    linger: Linger {
-        time: Duration::from_secs(1),
-        bytes: 1000,
-    },
     cleartext: Cleartext::Http2,
-};
-
-const CLIENT_LIMITS: client::Limits = client::Limits {
-    head: HEAD,
-    h2: H2,
-    body: BODY,
-    turn: TURN,
-    queue: QUEUE,
-};
-
-#[cfg(feature = "os-entropy")]
-const TLS: TlsLimits = TlsLimits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
+    ..fixtures::SERVER_LIMITS
 };
 
 /// The size of a DATA frame of the send scheduler: 16,384 bytes.
 const FRAME: usize = 1 << 14;
-
-fn later() -> Deadline {
-    Deadline::at(at(60_000))
-}
-
-#[cfg(feature = "os-entropy")]
-fn server_config(protocols: &[&[u8]]) -> ServerConfig {
-    ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(SERVER.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
-#[cfg(feature = "os-entropy")]
-fn client_config(protocols: &[&[u8]]) -> ClientConfig {
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
-fn get(target: &'static [u8]) -> Request<'static> {
-    Request {
-        method: Method::GET,
-        target: Target::new(target).unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    }
-}
-
-fn ok(length: Option<u64>) -> Response<'static> {
-    Response {
-        status: Status::OK,
-        fields: &[],
-        length,
-    }
-}
-
-/// Gives `bytes` to `connection` as one read-only received region.
-fn give(connection: &mut impl Io, bytes: Vec<u8>) {
-    if bytes.is_empty() {
-        return;
-    }
-    let received = Received {
-        region: Lease::from(bytes),
-        endpoint: ENDPOINT,
-        capacity: 1 << 20,
-    };
-    assert!(connection.receive(received).is_ok(), "the connection takes the bytes");
-}
-
-/// The transport accepts each output of `connection`: gives its bytes.
-fn take(connection: &mut impl Io) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some(output) = connection.output(&mut own_regions()) {
-        bytes.extend_from_slice(output.region.bytes());
-        connection.ack(output.id, output.region.initialized()).unwrap();
-    }
-    bytes
-}
 
 /// An HTTP/2 client and server of the core, and the transport between them.
 struct Pair {
@@ -335,7 +173,7 @@ fn tower_serves_a_caller_driven_http2_upload_without_a_runtime() {
         .write(upload, &Lease::from(b"bytes".as_slice()), now)
         .unwrap();
     pair.client.finish(upload, now).unwrap();
-    let adapter = Adapter::new(HEAD, &budget());
+    let adapter = Adapter::new(fixtures::HEAD, &budget());
     let app = axum::Router::new().route("/echo", axum::routing::post(|data: Bytes| async move { data }));
     let mut exchange = pin!(
         (0..16)
@@ -364,7 +202,7 @@ fn http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls()
     use core::task::{Context, Poll, Waker};
     use rsnetwork::http::{Adapter, Request, Response};
 
-    let adapter = Adapter::new(HEAD, &budget());
+    let adapter = Adapter::new(fixtures::HEAD, &budget());
     for (mut pair, scheme) in [
         (Pair::plain(), "http"),
         #[cfg(feature = "os-entropy")]
@@ -1281,11 +1119,7 @@ impl Raw {
 
     /// Opens a stream with `lines`, and gives it.
     fn open(&mut self, lines: &[(&[u8], &[u8])], end_stream: bool) -> u32 {
-        let lines = lines.iter().map(|&(name, value)| FieldLine {
-            name,
-            value,
-            never_indexed: false,
-        });
+        let lines = lines.iter().map(|&(name, value)| FieldLine::new(name, value));
         let region = Backing::from(Vec::with_capacity(16 * 1024));
         self.connection
             .open(&mut self.outbound, lines, end_stream, region)
@@ -1675,6 +1509,7 @@ fn a_request_that_opens_no_socket_gets_its_refusal_and_the_connection_carries_a_
 #[cfg(feature = "websocket")]
 #[test]
 fn a_client_asks_for_a_socket_only_after_the_settings_of_the_server_allow_it() {
+    use rsnetwork::value::{Authority, Target};
     use rsnetwork::websocket::{self, ChaCha20Rng, Opening};
 
     let now = at(0);
@@ -1714,7 +1549,7 @@ fn an_extended_connect_request_keeps_its_uri_and_its_protocol_in_the_http_types(
     raw.open(&connect(b"websocket"), false);
     give(&mut server, raw.output());
     let (_, head) = server.request(at(0)).unwrap().unwrap();
-    let request = Adapter::new(HEAD, &budget()).request(&head, ()).unwrap();
+    let request = Adapter::new(fixtures::HEAD, &budget()).request(&head, ()).unwrap();
     assert_eq!(request.method(), "CONNECT");
     assert_eq!(request.uri(), "https://server.test/chat?x=1");
     assert_eq!(request.extensions().get::<Protocol>().unwrap().as_bytes(), b"websocket");
@@ -1732,11 +1567,7 @@ fn the_client_learns_which_requests_the_server_did_not_process_and_refuses_a_mal
     }
     let id = |stream: Stream| u32::try_from(stream.id()).unwrap();
     let respond = |raw: &mut Raw, stream: u32, lines: &[(&[u8], &[u8])], end_stream: bool| {
-        let lines = lines.iter().map(|&(name, value)| FieldLine {
-            name,
-            value,
-            never_indexed: false,
-        });
+        let lines = lines.iter().map(|&(name, value)| FieldLine::new(name, value));
         let region = Backing::from(Vec::with_capacity(1024));
         raw.connection
             .headers(&mut raw.outbound, stream, lines, end_stream, region)
@@ -1813,11 +1644,7 @@ fn the_http2_client_refuses_a_response_body_past_its_body_limit() {
     }
     let id = |stream: Stream| u32::try_from(stream.id()).unwrap();
     let respond = |raw: &mut Raw, stream: Stream, lines: &[(&[u8], &[u8])], body: &'static [u8]| {
-        let lines = lines.iter().map(|&(name, value)| FieldLine {
-            name,
-            value,
-            never_indexed: false,
-        });
+        let lines = lines.iter().map(|&(name, value)| FieldLine::new(name, value));
         let region = Backing::from(Vec::with_capacity(1024));
         raw.connection
             .headers(&mut raw.outbound, id(stream), lines, false, region)
@@ -1892,7 +1719,7 @@ fn a_client_over_a_transport_that_the_caller_secured_sends_the_https_scheme() {
         give(&mut tunnel, records);
         tunnel.drive(now).unwrap();
         while let Some(Part::Data(data)) = tunnel.next(now).unwrap() {
-            give(client, data.bytes().to_vec());
+            give(client, data.bytes());
         }
         (
             request,
@@ -1965,11 +1792,7 @@ fn each_early_hint_of_a_stream_comes_in_order_before_its_final_head() {
         (b"103", b"</b.js>", false),
         (b"200", b"</c>", true),
     ] {
-        let lines = [(&b":status"[..], status), (b"link", link)].map(|(name, value)| FieldLine {
-            name,
-            value,
-            never_indexed: false,
-        });
+        let lines = [(&b":status"[..], status), (b"link", link)].map(|(name, value)| FieldLine::new(name, value));
         let region = Backing::from(Vec::with_capacity(1024));
         raw.connection
             .headers(&mut raw.outbound, id, lines.into_iter(), end, region)

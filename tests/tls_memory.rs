@@ -7,7 +7,6 @@
 //! ticket, and an offer of Encrypted Client Hello.
 #![cfg(feature = "os-entropy")]
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::borrow::Cow;
@@ -16,13 +15,13 @@ use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits as HeadLimits, Server, ServerEvent};
+use rsnetwork::drive::{Blocked, Kind};
+use rsnetwork::h1::{Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Entropy, Handshake, HostTrust, Identity, Limits, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, Tls, Trust,
+    CertificateDer, ClientConfig, ClientOptions, Handshake, HostTrust, Identity, Limits, Resumption, ServerConfig,
+    ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rustls::crypto::{self, CryptoProvider, TicketProducer};
@@ -43,55 +42,15 @@ mod fixtures;
 #[path = "fixtures/host_trust.rs"]
 mod host;
 use ech::ech_list;
-use fixtures::{At, certificate, clock, own_regions};
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-const CLIENT: (&[u8], &[u8]) = (include_bytes!("tls/client.der"), include_bytes!("tls/client.key.der"));
-// An ML-DSA-65 root and intermediate, and leaves of ML-DSA-65 and ML-DSA-87.
-const MLDSA_CA: &[u8] = include_bytes!("tls/mldsa-ca.der");
-const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("tls/mldsa-intermediate.der");
-const MLDSA65: (&[u8], &[u8]) = (include_bytes!("tls/mldsa65.der"), include_bytes!("tls/mldsa65.key.der"));
-const MLDSA87: (&[u8], &[u8]) = (include_bytes!("tls/mldsa87.der"), include_bytes!("tls/mldsa87.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
+use fixtures::tls::{At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA65, MLDSA87, SERVER, TLS, VALID, certificate};
+use fixtures::{ENDPOINT, HEAD, TURN, clock, own_regions, queues};
 
 const BODY: &[u8] = b"hello over tls";
-
-const HEAD: HeadLimits = HeadLimits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-const BODY_LIMITS: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 1024,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
 
 /// An input region that holds the largest Certificate message of the profiles.
 const LIMITS: Limits = Limits {
     input_bytes: 64 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    ecn: Ecn::NotEct,
-    segment: None,
+    ..TLS
 };
 
 /// `count` certificate entries of one byte each. A peer checks only the path from the end-entity
@@ -100,25 +59,14 @@ fn tiny(count: usize) -> Vec<CertificateDer<'static>> {
     (0..count).map(|_| CertificateDer::from(vec![0])).collect()
 }
 
-fn identity((leaf, key): (&[u8], &[u8]), extra: Vec<CertificateDer<'static>>) -> Identity {
-    let mut chain = vec![certificate(leaf)];
-    chain.extend(extra);
-    Identity {
-        chain,
-        key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-    }
+fn identity(leaf: (&[u8], &[u8]), extra: Vec<CertificateDer<'static>>) -> Identity {
+    let mut identity = fixtures::tls::identity(leaf);
+    identity.chain.extend(extra);
+    identity
 }
 
 fn now() -> Option<Instant> {
     Some(Instant::new(clock(), 0))
-}
-
-fn queues(budget: &Budget) -> (Inbound, Outbound) {
-    let limit = NonZeroUsize::new(16).unwrap();
-    (
-        Inbound::new(limit, budget).unwrap(),
-        Outbound::new(limit, budget).unwrap(),
-    )
 }
 
 /// A budget that no check counts, for the cases that test a refusal or a store.
@@ -169,28 +117,26 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     let (client_budget, server_budget) = (budget(CLIENT_END, 1 << 24), budget(SERVER_END, 1 << 24));
     let roots = [certificate(profile.server.1)];
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: profile.host.as_ref().map_or(Trust::Roots(&roots), Trust::Host),
         identity: profile.client_chain.clone().map(|chain| identity(CLIENT, chain)),
-        protocols: &[b"h2", b"http/1.1"],
         resumption: profile.resumption,
-        budget: &client_budget,
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(
+            profile.host.as_ref().map_or(Trust::Roots(&roots), Trust::Host),
+            &[b"h2", b"http/1.1"],
+            &client_budget,
+        )
     })
     .unwrap();
     let client_roots = profile.client_chain.as_ref().map(|_| [certificate(CA)]);
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: identity(profile.server.0, profile.server_chain.clone()),
         client_roots: client_roots.as_ref().map(|roots| &roots[..]),
-        protocols: &[b"http/1.1"],
         resumption: profile.resumption,
-        budget: &server_budget,
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(
+            identity(profile.server.0, profile.server_chain.clone()),
+            &[b"http/1.1"],
+            &server_budget,
+        )
     })
     .unwrap();
     (client, server, client_budget, server_budget)
@@ -212,7 +158,7 @@ struct Pair {
 fn client(config: &ClientConfig, budget: &Budget, limits: Limits) -> Connection<Tls<Client>> {
     owned(CLIENT_END, || {
         let (inbound, outbound) = queues(budget);
-        let engine = Client::new(HEAD, BODY_LIMITS, TURN, &outbound, budget).unwrap();
+        let engine = Client::new(HEAD, fixtures::BODY, TURN, &outbound, budget).unwrap();
         let tls = Tls::client(config, "server.test", engine, (inbound, outbound), limits, budget).unwrap();
         let (inbound, outbound) = queues(budget);
         Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
@@ -229,7 +175,7 @@ impl Pair {
     ) -> Self {
         let server = owned(SERVER_END, || {
             let (inbound, outbound) = queues(server_budget);
-            let engine = Server::new(HEAD, BODY_LIMITS, TURN, &outbound, server_budget).unwrap();
+            let engine = Server::new(HEAD, fixtures::BODY, TURN, &outbound, server_budget).unwrap();
             let tls = Tls::server(server, engine, (inbound, outbound), limits, server_budget).unwrap();
             let (inbound, outbound) = queues(server_budget);
             Connection::new(tls, inbound, outbound, Some(clock())).unwrap()
@@ -603,13 +549,13 @@ fn a_client_or_server_that_the_budget_refuses_allocates_nothing() {
     let roomy = unchecked();
     let refusing = Budget::new(NonZeroU64::MIN);
     let (inbound, outbound) = queues(&roomy);
-    let engine = Client::new(HEAD, BODY_LIMITS, TURN, &outbound, &roomy).unwrap();
+    let engine = Client::new(HEAD, fixtures::BODY, TURN, &outbound, &roomy).unwrap();
     let (refused, count) =
         allocations(|| Tls::client(&client, "server.test", engine, (inbound, outbound), LIMITS, &refusing).map(drop));
     assert_eq!((refused.map_err(|error| error.kind()), count), (Err(Kind::Overload), 0));
 
     let (inbound, outbound) = queues(&roomy);
-    let engine = Server::new(HEAD, BODY_LIMITS, TURN, &outbound, &roomy).unwrap();
+    let engine = Server::new(HEAD, fixtures::BODY, TURN, &outbound, &roomy).unwrap();
     let (refused, count) =
         allocations(|| Tls::server(&server, engine, (inbound, outbound), LIMITS, &refusing).map(drop));
     assert_eq!((refused.map_err(|error| error.kind()), count), (Err(Kind::Overload), 0));

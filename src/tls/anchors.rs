@@ -99,25 +99,13 @@ impl Anchors {
     /// [`DIRECTORY_ENTRIES_MAX`], or the native stores exceed 4,096 certificates or rules.
     ///
     /// ```no_run
-    /// use std::sync::Arc;
-    ///
     /// use rsnetwork::capacity::Budget;
     /// use rsnetwork::drive::Error;
-    /// use rsnetwork::tls::{Anchors, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Resumption, Trust};
+    /// use rsnetwork::tls::{Anchors, ClientConfig, ClientOptions, Trust};
     ///
     /// fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
     ///     let anchors = Anchors::system()?;
-    ///     ClientConfig::new(ClientOptions {
-    ///         profile: Default::default(),
-    ///         trust: Trust::System(&anchors),
-    ///         identity: None,
-    ///         protocols: &[b"h2", b"http/1.1"],
-    ///         resumption: Resumption::Off,
-    ///         budget,
-    ///         clock: Arc::new(DefaultTimeProvider),
-    ///         entropy: Entropy::System,
-    ///         diagnostics: Default::default(),
-    ///     })
+    ///     ClientConfig::new(ClientOptions::new(Trust::System(&anchors), &[b"h2", b"http/1.1"], budget))
     /// }
     /// ```
     pub fn system() -> Result<Self, Error> {

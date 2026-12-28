@@ -10,50 +10,26 @@ mod quic_path;
 /// The datagrams of the QUIC pair move in memory.
 type Net = quic_path::Memory;
 
-use quic_path::{At, CA, SERVER, VALID, budget, now};
-
 use core::num::NonZeroUsize;
-use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::client::{self, Http1};
-use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
+use rsnetwork::drive::Kind;
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
 use rsnetwork::host::Io as _;
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Closure, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX,
-    Entropy, ExportError, Handshake, Identity, Limits, PrivateKeyDer, RESERVED_LABEL_PREFIX, Resumption, ServerConfig,
-    ServerOptions, Stream, StreamLimits, Trust,
+    ClientConfig, ClientOptions, Closure, EXPORT_CONTEXT_MAX, EXPORT_LABEL_MAX, EXPORT_OUTPUT_MAX, ExportError,
+    Handshake, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions, Stream, Trust,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::{clock, own_regions};
-
-const LIMITS: StreamLimits = StreamLimits {
-    tls: Limits {
-        input_bytes: 32 * 1024,
-        key_records_max: u64::MAX,
-        turn: TurnLimits {
-            bytes: 1 << 20,
-            frames: 1 << 10,
-            visits: 1 << 12,
-        },
-    },
-    queue: NonZeroUsize::new(16).unwrap(),
-    handshake_timeout: Some(Duration::from_secs(5)),
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 50_000),
-    local: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 5432),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
+use fixtures::tls::{At, CA, SERVER, STREAM, VALID, certificate, identity};
+use fixtures::{at, budget, carry, clock, own_regions};
 
 /// The label of the proofs of possession of this integration.
 const LABEL: &[u8] = b"EXPERIMENTAL-example-possession";
@@ -63,33 +39,16 @@ type Proof = [u8; 32];
 
 /// The configurations of a client and of a server, with `resumption`.
 fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
-    let roots = [CertificateDer::from(CA.to_vec())];
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&roots),
-        identity: None,
-        protocols: &[b"example"],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(Trust::Roots(&[certificate(CA)]), &[b"example"], &budget())
     })
     .unwrap();
-    let (chain, key) = SERVER;
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(chain.to_vec())],
-            key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"example"],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"example"], &budget())
     })
     .unwrap();
     (client, server)
@@ -98,36 +57,20 @@ fn configs(resumption: Resumption) -> (ClientConfig, ServerConfig) {
 /// A connection from `client` to `server`, after its handshake.
 fn connect((client, server): &(ClientConfig, ServerConfig)) -> (Stream, Stream) {
     let mut pair = (
-        Stream::connect(client, "server.test", LIMITS, clock(), &budget()).unwrap(),
-        Stream::accept(server, LIMITS, clock(), &budget()).unwrap(),
+        Stream::connect(client, "server.test", STREAM, clock(), &budget()).unwrap(),
+        Stream::accept(server, STREAM, clock(), &budget()).unwrap(),
     );
     run(&mut pair);
     assert!(pair.0.negotiated().is_some(), "the handshake completed");
     pair
 }
 
-/// The transport accepts each output of `from`, and gives it to `to`. Gives whether a byte moved.
-fn carry(from: &mut Stream, to: &mut Stream) -> bool {
-    let mut moved = false;
-    while let Some(output) = from.output(&mut own_regions()) {
-        let received = Received {
-            region: Lease::from(output.region.bytes().to_vec()),
-            endpoint: ENDPOINT,
-            capacity: 1 << 20,
-        };
-        assert!(to.receive(received).is_ok(), "the stream takes the bytes");
-        from.ack(output.id, output.region.initialized()).unwrap();
-        moved = true;
-    }
-    moved
-}
-
 /// Drives both ends and moves their bytes until no byte moves.
 fn run((client, server): &mut (Stream, Stream)) {
     for _ in 0..16 {
-        client.drive(now()).unwrap();
-        server.drive(now()).unwrap();
-        if !carry(client, server) & !carry(server, client) {
+        client.drive(at(0)).unwrap();
+        server.drive(at(0)).unwrap();
+        if carry(client, server) + carry(server, client) == 0 {
             return;
         }
     }
@@ -149,10 +92,10 @@ fn prove(stream: &Stream, context: &[u8]) -> Proof {
 
 /// The client sends `proof` over the connection, and the server reads it.
 fn send(pair: &mut (Stream, Stream), proof: Proof) -> Vec<u8> {
-    pair.0.write(&Lease::from(proof.to_vec()), now()).unwrap();
+    pair.0.write(&Lease::from(proof.to_vec()), at(0)).unwrap();
     run(pair);
     let mut received = Vec::new();
-    while let Some(Part::Data(data)) = pair.1.next(now()).unwrap() {
+    while let Some(Part::Data(data)) = pair.1.next(at(0)).unwrap() {
         received.extend_from_slice(data.bytes());
     }
     received
@@ -245,12 +188,12 @@ fn a_derivation_goes_on_after_the_clean_end_of_the_peer_and_refuses_after_a_cut(
 
     let mut pair = connect(&configs);
     let proof = prove(&pair.0, &initial);
-    pair.0.write(&Lease::from(proof.to_vec()), now()).unwrap();
-    pair.0.close(now()).unwrap();
+    pair.0.write(&Lease::from(proof.to_vec()), at(0)).unwrap();
+    pair.0.close(at(0)).unwrap();
     run(&mut pair);
     let mut received = Vec::new();
     let end = loop {
-        match pair.1.next(now()).unwrap() {
+        match pair.1.next(at(0)).unwrap() {
             Some(Part::Data(data)) => received.extend_from_slice(data.bytes()),
             other => break other,
         }
@@ -262,13 +205,13 @@ fn a_derivation_goes_on_after_the_clean_end_of_the_peer_and_refuses_after_a_cut(
         prove(&pair.1, &initial),
         "the server verifies after the clean end"
     );
-    pair.1.close(now()).unwrap();
+    pair.1.close(at(0)).unwrap();
     assert_eq!(pair.1.export(LABEL, b"", &mut output), Err(ExportError::Closed));
 
     // The transport ends with no `close_notify`.
     let mut cut = connect(&configs);
     cut.1.end_input();
-    cut.1.drive(now()).unwrap();
+    cut.1.drive(at(0)).unwrap();
     assert_eq!(cut.1.closure(), Some(Closure::Unnotified));
     assert_eq!(cut.1.export(LABEL, b"", &mut output), Err(ExportError::Closed));
 }
@@ -284,10 +227,10 @@ fn a_client_ends_its_bytes_and_reads_the_reply_of_a_server_that_derives_after_th
     let mut output = [0; 32];
     let mut pair = connect(&configs(Resumption::Off));
     let reference = prove(&pair.0, &initial);
-    pair.0.write(&Lease::from(reference.to_vec()), now()).unwrap();
-    pair.0.finish(now()).unwrap();
+    pair.0.write(&Lease::from(reference.to_vec()), at(0)).unwrap();
+    pair.0.finish(at(0)).unwrap();
     assert_eq!(
-        pair.0.write(&Lease::from(vec![0]), now()).unwrap_err().kind(),
+        pair.0.write(&Lease::from(vec![0]), at(0)).unwrap_err().kind(),
         Kind::Misuse
     );
     assert_eq!(pair.0.export(LABEL, &initial, &mut output), Err(ExportError::Closed));
@@ -297,7 +240,7 @@ fn a_client_ends_its_bytes_and_reads_the_reply_of_a_server_that_derives_after_th
     fn read(from: &mut Stream) -> (Vec<u8>, Option<Part>) {
         let mut bytes = Vec::new();
         loop {
-            match from.next(now()).unwrap() {
+            match from.next(at(0)).unwrap() {
                 Some(Part::Data(data)) => bytes.extend_from_slice(data.bytes()),
                 end => return (bytes, end),
             }
@@ -310,15 +253,15 @@ fn a_client_ends_its_bytes_and_reads_the_reply_of_a_server_that_derives_after_th
         prove(&pair.1, &initial),
         "the server derives after the end of the client"
     );
-    pair.1.write(&Lease::from(b"accepted".to_vec()), now()).unwrap();
-    pair.1.close(now()).unwrap();
+    pair.1.write(&Lease::from(b"accepted".to_vec()), at(0)).unwrap();
+    pair.1.close(at(0)).unwrap();
     run(&mut pair);
 
     let (reply, end) = read(&mut pair.0);
     assert_eq!(reply, b"accepted");
     assert_matches!(end, Some(Part::End(Outcome::Complete(None))));
     // The close of the client sends no second `close_notify`, and both ends release with no error.
-    pair.0.close(now()).unwrap();
+    pair.0.close(at(0)).unwrap();
     assert!(pair.0.output(&mut own_regions()).is_none(), "one close_notify");
     run(&mut pair);
     assert_eq!((pair.0.release(), pair.1.release()), (Some(Ok(())), Some(Ok(()))));
@@ -328,12 +271,12 @@ fn a_client_ends_its_bytes_and_reads_the_reply_of_a_server_that_derives_after_th
 fn a_derivation_refuses_before_the_handshake_after_the_end_and_with_no_tls() {
     let (client, server) = configs(Resumption::Off);
     let mut output = [0; 32];
-    let early = Stream::connect(&client, "server.test", LIMITS, clock(), &budget()).unwrap();
+    let early = Stream::connect(&client, "server.test", STREAM, clock(), &budget()).unwrap();
     assert_eq!(early.export(LABEL, b"", &mut output), Err(ExportError::Handshake));
 
     // A close of this end, and a reset of the transport.
     let mut pair = connect(&(client, server));
-    pair.0.close(now()).unwrap();
+    pair.0.close(at(0)).unwrap();
     assert_eq!(pair.0.export(LABEL, b"", &mut output), Err(ExportError::Closed));
     pair.1.reset();
     assert_eq!(pair.1.export(LABEL, b"", &mut output), Err(ExportError::Closed));
@@ -359,8 +302,8 @@ fn a_derivation_refuses_before_the_handshake_after_the_end_and_with_no_tls() {
             trailer_bytes: 256,
             trailer_fields: 4,
         },
-        turn: LIMITS.tls.turn,
-        queue: LIMITS.queue,
+        turn: STREAM.tls.turn,
+        queue: STREAM.queue,
     };
     let plain = Http1::plain(limits, clock(), &budget()).unwrap();
     assert_matches!(plain.export(LABEL, b"", &mut output), Err(ExportError::Unavailable));

@@ -252,7 +252,7 @@ each_mode! {
                     derived
                 });
                 let mut client = mode::client(transport, address).await;
-                client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+                client.send(&support::get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
                 client.response().await.unwrap();
                 let derived = material(|output| client.export(LABEL, CONTEXT, output));
                 client.close().await.unwrap();
@@ -272,7 +272,7 @@ each_mode! {
                 });
                 let client = mode::h2_client(transport, address).await;
                 let mut exchange = client
-                    .send(&support::get(), Clock.deadline(PATIENCE))
+                    .send(&support::get(b"/"), Clock.deadline(PATIENCE))
                     .await
                     .unwrap();
                 exchange.response().await.unwrap();
@@ -348,7 +348,7 @@ each_mode! {
             let mut client = mode::client(Transport::Tls, address).await;
             let request = Request {
                 length: Some(BODY as u64),
-                ..support::get()
+                ..support::get(b"/")
             };
             client.send(&request, Clock.deadline(PATIENCE)).await.unwrap();
             for _ in 0..BODY / RECORD {

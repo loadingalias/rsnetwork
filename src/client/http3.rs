@@ -10,8 +10,9 @@ use super::{Hints, Informational, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadl
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, misuse, queued, storage};
 use crate::h1;
-use crate::h2::message::{self, CHUNK_WAITS, line};
-use crate::h3::{self, Code, Event, Step, TURNS_MAX};
+use crate::h2::message::{self, CHUNK_WAITS};
+use crate::h3::{self, Code, Event, Step, TURNS_MAX, each_end};
+use crate::hpack::FieldLine;
 use crate::link::earliest;
 use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
@@ -84,21 +85,8 @@ impl Exchange {
 
     /// Ends the exchange with [`Kind::Deadline`] when `now` reached its deadline.
     fn lapse(&mut self, now: Instant) -> Result<(), Error> {
-        let Some(deadline) = self.timer() else {
-            return Ok(());
-        };
-        let reached = deadline
-            .is_reached(now)
-            .map_err(|_| misuse("the time is not on the clock of the client"))?;
-        if reached {
-            let reason = if self.head.is_none() {
-                "the deadline came before the response head"
-            } else if self.inflow.ended() {
-                "the deadline came before the end of the request"
-            } else {
-                self.deadline.body_expiry()
-            };
-            let error = Error::new(Kind::Deadline, reason);
+        let progress = (self.head.is_some(), self.inflow.ended());
+        if let Some(error) = self.deadline.lapsed(self.timer(), now, progress)? {
             self.refuse(error, Outcome::Cancelled);
             self.error = Some(error);
         }
@@ -205,13 +193,6 @@ impl Http3 {
             _ => {}
         }
         Ok(())
-    }
-
-    /// Drives the exchanges at `now` with no event: after each turn of QUIC, which can grant
-    /// credit, and at [`deadline`](Self::deadline). Refuses as [`event`](Self::event) does.
-    pub fn drive(&mut self, q: &mut quic::Connection, now: Instant) -> Result<(), Error> {
-        self.check(now)?;
-        self.pump(q, now)
     }
 
     /// The time to drive the client with no event: the earliest deadline of the exchanges in
@@ -328,13 +309,13 @@ impl Http3 {
         let mut digits = [0; 20];
         let length_line = length
             .filter(|&length| length > 0)
-            .map(|length| line(b"content-length", h1::digits(length, 10, &mut digits)));
+            .map(|length| FieldLine::new(b"content-length", h1::digits(length, 10, &mut digits)));
         let lines = || {
             [
-                line(b":method", method.as_bytes()),
-                line(b":scheme", Scheme::HTTPS.as_bytes()),
-                line(b":authority", authority.as_bytes()),
-                line(b":path", target.as_bytes()),
+                FieldLine::new(b":method", method.as_bytes()),
+                FieldLine::new(b":scheme", Scheme::HTTPS.as_bytes()),
+                FieldLine::new(b":authority", authority.as_bytes()),
+                FieldLine::new(b":path", target.as_bytes()),
             ]
             .into_iter()
             .chain(message::lines(front))
@@ -480,47 +461,9 @@ impl Http3 {
         }
     }
 
-    /// Copies the next bytes of the response body of `stream` into the free capacity of `region`,
-    /// as [`Http2::read_into`](super::Http2::read_into) does.
-    pub fn read_into<B: BufferMut>(
-        &mut self,
-        q: &mut quic::Connection,
-        stream: Stream,
-        now: Instant,
-        region: &mut WriteLoan<B>,
-    ) -> Result<Read<'_>, Error> {
-        let index = self.fill(q, stream, now)?;
-        Ok(self.exchanges[index].inflow.consumer().read_into(region))
-    }
-
-    /// Gives the next part of the response body of `stream` as a view of its received region, as
-    /// [`Http2::next`](super::Http2::next) does.
-    pub fn next(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
-        let index = self.fill(q, stream, now)?;
-        Ok(self.exchanges[index].inflow.consumer().next())
-    }
-
-    /// Collects the response body of `stream` into `region`, as
-    /// [`Http2::collect`](super::Http2::collect) does.
-    pub fn collect<B: BufferMut>(
-        &mut self,
-        q: &mut quic::Connection,
-        stream: Stream,
-        now: Instant,
-        region: &mut WriteLoan<B>,
-    ) -> Result<Collect, Error> {
-        loop {
-            let index = self.fill(q, stream, now)?;
-            let inflow = &mut self.exchanges[index].inflow;
-            if inflow.waits() {
-                return Ok(Collect::More);
-            }
-            match inflow.consumer().collect(region) {
-                Collect::More => {}
-                collect => return Ok(collect),
-            }
-        }
-    }
+    each_end!(
+        "Refuses with [`Kind::Misuse`] when no response head arrived, and with [`Kind::Deadline`] at the deadline."
+    );
 
     /// The bytes of the response body of `stream` that the client gave so far, through each read.
     pub fn delivered(&mut self, stream: Stream) -> u64 {
@@ -620,10 +563,6 @@ impl Http3 {
             Some(Ok(())) => Err(misuse("the connection ended")),
             None => Ok(()),
         }
-    }
-
-    fn find(&self, stream: Stream) -> Option<usize> {
-        self.exchanges.iter().position(|exchange| exchange.id.get() == stream.0)
     }
 
     /// The exchange of `stream` that the application did not leave. At its deadline, it ends with

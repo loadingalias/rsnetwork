@@ -634,17 +634,9 @@ impl<B: Spawn> Exchange<B> {
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
         let (stream, end) = (self.stream, &mut self.end);
         let step = self.handle.until(Waits::Stream(stream), |client, now| {
-            let read = client.carried().read_into(stream, now, region)?;
-            if let Read::Done(outcome) = read {
-                *end = Some(outcome.clone());
-            }
-            Ok(BodyStep::of(&read))
+            Ok(BodyStep::keep(&client.carried().read_into(stream, now, region)?, end))
         });
-        Ok(match step.await?.ok_or(ENDED)? {
-            BodyStep::Bytes(count) => Read::Bytes(count),
-            BodyStep::Full => Read::Full,
-            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
-        })
+        Ok(step.await?.ok_or(ENDED)?.read(&self.end))
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until

@@ -301,15 +301,10 @@ impl Call {
         let value = h1::digits(left.div_ceil(scale), 10, &mut digits);
         timeout[..value.len()].copy_from_slice(value);
         timeout[value.len()] = unit;
-        let field = |name, value| Field {
-            name,
-            value,
-            never_indexed: false,
-        };
         let front = [
-            field(&b"te"[..], &b"trailers"[..]),
-            field(b"grpc-timeout", &timeout[..=value.len()]),
-            field(b"content-type", b"application/grpc"),
+            Field::trusted(b"te", b"trailers"),
+            Field::trusted(b"grpc-timeout", &timeout[..=value.len()]),
+            Field::trusted(b"content-type", b"application/grpc"),
         ];
         let http = HttpRequest {
             method: Method::POST,

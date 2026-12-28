@@ -290,14 +290,6 @@ fn expected(lines: &[(&str, &str)]) -> Decoded {
         .collect()
 }
 
-fn line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<'a> {
-    FieldLine {
-        name,
-        value,
-        never_indexed: false,
-    }
-}
-
 /// Encodes `lines` as one block into a new region of 64 KiB.
 fn encode<'a>(encoder: &mut Encoder, lines: impl Iterator<Item = FieldLine<'a>> + Clone) -> Vec<u8> {
     let mut out = WriteLoan::new(Backing::from(Vec::with_capacity(1 << 16)));
@@ -369,7 +361,7 @@ fn the_encoder_gives_the_huffman_examples_of_appendix_c() {
                 &mut encoder,
                 step.lines
                     .iter()
-                    .map(|(name, value)| line(name.as_bytes(), value.as_bytes())),
+                    .map(|(name, value)| FieldLine::new(name.as_bytes(), value.as_bytes())),
             );
             let wire = if position == 0 {
                 format!("{update}{}", step.wire)
@@ -485,7 +477,10 @@ fn the_corpus_lines_survive_the_encoder() {
             let mut encoder = Encoder::new(table, &budget).expect("the budget pays for the encoder");
             let mut decoder = decoder(4096, &budget);
             for (seqno, (_, expected)) in cases(story).into_iter().enumerate() {
-                let block = encode(&mut encoder, expected.iter().map(|(name, value)| line(name, value)));
+                let block = encode(
+                    &mut encoder,
+                    expected.iter().map(|(name, value)| FieldLine::new(name, value)),
+                );
                 let decoded = decoder.decode(&block).expect("the block decodes");
                 assert_eq!(
                     lines(decoded),
@@ -516,12 +511,18 @@ fn an_encoder_that_rests_after_each_block_gives_the_bytes_of_one_that_never_rest
             let mut busy = Encoder::new(table, &budget).expect("the budget pays for the encoder");
             let mut decoder = decoder(4096, &budget);
             for (seqno, (_, expected)) in cases(story).into_iter().enumerate() {
-                let block = encode(&mut rested, expected.iter().map(|(name, value)| line(name, value)));
+                let block = encode(
+                    &mut rested,
+                    expected.iter().map(|(name, value)| FieldLine::new(name, value)),
+                );
                 rested.rest();
                 let where_ = format!("{} case {seqno}, table {table}", path.display());
                 assert_eq!(
                     block,
-                    encode(&mut busy, expected.iter().map(|(name, value)| line(name, value))),
+                    encode(
+                        &mut busy,
+                        expected.iter().map(|(name, value)| FieldLine::new(name, value))
+                    ),
                     "{where_}"
                 );
                 let decoded = decoder.decode(&block).expect("the block decodes");
@@ -870,7 +871,10 @@ fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
     for table in [4096, 0] {
         let mut encoder = Encoder::new(table, &budget).expect("the budget pays for the encoder");
         let mut decoder = decoder(4096, &budget);
-        let unmarked = [line(b"x-request-token", b"6b1c3f0e"), line(b":method", b"GET")];
+        let unmarked = [
+            FieldLine::new(b"x-request-token", b"6b1c3f0e"),
+            FieldLine::new(b":method", b"GET"),
+        ];
         let marked = unmarked.map(|line| FieldLine {
             never_indexed: true,
             ..line
@@ -897,7 +901,10 @@ fn the_kept_lines_end_when_the_table_gets_room() {
     let budget = budget();
     let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
     let mut decoder = decoder(4096, &budget);
-    let fields = [line(b"x-first", b"alpha"), line(b"x-second", b"bravo")];
+    let fields = [
+        FieldLine::new(b"x-first", b"alpha"),
+        FieldLine::new(b"x-second", b"bravo"),
+    ];
     for limit in [0, 0, 4096, 0, 0] {
         encoder.set_peer_limit(limit);
         let block = encode(&mut encoder, fields.into_iter());
@@ -923,7 +930,10 @@ fn a_name_with_a_new_value_in_each_block_stops_entering_the_table() {
     ];
     let mut kinds = Vec::new();
     for path in paths {
-        let fields = [line(b":path", path.as_bytes()), line(b"accept", b"text/html")];
+        let fields = [
+            FieldLine::new(b":path", path.as_bytes()),
+            FieldLine::new(b"accept", b"text/html"),
+        ];
         let block = encode(&mut encoder, fields.iter().copied());
         let decoded = decoder.decode(&block).expect("the block decodes");
         assert_eq!(lines(decoded), expected(&[(":path", path), ("accept", "text/html")]));
@@ -947,7 +957,7 @@ fn a_literal_names_the_newest_entry_with_its_name() {
     let blocks: [&[&[u8]]; 6] = [&[b"a"], &[b"b"], &[b"c"], &[b"d"], &[b"f", b"d"], &[b"g"]];
     let mut last = Vec::new();
     for values in blocks {
-        let fields: Vec<_> = values.iter().map(|value| line(b"x-trace", value)).collect();
+        let fields: Vec<_> = values.iter().map(|value| FieldLine::new(b"x-trace", value)).collect();
         last = encode(&mut encoder, fields.iter().copied());
         let decoded = decoder.decode(&last).expect("the block decodes");
         let values: Vec<_> = decoded.lines().map(|line| line.value.to_vec()).collect();
@@ -966,7 +976,7 @@ fn a_literal_names_the_newest_entry_with_its_name() {
 fn a_long_cookie_is_indexed() {
     let budget = budget();
     let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
-    let cookie = line(b"cookie", b"sid=31d4d96e407aad42");
+    let cookie = FieldLine::new(b"cookie", b"sid=31d4d96e407aad42");
     encode(&mut encoder, [cookie].into_iter());
     assert_eq!(encode(&mut encoder, [cookie].into_iter()), [0xbe]);
 }
@@ -985,7 +995,7 @@ fn a_value_that_differs_from_its_entry_in_one_byte_is_not_its_index() {
             let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
             let mut decoder = decoder(4096, &budget);
             for value in [&value, &other] {
-                let block = encode(&mut encoder, [line(b"x-value", value)].into_iter());
+                let block = encode(&mut encoder, [FieldLine::new(b"x-value", value)].into_iter());
                 let decoded = decoder.decode(&block).expect("the block decodes");
                 assert_eq!(
                     lines(decoded),
@@ -1015,13 +1025,13 @@ fn each_live_entry_is_an_index_after_the_table_turned_over_many_times() {
     let values: Vec<String> = (0..INSERTIONS).map(|i| format!("{i:08x}")).collect();
     for (i, value) in values.iter().enumerate() {
         for _ in 0..2 {
-            encode(&mut encoder, [line(b"x-entry", value.as_bytes())].into_iter());
+            encode(&mut encoder, [FieldLine::new(b"x-entry", value.as_bytes())].into_iter());
         }
         if i >= INSERTIONS - 2 * LIVE {
             let oldest = values[i + 1 - LIVE].as_bytes();
             // Index 62 + 86 = 148: 127 in the prefix, and 21.
             assert_eq!(
-                encode(&mut encoder, [line(b"x-entry", oldest)].into_iter()),
+                encode(&mut encoder, [FieldLine::new(b"x-entry", oldest)].into_iter()),
                 [0xff, 21],
                 "after insertion {i}"
             );
@@ -1040,7 +1050,7 @@ fn each_live_entry_is_an_index_after_the_table_turned_over_many_times() {
     for pass in ["search", "prediction"] {
         let block = encode(
             &mut encoder,
-            live.iter().map(|value| line(b"x-entry", value.as_bytes())),
+            live.iter().map(|value| FieldLine::new(b"x-entry", value.as_bytes())),
         );
         assert_eq!(block, expected, "{pass}");
     }
@@ -1051,7 +1061,7 @@ fn each_live_entry_is_an_index_after_the_table_turned_over_many_times() {
 #[test]
 fn an_encode_into_a_short_region_refuses_and_changes_nothing() {
     let budget = budget();
-    let lines = [line(b"custom-key", b"custom-value")];
+    let lines = [FieldLine::new(b"custom-key", b"custom-value")];
     let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
     let mut out = WriteLoan::new(Backing::from(Vec::with_capacity(8)));
     let refused = encoder.encode(lines.iter().copied(), &mut out);
@@ -1073,6 +1083,6 @@ fn a_smaller_and_then_larger_peer_limit_signals_both_sizes() {
     let mut encoder = Encoder::new(4096, &budget).expect("the budget pays for the encoder");
     encoder.set_peer_limit(1024);
     encoder.set_peer_limit(4096);
-    let block = encode(&mut encoder, [line(b":method", b"GET")].into_iter());
+    let block = encode(&mut encoder, [FieldLine::new(b":method", b"GET")].into_iter());
     assert_eq!(block, [0x3f, 0xe1, 0x07, 0x3f, 0xe1, 0x1f, 0x82]);
 }

@@ -4,74 +4,36 @@
 //! over loopback sockets through `host::Tcp`.
 //! Each expected byte, deadline, and outcome comes from the test's own input and clock.
 
-use core::alloc::Layout;
 use core::assert_matches;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use rsnetwork::body::Outcome;
-use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool};
-use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
+use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound};
+use rsnetwork::h1::{Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::value::{Authority, Method, Status, Target};
 
-mod plumbing;
-
-use plumbing::received;
-
-const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 1 << 10,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const CLOCK: ClockDomain = ClockDomain::new(1, Suspend::Pauses);
-
-/// The time `seconds` after the start of the test clock.
-fn at(seconds: u64) -> Instant {
-    Instant::new(CLOCK, seconds * 1_000_000_000)
-}
-
-fn queues(budget: &Budget) -> (Inbound, Outbound) {
-    let limit = NonZeroUsize::new(16).unwrap();
-    (
-        Inbound::new(limit, budget).unwrap(),
-        Outbound::new(limit, budget).unwrap(),
-    )
-}
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{BODY, HEAD, TURN, at, budget, clock, own_regions, queues, received};
 
 fn open_server(timeout: Option<Duration>) -> Connection<Server> {
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let budget = budget();
     let (inbound, outbound) = queues(&budget);
-    let server = Server::new(LIMITS, BODY, TURN, &outbound, &budget)
+    let server = Server::new(HEAD, BODY, TURN, &outbound, &budget)
         .unwrap()
         .head_timeout(timeout);
-    Connection::new(server, inbound, outbound, Some(CLOCK)).unwrap()
+    Connection::new(server, inbound, outbound, Some(clock())).unwrap()
 }
 
 fn open_client() -> Connection<Client> {
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let budget = budget();
     let (inbound, outbound) = queues(&budget);
-    let client = Client::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
-    Connection::new(client, inbound, outbound, Some(CLOCK)).unwrap()
+    let client = Client::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
+    Connection::new(client, inbound, outbound, Some(clock())).unwrap()
 }
 
 /// The wait of a connection whose engine waits for input, with the deadline at `deadline`.
@@ -99,20 +61,6 @@ fn drive<E: Engine>(connection: &mut Connection<E>, now: Instant) -> Vec<E::Even
     events
 }
 
-/// A client and a server connection exchange a request and a response through memory, with the
-/// time that the test gives. Each side then waits for its next input, and the server's wait has
-/// the deadline of its next head.
-/// A pool whose one slot holds no TLS record, so a TLS connection uses input regions and output
-/// of its own.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
-}
-
 #[test]
 fn a_client_and_a_server_exchange_through_memory_with_injected_time() {
     let (mut client, mut server) = (open_client(), open_server(Some(Duration::from_secs(5))));
@@ -126,7 +74,7 @@ fn a_client_and_a_server_exchange_through_memory_with_injected_time() {
     engine.finish(outbound).unwrap();
     wire(&mut client, &mut server);
 
-    let events = drive(&mut server, at(1));
+    let events = drive(&mut server, at(1_000));
     assert_matches!(
         &events[..],
         [ServerEvent::Request(_), ServerEvent::End(Outcome::Complete(None))]
@@ -139,10 +87,10 @@ fn a_client_and_a_server_exchange_through_memory_with_injected_time() {
     engine.send(outbound, &Lease::from(b"ok".to_vec())).unwrap();
     engine.finish(outbound).unwrap();
     wire(&mut server, &mut client);
-    drive(&mut server, at(2));
-    assert_eq!(server.wait(), input(Some(at(7))));
+    drive(&mut server, at(2_000));
+    assert_eq!(server.wait(), input(Some(at(7_000))));
 
-    let events = drive(&mut client, at(2));
+    let events = drive(&mut client, at(2_000));
     let [
         ClientEvent::Response(response),
         ClientEvent::Data(data),
@@ -162,10 +110,10 @@ fn a_client_and_a_server_exchange_through_memory_with_injected_time() {
 fn a_new_deadline_reaches_the_host_on_its_turn() {
     let mut server = open_server(Some(Duration::from_secs(5)));
     assert!(drive(&mut server, at(0)).is_empty());
-    assert_eq!(server.wait(), input(Some(at(5))));
+    assert_eq!(server.wait(), input(Some(at(5_000))));
 
     server.receive(received(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")).unwrap();
-    assert_eq!(drive(&mut server, at(1)).len(), 2);
+    assert_eq!(drive(&mut server, at(1_000)).len(), 2);
     assert_eq!(server.wait(), input(None));
     let (engine, outbound) = server.parts();
     let head = Backing::from(Vec::with_capacity(256));
@@ -173,8 +121,8 @@ fn a_new_deadline_reaches_the_host_on_its_turn() {
         .respond(outbound, Status::new(204).unwrap(), &[], Framing::Length(0), head)
         .unwrap();
     engine.finish(outbound).unwrap();
-    assert!(drive(&mut server, at(3)).is_empty());
-    assert_eq!(server.wait(), input(Some(at(8))));
+    assert!(drive(&mut server, at(3_000)).is_empty());
+    assert_eq!(server.wait(), input(Some(at(8_000))));
 }
 
 /// At its head deadline, a server connection with no byte of a head closes with no error and no
@@ -185,17 +133,17 @@ fn a_new_deadline_reaches_the_host_on_its_turn() {
 fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408() {
     let mut server = open_server(Some(Duration::from_secs(5)));
     drive(&mut server, at(0));
-    drive(&mut server, at(4));
-    assert_eq!(server.wait(), input(Some(at(5))));
-    drive(&mut server, at(5));
+    drive(&mut server, at(4_000));
+    assert_eq!(server.wait(), input(Some(at(5_000))));
+    drive(&mut server, at(5_000));
     assert_eq!(server.wait(), Wait::Ended(Ok(())));
     assert_eq!(server.release(), Some(Ok(())));
 
     let mut server = open_server(Some(Duration::from_secs(5)));
     drive(&mut server, at(0));
     server.receive(received(b"GET /slow HTTP/1.1\r\nHo")).unwrap();
-    drive(&mut server, at(2));
-    drive(&mut server, at(5));
+    drive(&mut server, at(2_000));
+    drive(&mut server, at(5_000));
     assert_matches!(server.wait(), Wait::Ended(Err(error)) if error.kind() == Kind::Deadline);
     assert_eq!(server.release(), None);
     let response = server.output(&mut own_regions()).unwrap();
@@ -206,13 +154,13 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
     server.ack(response.id, response.region.initialized()).unwrap();
     assert_matches!(server.release(), Some(Err(error)) if error.kind() == Kind::Deadline);
 
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let budget = budget();
     let inbound = Inbound::new(NonZeroUsize::new(16).unwrap(), &budget).unwrap();
     let outbound = Outbound::new(NonZeroUsize::new(1).unwrap(), &budget).unwrap();
-    let engine = Server::new(LIMITS, BODY, TURN, &outbound, &budget)
+    let engine = Server::new(HEAD, BODY, TURN, &outbound, &budget)
         .unwrap()
         .head_timeout(Some(Duration::from_secs(5)));
-    let mut server = Connection::new(engine, inbound, outbound, Some(CLOCK)).unwrap();
+    let mut server = Connection::new(engine, inbound, outbound, Some(clock())).unwrap();
     server
         .receive(received(b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHo"))
         .unwrap();
@@ -223,8 +171,8 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
         .respond(outbound, Status::OK, &[], Framing::Length(0), head)
         .unwrap();
     engine.finish(outbound).unwrap();
-    drive(&mut server, at(1));
-    drive(&mut server, at(6));
+    drive(&mut server, at(1_000));
+    drive(&mut server, at(6_000));
     assert_eq!(
         server.wait(),
         Wait::Until {
@@ -235,7 +183,7 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
     let response = server.output(&mut own_regions()).unwrap();
     assert_eq!(response.region.bytes(), b"HTTP/1.1 200 \r\ncontent-length: 0\r\n\r\n");
     server.ack(response.id, response.region.initialized()).unwrap();
-    drive(&mut server, at(6));
+    drive(&mut server, at(6_000));
     assert_matches!(server.wait(), Wait::Ended(Err(error)) if error.kind() == Kind::Deadline);
     let response = server.output(&mut own_regions()).unwrap();
     assert_eq!(
@@ -249,9 +197,9 @@ fn the_head_timeout_closes_an_idle_connection_and_answers_a_slow_head_with_408()
 /// another clock than the connection's refuses as misuse.
 #[test]
 fn a_host_with_no_clock_or_another_clock_refuses() {
-    let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
+    let budget = budget();
     let (inbound, outbound) = queues(&budget);
-    let timed = Server::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
+    let timed = Server::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
     let refused = Connection::new(timed, inbound, outbound, None);
     assert_eq!(
         refused.map(|_| ()).map_err(|error| error.kind()),
@@ -259,7 +207,7 @@ fn a_host_with_no_clock_or_another_clock_refuses() {
     );
 
     let (inbound, outbound) = queues(&budget);
-    let untimed = Server::new(LIMITS, BODY, TURN, &outbound, &budget)
+    let untimed = Server::new(HEAD, BODY, TURN, &outbound, &budget)
         .unwrap()
         .head_timeout(None);
     let mut untimed = Connection::new(untimed, inbound, outbound, None).unwrap();

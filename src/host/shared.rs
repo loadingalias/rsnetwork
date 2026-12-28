@@ -26,7 +26,7 @@ use core::cell::Cell;
 use core::task::Waker;
 use std::collections::VecDeque;
 
-use crate::body::Read;
+use crate::body::{Outcome, Read};
 use crate::drive::Error;
 use crate::host::{Io, Wait, leave_order};
 use crate::message::Stream;
@@ -609,26 +609,38 @@ pub fn waking<R>(collect: impl FnOnce(&mut Vec<Waker>) -> R) -> R {
     result
 }
 
-/// What a body read gave, with no borrow: the outcome stays in the connection, which gives it
-/// again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BodyStep {
-    /// The read copied this many bytes.
+/// What a body read gave, with no borrow: [`Read`] borrows its outcome.
+pub(crate) enum BodyStep {
     Bytes(usize),
-    /// The region of the read has no free capacity.
     Full,
-    /// The body ended.
     Done,
 }
 
 impl BodyStep {
     /// The step of `read`, or `None` when no byte waits.
-    pub fn of(read: &Read<'_>) -> Option<Self> {
+    pub(crate) fn of(read: &Read<'_>) -> Option<Self> {
         match read {
             Read::Bytes(count) => Some(Self::Bytes(*count)),
             Read::Full => Some(Self::Full),
             Read::Done(_) => Some(Self::Done),
             Read::Wait => None,
+        }
+    }
+
+    /// The step of `read`, which keeps the outcome of a body that ended in `end`.
+    pub(crate) fn keep(read: &Read<'_>, end: &mut Option<Outcome>) -> Option<Self> {
+        if let Read::Done(outcome) = read {
+            *end = Some(Outcome::clone(outcome));
+        }
+        Self::of(read)
+    }
+
+    /// The read of this step, with the outcome that [`keep`](Self::keep) left in `end`.
+    pub(crate) fn read(self, end: &Option<Outcome>) -> Read<'_> {
+        match self {
+            Self::Bytes(count) => Read::Bytes(count),
+            Self::Full => Read::Full,
+            Self::Done => Read::Done(end.as_ref().expect("the read that ended kept the outcome")),
         }
     }
 }

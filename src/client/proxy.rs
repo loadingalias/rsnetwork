@@ -508,11 +508,7 @@ impl Proxy {
         })
         .map_err(|_| Error::new(Kind::Unsupported, "the host cannot determine DIT support"))?
         .map_err(|_| ROOM)?;
-        write(Some(Field {
-            name: AUTHORIZATION,
-            value,
-            never_indexed: false,
-        }))
+        write(Some(Field::trusted(AUTHORIZATION, value)))
     }
 }
 

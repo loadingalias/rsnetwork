@@ -24,11 +24,7 @@ fn fields(records: &[Vec<u8>]) -> Vec<Vec<FieldLine<'_>>> {
         let count = usize::try_from(crate::value::decimal(count).unwrap()).unwrap();
         requests.push(
             (0..count)
-                .map(|_| FieldLine {
-                    name: records.next().unwrap(),
-                    value: records.next().unwrap(),
-                    never_indexed: false,
-                })
+                .map(|_| FieldLine::new(records.next().unwrap(), records.next().unwrap()))
                 .collect(),
         );
     }

@@ -318,11 +318,7 @@ impl Connection {
     ) -> Result<(), Error> {
         let code = response.status();
         crate::value::Status::try_from(code)?;
-        let status = FieldLine {
-            name: b":status",
-            value: code.as_str().as_bytes(),
-            never_indexed: false,
-        };
+        let status = FieldLine::new(b":status", code.as_str().as_bytes());
         let fields = || {
             response.headers().iter().map(|(name, value)| FieldLine {
                 name: name.as_str().as_bytes(),

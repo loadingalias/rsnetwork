@@ -8,40 +8,26 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use rsnetwork::body::{Collect, Consumer, Outcome, Read};
 use rsnetwork::buffer::{Backing, Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::drive::{Inbound, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits, Server, ServerEvent};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::drive::{Inbound, Outbound, Received};
+use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Server, ServerEvent};
+use rsnetwork::time::Instant;
 use rsnetwork::value::{Authority, Method, Target};
 
 mod counting;
-mod plumbing;
 
 use counting::allocations;
-use plumbing::received;
 
-const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{HEAD, TURN, at, received};
 
 const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
     drain_bytes: 16,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
+    ..fixtures::BODY
 };
 
 /// The time of the host, which the tests keep at the start of their clock.
-const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
+const NOW: Option<Instant> = Some(at(0));
 
 fn queues() -> (Inbound, Outbound, Budget) {
     let limit = NonZeroUsize::new(8).unwrap();
@@ -59,7 +45,7 @@ fn queues() -> (Inbound, Outbound, Budget) {
 #[test]
 fn a_chunked_body_reads_into_an_admitted_region_with_no_allocation() {
     let (mut inbound, mut outbound, budget) = queues();
-    let mut server = Server::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
+    let mut server = Server::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
     inbound
         .push(received(
             b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -135,7 +121,7 @@ fn a_body_is_complete_only_when_its_framing_says_so() {
         ),
     ] {
         let (mut inbound, mut outbound, budget) = queues();
-        let mut client = Client::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap();
+        let mut client = Client::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
         let head = Backing::from(Vec::with_capacity(256));
         let target = Target::new(b"/").unwrap();
         let authority = Authority::new(b"a.example").unwrap();

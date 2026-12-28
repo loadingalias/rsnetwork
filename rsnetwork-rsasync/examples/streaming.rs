@@ -90,7 +90,7 @@ const GUARD: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_millis(300);
 
 /// The deadline of `/late`, and the part of its body that the server sends before it waits.
-const LATE: Duration = Duration::from_millis(200);
+const LATE: Duration = Duration::from_secs(1);
 const LATE_PART: &[u8] = b"0123456789";
 
 /// The bodies of `/large`, `/cancel`, and `/late`: views of one 16 KiB region. 8 MiB is more

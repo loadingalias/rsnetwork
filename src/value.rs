@@ -372,13 +372,18 @@ impl<'a> Field<'a> {
         let edge = |byte: Option<&u8>| matches!(byte, Some(b' ' | b'\t'));
         let value_ok = !edge(value.first()) && !edge(value.last()) && field_text_len(value) == value.len();
         if is_token(name) && value_ok {
-            Ok(Self {
-                name,
-                value,
-                never_indexed: false,
-            })
+            Ok(Self::trusted(name, value))
         } else {
             Err(InvalidValue::Field)
+        }
+    }
+
+    /// The field `name: value` with no mark. The caller checked both parts.
+    pub(crate) const fn trusted(name: &'a [u8], value: &'a [u8]) -> Self {
+        Self {
+            name,
+            value,
+            never_indexed: false,
         }
     }
 

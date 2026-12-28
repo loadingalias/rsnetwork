@@ -3,90 +3,36 @@
 //! memory to an HTTP/2 server of the core. The test plays the binding: it turns each call of a
 //! handle as a binding does, and counts the wakes of each handle.
 
-use core::alloc::Layout;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Waker;
-use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 use std::task::Wake;
 
 use rsnetwork::body::Part;
-use rsnetwork::buffer::{Buffer as _, Lease, Pool};
-use rsnetwork::capacity::Budget;
+use rsnetwork::buffer::Lease;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Ecn, Endpoint, Error, Kind, Received, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits};
+use rsnetwork::drive::{Error, Kind};
 use rsnetwork::h2;
 use rsnetwork::host::shared::{Interest, Registration, Shared, Step, Transport, Turn, Waits, waking};
 use rsnetwork::host::{Io, Wait};
 use rsnetwork::message::Stream;
-use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
+use rsnetwork::server::{Cleartext, Http, Limits, Response};
 use rsnetwork::time::{Deadline, Instant};
-use rsnetwork::value::{Authority, Method, Status, Target};
+use rsnetwork::value::{Method, Status};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::{at, budget, clock};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).unwrap();
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
+use fixtures::{CLIENT_LIMITS, H2, SERVER_LIMITS, at, budget, clock, get, give, later, take};
 
 /// The most turns of one call in the test. A call that needs more makes no progress.
 const TURNS: usize = 64;
 
 /// The limits of both ends, with `streams` streams at a time.
 fn h2(streams: u32) -> h2::Limits {
-    h2::Limits {
-        settings: h2::Settings {
-            max_concurrent_streams: streams,
-            max_header_list_size: 4096,
-            enable_connect_protocol: false,
-            ..h2::Settings::INITIAL
-        },
-        work: 64 * 1024,
-        encoder_table_bytes: 4096,
-        connection_window: 1 << 20,
-    }
-}
-
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-/// A pool whose one slot holds no TLS record.
-fn own_regions() -> Pool {
-    Pool::new(
-        &Budget::new(NonZeroU64::new(1 << 10).unwrap()),
-        NonZeroU32::MIN,
-        Layout::new::<u8>(),
-    )
-    .unwrap()
+    let mut limits = H2;
+    limits.settings.max_concurrent_streams = streams;
+    limits
 }
 
 /// The deadline that the driver waits for, in nanoseconds, or none.
@@ -124,24 +70,14 @@ impl Memory {
     /// A client and a server that take `streams` streams at a time.
     fn new(streams: u32) -> Self {
         let client = client::Limits {
-            head: HEAD,
             h2: h2(streams),
-            body: BODY,
-            turn: TURN,
-            queue: QUEUE,
+            ..CLIENT_LIMITS
         };
         let server = Limits {
-            head: HEAD,
             h2: h2(streams),
-            body: BODY,
-            turn: TURN,
-            queue: QUEUE,
             head_timeout: None,
-            linger: Linger {
-                time: Duration::from_secs(1),
-                bytes: 1000,
-            },
             cleartext: Cleartext::Http2,
+            ..SERVER_LIMITS
         };
         Self {
             client: client::Http2::plain(client, clock(), &budget()).unwrap(),
@@ -203,29 +139,6 @@ impl Memory {
         let stream = self.requests[index];
         assert!(self.server.respond(stream, &response, self.now).unwrap());
     }
-}
-
-/// Gives `bytes` to `connection` as one received region.
-fn give(connection: &mut impl Io, bytes: Vec<u8>) {
-    if bytes.is_empty() {
-        return;
-    }
-    let received = Received {
-        region: Lease::from(bytes),
-        endpoint: ENDPOINT,
-        capacity: 1 << 20,
-    };
-    assert!(connection.receive(received).is_ok(), "the connection takes the bytes");
-}
-
-/// The transport accepts each output of `connection`: gives its bytes.
-fn take(connection: &mut impl Io) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some(output) = connection.output(&mut own_regions()) {
-        bytes.extend_from_slice(output.region.bytes());
-        connection.ack(output.id, output.region.initialized()).unwrap();
-    }
-    bytes
 }
 
 /// A waker that counts its wakes.
@@ -327,25 +240,13 @@ fn response(stream: Stream) -> impl FnMut(&mut client::Http2, Instant) -> Result
 /// its stream.
 fn send(shared: &mut Shared<Memory>, deadline: Deadline) -> Stream {
     let mut handle = Handle::new(shared, Waits::Place(None));
-    let sent = poll(shared, &mut handle, |client, now| client.send(&get(), deadline, now));
+    let sent = poll(shared, &mut handle, |client, now| {
+        client.send(&get(b"/"), deadline, now)
+    });
     let Polled::Ready(Some(stream)) = sent else {
         panic!("the client took no request: {sent:?}");
     };
     stream
-}
-
-fn get() -> Request<'static> {
-    Request {
-        method: Method::GET,
-        target: Target::new(b"/").unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    }
-}
-
-fn later() -> Deadline {
-    Deadline::at(at(60_000))
 }
 
 /// A call that drives the connection and gives a value at once, as a request loop does.
@@ -461,7 +362,7 @@ fn handles_that_wait_for_a_place_wake_in_their_order_one_for_each_move() {
     let mut driver = Handle::new(&mut shared, Waits::Connection);
     let mut drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
     assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
-    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    let request = |client: &mut client::Http2, now| client.send(&get(b"/"), later(), now);
     let mut places = [(); 2].map(|()| Handle::new(&mut shared, Waits::Place(None)));
     let [p, q] = &mut places;
     assert_eq!(poll(&mut shared, p, request), Polled::Waits);
@@ -588,7 +489,7 @@ fn a_call_that_drops_after_its_wake_gives_the_place_to_the_next_one() {
     let mut driver = Handle::new(&mut shared, Waits::Connection);
     let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
     assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
-    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    let request = |client: &mut client::Http2, now| client.send(&get(b"/"), later(), now);
     let [mut dropped, mut next] = [(); 2].map(|()| Handle::new(&mut shared, Waits::Place(None)));
     assert_eq!(poll(&mut shared, &mut dropped, request), Polled::Waits);
     assert_eq!(poll(&mut shared, &mut next, request), Polled::Waits);
@@ -608,7 +509,7 @@ fn a_call_that_learns_the_error_of_its_stream_gives_its_place_to_a_new_request()
     let mut driver = Handle::new(&mut shared, Waits::Connection);
     let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
     assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
-    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    let request = |client: &mut client::Http2, now| client.send(&get(b"/"), later(), now);
     let mut reader = Handle::new(&mut shared, Waits::Stream(failed));
     let mut next = Handle::new(&mut shared, Waits::Place(None));
     assert_eq!(poll(&mut shared, &mut reader, response(failed)), Polled::Waits);
@@ -673,7 +574,7 @@ fn a_call_for_a_new_stream_does_not_hold_back_a_call_of_an_open_stream() {
     assert_eq!(poll(&mut shared, &mut driver, drive), Polled::Drives);
     let mut new = Handle::new(&mut shared, Waits::Place(None));
     let mut of_open = Handle::new(&mut shared, Waits::Place(Some(open)));
-    let request = |client: &mut client::Http2, now| client.send(&get(), later(), now);
+    let request = |client: &mut client::Http2, now| client.send(&get(b"/"), later(), now);
     assert_eq!(poll(&mut shared, &mut new, request), Polled::Waits);
     assert_eq!(poll(&mut shared, &mut of_open, stalled), Polled::Waits);
     waking(|wakes| shared.change(|_| (), wakes));
@@ -729,7 +630,7 @@ fn a_request_wakes_the_loop_of_the_server_and_keeps_no_handler_awake() {
     let post = Request {
         method: Method::POST,
         length: None,
-        ..get()
+        ..get(b"/")
     };
     let bodies = [(); 2].map(|()| client.send(&post, later(), now).unwrap().unwrap());
     give(&mut shared.transport_mut().0, take(&mut client));
@@ -745,7 +646,7 @@ fn a_request_wakes_the_loop_of_the_server_and_keeps_no_handler_awake() {
     assert!(!serve(&mut shared, &mut requests, request));
 
     client.write(bodies[0], &Lease::from(&b"part"[..]), now).unwrap();
-    client.send(&get(), later(), now).unwrap().unwrap();
+    client.send(&get(b"/"), later(), now).unwrap().unwrap();
     give(&mut shared.transport_mut().0, take(&mut client));
     assert!(serve(&mut shared, &mut reader, first), "the part of the first body");
     assert!(!serve(&mut shared, &mut other, second), "no part of the second body");

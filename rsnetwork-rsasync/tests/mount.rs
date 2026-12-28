@@ -96,7 +96,7 @@ impl Upload {
                     method: Method::new(b"POST").unwrap(),
                     target: Target::new(b"/upload").unwrap(),
                     length: None,
-                    ..support::get()
+                    ..support::get(b"/")
                 };
                 let mut upload = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
                 upload.write(&Lease::from(b"prefix".to_vec())).await.unwrap();
@@ -114,7 +114,10 @@ impl Upload {
                     .await;
                 }
                 drop(upload);
-                let mut other = client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+                let mut other = client
+                    .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+                    .await
+                    .unwrap();
                 assert_eq!(within(other.response()).await.unwrap().status().code(), 200);
                 assert!(matches!(
                     within(other.next()).await.unwrap(),
@@ -197,7 +200,7 @@ fn echo(runtime: &Runtime, address: SocketAddr) {
                 method: Method::new(b"POST").unwrap(),
                 target: Target::new(b"/echo").unwrap(),
                 length: None,
-                ..support::get()
+                ..support::get(b"/")
             };
             client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
             client.write(&Lease::from(b"after the handler".to_vec())).await.unwrap();
@@ -249,7 +252,7 @@ fn reset_mid_body(address: SocketAddr) {
     )
     .unwrap();
     thread::sleep(Duration::from_millis(50));
-    socket.set_linger(Some(Duration::ZERO)).unwrap();
+    support::reset_at_close(&socket);
     drop(socket);
 }
 

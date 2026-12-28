@@ -2,15 +2,14 @@
 //! connection. One end is under test. The test is the other end, so it gives and checks raw bytes.
 #![cfg(feature = "websocket")]
 
-use core::net::{Ipv4Addr, SocketAddr};
 use core::time::Duration;
 use std::assert_matches;
 
 use rsnetwork::body::{Outcome, Part};
-use rsnetwork::buffer::{Buffer as _, Lease};
+use rsnetwork::buffer::Buffer as _;
 use rsnetwork::capacity::Budget;
 use rsnetwork::client;
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Error, Kind, Received as Region};
+use rsnetwork::drive::{Blocked, Error, Kind};
 use rsnetwork::h1::BodyLimits;
 use rsnetwork::host::{Io, Wait};
 use rsnetwork::message::Stream;
@@ -19,12 +18,9 @@ use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{Authority, Target};
 use rsnetwork::websocket::{Accept, ChaCha20Rng, Code, Limits, Message, Opening, Received, Request, Socket};
 
-#[cfg_attr(
-    feature = "os-entropy",
-    expect(dead_code, reason = "each test file uses some of the fixtures")
-)]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::{at, budget, clock, own_regions};
+use fixtures::{at, budget, clock, give, own_regions, take};
 
 /// The opening of RFC 6455, section 1.2.
 const OPENING: &str = "GET /chat HTTP/1.1\r\n\
@@ -61,30 +57,6 @@ const ANSWER: &str = "HTTP/1.1 101 Switching Protocols\r\n\
 fn masked(first: u8, payload: &[u8]) -> Vec<u8> {
     let length = u8::try_from(payload.len()).unwrap();
     [&[first, 0x80 | length, 0, 0, 0, 0], payload].concat()
-}
-
-fn give(http: &mut impl Io, bytes: &[u8]) {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 80));
-    let region = Region {
-        region: Lease::from(bytes.to_vec()),
-        endpoint: Endpoint {
-            peer: address,
-            local: address,
-            ecn: Ecn::NotEct,
-            segment: None,
-        },
-        capacity: bytes.len() as u64,
-    };
-    assert!(http.receive(region).is_ok(), "the connection takes the bytes");
-}
-
-fn take(http: &mut impl Io) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some(output) = http.output(&mut own_regions()) {
-        bytes.extend_from_slice(output.region.bytes());
-        http.ack(output.id, output.region.initialized()).unwrap();
-    }
-    bytes
 }
 
 /// What a socket gave and sent: each message, with whether it is a text, and the end.
@@ -179,7 +151,7 @@ impl Client {
     /// A client whose server sent `frames` with its answer.
     fn open(frames: &[u8]) -> Self {
         let (mut http, opening) = opening();
-        give(&mut http, &[ANSWER.as_bytes(), frames].concat());
+        give(&mut http, [ANSWER.as_bytes(), frames].concat());
         let head = http.response(at(0)).unwrap().unwrap();
         let socket = opening.socket(&head, at(0)).unwrap().unwrap();
         assert_eq!(socket.protocol(), Some("superchat"));
@@ -487,7 +459,7 @@ fn a_silent_peer_gets_one_ping_and_then_the_socket_ends_and_cancels_its_stream()
         assert_eq!((&run.sent[..], run.end), (sent, None), "{now} ms");
     }
     // Each byte of the peer starts the time again.
-    give(&mut server.http, &masked(0x8a, b""));
+    give(&mut server.http, masked(0x8a, b""));
     server.drain(&mut run, at(59_999));
     assert_eq!(server.socket.deadline(), Some(Deadline::at(at(89_999))));
     for now in [89_999, 119_999] {

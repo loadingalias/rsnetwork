@@ -2,165 +2,39 @@
 //! the binding: it moves the bytes between the client and a server of the core.
 #![cfg(feature = "os-entropy")]
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU64, NonZeroUsize};
-use core::time::Duration;
+use core::num::NonZeroU64;
 use std::assert_matches;
-use std::sync::Arc;
 
 use rsnetwork::body::Collect;
-use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
+use rsnetwork::buffer::{Lease, WriteLoan};
 use rsnetwork::capacity::Budget;
+use rsnetwork::client;
 use rsnetwork::client::select::Versions;
-use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Ecn, Endpoint, Error, Kind, Received, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits};
-use rsnetwork::h2;
+use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Io;
 use rsnetwork::message::Version;
-use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
-use rsnetwork::time::Deadline;
-use rsnetwork::tls::{
-    ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions, Trust,
-};
-use rsnetwork::value::{Authority, Method, Status, Target};
+use rsnetwork::server::Http;
 
 #[path = "client_alpn/environment.rs"]
 mod environment;
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
 #[path = "client_alpn/proxy.rs"]
 mod proxy;
 #[path = "client_alpn/socks.rs"]
 mod socks;
-use fixtures::{At, at, budget, certificate, clock, own_regions};
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
-        ..h2::Settings::INITIAL
-    },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).unwrap();
-const TLS: TlsLimits = TlsLimits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-const CLIENT: client::Limits = client::Limits {
-    head: HEAD,
-    h2: H2,
-    body: BODY,
-    turn: TURN,
-    queue: QUEUE,
-};
-
-fn server_config(protocols: &[&[u8]]) -> ServerConfig {
-    ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(SERVER.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
+use fixtures::tls::{TLS, client_config, server_config};
+use fixtures::{CLIENT_LIMITS, SERVER_LIMITS, at, budget, carry, clock, get, later, ok};
 
 fn server(protocols: &[&[u8]]) -> Http {
-    let config = server_config(protocols);
-    let limits = Limits {
-        head: HEAD,
-        h2: H2,
-        body: BODY,
-        turn: TURN,
-        queue: QUEUE,
-        head_timeout: Some(Duration::from_secs(5)),
-        linger: Linger {
-            time: Duration::from_secs(1),
-            bytes: 1000,
-        },
-        cleartext: Cleartext::Http1,
-    };
-    Http::tls(&config, (limits, TLS), clock(), &budget()).unwrap()
+    Http::tls(&server_config(protocols), (SERVER_LIMITS, TLS), clock(), &budget()).unwrap()
 }
 
 /// A client connection to `name` that takes `versions`, charged to `budget`. Its configuration
 /// lists no protocol: the connection offers its own.
 fn client(name: &str, versions: Versions, budget: &Budget) -> Result<client::Http, Error> {
-    let config = client_config(budget);
-    let deadline = Deadline::at(at(60_000));
-    client::Http::tls(&config, name, versions, (CLIENT, TLS), deadline, clock(), budget)
-}
-
-fn client_config(budget: &Budget) -> ClientConfig {
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols: &[],
-        resumption: Resumption::Off,
-        budget,
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
-/// Moves each output of `from` to `to`, and gives the count of its bytes.
-fn carry(from: &mut impl Io, to: &mut impl Io) -> usize {
-    let mut moved = 0;
-    while let Some(output) = from.output(&mut own_regions()) {
-        moved += output.region.initialized();
-        let received = Received {
-            region: Lease::from(output.region.bytes().to_vec()),
-            endpoint: ENDPOINT,
-            capacity: 1 << 20,
-        };
-        from.ack(output.id, output.region.initialized()).unwrap();
-        assert!(to.receive(received).is_ok(), "the end takes the bytes");
-    }
-    moved
+    let config = client_config(&[]);
+    client::Http::tls(&config, name, versions, (CLIENT_LIMITS, TLS), later(), clock(), budget)
 }
 
 /// Drives the handshake of `client` with `server` until the client selects its version.
@@ -179,19 +53,7 @@ fn select(client: &mut client::Http, server: &mut Http) -> Result<Version, Error
 /// One GET on the selected client, which the server answers with `ok`: the body that the client
 /// collected.
 fn exchange(client: &mut client::Http, server: &mut Http) -> Vec<u8> {
-    let request = Request {
-        method: Method::GET,
-        target: Target::new(b"/").unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    };
-    let ok = Response {
-        status: Status::OK,
-        fields: &[],
-        length: Some(2),
-    };
-    let deadline = Deadline::at(at(60_000));
+    let (request, deadline) = (get(b"/"), later());
     let stream = match client.http2_mut() {
         Some(h2) => Some(h2.send(&request, deadline, at(0)).unwrap().unwrap()),
         None => {
@@ -207,7 +69,7 @@ fn exchange(client: &mut client::Http, server: &mut Http) -> Vec<u8> {
                 head.fields().get(b"proxy-authorization").is_none(),
                 "the origin received proxy credentials"
             );
-            assert!(server.respond_streaming(at_server, &ok, at(0)).unwrap());
+            assert!(server.respond_streaming(at_server, &ok(Some(2)), at(0)).unwrap());
             server.write(at_server, &Lease::from(&b"ok"[..]), at(0)).unwrap();
             server.finish(at_server, at(0)).unwrap();
         }

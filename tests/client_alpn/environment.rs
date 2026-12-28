@@ -5,15 +5,14 @@
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use rsnetwork::buffer::Buffer as _;
 use rsnetwork::client::Request;
 use rsnetwork::client::proxy::{Plaintext, Policy, Proxy, Resolution, from_env};
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::host::Io;
 use rsnetwork::time::Deadline;
 use rsnetwork::value::{Authority, Method, Scheme, Target};
 
-use super::{CLIENT, at, budget, client_config, own_regions};
+use crate::fixtures::tls::client_config;
+use crate::fixtures::{CLIENT_LIMITS, at, budget, take};
 
 /// The variables of one case: each name and value.
 type Vars<'a> = &'a [(&'a str, &'a str)];
@@ -22,26 +21,16 @@ fn policy(vars: Vars<'_>, plaintext: Plaintext) -> Result<Arc<Policy>, Error> {
     let vars = vars
         .iter()
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
-    from_env(vars, plaintext, Some(&client_config(&budget())), &budget())
-}
-
-/// The bytes that `client` sent.
-fn sent(client: &mut impl Io) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some(output) = client.output(&mut own_regions()) {
-        bytes.extend_from_slice(output.region.bytes());
-        client.ack(output.id, output.region.initialized()).unwrap();
-    }
-    bytes
+    from_env(vars, plaintext, Some(&client_config(&[])), &budget())
 }
 
 /// An HTTP proxy over TLS refuses a plaintext client, and a SOCKS5 proxy sends its greeting
 /// at once.
 fn kind(proxy: &Proxy) -> &'static str {
     let origin = Authority::new(b"192.0.2.1").unwrap();
-    match proxy.http1((origin, None), CLIENT, Deadline::at(at(500)), &budget()) {
+    match proxy.http1((origin, None), CLIENT_LIMITS, Deadline::at(at(500)), &budget()) {
         Err(_) => "https",
-        Ok(mut client) => match (sent(&mut client).first(), proxy.resolution()) {
+        Ok(mut client) => match (take(&mut client).first(), proxy.resolution()) {
             (None, _) => "http",
             (Some(_), Resolution::Local) => "socks5",
             (Some(_), Resolution::Proxy) => "socks5h",
@@ -121,7 +110,9 @@ fn a_proxy_url_gives_its_kind_default_port_and_decoded_credentials() {
     let authority = Authority::new(b"example.com").unwrap();
     let proxy = policy(Scheme::HTTP, authority).unwrap().unwrap();
     let deadline = Deadline::at(at(500));
-    let mut client = proxy.http1((authority, None), CLIENT, deadline, &budget()).unwrap();
+    let mut client = proxy
+        .http1((authority, None), CLIENT_LIMITS, deadline, &budget())
+        .unwrap();
     let request = Request {
         method: Method::GET,
         target: Target::new(b"/").unwrap(),
@@ -133,7 +124,7 @@ fn a_proxy_url_gives_its_kind_default_port_and_decoded_credentials() {
     // Base64 of `u@x:p:q`.
     let expected =
         b"GET http://example.com/ HTTP/1.1\r\nhost: example.com\r\nproxy-authorization: Basic dUB4OnA6cQ==\r\n\r\n";
-    assert_eq!(sent(&mut client), expected);
+    assert_eq!(take(&mut client), expected);
 }
 
 #[test]

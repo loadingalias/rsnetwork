@@ -39,7 +39,6 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::io::{self, Write as _};
 use std::path::Path;
-use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
@@ -52,8 +51,8 @@ use rsnetwork::message::{RequestHead, ResponseHead};
 use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline};
 use rsnetwork::tls::{
-    self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, Negotiated,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Trust,
+    self, CertificateDer, ClientConfig, ClientOptions, Identity, Negotiated, PrivateKeyDer, ServerConfig,
+    ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 
@@ -144,34 +143,22 @@ pub(crate) fn budget() -> Budget {
 }
 
 pub(crate) fn server_config(directory: &Path, protocols: &[&[u8]]) -> Result<ServerConfig> {
-    Ok(ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
+    Ok(ServerConfig::new(ServerOptions::new(
+        Identity {
             chain: vec![CertificateDer::from(std::fs::read(directory.join("server.der"))?)],
             key: PrivateKeyDer::try_from(std::fs::read(directory.join("server.key.der"))?)?,
         },
-        client_roots: None,
         protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+        &budget(),
+    ))?)
 }
 
 fn client_config(root: &Path) -> Result<ClientConfig> {
-    Ok(ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(std::fs::read(root)?)]),
-        identity: None,
-        protocols: &[b"http/1.1"],
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+    Ok(ClientConfig::new(ClientOptions::new(
+        Trust::Roots(&[CertificateDer::from(std::fs::read(root)?)]),
+        &[b"http/1.1"],
+        &budget(),
+    ))?)
 }
 
 /// The group and the protocol that a TLS handshake negotiated.

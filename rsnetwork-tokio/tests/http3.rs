@@ -7,9 +7,8 @@
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
 mod support;
 
-use core::alloc::Layout;
 use core::future::join;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
 use std::net::UdpSocket;
@@ -25,24 +24,15 @@ use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES
 use rsnetwork::server::Delivery;
 use rsnetwork::tls;
 use rsnetwork::value::{Status, Target};
+use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::quic::{Endpoint, Http3, Http3Client, Settings};
 use rsnetwork_tokio::server::{Exchange, Server};
-use rsnetwork_tokio::{Clock, Pools};
-use support::{PATIENCE, Transport, budget, ok, on_each_runtime};
+use support::{PATIENCE, Transport, budget, datagram_pools as pools, ok, on_each_runtime};
 
 const SETTINGS: Settings = Settings {
     limits: h3::Limits::DEFAULT,
     body_bytes: 1 << 20,
 };
-
-/// Receive regions of 64 KiB, which hold the largest coalesced receive.
-fn pools() -> Pools {
-    Pools::new(
-        &budget(),
-        NonZeroU32::new(8).unwrap(),
-        Layout::array::<u8>(64 * 1024).unwrap(),
-    )
-}
 
 /// An HTTP/3 server endpoint on loopback.
 fn endpoint() -> Endpoint {
@@ -76,7 +66,7 @@ async fn ends() -> (Endpoint, Endpoint, Http3Client, Http3) {
 fn get(target: &'static [u8]) -> Request<'static> {
     Request {
         target: Target::new(target).unwrap(),
-        ..support::get()
+        ..support::get(b"/")
     }
 }
 
@@ -212,7 +202,7 @@ fn a_server_serves_each_version_with_one_handler_and_advertises_http3_only_while
         );
         // Before the endpoint: no advertisement.
         let mut h1 = support::client(Transport::Tls, address).await;
-        h1.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        h1.send(&support::get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(advertised(&h1.response().await.unwrap()), None);
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         assert_matches!(h1.collect(&mut region).await.unwrap(), Collect::Complete(None));
@@ -222,12 +212,12 @@ fn a_server_serves_each_version_with_one_handler_and_advertises_http3_only_while
         server.serve_http3(endpoint.clone(), Duration::from_secs(60), answer);
         let value = format!("h3=\":{port}\"; ma=60").into_bytes();
         // Each later response over TCP advertises the endpoint: on the connection before it, too.
-        h1.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        h1.send(&support::get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(advertised(&h1.response().await.unwrap()), Some(value.clone()));
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         assert_matches!(h1.collect(&mut region).await.unwrap(), Collect::Complete(None));
         let h2 = support::h2_client(Transport::Tls, address).await;
-        let mut exchange = h2.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut exchange = h2.send(&support::get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(advertised(&exchange.response().await.unwrap()), Some(value));
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         assert_matches!(exchange.collect(&mut region).await.unwrap(), Collect::Complete(None));

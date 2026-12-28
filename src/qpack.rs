@@ -72,8 +72,11 @@
 //! // The settings that the peer's decoder sent.
 //! encoder.set_peer(Settings { table_bytes: 4096, blocked_streams: 16 })?;
 //!
-//! let line = |name, value| FieldLine { name, value, never_indexed: false };
-//! let request = [line(b":method", b"GET"), line(b":path", b"/notes"), line(b"x-trace", b"7f3a")];
+//! let request = [
+//!     FieldLine::new(b":method", b"GET"),
+//!     FieldLine::new(b":path", b"/notes"),
+//!     FieldLine::new(b"x-trace", b"7f3a"),
+//! ];
 //! let region = || WriteLoan::new(Backing::from(Vec::with_capacity(256)));
 //! let (mut section, mut encoder_stream, mut decoder_stream) = (region(), region(), region());
 //! let prefix = encoder.encode(0, request.iter().copied(), &mut section, &mut encoder_stream)?;

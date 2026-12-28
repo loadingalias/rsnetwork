@@ -43,13 +43,13 @@ use rsnetwork::h1;
 use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::{self, Response};
-use rsnetwork::tls::{self, CertificateDer, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions};
+use rsnetwork::tls::{self, ServerConfig, ServerOptions};
 use rsnetwork::value::{Authority, Field, Scheme, Status};
 use rsnetwork_tokio::client::{Client, Dialer};
 use rsnetwork_tokio::quic::{Endpoint, Settings};
 use rsnetwork_tokio::server::{Exchange, Report, Server};
 use rsnetwork_tokio::{Blocking, Clock, Pools};
-use support::{At, PATIENCE, SERVER, Transport, budget, on_each_runtime};
+use support::{At, PATIENCE, SERVER, Transport, VALID, budget, identity, on_each_runtime};
 use tokio::sync::Notify;
 
 const ROTATED: (&[u8], &[u8]) = (
@@ -71,21 +71,11 @@ fn pools() -> Pools {
     )
 }
 
-/// An HTTP/3 server endpoint on loopback with the certificate and the key of `identity`.
-fn endpoint(identity: (&[u8], &[u8])) -> Endpoint {
+/// An HTTP/3 server endpoint on loopback with the certificate and the key of `leaf`.
+fn endpoint(leaf: (&[u8], &[u8])) -> Endpoint {
     let config = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(identity.0.to_vec())],
-            key: PrivateKeyDer::try_from(identity.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[b"h3"],
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(identity(leaf), &[b"h3"], &budget())
     })
     .unwrap();
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
@@ -303,7 +293,7 @@ async fn ask<D: rsnetwork::bind::auto::Dialer, T>(
     let request = Request {
         authority: Authority::new(authority.as_bytes()).unwrap(),
         target: rsnetwork::value::Target::new(target).unwrap(),
-        ..support::get()
+        ..support::get(b"/")
     };
     let mut operation = Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(16).unwrap());
     let mut sent = client.send(follow(Scheme::HTTPS, &request), &mut operation).await?;
@@ -324,7 +314,7 @@ async fn send_under<D: rsnetwork::bind::auto::Dialer>(
     let authority = format!("server.test:{port}");
     let request = Request {
         authority: Authority::new(authority.as_bytes()).unwrap(),
-        ..support::get()
+        ..support::get(b"/")
     };
     let rules = Rules {
         egress: Some(egress),

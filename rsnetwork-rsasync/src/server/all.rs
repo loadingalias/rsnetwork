@@ -5,7 +5,6 @@ use core::future::poll_fn;
 use core::mem::DropGuard;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
-use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
 use std::io;
@@ -23,7 +22,7 @@ use rsnetwork::quic;
 use rsnetwork::server::{Advertisement, AltSvc, Closed, Http as Core};
 use rsnetwork::time::Deadline;
 
-use super::{Counts, Ending, Serves, Signal, Tally, run};
+use super::{Counts, Ending, Event, Serves, Signal, Tally, run};
 use crate::local::Accept;
 use crate::movable::spawn_refusal;
 use crate::quic::{Endpoint, Http3, Settings, Socket, group};
@@ -366,7 +365,7 @@ fn advertise(mut server: Core, advert: &Arc<Advertisement>) -> Core {
 
 /// Use the same places, close signal and handler tasks as the TCP accept loop.
 async fn accept_quic<S: Tcp>(
-    endpoint: Endpoint<S::Datagram>,
+    mut endpoint: Endpoint<S::Datagram>,
     tally: Tally<S>,
     shared: Arc<Shared>,
     index: usize,
@@ -375,26 +374,8 @@ async fn accept_quic<S: Tcp>(
     let tally = DropGuard::new(S::rc(tally), |tally| tally.cancel());
     let advert = poll_fn(|cx| shared.start.poll(index, cx).map_or(Poll::Pending, Poll::Ready)).await;
     let accepting = DropGuard::new(advert, |advert| advert.set(None));
-    loop {
-        let mut accepted = pin!(endpoint.accept_http3());
-        let next = poll_fn(|cx| {
-            if shared.stop.poll(index, cx).is_some() {
-                return Poll::Ready(None);
-            }
-            if tally.full(cx) {
-                return Poll::Pending;
-            }
-            accepted.as_mut().poll(cx).map(Result::ok)
-        })
-        .await;
-        let Some(connection) = next else { break };
-        if let Some(ending) = Tally::<S>::reserve(&tally) {
-            let place = ending.place();
-            if let Some(task) = serve(connection, ending) {
-                tally.started(place, task);
-            }
-        }
-    }
+    let next = async |endpoint: &mut Endpoint<_>| endpoint.accept_http3().await.map_or(Event::Close, Event::Accepted);
+    super::accept::<S, _, _>(&*tally, (&shared.stop, index), (&mut endpoint, next), serve).await;
     drop(accepting);
     let mut counts = tally.drain(&shared.stop, index).await;
     if endpoint.close(rsnetwork::h3::Code::NoError as u64).await.is_err() {

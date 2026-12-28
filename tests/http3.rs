@@ -25,10 +25,15 @@ use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Kind, queued};
 use rsnetwork::h3::{self, Code};
 use rsnetwork::message::{RequestHead, ResponseHead, Stream, Version};
+use rsnetwork::qpack::FieldLine;
 use rsnetwork::quic::{self, frame::Direction};
 use rsnetwork::server::{Closed, Delivery, Http3, Response};
 use rsnetwork::time::{Deadline, Instant};
-use rsnetwork::value::{Authority, Field, Method, Status, Target};
+use rsnetwork::value::{Field, Method, Status};
+
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{get, later, ok};
 
 const BODY_BYTES: u64 = 1 << 20;
 /// A response that one congestion window does not hold.
@@ -275,28 +280,6 @@ fn carry(
     panic!("the exchange did not reach a wait");
 }
 
-fn later() -> Deadline {
-    Deadline::at(ms(60_000))
-}
-
-fn get(target: &'static [u8]) -> Request<'static> {
-    Request {
-        method: Method::GET,
-        target: Target::new(target).unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    }
-}
-
-fn ok(length: Option<u64>) -> Response<'static> {
-    Response {
-        status: Status::OK,
-        fields: &[],
-        length,
-    }
-}
-
 /// NET Instrumentation Hook: each event of HTTP/3 comes once, at its code point: the end of the
 /// QUIC handshake establishes each connection, and the close of the client ends both.
 #[cfg(feature = "hook")]
@@ -388,6 +371,7 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
 #[cfg(feature = "websocket")]
 #[test]
 fn a_client_opens_no_socket_when_the_settings_of_the_server_do_not_allow_it() {
+    use rsnetwork::value::{Authority, Target};
     use rsnetwork::websocket::{self, ChaCha20Rng, Opening};
 
     let opening = Opening::new(websocket::Request {
@@ -868,18 +852,17 @@ fn each_early_hint_comes_in_order_before_the_final_head() {
     };
     transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
     let id = requests[0];
-    let line = |name, value| rsnetwork::qpack::FieldLine {
-        name,
-        value,
-        never_indexed: false,
-    };
     for (status, link, end) in [
         (&b"103"[..], &b"</a.css>"[..], false),
         (b"103", b"</b.js>", false),
         (b"200", b"</c>", true),
     ] {
         server
-            .headers(id, &[line(b":status", status), line(b"link", link)], end)
+            .headers(
+                id,
+                &[FieldLine::new(b":status", status), FieldLine::new(b"link", link)],
+                end,
+            )
             .unwrap();
         transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
     }

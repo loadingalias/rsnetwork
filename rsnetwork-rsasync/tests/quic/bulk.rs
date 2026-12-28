@@ -44,8 +44,7 @@ use rsnetwork::quic::attached::{self, ChannelId, PayloadsSealed};
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Trust,
+    CertificateDer, ClientConfig, ClientOptions, Identity, PrivateKeyDer, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork_rsasync::Clock;
 use rsnetwork_rsasync::quic::Socket;
@@ -109,20 +108,14 @@ fn report(line: &str) {
 /// Serves one connection at a time, until the process ends.
 async fn server(address: SocketAddr, tls: &Path) -> Result<()> {
     let budget = budget()?;
-    let config = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
+    let config = ServerConfig::new(ServerOptions::new(
+        Identity {
             chain: vec![CertificateDer::from(std::fs::read(tls.join("server.der"))?)],
             key: PrivateKeyDer::try_from(std::fs::read(tls.join("server.key.der"))?)?,
         },
-        client_roots: None,
-        protocols: &[ALPN],
-        resumption: Resumption::Off,
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?;
+        &[ALPN],
+        &budget,
+    ))?;
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT)?);
     let listener = quic::Endpoint::new(&config, keys, 0, EndpointLimits::default(), LIMITS, &budget)?;
     let (socket, counts) = Counted::bind(address).await?;
@@ -205,17 +198,11 @@ async fn send(
 /// stream, and prints its line.
 async fn client(server: SocketAddr, tls: &Path, bytes: u64, channel: bool) -> Result<()> {
     let budget = budget()?;
-    let config = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(std::fs::read(tls.join("ca.der"))?)]),
-        identity: None,
-        protocols: &[ALPN],
-        resumption: Resumption::Off,
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?;
+    let config = ClientConfig::new(ClientOptions::new(
+        Trust::Roots(&[CertificateDer::from(std::fs::read(tls.join("ca.der"))?)]),
+        &[ALPN],
+        &budget,
+    ))?;
     let any = match server.ip() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),

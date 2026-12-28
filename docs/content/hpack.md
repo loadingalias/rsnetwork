@@ -63,11 +63,10 @@ let mut encoder = Encoder::new(4096, &budget)?;
 let limits = Limits { table_bytes: 4096, list_bytes: 16 * 1024, work: 64 * 1024 };
 let mut decoder = Decoder::new(limits, &budget)?;
 
-let line = |name, value| FieldLine { name, value, never_indexed: false };
 let request = [
-    line(b":method", b"GET"),
-    line(b":path", b"/notes"),
-    line(b"authorization", b"Bearer mF_9.B5f-4.1JqM"),
+    FieldLine::new(b":method", b"GET"),
+    FieldLine::new(b":path", b"/notes"),
+    FieldLine::new(b"authorization", b"Bearer mF_9.B5f-4.1JqM"),
 ];
 let mut out = WriteLoan::new(Backing::from(Vec::with_capacity(256)));
 encoder.encode(request.iter().copied(), &mut out)?;

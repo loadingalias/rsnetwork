@@ -55,7 +55,7 @@ const CONNECTIONS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 fn request(target: &'static [u8]) -> Request<'static> {
     Request {
         target: Target::new(target).unwrap(),
-        ..get()
+        ..get(b"/")
     }
 }
 
@@ -443,14 +443,14 @@ each_mode! {
             let waiting = mode::spawn({
                 let client = client.clone();
                 async move {
-                    let mut exchange = client.send(&get(), Clock.deadline(PATIENCE)).await?;
+                    let mut exchange = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await?;
                     exchange.response().await.map(drop)
                 }
             });
             let request = Request {
                 method: Method::POST,
                 length: Some((REGIONS * SIZE) as u64),
-                ..get()
+                ..get(b"/")
             };
             let mut exchange = within(client.send(&request, Clock.deadline(PATIENCE)))
                 .await

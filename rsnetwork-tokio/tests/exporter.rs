@@ -42,7 +42,7 @@ fn both_ends_of_each_tls_connection_derive_the_same_material_and_tcp_has_none() 
                 derived
             });
             let mut client = support::client(transport, address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             client.response().await.unwrap();
             let derived = material(|output| client.export(LABEL, CONTEXT, output));
             derived_tx.send(()).unwrap();
@@ -67,7 +67,7 @@ fn both_ends_of_each_tls_connection_derive_the_same_material_and_tcp_has_none() 
                 derived
             });
             let client = support::h2_client(transport, address).await;
-            let mut exchange = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            let mut exchange = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             exchange.response().await.unwrap();
             let derived = material(|output| client.export(LABEL, CONTEXT, output));
             derived_tx.send(()).unwrap();

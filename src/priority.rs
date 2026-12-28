@@ -110,11 +110,10 @@ impl Priority {
 
     /// The field line `priority` that sends this priority, for the fields of a request.
     pub fn field(self) -> Field<'static> {
-        Field {
-            name: b"priority",
-            value: FIELDS[usize::from(self.urgency.0)][usize::from(self.incremental)],
-            never_indexed: false,
-        }
+        Field::trusted(
+            b"priority",
+            FIELDS[usize::from(self.urgency.0)][usize::from(self.incremental)],
+        )
     }
 }
 

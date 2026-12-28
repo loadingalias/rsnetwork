@@ -19,23 +19,18 @@ use crate::server::Response;
 use crate::value::{Authority, Field, Method, Status, Target, is_token};
 
 const WEBSOCKET: &[u8] = b"websocket";
-const VERSION: Field<'static> = field(b"sec-websocket-version", b"13");
+const VERSION: Field<'static> = Field::trusted(b"sec-websocket-version", b"13");
 /// The fields that ask for the protocol, or name it, on HTTP/1.1.
-const UPGRADE: [Field<'static>; 2] = [field(b"upgrade", WEBSOCKET), field(b"connection", b"upgrade")];
+const UPGRADE: [Field<'static>; 2] = [
+    Field::trusted(b"upgrade", WEBSOCKET),
+    Field::trusted(b"connection", b"upgrade"),
+];
 const PROTOCOL: &[u8] = b"sec-websocket-protocol";
 
 const HANDSHAKE: Error = Error::new(
     Kind::Malformed,
     "the answer of the server is not a valid WebSocket handshake",
 );
-
-const fn field<'a>(name: &'a [u8], value: &'a [u8]) -> Field<'a> {
-    Field {
-        name,
-        value,
-        never_indexed: false,
-    }
-}
 
 /// Whether a list field `name` has `element`, ignoring ASCII case.
 fn lists(fields: &Fields<'_>, name: &[u8], element: &[u8]) -> bool {
@@ -168,9 +163,9 @@ impl Answer<'_> {
         fields.extend(
             self.accept
                 .as_ref()
-                .map(|digest| field(b"sec-websocket-accept", digest)),
+                .map(|digest| Field::trusted(b"sec-websocket-accept", digest)),
         );
-        fields.extend(self.protocol.map(|name| field(PROTOCOL, name.as_bytes())));
+        fields.extend(self.protocol.map(|name| Field::trusted(PROTOCOL, name.as_bytes())));
         fields
     }
 
@@ -259,7 +254,7 @@ impl<'a> Opening<'a> {
     fn request<T>(&self, method: Method<'_>, first: &[Field<'_>], send: impl FnOnce(&client::Request<'_>) -> T) -> T {
         let mut fields = [first, &[VERSION], self.request.fields].concat();
         if !self.offer.is_empty() {
-            fields.push(field(PROTOCOL, self.offer.as_bytes()));
+            fields.push(Field::trusted(PROTOCOL, self.offer.as_bytes()));
         }
         send(&client::Request {
             method,
@@ -278,7 +273,7 @@ impl<'a> Opening<'a> {
         now: Instant,
     ) -> Result<bool, Error> {
         let [upgrade, connection] = UPGRADE;
-        let first = [upgrade, connection, field(b"sec-websocket-key", &self.key)];
+        let first = [upgrade, connection, Field::trusted(b"sec-websocket-key", &self.key)];
         self.request(Method::GET, &first, |request| client.send(request, deadline, now))
     }
 
@@ -292,7 +287,12 @@ impl<'a> Opening<'a> {
         now: Instant,
     ) -> Result<Option<Stream>, Error> {
         self.request(Method::CONNECT, &[], |request| {
-            client.open(request, &[field(b":protocol", WEBSOCKET)], deadline.into(), now)
+            client.open(
+                request,
+                &[Field::trusted(b":protocol", WEBSOCKET)],
+                deadline.into(),
+                now,
+            )
         })
     }
 
@@ -310,7 +310,7 @@ impl<'a> Opening<'a> {
             client.open(
                 transport,
                 request,
-                &[field(b":protocol", WEBSOCKET)],
+                &[Field::trusted(b":protocol", WEBSOCKET)],
                 deadline.into(),
                 now,
             )

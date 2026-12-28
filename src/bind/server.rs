@@ -3,8 +3,6 @@
 //! Tower service.
 
 use core::fmt;
-#[cfg(feature = "http")]
-use core::future::poll_fn;
 use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 #[cfg(feature = "tower")]
@@ -28,7 +26,7 @@ use crate::host::{Io as _, Pools};
 #[cfg(feature = "tower")]
 use crate::http::tower::{self, ReadBody, RequestBody, Service};
 #[cfg(feature = "http")]
-use crate::http::{self, Adapter, Respond};
+use crate::http::{self, Adapter, Respond, pace, same_calls};
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
 use crate::server::{self, Closed, Delivery, Response};
@@ -39,11 +37,6 @@ use crate::value::{Field, MethodKind, Status};
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
-
-/// The regions of a response body that the response loop of a mount sends before it lets the
-/// other tasks of the thread run.
-#[cfg(feature = "http")]
-const REGIONS_PER_YIELD: u32 = 32;
 
 /// The first polls that a connection makes before it lets the other tasks of its thread run.
 const FIRST_POLLS_MAX: u32 = 32;
@@ -483,17 +476,9 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
         let (stream, end) = (self.stream, &mut self.end);
         let step = self.handle.until(Waits::Stream(stream), |server, now| {
-            let read = server.read_into(stream, now, region)?;
-            if let Read::Done(outcome) = read {
-                *end = Some(outcome.clone());
-            }
-            Ok(BodyStep::of(&read))
+            Ok(BodyStep::keep(&server.read_into(stream, now, region)?, end))
         });
-        Ok(match step.await?.ok_or(ENDED)? {
-            BodyStep::Bytes(count) => Read::Bytes(count),
-            BodyStep::Full => Read::Full,
-            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
-        })
+        Ok(step.await?.ok_or(ENDED)?.read(&self.end))
     }
 
     /// Collects the request body into `region`, whose free capacity bounds it. It waits until the
@@ -691,52 +676,9 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
 
 #[cfg(feature = "http")]
 impl<B: Share<Connection = server::Http>> Respond for Exchange<B> {
-    fn head(&self) -> &RequestHead {
-        Self::head(self)
-    }
+    same_calls!();
 
-    async fn accept(&mut self) -> Result<(), Error> {
-        Self::accept(self).await
-    }
-
-    async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        Self::respond(self, response).await
-    }
-
-    async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        Self::respond_streaming(self, response).await
-    }
-
-    async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        Self::write(self, data).await
-    }
-
-    async fn finish(&mut self) -> Result<(), Error> {
-        Self::finish(self).await
-    }
-
-    async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
-        Self::finish_with_trailers(self, trailers).await
-    }
-
-    // Takes one unit of the cooperative budget of the task for each region, and lets the other
-    // tasks of the thread run after each `REGIONS_PER_YIELD` regions, so a body whose regions
-    // are ready at once does not hold the thread.
     async fn yield_now(&mut self) {
-        poll_fn(B::proceed).await;
-        self.regions = self.regions.wrapping_add(1);
-        if !self.regions.is_multiple_of(REGIONS_PER_YIELD) {
-            return;
-        }
-        let mut yielded = false;
-        poll_fn(|cx| {
-            if yielded {
-                return Poll::Ready(());
-            }
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
+        pace(&mut self.regions, B::proceed).await;
     }
 }

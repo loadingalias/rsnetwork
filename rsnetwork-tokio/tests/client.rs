@@ -109,7 +109,7 @@ fn a_slow_body_meets_its_original_deadline_with_its_partial_progress() {
             });
             let mut client = support::client(transport, address).await;
             let started = Instant::now();
-            client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(DEADLINE)).await.unwrap();
             client.response().await.unwrap();
             let mut region = WriteLoan::new(Vec::with_capacity(256));
             while region.filled().len() < 10 {
@@ -145,7 +145,7 @@ fn a_close_after_the_deadline_gives_the_deadline_while_the_body_still_comes() {
                 }
             });
             let mut client = support::client(transport, address).await;
-            client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(DEADLINE)).await.unwrap();
             client.response().await.unwrap();
             let mut region = WriteLoan::new(Vec::with_capacity(1 << 20));
             let error = client.collect(&mut region).await.unwrap_err();
@@ -170,7 +170,7 @@ fn over_tls_the_deadline_covers_the_handshake() {
         });
         let mut client = support::client(Transport::Tls, address).await;
         let started = Instant::now();
-        client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(DEADLINE)).await.unwrap();
         let error = client.response().await.unwrap_err();
         assert_eq!(
             (error.kind(), error.reason()),
@@ -210,10 +210,10 @@ fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
             };
             let mut client = support::client(transport, address).await;
             let deadline = Clock.deadline(PATIENCE);
-            client.send(&get(), deadline).await.unwrap();
+            client.send(&get(b"/"), deadline).await.unwrap();
             client.response().await.unwrap();
             assert!(body(&mut client, 8).await.starts_with(&[b'a'; 8]), "{transport:?}");
-            client.send(&get(), deadline).await.unwrap();
+            client.send(&get(b"/"), deadline).await.unwrap();
             client.response().await.unwrap();
             let mut region = WriteLoan::new(Vec::with_capacity(64));
             let collected = client.collect(&mut region).await.unwrap();
@@ -242,10 +242,10 @@ fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
                 });
             }
             let mut client = support::client(transport, address).await;
-            client.send(&get(), deadline).await.unwrap();
+            client.send(&get(b"/"), deadline).await.unwrap();
             client.response().await.unwrap();
             assert!(matches!(client.next().await.unwrap(), Part::Data(_)), "{transport:?}");
-            let error = client.send(&get(), deadline).await.unwrap_err();
+            let error = client.send(&get(b"/"), deadline).await.unwrap_err();
             assert_eq!(
                 (error.kind(), error.reason()),
                 (Kind::Misuse, "the connection ended: make a new client"),
@@ -263,7 +263,7 @@ fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify()
         let (listener, address) = support::listener().await;
         until_close(listener);
         let mut client = support::client(Transport::Tls, address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         client.response().await.unwrap();
         assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
         let end = client.next().await.unwrap();
@@ -274,7 +274,7 @@ fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify()
         until_close(listener);
         let proxy = Proxy::new(address, Last::Cut);
         let mut client = support::client(Transport::Tls, proxy.address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         client.response().await.unwrap();
         assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
         let end = client.next().await.unwrap();
@@ -301,7 +301,7 @@ fn a_close_after_the_exchange_sends_close_notify_and_releases_the_client() {
         });
         let proxy = Proxy::new(address, Last::Forward);
         let mut client = support::client(Transport::Tls, proxy.address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         client.response().await.unwrap();
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         assert!(matches!(
@@ -333,12 +333,10 @@ fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
             socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
             socket.write_all(UNTIL_CLOSE).unwrap();
             resets.recv_timeout(PATIENCE).unwrap();
-            socket2::SockRef::from(&socket)
-                .set_linger(Some(Duration::ZERO))
-                .unwrap();
+            support::reset_at_close(&socket);
         });
         let mut client = support::client(Transport::Plain, address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         client.response().await.unwrap();
         assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
         reset.send(()).unwrap();
@@ -351,7 +349,7 @@ fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
         until_close(listener);
         let proxy = Proxy::new(address, Last::Reset);
         let mut client = support::client(Transport::Tls, proxy.address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         client.response().await.unwrap();
         assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
         proxy.reset.send(()).unwrap();
@@ -373,7 +371,7 @@ fn a_reset_before_the_response_ends_the_call_at_once_and_not_at_its_deadline() {
                 drop(server.request().await.unwrap().expect("a request"));
             });
             let mut client = support::client(transport, address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             let error = client.response().await.unwrap_err();
             assert_eq!(error.kind(), Kind::Uncertain, "{transport:?}: {error:?}");
         }
@@ -478,7 +476,7 @@ fn lookup_and_connect_share_the_work_budget_with_the_ensuing_http_exchange() {
             .unwrap();
         assert_eq!((op.remaining(), op.occupied()), (0, 0));
         let mut http = Http1::new(support::core_client(Transport::Plain), socket, support::pools(&mem)).unwrap();
-        http.send(&get(), &op).await.unwrap();
+        http.send(&get(b"/"), &op).await.unwrap();
         assert_eq!(http.response().await.unwrap().status().code(), 200);
         let mut data = WriteLoan::new(Vec::with_capacity(2));
         assert!(matches!(
@@ -515,7 +513,7 @@ fn the_awaited_call_gives_each_early_hint_and_then_none_at_the_final_head() {
                 .unwrap();
         });
         let mut client = support::client(Transport::Plain, address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         for hint in [&b"</a.css>"[..], b"</b.js>"] {
             let next = client.informational().await.unwrap();
             assert!(

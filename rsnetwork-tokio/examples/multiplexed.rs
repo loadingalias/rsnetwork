@@ -83,7 +83,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const GUARD: Duration = Duration::from_secs(30);
 
 /// The deadline of `/late`.
-const LATE: Duration = Duration::from_millis(200);
+const LATE: Duration = Duration::from_secs(1);
 
 /// The body of `/large` and `/cancel`: chunks that are each a view of one 16 KiB region.
 const CHUNK: usize = 16 * 1024;

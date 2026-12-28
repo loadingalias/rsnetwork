@@ -8,33 +8,25 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Framing, Limits, Server, ServerEvent};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::h1::{BodyLimits, Framing, Server, ServerEvent};
+use rsnetwork::time::Instant;
 use rsnetwork::value::Status;
 
 mod counting;
-mod plumbing;
 
 use counting::allocations;
-use plumbing::{ENDPOINT, received};
 
-const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{ENDPOINT, HEAD, at, received};
 
 const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
     drain_bytes: 1 << 16,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
+    ..fixtures::BODY
 };
 
 /// The time of the host, which the tests keep at the start of their clock.
-const NOW: Option<Instant> = Some(Instant::new(ClockDomain::new(1, Suspend::Pauses), 0));
+const NOW: Option<Instant> = Some(at(0));
 
 /// The queues of a connection, with a budget of their own, so that a test of an engine budget
 /// sees only the charges of the engine.
@@ -61,7 +53,7 @@ fn a_slow_peer_retains_one_charged_head_and_is_refused_at_its_limit() {
         frames: 1 << 10,
         visits: 1 << 12,
     };
-    let mut server = Server::new(LIMITS, BODY, turn, &outbound, &budget).unwrap();
+    let mut server = Server::new(HEAD, BODY, turn, &outbound, &budget).unwrap();
     let admitted = budget.available();
     let head = [b"GET /".as_slice(), &[b'a'; 2048]].concat();
     // One join holds the head: its charge, the head limit and the lease of the join, stays the
@@ -71,10 +63,10 @@ fn a_slow_peer_retains_one_charged_head_and_is_refused_at_its_limit() {
         inbound.push(received(&[*byte])).unwrap();
         let (event, turn) = server.drive(&mut inbound, &mut outbound, NOW);
         assert!(event.is_none(), "byte {at}");
-        if at + 1 < LIMITS.head_bytes {
+        if at + 1 < HEAD.head_bytes {
             assert_eq!(turn.progress, Progress::Blocked(Blocked::Input), "byte {at}");
             let charged = admitted - budget.available();
-            assert!(charged > LIMITS.head_bytes as u64, "byte {at}: {charged}");
+            assert!(charged > HEAD.head_bytes as u64, "byte {at}: {charged}");
             assert_eq!(*join.get_or_insert(charged), charged, "byte {at}");
             assert!(inbound.front().is_none(), "byte {at}");
         } else {
@@ -102,7 +94,7 @@ fn a_turn_with_more_work_than_its_limit_stops_and_reports_the_rest() {
         frames: 10,
         visits: 10,
     };
-    let mut server = Server::new(LIMITS, BODY, turn, &outbound, &budget).unwrap();
+    let mut server = Server::new(HEAD, BODY, turn, &outbound, &budget).unwrap();
     inbound
         .push(received(
             b"POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -156,7 +148,7 @@ fn a_turn_with_more_work_than_its_limit_stops_and_reports_the_rest() {
         visits: 10,
     };
     let (mut inbound, mut outbound) = queues();
-    let mut server = Server::new(LIMITS, BODY, turn, &outbound, &budget).unwrap();
+    let mut server = Server::new(HEAD, BODY, turn, &outbound, &budget).unwrap();
     inbound
         .push(received(b"PUT /up HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n"))
         .unwrap();
@@ -195,7 +187,7 @@ fn a_refused_admission_is_an_overload_and_allocates_nothing() {
         [
             Inbound::new(limit, &poor).err().map(|error| error.kind()),
             Outbound::new(limit, &poor).err().map(|error| error.kind()),
-            Server::new(LIMITS, BODY, turn, &outbound, &poor)
+            Server::new(HEAD, BODY, turn, &outbound, &poor)
                 .err()
                 .map(|error| error.kind()),
         ]
@@ -221,13 +213,13 @@ fn empty_lines_before_a_request_line_count_against_the_head_limit() {
         [b"\r\nGET /", &target[..], b" HTTP/1.1\r\nHost: a\r\n\r\n"].concat()
     };
     for (input, accepted) in [
-        (b"\r\n".repeat(LIMITS.head_bytes / 2 + 1), false),
-        (after_an_empty_line(LIMITS.head_bytes - 2), true),
-        (after_an_empty_line(LIMITS.head_bytes - 1), false),
+        (b"\r\n".repeat(HEAD.head_bytes / 2 + 1), false),
+        (after_an_empty_line(HEAD.head_bytes - 2), true),
+        (after_an_empty_line(HEAD.head_bytes - 1), false),
     ] {
         let budget = Budget::new(NonZeroU64::new(1 << 20).unwrap());
         let (mut inbound, mut outbound) = queues();
-        let mut server = Server::new(LIMITS, BODY, turn, &outbound, &budget).unwrap();
+        let mut server = Server::new(HEAD, BODY, turn, &outbound, &budget).unwrap();
         inbound.push(received(&input)).unwrap();
         let (event, turn) = server.drive(&mut inbound, &mut outbound, NOW);
         if accepted {

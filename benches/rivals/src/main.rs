@@ -760,11 +760,7 @@ impl Set {
     fn lines(&self) -> Vec<Vec<FieldLine<'_>>> {
         let mut requests = vec![Vec::new(); REQUESTS];
         for (request, name, value) in &self.fields {
-            requests[*request].push(FieldLine {
-                name,
-                value,
-                never_indexed: false,
-            });
+            requests[*request].push(FieldLine::new(name, value));
         }
         requests
     }

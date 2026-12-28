@@ -23,42 +23,28 @@ use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, Outgoing, Side};
 use rsnetwork::quic::params::{Migration, ParameterError, Parameters, PreferredAddress, Sender};
 use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCode, Limits, Path, PeerClose};
-use rsnetwork::time::{ClockDomain, Instant, Suspend};
+use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    Authentication, ClassicalSelection, ClientConfig, ClientOptions, Entropy, ExportError, Group, Handshake, Identity,
-    KeyExchangeProfile, PrivateKeyDer, Profile, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions, Trust,
+    Authentication, ClassicalSelection, ClientConfig, ClientOptions, ExportError, Group, Handshake, KeyExchangeProfile,
+    Profile, RESERVED_LABEL_PREFIX, Resumption, ServerConfig, ServerOptions, Trust,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
 #[path = "fixtures/suites.rs"]
 mod suites;
-use fixtures::budget;
-use fixtures::{At, certificate};
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const OTHER_CA: &[u8] = include_bytes!("tls/other-ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-const MLDSA_CA: &[u8] = include_bytes!("tls/mldsa-ca.der");
-const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("tls/mldsa-intermediate.der");
-const MLDSA44: (&[u8], &[u8]) = (include_bytes!("tls/mldsa44.der"), include_bytes!("tls/mldsa44.key.der"));
-const MLDSA65: (&[u8], &[u8]) = (include_bytes!("tls/mldsa65.der"), include_bytes!("tls/mldsa65.key.der"));
-const MLDSA87: (&[u8], &[u8]) = (include_bytes!("tls/mldsa87.der"), include_bytes!("tls/mldsa87.key.der"));
+use fixtures::tls::{
+    At, CA, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, SERVER, VALID, certificate, issued,
+};
+use fixtures::{at, budget};
 
 /// A leaf certificate and its key.
 type Leaf = (&'static [u8], &'static [u8]);
 /// The certificates of a server after its leaf.
 type Chain = &'static [&'static [u8]];
 
-/// 2027-01-01, inside the validity of each certificate.
-const VALID: u64 = 1_798_761_600;
 const ALPN: &[u8] = b"h3";
 const SESSIONS: Resumption = Resumption::Process(NonZeroUsize::new(8).unwrap());
-
-/// The instant `ms` milliseconds after the start of the clock of each test.
-fn at(ms: u64) -> Instant {
-    Instant::new(ClockDomain::new(1, Suspend::Pauses), ms * 1_000_000)
-}
 
 /// The path from the local port `local` to the port `peer`, on the loopback address.
 fn path(local: u16, peer: u16) -> Path {
@@ -83,14 +69,9 @@ fn client_profile(root: &[u8], resumption: Resumption, profile: Profile<'_>) -> 
 fn client_trust(trust: Trust<'_>, resumption: Resumption, profile: Profile<'_>) -> ClientConfig {
     ClientConfig::new(ClientOptions {
         profile,
-        trust,
-        identity: None,
-        protocols: &[ALPN],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(trust, &[ALPN], &budget())
     })
     .unwrap()
 }
@@ -100,27 +81,12 @@ fn server_config(leaf: (&[u8], &[u8]), chain: &[&[u8]], resumption: Resumption) 
     server_profile(leaf, chain, resumption, Profile::default())
 }
 
-fn server_profile(
-    (leaf, key): (&[u8], &[u8]),
-    chain: &[&[u8]],
-    resumption: Resumption,
-    profile: Profile<'_>,
-) -> ServerConfig {
-    let mut certificates = vec![certificate(leaf)];
-    certificates.extend(chain.iter().map(|der| certificate(der)));
+fn server_profile(leaf: (&[u8], &[u8]), chain: &[&[u8]], resumption: Resumption, profile: Profile<'_>) -> ServerConfig {
     ServerConfig::new(ServerOptions {
         profile,
-        identity: Identity {
-            chain: certificates,
-            key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[ALPN],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(issued(leaf, chain), &[ALPN], &budget())
     })
     .unwrap()
 }

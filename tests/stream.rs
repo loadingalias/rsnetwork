@@ -6,115 +6,51 @@
 
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroUsize};
-use core::time::Duration;
 use std::assert_matches;
 use std::sync::Arc;
 
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
-use rsnetwork::drive::{Ecn, Endpoint, Kind, Received, TurnLimits};
+use rsnetwork::drive::{Kind, Received};
 use rsnetwork::host::Io as _;
 use rsnetwork::tls::{
-    Authentication, CertificateDer, ClientConfig, ClientOptions, Closure, Entropy, Group, Identity, Limits, Peer,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, Trust, Verifier,
+    Authentication, ClientConfig, ClientOptions, Closure, Group, Peer, ServerConfig, ServerOptions, Stream,
+    StreamLimits, Trust, Verifier,
 };
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::At;
-use fixtures::{at, budget, clock, own_regions};
-
-const CA: &[u8] = include_bytes!("tls/ca.der");
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-const CLIENT: (&[u8], &[u8]) = (include_bytes!("tls/client.der"), include_bytes!("tls/client.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-const VALID: u64 = 1_798_761_600;
-
-const LIMITS: StreamLimits = StreamLimits {
-    tls: Limits {
-        input_bytes: 32 * 1024,
-        key_records_max: u64::MAX,
-        turn: TurnLimits {
-            bytes: 1 << 20,
-            frames: 1 << 10,
-            visits: 1 << 12,
-        },
-    },
-    queue: NonZeroUsize::new(16).unwrap(),
-    handshake_timeout: Some(Duration::from_secs(5)),
-};
+use fixtures::tls::{At, CA, CLIENT, SERVER, STREAM, VALID, certificate, identity};
+use fixtures::{ENDPOINT, at, budget, carry, clock, own_regions};
 
 /// The content of a full TLS record: 2^14 bytes (RFC 8446, section 5.1).
 const RECORD: usize = 1 << 14;
 
-const ENDPOINT: Endpoint = Endpoint {
-    peer: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 50_000),
-    local: core::net::SocketAddr::new(core::net::IpAddr::V4(core::net::Ipv4Addr::LOCALHOST), 5432),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-fn identity((chain, key): (&[u8], &[u8])) -> Identity {
-    Identity {
-        chain: vec![CertificateDer::from(chain.to_vec())],
-        key: PrivateKeyDer::try_from(key.to_vec()).unwrap(),
-    }
-}
-
 /// A client and a server stream. With `mutual`, the server asks for a client certificate, and the
 /// client has one.
 fn pair(mutual: bool) -> (Stream, Stream) {
-    pair_with(mutual, LIMITS)
+    pair_with(mutual, STREAM)
 }
 
 /// A client and a server stream, as [`pair`] makes them, with `limits` for the server.
 fn pair_with(mutual: bool, limits: StreamLimits) -> (Stream, Stream) {
-    let roots = [CertificateDer::from(CA.to_vec())];
+    let roots = [certificate(CA)];
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: identity(SERVER),
         client_roots: mutual.then_some(&roots[..]),
-        protocols: &[b"postgresql"],
-        resumption: Resumption::Off,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(identity(SERVER), &[b"postgresql"], &budget())
     })
     .unwrap();
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&roots),
         identity: mutual.then(|| identity(CLIENT)),
-        protocols: &[b"postgresql"],
-        resumption: Resumption::Off,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ClientOptions::new(Trust::Roots(&roots), &[b"postgresql"], &budget())
     })
     .unwrap();
     (
-        Stream::connect(&client, "server.test", LIMITS, clock(), &budget()).unwrap(),
+        Stream::connect(&client, "server.test", STREAM, clock(), &budget()).unwrap(),
         Stream::accept(&server, limits, clock(), &budget()).unwrap(),
     )
-}
-
-/// The transport accepts each output of `from`, and gives it to `to`. Gives whether a byte moved.
-fn carry(from: &mut Stream, to: &mut Stream) -> bool {
-    let mut moved = false;
-    while let Some(output) = from.output(&mut own_regions()) {
-        let received = Received {
-            region: Lease::from(output.region.bytes().to_vec()),
-            endpoint: ENDPOINT,
-            capacity: 1 << 20,
-        };
-        assert!(to.receive(received).is_ok(), "the stream takes the bytes");
-        from.ack(output.id, output.region.initialized()).unwrap();
-        moved = true;
-    }
-    moved
 }
 
 /// Reads `stream` until it waits: the bytes that came, and the outcome when it ended.
@@ -137,7 +73,7 @@ fn run(client: &mut Stream, server: &mut Stream) -> (Vec<u8>, Option<Outcome>) {
         let up = carry(client, server);
         outcome = outcome.or_else(|| read(server, &mut bytes));
         let down = carry(server, client);
-        if !up && !down {
+        if up + down == 0 {
             return (bytes, outcome);
         }
     }
@@ -327,7 +263,7 @@ fn a_received_region_larger_than_the_input_region_opens_in_turns() {
         records.extend_from_slice(output.region.bytes());
         client.ack(output.id, output.region.initialized()).unwrap();
     }
-    assert!(records.len() > LIMITS.tls.input_bytes);
+    assert!(records.len() > STREAM.tls.input_bytes);
     let received = Received {
         region: Lease::from(records),
         endpoint: ENDPOINT,
@@ -347,7 +283,7 @@ fn a_full_input_region_whose_records_wait_for_the_inbound_queue_lends_nothing_an
     // fills the queue, and the records after it wait in the input region.
     let limits = StreamLimits {
         queue: NonZeroUsize::MIN,
-        ..LIMITS
+        ..STREAM
     };
     let (mut client, mut server) = pair_with(false, limits);
     run(&mut client, &mut server);

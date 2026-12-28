@@ -44,7 +44,7 @@ fn a_gzip_body_decodes_from_its_received_parts_and_a_coded_range_never_decodes()
             server.close().await.unwrap();
         });
         let mut client = support::client(Transport::Plain, address).await;
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         let head = client.response().await.unwrap();
         let coding = Coding::of_response(&head).unwrap().expect("a coded body");
         let mut decoder = Decoder::new(coding, Limits::DEFAULT, &support::budget()).unwrap();
@@ -69,7 +69,7 @@ fn a_gzip_body_decodes_from_its_received_parts_and_a_coded_range_never_decodes()
         assert_eq!(decoder.finish(), Ok(()));
         assert!(decoded == TEXT);
         // A range of a coded body is a part of its coded stream.
-        client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+        client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         let head = client.response().await.unwrap();
         assert_eq!(Coding::of_response(&head), Err(Error::Range));
         client.close().await.unwrap();

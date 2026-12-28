@@ -5,13 +5,9 @@
 //! worker that started it, while the task goes on at another worker. So the binding has no logic
 //! of its own for a move.
 
-use core::future::poll_fn;
 use core::mem::DropGuard;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
-use core::pin::pin;
-use core::task::Poll;
-use std::io;
 use std::sync::Arc;
 
 use rsasync::movable::{TcpListener, TcpStream};
@@ -216,14 +212,6 @@ where
         .map_err(SpawnRefused::into_inner)
 }
 
-/// What the accept task waits for.
-enum Event {
-    Accepted(io::Result<TcpStream>),
-    /// The accept did not run: the listener refused it.
-    Refused,
-    Close,
-}
-
 /// Accepts the connections of `listener` with the places of `tally` until the close, and then
 /// drains and joins them. It gives the close of `signal` to its connections. Gives the counts of
 /// the server.
@@ -241,56 +229,15 @@ where
 {
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(Arc::new(tally), |tally| tally.cancel());
-    loop {
-        let event = {
-            let mut accepted = pin!(async {
-                match listener.accept() {
-                    Ok(accept) => match accept.await {
-                        Ok(accepted) => Event::Accepted(accepted.map(|(stream, _peer)| stream)),
-                        Err(_) => Event::Close,
-                    },
-                    Err(_) => Event::Refused,
-                }
-            });
-            poll_fn(|cx| {
-                if let Some(deadline) = signal.poll(0, cx) {
-                    tally.close(deadline);
-                    return Poll::Ready(Event::Close);
-                }
-                if tally.full(cx) {
-                    return Poll::Pending;
-                }
-                accepted.as_mut().poll(cx)
-            })
-            .await
-        };
-        match event {
-            Event::Close => break,
-            Event::Refused | Event::Accepted(Err(_)) => tally.refused(),
-            Event::Accepted(Ok(stream)) => {
-                // A place that the connection does not take goes back at the drop of its ending,
-                // which counts the connection as refused: when `make`, the stream, or the spawn
-                // refuses.
-                let Some(ending) = Tally::reserve(&*tally) else {
-                    tally.refused();
-                    continue;
-                };
-                let place = ending.place();
-                let Some(mut connection) = make()
-                    .ok()
-                    .and_then(|server| Http::new(server, stream, pools.clone()).ok())
-                else {
-                    continue;
-                };
-                connection.own_io();
-                // Start the connection on a parked worker when one is available.
-                if let Ok(task) = spawn_movable_spread(server::run(connection, handler.clone(), spawn_handler, ending))
-                {
-                    tally.started(place, task.cancel_handle());
-                }
-            }
-        }
-    }
+    let serve = move |stream, ending| {
+        let mut connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
+        connection.own_io();
+        // Start the connection on a parked worker when one is available.
+        let task = spawn_movable_spread(server::run(connection, handler.clone(), spawn_handler, ending)).ok()?;
+        Some(task.cancel_handle())
+    };
+    let next = async |listener: &mut TcpListener| server::accepted(listener.accept()).await;
+    server::accept(&*tally, (&signal, 0), (&mut listener, next), serve).await;
     // No more accepts: the listener closes. Each connection ends by the deadline of the close,
     // after its handler.
     if let Ok(close) = listener.close() {

@@ -211,11 +211,7 @@ impl Client {
         if outbound.free() == 0 {
             return Err(full());
         }
-        let host = Field {
-            name: b"host",
-            value: authority.as_bytes(),
-            never_indexed: false,
-        };
+        let host = Field::trusted(b"host", authority.as_bytes());
         let mut out = WriteLoan::new(head);
         let first = [host, authorization.unwrap_or(host)];
         let count = 1 + usize::from(authorization.is_some());

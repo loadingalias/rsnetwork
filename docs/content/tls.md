@@ -53,25 +53,13 @@ client with `Trust::System`. rscrypto then verifies each chain to one of them, f
 Verification makes no network request.
 
 ```rust
-use std::sync::Arc;
-
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::Error;
-use rsnetwork::tls::{Anchors, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Resumption, Trust};
+use rsnetwork::tls::{Anchors, ClientConfig, ClientOptions, Trust};
 
 fn client_config(budget: &Budget) -> Result<ClientConfig, Error> {
     let anchors = Anchors::system()?;
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::System(&anchors),
-        identity: None,
-        protocols: &[b"h2", b"http/1.1"],
-        resumption: Resumption::Off,
-        budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
+    ClientConfig::new(ClientOptions::new(Trust::System(&anchors), &[b"h2", b"http/1.1"], budget))
 }
 ```
 
@@ -137,33 +125,37 @@ one](pool.md#change-the-trust-roots-the-client-identity-or-the-profile).
 
 ## Configure each end
 
-Make one configuration for each end, and share it with each connection. Each configuration takes
-its choices explicitly, and it has its own provider. Nothing installs a provider for the process,
-and rustls 0.24 has no default provider of the process.
+Make one configuration for each end, and share it with each connection. Each configuration has its
+own provider. Nothing installs a provider for the process, and rustls 0.24 has no default provider of
+the process.
+
+`ClientOptions::new` and `ServerOptions::new` take the fields with no default. They need the
+`os-entropy` feature, which is on by default. To set another field, write
+`ClientOptions { resumption, ..ClientOptions::new(trust, protocols, &budget) }`.
 
 | `ClientOptions` field | Meaning |
 | --- | --- |
-| `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to offer |
+| `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to offer. Default: `Profile::default()` |
 | `trust` | `Trust::System(&anchors)`: the anchors of the system. `Trust::Roots(&roots)`: only these roots, at least one. `Trust::Host(&host)`: the [trust service of the operating system](host-trust.md) |
-| `identity` | The certificate chain and key of the client, for a server that asks for one (mTLS), or `None` |
+| `identity` | The certificate chain and key of the client, for a server that asks for one (mTLS). Default: `None` |
 | `protocols` | The ALPN names to offer, the most preferred first. Empty offers none |
-| `resumption` | `Resumption::Off`, or `Resumption::Process(n)` (see [Resumption](#resumption)) |
+| `resumption` | `Resumption::Off`, the default, or `Resumption::Process(n)` (see [Resumption](#resumption)) |
 | `budget` | The budget that the stored sessions are charged to |
-| `clock` | The wall clock that checks the validity of each certificate |
-| `entropy` | `Entropy::System` (the `os-entropy` feature), or `Entropy::Seeded(generator)` (see [Replay a run](#replay-a-run)) |
-| `diagnostics` | The key log, the capture, and the qlog of each connection. `Sinks::default()` has none (see [record the key log, a capture, and a qlog](diagnostics.md)) |
+| `clock` | The wall clock that checks the validity of each certificate. Default: `DefaultTimeProvider`, the clock of the system |
+| `entropy` | `Entropy::System`, the default (the `os-entropy` feature), or `Entropy::Seeded(generator)` (see [Replay a run](#replay-a-run)) |
+| `diagnostics` | The key log, the capture, and the qlog of each connection. Default: none (see [record the key log, a capture, and a qlog](diagnostics.md)) |
 
 | `ServerOptions` field | Meaning |
 | --- | --- |
-| `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to accept |
+| `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to accept. Default: `Profile::default()` |
 | `identity` | The certificate chain and key of the server |
-| `client_roots` | `None`: the server asks for no client certificate. `Some(roots)`: each client must show a chain to one of these roots (mTLS) |
+| `client_roots` | `None`, the default: the server asks for no client certificate. `Some(roots)`: each client must show a chain to one of these roots (mTLS) |
 | `protocols` | The ALPN names that the server accepts, the most preferred first |
-| `resumption` | `Resumption::Off`, or `Resumption::Process(n)` |
+| `resumption` | `Resumption::Off`, the default, or `Resumption::Process(n)` |
 | `budget` | The budget that the stored sessions are charged to |
-| `clock` | The wall clock that checks each client certificate and session |
-| `entropy` | `Entropy::System` (the `os-entropy` feature), or `Entropy::Seeded(generator)` |
-| `diagnostics` | The key log, the capture, and the qlog of each connection. `Sinks::default()` has none |
+| `clock` | The wall clock that checks each client certificate and session. Default: `DefaultTimeProvider` |
+| `entropy` | `Entropy::System`, the default (the `os-entropy` feature), or `Entropy::Seeded(generator)` |
+| `diagnostics` | The key log, the capture, and the qlog of each connection. Default: none |
 
 `ClientConfig::new` and `ServerConfig::new` refuse with `Kind::Misuse` when a configuration
 cannot work: `Trust::Roots` with no root, a certificate that does not parse, a key that does not match its
@@ -219,7 +211,6 @@ A TLS connection has three layers:
 use core::alloc::Layout;
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
 
 use rsnetwork::buffer::{Backing, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
@@ -229,8 +220,7 @@ use rsnetwork::host::{Connection, Io as _};
 use rsnetwork::server;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, DefaultTimeProvider, Entropy, Identity, Limits, PrivateKeyDer, RECORD_BYTES_MAX, Resumption,
-    ServerConfig, ServerOptions, Tls,
+    CertificateDer, Identity, Limits, PrivateKeyDer, RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, Tls,
 };
 use rsnetwork::value::Status;
 
@@ -246,15 +236,8 @@ fn serve(
 
     // One configuration for each connection of the server.
     let config = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity { chain, key },
-        client_roots: None,
-        protocols: &[b"http/1.1"],
         resumption: Resumption::Process(NonZeroUsize::new(1024).expect("not zero")),
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(Identity { chain, key }, &[b"http/1.1"], &budget)
     })?;
 
     // One connection: the HTTP/1.1 engine with its plaintext queues, inside `Tls`, inside the

@@ -30,7 +30,7 @@ use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer,
-    RECORD_BYTES_MAX, Resumption, ServerConfig, ServerOptions, TimeProvider, Trust, UnixTime,
+    RECORD_BYTES_MAX, ServerConfig, ServerOptions, TimeProvider, Trust, UnixTime,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 
@@ -261,29 +261,21 @@ fn ends(transport: Transport) -> Result<(client::Http2, Http)> {
         Transport::Tls => {
             let root = ChaCha20Rng::from_seed([7; ChaCha20Rng::SEED_SIZE]);
             let client = ClientConfig::new(ClientOptions {
-                profile: Default::default(),
-                trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
-                identity: None,
-                protocols: &[b"h2"],
-                resumption: Resumption::Off,
-                budget: &budget(),
                 clock: Arc::new(At),
                 entropy: Entropy::Seeded(root.child(b"corecost", 0)),
-                diagnostics: Default::default(),
+                ..ClientOptions::new(Trust::Roots(&[CertificateDer::from(CA.to_vec())]), &[b"h2"], &budget())
             })?;
             let server = ServerConfig::new(ServerOptions {
-                profile: Default::default(),
-                identity: Identity {
-                    chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-                    key: PrivateKeyDer::try_from(SERVER.1.to_vec())?,
-                },
-                client_roots: None,
-                protocols: &[b"h2", b"http/1.1"],
-                resumption: Resumption::Off,
-                budget: &budget(),
                 clock: Arc::new(At),
                 entropy: Entropy::Seeded(root.child(b"corecost", 1)),
-                diagnostics: Default::default(),
+                ..ServerOptions::new(
+                    Identity {
+                        chain: vec![CertificateDer::from(SERVER.0.to_vec())],
+                        key: PrivateKeyDer::try_from(SERVER.1.to_vec())?,
+                    },
+                    &[b"h2", b"http/1.1"],
+                    &budget(),
+                )
             })?;
             (
                 client::Http2::tls(&client, "server.test", (CLIENT_LIMITS, TLS), clock(), &budget())?,

@@ -3,42 +3,22 @@
 //! byte and event comes from RFC 9112 and RFC 9110, not from the code under test.
 
 use core::assert_matches;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::{Backing, Buffer as _, Lease};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
-use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing, Limits};
+use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received};
+use rsnetwork::h1::{BodyLimits, Client, ClientEvent, Framing};
 use rsnetwork::value::{Authority, Method, Target};
 use rstypes::capacity::Budget;
 
-const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{ENDPOINT, HEAD, TURN, trailer_lines};
 
 const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
     drain_bytes: 16,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 80),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    ecn: Ecn::NotEct,
-    segment: None,
+    ..fixtures::BODY
 };
 
 /// What the application saw: an informational or a final status, body bytes, or the end with
@@ -58,16 +38,7 @@ enum Seen {
 /// the outcome that is not complete.
 fn outcome(outcome: Outcome) -> Seen {
     match outcome {
-        Outcome::Complete(trailers) => Seen::End(
-            trailers
-                .map(|trailers| {
-                    trailers
-                        .fields()
-                        .flat_map(|field| [field.name(), b": ", field.value(), b"\r\n"].concat())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
+        Outcome::Complete(trailers) => Seen::End(trailer_lines(trailers)),
         Outcome::Truncated => Seen::Truncated,
         Outcome::Cancelled => Seen::Cancelled,
         Outcome::Malformed => Seen::Malformed,
@@ -120,7 +91,7 @@ impl Host {
         let outbound = Outbound::new(limit, &budget).unwrap();
         Self {
             inbound: Inbound::new(limit, &budget).unwrap(),
-            client: Client::new(LIMITS, BODY, TURN, &outbound, &budget).unwrap(),
+            client: Client::new(HEAD, BODY, TURN, &outbound, &budget).unwrap(),
             outbound,
         }
     }

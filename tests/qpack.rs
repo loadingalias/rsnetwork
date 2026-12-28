@@ -37,14 +37,6 @@ fn region(capacity: usize) -> WriteLoan<Backing> {
     WriteLoan::new(Backing::from(Vec::with_capacity(capacity)))
 }
 
-fn line<'a>(name: &'a [u8], value: &'a [u8]) -> FieldLine<'a> {
-    FieldLine {
-        name,
-        value,
-        never_indexed: false,
-    }
-}
-
 fn owned(lines: &[(&str, &str)]) -> Section {
     lines
         .iter()
@@ -337,7 +329,7 @@ fn the_qifs_lists_survive_the_encoder() {
             let case = format!("{source} with {table_bytes} bytes and {blocked_streams} blocked streams");
             for (index, list) in expected.iter().enumerate() {
                 let stream = 4 * index as u64;
-                let lines: Vec<_> = list.iter().map(|(name, value)| line(name, value)).collect();
+                let lines: Vec<_> = list.iter().map(|(name, value)| FieldLine::new(name, value)).collect();
                 let (prefix, lines, instructions) = encode(&mut encoder, stream, &lines);
                 let bytes = [prefix, lines].concat();
                 // The section arrives before its insertions, so a section that names them waits.
@@ -386,7 +378,7 @@ fn a_cancelled_stream_keeps_the_insert_counts_in_step() {
     let mut encoder = encoder(64, 1, &budget);
     // With 2 entries, the Required Insert Count 1 is encoded as 2. The Base is 0, so the line is
     // the post-Base index 0.
-    let (prefix, lines, instructions) = encode(&mut encoder, 0, &[line(b"x-a", b"1")]);
+    let (prefix, lines, instructions) = encode(&mut encoder, 0, &[FieldLine::new(b"x-a", b"1")]);
     assert_eq!((&prefix[..], &lines[..]), (&[0x02, 0x80][..], &[0x10][..]));
     let section = [prefix, lines].concat();
     // The section arrives before its insertion, and the stream is reset while it waits.
@@ -402,7 +394,7 @@ fn a_cancelled_stream_keeps_the_insert_counts_in_step() {
     // The encoder evicts the first entry only when the decoder acknowledged it and no section
     // references it. Then the second entry has absolute index 1: the Required Insert Count is
     // 2, encoded as 3, after a Base of 1.
-    let (prefix, lines, instructions) = encode(&mut encoder, 4, &[line(b"x-b", b"2")]);
+    let (prefix, lines, instructions) = encode(&mut encoder, 4, &[FieldLine::new(b"x-b", b"2")]);
     assert_eq!((&prefix[..], &lines[..]), (&[0x03, 0x80][..], &[0x10][..]));
     let section = [prefix, lines].concat();
     // The cancelled stream left its blocked slot, so this stream can wait.
@@ -506,11 +498,11 @@ fn a_sensitive_line_never_enters_the_dynamic_table() {
     let mut peer = Peer::new(limits(4096, 8), &budget);
     let secret = FieldLine {
         never_indexed: true,
-        ..line(b"x-api-key", b"k-4f1c")
+        ..FieldLine::new(b"x-api-key", b"k-4f1c")
     };
     let lines = [
-        line(b"authorization", b"Bearer mF_9.B5f-4.1JqM"),
-        line(b"cookie", b"id=a3fWa"),
+        FieldLine::new(b"authorization", b"Bearer mF_9.B5f-4.1JqM"),
+        FieldLine::new(b"cookie", b"id=a3fWa"),
         secret,
     ];
     for stream in [0, 4] {
@@ -546,7 +538,10 @@ fn a_marked_line_is_never_an_index_also_when_the_table_has_its_entry() {
     for table in [4096, 0] {
         let mut encoder = encoder(table, 8, &budget);
         let mut peer = Peer::new(limits(table, 8), &budget);
-        let unmarked = [line(b"x-request-token", b"6b1c3f0e"), line(b":method", b"GET")];
+        let unmarked = [
+            FieldLine::new(b"x-request-token", b"6b1c3f0e"),
+            FieldLine::new(b":method", b"GET"),
+        ];
         let marked = unmarked.map(|line| FieldLine {
             never_indexed: true,
             ..line
@@ -580,7 +575,10 @@ fn a_line_whose_value_does_not_come_again_stays_out_of_the_table() {
     let mut peer = Peer::new(limits(4096, 0), &budget);
     let mut inserted = Vec::new();
     for (stream, id) in [(0, "7f3a"), (4, "91c2"), (8, "0b5e"), (12, "d4a8")] {
-        let fields = [line(b":path", b"/notes"), line(b"x-request-id", id.as_bytes())];
+        let fields = [
+            FieldLine::new(b":path", b"/notes"),
+            FieldLine::new(b"x-request-id", id.as_bytes()),
+        ];
         let (prefix, section, instructions) = encode(&mut encoder, stream, &fields);
         peer.receive(&instructions);
         let decoded = peer
@@ -602,7 +600,7 @@ fn the_encoder_names_unacknowledged_entries_only_within_the_blocked_limit() {
     let budget = budget();
     let mut encoder = encoder(4096, 0, &budget);
     let section = |encoder: &mut Encoder, stream| {
-        let (prefix, lines, instructions) = encode(encoder, stream, &[line(b"x-a", b"1")]);
+        let (prefix, lines, instructions) = encode(encoder, stream, &[FieldLine::new(b"x-a", b"1")]);
         ([prefix, lines].concat(), instructions)
     };
     // The line goes into the table, but no stream can block, so the section has a literal.
@@ -622,7 +620,7 @@ fn the_encoder_names_unacknowledged_entries_only_within_the_blocked_limit() {
 fn an_encode_into_a_short_region_refuses_and_changes_nothing() {
     let budget = budget();
     let new = || encoder(4096, 8, &budget);
-    let lines = [line(b"x-trace", b"7f3a"), line(b":path", b"/notes")];
+    let lines = [FieldLine::new(b"x-trace", b"7f3a"), FieldLine::new(b":path", b"/notes")];
     let encode = |encoder: &mut Encoder, capacity| {
         let (mut section, mut instructions) = (region(capacity), region(256));
         let prefix = encoder.encode(0, lines.iter().copied(), &mut section, &mut instructions)?;
@@ -770,7 +768,7 @@ fn a_section_encodes_whole_instructions_only_and_needs_no_room_on_the_encoder_st
     let budget = budget();
     let mut encoder = encoder(4096, 8, &budget);
     let mut peer = Peer::new(limits(4096, 8), &budget);
-    let lines = [line(b"x-trace", b"7f3a")];
+    let lines = [FieldLine::new(b"x-trace", b"7f3a")];
     // The encoder stream has room for the 3 bytes of the capacity, and not for the insertion.
     let (mut section, mut instructions) = (region(256), region(3));
     let prefix = encoder

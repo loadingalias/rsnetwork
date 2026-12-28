@@ -30,7 +30,7 @@ use crate::host::shared::BodyStep;
 #[cfg(feature = "tower")]
 use crate::http::tower::{self, ReadBody, RequestBody, Service};
 #[cfg(feature = "http")]
-use crate::http::{self, Adapter, Respond};
+use crate::http::{self, Adapter, Respond, pace, same_calls};
 use crate::message::{RequestHead, ResponseHead, Stream};
 use crate::priority::Priority;
 use crate::server::{self, Closed, Delivery, Response};
@@ -40,11 +40,6 @@ use crate::{qpack, quic};
 
 const NOT_HTTP: Error = Error::new(Kind::Misuse, "the QUIC connection carries no HTTP/3");
 const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused the HTTP/3 state of a connection");
-
-/// The regions of a response body that the response loop of a mount sends before it lets the
-/// other tasks of the thread run.
-#[cfg(feature = "http")]
-const REGIONS_PER_YIELD: u32 = 32;
 
 /// The limits of each HTTP/3 connection of an endpoint.
 #[derive(Clone, Copy, Debug)]
@@ -596,17 +591,12 @@ impl<S: Socket> Exchange<S> {
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
         let (stream, end) = (self.stream, &mut self.end);
         let read = |core: &mut Core, transport: &mut quic::Connection, now| {
-            let read = core.server()?.read_into(transport, stream, now, region)?;
-            if let Read::Done(outcome) = read {
-                *end = Some(outcome.clone());
-            }
-            Ok(BodyStep::of(&read))
+            Ok(BodyStep::keep(
+                &core.server()?.read_into(transport, stream, now, region)?,
+                end,
+            ))
         };
-        Ok(match self.connection.http(Some(stream), read).await? {
-            BodyStep::Bytes(count) => Read::Bytes(count),
-            BodyStep::Full => Read::Full,
-            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
-        })
+        Ok(self.connection.http(Some(stream), read).await?.read(&self.end))
     }
 
     /// Collects the request body into `region`, whose free capacity bounds it. It waits until the
@@ -754,52 +744,10 @@ impl<S: Socket> Exchange<S> {
 
 #[cfg(feature = "http")]
 impl<S: Socket> Respond for Exchange<S> {
-    fn head(&self) -> &RequestHead {
-        Self::head(self)
-    }
+    same_calls!();
 
-    async fn accept(&mut self) -> Result<(), Error> {
-        Self::accept(self).await
-    }
-
-    async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        Self::respond(self, response).await
-    }
-
-    async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        Self::respond_streaming(self, response).await
-    }
-
-    async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        Self::write(self, data).await
-    }
-
-    async fn finish(&mut self) -> Result<(), Error> {
-        Self::finish(self).await
-    }
-
-    async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
-        Self::finish_with_trailers(self, trailers).await
-    }
-
-    // Takes one unit of the cooperative budget of the task for each region, and lets the other
-    // tasks of the thread run after each `REGIONS_PER_YIELD` regions.
     async fn yield_now(&mut self) {
-        poll_fn(S::proceed).await;
-        self.regions = self.regions.wrapping_add(1);
-        if !self.regions.is_multiple_of(REGIONS_PER_YIELD) {
-            return;
-        }
-        let mut yielded = false;
-        poll_fn(|cx| {
-            if yielded {
-                return Poll::Ready(());
-            }
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
+        pace(&mut self.regions, S::proceed).await;
     }
 }
 
@@ -990,17 +938,12 @@ impl<S: Socket> Sent<S> {
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
         let (stream, end) = (self.stream, &mut self.end);
         let read = |core: &mut Core, transport: &mut quic::Connection, now| {
-            let read = core.client()?.read_into(transport, stream, now, region)?;
-            if let Read::Done(outcome) = read {
-                *end = Some(outcome.clone());
-            }
-            Ok(BodyStep::of(&read))
+            Ok(BodyStep::keep(
+                &core.client()?.read_into(transport, stream, now, region)?,
+                end,
+            ))
         };
-        Ok(match self.connection.http(Some(stream), read).await? {
-            BodyStep::Bytes(count) => Read::Bytes(count),
-            BodyStep::Full => Read::Full,
-            BodyStep::Done => Read::Done(self.end.as_ref().expect("the read that ended kept the outcome")),
-        })
+        Ok(self.connection.http(Some(stream), read).await?.read(&self.end))
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until the
@@ -1286,33 +1229,7 @@ impl<B: Share<Connection = server::Http>, S: Socket> Any<B, S> {
 
 #[cfg(feature = "http")]
 impl<B: Share<Connection = server::Http>, S: Socket> Respond for Any<B, S> {
-    fn head(&self) -> &RequestHead {
-        Self::head(self)
-    }
-
-    async fn accept(&mut self) -> Result<(), Error> {
-        Self::accept(self).await
-    }
-
-    async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        Self::respond(self, response).await
-    }
-
-    async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
-        Self::respond_streaming(self, response).await
-    }
-
-    async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        Self::write(self, data).await
-    }
-
-    async fn finish(&mut self) -> Result<(), Error> {
-        Self::finish(self).await
-    }
-
-    async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
-        Self::finish_with_trailers(self, trailers).await
-    }
+    same_calls!();
 
     async fn yield_now(&mut self) {
         each!(self, exchange => Respond::yield_now(exchange).await);

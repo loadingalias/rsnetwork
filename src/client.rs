@@ -48,19 +48,16 @@ pub use establish::{Operation, ResponseDeadline};
 
 use core::mem;
 use core::num::{NonZeroU32, NonZeroUsize};
-use core::task::{Context, Poll};
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Instant};
 
 use crate::body::{Collect, Consumer, Outcome, Part, Read};
-use crate::drive::{
-    AckError, ActionId, CapacityWait, Endpoint, Error, Kind, Output, Outstanding, Received, TurnLimits, misuse, storage,
-};
+use crate::drive::{Error, Kind, TurnLimits, misuse, storage};
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
-use crate::host::{Connection, Io, Wait};
+use crate::host::{Connection, Io, Wait, pass_on};
 use crate::link::{Link, earliest, heads, queues};
 use crate::message::{ResponseHead, Version};
 #[cfg(feature = "tls")]
@@ -796,17 +793,7 @@ impl Io for Http1 {
         }
     }
 
-    fn receive(&mut self, received: Received) -> Result<(), Received> {
-        self.link.receive(received)
-    }
-
-    fn region(&mut self, pool: &mut Pool) -> Result<Option<Backing>, Error> {
-        self.link.region(pool)
-    }
-
-    fn received(&mut self, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
-        self.link.received(region, endpoint, capacity)
-    }
+    pass_on!(link);
 
     fn end_input(&mut self) {
         self.link.end_input();
@@ -815,34 +802,6 @@ impl Io for Http1 {
     /// A body in flight ends [`Outcome::Reset`], and the client ends.
     fn reset(&mut self) {
         self.link.reset();
-    }
-
-    fn output(&mut self, pool: &mut Pool) -> Option<Output> {
-        self.link.output(pool)
-    }
-
-    fn ack(&mut self, id: ActionId, accepted: usize) -> Result<(), AckError> {
-        self.link.ack(id, accepted)
-    }
-
-    fn admit(&mut self, id: ActionId) -> Result<u64, AckError> {
-        self.link.admit(id)
-    }
-
-    fn accept_through(&mut self, end: u64) -> Result<(), AckError> {
-        self.link.accept_through(end)
-    }
-
-    fn outstanding(&self) -> Outstanding {
-        self.link.outstanding()
-    }
-
-    fn poll_verdict(&self, cx: &mut Context<'_>) -> Poll<()> {
-        self.link.poll_verdict(cx)
-    }
-
-    fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        self.link.capacity_wait()
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted

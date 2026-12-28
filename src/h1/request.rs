@@ -227,11 +227,11 @@ impl Prefix {
         };
         let value = |line: Span| part(line.value, line.value_len);
         if let Some(fields) = fields {
-            fields.extend(self.lines[..field_count].iter().map(|&line| Field {
-                name: part(line.start, line.name_len),
-                value: value(line),
-                never_indexed: false,
-            }));
+            fields.extend(
+                self.lines[..field_count]
+                    .iter()
+                    .map(|&line| Field::trusted(part(line.start, line.name_len), value(line))),
+            );
         }
         Some((
             rest,

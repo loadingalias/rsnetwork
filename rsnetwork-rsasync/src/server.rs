@@ -6,9 +6,11 @@
 use core::fmt;
 use core::future::poll_fn;
 use core::mem::{DropGuard, replace};
+use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker, ready};
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rsasync::task::{CancelHandle, JoinError, JoinHandle};
@@ -252,13 +254,6 @@ pub(crate) struct Ending<S: Tcp> {
     ended: Ended,
 }
 
-impl<S: Tcp> Ending<S> {
-    /// The place of the connection.
-    pub(crate) const fn place(&self) -> usize {
-        self.place
-    }
-}
-
 impl<S: Tcp> Drop for Ending<S> {
     fn drop(&mut self) {
         self.tally.end(self.place, self.ended);
@@ -295,7 +290,7 @@ impl<S: Tcp> Tally<S> {
 
     /// Reserves a free place for a connection, with a close of its own, or gives `None` when
     /// `connections_max` connections run. The connection counts as accepted.
-    pub(crate) fn reserve(tally: &S::Rc<Self>) -> Option<Ending<S>> {
+    fn reserve(tally: &S::Rc<Self>) -> Option<Ending<S>> {
         let close = S::rc(S::cell(Close::default()));
         let place = S::with(&tally.state, |state| {
             let place = state.free.pop()?;
@@ -316,7 +311,7 @@ impl<S: Tcp> Tally<S> {
 
     /// Records `task`, the task of the connection at `place`. A connection that ended already
     /// left its place.
-    pub(crate) fn started(&self, place: usize, task: CancelHandle) {
+    fn started(&self, place: usize, task: CancelHandle) {
         S::with(&self.state, |state| {
             if let Some(Some(place)) = state.places.get_mut(place) {
                 place.task = Some(task);
@@ -326,7 +321,7 @@ impl<S: Tcp> Tally<S> {
 
     /// Whether `connections_max` connections run: then `cx`, the accept task, wakes at the end of
     /// the next one.
-    pub(crate) fn full(&self, cx: &Context<'_>) -> bool {
+    fn full(&self, cx: &Context<'_>) -> bool {
         S::with(&self.state, |state| {
             let full = state.free.is_empty();
             if full {
@@ -367,7 +362,7 @@ impl<S: Tcp> Tally<S> {
     }
 
     /// Gives `deadline`, the close of the server, to each connection, one time, and wakes each one.
-    pub(crate) fn close(&self, deadline: Deadline) {
+    fn close(&self, deadline: Deadline) {
         let count = S::with(&self.state, |state| {
             let first = state.close.replace(deadline).is_none();
             if first { state.places.len() } else { 0 }
@@ -422,6 +417,68 @@ impl<S: Tcp> Tally<S> {
         S::with(&self.state, |state| {
             state.counts.refused = state.counts.refused.saturating_add(1)
         });
+    }
+}
+
+/// What an accept task waits for.
+pub(crate) enum Event<T> {
+    Accepted(T),
+    /// The accept failed, or the listener or the stream refused it.
+    Refused,
+    /// The server closes, or the listener ended.
+    Close,
+}
+
+/// The event of `accept`, one accept of a TCP listener.
+pub(crate) async fn accepted<S, C, R>(
+    accept: Result<impl Future<Output = Result<io::Result<(S, SocketAddr)>, C>>, R>,
+) -> Event<S> {
+    let Ok(accept) = accept else { return Event::Refused };
+    match accept.await {
+        Ok(Ok((stream, _peer))) => Event::Accepted(stream),
+        Ok(Err(_)) => Event::Refused,
+        Err(_) => Event::Close,
+    }
+}
+
+/// Takes each connection that `next` gives from `source` while `tally` has a free place, until the
+/// close of `signal`, whose task `index` calls this, and gives that close to the connections. `serve`
+/// starts the task of each connection. When it refuses, the place goes back at the drop of its
+/// ending, which counts the connection as refused.
+pub(crate) async fn accept<S: Tcp, L, T>(
+    tally: &S::Rc<Tally<S>>,
+    (signal, index): (&Signal, usize),
+    (source, next): (&mut L, impl AsyncFn(&mut L) -> Event<T>),
+    mut serve: impl FnMut(T, Ending<S>) -> Option<CancelHandle>,
+) {
+    loop {
+        let event = {
+            let mut next = pin!(next(source));
+            poll_fn(|cx| {
+                if let Some(deadline) = signal.poll(index, cx) {
+                    tally.close(deadline);
+                    return Poll::Ready(Event::Close);
+                }
+                if tally.full(cx) {
+                    return Poll::Pending;
+                }
+                next.as_mut().poll(cx)
+            })
+            .await
+        };
+        match event {
+            Event::Close => return,
+            Event::Refused => tally.refused(),
+            Event::Accepted(connection) => match Tally::reserve(tally) {
+                Some(ending) => {
+                    let place = ending.place;
+                    if let Some(task) = serve(connection, ending) {
+                        tally.started(place, task);
+                    }
+                }
+                None => tally.refused(),
+            },
+        }
     }
 }
 

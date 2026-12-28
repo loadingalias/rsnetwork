@@ -276,11 +276,6 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
             read: 0,
             output: Vec::new(),
         };
-        let line = |name: &'static [u8], value: &'static [u8]| FieldLine {
-            name,
-            value,
-            never_indexed: false,
-        };
         let peer = match role {
             Role::Server => &input[PREFACE.len()..],
             Role::Client => {
@@ -292,7 +287,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                     .expect("the output is outstanding");
                 for expected in [1, 3] {
                     let region = Backing::from(Vec::with_capacity(64));
-                    let post = line(b":method", b"POST");
+                    let post = FieldLine::new(b":method", b"POST");
                     let stream = tracked(|| connection.open(&mut outbound, [post].into_iter(), false, region))
                         .expect("the client opens a stream");
                     assert_eq!(stream, expected);
@@ -345,7 +340,7 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                         connection.headers(
                             &mut outbound,
                             stream,
-                            [line(b":status", b"200")].into_iter(),
+                            [FieldLine::new(b":status", b"200")].into_iter(),
                             false,
                             region,
                         )
@@ -363,7 +358,13 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                     } else if plan.trailers {
                         let region = Backing::from(Vec::with_capacity(64));
                         tracked(|| {
-                            connection.headers(&mut outbound, id, [line(b"x-t", b"1")].into_iter(), true, region)
+                            connection.headers(
+                                &mut outbound,
+                                id,
+                                [FieldLine::new(b"x-t", b"1")].into_iter(),
+                                true,
+                                region,
+                            )
                         })
                         .expect("a drained queue has room for a trailer section");
                         stream.ended = true;

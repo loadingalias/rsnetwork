@@ -308,11 +308,7 @@ impl Advertisement {
             out[len..len + part.len()].copy_from_slice(part);
             len += part.len();
         }
-        Some(Field {
-            name: b"alt-svc",
-            value: &out[..len],
-            never_indexed: false,
-        })
+        Some(Field::trusted(b"alt-svc", &out[..len]))
     }
 }
 

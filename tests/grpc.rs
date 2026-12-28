@@ -3,90 +3,29 @@
 //! each end. Each expected byte and outcome comes from the gRPC protocol over HTTP/2.
 #![cfg(feature = "grpc")]
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::num::NonZeroUsize;
-use core::time::Duration;
 use std::assert_matches;
 
 use rsnetwork::body::{Collect, Outcome};
 use rsnetwork::buffer::{Buffer as _, Lease, WriteLoan};
 use rsnetwork::client;
-use rsnetwork::drive::{Ecn, Endpoint, Error, Kind, Received, TurnLimits};
+use rsnetwork::drive::{Error, Kind};
 use rsnetwork::grpc::{self, Call, Code, Piece, Reply, Request, Status};
-use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2::{self, frame::ErrorCode};
 use rsnetwork::host::{Io, Wait};
 use rsnetwork::message::Stream;
-use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
+use rsnetwork::server::{Cleartext, Http, Limits, Response};
 use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{self, Authority, Field, Target};
 
-#[cfg_attr(
-    feature = "os-entropy",
-    expect(dead_code, reason = "each test file uses some of the fixtures")
-)]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::{at, budget, clock, own_regions};
-
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
-        ..h2::Settings::INITIAL
-    },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-
-const QUEUE: NonZeroUsize = NonZeroUsize::new(16).unwrap();
-
-const CLIENT: client::Limits = client::Limits {
-    head: HEAD,
-    h2: H2,
-    body: BODY,
-    turn: TURN,
-    queue: QUEUE,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 50_000),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 443),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
+use fixtures::{CLIENT_LIMITS, SERVER_LIMITS, at, budget, clock, give, later, take};
 
 /// The stream window that the client gives each response: the initial window of RFC 9113.
 const WINDOW: usize = 65_535;
 
 /// The first stream of a client.
 const FIRST: u32 = 1;
-
-fn later() -> Deadline {
-    Deadline::at(at(60_000))
-}
 
 fn field(name: &'static [u8], value: &'static [u8]) -> Field<'static> {
     Field::new(name, value).unwrap()
@@ -153,21 +92,12 @@ impl Pair {
     /// A pair whose server gives each request stream the window `window`.
     fn new(window: u32) -> Self {
         let mut server = Limits {
-            head: HEAD,
-            h2: H2,
-            body: BODY,
-            turn: TURN,
-            queue: QUEUE,
-            head_timeout: Some(Duration::from_secs(5)),
-            linger: Linger {
-                time: Duration::from_secs(1),
-                bytes: 1000,
-            },
             cleartext: Cleartext::Http2,
+            ..SERVER_LIMITS
         };
         server.h2.settings.initial_window_size = window;
         Self {
-            client: client::Http2::plain(CLIENT, clock(), &budget()).unwrap(),
+            client: client::Http2::plain(CLIENT_LIMITS, clock(), &budget()).unwrap(),
             server: Http::plain(server, clock(), &budget()).unwrap(),
             sent: Vec::new(),
             received: Vec::new(),
@@ -268,29 +198,6 @@ impl Pair {
         }
         panic!("the call did not end after 256 reads");
     }
-}
-
-/// Gives `bytes` to `connection` as one received region.
-fn give(connection: &mut impl Io, bytes: Vec<u8>) {
-    if bytes.is_empty() {
-        return;
-    }
-    let received = Received {
-        region: Lease::from(bytes),
-        endpoint: ENDPOINT,
-        capacity: 1 << 20,
-    };
-    assert!(connection.receive(received).is_ok(), "the connection takes the bytes");
-}
-
-/// The transport accepts each output of `connection`: gives its bytes.
-fn take(connection: &mut impl Io) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some(output) = connection.output(&mut own_regions()) {
-        bytes.extend_from_slice(output.region.bytes());
-        connection.ack(output.id, output.region.initialized()).unwrap();
-    }
-    bytes
 }
 
 #[test]

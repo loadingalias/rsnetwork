@@ -58,8 +58,8 @@ use rsnetwork::h2;
 use rsnetwork::message::Version;
 use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::tls::{
-    self, CertificateDer, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Identity, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, Trust,
+    self, CertificateDer, ClientConfig, ClientOptions, Identity, PrivateKeyDer, Resumption, ServerConfig,
+    ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use rsnetwork_tokio::server::{Exchange, Server};
@@ -178,18 +178,15 @@ async fn start() -> Result<()> {
 
 async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
     let config = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(read(directory, "server.der")?)],
-            key: PrivateKeyDer::try_from(read(directory, "server.key.der")?)?,
-        },
-        client_roots: None,
-        protocols: &[b"h2", b"http/1.1", b"h3"],
         resumption: Resumption::Process(SESSIONS),
-        budget: &budget(),
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        ..ServerOptions::new(
+            Identity {
+                chain: vec![CertificateDer::from(read(directory, "server.der")?)],
+                key: PrivateKeyDer::try_from(read(directory, "server.key.der")?)?,
+            },
+            &[b"h2", b"http/1.1", b"h3"],
+            &budget(),
+        )
     })?;
     let limits = server::Limits {
         head: HEAD,
@@ -524,17 +521,11 @@ const GOAWAY: &str = r#"<!doctype html><title>rsnetwork h2 goaway</title><script
 </script>"#;
 
 fn client_config(directory: &Path) -> Result<ClientConfig> {
-    Ok(ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(read(directory, "ca.der")?)]),
-        identity: None,
-        protocols: &[b"h2"],
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })?)
+    Ok(ClientConfig::new(ClientOptions::new(
+        Trust::Roots(&[CertificateDer::from(read(directory, "ca.der")?)]),
+        &[b"h2"],
+        &budget(),
+    ))?)
 }
 
 /// A new HTTP/2 client of `server.test` at `address`.

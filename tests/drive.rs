@@ -8,11 +8,11 @@ use core::num::{NonZeroU64, NonZeroUsize};
 use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{AckError, Error, Inbound, Kind, Outbound};
-use rsnetwork::h1::{Framing, Limits, RequestParser};
+use rsnetwork::h1::{Framing, RequestParser};
 
-mod plumbing;
-
-use plumbing::received;
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
+mod fixtures;
+use fixtures::{HEAD, received};
 
 const LIMIT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
@@ -20,13 +20,6 @@ const LIMIT: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 20).unwrap())
 }
-
-const LIMITS: Limits = Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
 
 /// The offset of the front region of `inbound` in a region that starts at `base`, and its bytes.
 fn front(inbound: &Inbound, base: *const u8) -> Option<(usize, &[u8])> {
@@ -198,7 +191,7 @@ fn consumption_keeps_each_byte_after_the_prefix_with_its_owner() {
     let first = received(REQUESTS);
     let base = first.region.as_ptr();
     inbound.push(first).unwrap();
-    let mut parser = RequestParser::new(LIMITS);
+    let mut parser = RequestParser::new(HEAD);
     let mut parse = |inbound: &Inbound| {
         let head = parser.parse(inbound.front().unwrap().region.bytes()).unwrap().unwrap();
         (head.consumed(), head.framing())
@@ -267,7 +260,7 @@ fn no_error_or_debug_output_shows_a_credential_or_a_body() {
         Content-Length: 6\r\nContent-Length: 6\r\n\r\nsecret";
     let mut inbound = Inbound::new(LIMIT, &budget()).unwrap();
     inbound.push(received(REQUEST)).unwrap();
-    let refusal = RequestParser::new(LIMITS)
+    let refusal = RequestParser::new(HEAD)
         .parse(inbound.front().unwrap().region.bytes())
         .unwrap_err();
     let error = Error::from(refusal);

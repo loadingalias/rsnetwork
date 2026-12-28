@@ -78,7 +78,7 @@
 //!
 //! // The response on stream 1: a header section, and its body, which ends the stream. The next
 //! // drive sends the body in one DATA frame, and gives `Sent` when it is in the output queue.
-//! let status = FieldLine { name: b":status", value: b"200", never_indexed: false };
+//! let status = FieldLine::new(b":status", b"200");
 //! server.headers(&mut outbound, 1, [status].into_iter(), false, Backing::from(Vec::with_capacity(64)))?;
 //! server.data(&mut outbound, 1, Lease::from(b"hello".to_vec()), true)?;
 //! let (event, _) = server.drive(&mut inbound, &mut outbound, now);

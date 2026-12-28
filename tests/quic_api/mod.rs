@@ -24,12 +24,9 @@ use rsnetwork::host::udp::{Arrival, Udp};
 use rsnetwork::quic::packet::{Header, Kind as PacketKind, ProtectionVersion};
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, PeerClose, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::time::Instant;
-use rsnetwork::tls::{
-    self, CertificateDer, ClientConfig, ClientOptions, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig,
-    ServerOptions, Trust,
-};
+use rsnetwork::tls::{self, ClientConfig, ClientOptions, Resumption, ServerConfig, ServerOptions, Trust};
 
-use crate::support::{At, CA, SERVER, budget, until_a_wait};
+use crate::support::{At, CA, SERVER, VALID, budget, certificate, issued, until_a_wait};
 
 pub(crate) mod attached;
 
@@ -87,34 +84,15 @@ pub(crate) fn configs_for(chain: Chain) -> (ClientConfig, ServerConfig) {
 /// `resumption`.
 fn configs_with((root, leaf, rest): Chain, resumption: Resumption) -> (ClientConfig, ServerConfig) {
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(root.to_vec())]),
-        identity: None,
-        protocols: &[ALPN],
         resumption,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ClientOptions::new(Trust::Roots(&[certificate(root)]), &[ALPN], &budget())
     })
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: [leaf.0]
-                .iter()
-                .chain(rest)
-                .map(|certificate| CertificateDer::from(certificate.to_vec()))
-                .collect(),
-            key: PrivateKeyDer::try_from(leaf.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[ALPN],
         resumption,
-        budget: &budget(),
-        clock: Arc::new(At),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(issued(leaf, rest), &[ALPN], &budget())
     })
     .unwrap();
     (client, server)

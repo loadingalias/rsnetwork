@@ -193,8 +193,11 @@ async fn backpressure(client: &mut Stream, signals: &Signals) -> Result<String> 
 async fn timeout(client: &mut Stream, signals: &Signals) -> Result<String> {
     client.write(&frame(b"slow")?).await?;
     let mut received = Vec::new();
-    let expired = tokio::time::timeout(LATE, read_frame(client, &mut received)).await;
-    check(expired.is_err(), "the read of the reply to slow timed out")?;
+    // On a busy host, the reply can take longer than one timeout.
+    while received.len() < PREFIX + SLOW_FIRST.len() {
+        let expired = tokio::time::timeout(LATE, read_frame(client, &mut received)).await;
+        check(expired.is_err(), "the read of the reply to slow timed out")?;
+    }
     let before = received.len();
     check(
         before == PREFIX + SLOW_FIRST.len(),

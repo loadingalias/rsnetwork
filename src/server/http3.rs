@@ -11,8 +11,9 @@ use super::{BodyEnd, Closed, Delivery, Expect, Response};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, misuse, storage};
 use crate::h1;
-use crate::h2::message::{self, CHUNK_WAITS, line};
-use crate::h3::{self, Code, Event, Step, TURNS_MAX};
+use crate::h2::message::{self, CHUNK_WAITS};
+use crate::h3::{self, Code, Event, Step, TURNS_MAX, each_end};
+use crate::hpack::FieldLine;
 use crate::link::earliest;
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
@@ -217,13 +218,6 @@ impl Http3 {
         Ok(())
     }
 
-    /// Drives the streams at `now` with no event: after each turn of QUIC, which can grant credit,
-    /// and at [`deadline`](Self::deadline). Refuses as [`event`](Self::event) does.
-    pub fn drive(&mut self, q: &mut quic::Connection, now: Instant) -> Result<(), Error> {
-        self.check(now)?;
-        self.pump(q, now)
-    }
-
     /// The time to drive the server with no event: of the shutdown, and of the rest of the QPACK
     /// encoder.
     pub fn deadline(&self) -> Option<Deadline> {
@@ -252,47 +246,7 @@ impl Http3 {
         Ok(None)
     }
 
-    /// Copies the next bytes of the request body of `stream` into the free capacity of `region`,
-    /// as [`Http::read_into`](super::Http::read_into) does.
-    pub fn read_into<B: BufferMut>(
-        &mut self,
-        q: &mut quic::Connection,
-        stream: Stream,
-        now: Instant,
-        region: &mut WriteLoan<B>,
-    ) -> Result<Read<'_>, Error> {
-        let index = self.fill(q, stream, now)?;
-        Ok(self.exchanges[index].inflow.consumer().read_into(region))
-    }
-
-    /// Gives the next part of the request body of `stream` as a view of its received region, as
-    /// [`Http::next`](super::Http::next) does.
-    pub fn next(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
-        let index = self.fill(q, stream, now)?;
-        Ok(self.exchanges[index].inflow.consumer().next())
-    }
-
-    /// Collects the request body of `stream` into `region`, as
-    /// [`Http::collect`](super::Http::collect) does.
-    pub fn collect<B: BufferMut>(
-        &mut self,
-        q: &mut quic::Connection,
-        stream: Stream,
-        now: Instant,
-        region: &mut WriteLoan<B>,
-    ) -> Result<Collect, Error> {
-        loop {
-            let index = self.fill(q, stream, now)?;
-            let inflow = &mut self.exchanges[index].inflow;
-            if inflow.waits() {
-                return Ok(Collect::More);
-            }
-            match inflow.consumer().collect(region) {
-                Collect::More => {}
-                collect => return Ok(collect),
-            }
-        }
-    }
+    each_end!("Refuses with [`Kind::Misuse`] when the stream is not open.");
 
     /// Accepts the request body of `stream`: a request that waits for `100 Continue` gets it before
     /// its final head. The first read accepts it too. Refuses with [`Kind::Misuse`] when the stream
@@ -361,10 +315,10 @@ impl Http3 {
         let bodiless = response.bodiless(exchange.method);
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
-        let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
+        let status_line = FieldLine::new(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
         let length_line = length
             .filter(|_| !matches!(status.code(), 204 | 304))
-            .map(|length| line(b"content-length", h1::digits(length, 10, &mut length_digits)));
+            .map(|length| FieldLine::new(b"content-length", h1::digits(length, 10, &mut length_digits)));
         let lines = || {
             core::iter::once(status_line)
                 .chain(message::lines(fields))
@@ -608,10 +562,6 @@ impl Http3 {
         Ok(())
     }
 
-    fn find(&self, stream: Stream) -> Option<usize> {
-        self.exchanges.iter().position(|exchange| exchange.id.get() == stream.0)
-    }
-
     /// The stream that the application has.
     fn given(&self, stream: Stream) -> Result<usize, Error> {
         self.find(stream)
@@ -761,7 +711,7 @@ impl Http3 {
             }
             if exchange.expect == Expect::Owed
                 && !exchange.chunk
-                && h3.try_lines(id, || core::iter::once(line(b":status", b"100")), false)?
+                && h3.try_lines(id, || core::iter::once(FieldLine::new(b":status", b"100")), false)?
             {
                 exchange.expect = Expect::None;
                 exchange.chunk = true;

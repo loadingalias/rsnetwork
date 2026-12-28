@@ -57,7 +57,7 @@ async fn pair<S: Udp>() -> (Endpoint<S>, Http3<S>, Endpoint<S>, Http3Client<S>) 
 async fn deadline<S: Udp>() {
     let (server, mut connection, endpoint, client) = pair::<S>().await;
     let mut slow = client
-        .send(&get(), Clock.deadline(Duration::from_millis(300)))
+        .send(&get(b"/"), Clock.deadline(Duration::from_millis(300)))
         .await
         .unwrap();
     let mut stalled = connection.request().await.unwrap().unwrap();
@@ -68,7 +68,7 @@ async fn deadline<S: Udp>() {
     assert_matches!(slow.read_into(&mut prefix).await.unwrap(), Read::Bytes(4));
     assert_eq!(prefix.filled(), b"four");
 
-    let mut quick = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+    let mut quick = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
     let mut whole = connection.request().await.unwrap().unwrap();
     whole
         .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
@@ -131,7 +131,7 @@ fn post(path: &'static [u8]) -> rsnetwork::client::Request<'static> {
         method: rsnetwork::value::Method::POST,
         target: rsnetwork::value::Target::new(path).unwrap(),
         length: None,
-        ..get()
+        ..get(b"/")
     }
 }
 
@@ -197,7 +197,7 @@ each_mode! {
     fn dropping_the_client_endpoint_wakes_a_request_waiting_for_a_response() {
         mode::run(|| within(async {
             let (_server, mut connection, endpoint, client) = pair::<mode::Udp>().await;
-            let mut sent = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            let mut sent = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             let _held = connection.request().await.unwrap().unwrap();
             let mut response = pin!(sent.response());
             assert!(support::once(response.as_mut()).await.is_none());
@@ -217,21 +217,21 @@ each_mode! {
             let address = server.local_addr();
             let value = format!("h3=\":{}\"; ma=86400", address.port());
             let mut h1 = mode::client(Transport::Tls, address).await;
-            h1.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            h1.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             check(&h1.response().await.unwrap(), Version::Http11, Some(value.as_bytes()));
             let mut body = WriteLoan::new(Vec::with_capacity(8));
             assert_matches!(h1.collect(&mut body).await.unwrap(), Collect::Complete(None));
             assert_eq!(body.filled(), b"h1");
 
             let h2 = mode::h2_client(Transport::Tls, address).await;
-            let mut two = h2.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            let mut two = h2.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             check(&two.response().await.unwrap(), Version::Http2, Some(value.as_bytes()));
             let mut body = WriteLoan::new(Vec::with_capacity(8));
             assert_matches!(two.collect(&mut body).await.unwrap(), Collect::Complete(None));
             assert_eq!(body.filled(), b"h2");
             let clear = rsnetwork::client::Request {
                 target: rsnetwork::value::Target::new(b"/clear").unwrap(),
-                ..get()
+                ..get(b"/")
             };
             let mut override_field = h2.send(&clear, Clock.deadline(PATIENCE)).await.unwrap();
             check(&override_field.response().await.unwrap(), Version::Http2, Some(b"clear"));
@@ -240,7 +240,7 @@ each_mode! {
             drop(override_field);
 
             let (endpoint, h3) = connect::<mode::Udp>(address).await;
-            let mut three = h3.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            let mut three = h3.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             check(&three.response().await.unwrap(), Version::Http3, None);
             let mut body = WriteLoan::new(Vec::with_capacity(8));
             assert_matches!(three.collect(&mut body).await.unwrap(), Collect::Complete(None));
@@ -267,7 +267,7 @@ each_mode! {
         });
         mode::on(&runtime, within(async move {
             let mut client = mode::client(Transport::Tls, server.local_addr()).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             gate.reach(1).await;
             let mut close = pin!(server.close(Clock.deadline(PATIENCE)));
             assert!(support::once(close.as_mut()).await.is_none());
@@ -296,7 +296,7 @@ each_mode! {
         });
         mode::on(&runtime, within(async move {
             let (endpoint, client) = connect::<mode::Udp>(server.local_addr()).await;
-            let sent = client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            let sent = client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             started.reach(1).await;
             let report = server.close(Clock.deadline(Duration::from_millis(50))).await;
             assert_eq!((report.accepted, report.failed, report.aborted), (1, 0, 1));

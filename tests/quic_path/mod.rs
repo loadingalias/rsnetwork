@@ -274,30 +274,30 @@ pub(crate) fn configs_with(
 ) -> (ClientConfig, ServerConfig) {
     let entropy = |label: &[u8; 8]| seed.map_or(Entropy::System, |seed| Entropy::Seeded(root(seed).child(label, 0)));
     let client = ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
-        identity: None,
-        protocols: &[protocol],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: entropy(b"client\0\0"),
         diagnostics: client,
+        ..ClientOptions::new(
+            Trust::Roots(&[CertificateDer::from(CA.to_vec())]),
+            &[protocol],
+            &budget(),
+        )
     })
     .unwrap();
     let server = ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![CertificateDer::from(SERVER.0.to_vec())],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols: &[protocol],
         resumption,
-        budget: &budget(),
         clock: Arc::new(At(VALID)),
         entropy: entropy(b"server\0\0"),
         diagnostics: server,
+        ..ServerOptions::new(
+            Identity {
+                chain: vec![CertificateDer::from(SERVER.0.to_vec())],
+                key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
+            },
+            &[protocol],
+            &budget(),
+        )
     })
     .unwrap();
     (client, server)

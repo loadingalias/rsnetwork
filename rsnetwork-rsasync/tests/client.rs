@@ -115,7 +115,7 @@ each_mode! {
                 });
                 let mut client = mode::client(transport, address).await;
                 let started = Instant::now();
-                client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
+                client.send(&get(b"/"), Clock.deadline(DEADLINE)).await.unwrap();
                 client.response().await.unwrap();
                 let mut region = WriteLoan::new(Vec::with_capacity(256));
                 while region.filled().len() < 10 {
@@ -153,7 +153,7 @@ each_mode! {
                     }
                 });
                 let mut client = mode::client(transport, address).await;
-                client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap();
+                client.send(&get(b"/"), Clock.deadline(DEADLINE)).await.unwrap();
                 client.response().await.unwrap();
                 let mut region = WriteLoan::new(Vec::with_capacity(1 << 20));
                 let error = client.collect(&mut region).await.unwrap_err();
@@ -179,7 +179,7 @@ each_mode! {
             let mut client = mode::client(Transport::Tls, address).await;
             let started = Instant::now();
             // The request waits for the handshake, so the send meets the deadline (N125).
-            let error = client.send(&get(), Clock.deadline(DEADLINE)).await.unwrap_err();
+            let error = client.send(&get(b"/"), Clock.deadline(DEADLINE)).await.unwrap_err();
             assert_eq!(
                 (error.kind(), error.reason()),
                 (Kind::Deadline, "the deadline came before the response head")
@@ -218,10 +218,10 @@ each_mode! {
                 };
                 let mut client = mode::client(transport, address).await;
                 let deadline = Clock.deadline(PATIENCE);
-                client.send(&get(), deadline).await.unwrap();
+                client.send(&get(b"/"), deadline).await.unwrap();
                 client.response().await.unwrap();
                 assert!(body(&mut client, 8).await.starts_with(&[b'a'; 8]), "{transport:?}");
-                client.send(&get(), deadline).await.unwrap();
+                client.send(&get(b"/"), deadline).await.unwrap();
                 client.response().await.unwrap();
                 let mut region = WriteLoan::new(Vec::with_capacity(64));
                 let collected = client.collect(&mut region).await.unwrap();
@@ -250,10 +250,10 @@ each_mode! {
                     });
                 }
                 let mut client = mode::client(transport, address).await;
-                client.send(&get(), deadline).await.unwrap();
+                client.send(&get(b"/"), deadline).await.unwrap();
                 client.response().await.unwrap();
                 assert!(matches!(client.next().await.unwrap(), Part::Data(_)), "{transport:?}");
-                let error = client.send(&get(), deadline).await.unwrap_err();
+                let error = client.send(&get(b"/"), deadline).await.unwrap_err();
                 assert_eq!(
                     (error.kind(), error.reason()),
                     (Kind::Misuse, "the connection ended: make a new client"),
@@ -271,7 +271,7 @@ each_mode! {
             let (listener, address) = mode::listener().await;
             until_close(listener);
             let mut client = mode::client(Transport::Tls, address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             client.response().await.unwrap();
             assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
             let end = client.next().await.unwrap();
@@ -282,7 +282,7 @@ each_mode! {
             until_close(listener);
             let proxy = Proxy::new(address, Last::Cut);
             let mut client = mode::client(Transport::Tls, proxy.address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             client.response().await.unwrap();
             assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
             let end = client.next().await.unwrap();
@@ -328,7 +328,7 @@ each_mode! {
             });
             let proxy = Proxy::new(address, Last::Forward);
             let mut client = mode::client(Transport::Tls, proxy.address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             client.response().await.unwrap();
             let mut region = WriteLoan::new(Vec::with_capacity(64));
             assert!(matches!(
@@ -360,10 +360,10 @@ each_mode! {
                 socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
                 socket.write_all(UNTIL_CLOSE).unwrap();
                 resets.recv_timeout(PATIENCE).unwrap();
-                socket.set_linger(Some(Duration::ZERO)).unwrap();
+                support::reset_at_close(&socket);
             });
             let mut client = mode::client(Transport::Plain, address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             client.response().await.unwrap();
             assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
             reset.send(()).unwrap();
@@ -376,7 +376,7 @@ each_mode! {
             until_close(listener);
             let proxy = Proxy::new(address, Last::Reset);
             let mut client = mode::client(Transport::Tls, proxy.address).await;
-            client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+            client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
             client.response().await.unwrap();
             assert_eq!(body(&mut client, UNTIL_CLOSE.len()).await, UNTIL_CLOSE);
             proxy.reset.send(()).unwrap();
@@ -398,7 +398,7 @@ each_mode! {
                     drop(server.request().await.unwrap().expect("a request"));
                 });
                 let mut client = mode::client(transport, address).await;
-                client.send(&get(), Clock.deadline(PATIENCE)).await.unwrap();
+                client.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
                 let error = client.response().await.unwrap_err();
                 assert_eq!(error.kind(), Kind::Uncertain, "{transport:?}: {error:?}");
             }

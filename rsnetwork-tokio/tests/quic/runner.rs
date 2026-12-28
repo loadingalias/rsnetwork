@@ -49,8 +49,8 @@ use rsnetwork::diagnostic::{Format, KeyLog, Qlog, Sink, Sinks};
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::Response;
 use rsnetwork::tls::{
-    CertificateDer, CipherSuite, ClientConfig, ClientOptions, DefaultTimeProvider, Entropy, Handshake, Identity,
-    PemObject as _, PrivateKeyDer, Profile, Resumption, ServerConfig, ServerOptions, Trust,
+    CertificateDer, CipherSuite, ClientConfig, ClientOptions, Handshake, Identity, PemObject as _, PrivateKeyDer,
+    Profile, Resumption, ServerConfig, ServerOptions, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rsnetwork_tokio::quic::{Connection, Endpoint, RecvStream, SendStream, Settings};
@@ -357,17 +357,16 @@ async fn server(case: &str) -> Result<()> {
     let chain = CertificateDer::pem_file_iter(certs.join("cert.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
     let config = ServerConfig::new(ServerOptions {
         profile: profile(case),
-        identity: Identity {
-            chain,
-            key: PrivateKeyDer::from_pem_file(certs.join("priv.key"))?,
-        },
-        client_roots: None,
-        protocols: protocols(case),
         resumption: Resumption::Process(SESSIONS),
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
         diagnostics: sinks("server", &budget, &mut files)?,
+        ..ServerOptions::new(
+            Identity {
+                chain,
+                key: PrivateKeyDer::from_pem_file(certs.join("priv.key"))?,
+            },
+            protocols(case),
+            &budget,
+        )
     })?;
     let limits = EndpointLimits {
         // Zero asks each client for an address proof with a Retry packet.
@@ -560,14 +559,9 @@ async fn client(case: &str) -> Result<()> {
     let roots = CertificateDer::pem_file_iter(certs.join("ca.pem"))?.collect::<core::result::Result<Vec<_>, _>>()?;
     let config = ClientConfig::new(ClientOptions {
         profile: profile(case),
-        trust: Trust::Roots(&roots),
-        identity: None,
-        protocols: protocols(case),
         resumption: Resumption::Process(SESSIONS),
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::System,
         diagnostics: sinks("client", &budget, &mut files)?,
+        ..ClientOptions::new(Trust::Roots(&roots), protocols(case), &budget)
     })?;
     let client = Client {
         case,

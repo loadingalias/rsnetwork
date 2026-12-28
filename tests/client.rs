@@ -3,7 +3,6 @@
 //! of the exchange. The rules: one deadline over the head and the whole body, reuse only of a clean
 //! connection, and a body that the close delimits that ends with no `close_notify` is not complete.
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
@@ -11,110 +10,23 @@ use std::collections::VecDeque;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
-use rsnetwork::capacity::Budget;
 use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::client::{Http1, INFORMATIONAL_MAX, Informational, Limits, Operation, Request};
-use rsnetwork::drive::{Blocked, Ecn, Endpoint, Inbound, Kind, Outbound, Received, TurnLimits};
-use rsnetwork::h1::{self, BodyLimits, Framing, Server, ServerEvent};
-use rsnetwork::h2;
+use rsnetwork::drive::{Blocked, Kind, Received};
+use rsnetwork::h1::{Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::message::ResponseHead;
 use rsnetwork::time::{Deadline, Instant};
-use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
+use rsnetwork::value::{Field, Method, Scheme, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
 #[cfg(feature = "os-entropy")]
-use {
-    rsnetwork::tls::{
-        ClientConfig, ClientOptions, Entropy, Identity, Limits as TlsLimits, PrivateKeyDer, Resumption, ServerConfig,
-        ServerOptions, Tls, Trust,
-    },
-    std::sync::Arc,
-};
+use rsnetwork::tls::Tls;
 
-#[cfg_attr(
-    feature = "os-entropy",
-    expect(dead_code, reason = "each test file uses some of the fixtures")
-)]
+#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
 #[cfg(feature = "os-entropy")]
-use fixtures::{At, certificate};
-use fixtures::{at, budget, clock, own_regions};
-
-#[cfg(feature = "os-entropy")]
-const CA: &[u8] = include_bytes!("tls/ca.der");
-#[cfg(feature = "os-entropy")]
-const SERVER: (&[u8], &[u8]) = (include_bytes!("tls/server.der"), include_bytes!("tls/server.key.der"));
-
-/// 2027-01-01, inside the validity of each test certificate.
-#[cfg(feature = "os-entropy")]
-const VALID: u64 = 1_798_761_600;
-
-const HEAD: h1::Limits = h1::Limits {
-    head_bytes: 1024,
-    fields: 16,
-    name_bytes: 64,
-    value_bytes: 256,
-};
-
-/// The rest of an unread body that the connection drains: at most 64 bytes.
-const BODY: BodyLimits = BodyLimits {
-    body_bytes: 1 << 20,
-    drain_bytes: 64,
-    extension_bytes: 64,
-    trailer_bytes: 256,
-    trailer_fields: 4,
-};
-
-const TURN: TurnLimits = TurnLimits {
-    bytes: 1 << 20,
-    frames: 1 << 10,
-    visits: 1 << 12,
-};
-
-/// The HTTP/2 limits, which an HTTP/1.1 client does not use.
-const H2: h2::Limits = h2::Limits {
-    settings: h2::Settings {
-        max_concurrent_streams: 8,
-        max_header_list_size: 4096,
-        enable_connect_protocol: false,
-        ..h2::Settings::INITIAL
-    },
-    work: 64 * 1024,
-    encoder_table_bytes: 4096,
-    connection_window: 1 << 20,
-};
-
-const LIMITS: Limits = Limits {
-    head: HEAD,
-    h2: H2,
-    body: BODY,
-    turn: TURN,
-    queue: NonZeroUsize::new(16).unwrap(),
-};
-
-#[cfg(feature = "os-entropy")]
-const TLS: TlsLimits = TlsLimits {
-    input_bytes: 32 * 1024,
-    key_records_max: u64::MAX,
-    turn: TURN,
-};
-
-const ENDPOINT: Endpoint = Endpoint {
-    peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443),
-    local: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 50_000),
-    ecn: Ecn::NotEct,
-    segment: None,
-};
-
-fn get() -> Request<'static> {
-    Request {
-        method: Method::GET,
-        target: Target::new(b"/").unwrap(),
-        authority: Authority::new(b"server.test").unwrap(),
-        fields: &[],
-        length: Some(0),
-    }
-}
+use fixtures::tls::{TLS, client_config, server_config};
+use fixtures::{BODY, CLIENT_LIMITS, ENDPOINT, HEAD, TURN, at, budget, clock, get, own_regions, queues};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
@@ -190,49 +102,6 @@ struct Pair {
 /// An alert record over TLS 1.3: its header, the alert, its content type, and its tag.
 const ALERT_RECORD: usize = 5 + 2 + 1 + 16;
 
-fn queues(budget: &Budget) -> (Inbound, Outbound) {
-    let limit = NonZeroUsize::new(16).unwrap();
-    (
-        Inbound::new(limit, budget).unwrap(),
-        Outbound::new(limit, budget).unwrap(),
-    )
-}
-
-#[cfg(feature = "os-entropy")]
-fn server_config(protocols: &[&[u8]]) -> ServerConfig {
-    ServerConfig::new(ServerOptions {
-        profile: Default::default(),
-        identity: Identity {
-            chain: vec![certificate(SERVER.0)],
-            key: PrivateKeyDer::try_from(SERVER.1.to_vec()).unwrap(),
-        },
-        client_roots: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
-#[cfg(feature = "os-entropy")]
-fn client_config(protocols: &[&[u8]]) -> ClientConfig {
-    ClientConfig::new(ClientOptions {
-        profile: Default::default(),
-        trust: Trust::Roots(&[certificate(CA)]),
-        identity: None,
-        protocols,
-        resumption: Resumption::Off,
-        budget: &budget(),
-        clock: Arc::new(At(VALID)),
-        entropy: Entropy::System,
-        diagnostics: Default::default(),
-    })
-    .unwrap()
-}
-
 impl Pair {
     fn new(transport: Transport, replies: Vec<Reply>) -> Self {
         Self::with(transport, replies, (&[b"http/1.1"], &[b"http/1.1"]))
@@ -249,7 +118,7 @@ impl Pair {
         let engine = Server::new(HEAD, BODY, TURN, &outbound, &budget).unwrap();
         let (client, server) = match transport {
             Transport::Plain => (
-                Http1::plain(LIMITS, clock(), &budget).unwrap(),
+                Http1::plain(CLIENT_LIMITS, clock(), &budget).unwrap(),
                 Peer::Plain(Connection::new(engine, inbound, outbound, Some(clock())).unwrap()),
             ),
             #[cfg(feature = "os-entropy")]
@@ -257,7 +126,14 @@ impl Pair {
                 let tls = Tls::server(&server_config(accepted), engine, (inbound, outbound), TLS, &budget).unwrap();
                 let (inbound, outbound) = queues(&budget);
                 (
-                    Http1::tls(&client_config(offered), "server.test", (LIMITS, TLS), clock(), &budget).unwrap(),
+                    Http1::tls(
+                        &client_config(offered),
+                        "server.test",
+                        (CLIENT_LIMITS, TLS),
+                        clock(),
+                        &budget,
+                    )
+                    .unwrap(),
                     Peer::Tls(Connection::new(tls, inbound, outbound, Some(clock())).unwrap()),
                 )
             }
@@ -431,11 +307,11 @@ fn send(
 /// and a body that the caller keeps (N507).
 #[test]
 fn a_post_after_a_reset_reports_uncertain_completion_and_goes_again_only_with_the_mark() {
-    let mut client = Http1::plain(LIMITS, clock(), &budget()).unwrap();
+    let mut client = Http1::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
     let post = Request {
         method: Method::POST,
         length: Some(5),
-        ..get()
+        ..get(b"/")
     };
     assert!(client.send(&post, Deadline::at(at(1_000)), at(0)).unwrap());
     client.write(&Lease::from(&b"order"[..]), at(0)).unwrap();
@@ -473,7 +349,7 @@ fn a_slow_body_meets_its_original_deadline_with_its_partial_progress() {
             }],
         );
         let deadline = Deadline::at(at(1_000));
-        send(&mut pair, &get(), deadline, at(0)).unwrap();
+        send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
         let head = head(&mut pair, at(10));
         assert_eq!(head.status(), Status::OK, "{transport:?}");
 
@@ -518,7 +394,7 @@ fn over_tls_the_deadline_covers_the_handshake() {
     let mut pair = Pair::new(Transport::Tls, Vec::new());
     let deadline = Deadline::at(at(1_000));
     // The request waits for the handshake, and the server never answers.
-    assert!(pair.client.send(&get(), deadline, at(0)).unwrap());
+    assert!(pair.client.send(&get(b"/"), deadline, at(0)).unwrap());
     assert_eq!(pair.client.response(at(999)).unwrap().map(|_| ()), None);
     let error = pair.client.response(at(1_000)).unwrap_err();
     assert_eq!(
@@ -539,12 +415,12 @@ fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
             finish: true,
         };
         let mut pair = Pair::new(transport, vec![first, Reply::whole(b"second")]);
-        send(&mut pair, &get(), deadline, at(0)).unwrap();
+        send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
         head(&mut pair, at(1));
         let mut region = WriteLoan::new(Vec::with_capacity(8));
         let read = pair.client.read_into(at(1), &mut region).unwrap();
         assert!(matches!(read, Read::Bytes(8)), "{transport:?}: {read:?}");
-        send(&mut pair, &get(), deadline, at(2)).unwrap();
+        send(&mut pair, &get(b"/"), deadline, at(2)).unwrap();
         head(&mut pair, at(3));
         let mut region = WriteLoan::new(Vec::with_capacity(64));
         let collected = loop {
@@ -567,13 +443,13 @@ fn an_unread_body_drains_before_the_next_request_or_the_connection_closes() {
             finish: false,
         };
         let mut pair = Pair::new(transport, vec![long, Reply::whole(b"second")]);
-        send(&mut pair, &get(), deadline, at(0)).unwrap();
+        send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
         head(&mut pair, at(1));
         assert!(
             matches!(pair.client.next(at(1)).unwrap(), Some(Part::Data(_))),
             "{transport:?}"
         );
-        let error = send(&mut pair, &get(), deadline, at(2)).unwrap_err();
+        let error = send(&mut pair, &get(b"/"), deadline, at(2)).unwrap_err();
         assert_eq!(
             (error.kind(), error.reason()),
             (Kind::Misuse, "the connection ended: make a new client"),
@@ -607,7 +483,7 @@ fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify()
 
     // The server sends `close_notify` after the body.
     let mut pair = Pair::new(Transport::Tls, vec![reply()]);
-    send(&mut pair, &get(), deadline, at(0)).unwrap();
+    send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
     head(&mut pair, at(1));
     let (parts, outcome) = body(&mut pair);
     assert_eq!(parts, b"until the close");
@@ -616,7 +492,7 @@ fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify()
     // The transport ends before the `close_notify` record, the last bytes that the server sends.
     let mut pair = Pair::new(Transport::Tls, vec![reply()]);
     pair.cut = true;
-    send(&mut pair, &get(), deadline, at(0)).unwrap();
+    send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
     head(&mut pair, at(1));
     let (parts, outcome) = body(&mut pair);
     assert_eq!(parts, b"until the close");
@@ -628,7 +504,7 @@ fn over_tls_a_body_that_the_close_delimits_is_complete_only_after_close_notify()
 fn over_tls_a_server_that_selects_another_protocol_ends_the_client() {
     let mut pair = Pair::with(Transport::Tls, Vec::new(), (&[b"h2", b"http/1.1"], &[b"h2"]));
     let deadline = Deadline::at(at(1_000));
-    assert!(pair.client.send(&get(), deadline, at(0)).unwrap());
+    assert!(pair.client.send(&get(b"/"), deadline, at(0)).unwrap());
     let error = (0..16)
         .find_map(|_| match pair.client.response(at(1)) {
             Ok(_) => {
@@ -648,7 +524,7 @@ fn over_tls_a_server_that_selects_another_protocol_ends_the_client() {
 #[test]
 fn a_close_after_the_exchange_sends_close_notify_and_releases_the_client() {
     let mut pair = Pair::new(Transport::Tls, vec![Reply::whole(b"done")]);
-    send(&mut pair, &get(), Deadline::at(at(1_000)), at(0)).unwrap();
+    send(&mut pair, &get(b"/"), Deadline::at(at(1_000)), at(0)).unwrap();
     head(&mut pair, at(1));
     let mut region = WriteLoan::new(Vec::with_capacity(64));
     let collected = loop {
@@ -691,7 +567,7 @@ fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
 
     // Over TCP, the transport fails after the bytes of the body.
     let mut pair = Pair::new(Transport::Plain, vec![reply()]);
-    send(&mut pair, &get(), deadline, at(0)).unwrap();
+    send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
     head(&mut pair, at(1));
     pair.client.reset();
     let (parts, outcome) = body(&mut pair);
@@ -701,7 +577,7 @@ fn a_reset_ends_a_body_that_the_close_delimits_as_reset_not_complete() {
     // Over TLS, the transport fails before the `close_notify` record.
     let mut pair = Pair::new(Transport::Tls, vec![reply()]);
     (pair.cut, pair.reset) = (true, true);
-    send(&mut pair, &get(), deadline, at(0)).unwrap();
+    send(&mut pair, &get(b"/"), deadline, at(0)).unwrap();
     head(&mut pair, at(1));
     let (parts, outcome) = body(&mut pair);
     assert_eq!(parts, b"until the close");
@@ -721,7 +597,7 @@ fn a_response_before_the_end_of_the_request_body_leaves_the_client_working() {
         let post = Request {
             method: Method::POST,
             length: Some(9),
-            ..get()
+            ..get(b"/")
         };
         send(&mut pair, &post, Deadline::at(at(1_000)), at(0)).unwrap();
         for part in [b"abc", b"def", b"ghi"] {
@@ -753,7 +629,7 @@ fn a_response_before_the_end_of_the_request_body_leaves_the_client_working() {
 fn over_http1_request_trailers_wait_for_a_place_in_a_full_output_queue() {
     let limits = Limits {
         queue: NonZeroUsize::new(15).unwrap(),
-        ..LIMITS
+        ..CLIENT_LIMITS
     };
     let mut client = Http1::plain(limits, clock(), &budget()).unwrap();
     let mut sent = Vec::new();
@@ -766,7 +642,7 @@ fn over_http1_request_trailers_wait_for_a_place_in_a_full_output_queue() {
     let post = Request {
         method: Method::POST,
         length: None,
-        ..get()
+        ..get(b"/")
     };
     assert!(client.send(&post, Deadline::at(at(1_000)), at(0)).unwrap());
     accept(&mut client);
@@ -795,12 +671,11 @@ fn over_http1_request_trailers_wait_for_a_place_in_a_full_output_queue() {
 #[test]
 fn one_deadline_expires_in_the_body_after_the_second_family_connects() {
     use core::alloc::Layout;
-    use core::net::Ipv6Addr;
+    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use core::num::NonZeroU32;
     use core::task::Poll;
     use rsnetwork::buffer::Pool;
     use rsnetwork::capacity::Permit;
-    use rsnetwork::client::Operation;
     use rsnetwork::client::establish::{Candidate, ConnectError, Dial, Step};
     use rsnetwork::host::{Next, Tcp};
     use std::io::{Read as _, Write as _};
@@ -848,8 +723,8 @@ fn one_deadline_expires_in_the_body_after_the_second_family_connects() {
     assert_eq!(op.occupied(), 0);
     let mut pool = Pool::new(&mem, NonZeroU32::new(2).unwrap(), Layout::new::<[u8; 1024]>()).unwrap();
     let mut tcp = Tcp::new(winner).unwrap();
-    let mut client = Http1::plain(LIMITS, clock(), &mem).unwrap();
-    assert!(client.send(&get(), &op, at(290)).unwrap());
+    let mut client = Http1::plain(CLIENT_LIMITS, clock(), &mem).unwrap();
+    assert!(client.send(&get(b"/"), &op, at(290)).unwrap());
     tcp.pump(&mut client, &mut pool).unwrap();
     let mut reply = [&b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na"[..], b"bc"].into_iter();
     let until = std::time::Instant::now() + socket_timeout;
@@ -895,8 +770,8 @@ fn only_response_progress_renews_body_idle_time_within_the_absolute_lifetime() {
         let op = Operation::new(Deadline::at(at(lifetime)), NonZeroUsize::MIN)
             .with_body_idle(Duration::from_millis(50))
             .unwrap();
-        let mut client = Http1::plain(LIMITS, clock(), &budget()).unwrap();
-        assert!(client.send(&get(), &op, at(0)).unwrap());
+        let mut client = Http1::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
+        assert!(client.send(&get(b"/"), &op, at(0)).unwrap());
         assert!(client.response(at(99)).unwrap().is_none());
         give_client(&mut client, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_vec()).unwrap();
         assert_eq!(client.response(at(100)).unwrap().unwrap().status().code(), 200);
@@ -915,11 +790,11 @@ fn a_complete_early_response_ends_its_idle_timer_while_the_upload_continues() {
     let op = Operation::new(Deadline::at(at(1_000)), NonZeroUsize::MIN)
         .with_body_idle(Duration::from_millis(50))
         .unwrap();
-    let mut client = Http1::plain(LIMITS, clock(), &budget()).unwrap();
+    let mut client = Http1::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
     let post = Request {
         method: Method::POST,
         length: Some(1),
-        ..get()
+        ..get(b"/")
     };
     assert!(client.send(&post, &op, at(0)).unwrap());
     give_client(&mut client, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()).unwrap();
@@ -976,7 +851,7 @@ fn a_request_written_before_the_tls_handshake_goes_when_its_calls_go_on() {
             let post = Request {
                 method: Method::POST,
                 length,
-                ..get()
+                ..get(b"/")
             };
             assert!(pair.client.send(&post, deadline, at(0)).unwrap());
             for _ in 0..PARTS {
@@ -998,9 +873,9 @@ fn a_request_written_before_the_tls_handshake_goes_when_its_calls_go_on() {
 /// informational head.
 #[test]
 fn each_early_hint_comes_in_order_before_the_final_head_and_the_bound_counts_the_rest() {
-    let mut client = Http1::plain(LIMITS, clock(), &budget()).unwrap();
+    let mut client = Http1::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
     for count in [2, INFORMATIONAL_MAX + 2] {
-        assert!(client.send(&get(), Deadline::at(at(1_000)), at(0)).unwrap());
+        assert!(client.send(&get(b"/"), Deadline::at(at(1_000)), at(0)).unwrap());
         while let Some(output) = client.output(&mut own_regions()) {
             client.ack(output.id, output.region.initialized()).unwrap();
         }

@@ -187,6 +187,26 @@ pub struct ClientOptions<'a> {
     pub diagnostics: Sinks,
 }
 
+#[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
+impl<'a> ClientOptions<'a> {
+    /// The choices of a client that trusts `trust` and offers `protocols`, with the default
+    /// [`Profile`], no identity, no resumption, no diagnostic sink, and the clock and the generator
+    /// of the system. Set another field with `ClientOptions { resumption, ..ClientOptions::new(..) }`.
+    pub fn new(trust: Trust<'a>, protocols: &'a [&'a [u8]], budget: &'a Budget) -> Self {
+        Self {
+            profile: Profile::default(),
+            trust,
+            identity: None,
+            protocols,
+            resumption: Resumption::Off,
+            budget,
+            clock: Arc::new(DefaultTimeProvider),
+            entropy: Entropy::System,
+            diagnostics: Sinks::default(),
+        }
+    }
+}
+
 /// The choices of a TLS server.
 #[derive(Debug)]
 pub struct ServerOptions<'a> {
@@ -211,6 +231,27 @@ pub struct ServerOptions<'a> {
     pub entropy: Entropy,
     /// The diagnostic sinks of each connection. [`Sinks::default`] has none.
     pub diagnostics: Sinks,
+}
+
+#[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
+impl<'a> ServerOptions<'a> {
+    /// The choices of a server with `identity` that accepts `protocols`, with the default
+    /// [`Profile`], no client certificate, no resumption, no diagnostic sink, and the clock and the
+    /// generator of the system. Set another field with
+    /// `ServerOptions { resumption, ..ServerOptions::new(..) }`.
+    pub fn new(identity: Identity, protocols: &'a [&'a [u8]], budget: &'a Budget) -> Self {
+        Self {
+            profile: Profile::default(),
+            identity,
+            client_roots: None,
+            protocols,
+            resumption: Resumption::Off,
+            budget,
+            clock: Arc::new(DefaultTimeProvider),
+            entropy: Entropy::System,
+            diagnostics: Sinks::default(),
+        }
+    }
 }
 
 /// Where the randomness of a configuration comes from.

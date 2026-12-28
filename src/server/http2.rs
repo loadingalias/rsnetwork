@@ -18,9 +18,10 @@ use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
-use crate::h2::message::{self, CHUNK_WAITS, Refusal, line};
+use crate::h2::message::{self, CHUNK_WAITS, Refusal};
 use crate::h2::session::{Breach, Outflow, Session, Step};
 use crate::h2::stream::Prefix;
+use crate::hpack::FieldLine;
 use crate::link::Link;
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
@@ -638,7 +639,7 @@ impl Http {
             return Ok(false);
         };
         let id = self.h2().exchanges[index].id;
-        let line = line(b":status", b"100");
+        let line = FieldLine::new(b":status", b"100");
         let (session, _, outbound) = self.h2_parts();
         if queued(
             session
@@ -784,7 +785,7 @@ impl Http {
         let id = self.h2().exchanges[index].id;
         let mut digits = [0; 20];
         let code = h1::digits(u64::from(status.code()), 10, &mut digits);
-        let line = line(b":status", code);
+        let line = FieldLine::new(b":status", code);
         let (session, _, outbound) = self.h2_parts();
         if queued(
             session
@@ -898,17 +899,17 @@ impl Http {
         let bodiless = response.bodiless(method);
         let mut status_digits = [0; 20];
         let mut length_digits = [0; 20];
-        let status_line = line(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
+        let status_line = FieldLine::new(b":status", h1::digits(u64::from(status.code()), 10, &mut status_digits));
         let length_line = length
             .filter(|_| !matches!(status.code(), 204 | 304))
-            .map(|length| line(b"content-length", h1::digits(length, 10, &mut length_digits)));
+            .map(|length| FieldLine::new(b"content-length", h1::digits(length, 10, &mut length_digits)));
         let mut value = [0; 40];
         let alt_svc = self
             .advertised
             .as_ref()
             .and_then(|advert| advert.field(fields, &mut value));
         let lines = core::iter::once(status_line)
-            .chain(alt_svc.map(|field| line(field.name, field.value)))
+            .chain(alt_svc.map(|field| FieldLine::new(field.name, field.value)))
             .chain(message::lines(fields))
             .chain(length_line);
         let end_stream = bodiless || (length == Some(0) && end == BodyEnd::Length);

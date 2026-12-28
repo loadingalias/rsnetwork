@@ -10,15 +10,14 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::client::follow::{Body, Downgrade, Follow, Next, Replay, Rules};
 use rsnetwork::client::{Operation, Request, UNPROCESSED, UNPROCESSED_AFTER_GOAWAY};
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::time::Deadline;
 use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
 
 #[expect(dead_code, reason = "each test file uses some of the fixtures")]
 mod fixtures;
-use fixtures::{at, budget};
+use fixtures::{at, budget, later};
 
 fn operation(work: usize) -> Operation {
-    Operation::new(Deadline::at(at(60_000)), NonZeroUsize::new(work).unwrap())
+    Operation::new(later(), NonZeroUsize::new(work).unwrap())
 }
 
 fn request<'a>(method: Method<'a>, target: &'a [u8], fields: &'a [Field<'a>], length: Option<u64>) -> Request<'a> {

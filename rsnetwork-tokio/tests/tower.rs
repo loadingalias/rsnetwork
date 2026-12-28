@@ -101,7 +101,7 @@ fn tower_serves_response_bytes_and_trailers_after_the_router_returns() {
         let mut client = support::client(Transport::Plain, address).await;
         let head = rsnetwork::client::Request {
             target: Target::new(b"/stream").unwrap(),
-            ..support::get()
+            ..support::get(b"/")
         };
         client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(client.response().await.unwrap().status().code(), 202);
@@ -123,7 +123,7 @@ fn tower_serves_response_bytes_and_trailers_after_the_router_returns() {
         assert_eq!(received, b"after return");
         let head = rsnetwork::client::Request {
             target: Target::new(b"/wait").unwrap(),
-            ..support::get()
+            ..support::get(b"/")
         };
         client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(client.response().await.unwrap().status().code(), 504);
@@ -188,7 +188,7 @@ fn tower_echoes_http2_request_data_and_trailers_and_contains_a_handler_panic() {
         let client = support::h2_client(Transport::Plain, address).await;
         let head = rsnetwork::client::Request {
             target: Target::new(b"/panic").unwrap(),
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut broken = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(broken.response().await.unwrap_err().kind(), Kind::Uncertain);
@@ -197,7 +197,7 @@ fn tower_echoes_http2_request_data_and_trailers_and_contains_a_handler_panic() {
             method: Method::POST,
             target: Target::new(b"/echo").unwrap(),
             length: None,
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut exchange = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         exchange.write(&Lease::from(b"from peer".as_slice())).await.unwrap();
@@ -271,7 +271,7 @@ fn tower_delivers_a_peer_reset_to_the_axum_handler_after_its_first_frame() {
             method: Method::POST,
             target: Target::new(b"/upload").unwrap(),
             length: None,
-            ..support::get()
+            ..support::get(b"/")
         };
         let mut upload = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
         upload.write(&Lease::from(b"prefix".as_slice())).await.unwrap();
@@ -288,7 +288,10 @@ fn tower_delivers_a_peer_reset_to_the_axum_handler_after_its_first_frame() {
             .await;
         }
         drop(upload);
-        let mut other = client.send(&support::get(), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut other = client
+            .send(&support::get(b"/"), Clock.deadline(PATIENCE))
+            .await
+            .unwrap();
         assert_eq!(other.response().await.unwrap().status().code(), 204);
         assert_matches!(other.next().await.unwrap(), Part::End(Outcome::Complete(None)));
         tokio::time::timeout(PATIENCE, terminal.notified()).await.unwrap();

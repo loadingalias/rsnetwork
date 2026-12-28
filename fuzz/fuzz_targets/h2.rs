@@ -177,11 +177,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
             .expect("the budget pays for the connection");
         let mut consumer = Consumer::default();
         if role == Role::Client {
-            let get = FieldLine {
-                name: b":method",
-                value: b"GET",
-                never_indexed: false,
-            };
+            let get = FieldLine::new(b":method", b"GET");
             for expected in CLIENT_STREAMS {
                 let region = Backing::from(Vec::with_capacity(64));
                 let stream = tracked(|| connection.open(&mut outbound, [get].into_iter(), true, region))
