@@ -11,10 +11,7 @@ stream, and each deadline: a current-thread runtime. The example uses only the p
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
-- A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
-  root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
-  which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the
-  example checks them with the clock of the system (`DefaultTimeProvider`).
+- A clone of the rsnetwork repository.
 
 ## Run it
 
@@ -22,8 +19,7 @@ stream, and each deadline: a current-thread runtime. The example uses only the p
 cargo run -p rsnetwork-tokio --example multiplexed
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error, and the program stops after 30 seconds. The output is:
+Each case checks its outcome and prints one line:
 
 ```text
 h2 trust failure: a client that trusts another root refused the server: the peer certificate chain reaches no trusted root
@@ -45,8 +41,6 @@ shutdown: the close waited for /drain of each connection and refused a new reque
 
 The `h3` lines need a [supported platform](platforms.md). On another target, the example runs the
 `h2` lines and the last line, with `2 accepted`.
-
-`cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
 
 ## The connections
 
@@ -70,7 +64,7 @@ later case, the example checks that the body of `/idle` still waits. The server 
 
 | Case | What it shows |
 | --- | --- |
-| Trust failure | A client whose only root is `other-ca.der` refuses the certificate of the server with `Kind::Trust`. It sends no request. The server counts the connection as failed in its report |
+| Trust failure | A client that trusts only another root, `other-ca.der`, refuses the certificate of the server with `Kind::Trust`. It sends no request. The server counts the connection as failed in its report |
 | Idle | The server sends the head of `/idle` and 4 bytes, and then it waits. `client.negotiated` lends the negotiated protocol, `h2`, only during its call |
 | Partial I/O | The client sends a buffered request body to `/echo`: `Body::Buffered`, one region that it could send again. The server sends each part of it back as the same view, with no copy. The client reads the echo with `read_into` into a region of 7 bytes, so each read gives a part of the body |
 | Backpressure | At first the client reads nothing of the body of `/large`, a one-shot body (`Body::OneShot`) of 64 views of one 16 KiB region. The window of the stream starts at 65,535 bytes on HTTP/2, and the client gives each QUIC stream 65,536 bytes, which also hold the frame headers of HTTP/3. So on both versions, the fourth chunk waits for its last bytes and the fifth write waits. Meanwhile `/quick` completes. Then the client reads each part with `next`, which gives the credit of its bytes back to the server. The client counts the bytes, drops each view at once, and collects none of the body |

@@ -11,10 +11,7 @@ waits. The example uses only the public API of `rsnetwork` and the standard libr
 
 - The nightly toolchain that rsnetwork pins, and the `tcp` feature, as for
   [`host::Tcp`](caller-driven.md#bind-a-tcp-socket).
-- A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
-  root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
-  which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the
-  example checks them with the clock of the system (`DefaultTimeProvider`).
+- A clone of the rsnetwork repository.
 
 ## Run it
 
@@ -22,8 +19,7 @@ waits. The example uses only the public API of `rsnetwork` and the standard libr
 cargo run --example streaming --features tcp
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error, and the program stops after 60 seconds. The output is:
+Each case checks its outcome and prints one line:
 
 ```text
 trust failure: a client that trusts another root refused the server: the peer certificate chain reaches no trusted root
@@ -33,8 +29,6 @@ early cancellation: the client left /cancel after its first part, its next reque
 timeout: the deadline of /late came during a read after 10 bytes, the client kept them, and its close gave Kind::Deadline
 shutdown: the close waited for /drain, the client released, and the server counts 4 accepted and 3 failed
 ```
-
-`cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
 
 ## The loop
 
@@ -61,7 +55,7 @@ connection uses them.
 
 | Case | What it shows |
 | --- | --- |
-| Trust failure | A client whose only root is `other-ca.der` refuses the certificate of the server with `Kind::Trust`. It sends no request. `tcp.close` before the release resets the connection during the handshake, so the server counts it as failed |
+| Trust failure | A client that trusts only another root, `other-ca.der`, refuses the certificate of the server with `Kind::Trust`. It sends no request. `tcp.close` before the release resets the connection during the handshake, so the server counts it as failed |
 | Partial I/O | The client sends a buffered request body to `/echo`: `Body::Buffered`, one region that it could send again. The server sends each part of it back as the same view, with no copy. The client reads the echo with `read_into` into a region of 7 bytes, so each read gives a part of the body |
 | Backpressure | `/large` is a one-shot body (`Body::OneShot`) of 1,024 views of one 16 KiB region: 16 MiB. The client reads nothing of it for 300 ms, and the pumps go on. 16 MiB is more than the output queue, the kernel buffers, and the receive regions hold together, so a `write` of the server refuses with `Kind::Overload` before the last chunk. Then the client reads each part with `next`, counts its bytes, and drops each view at once. It collects none of the body |
 | Early cancellation | The client reads the first part of `/cancel`, and then calls `cancel()`. The rest of the body is longer than the drain of 64 KiB (`BodyLimits::drain_bytes`), so the connection carries no other request: the next `send` refuses with `Kind::Misuse`. `tcp.close` resets the connection, and the next write of the server refuses with `Kind::Partial` |

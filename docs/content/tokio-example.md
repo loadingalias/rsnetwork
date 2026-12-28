@@ -9,10 +9,7 @@ it comes. The example uses only the public API of `rsnetwork`, `rsnetwork-tokio`
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
-- A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
-  root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
-  which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the
-  example checks them with the clock of the system (`DefaultTimeProvider`).
+- A clone of the rsnetwork repository.
 
 ## Run it
 
@@ -20,8 +17,7 @@ it comes. The example uses only the public API of `rsnetwork`, `rsnetwork-tokio`
 cargo run -p rsnetwork-tokio --example streaming
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error, and the program stops after 60 seconds. The output is:
+Each case checks its outcome and prints one line:
 
 ```text
 trust failure: a client that trusts another root refused the server: the peer certificate chain reaches no trusted root
@@ -31,8 +27,6 @@ early cancellation: the client left /cancel after its first part, its next reque
 timeout: the deadline of /late came during a read after 10 bytes, the client kept them, and its close gave Kind::Deadline
 shutdown: the close waited for /drain, the client released, and the report counts 4 accepted, 3 failed, 0 aborted
 ```
-
-`cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
 
 ## The server and the clients
 
@@ -50,7 +44,7 @@ shutdown: the close waited for /drain, the client released, and the report count
 
 | Case | What it shows |
 | --- | --- |
-| Trust failure | A client whose only root is `other-ca.der` refuses the certificate of the server with `Kind::Trust`. It sends no request. The client drops, which resets the connection during the handshake, so the server counts the connection as failed |
+| Trust failure | A client that trusts only another root, `other-ca.der`, refuses the certificate of the server with `Kind::Trust`. It sends no request. The client drops, which resets the connection during the handshake, so the server counts the connection as failed |
 | Partial I/O | The client sends a buffered request body to `/echo`: `Body::Buffered`, one region that it could send again. The server sends each part of it back as the same view, with no copy. The client reads the echo with `read_into` into a region of 7 bytes, so each read gives a part of the body |
 | Backpressure | `/large` is a one-shot body (`Body::OneShot`) of 512 views of one 16 KiB region: 8 MiB. The client reads nothing of it for 300 ms. 8 MiB is more than the output queue of the server, the kernel buffers, and the window of the client hold together, so a write of the server waits before the last chunk. Then the client reads each part with `next`, counts its bytes, and drops each view at once. It collects none of the body |
 | Early cancellation | The client reads the first part of `/cancel`, and then calls `cancel()`. The rest of the body is longer than the drain of 64 KiB (`BodyLimits::drain_bytes`), so the connection carries no other request: the next `send` refuses with `Kind::Misuse`. The client drops the connection, which resets it, and the next write of the server refuses with `Kind::Partial` |

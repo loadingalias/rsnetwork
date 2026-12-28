@@ -460,13 +460,17 @@ no event: see [streams](#streams).
 | `encoder_table_bytes` | The dynamic table of the HPACK encoder. The encoder uses at most the smaller of it and the peer's `SETTINGS_HEADER_TABLE_SIZE` |
 | `connection_window` | The DATA bytes of all streams that your consumers admit: the connection receive window, from 65,535 to 2^31 - 1 |
 
-`Connection::new` charges the HPACK decoder, the HPACK encoder, the stream table, and the frame
-pool to your budget. The stream table has `max_concurrent_streams` entries, as many 4-byte
-identifiers in each of three lists of the send scheduler (its turns, its groups, and the streams
-whose `Sent` event waits), and as many 8-byte records in each of three lists: the reset streams
-that hold a slot, the last closed streams, and the priorities of idle streams. The
-frame pool has two slots of 8 KiB. Each pool also charges an entry for each slot and its shared
-state: see [admission](limits.md#admission).
+`Connection::new` charges these parts to your budget:
+
+- The HPACK decoder and the HPACK encoder.
+- The stream table, with `max_concurrent_streams` entries.
+- Three lists of the send scheduler, each with as many 4-byte identifiers: its turns, its groups, and
+  the streams whose `Sent` event waits.
+- Three lists, each with as many 8-byte records: the reset streams that hold a slot, the last closed
+  streams, and the priorities of idle streams.
+- The frame pool, with two slots of 8 KiB. Each pool also charges an entry for each slot and its
+  shared state: see [admission](limits.md#admission).
+
 `TurnLimits` bounds the work of each drive: `frames` counts each frame header, and `bytes` each
 received byte that the drive reads. See [limits](limits.md).
 

@@ -82,8 +82,7 @@ messages, for example with a length before each one, it can also tell an incompl
 a `Truncated` end.
 
 [A byte protocol over TLS on Tokio](tls-protocol-example.md) is a complete program with a length
-before each frame: a trust failure, partial I/O, backpressure, a timeout that loses no byte, a
-cancel, and a clean close.
+before each frame.
 
 ## The calls
 

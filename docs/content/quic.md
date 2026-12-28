@@ -6,9 +6,8 @@ handshake. For HTTP, see [HTTP/3](http3.md). On Tokio and on rsasync, an `Endpoi
 sockets and one task that drives each of its connections. Each other type is a handle that your
 tasks share.
 
-[A request protocol over raw QUIC](quic-protocol-example.md) is a complete program with streams,
-datagrams, a trust failure, backpressure, a timeout, a cancellation, and a close, on Tokio and on
-rsasync.
+[A request protocol over raw QUIC](quic-protocol-example.md) is a complete program with streams and
+datagrams, on Tokio and on rsasync.
 
 See the [supported platforms](platforms.md).
 
@@ -544,11 +543,14 @@ async fn serve_on_each_worker(
 - The server serves only when each worker holds its listener and its endpoint, so no worker took a
   connection before. Else `serve` refuses with the error of the first worker that failed: of your
   function, of its endpoint, or of the bind.
-- `server.forwards(worker)` gives the counts of one worker: `forwarded`, the regions that it gave
-  to another worker; `dropped`, the regions that it dropped because the queue of their worker was
-  full; and `misrouted`, the datagrams of another worker that it could not forward, for example a
-  later datagram of a coalesced receive. The connection of a dropped datagram counts a loss and
-  sends again. These counts show that the drop was local.
+- `server.forwards(worker)` gives the counts of one worker:
+  - `forwarded`: the regions that it gave to another worker.
+  - `dropped`: the regions that it dropped because the queue of their worker was full.
+  - `misrouted`: the datagrams of another worker that it could not forward, for example a later
+    datagram of a coalesced receive.
+
+  The connection of a dropped datagram counts a loss and sends again. These counts show that the
+  drop was local.
 - The queue of each worker has 16 places. A queued region holds a slot of the pools of the worker
   that received it, until the other worker drops it.
 - `server.close(code).await` closes each connection with `code`, and joins each task: the driver

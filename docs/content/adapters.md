@@ -10,12 +10,14 @@ directly, and no dispatch layer is between the two.
 An async binding supplies the runtime effects. `rsnetwork::bind` supplies the awaited calls,
 such as `send`, `response`, and `collect`. See [write an async binding](#write-an-async-binding).
 
-rsnetwork has three bindings: `host::Tcp` binds a caller-driven host to a nonblocking TCP socket
-(see [bind a TCP socket](caller-driven.md#bind-a-tcp-socket)), the package `rsnetwork-tokio` runs
-the connections on Tokio (see [run the engines on Tokio](tokio.md)), and the package
-`rsnetwork-rsasync` runs them on the local workers and the movable pool of rsasync (see [run the
-engines on rsasync](rsasync.md)). [Drive a connection from your own event loop](caller-driven.md)
-gives the connection calls and a complete example.
+rsnetwork has three bindings:
+
+- `host::Tcp` [binds a caller-driven host to a nonblocking TCP socket](caller-driven.md#bind-a-tcp-socket).
+- The package `rsnetwork-tokio` [runs the connections on Tokio](tokio.md).
+- The package `rsnetwork-rsasync` [runs them on the local workers and the movable pool of rsasync](rsasync.md).
+
+[Drive a connection from your own event loop](caller-driven.md) gives the connection calls and a
+complete example.
 
 ## Packages
 

@@ -11,10 +11,7 @@ rules of each call.
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
 - A [supported platform](platforms.md). On another target, the example stops with an error that names
   them.
-- A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
-  root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
-  which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the
-  example checks them with the clock of the system (`DefaultTimeProvider`).
+- A clone of the rsnetwork repository.
 
 ## Run it
 
@@ -23,8 +20,7 @@ cargo run -p rsnetwork-tokio --example quic_protocol
 cargo run -p rsnetwork-rsasync --example quic_protocol
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error, and the program stops after 60 seconds. The output of each binding is:
+Each case checks its outcome and prints one line:
 
 ```text
 trust failure: a client that trusts another root refused the server at its handshake: the peer certificate chain reaches no trusted root
@@ -36,8 +32,6 @@ datagrams: a datagram 1 byte larger than datagram_room() refused with Kind::Over
 close: the server closed the connection with the code 20, closed() gave Ok, and peer_close() gave Some(Application(20))
 shutdown: each endpoint closed and joined its driver task
 ```
-
-`cargo xtask test` also runs each example, as the test `each_case_gives_its_outcome`.
 
 ## The protocol
 
@@ -67,7 +61,7 @@ The server knows four requests:
 
 | Case | What it shows |
 | --- | --- |
-| Trust failure | A client whose only root is `other-ca.der` refuses the certificate of the server in `connect`, with `Kind::Trust`. The server never gives this connection to `accept` |
+| Trust failure | A client that trusts only another root, `other-ca.der`, refuses the certificate of the server in `connect`, with `Kind::Trust`. The server never gives this connection to `accept` |
 | Partial I/O | The client reads the reply to `echo` with `read_into` into a region of 7 bytes. The 29-byte echo comes in 5 reads, and `Read::Done` with `Outcome::Complete` gives its end |
 | Backpressure | The client reads nothing of the reply to `large` for 300 ms. 2 MiB is more than the window of the stream, 1 MiB, and the 4 regions that the stream keeps before a write waits. So a write of the server waits before the last chunk. Then the client reads each part with `next`, counts its bytes, and drops each view at once. It collects none of the reply |
 | Timeout | The client sends `echo` with the first 10 bytes, and does not end the request. The server echoes them, and then waits for the rest. The client reads the echo with a timeout of 200 ms, which drops the read. The 10 bytes that came stay in the buffer of the client, and the stream loses none. The client then sends the rest and ends the request, and the next read goes on to the whole echo |

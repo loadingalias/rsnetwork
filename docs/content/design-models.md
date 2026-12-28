@@ -3,26 +3,33 @@
 rsnetwork has two TLA+ design models. They check the design, not the Rust code. Change a model
 when you change one of its rules or the wire format that the rules constrain.
 
-- [`models/attached-datagram/`](../../models/attached-datagram/README.md) checks the datagram
-  form of attached channels. It checks that the consumer reads only the bytes that the sender
-  sent, that an acknowledgement means that the receiver holds the bytes, that the receiver's
-  replay state stays bounded, and that the channel ends under the declared loss budget when the
-  consumer reads and the path eventually stays stable. It checks lossy ordinary ACKs, delayed
-  final-size arrival, independent endpoint outcomes, and repeated migration attempts. Each
-  validation must end even if attempts continue.
-- [`models/backing-release/`](../../models/backing-release/README.md) checks charged
-  backings across protocol acceptance, retransmission, peer acknowledgement, and kernel release.
-  One output can gather views of two backings, such as a frame header and its payload. It
-  checks that each retained view and each kernel use keeps its backing alive and charged once,
-  and that the release of each backing runs once, when its last obligation ends. It also checks
-  that a partial acceptance keeps the suffix of each backing with its writer, and that a
-  repeated or unknown acknowledgement changes no ownership. Its stream path checks the output of
-  a TCP stream to an ordered driver. The driver owns each output from its admission, and sends the
-  admitted bytes with one send at a time. The kernel can take a part of a region, and each send can
-  have its own notice, so a region is released at its last notice. The count of the accepted bytes
-  changes no ownership. The
-  [boundary assumptions](#backing-release-boundary-assumptions) below state what it takes from
-  the runtime.
+[`models/attached-datagram/`](../../models/attached-datagram/README.md) checks the datagram form of
+attached channels:
+
+- The consumer reads only the bytes that the sender sent.
+- An acknowledgement means that the receiver holds the bytes.
+- The replay state of the receiver stays bounded.
+- The channel ends under the declared loss budget when the consumer reads and the path eventually
+  stays stable.
+- Each validation of a path ends, also when migration attempts continue.
+
+It covers lossy ordinary ACKs, delayed final-size arrival, and independent endpoint outcomes.
+
+[`models/backing-release/`](../../models/backing-release/README.md) checks charged backings across
+protocol acceptance, retransmission, peer acknowledgement, and kernel release. One output can gather
+views of two backings, such as a frame header and its payload. The model checks these rules:
+
+- Each retained view and each kernel use keeps its backing alive and charged once.
+- The release of each backing runs once, when its last obligation ends.
+- A partial acceptance keeps the suffix of each backing with its writer.
+- A repeated or unknown acknowledgement changes no ownership.
+
+Its stream path checks the output of a TCP stream to an ordered driver. The driver owns each output
+from its admission, and sends the admitted bytes with one send at a time. The kernel can take a part
+of a region, and each send can have its own notice, so a region is released at its last notice. The
+count of the accepted bytes changes no ownership. The
+[boundary assumptions](#backing-release-boundary-assumptions) state what the model takes from the
+runtime.
 
 ## Checker requirements
 

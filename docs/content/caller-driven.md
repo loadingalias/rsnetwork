@@ -85,10 +85,8 @@ The driver keeps its views until its final use. [Give output to an ordered drive
 ## Example
 
 A server connection answers one request. The code runs in a function that returns
-`Result<(), Box<dyn std::error::Error>>`. The module documentation of `rsnetwork::host` runs the
-same example as a test. [The caller-driven protocol loop](caller-driven-example.md) is a complete
-program over loopback sockets, with partial I/O, backpressure, a timeout, cancellation, and
-shutdown.
+`Result<(), Box<dyn std::error::Error>>`. [The caller-driven protocol loop](caller-driven-example.md)
+is a complete program over loopback sockets.
 
 ```rust
 use core::alloc::Layout;
@@ -199,8 +197,7 @@ ended. Then call the connection again.
 Register `tcp.socket()` with your poller. Do not read or write it yourself.
 
 [Stream on the caller-driven host](caller-driven-streaming-example.md) is a complete program on
-`host::Tcp` over TLS: a trust failure, partial I/O, backpressure, a cancel, a deadline, and the
-shutdown of the server.
+`host::Tcp` over TLS.
 
 ### What a pump does
 

@@ -12,9 +12,7 @@ workers of rsasync, and prints the same lines on each. It uses only the public A
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
 - A [supported platform](platforms.md). On another target, the example stops with an error that names
   them.
-- A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
-  root `ca.der`, the certificate of `server.test` that it signs, and the certificate of
-  `rotated.test`. The example checks them with the clock of the system (`DefaultTimeProvider`).
+- A clone of the rsnetwork repository. Its certificates in `tests/tls` are for tests.
 
 ## Run it
 
@@ -23,9 +21,8 @@ cargo run -p rsnetwork-tokio --example selection
 cargo run -p rsnetwork-rsasync --example selection
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error. The run takes about 10 seconds, because the cases wait for idle
-connections to leave the pool and for QUIC attempts to end. The output of each binding is:
+The run takes about 10 seconds, because the cases wait for idle connections to leave the pool and
+for QUIC attempts to end. Each case checks its outcome and prints one line:
 
 ```text
 first request: HTTP/2 on a new connection, because the policy and the origin allowed one transport only
@@ -42,8 +39,6 @@ slow QUIC path: HTTP/3 on a pooled connection, because a pooled connection took 
 trust failure: HTTP/2 on a new connection, because the policy and the origin allowed one transport only
 trust failure: refused with Kind::Trust
 ```
-
-`cargo xtask test` also runs each example, as the test `each_case_gives_its_outcome`.
 
 ## The files
 

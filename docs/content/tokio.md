@@ -12,11 +12,9 @@ multi-thread runtime of Tokio, on the [supported platforms](platforms.md).
 To let the client select the connection and the version of each request, with a pool, use
 `rsnetwork_tokio::client::Client`. See [the automatic client](selection.md#the-automatic-client) and [proxies](proxies.md).
 
-[Stream over HTTP/1.1 on Tokio](tokio-example.md) is a complete program on a runtime of two
-threads, over TLS: a trust failure, partial I/O, backpressure, a cancel, a deadline, and the close
-of the server. To run a protocol of your own over QUIC on Tokio (`rsnetwork_tokio::quic`), see
-[run a protocol over QUIC](quic.md). To move the datagrams of one QUIC connection through a UDP
-socket from your own loop (`rsnetwork_tokio::udp::Udp`), see
+[Stream over HTTP/1.1 on Tokio](tokio-example.md) is a complete program. To run a protocol of your
+own over QUIC (`rsnetwork_tokio::quic`), see [run a protocol over QUIC](quic.md). To move the
+datagrams of one QUIC connection from your own loop (`rsnetwork_tokio::udp::Udp`), see
 [move QUIC datagrams through a UDP socket](quic-datagrams.md).
 
 ## Prerequisites
@@ -233,8 +231,7 @@ Outside a runtime, the constructor returns an `io::Error` that holds a `drive::E
 Call `client.close().await` to join the driver.
 
 See the [HTTP/2 client](client.md#http2) for stream deadlines and cancellation. The
-[multiplexed connection example](multiplexed-example.md) is a complete program with these rules
-over TLS: an idle body, a cancel, a deadline, backpressure, and the close of the server.
+[multiplexed connection example](multiplexed-example.md) is a complete program with these rules.
 
 ## A server and its tasks
 
@@ -343,7 +340,7 @@ See [errors](errors.md) for each kind.
 
 `rsnetwork_tokio::Socket` is the step of each call: a connection of the core, its socket, and the
 clock. `socket.until(call)` calls `call(&mut connection, now)` until it gives a value. After each
-call that gives `None`, it moves the bytes with the rules of `host::Tcp`, and waits until the
+call that gives `None`, it moves the bytes with the rules of `host::Tcp`. Then it waits until the
 socket can read or write what the connection waits for, until a slot returns to the pool of its
 thread, or until its next deadline. Use it to drive a `host::Connection` of your own engine: call
 `connection.drive(now)` in `call`. `socket.close()` closes the socket and gives the output that did

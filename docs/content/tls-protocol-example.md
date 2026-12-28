@@ -9,10 +9,7 @@ connection. The example uses only the public API of `rsnetwork`, `rsnetwork-toki
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
-- A clone of the rsnetwork repository. The example takes its certificates from `tests/tls`: the
-  root `ca.der`, the certificate of `server.test` that it signs, and the root `other-ca.der`,
-  which signs neither. These certificates are valid from 2026-01-01 to 2036-01-01, and the
-  example checks them with the clock of the system (`DefaultTimeProvider`).
+- A clone of the rsnetwork repository.
 
 ## Run it
 
@@ -20,8 +17,7 @@ connection. The example uses only the public API of `rsnetwork`, `rsnetwork-toki
 cargo run -p rsnetwork-tokio --example tls_protocol
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error, and the program stops after 60 seconds. The output is:
+Each case checks its outcome and prints one line:
 
 ```text
 trust failure: a client that trusts another root refused the server at its handshake: the peer certificate chain reaches no trusted root
@@ -31,8 +27,6 @@ timeout: the read of the reply to slow timed out after 14 bytes, and the next re
 early cancellation: the client closed its stream inside the reply to cancel, and the next write of the server refused with Kind::Partial
 close: the client sent 12 bytes and close_notify, and the server read a clean end: Outcome::Complete with Closure::Notified
 ```
-
-`cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
 
 ## The protocol
 
@@ -51,7 +45,7 @@ close: the client sent 12 bytes and close_notify, and the server read a clean en
 
 | Case | What it shows |
 | --- | --- |
-| Trust failure | A client whose only root is `other-ca.der` refuses the certificate of the server at `handshake()`, with `Kind::Trust` |
+| Trust failure | A client that trusts only another root, `other-ca.der`, refuses the certificate of the server at `handshake()`, with `Kind::Trust` |
 | Partial I/O | The client reads the reply to `echo` with `read_into` into a region of 7 bytes. The 4-byte length and the 18-byte payload each come in parts, and the client joins them: 22 bytes in 4 reads |
 | Backpressure | The reply to `large` is a length prefix and 512 views of one 16 KiB region: 8 MiB. The client reads nothing of it for 300 ms. 8 MiB is more than the output queue of the server, the kernel buffers, and the window of the client hold together, so a write of the server waits before the last chunk. Then the client reads each part with `next`, counts its bytes, and drops each view at once. It collects none of the reply |
 | Timeout | The server sends the length and the first 10 bytes of the reply to `slow`, and then waits. The client reads the frame in `tokio::time::timeout` with 200 ms, which drops the read at its timeout. The 14 bytes that came stay in the buffer of the client, and the stream loses none: a dropped call changes nothing. After the release of the server, the next read goes on from them to the whole reply |

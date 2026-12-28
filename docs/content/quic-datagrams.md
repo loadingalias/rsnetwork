@@ -184,14 +184,15 @@ Each turn of your loop has this order:
 
 ## Check the path
 
-`tests/quic_udp.rs`, `rsnetwork-tokio/tests/quic_udp.rs`, and `rsnetwork-rsasync/tests/quic_udp_local.rs`
-and `quic_udp_movable.rs` check the datagram path of each host:
-a wildcard server that replies from each destination, the zone of a link-local destination on
-macOS, a truncated receive, a segmented batch with its marks and boundaries, a refused large
-datagram on macOS, a receive with no segment size on Windows, and a bulk transfer that uses the
-offloads of the system. They also run each QUIC path test and conformance cell through the sockets:
-see [the QUIC conformance suite](quic-conformance.md#use-the-suite-in-a-binding).
-
 ```sh
 cargo xtask test -E 'binary(quic_udp) | binary(quic_udp_local) | binary(quic_udp_movable)'
 ```
+
+These tests check the datagram path of each host:
+
+- a wildcard server that replies from each destination
+- the zone of a link-local destination, and a refused large datagram, on macOS
+- a truncated receive, and a receive with no segment size on Windows
+- a segmented batch with its marks and boundaries
+- a bulk transfer that uses the offloads of the system
+- each QUIC path test and [conformance cell](quic-conformance.md#use-the-suite-in-a-binding)

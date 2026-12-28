@@ -22,8 +22,7 @@ epoll](platforms.md#io_uring-or-epoll) on Linux, on kqueue on macOS, and on I/O 
 Windows.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
-local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
-backpressure, a cancel, a deadline, and the close of each server.
+local server and a movable server in one runtime.
 
 ## Prerequisites
 

@@ -14,8 +14,7 @@ that loop.
 cargo run --example caller_driven
 ```
 
-Each case checks its outcome and prints one line. A case that does not get its outcome stops the
-program with an error. The output is:
+Each case checks its outcome and prints one line:
 
 ```text
 partial I/O: each side read 7-byte parts, both bodies are complete, and both ends released
@@ -24,8 +23,6 @@ timeout: the server answered the slow head with 408 and ended with a deadline er
 early cancellation: the client cancelled the body after its first part, the body ended Cancelled, and the client released
 shutdown: the server abandoned its connection with output that the socket did not accept
 ```
-
-`cargo xtask test` also runs the example, as the test `each_case_gives_its_outcome`.
 
 ## The loop
 

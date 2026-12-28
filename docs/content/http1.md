@@ -20,9 +20,9 @@ values](values.md).
    closes the connection.
 
 Body bytes are views of the received regions, with no copy. The engines allocate nothing after
-construction, except for a head or a trailer section that continues in the next received region:
-you give the region of each head that you send, and the size line of each chunk comes from a pool
-of the engine. When the transport reports that the peer closed its side, call `Inbound::end`.
+construction, except for a head or a trailer section that continues in the next received region.
+You give the region of each head that you send. The size line of each chunk comes from a pool of the
+engine. When the transport reports that the peer closed its side, call `Inbound::end`.
 When the transport fails, for example with a reset, call `Inbound::reset`: a body that did not end
 then ends `Outcome::Reset(None)`, never complete.
 
