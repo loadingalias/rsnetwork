@@ -486,13 +486,12 @@ fn a_read_goes_on_when_its_drive_removes_a_stream_that_the_application_left() {
 #[test]
 fn a_left_stream_whose_credit_finds_a_full_output_waits_and_its_credit_goes_back_later() {
     // The least connection window, so the credit of an unread body of 40,000 bytes is due at its
-    // removal. An output of three places, the least, which requests fill.
+    // removal.
     let limits = client::Limits {
         h2: h2::Limits {
             connection_window: 65_535,
             ..H2
         },
-        queue: NonZeroUsize::new(3).unwrap(),
         ..CLIENT_LIMITS
     };
     let mut pair = Pair {
@@ -505,14 +504,7 @@ fn a_left_stream_whose_credit_finds_a_full_output_waits_and_its_credit_goes_back
     pair.response(a, at(0)).unwrap();
     pair.server.close(stream);
     let b = pair.send(&get(b"/b"), later(), at(0));
-    let mut sent = 0;
-    while pair.client.send(&get(b"/c"), later(), at(0)).unwrap().is_some() {
-        sent += 1;
-        assert!(sent < 3, "the output has three places");
-    }
-    // The answer to a PING of the server takes the last place.
-    let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
-    give(&mut pair.client, [ping, ping].concat());
+    give(&mut pair.client, pings(FULL));
     pair.client.drive(at(0)).unwrap();
     // The application leaves the first stream with its body unread. The drive cannot send the
     // credit of that body, so it keeps the stream and returns.
@@ -522,9 +514,6 @@ fn a_left_stream_whose_credit_finds_a_full_output_waits_and_its_credit_goes_back
     // the connection window, and the client takes each byte of it before it reads one.
     pair.transport(at(0));
     let (stream, _) = pair.request(at(0));
-    for _ in 0..sent {
-        pair.request(at(0));
-    }
     pair.answer(stream, &[9; 65_535], at(0));
     pair.response(b, at(0)).unwrap();
     // Only the output of the server moves, so no read of the client gives credit.
@@ -1120,10 +1109,7 @@ impl Raw {
     /// Opens a stream with `lines`, and gives it.
     fn open(&mut self, lines: &[(&[u8], &[u8])], end_stream: bool) -> u32 {
         let lines = lines.iter().map(|&(name, value)| FieldLine::new(name, value));
-        let region = Backing::from(Vec::with_capacity(16 * 1024));
-        self.connection
-            .open(&mut self.outbound, lines, end_stream, region)
-            .unwrap()
+        self.connection.open(&mut self.outbound, lines, end_stream).unwrap()
     }
 
     fn output(&mut self) -> Vec<u8> {
@@ -1147,22 +1133,21 @@ impl Raw {
             self.inbound.push(received).unwrap();
         }
         let mut seen = Vec::new();
-        for _ in 0..64 {
-            let (event, _) = self
-                .connection
-                .drive(&mut self.inbound, &mut self.outbound, Some(at(0)));
+        while let (Some(event), _) = self
+            .connection
+            .drive(&mut self.inbound, &mut self.outbound, Some(at(0)))
+        {
             match event {
-                Some(Event::Headers {
+                Event::Headers {
                     stream,
                     message: Ok(Message::Response(head)),
                     ..
-                }) => seen.push(Seen::Status(stream, head.status().code())),
-                Some(Event::Reset { stream, code }) => {
+                } => seen.push(Seen::Status(stream, head.status().code())),
+                Event::Reset { stream, code } => {
                     seen.push(Seen::Reset(stream, code));
                     self.connection.close(stream).unwrap();
                 }
-                Some(_) => {}
-                None => break,
+                _ => {}
             }
         }
         seen
@@ -1195,65 +1180,93 @@ fn names_output(connection: &impl Io) -> bool {
     )
 }
 
+/// A header section that is longer than a slot of the output takes a region of the budget. When the
+/// budget cannot pay, the call refuses at once, because no output that goes frees that region. The
+/// refusal changes nothing, so the same call succeeds later.
 #[test]
-fn a_batch_of_error_responses_resumes_when_the_transport_returns_the_head_slots() {
+fn a_long_header_section_refuses_at_once_when_the_budget_cannot_pay() {
+    let budget = budget();
+    let mut client = client::Http2::plain(CLIENT_LIMITS, clock(), &budget).unwrap();
+    let mut server = Http::plain(SERVER_LIMITS, clock(), &budget).unwrap();
+    let mut raw = Raw::new(Role::Client);
+    raw.open(&request(&[]), true);
+    give(&mut server, raw.output());
+    let (stream, _) = server.request(at(0)).unwrap().unwrap();
+    let value = [b'~'; 10_000];
+    let fields = [Field::new(b"x-long", &value).unwrap()];
+    let get = Request {
+        fields: &fields,
+        ..get(b"/")
+    };
+    let ok = Response {
+        fields: &fields,
+        ..ok(None)
+    };
+    let rest = budget.reserve(budget.available() - 1_000).unwrap();
+    assert_eq!(client.send(&get, later(), at(0)).unwrap_err().kind(), Kind::Overload);
+    assert_eq!(server.respond(stream, &ok, at(0)).unwrap_err().kind(), Kind::Overload);
+    drop(rest);
+    assert!(client.send(&get, later(), at(0)).unwrap().is_some());
+    assert!(server.respond(stream, &ok, at(0)).unwrap());
+    let rest = budget.reserve(budget.available() - 1_000).unwrap();
+    let refused = server.finish_with_trailers(stream, &fields, at(0)).unwrap_err();
+    assert_eq!(refused.kind(), Kind::Overload);
+    drop(rest);
+    assert!(server.finish_with_trailers(stream, &fields, at(0)).unwrap());
+}
+
+/// The PING frames whose answers fill the output of an HTTP/2 end: 477 answers of 17 bytes leave
+/// less than 96 bytes, the room of a small frame, in each of its two slots of 8 KiB.
+const FULL: usize = 2 * 477;
+
+fn pings(count: usize) -> Vec<u8> {
+    [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8].repeat(count)
+}
+
+#[test]
+fn a_batch_of_error_responses_resumes_when_the_transport_takes_a_full_output() {
     let mut raw = Raw::new(Role::Client);
     let mut server = Http::plain(SERVER_LIMITS, clock(), &budget()).unwrap();
-    let large = request(&[(b"content-length", b"2000000")]);
-    let expected = [(); 3].map(|()| Seen::Status(raw.open(&large, true), 413));
     give(&mut server, raw.output());
-    let mut seen = Vec::new();
-    for _ in &expected {
-        assert!(server.request(at(0)).unwrap().is_none());
-        let waits = names_output(&server);
-        seen.extend(raw.input(take(&mut server)));
-        assert_eq!(
-            waits,
-            seen.len() < expected.len(),
-            "the wait names the answer that found no slot"
-        );
-        if server.wait() != Wait::Now {
-            break;
-        }
-    }
+    assert!(server.request(at(0)).unwrap().is_none());
+    raw.input(take(&mut server));
+    let large = request(&[(b"content-length", b"2000000")]);
+    let expected = [(); 8].map(|()| Seen::Status(raw.open(&large, true), 413));
+    give(&mut server, [pings(FULL), raw.output()].concat());
+    assert!(server.request(at(0)).unwrap().is_none());
+    assert!(names_output(&server), "answers wait for room");
+    let mut seen = raw.input(take(&mut server));
+    assert_eq!(server.wait(), Wait::Now);
+    assert!(server.request(at(0)).unwrap().is_none());
+    assert!(!names_output(&server));
+    seen.extend(raw.input(take(&mut server)));
     assert_eq!(seen, expected);
 }
 
-/// A client leaves eight requests at once, and its output queue holds three frames. A host that
-/// takes the output and waits as the client says sends each reset, with no byte of the server.
+/// A client leaves eight requests at once while its output is full. A host that takes the output
+/// and waits as the client says sends each reset, with no byte of the server.
 #[test]
-fn a_batch_of_resets_resumes_when_the_transport_takes_the_output() {
-    let limits = client::Limits {
-        queue: NonZeroUsize::new(3).unwrap(),
-        ..CLIENT_LIMITS
-    };
-    let mut client = client::Http2::plain(limits, clock(), &budget()).unwrap();
+fn a_batch_of_resets_resumes_when_the_transport_takes_a_full_output() {
+    let mut client = client::Http2::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
     let mut raw = Raw::new(Role::Server);
+    let streams = [(); 8].map(|()| client.send(&get(b"/"), later(), at(0)).unwrap().expect("a free place"));
     raw.input(take(&mut client));
-    let streams = [(); 8].map(|()| {
-        let stream = client.send(&get(b"/"), later(), at(0)).unwrap().expect("a free place");
-        raw.input(take(&mut client));
-        stream
-    });
+    give(&mut client, raw.output());
+    client.drive(at(0)).unwrap();
+    raw.input(take(&mut client));
+    give(&mut client, pings(FULL));
+    client.drive(at(0)).unwrap();
     for stream in streams {
         client.cancel(stream);
     }
-    let mut seen = Vec::new();
-    for _ in &streams {
-        client.drive(at(0)).unwrap();
-        let waits = names_output(&client);
-        seen.extend(raw.input(take(&mut client)));
-        assert_eq!(
-            waits,
-            seen.len() < streams.len(),
-            "the wait names the reset that found no room"
-        );
-        if client.wait() != Wait::Now {
-            break;
-        }
-    }
+    client.drive(at(0)).unwrap();
+    assert!(names_output(&client), "the resets wait for room");
+    assert_eq!(raw.input(take(&mut client)), []);
+    assert_eq!(client.wait(), Wait::Now);
+    client.drive(at(0)).unwrap();
+    assert!(!names_output(&client));
     let expected = streams.map(|stream| Seen::Reset(u32::try_from(stream.id()).unwrap(), ErrorCode::CANCEL));
-    assert_eq!(seen, expected);
+    assert_eq!(raw.input(take(&mut client)), expected);
 }
 
 #[test]
@@ -1562,15 +1575,13 @@ fn the_client_learns_which_requests_the_server_did_not_process_and_refuses_a_mal
     let mut streams = Vec::new();
     for target in [&b"/0"[..], b"/1", b"/2", b"/3"] {
         streams.push(client.send(&get(target), later(), at(0)).unwrap().unwrap());
-        // The request heads go: their regions come back.
         raw.input(take(&mut client));
     }
     let id = |stream: Stream| u32::try_from(stream.id()).unwrap();
     let respond = |raw: &mut Raw, stream: u32, lines: &[(&[u8], &[u8])], end_stream: bool| {
         let lines = lines.iter().map(|&(name, value)| FieldLine::new(name, value));
-        let region = Backing::from(Vec::with_capacity(1024));
         raw.connection
-            .headers(&mut raw.outbound, stream, lines, end_stream, region)
+            .headers(&mut raw.outbound, stream, lines, end_stream)
             .unwrap();
     };
     // A connection-specific field, and a body past its `content-length`.
@@ -1645,9 +1656,8 @@ fn the_http2_client_refuses_a_response_body_past_its_body_limit() {
     let id = |stream: Stream| u32::try_from(stream.id()).unwrap();
     let respond = |raw: &mut Raw, stream: Stream, lines: &[(&[u8], &[u8])], body: &'static [u8]| {
         let lines = lines.iter().map(|&(name, value)| FieldLine::new(name, value));
-        let region = Backing::from(Vec::with_capacity(1024));
         raw.connection
-            .headers(&mut raw.outbound, id(stream), lines, false, region)
+            .headers(&mut raw.outbound, id(stream), lines, false)
             .unwrap();
         raw.connection
             .data(&mut raw.outbound, id(stream), Lease::from(body), true)
@@ -1750,22 +1760,14 @@ fn a_client_over_a_transport_that_the_caller_secured_sends_the_https_scheme() {
 }
 
 /// The contract of `Io::reset`: output that waits can never go, so no call waits for it. The
-/// transport takes no byte of the client, so its answers to the PINGs of the server fill the
-/// output queue.
+/// transport takes no byte of the client, so its answers to the PINGs of the server fill its output.
 #[test]
 fn a_reset_ends_a_client_whose_answers_wait_for_room() {
-    let limits = client::Limits {
-        queue: NonZeroUsize::new(4).unwrap(),
-        ..CLIENT_LIMITS
-    };
-    let mut client = client::Http2::plain(limits, clock(), &budget()).unwrap();
+    let mut client = client::Http2::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
     let mut raw = Raw::new(Role::Server);
     let stream = client.send(&get(b"/"), later(), at(0)).unwrap().unwrap();
     raw.input(take(&mut client));
-    for _ in 0..5 {
-        raw.connection.ping(&mut raw.outbound, [0; 8]).unwrap();
-    }
-    give(&mut client, raw.output());
+    give(&mut client, [raw.output(), pings(FULL + 1)].concat());
     client.drive(at(0)).unwrap();
     assert_matches!(
         client.wait(),
@@ -1793,9 +1795,8 @@ fn each_early_hint_of_a_stream_comes_in_order_before_its_final_head() {
         (b"200", b"</c>", true),
     ] {
         let lines = [(&b":status"[..], status), (b"link", link)].map(|(name, value)| FieldLine::new(name, value));
-        let region = Backing::from(Vec::with_capacity(1024));
         raw.connection
-            .headers(&mut raw.outbound, id, lines.into_iter(), end, region)
+            .headers(&mut raw.outbound, id, lines.into_iter(), end)
             .unwrap();
         raw.input(Vec::new());
     }

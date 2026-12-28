@@ -70,8 +70,7 @@ pub enum Waits {
     Stream(Stream),
     /// A place that the handles take in their order. With no stream, it is a new stream, and the
     /// first call that cannot take it holds back each later one. With a stream, it is a place for
-    /// a call of that stream, such as a head region or room in the output, or a change of the
-    /// stream.
+    /// a call of that stream, such as room in the output, or a change of the stream.
     Place(Option<Stream>),
     /// A response head needs connection capacity. Only a change of the connection or its
     /// stream can help. A failed attempt does not wake the next stream.

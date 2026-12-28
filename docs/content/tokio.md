@@ -158,8 +158,8 @@ awaits what the core call says to wait for:
 - A call gives its value when the core gives one. `read_into` never gives `Read::Wait`, and
   `collect` never gives `Collect::More`.
 - `write`, `finish`, and `finish_with_trailers` wait while the output has no room. On HTTP/2,
-  `write` and `finish_with_trailers` also wait while the chunk before waits for the output. A
-  trailer section larger than `head.head_bytes` refuses at once with `Kind::Overload`.
+  `write` and `finish_with_trailers` also wait while the chunk before waits for the output. On
+  HTTP/1.1, a trailer section larger than `head.head_bytes` refuses at once with `Kind::Overload`.
 - `prioritize(priority)` sets the priority of a response (RFC 9218): on a client exchange it sends
   a PRIORITY_UPDATE, and waits while the output has no room. On a server exchange it does not
   wait. See [multiplexing](multiplexing.md#set-the-priority-of-a-response).

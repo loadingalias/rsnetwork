@@ -19,7 +19,7 @@ use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Outflow, Session, Step};
+use crate::h2::session::{Breach, Outflow, Session, Step, section};
 use crate::h2::stream::Prefix;
 use crate::hpack::FieldLine;
 use crate::link::Link;
@@ -182,7 +182,7 @@ pub(crate) struct H2 {
     /// The time of the drive that gave the requests and their body parts.
     pub(super) now: Option<Instant>,
     timeout: Option<Duration>,
-    /// The last drive ran out of output space or head slots.
+    /// The last drive ran out of output space.
     pub(super) output_full: bool,
     /// The GOAWAY of a shutdown waits for room in the output queue.
     goaway: bool,
@@ -629,25 +629,16 @@ impl Http {
         Ok(index)
     }
 
-    /// Sends the `100 Continue` that the stream at `index` owes. Gives `false` when the head
-    /// regions or the output queue have no room.
+    /// Sends the `100 Continue` that the stream at `index` owes. Gives `false` when the output
+    /// queue has no room.
     fn h2_continue(&mut self, index: usize) -> Result<bool, Error> {
         if self.h2().exchanges[index].expect != Expect::Owed {
             return Ok(true);
         }
-        let Ok(region) = self.heads.acquire() else {
-            return Ok(false);
-        };
         let id = self.h2().exchanges[index].id;
         let line = FieldLine::new(b":status", b"100");
         let (session, _, outbound) = self.h2_parts();
-        if queued(
-            session
-                .connection()
-                .headers(outbound, id, [line].into_iter(), false, region),
-        )?
-        .is_none()
-        {
+        if queued(session.connection().headers(outbound, id, [line].into_iter(), false))?.is_none() {
             return Ok(false);
         }
         self.h2().exchanges[index].expect = Expect::None;
@@ -779,21 +770,12 @@ impl Http {
     /// Answers the request of the stream at `index` with `status` and no body, and then resets
     /// a request that still sends with `NO_ERROR`.
     fn h2_answer(&mut self, index: usize, status: Status) -> Result<Settled, Error> {
-        let Ok(region) = self.heads.acquire() else {
-            return Ok(Settled::Full);
-        };
         let id = self.h2().exchanges[index].id;
         let mut digits = [0; 20];
         let code = h1::digits(u64::from(status.code()), 10, &mut digits);
         let line = FieldLine::new(b":status", code);
         let (session, _, outbound) = self.h2_parts();
-        if queued(
-            session
-                .connection()
-                .headers(outbound, id, [line].into_iter(), true, region),
-        )?
-        .is_none()
-        {
+        if queued(session.connection().headers(outbound, id, [line].into_iter(), true))?.is_none() {
             return Ok(Settled::Full);
         }
         let exchange = &mut self.h2().exchanges[index];
@@ -913,22 +895,12 @@ impl Http {
             .chain(message::lines(fields))
             .chain(length_line);
         let end_stream = bodiless || (length == Some(0) && end == BodyEnd::Length);
-        let (session, ..) = self.h2_parts();
-        if session.connection().block_room(lines.clone()) > self.limits.head.head_bytes {
-            return Err(Error::new(
-                Kind::Overload,
-                "the response head is larger than the head region: give a larger head_bytes",
-            ));
-        }
         // An accepted body gets its 100 before this head.
         if !self.h2_continue(index)? {
             return Ok(false);
         }
-        let Ok(region) = self.heads.acquire() else {
-            return Ok(false);
-        };
         let (session, _, outbound) = self.h2_parts();
-        if queued(session.connection().headers(outbound, id, lines, end_stream, region))?.is_none() {
+        if section(session.connection().headers(outbound, id, lines, end_stream))?.is_none() {
             return Ok(false);
         }
         let exchange = &mut self.h2().exchanges[index];
@@ -1063,7 +1035,6 @@ impl Http {
             return Ok(false);
         };
         h2_of(&mut self.link).1.exchanges[index].waits.went(&self.watch, stream);
-        let heads = (&mut self.heads, self.limits.head.head_bytes);
         let (session, h2, outbound) = h2_of(&mut self.link);
         let exchange = &mut h2.exchanges[index];
         let Some(out) = &mut exchange.out else {
@@ -1071,7 +1042,7 @@ impl Http {
         };
         if !out
             .flow
-            .trailers((session.connection(), outbound), exchange.id, trailers, heads)?
+            .trailers((session.connection(), outbound), exchange.id, trailers)?
         {
             return Ok(false);
         }
@@ -1155,6 +1126,6 @@ enum Settled {
     Kept,
     /// The stream ended, and its entry went.
     Removed,
-    /// The output queue or the head regions had no room: the work goes on at the next drive.
+    /// The output queue had no room: the work goes on at the next drive.
     Full,
 }

@@ -426,7 +426,7 @@ pub(crate) fn check_setting(id: u16, value: u32) -> Result<(), FrameError> {
 
 /// The settings of a SETTINGS frame: its payload, 6 bytes for each setting (RFC 9113, section
 /// 6.5.1), in their order.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Entries<'a>(&'a [u8]);
 
 impl<'a> Entries<'a> {

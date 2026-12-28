@@ -14,12 +14,11 @@ rsnetwork is in development. The [client](client.md#http2) and the
 
 1. Send the header section of the message: `open` for a request, or `headers` for a response.
 2. Give the first chunk of the body with `data(&mut outbound, stream, chunk, end_stream)`. The
-   chunk is a `Lease`. The engine keeps views of it and copies no byte. Set `end_stream` on the
-   last chunk of the body.
+   chunk is a `Lease`. The engine keeps views of it, and copies only the part of a DATA frame that
+   has at most 1 KiB. Set `end_stream` on the last chunk of the body.
 3. Drive the connection. Each drive sends DATA frames of the chunk within the send windows.
 4. At `Event::Sent { stream }`, give the next chunk. To end the body with a trailer section, send
-   it with `headers(&mut outbound, stream, lines, true, region)` after the `Sent` event of the last
-   chunk.
+   it with `headers(&mut outbound, stream, lines, true)` after the `Sent` event of the last chunk.
 
 A stream holds one chunk at a time. From `data` to the `Sent` event of the chunk, `data` refuses
 with `Kind::Misuse`, and `headers` refuses a trailer section. A chunk with `end_stream` also gives
@@ -67,8 +66,9 @@ The order of the DATA frames of streams whose chunks of 3 frames are all ready, 
   stream 0.
 - The output queue holds only DATA frames that can go now, so no frame waits in it for credit.
 - The scheduler sends after the drive reads frames, so the answers of the drive go first.
-- DATA frames use at most half of the entries of the output queue. Thus the header sections,
-  answers, WINDOW_UPDATE frames of `release`, and resets of your calls find room between drives.
+- DATA frames leave half of the entries of the output queue free, and 1 KiB of each slot of the
+  [frame pool](http2.md#send-frames). Thus the header sections, answers, WINDOW_UPDATE frames of
+  `release`, and resets of your calls find room between drives.
   When DATA or the credit of the connection waits for room, the turn is
   `Blocked(Blocked::InputOrOutput)`: acknowledge the output, then drive again. Go on receiving while
   you send: two ends that send large bodies at the same time and do not read block each other (RFC

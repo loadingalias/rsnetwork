@@ -74,8 +74,8 @@ pub use http3::Http3;
 /// The limits of a client connection, which the caller sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// The HTTP/1.1 response head. Its `head_bytes` is also the size of the region of each
-    /// request head, in each version.
+    /// The HTTP/1.1 response head. Its `head_bytes` is also the size of the region of each HTTP/1.1
+    /// request head and trailer section.
     pub head: h1::Limits,
     /// The HTTP/2 connection of [`Http2`]: its settings, its header blocks, and its windows.
     pub h2: h2::Limits,

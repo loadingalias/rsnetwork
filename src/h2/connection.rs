@@ -1,13 +1,12 @@
 //! The HTTP/2 engine of one connection: its frame and connection layer, on which the stream layer
 //! of `stream` acts.
 
-use core::alloc::Layout;
 use core::fmt;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Buffer as _, Lease, Pool};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
@@ -24,30 +23,36 @@ use crate::drive::{
     storage,
 };
 use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
+use crate::link::{TWO, heads};
 use crate::message::{RequestHead, ResponseHead, Version};
 use crate::priority::Priority;
 
-/// The size of a slot of the frame pool. The largest frame from the pool is the SETTINGS frame of
-/// the preface: 9 bytes and eight settings of 6 bytes.
-const SLOT: usize = 64;
+/// The size of each of the two slots of the frame pool. The frames that the connection writes go into
+/// a slot one after the other, so a batch of them is one region of the output.
+const SLOT: usize = 8 * 1024;
 
-// A slot holds the header of a DATA frame and the prefix of its chunk.
-const _: () = assert!(SLOT >= 9 + PREFIX);
+/// The room that a call finds before it writes control frames. The preface of a client needs the
+/// most: its 24 bytes, a SETTINGS frame of eight settings, and a WINDOW_UPDATE, 94 bytes.
+const CONTROL: usize = 96;
+
+/// The longest part of a body that the slot takes after its frame header. The copy of so few bytes
+/// costs less than a region of their own.
+const COPIED: usize = 1024;
 
 /// The longest value of a PRIORITY_UPDATE that the connection reads. A priority of RFC 9218 needs
 /// at most 6 bytes, `u=7, i`. A longer value is ignored, as a value that does not parse is: the
 /// connection keeps no more of it.
 const PRIORITY_VALUE_MAX: usize = 64;
 
-/// A SETTINGS frame with the flag ACK.
-const SETTINGS_ACK: &[u8] = &[0, 0, 0, 0x4, 0x1, 0, 0, 0, 0];
-
-/// DATA frames fill at most the limit of the output queue divided by this value: one half. The
-/// other half stays free between drives for the calls of the application (header sections, the
-/// grants of `release`, resets, and pings) and for the answers of the next drive: the reserved
-/// progress of the design. Without it, each drive fills the room that the transport freed, and
-/// each call refuses while a body waits.
+/// DATA frames fill at most the limit of the output queue divided by this value: one half. The other
+/// half stays free between drives for the calls of the application (header sections, the grants of
+/// `release`, resets, and pings) and for the answers of the next drive: the reserved progress of the
+/// design. Without it, each drive fills the room that the transport freed, and each call refuses
+/// while a body waits.
 const DATA_SHARE: usize = 2;
+
+/// The bytes of each slot that DATA frames leave free for the same calls and answers.
+const RESERVED: usize = 1024;
 
 /// The initial `SETTINGS_HEADER_TABLE_SIZE`. The peer's encoder can use it until the peer
 /// acknowledges the settings of the preface (RFC 9113, section 4.3.1).
@@ -78,9 +83,9 @@ pub const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
 ///
 /// The connection keeps at most one answer that the output queue has no room for: a SETTINGS
 /// acknowledgement, a PING answer, a RST_STREAM, a WINDOW_UPDATE, or a GOAWAY. It reads no frame
-/// while it keeps one, so a peer that does not read cannot make it keep more. Each frame that it
-/// writes from its own memory comes from a pool that [`new`](Self::new) makes: one slot of 64
-/// bytes for each entry of the output queue, and one more, charged to the caller's budget.
+/// while it keeps one, so a peer that does not read cannot make it keep more. It writes its frames
+/// one after the other into the two slots of 8 KiB of a pool that [`new`](Self::new) makes, charged
+/// to the caller's budget. So a batch of small frames is one region of the output.
 pub struct Connection {
     role: Role,
     /// The settings that the endpoint sent.
@@ -443,28 +448,12 @@ impl Connection {
         if outbound.limit() < 3 {
             return misuse("the output queue has fewer than 3 entries");
         }
-        if outbound.free() < 3 {
-            return Err(Error::new(
-                ErrorKind::Overload,
-                "the output queue has no room for the preface",
-            ));
-        }
         let size = |value: u32| usize::try_from(value).unwrap_or(usize::MAX);
         let header = hpack::Limits {
             table_bytes: size(local.header_table_size).max(INITIAL_TABLE),
             list_bytes: size(local.max_header_list_size),
             work: limits.work,
         };
-        let slots = u32::try_from(outbound.limit())
-            .ok()
-            .and_then(|limit| limit.checked_add(1))
-            .and_then(NonZeroU32::new)
-            .ok_or(Error::new(
-                ErrorKind::Misuse,
-                "the output queue has too many entries for a pool",
-            ))?;
-        let pool = Pool::new(budget, slots, Layout::new::<[u8; SLOT]>())
-            .map_err(|_| Error::new(ErrorKind::Overload, "the budget or the memory refused the frame pool"))?;
         let mut connection = Self {
             role,
             local,
@@ -477,7 +466,7 @@ impl Connection {
             header,
             predicted: [0; 2],
             turn,
-            pool,
+            pool: heads(SLOT, budget, TWO)?,
             budget: budget.clone(),
             capacity: CapacityWait::new(budget)?,
             read: match role {
@@ -515,23 +504,20 @@ impl Connection {
         }
         let settings =
             Entries::new(&settings[..len]).ok_or(Error::new(ErrorKind::Misuse, "a setting is not 6 bytes"))?;
-        let frame = connection
-            .pooled(&Frame::Settings { ack: false, settings })
-            .ok_or(Error::new(ErrorKind::Overload, "the frame pool is empty"))?;
-        let grant = match connection.streams.initial_grant() {
-            Some(increment) => Some(
-                connection
-                    .pooled(&Frame::WindowUpdate { stream: 0, increment })
-                    .ok_or(Error::new(ErrorKind::Overload, "the frame pool is empty"))?,
-            ),
-            None => None,
-        };
-        if role == Role::Client {
-            push_region(outbound, Lease::from(PREFACE.as_slice()))?;
+        if !outbound.fits(&mut connection.pool, CONTROL) {
+            return Err(Error::new(
+                ErrorKind::Overload,
+                "the output queue has no room for the preface",
+            ));
         }
-        push_region(outbound, frame)?;
-        if let Some(grant) = grant {
-            push_region(outbound, grant)?;
+        if role == Role::Client {
+            outbound.fill(0, |out| {
+                out.fill_from(PREFACE.as_slice());
+            });
+        }
+        put(outbound, &Frame::Settings { ack: false, settings });
+        if let Some(increment) = connection.streams.initial_grant() {
+            put(outbound, &Frame::WindowUpdate { stream: 0, increment });
         }
         Ok(connection)
     }
@@ -686,8 +672,7 @@ impl Connection {
     /// a server, the connection takes the answer to a PING with [`SHUTDOWN_PING`] as its own.
     pub fn ping(&mut self, outbound: &mut Outbound, opaque: [u8; 8]) -> Result<(), Error> {
         self.writable(outbound)?;
-        let frame = self.pooled(&Frame::Ping { ack: false, opaque }).ok_or_else(full)?;
-        push_region(outbound, frame)
+        self.control(outbound, &Frame::Ping { ack: false, opaque })
     }
 
     /// Gives the response on `stream` of a server the priority `priority`, which the application
@@ -733,8 +718,7 @@ impl Connection {
             prioritized: stream,
             value: field.value(),
         };
-        let frame = self.pooled(&update).ok_or_else(full)?;
-        push_region(outbound, frame)
+        self.control(outbound, &update)
     }
 
     /// Opens a stream of a client with a request: a header block, as [`headers`](Self::headers)
@@ -748,11 +732,10 @@ impl Connection {
         outbound: &mut Outbound,
         lines: impl Iterator<Item = FieldLine<'a>> + Clone,
         end_stream: bool,
-        region: Backing,
     ) -> Result<u32, Error> {
         self.writable(outbound)?;
         let stream = self.streams.next(self.peer.max_concurrent_streams)?;
-        self.block(outbound, stream, lines, end_stream, region)?;
+        self.block(outbound, stream, lines, end_stream)?;
         self.streams.opened(stream, end_stream);
         // The stream can close before the next drive: the rest delay starts again after it.
         self.rest = None;
@@ -765,27 +748,25 @@ impl Connection {
     /// final response. After the final response or the request, a header section is the trailer
     /// section, which ends the stream.
     ///
-    /// The frames go into the free capacity of `region`, after the bytes that it holds, and go out
-    /// as views of it, with no copy: the HPACK block after a frame header, and the header of each
-    /// CONTINUATION frame after the block. Thus the region needs room for the longest block of
-    /// `lines` and for 9 bytes for each frame. Refuses, and writes and changes nothing, when the
-    /// region or the output queue has too little room, when the stream is not open or sent its
-    /// end, when an interim response has `end_stream`, and when a trailer section does not.
+    /// The frames go out as one region, with no copy: in a slot of the frame pool, or, for a section
+    /// that can be longer than a slot, in a region of its own, which the budget pays for. Refuses,
+    /// and writes and changes nothing, when the output queue or the pool is full, when the budget
+    /// cannot pay ([`Kind::Overload`](crate::drive::Kind::Overload)), when the stream is not open or
+    /// sent its end, when an interim response has `end_stream`, and when a trailer section does not.
     pub fn headers<'a>(
         &mut self,
         outbound: &mut Outbound,
         stream: u32,
         lines: impl Iterator<Item = FieldLine<'a>> + Clone,
         end_stream: bool,
-        region: Backing,
     ) -> Result<(), Error> {
         self.writable(outbound)?;
         let interim = stream::interim(lines.clone().next());
         self.streams.sendable(stream, interim, end_stream)?;
         if end_stream && !self.mark_room() {
-            return Err(full());
+            return Err(FULL);
         }
-        self.block(outbound, stream, lines, end_stream, region)?;
+        self.block(outbound, stream, lines, end_stream)?;
         if end_stream {
             self.mark(outbound, stream, 0, true);
         }
@@ -793,85 +774,61 @@ impl Connection {
         Ok(())
     }
 
-    /// The free capacity that a region of [`headers`](Self::headers) needs for `lines` now: the
-    /// longest block, and the header of each of its frames.
-    pub(crate) fn block_room<'a>(&self, lines: impl Iterator<Item = FieldLine<'a>> + Clone) -> usize {
-        let needed = self.encoder.needed(lines);
-        let frames = needed.div_ceil(self.peer.max_frame_size as usize).max(1);
-        needed.saturating_add(frames.saturating_mul(HEAD))
-    }
-
-    /// Writes a header block on `stream` into `region`, and queues its frames.
+    /// Writes a header block on `stream` as its frames, in one region.
     fn block<'a>(
         &mut self,
         outbound: &mut Outbound,
         stream: u32,
         lines: impl Iterator<Item = FieldLine<'a>> + Clone,
         end_stream: bool,
-        region: Backing,
     ) -> Result<(), Error> {
         let max = self.peer.max_frame_size as usize;
         let needed = self.encoder.needed(lines.clone());
-        let frames = needed.div_ceil(max).max(1);
-        let start = region.initialized();
-        let room = needed.saturating_add(frames.saturating_mul(HEAD));
-        if region.capacity() - start < room {
-            return Err(Error::new(
-                ErrorKind::Overload,
-                "the header region has too little free capacity",
-            ));
+        let heads_len = needed.div_ceil(max).max(1).saturating_mul(HEAD);
+        let room = needed.saturating_add(heads_len);
+        // A section that can be longer than a slot gets a slot of its own.
+        let long = (room > SLOT).then(|| heads(room, &self.budget, NonZeroU32::MIN));
+        let mut long = long.transpose().map_err(|_| LONG)?;
+        if !outbound.fits(long.as_mut().unwrap_or(&mut self.pool), room) {
+            return Err(FULL);
         }
-        if outbound.free() < frames.saturating_mul(2) - 1 {
-            return Err(full());
-        }
-        let mut out = WriteLoan::new(region);
-        out.fill_from(&[0; HEAD]);
-        self.encoder
-            .encode_needed(lines, &mut out, needed)
-            .map_err(|_| Error::new(ErrorKind::Overload, "the header region has too little free capacity"))?;
-        let mut region = out.into_inner();
-        let block = region.initialized() - start - HEAD;
-        let first = block.min(max);
-        let flags = flag(end_stream, END_STREAM) | flag(first == block, END_HEADERS);
-        let head = |length: usize, kind, flags| Head {
-            length: narrow(length),
-            kind,
-            flags,
-            stream,
-        };
-        region.bytes_mut()[start..start + HEAD].copy_from_slice(&head(first, Kind::Headers, flags).encode());
-        // The header of each CONTINUATION frame goes after the block.
-        let mut out = WriteLoan::new(region);
-        let mut at = first;
-        while at < block {
-            let len = (block - at).min(max);
-            let flags = flag(at + len == block, END_HEADERS);
-            out.fill_from(&head(len, Kind::Continuation, flags).encode());
-            at += len;
-        }
-        let lease = Lease::from(out.into_inner().discard_prefix(start).map_err(|_| full())?);
-        if first == block {
-            return push_region(outbound, lease);
-        }
-        let view = |range: core::ops::Range<usize>| lease.view(range).ok_or_else(full);
-        push_region(outbound, view(0..HEAD + first)?)?;
-        let (mut at, mut tail) = (first, HEAD + block);
-        while at < block {
-            let len = (block - at).min(max);
-            push_region(outbound, view(tail..tail + HEAD)?)?;
-            push_region(outbound, view(HEAD + at..HEAD + at + len)?)?;
-            at += len;
-            tail += HEAD;
-        }
+        // The block goes after the room of its frame headers. Then each fragment moves to its place
+        // behind its own header.
+        outbound.fill(0, |out| {
+            let filled = out.fill_with(|free| {
+                let free = free[..room].write_filled(0);
+                let block = self.encoder.block(lines, &mut free[heads_len..]);
+                let mut end = 0;
+                for at in (0..block.max(1)).step_by(max) {
+                    let len = (block - at).min(max);
+                    let (kind, first) = match at {
+                        0 => (Kind::Headers, flag(end_stream, END_STREAM)),
+                        _ => (Kind::Continuation, 0),
+                    };
+                    let head = Head {
+                        length: narrow(len),
+                        kind,
+                        flags: first | flag(at + len == block, END_HEADERS),
+                        stream,
+                    };
+                    free[end..end + HEAD].copy_from_slice(&head.encode());
+                    free.copy_within(heads_len + at..heads_len + at + len, end + HEAD);
+                    end += HEAD + len;
+                }
+                &mut free[..end]
+            });
+            assert!(filled >= HEAD, "the frames start at the first free byte");
+        });
         Ok(())
     }
 
     /// Gives `data`, the next chunk of the body of `stream`, to the send scheduler, with no copy.
     /// `end_stream` ends the body with the last byte of the chunk. In each drive, the scheduler
     /// sends DATA frames of at most 16,384 bytes in the order of the priorities of the streams,
-    /// within the two send windows, as views of `data`. When the chunk is all in the output queue, the drive gives
-    /// [`Event::Sent`]: give the next chunk then. A chunk with `end_stream` gives it too. A stream holds one chunk at a time, so a
-    /// stream that waits for credit holds back only itself.
+    /// within the two send windows, as views of `data`. At most 1 KiB of it goes out as a copy, in
+    /// one region with the frames around it. When the chunk is all in the output queue, the drive
+    /// gives [`Event::Sent`]: give the next chunk then. A chunk with `end_stream` gives it too. A
+    /// stream holds one chunk at a time, so a stream that waits for credit holds back only itself.
     ///
     /// An empty `data` with `end_stream` needs no credit, so its DATA frame goes into the output
     /// queue at once. Refuses, and changes nothing, after the end of the connection, when the
@@ -905,18 +862,16 @@ impl Connection {
         }
         // The empty frame goes after the answer that waits, so the frames stay in their order.
         self.writable(outbound)?;
-        if outbound.free() == 0 || !self.mark_room() {
-            return Err(full());
+        if !self.mark_room() {
+            return Err(FULL);
         }
-        let head = Head {
-            length: 0,
-            kind: Kind::Data,
-            flags: END_STREAM,
+        let end = Frame::Data {
             stream,
+            data: &[],
+            end_stream: true,
+            padding: None,
         };
-        let mut slot = WriteLoan::new(self.pool.acquire().map_err(|_| full())?);
-        slot.fill_from(&head.encode());
-        push_region(outbound, Lease::from(slot.into_inner()))?;
+        self.control(outbound, &end)?;
         self.mark(outbound, stream, 0, true);
         self.streams.sent(stream, false, true);
         Ok(())
@@ -943,36 +898,36 @@ impl Connection {
         self.streams.take_sent()
     }
 
-    /// Writes the DATA frames of the send scheduler into `outbound` while they fill at most its
-    /// share of [`DATA_SHARE`]. Each frame takes two entries: a 9-byte header and the prefix of its
-    /// chunk from the pool, and a view of the chunk. Gives whether a frame waits for room: DATA, or
-    /// the credit of the connection, which [`flush`](Self::flush) sends.
+    /// Writes the DATA frames of the send scheduler into `outbound` while they fill at most their
+    /// share of [`DATA_SHARE`]. A frame takes at most two entries: its header with the prefix of its
+    /// chunk, and a view of the chunk. Gives whether a frame waits for room: DATA, or the credit of
+    /// the connection, which [`flush`](Self::flush) sends.
     fn send(&mut self, outbound: &mut Outbound) -> Result<bool, Fault> {
-        while self.streams.ready() && outbound.free() >= 2 + outbound.limit() / DATA_SHARE {
-            if !self.mark_room() {
-                return Ok(true);
-            }
-            let Ok(slot) = self.pool.acquire() else {
-                return Ok(true);
-            };
+        while self.streams.ready()
+            && self.mark_room()
+            && outbound.free() >= 2 + outbound.limit() / DATA_SHARE
+            && outbound.fits(&mut self.pool, HEAD + PREFIX + COPIED + RESERVED)
+        {
             let Some((stream, prefix, part, end_stream)) = self.streams.next_frame() else {
                 return Ok(false);
             };
-            let payload = narrow(prefix.bytes().len() + part.initialized());
+            let payload = prefix.bytes().len() + part.initialized();
             let head = Head {
-                length: payload,
+                length: narrow(payload),
                 kind: Kind::Data,
                 flags: flag(end_stream, END_STREAM),
                 stream,
             };
-            let mut slot = WriteLoan::new(slot);
-            slot.fill_from(&head.encode());
-            slot.fill_from(prefix.bytes());
-            // The loop checked the room of both regions. The queue drops the empty view of a frame
-            // of prefix bytes alone.
-            outbound.push(Lease::from(slot.into_inner())).map_err(|_| internal())?;
-            outbound.push_payload(part).map_err(|_| internal())?;
-            self.mark(outbound, stream, payload, end_stream);
+            let copied = if part.initialized() > COPIED { &[] } else { part.bytes() };
+            outbound.fill(prefix.bytes().len() + copied.len(), |out| {
+                for bytes in [&head.encode()[..], prefix.bytes(), copied] {
+                    out.fill_from(bytes);
+                }
+            });
+            if part.initialized() > COPIED {
+                outbound.push_payload(part).map_err(|_| internal())?;
+            }
+            self.mark(outbound, stream, narrow(payload), end_stream);
         }
         Ok(self.streams.ready() || self.streams.connection_due().is_some())
     }
@@ -1001,11 +956,7 @@ impl Connection {
         if !self.streams.is_open(stream) {
             return Err(NOT_OPEN);
         }
-        if outbound.free() == 0 {
-            return Err(full());
-        }
-        let frame = self.pooled(&Frame::RstStream { stream, code }).ok_or_else(full)?;
-        push_region(outbound, frame)?;
+        self.control(outbound, &Frame::RstStream { stream, code })?;
         self.streams.close(stream);
         Ok(())
     }
@@ -1043,9 +994,8 @@ impl Connection {
     }
 
     /// Records a [`Mark`] for each frame that carries DATA or ends a stream, from now on: at most
-    /// two for each entry of `outbound`, charged to `budget`. The plaintext output and the records
-    /// of TLS that the transport has not accepted each hold at most the entries of the queue, so
-    /// the marks never fill while the transport accepts the output.
+    /// two for each entry of `outbound`, charged to `budget`. A batch of small frames can fill them:
+    /// then DATA and the end of a stream wait until the transport accepts output.
     pub(crate) fn track(&mut self, outbound: &Outbound, budget: &Budget) -> Result<(), Error> {
         let (ring, charge) = storage(outbound.limit().saturating_mul(2), budget).ok_or(Error::new(
             ErrorKind::Overload,
@@ -1101,25 +1051,9 @@ impl Connection {
     /// the pool has no room for the frames.
     pub fn release(&mut self, outbound: &mut Outbound, stream: u32, bytes: u32) -> Result<(), Error> {
         self.writable(outbound)?;
-        let mut slots = [0, 1].map(|frames| {
-            if outbound.free() > frames {
-                self.pool.acquire().ok()
-            } else {
-                None
-            }
-        });
-        let room = slots.iter().flatten().count();
-        let grants = self.streams.release(stream, bytes, room)?;
-        for ((stream, increment), slot) in grants
-            .into_iter()
-            .flatten()
-            .zip(slots.iter_mut().filter_map(Option::take))
-        {
-            let mut out = WriteLoan::new(slot);
-            Frame::WindowUpdate { stream, increment }
-                .write(&mut out)
-                .map_err(|_| full())?;
-            push_region(outbound, Lease::from(out.into_inner()))?;
+        let room = if outbound.fits(&mut self.pool, CONTROL) { 2 } else { 0 };
+        for (stream, increment) in self.streams.release(stream, bytes, room)?.into_iter().flatten() {
+            put(outbound, &Frame::WindowUpdate { stream, increment });
         }
         Ok(())
     }
@@ -1141,29 +1075,16 @@ impl Connection {
             Role::Client => (self.streams.last_stream, Drain::Sent(self.streams.last_stream)),
             Role::Server => (MAX_STREAM, Drain::Notice),
         };
-        let frames = 1 + usize::from(drain == Drain::Notice);
-        if outbound.free() < frames {
-            return Err(full());
-        }
         let goaway = Frame::GoAway {
             last_stream,
             code: ErrorCode::NO_ERROR,
             debug: &[],
         };
-        let goaway = self.pooled(&goaway).ok_or_else(full)?;
-        let ping = match drain {
-            Drain::Notice => Some(
-                self.pooled(&Frame::Ping {
-                    ack: false,
-                    opaque: SHUTDOWN_PING,
-                })
-                .ok_or_else(full)?,
-            ),
-            _ => None,
-        };
-        push_region(outbound, goaway)?;
-        if let Some(ping) = ping {
-            push_region(outbound, ping)?;
+        self.control(outbound, &goaway)?;
+        if drain == Drain::Notice {
+            // `CONTROL` holds both frames.
+            let opaque = SHUTDOWN_PING;
+            put(outbound, &Frame::Ping { ack: false, opaque });
         }
         self.streams.drain = drain;
         Ok(())
@@ -1175,36 +1096,37 @@ impl Connection {
         if self.end.is_some() {
             return Err(Error::new(ErrorKind::Misuse, "the connection ended"));
         }
-        if self.flush(outbound) { Ok(()) } else { Err(full()) }
+        if self.flush(outbound) { Ok(()) } else { Err(FULL) }
     }
 
-    /// Writes `frame` into a slot of the pool. Gives `None` when the pool is empty.
-    fn pooled(&mut self, frame: &Frame<'_>) -> Option<Lease> {
-        let mut out = WriteLoan::new(self.pool.acquire().ok()?);
-        frame.write(&mut out).ok()?;
-        Some(Lease::from(out.into_inner()))
+    /// Queues the control frame `frame`. Refuses when the output queue or the frame pool is full.
+    fn control(&mut self, outbound: &mut Outbound, frame: &Frame<'_>) -> Result<(), Error> {
+        if !outbound.fits(&mut self.pool, CONTROL) {
+            return Err(FULL);
+        }
+        put(outbound, frame);
+        Ok(())
     }
 
     /// Queues the answer that waits, and then the free credit of the connection when it is due.
     /// Gives whether no answer waits.
     fn flush(&mut self, outbound: &mut Outbound) -> bool {
         if let Some(owed) = self.owed {
-            if outbound.free() == 0 {
-                return false;
-            }
-            let region = match owed {
-                Owed::SettingsAck => Some(Lease::from(SETTINGS_ACK)),
-                Owed::PingAck(opaque) => self.pooled(&Frame::Ping { ack: true, opaque }),
-                Owed::Reset(stream, code) => self.pooled(&Frame::RstStream { stream, code }),
-                Owed::Window(stream, increment) => self.pooled(&Frame::WindowUpdate { stream, increment }),
-                Owed::GoAway(code, last_stream) => self.pooled(&Frame::GoAway {
+            let frame = match owed {
+                Owed::SettingsAck => Frame::Settings {
+                    ack: true,
+                    settings: Entries::default(),
+                },
+                Owed::PingAck(opaque) => Frame::Ping { ack: true, opaque },
+                Owed::Reset(stream, code) => Frame::RstStream { stream, code },
+                Owed::Window(stream, increment) => Frame::WindowUpdate { stream, increment },
+                Owed::GoAway(code, last_stream) => Frame::GoAway {
                     last_stream,
                     code,
                     debug: &[],
-                }),
+                },
             };
-            let Some(region) = region else { return false };
-            if outbound.push(region).is_err() {
+            if self.control(outbound, &frame).is_err() {
                 return false;
             }
             // The peer's table limit holds from the acknowledgement on, and each later block of the
@@ -1217,10 +1139,10 @@ impl Connection {
         // No frame follows the GOAWAY of a connection error. A grant that finds no room waits for
         // a later flush.
         if self.end.is_none()
-            && outbound.free() > 0
             && let Some(increment) = self.streams.connection_due()
-            && let Some(region) = self.pooled(&Frame::WindowUpdate { stream: 0, increment })
-            && outbound.push(region).is_ok()
+            && self
+                .control(outbound, &Frame::WindowUpdate { stream: 0, increment })
+                .is_ok()
         {
             self.streams.connection_granted(increment);
         }
@@ -1860,15 +1782,20 @@ const fn narrow(len: usize) -> u32 {
     len as u32
 }
 
-/// Pushes `region` into the output queue, which has room.
-fn push_region(outbound: &mut Outbound, region: Lease) -> Result<(), Error> {
-    outbound.push(region).map_err(|_| full())
+/// Writes `frame` into the slot of `outbound`, which has its room.
+fn put(outbound: &mut Outbound, frame: &Frame<'_>) {
+    outbound.fill(0, |out| frame.write(out).expect("the slot has the room of the frame"));
 }
 
-/// The refusal of a full output queue or pool.
-fn full() -> Error {
-    Error::new(ErrorKind::Overload, "the output queue or the frame pool is full")
-}
+/// The refusal of a full output queue or frame pool.
+pub(super) const FULL: Error = Error::new(ErrorKind::Overload, "the output queue or the frame pool is full");
+
+/// The refusal of a header section that needs a region of its own. No output frees that region, so
+/// a call does not wait for it.
+pub(super) const LONG: Error = Error::new(
+    ErrorKind::Overload,
+    "the budget cannot pay for the region of a long header section",
+);
 
 /// A state that the reader cannot reach.
 const fn internal() -> Fault {

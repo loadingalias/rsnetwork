@@ -29,7 +29,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received};
 use rsnetwork::h2::frame::{ErrorCode, HEAD, Head, Kind as Type, PREFACE};
@@ -179,8 +179,7 @@ fn run(role: Role, limits: Limits, input: &[u8], cut: usize) -> Run {
         if role == Role::Client {
             let get = FieldLine::new(b":method", b"GET");
             for expected in CLIENT_STREAMS {
-                let region = Backing::from(Vec::with_capacity(64));
-                let stream = tracked(|| connection.open(&mut outbound, [get].into_iter(), true, region))
+                let stream = tracked(|| connection.open(&mut outbound, [get].into_iter(), true))
                     .expect("the client opens a stream");
                 assert_eq!(stream, expected, "the streams of a client are odd and increase");
                 consumer.opened.insert(stream);

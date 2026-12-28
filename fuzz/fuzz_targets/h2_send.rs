@@ -33,7 +33,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::BTreeMap;
 
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Inbound, Outbound, Progress, Received};
 use rsnetwork::h2::frame::{HEAD, Head, Kind as Type, PREFACE};
@@ -279,16 +279,15 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
         let peer = match role {
             Role::Server => &input[PREFACE.len()..],
             Role::Client => {
-                // The preface of the client is not a frame.
+                // The preface of the client is not a frame. The first frames follow it in its region.
                 let preface = outbound.submit().expect("the client preface");
-                assert_eq!(preface.region.bytes(), PREFACE);
+                assert!(preface.region.bytes().starts_with(PREFACE));
                 outbound
                     .ack(preface.id, PREFACE.len())
                     .expect("the output is outstanding");
                 for expected in [1, 3] {
-                    let region = Backing::from(Vec::with_capacity(64));
                     let post = FieldLine::new(b":method", b"POST");
-                    let stream = tracked(|| connection.open(&mut outbound, [post].into_iter(), false, region))
+                    let stream = tracked(|| connection.open(&mut outbound, [post].into_iter(), false))
                         .expect("the client opens a stream");
                     assert_eq!(stream, expected);
                     give(&mut connection, &mut outbound, &mut model, stream);
@@ -335,14 +334,12 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
             model.check(&sent);
             match act {
                 Some(Act::Respond(stream)) => {
-                    let region = Backing::from(Vec::with_capacity(64));
                     tracked(|| {
                         connection.headers(
                             &mut outbound,
                             stream,
                             [FieldLine::new(b":status", b"200")].into_iter(),
                             false,
-                            region,
                         )
                     })
                     .expect("a drained queue has room for a response");
@@ -356,15 +353,8 @@ fn run(role: Role, plan: Plan, input: &[u8], cut: usize) {
                     if stream.given < plan.body {
                         give(&mut connection, &mut outbound, &mut model, id);
                     } else if plan.trailers {
-                        let region = Backing::from(Vec::with_capacity(64));
                         tracked(|| {
-                            connection.headers(
-                                &mut outbound,
-                                id,
-                                [FieldLine::new(b"x-t", b"1")].into_iter(),
-                                true,
-                                region,
-                            )
+                            connection.headers(&mut outbound, id, [FieldLine::new(b"x-t", b"1")].into_iter(), true)
                         })
                         .expect("a drained queue has room for a trailer section");
                         stream.ended = true;

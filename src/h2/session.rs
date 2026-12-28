@@ -2,17 +2,17 @@
 //! whose header sections come up as checked heads, and the bounded queue of the body bytes of one
 //! stream.
 
-use rstypes::buffer::{Buffer as _, Lease, Pool};
+use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::Budget;
 use rstypes::time::Instant;
 
-use super::connection::{Connection, Event, Message};
+use super::connection::{Connection, Event, LONG, Message};
 use super::frame::ErrorCode;
 use super::message::{self, Refusal};
 use super::stream::Prefix;
 use super::{Limits, Role};
 use crate::body::{Inflow, Outcome, Trailers};
-use crate::drive::{Error, Inbound, Kind, Outbound, Turn, TurnLimits, queued};
+use crate::drive::{Error, Inbound, Outbound, Turn, TurnLimits, queued};
 use crate::message::{RequestHead, ResponseHead};
 use crate::value::Field;
 
@@ -190,11 +190,14 @@ pub(crate) struct Outflow {
     pub(crate) ended: bool,
 }
 
-/// A trailer section that the head region cannot hold.
-const TRAILERS_TOO_LARGE: Error = Error::new(
-    Kind::Overload,
-    "the trailer section is larger than the head region: give a larger head_bytes",
-);
+/// Gives `None` when the header section of `result` waits for room, as [`queued`] does. A long
+/// section that the budget cannot pay for does not wait.
+pub(crate) fn section<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Err(LONG) => Err(LONG),
+        result => queued(result),
+    }
+}
 
 impl Outflow {
     /// The body of a message of `length` bytes, which its head ends when `end_stream`.
@@ -257,24 +260,15 @@ impl Outflow {
         Ok(false)
     }
 
-    /// Ends the body of stream `id` with `trailers`, in a HEADERS frame from `heads`. Gives
-    /// `false` while no head region or no place of the output queue is free. Refuses with
-    /// [`Kind::Overload`] when the section is larger than a head region of `head_bytes`.
+    /// Ends the body of stream `id` with `trailers`, in a HEADERS frame. Gives `false` while the
+    /// output queue has no room.
     pub(crate) fn trailers(
         &mut self,
         (connection, outbound): (&mut Connection, &mut Outbound),
         id: u32,
         trailers: &[Field<'_>],
-        (heads, head_bytes): (&mut Pool, usize),
     ) -> Result<bool, Error> {
-        let lines = message::lines(trailers);
-        if connection.block_room(lines.clone()) > head_bytes {
-            return Err(TRAILERS_TOO_LARGE);
-        }
-        let Ok(region) = heads.acquire() else {
-            return Ok(false);
-        };
-        if queued(connection.headers(outbound, id, lines, true, region))?.is_none() {
+        if section(connection.headers(outbound, id, message::lines(trailers), true))?.is_none() {
             return Ok(false);
         }
         (self.finished, self.ended) = (true, true);

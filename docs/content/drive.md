@@ -109,7 +109,7 @@ A `Received` is one received region with its facts:
 | `admit(id)` | Records that the driver took the whole regions of the offers through output `id`. Returns the ending byte offset of the last one. The queue drops its leases of the regions and counts their bytes until `accept_through` reports them |
 | `accept_through(end)` | Records the kernel-accepted prefix from the start of this queue, in bytes. The prefix can cross several regions. Repeated or older offsets add no bytes |
 | `outstanding()` | Gives the total pending regions and bytes, the ID of the last offer, and the admitted regions and bytes within those totals. Its `unqueued_bytes` is 0: the `outstanding()` of a connection adds the bytes that its engine holds before the queue, for example TLS plaintext that waits for its seal |
-| `accepted()` | The bytes that the transport accepted since the start of this queue: all (`bytes`), and only body bytes (`payload`). Both also grow inside a region, so two calls measure a slow peer. TLS records count as framing |
+| `accepted()` | The bytes that the transport accepted since the start of this queue: all (`bytes`), and only body bytes (`payload`). Both also grow inside a region, so two calls measure a slow peer. The body bytes of a region that also holds framing, as a batch of small HTTP/2 frames, count with its last bytes. TLS records count as framing |
 
 Give `ack(id, 0)` when the transport refused the submission or accepted no byte. The bytes stay
 in the queue for the next output.

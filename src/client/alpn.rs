@@ -19,7 +19,7 @@ use crate::h1;
 use crate::h2::Role;
 use crate::h2::session::Session;
 use crate::host::{Connection, Engine, Io, Wait};
-use crate::link::{Link, TWO, earliest, heads, queues};
+use crate::link::{Link, earliest, heads, queues};
 use crate::message::Version;
 use crate::tls::{self, ClientConfig, Tls};
 use crate::value::{Authority, Scheme};
@@ -344,11 +344,10 @@ fn client(slot: &mut Option<Handshake>, h2: bool) -> Result<State, Error> {
     let (limits, clock, budget) = (handshake.limits, handshake.clock, handshake.budget.clone());
     let (_, plaintext) = handshake.connection.parts().0.parts();
     if h2 {
-        let heads = heads(limits.head.head_bytes, &budget, TWO)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, plaintext, &budget)?;
         let route = core::mem::replace(&mut handshake.route, Route::Direct);
         let link = || Link::Tls(slot.take().expect(HELD).connection.map(|tls| tls.with_engine(session)));
-        let mut client = Http2::new(link, heads, (clock, limits, &budget), Scheme::HTTPS)?;
+        let mut client = Http2::new(link, (clock, limits, &budget), Scheme::HTTPS)?;
         if let Route::Tunnel(destination) = route {
             client.tunnel = Some(destination);
         }

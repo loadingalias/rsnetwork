@@ -107,8 +107,8 @@ enum BodyEnd {
 /// The limits of a server connection, which the caller sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// The HTTP/1.1 request head. Its `head_bytes` is also the size of the region of each
-    /// response head and trailer section, in each version.
+    /// The HTTP/1.1 request head. Its `head_bytes` is also the size of the region of each HTTP/1.1
+    /// response head and trailer section.
     pub head: h1::Limits,
     /// The HTTP/2 connection: its settings, its header blocks, and its windows.
     pub h2: h2::Limits,
@@ -344,6 +344,19 @@ pub(crate) enum Protocol {
     H2(Session, H2),
 }
 
+impl Protocol {
+    /// The engine and the exchanges of the selected version, charged to `budget`.
+    fn new(h2: bool, limits: &Limits, outbound: &mut Outbound, budget: &Budget) -> Result<Self, Error> {
+        if h2 {
+            let session = Session::new(Role::Server, limits.h2, limits.turn, outbound, budget)?;
+            return Ok(Self::H2(session, H2::new(limits, budget)?));
+        }
+        let server = h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?;
+        let heads = heads(limits.head.head_bytes, budget, TWO)?;
+        Ok(Self::H1(server.head_timeout(limits.head_timeout), H1::new(heads)))
+    }
+}
+
 impl Engine for Protocol {
     type Event = ServerEvent;
 
@@ -401,9 +414,6 @@ struct Lingering {
 #[derive(Debug)]
 pub struct Http {
     link: Link<Protocol>,
-    /// The regions of response heads and trailer sections: two slots of `head_bytes`. A slot
-    /// comes back when the transport takes its bytes.
-    heads: Pool,
     clock: ClockDomain,
     limits: Limits,
     #[cfg(any(feature = "tls", feature = "websocket"))]
@@ -434,17 +444,11 @@ impl Http {
     /// [`Limits::cleartext`] selects. Each part of the connection is charged to `budget`. Refuses
     /// with [`Kind::Overload`], and allocates nothing, when the budget cannot pay.
     pub fn plain(limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
-        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
-        let engine = match limits.cleartext {
-            Cleartext::Http1 => Protocol::H1(h1_engine(&limits, &outbound, budget)?, H1::new()),
-            Cleartext::Http2 => Protocol::H2(
-                Session::new(Role::Server, limits.h2, limits.turn, &mut outbound, budget)?,
-                H2::new(&limits, budget)?,
-            ),
-        };
+        let h2 = limits.cleartext == Cleartext::Http2;
+        let engine = Protocol::new(h2, &limits, &mut outbound, budget)?;
         let connection = Connection::new(engine, inbound, outbound, Some(clock))?;
-        Ok(Self::new(Link::Plain(connection), heads, (clock, limits, budget)))
+        Ok(Self::new(Link::Plain(connection), (clock, limits, budget)))
     }
 
     /// Makes a server connection over TLS, with `config`. ALPN selects the version: `h2` for
@@ -460,15 +464,14 @@ impl Http {
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let tls = Tls::server(config, Protocol::Pending, (inbound, outbound), tls, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let connection = Connection::new(tls, inbound, outbound, Some(clock))?;
-        Ok(Self::new(Link::Tls(connection), heads, (clock, limits, budget)))
+        Ok(Self::new(Link::Tls(connection), (clock, limits, budget)))
     }
 
-    fn new(link: Link<Protocol>, heads: Pool, (clock, limits, budget): (ClockDomain, Limits, &Budget)) -> Self {
+    fn new(link: Link<Protocol>, (clock, limits, budget): (ClockDomain, Limits, &Budget)) -> Self {
         #[cfg(not(any(feature = "tls", feature = "websocket")))]
         let _ = budget;
         // A connection with no TLS has no handshake.
@@ -479,7 +482,6 @@ impl Http {
         };
         Self {
             link,
-            heads,
             clock,
             limits,
             #[cfg(any(feature = "tls", feature = "websocket"))]
@@ -633,10 +635,9 @@ impl Http {
     /// and `finish` ends both directions, because the connection has no half-close.
     /// [`RequestHead::protocol`] names the protocol of a CONNECT request on HTTP/2.
     ///
-    /// Gives `false` when the transport still holds the regions of the heads before: wait as
-    /// [`wait`](Self::wait) says, and respond again. Refuses with [`Kind::Misuse`] when the stream
-    /// waits for no response, with a field that the version forbids, and with a length for a
-    /// response that changes the protocol.
+    /// Gives `false` when the output has no room for the head: wait as [`wait`](Self::wait) says,
+    /// and respond again. Refuses with [`Kind::Misuse`] when the stream waits for no response, with
+    /// a field that the version forbids, and with a length for a response that changes the protocol.
     pub fn respond(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
         self.respond_head(stream, response, BodyEnd::Length, now)
     }
@@ -694,12 +695,11 @@ impl Http {
     }
 
     /// Ends the response body of `stream` with `trailers`, as [`finish`](Self::finish) does.
-    /// Gives `false` while the transport holds the regions of the heads before, while the output
-    /// queue is full, or, on HTTP/2, while the chunk before waits for the output: wait, and call
-    /// again. Refuses with [`Kind::Overload`] when the trailer section is larger than the head
-    /// region. On HTTP/1.1, refuses with [`Kind::Misuse`] when the length of the response is
-    /// known: only chunks carry trailers. On HTTP/2, refuses with [`Kind::Misuse`] after the body
-    /// of [`respond`](Self::respond) ended at its declared length.
+    /// Gives `false` while the output has no room, or, on HTTP/2, while the chunk before waits for
+    /// it: wait, and call again. On HTTP/1.1, refuses with [`Kind::Overload`] when the trailer
+    /// section is larger than `head_bytes`, and with [`Kind::Misuse`] when the length of the
+    /// response is known: only chunks carry trailers. On HTTP/2, refuses with [`Kind::Misuse`]
+    /// after the body of [`respond`](Self::respond) ended at its declared length.
     pub fn finish_with_trailers(
         &mut self,
         stream: Stream,
@@ -851,13 +851,7 @@ impl Http {
             self.handshake = None;
             let (limits, budget) = (self.limits, self.budget.clone());
             let (engine, outbound) = self.link.engine();
-            let made = if h2 {
-                Session::new(Role::Server, limits.h2, limits.turn, outbound, &budget)
-                    .and_then(|session| Ok(Protocol::H2(session, H2::new(&limits, &budget)?)))
-            } else {
-                h1_engine(&limits, outbound, &budget).map(|server| Protocol::H1(server, H1::new()))
-            };
-            let protocol = match made {
+            let protocol = match Protocol::new(h2, &limits, outbound, &budget) {
                 Ok(made) => made,
                 Err(error) => {
                     self.fail(error);
@@ -1126,7 +1120,7 @@ impl Io for Http {
             };
         }
         let now = match self.link.engine_ref() {
-            // The transport can return the last head slot after the reader asked for input.
+            // The transport can take the last output after the reader asked for input.
             Protocol::H2(_, h2) => h2.ready() && !h2.woke || h2.output_full && self.link.outstanding().is_empty(),
             _ => self.ready(),
         };
@@ -1264,9 +1258,4 @@ impl Io for Http {
             cleanup: self.cleanup,
         })
     }
-}
-
-/// The HTTP/1.1 engine of a connection, with the head timeout of `limits`.
-fn h1_engine(limits: &Limits, outbound: &Outbound, budget: &Budget) -> Result<h1::Server, Error> {
-    Ok(h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?.head_timeout(limits.head_timeout))
 }

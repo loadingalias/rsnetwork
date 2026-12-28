@@ -39,7 +39,7 @@ use std::collections::VecDeque;
 use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 
-use super::connection::Fault;
+use super::connection::{FULL, Fault};
 use super::frame::{ErrorCode, MAX_STREAM, MIN_FRAME_SIZE};
 use super::schedule::Schedule;
 use super::{Role, Settings};
@@ -1140,7 +1140,7 @@ impl Streams {
             connection.due().map(|increment| (0, increment)),
         ];
         if grants.iter().flatten().count() > room {
-            return Err(Error::new(Kind::Overload, "the output queue or the frame pool is full"));
+            return Err(FULL);
         }
         if let Some((index, mut credit)) = stream {
             if let Some(increment) = stream_grant {

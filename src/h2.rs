@@ -32,7 +32,7 @@
 //! use core::net::{Ipv4Addr, SocketAddr};
 //! use core::num::{NonZeroU64, NonZeroUsize};
 //!
-//! use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+//! use rsnetwork::buffer::{Buffer as _, Lease};
 //! use rsnetwork::capacity::Budget;
 //! use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received};
 //! use rsnetwork::h2::{Connection, Event, Message, Role, Settings};
@@ -79,7 +79,7 @@
 //! // The response on stream 1: a header section, and its body, which ends the stream. The next
 //! // drive sends the body in one DATA frame, and gives `Sent` when it is in the output queue.
 //! let status = FieldLine::new(b":status", b"200");
-//! server.headers(&mut outbound, 1, [status].into_iter(), false, Backing::from(Vec::with_capacity(64)))?;
+//! server.headers(&mut outbound, 1, [status].into_iter(), false)?;
 //! server.data(&mut outbound, 1, Lease::from(b"hello".to_vec()), true)?;
 //! let (event, _) = server.drive(&mut inbound, &mut outbound, now);
 //! assert!(matches!(event, Some(Event::Sent { stream: 1 })));

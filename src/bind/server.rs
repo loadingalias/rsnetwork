@@ -390,8 +390,8 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
         accepted.await?.ok_or(ENDED)
     }
 
-    /// Sends the head of `response`, as [`server::Http::respond`] does. It waits while the
-    /// transport holds the heads before, in the order of the exchanges that wait.
+    /// Sends the head of `response`, as [`server::Http::respond`] does. It waits while the output
+    /// has no room, in the order of the exchanges that wait.
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
         let responded = self.handle.until(Waits::Head(stream), |server, now| {

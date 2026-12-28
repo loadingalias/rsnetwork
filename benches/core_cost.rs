@@ -22,10 +22,10 @@ use rsnetwork::body::{Collect, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
 use rsnetwork::client::{self, Request};
-use rsnetwork::drive::{Ecn, Endpoint, Received, TurnLimits};
+use rsnetwork::drive::{Blocked, Ecn, Endpoint, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
-use rsnetwork::host::Io;
+use rsnetwork::host::{Io, Wait};
 use rsnetwork::server::{Cleartext, Http, Limits, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::tls::{
@@ -394,7 +394,20 @@ fn cell(transport: Transport, batch: usize, responses: u64) -> Result<Cost> {
                 server.finish(stream, now)?;
                 server.close(stream);
             }
-            Ok(outputs + send(&mut server, &mut server_pool, &mut wire)?)
+            // The turns of a binding: a body that waits for room goes in the next one.
+            loop {
+                assert!(server.request(now)?.is_none(), "the batch has no more request");
+                outputs += send(&mut server, &mut server_pool, &mut wire)?;
+                if matches!(
+                    server.wait(),
+                    Wait::Until {
+                        blocked: Blocked::Input,
+                        ..
+                    }
+                ) {
+                    return Ok(outputs);
+                }
+            }
         });
         let (outputs, end) = (outputs?, counters()?);
         assert_eq!(served.len(), batch, "the server got each request of the batch");

@@ -27,10 +27,10 @@ To follow redirects and send a failed request again, use a `client::follow::Foll
 - A host that moves bytes between the socket and the client, and reads a monotonic clock.
 - `client::Limits`: the limits of the HTTP/1.1 response head (see [HTTP/1.1](http1.md#limits)),
   the HTTP/2 connection (see [HTTP/2](http2.md#settings)), the body, the turn limits, and the size
-  of each queue. `head.head_bytes` is also the size of the region of each request head and
-  trailer section, in each version. `body.body_bytes` bounds each response body, in each
-  version: a response whose `content-length` is larger refuses with `Kind::Overload`. On HTTP/2,
-  a body that grows past it resets its stream and ends with `Outcome::Malformed`.
+  of each queue. `head.head_bytes` is also the size of the region of each HTTP/1.1 request head
+  and trailer section. `body.body_bytes` bounds each response body, in each version: a response
+  whose `content-length` is larger refuses with `Kind::Overload`. On HTTP/2, a body that grows past
+  it resets its stream and ends with `Outcome::Malformed`.
 - A budget for each part of the connection: see [limits](limits.md).
 - Over TLS: a `tls::ClientConfig` and `tls::Limits`, as on the [TLS page](tls.md). The server must
   select ALPN `http/1.1` or no protocol.
@@ -341,7 +341,7 @@ fn both(
 | Not processed | A request above the last stream of a GOAWAY, or that the server resets with `REFUSED_STREAM`, ends with `Kind::Overload`: no handler ran for it, so send it again, on a new connection after a GOAWAY |
 | Write | Each stream holds one chunk of its body at a time. `write` refuses with `Kind::Overload` while the chunk before waits for the output: send the output, and write again. `finish` never waits: the end goes after the last chunk |
 | Priority | Give a request a priority (RFC 9218) with the field of `Priority::field()` in its fields. `prioritize(stream, priority, now)` changes it later with a PRIORITY_UPDATE: `false` while the output queue has no room, so send the output and call again. A server whose SETTINGS did not have `SETTINGS_NO_RFC7540_PRIORITIES` 1, and a stream whose response ended, get no frame. See [multiplexing](multiplexing.md#set-the-priority-of-a-response) |
-| Trailers | `finish_with_trailers(stream, &fields, now)` ends the body with a trailer section: a HEADERS frame with END_STREAM, after the last chunk. `false` while the chunk before waits for the output, or while no head region or no place in the output queue is free: send the output, and call again. The rules of the request fields apply to the trailer fields. A body shorter than the length of the request refuses with `Kind::Misuse` |
+| Trailers | `finish_with_trailers(stream, &fields, now)` ends the body with a trailer section: a HEADERS frame with END_STREAM, after the last chunk. `false` while the chunk before waits for the output, or while the output has no room: send the output, and call again. The rules of the request fields apply to the trailer fields. A body shorter than the length of the request refuses with `Kind::Misuse` |
 | Idle | `drive(now)` drives the connection when no call of an exchange runs: it answers the SETTINGS and PING of the server, sends the resets of `cancel`, and reads a GOAWAY. Call it each time that `wait()` says while you have no exchange to call, because a server ends a connection whose SETTINGS get no acknowledgement |
 | Close | `close(now)` ends each exchange in flight, and sends GOAWAY, and over TLS `close_notify` |
 | Changed streams | `changed(each)` gives `each` each stream whose exchange changed since the last call: its response head or a failure arrived, a part or the end of its body, its last chunk went to the output, its deadline came, or the connection ended. A binding that shares the connection among handles wakes only their handles |
@@ -363,7 +363,8 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | A read before the head, or with no body in flight | `Misuse` | `read the response head first`, or `no response body waits` |
 | A request after the connection ended | `Misuse` | `the connection ended: make a new client` |
 | Trailers on HTTP/1.1 after a request with a length | `Misuse` | `only a chunked body has trailers` |
-| A trailer section larger than `head.head_bytes`. It refuses at once, and a wait would not help | `Overload` | `the head region has too little free capacity` on HTTP/1.1, `the trailer section is larger than the head region: give a larger head_bytes` on HTTP/2 |
+| A trailer section larger than `head.head_bytes`, on HTTP/1.1. A wait for the output does not help | `Overload` | `the head region has too little free capacity` |
+| On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 8 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the client`, or `the deadline is not on the clock of the client` |
 | The server selected a protocol other than HTTP/1.1 over TLS | `Unsupported` | `the server selected a protocol other than HTTP/1.1` |
 | The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |

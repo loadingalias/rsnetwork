@@ -68,7 +68,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Buffer as _, Lease, PoolError};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolError, WriteLoan};
 use rstypes::capacity::{Acquirer, Budget, Permit};
 use rstypes::time::Deadline;
 
@@ -322,6 +322,11 @@ impl fmt::Debug for Output {
 /// their space there, charged to the caller's budget. Thus a push never allocates.
 pub struct Outbound {
     regions: VecDeque<Queued>,
+    /// The slot that the small frames of an engine fill, one after the other. Its bytes go after
+    /// `regions`. They become a region there when the host takes them, or when another region comes.
+    open: Option<Backing>,
+    /// The body bytes in the open slot.
+    open_payload: usize,
     limit: usize,
     /// The charge of the queue memory.
     _charge: Permit,
@@ -348,8 +353,8 @@ struct Queued {
     region: Option<Lease>,
     /// The bytes of the region that the transport has not accepted.
     len: usize,
-    /// The region holds body bytes, not framing.
-    payload: bool,
+    /// The body bytes among them. The rest is framing.
+    payload: usize,
 }
 
 /// The bytes that a transport accepted, since their queue was made: each byte, and the body bytes
@@ -359,7 +364,8 @@ struct Queued {
 pub struct Accepted {
     /// Each byte: framing, such as a head or a chunk-size line, and body bytes.
     pub bytes: u64,
-    /// The body bytes. TLS records are framing, so the queue of a TLS engine counts none.
+    /// The body bytes. Those of a region that also holds framing count with its last bytes. TLS
+    /// records are framing, so the queue of a TLS engine counts none.
     pub payload: u64,
 }
 
@@ -371,6 +377,8 @@ impl Outbound {
         let (regions, charge) = reserve(limit, budget)?;
         Ok(Self {
             regions,
+            open: None,
+            open_payload: 0,
             limit: limit.get(),
             _charge: charge,
             next: 0,
@@ -390,13 +398,13 @@ impl Outbound {
 
     /// The number of regions that the queue can take now.
     pub fn free(&self) -> usize {
-        self.limit - self.regions.len()
+        self.limit - self.regions.len() - usize::from(self.open_len() > 0)
     }
 
     /// Reports all pending output, the last offer, and the portion that the driver already owns.
     pub fn outstanding(&self) -> Outstanding {
         Outstanding {
-            regions: self.regions.len(),
+            regions: self.limit - self.free(),
             bytes: self.pushed - self.accepted.bytes,
             submitted: (self.offered > 0).then(|| ActionId(self.next - 1)),
             admitted_regions: self.admitted,
@@ -408,26 +416,28 @@ impl Outbound {
     /// Adds a region after the others. Gives it back if the queue is full or the ending byte offset exceeds `u64`.
     /// The queue drops empty regions.
     pub fn push(&mut self, region: Lease) -> Result<(), Lease> {
-        self.queue(region, false)
+        self.queue(region, 0)
     }
 
     /// Adds a region of body bytes after the others, as [`push`](Self::push) does. The queue
     /// counts the body bytes that the transport accepts apart from framing.
     pub(crate) fn push_payload(&mut self, region: Lease) -> Result<(), Lease> {
-        self.queue(region, true)
+        let payload = region.initialized();
+        self.queue(region, payload)
     }
 
-    fn queue(&mut self, region: Lease, payload: bool) -> Result<(), Lease> {
+    fn queue(&mut self, region: Lease, payload: usize) -> Result<(), Lease> {
         let len = region.initialized();
         if len == 0 {
             return Ok(());
         }
-        if self.regions.len() >= self.limit {
+        if self.free() == 0 {
             return Err(region);
         }
         let Some(end) = self.pushed.checked_add(len as u64) else {
             return Err(region);
         };
+        self.freeze();
         self.regions.push_back(Queued {
             region: Some(region),
             len,
@@ -435,6 +445,54 @@ impl Outbound {
         });
         self.pushed = end;
         Ok(())
+    }
+
+    fn open_len(&self) -> usize {
+        self.open.as_ref().map_or(0, Backing::initialized)
+    }
+
+    /// Finds `room` free bytes for the next [`fill`](Self::fill): in the open slot, or else in a
+    /// slot of `pool`. Gives `false`, and changes nothing, when the queue or the pool is full.
+    pub(crate) fn fits(&mut self, pool: &mut Pool, room: usize) -> bool {
+        let fits = |slot: &Backing| slot.capacity() - slot.initialized() >= room;
+        if self.open.as_ref().is_some_and(fits) {
+            return self.open_len() > 0 || self.free() > 0;
+        }
+        if self.free() == 0 {
+            return false;
+        }
+        let Some(slot) = pool.acquire().ok().filter(fits) else {
+            return false;
+        };
+        self.freeze();
+        self.open = Some(slot);
+        true
+    }
+
+    /// Adds the bytes that `write` puts into the open slot, after [`fits`](Self::fits) found their
+    /// room. `payload` of them are body bytes.
+    pub(crate) fn fill(&mut self, payload: usize, write: impl FnOnce(&mut WriteLoan<Backing>)) {
+        let mut slot = WriteLoan::new(self.open.take().expect("`fits` found the room"));
+        write(&mut slot);
+        self.pushed = self.pushed.strict_add(slot.filled().len() as u64);
+        self.open_payload += payload;
+        self.open = Some(slot.into_inner());
+    }
+
+    /// Makes the bytes of the open slot a region of the queue. The rest of the slot stays open.
+    pub(crate) fn freeze(&mut self) {
+        let len = self.open_len();
+        if len > 0
+            && let Some(slot) = self.open.take()
+        {
+            let (region, rest) = slot.freeze_prefix(len).expect("the slot holds its bytes");
+            self.regions.push_back(Queued {
+                region: Some(region),
+                len,
+                payload: core::mem::take(&mut self.open_payload),
+            });
+            self.open = Some(rest);
+        }
     }
 
     /// Whether an ordered driver took a region of the queue: it sends each region on its own.
@@ -458,8 +516,8 @@ impl Outbound {
     #[cfg(feature = "tls")]
     pub(crate) fn first(&self, mut len: usize) -> impl Iterator<Item = &[u8]> + Clone {
         let regions = self.regions.iter().filter_map(|queued| queued.region.as_ref());
-        regions.map_while(move |region| {
-            let part = region.bytes();
+        let parts = regions.map(Lease::bytes).chain(self.open.iter().map(Backing::bytes));
+        parts.map_while(move |part| {
             let part = &part[..part.len().min(len)];
             len -= part.len();
             (!part.is_empty()).then_some(part)
@@ -469,6 +527,7 @@ impl Outbound {
     /// Offers the next region in stream order, after each region that the driver owns and each offer
     /// before it. Gives `None` when no region remains to offer. For one gather write, take several.
     pub fn submit(&mut self) -> Option<Output> {
+        self.freeze();
         let region = self.regions.get(self.admitted + self.offered)?.region.clone()?;
         let id = ActionId(self.next);
         self.next = self.next.checked_add(1)?;
@@ -545,19 +604,32 @@ impl Outbound {
 
     /// Advances a checked prefix over at most the queue's region limit and returns the number of retired regions.
     pub(crate) fn consume(&mut self, mut bytes: u64) -> usize {
-        let before = self.regions.len();
+        let mut retired = 0;
         while bytes != 0 {
+            if self.regions.is_empty() {
+                // A TLS record took bytes of the open slot in place.
+                if bytes == self.open_len() as u64 {
+                    self.accepted.bytes = self.accepted.bytes.strict_add(bytes);
+                    let payload = core::mem::take(&mut self.open_payload) as u64;
+                    self.accepted.payload = self.accepted.payload.strict_add(payload);
+                    self.open = None;
+                    return retired;
+                }
+                self.freeze();
+            }
             let front = self
                 .regions
                 .front_mut()
                 .expect("the accepted prefix fits the queued regions");
             let take = front.len.min(usize::try_from(bytes).unwrap_or(usize::MAX));
             self.accepted.bytes = self.accepted.bytes.strict_add(take as u64);
-            if front.payload {
-                self.accepted.payload = self.accepted.payload.strict_add(take as u64);
-            }
+            // The body bytes of a region that also holds framing count with its last bytes.
+            let left = front.payload.min(front.len - take);
+            self.accepted.payload = self.accepted.payload.strict_add((front.payload - left) as u64);
+            front.payload = left;
             if take == front.len {
                 self.regions.pop_front();
+                retired += 1;
             } else {
                 front.len -= take;
                 if let Some(region) = &mut front.region {
@@ -566,14 +638,18 @@ impl Outbound {
             }
             bytes -= take as u64;
         }
-        before - self.regions.len()
+        // The transport has each byte, so the next frame starts the slot again, in warm memory.
+        if self.free() == self.limit {
+            self.open = None;
+        }
+        retired
     }
 }
 
 impl fmt::Debug for Outbound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Outbound")
-            .field("regions", &self.regions.len())
+            .field("regions", &self.outstanding().regions)
             .field("limit", &self.limit)
             .field("offered", &self.offered)
             .field("admitted", &self.admitted)

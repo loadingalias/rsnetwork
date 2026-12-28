@@ -22,8 +22,8 @@ The engines under it are `h1::Server`, on the [HTTP/1.1 page](http1.md#serve-req
 - A host that moves bytes between the socket and the server, and reads a monotonic clock.
 - `server::Limits`:
   - `head`: the limits of an HTTP/1.1 request head (see [HTTP/1.1](http1.md#limits)).
-    `head.head_bytes` is also the size of the region of each response head and trailer section,
-    in each version.
+    `head.head_bytes` is also the size of the region of each HTTP/1.1 response head and trailer
+    section.
   - `h2`: the settings and windows of an HTTP/2 connection (see [HTTP/2](http2.md#settings)).
   - `body`: the request body. `body_bytes` applies to each version. The drain, extension, and
     trailer limits are for HTTP/1.1.
@@ -151,9 +151,9 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `next(stream, now)` | `body::Part::Data(view)`: the next body bytes as a view of the received region, with no copy. `Part::End(outcome)` at the end |
 | `collect(stream, now, &mut region)` | Collects the whole body into one region, whose free capacity bounds it: `Collect::Complete(trailers)`, `Collect::TooLarge`, `Collect::Interrupted(outcome)`, or `Collect::More` while bytes are still to come |
 | `accept(stream, now)` | `true`: the request body is accepted, and a request that waits for `100 Continue` gets it before the response head. `false`, on HTTP/1.1 only: the output queue has no room: send the output, and call again. See [100 Continue](#100-continue) |
-| `respond(stream, &response, now)` | `true`: the response head went out. `false`: the transport still holds the regions of the heads before |
+| `respond(stream, &response, now)` | `true`: the response head went out. `false`: the output has no room for it: send the output, and call again |
 | `write(stream, &data, now)`, `finish(stream, now)` | The response body, with no copy, and its end. A call that finds no room refuses with `Kind::Overload`: send the output, and call again. Over TLS, `output(&mut pool)` seals the plaintext that waits |
-| `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the transport holds the regions of the heads before, while the output queue is full, or, on HTTP/2, while the chunk before waits for the output: send the output, and call again. A section larger than `head.head_bytes` refuses at once with `Kind::Overload`. On HTTP/1.1, only a body of unknown length, in chunks, has trailers. On HTTP/2, a body of `respond` that ended at its declared length has none |
+| `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the output has no room, or, on HTTP/2, while the chunk before waits for it: send the output, and call again. On HTTP/1.1, a section larger than `head.head_bytes` refuses at once with `Kind::Overload`, and only a body of unknown length, in chunks, has trailers. On HTTP/2, a body of `respond` that ended at its declared length has none |
 | `prioritize(stream, priority)` | On HTTP/2, gives the response the priority, and the send scheduler orders it by it from the next frame. A later PRIORITY_UPDATE of the client changes it again. On HTTP/1.1, and for a stream whose response ended, it changes nothing. See [multiplexing](multiplexing.md#set-the-priority-of-a-response) |
 | `cancel(stream)` | Ends the exchange: see [cancel](#cancel) |
 | `close(stream)` | Ends the handler of the stream, and frees its place. A response that is not finished is cancelled |
@@ -377,7 +377,7 @@ a 204 or 304 response, ends its stream at the head.
 | A second response to one request | `Misuse` | `the request in flight has its response` |
 | A body longer or shorter than its length, on HTTP/2 | `Misuse` | `the body passes the length of the response`, or `the body is shorter than the length of the response` |
 | A field that HTTP/2 forbids in a response | `Misuse` | ``HTTP/2 has no connection-specific fields, and `te` can only be `trailers` `` |
-| A response head larger than `head.head_bytes`, on HTTP/2 | `Overload` | `the response head is larger than the head region: give a larger head_bytes` |
+| On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 8 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
 | A response call after the client reset the stream | `Partial` | `the stream ended before the end of the response` |
 | A length in a response that [changes the protocol](#change-the-protocol) | `Misuse` | ``a response that changes the protocol has the length `None` `` |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the server`, or `the deadline is not on the clock of the server` |

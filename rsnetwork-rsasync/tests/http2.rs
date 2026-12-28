@@ -40,7 +40,7 @@ use rsnetwork::h2;
 use rsnetwork::host::Pools;
 use rsnetwork::server::{self, Closed, Delivery};
 use rsnetwork::tls::RECORD_BYTES_MAX;
-use rsnetwork::value::{Method, Status, Target};
+use rsnetwork::value::{Field, Method, Status, Target};
 use rsnetwork_rsasync::server::{Exchange, Http, Report};
 use rsnetwork_rsasync::{Clock, Socket, Tcp, client};
 use support::{ALERT_RECORD, Count, Last, PATIENCE, Proxy, Transport, get, ok, once, region, within};
@@ -1060,12 +1060,13 @@ each_mode! {
         });
     }
 
-    /// Two responses hold both head regions of the connection, so a third one waits for a region.
-    /// The kernel takes the two heads, and other bytes of the client arrive, before the connection
-    /// turns again. The third response goes then: a request with a slow handler and a frame with no
-    /// answer do not hold it back.
+    /// Two heads of 5,000 bytes hold the two slots of 8 KiB for the frames of the connection, so a
+    /// third one waits. The kernel takes the two heads, and other bytes of the client arrive, before
+    /// the connection turns again. The third response goes then: a request with a slow handler and a
+    /// frame with no answer do not hold it back.
     #[test]
-    fn a_response_that_waits_for_a_head_region_goes_when_the_region_and_other_bytes_come_together() {
+    fn a_response_that_waits_for_a_slot_goes_when_the_slot_and_other_bytes_come_together() {
+        let long = || [Field::new(b"x-long", &[b'~'; 5_000]).unwrap()];
         for bytes in [frame(1, 5, 7, C31), frame(8, 0, 0, &1_u32.to_be_bytes())] {
             mode::run(|| async move {
                 let (mut listener, address) = mode::listener().await;
@@ -1085,16 +1086,25 @@ each_mode! {
                     server.request().await.unwrap()
                 });
                 assert!(once(serving.as_mut()).await.is_none(), "the client sent three requests");
+                let fields = long();
                 for exchange in &mut exchanges {
-                    exchange.respond(&ok(Some(0))).await.unwrap();
+                    let response = server::Response {
+                        fields: &fields,
+                        ..ok(Some(0))
+                    };
+                    exchange.respond(&response).await.unwrap();
                 }
                 let waits = Count::new();
                 let waiting = mode::spawn({
                     let waits = Arc::clone(&waits);
                     async move {
-                        let response = ok(Some(0));
+                        let fields = long();
+                        let response = server::Response {
+                            fields: &fields,
+                            ..ok(Some(0))
+                        };
                         let mut respond = pin!(last.respond(&response));
-                        assert!(once(respond.as_mut()).await.is_none(), "two heads hold both regions");
+                        assert!(once(respond.as_mut()).await.is_none(), "two heads hold both slots");
                         waits.raise();
                         respond.await
                     }

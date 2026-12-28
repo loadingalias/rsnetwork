@@ -1196,37 +1196,6 @@ fn a_server_collects_a_request_body_longer_than_the_window_of_its_stream() {
     });
 }
 
-/// A trailer section of six fields of 200 bytes: larger than the head region of 1024 bytes.
-fn long_trailers() -> Vec<Field<'static>> {
-    const VALUE: &[u8] = &[b'v'; 200];
-    (0..6).map(|_| Field::new(b"x-long", VALUE).unwrap()).collect()
-}
-
-#[test]
-fn a_trailer_section_larger_than_the_head_region_refuses_at_once_and_does_not_wait() {
-    on_each_runtime(|| async {
-        let (listener, address) = support::listener().await;
-        // The handler waits for a body that never ends, so the stream stays open.
-        let handler = |mut exchange: Exchange| async move {
-            let mut region = WriteLoan::new(Vec::with_capacity(64));
-            exchange.collect(&mut region).await.map(drop)
-        };
-        let server = serve(Transport::Plain, listener, handler);
-        let client = support::h2_client(Transport::Plain, address).await;
-        let mut exchange = client
-            .send(&request(b"/long", None), Clock.deadline(PATIENCE))
-            .await
-            .unwrap();
-        let refused = within(exchange.finish_with_trailers(&long_trailers()))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.kind(), Kind::Overload, "{refused:?}");
-        drop(exchange);
-        within(client.close()).await.unwrap();
-        within(server.close(Clock.deadline(PATIENCE))).await;
-    });
-}
-
 /// How a test gives the response of `/b` the highest urgency (RFC 9218).
 #[derive(Clone, Copy, Debug)]
 enum Signal {

@@ -196,8 +196,8 @@ first handle of each one:
 
 - `Waits::Place(None)` is a call for a new stream. The first call that cannot take a stream holds
   back each later one, so no other call of this order wakes.
-- Open streams share the second order. A response head (`Waits::Head(stream)`) needs a free
-  head region. If the pool is full, the first call waits again without waking the rest.
+- Open streams share the second order. A response head (`Waits::Head(stream)`) needs room in the
+  output. If there is none, the first call waits again without waking the rest.
   Trailers (`Waits::Place(Some(stream))`) can also wait for stream credit on the last chunk.
   Then the call passes its wake to the next stream.
 

@@ -9,7 +9,7 @@ use core::assert_matches;
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use rsnetwork::buffer::{Backing, Buffer as _, Lease};
+use rsnetwork::buffer::{Buffer as _, Lease};
 use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h2::frame::{ErrorCode, PREFACE};
@@ -331,19 +331,17 @@ impl Peer {
     /// Opens a stream of a client with the lines of RFC 7541, C.3.1, and then `extra`.
     fn open_with(&mut self, extra: &[FieldLine<'_>], end_stream: bool) -> u32 {
         let lines = C31_LINES.map(|(name, value)| FieldLine::new(name.as_bytes(), value.as_bytes()));
-        let region = Backing::from(Vec::with_capacity(256));
         let lines = lines.into_iter().chain(extra.iter().copied());
         self.connection
-            .open(&mut self.outbound, lines, end_stream, region)
+            .open(&mut self.outbound, lines, end_stream)
             .expect("the connection opens the stream")
     }
 
     /// Sends a header section with the single line `name: value` on `stream`.
     fn section(&mut self, stream: u32, name: &str, value: &str, end_stream: bool) -> Result<(), Kind> {
         let line = FieldLine::new(name.as_bytes(), value.as_bytes());
-        let region = Backing::from(Vec::with_capacity(256));
         self.connection
-            .headers(&mut self.outbound, stream, [line].into_iter(), end_stream, region)
+            .headers(&mut self.outbound, stream, [line].into_iter(), end_stream)
             .map_err(|error| error.kind())
     }
 
@@ -1037,7 +1035,7 @@ fn a_turn_stops_at_its_frame_limit() {
 
 /// A header block larger than the peer's `SETTINGS_MAX_FRAME_SIZE` goes out as a HEADERS frame
 /// and CONTINUATION frames of at most that size, from one region (RFC 9113, section 4.3). A peer
-/// decodes them as the same lines. The bytes that the region held before do not go out.
+/// decodes them as the same lines.
 #[test]
 fn a_large_header_block_goes_out_as_continuation_frames() {
     let mut client = Peer::new(Role::Client, LIMITS);
@@ -1050,13 +1048,10 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
         FieldLine::new(b":authority", b"a.test"),
         FieldLine::new(b"x-large", &value),
     ];
-    let mut held = Vec::with_capacity(64 * 1024);
-    held.extend_from_slice(b"held");
-    let region = Backing::from(held);
     let stream = client
         .connection
-        .open(&mut client.outbound, sent.iter().copied(), true, region)
-        .expect("the region and the queue have room");
+        .open(&mut client.outbound, sent.iter().copied(), true)
+        .expect("the queue has room");
     assert_eq!(stream, 1, "the first stream of a client (RFC 9113, section 5.1.1)");
     let output = client.sent();
     // After the client preface and its SETTINGS frame of 4 settings: each frame of the block.
@@ -1096,22 +1091,43 @@ fn a_large_header_block_goes_out_as_continuation_frames() {
     );
 }
 
-/// A DATA frame goes out as a 9-byte header from the pool and the caller's region, with no copy
-/// (RFC 9113, section 6.1).
+/// A long DATA frame goes out as a 9-byte header and the caller's region, with no copy (RFC 9113,
+/// section 6.1).
 #[test]
 fn data_goes_out_with_no_copy() {
     let mut client = Peer::client();
     let stream = client.open(false);
     client.sent();
-    let data = Lease::from(b"hello".to_vec());
+    let data = Lease::from(vec![b'x'; 2_000]);
     let sent = client.connection.data(&mut client.outbound, stream, data.clone(), true);
     assert_eq!(sent.map_err(|error| error.kind()), Ok(()));
     assert_eq!(client.run(), (vec![Seen::Sent(stream)], WAIT));
     let header = client.outbound.submit().expect("the header");
-    assert_eq!(header.region.bytes(), head(5, 0x0, 0x1, 1));
+    assert_eq!(header.region.bytes(), head(2_000, 0x0, 0x1, 1));
     client.outbound.ack(header.id, 9).expect("outstanding");
     let payload = client.outbound.submit().expect("the payload");
     assert_eq!(payload.region.as_ptr(), data.as_ptr());
+}
+
+/// A batch of small responses is one region, so one record and one send carry it. The count of the
+/// accepted body bytes stays exact.
+#[test]
+fn a_batch_of_small_responses_goes_out_as_one_region() {
+    let mut server = Peer::acknowledged(LIMITS);
+    let streams = [1, 3, 5, 7, 9, 11, 13, 15];
+    server.receive(&streams.map(|stream| request(stream, true)).concat());
+    server.run();
+    for stream in streams {
+        assert_eq!(server.section(stream, ":status", "200", false), Ok(()));
+        assert_eq!(server.send(stream, b"hello", true), Ok(()));
+    }
+    server.run();
+    assert_eq!(server.outbound.outstanding().regions, 1);
+    // Index 8 is `:status: 200`. The drive after the calls sends the bodies.
+    let heads = streams.map(|stream| frame(0x1, 0x4, stream, b"\x88")).concat();
+    let bodies = streams.map(|stream| data(stream, true, b"hello")).concat();
+    assert_eq!(server.sent(), [heads, bodies].concat());
+    assert_eq!(server.outbound.accepted().payload, 8 * 5);
 }
 
 /// A block that adds `x-a: v` to the dynamic table: a literal with incremental indexing and a
@@ -1764,10 +1780,7 @@ fn a_goaway_of_the_peer_drains_the_streams_at_or_below_its_last_stream() {
         client.receive(&goaway(3, no_error));
         assert_eq!(client.run(), (vec![Seen::GoAway(3, no_error)], WAIT));
         assert_eq!(client.send(5, b"x", true), Err(Kind::Misuse), "stream 5 ended");
-        let region = Backing::from(Vec::with_capacity(256));
-        let refused = client
-            .connection
-            .open(&mut client.outbound, [].into_iter(), true, region);
+        let refused = client.connection.open(&mut client.outbound, [].into_iter(), true);
         assert_eq!(refused.map_err(|error| error.kind()), Err(Kind::Overload));
         if raise {
             client.receive(&goaway(5, no_error));
@@ -1840,13 +1853,12 @@ fn a_continuation_flood_ends_at_the_block_bound() {
 }
 
 /// A peer that sends PING and SETTINGS frames at line rate and reads nothing (the PING flood and
-/// the SETTINGS flood of CVE-2019-9512 and CVE-2019-9515) gets one answer for each entry of the
-/// output queue, and one more, which waits in the connection. Then the connection reads no frame.
-/// The answers come from static bytes and the frame pool, which `new` charged, so the flood
-/// allocates nothing and charges nothing. When the peer reads, each frame gets its answer in its
-/// order (RFC 9113, sections 6.5.3 and 6.7).
+/// the SETTINGS flood of CVE-2019-9512 and CVE-2019-9515) gets the answers that the two slots of
+/// the frame pool hold, 8 KiB each, and one more, which waits in the connection. Then the connection
+/// reads no frame. `new` charged the pool, so the flood allocates nothing and charges nothing. When
+/// the peer reads, each frame gets its answer in its order (RFC 9113, sections 6.5.3 and 6.7).
 #[test]
-fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_output_queue() {
+fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_pool() {
     let mut server = Peer::acknowledged(LIMITS);
     let available = server.budget.available();
     let ping = frame(0x6, 0, 0, b"12345678");
@@ -1856,11 +1868,11 @@ fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_output_queue() {
     let ((events, progress), count) = allocations(|| server.flood());
     assert_eq!(count, 0);
     assert_eq!(progress, Progress::Blocked(Blocked::Output));
-    // The queue of 64 entries holds 64 answers, and the answer to the 65th frame waits: 33 PING
-    // frames of 17 bytes and 32 SETTINGS frames of 15 bytes, each with its event.
-    assert_eq!(server.outbound.outstanding().regions, 64);
-    assert_eq!(server.unread(), 10_000 * 32 - (33 * 17 + 32 * 15));
-    assert_eq!(events, 32);
+    // A PING frame of 17 bytes and a SETTINGS frame of 15 bytes get 26 bytes of answers.
+    let held = server.outbound.outstanding().bytes;
+    assert!((16_000..=16_384).contains(&held), "{held} bytes of answers");
+    assert!(events <= 16_384 / 26 + 1, "{events} SETTINGS frames");
+    assert!(server.unread() >= (10_000 - 16_384 / 26 - 1) * 32);
     assert_eq!(server.budget.available(), available);
     let pong = frame(0x6, 0x1, 0, b"12345678");
     let mut sent = Vec::new();
@@ -1877,8 +1889,8 @@ fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_output_queue() {
 /// Each control flood at line rate, from a peer that reads each answer (RFC 9113, section 10.5):
 /// 10,000 frames of one kind. The empty frames are the flood of CVE-2019-9518. A PRIORITY_UPDATE
 /// of an idle stream takes the place of the update before it (RFC 9218, section 7). Each frame counts
-/// toward the frame limit of the turn, 1024. An event ends the turn, and an answer that the output
-/// queue of 64 entries has no room for ends it too. The flood keeps its state at the charges of
+/// toward the frame limit of the turn, 1024. An event ends the turn, and an answer that finds no room
+/// in the two slots of 8 KiB of the frame pool ends it too. The flood keeps its state at the charges of
 /// `new`: it allocates nothing and charges nothing. Each PING and SETTINGS frame gets its answer,
 /// and no other frame gets one.
 #[test]
@@ -1889,7 +1901,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
     let pong = frame(0x6, 0x1, 0, b"12345678");
     // Each flood: its frame, the most frames of one turn, and the answer to each frame.
     let floods: [(&str, Vec<u8>, usize, &[u8]); 10] = [
-        ("PING", ping, 65, &pong),
+        ("PING", ping, 2 * 8192 / 17 + 1, &pong),
         ("SETTINGS", settings, 1, SETTINGS_ACK),
         ("WINDOW_UPDATE on the connection", window_update(0, 1), 1024, b""),
         ("WINDOW_UPDATE on a closed stream", window_update(1, 1), 1024, b""),
@@ -2125,54 +2137,58 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     }
 }
 
-/// DATA frames fill at most half of the output queue, so the calls of the application between two
-/// drives find room while bodies wait (the design: reserved progress for essential control).
-/// Four responses of 1 MiB wait for a transport that takes 4 regions before each drive. After
-/// each drive, a `release` that gives back a stream window with two WINDOW_UPDATE frames, a
-/// response header section, and a reset each succeed.
+/// DATA frames leave half of the output queue free, and 1 KiB of each slot of the frame pool. So the
+/// calls of the application between two drives find room while bodies wait (the design: reserved
+/// progress for essential control). Four responses of 1 MiB, or 97 responses of 1 KiB, wait for a
+/// transport that takes 4 regions before each drive. After each drive, a `release` that gives back a
+/// stream window with two WINDOW_UPDATE frames, a response header section, and a reset each succeed.
 #[test]
 fn calls_between_drives_find_room_while_bodies_wait() {
-    let mut server = Peer::acknowledged(LIMITS);
-    // The client raises its windows: an initial window of 2^20, and 2^24 on the connection.
-    let mut input = [frame(0x4, 0, 0, b"\x00\x04\x00\x10\x00\x00"), window_update(0, 1 << 24)].concat();
-    for stream in [1, 3, 5, 7] {
-        input.extend(request(stream, true));
-    }
-    // Stream 9 fills its receive window of 65,535 bytes, and the connection window.
-    input.extend(request(9, false));
-    for len in [16_384, 16_384, 16_384, 16_383] {
-        input.extend(data(9, false, &vec![b'x'; len]));
-    }
-    input.extend([request(11, true), request(13, true)].concat());
-    server.receive(&input);
-    assert_eq!(server.run().1, WAIT);
-    server.sent();
-    for stream in [1, 3, 5, 7] {
-        assert_eq!(server.section(stream, ":status", "200", false), Ok(()));
-        assert_eq!(server.send(stream, &vec![b'y'; 1 << 20], true), Ok(()));
-    }
-    for call in ["release", "headers", "reset"] {
-        for _ in 0..4 {
-            let output = server.outbound.submit().expect("the output waits");
-            server
-                .outbound
-                .ack(output.id, output.region.initialized())
-                .expect("the output is outstanding");
+    for (bodies, len) in [(4, 1 << 20), (97, 1024)] {
+        let mut server = Peer::acknowledged(LIMITS);
+        // The client raises its windows: an initial window of 2^20, and 2^24 on the connection.
+        let mut input = [frame(0x4, 0, 0, b"\x00\x04\x00\x10\x00\x00"), window_update(0, 1 << 24)].concat();
+        let mut ids = (1..).step_by(2);
+        let streams: Vec<u32> = ids.by_ref().take(bodies).collect();
+        for &stream in &streams {
+            input.extend(request(stream, true));
         }
-        assert_eq!(
-            server.drive(),
-            (None, Progress::Blocked(Blocked::InputOrOutput)),
-            "the bodies wait"
-        );
-        let result = match call {
-            "release" => server.release(9, 65_535),
-            "headers" => server.section(11, ":status", "200", true),
-            _ => server
-                .connection
-                .reset(&mut server.outbound, 13, ErrorCode::CANCEL)
-                .map_err(|error| error.kind()),
-        };
-        assert_eq!(result, Ok(()), "{call}");
+        let [upload, open, left] = [(); 3].map(|()| ids.next().expect("a stream"));
+        // `upload` fills its receive window of 65,535 bytes, and the connection window.
+        input.extend(request(upload, false));
+        for len in [16_384, 16_384, 16_384, 16_383] {
+            input.extend(data(upload, false, &vec![b'x'; len]));
+        }
+        input.extend([request(open, true), request(left, true)].concat());
+        server.receive(&input);
+        assert_eq!(server.run().1, WAIT);
+        server.sent();
+        for stream in streams {
+            assert_eq!(server.section(stream, ":status", "200", false), Ok(()));
+            assert_eq!(server.send(stream, &vec![b'y'; len], true), Ok(()));
+        }
+        for call in ["release", "headers", "reset"] {
+            for _ in 0..4 {
+                let Some(output) = server.outbound.submit() else {
+                    break;
+                };
+                server
+                    .outbound
+                    .ack(output.id, output.region.initialized())
+                    .expect("the output is outstanding");
+            }
+            let (_, progress) = server.run();
+            assert_eq!(progress, Progress::Blocked(Blocked::InputOrOutput), "the bodies wait");
+            let result = match call {
+                "release" => server.release(upload, 65_535),
+                "headers" => server.section(open, ":status", "200", true),
+                _ => server
+                    .connection
+                    .reset(&mut server.outbound, left, ErrorCode::CANCEL)
+                    .map_err(|error| error.kind()),
+            };
+            assert_eq!(result, Ok(()), "{call}");
+        }
     }
 }
 

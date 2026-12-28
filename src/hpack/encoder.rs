@@ -140,17 +140,6 @@ impl Encoder {
         out: &mut WriteLoan<B>,
     ) -> Result<(), EncodeError> {
         let needed = self.needed(lines.clone());
-        self.encode_needed(lines, out, needed)
-    }
-
-    /// Encodes `lines` as [`encode`](Self::encode) does. `needed` is the value of
-    /// [`needed`](Self::needed) for `lines` now.
-    pub(crate) fn encode_needed<'a, B: BufferMut>(
-        &mut self,
-        lines: impl Iterator<Item = FieldLine<'a>>,
-        out: &mut WriteLoan<B>,
-        needed: usize,
-    ) -> Result<(), EncodeError> {
         let available = out.capacity() - out.filled().len();
         if needed > available {
             return Err(EncodeError::Full { needed, available });
@@ -165,9 +154,9 @@ impl Encoder {
         Ok(())
     }
 
-    /// Writes the block of `lines` at the start of `out`, which holds the longest block. Gives its
-    /// length.
-    fn block<'a>(&mut self, lines: impl Iterator<Item = FieldLine<'a>>, out: &mut [u8]) -> usize {
+    /// Writes the block of `lines` at the start of `out`, which holds the longest block
+    /// ([`needed`](Self::needed)). Gives its length.
+    pub(crate) fn block<'a>(&mut self, lines: impl Iterator<Item = FieldLine<'a>>, out: &mut [u8]) -> usize {
         let mut at = 0;
         if let Some(low) = self.low.take() {
             let max = self.table.max();

@@ -1,6 +1,6 @@
 //! The HTTP/2 client: many requests at a time on one connection.
 
-use rstypes::buffer::{Buffer as _, BufferMut, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
@@ -11,11 +11,11 @@ use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Outflow, Session, Step};
+use crate::h2::session::{Breach, Outflow, Session, Step, section};
 use crate::h2::stream::Prefix;
 use crate::host::{Connection, Engine, Io, Wait, pass_on};
 use crate::hpack::FieldLine;
-use crate::link::{Link, TWO, earliest, heads, queues};
+use crate::link::{Link, earliest, queues};
 use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
@@ -152,8 +152,6 @@ pub struct Http2 {
     link: Link<Session>,
     #[cfg(feature = "tls")]
     pub(super) tunnel: Option<super::proxy::Destination>,
-    /// The regions of request heads: two slots of `head_bytes`.
-    heads: Pool,
     clock: ClockDomain,
     limits: Limits,
     scheme: Scheme<'static>,
@@ -195,11 +193,10 @@ impl Http2 {
 
     /// A client connection with no TLS of its own, whose requests have `scheme`.
     fn over(scheme: Scheme<'static>, limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
-        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
         let connection = Connection::new(session, inbound, outbound, Some(clock))?;
-        Self::new(|| Link::Plain(connection), heads, (clock, limits, budget), scheme)
+        Self::new(|| Link::Plain(connection), (clock, limits, budget), scheme)
     }
 
     /// Makes a client connection over TLS to the server `name`, a DNS name or an IP address. The
@@ -215,20 +212,18 @@ impl Http2 {
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let heads = heads(limits.head.head_bytes, budget, TWO)?;
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
         let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
         let tls = Tls::client(config, name, session, (inbound, outbound), tls, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let connection = Connection::new(tls, inbound, outbound, Some(clock))?;
-        Self::new(|| Link::Tls(connection), heads, (clock, limits, budget), Scheme::HTTPS)
+        Self::new(|| Link::Tls(connection), (clock, limits, budget), Scheme::HTTPS)
     }
 
     /// The client of the connection that `link` gives. `link` runs after each part that the
     /// budget can refuse, so a refusal leaves the connection with the caller.
     pub(super) fn new(
         link: impl FnOnce() -> Link<Session>,
-        heads: Pool,
         (clock, limits, budget): (ClockDomain, Limits, &Budget),
         scheme: Scheme<'static>,
     ) -> Result<Self, Error> {
@@ -241,7 +236,6 @@ impl Http2 {
             link: link(),
             #[cfg(feature = "tls")]
             tunnel: None,
-            heads,
             clock,
             limits,
             scheme,
@@ -266,7 +260,7 @@ impl Http2 {
     /// with [`write`](Self::write), and end it with [`finish`](Self::finish).
     ///
     /// Gives `None` when the connection cannot take the request yet: each stream is in use, or
-    /// the transport holds the request heads before. Wait as [`wait`](Self::wait) says, and send
+    /// the output has no room for its head. Wait as [`wait`](Self::wait) says, and send
     /// again. Refuses with [`Kind::Misuse`] after the close, after a GOAWAY of the server, after
     /// the end of the connection, and with a field that HTTP/2 forbids; with
     /// [`Kind::Unsupported`] for CONNECT, because the client opens no tunnel; and with
@@ -354,19 +348,9 @@ impl Http2 {
         .chain(message::lines(front))
         .chain(message::lines(fields))
         .chain(length_line);
-        let (session, _) = self.link.engine();
-        if session.connection().block_room(lines.clone()) > self.limits.head.head_bytes {
-            return Err(Error::new(
-                Kind::Overload,
-                "the request head is larger than the head region: give a larger head_bytes",
-            ));
-        }
-        let Ok(region) = self.heads.acquire() else {
-            return Ok(None);
-        };
         let end_stream = length == Some(0);
         let (session, outbound) = self.link.engine();
-        let Some(id) = queued(session.connection().open(outbound, lines, end_stream, region))? else {
+        let Some(id) = section(session.connection().open(outbound, lines, end_stream))? else {
             return Ok(None);
         };
         let stream = Stream(u64::from(id));
@@ -450,11 +434,9 @@ impl Http2 {
     }
 
     /// Ends the request body of `stream` with `trailers`, in a HEADERS frame that ends the stream.
-    /// Gives `false` while the chunk before waits for the output, or while no head region or no
-    /// place of the output queue is free: send the output, and call again. Refuses with
-    /// [`Kind::Misuse`] when the body is shorter than the length of the request or a trailer is a
-    /// connection-specific field, and with [`Kind::Overload`] when the trailer section is larger
-    /// than the head region.
+    /// Gives `false` while the chunk before waits for the output, or while the output has no room:
+    /// send the output, and call again. Refuses with [`Kind::Misuse`] when the body is shorter than
+    /// the length of the request or a trailer is a connection-specific field.
     pub fn finish_with_trailers(
         &mut self,
         stream: Stream,
@@ -475,10 +457,9 @@ impl Http2 {
         let exchange = &mut self.exchanges[index];
         exchange.waits.went(&self.watch, stream);
         let (session, outbound) = self.link.engine();
-        let heads = (&mut self.heads, self.limits.head.head_bytes);
         if !exchange
             .out
-            .trailers((session.connection(), outbound), exchange.id, trailers, heads)?
+            .trailers((session.connection(), outbound), exchange.id, trailers)?
         {
             return Ok(false);
         }

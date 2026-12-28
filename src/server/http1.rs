@@ -1,6 +1,6 @@
 //! The exchanges of a server connection on HTTP/1.1: one stream at a time.
 
-use rstypes::buffer::Lease;
+use rstypes::buffer::{Lease, Pool};
 use rstypes::time::Instant;
 
 use super::{Delivery, Http, Protocol, Response};
@@ -35,6 +35,9 @@ struct Track {
 /// The exchanges of an HTTP/1.1 connection.
 #[derive(Debug)]
 pub(crate) struct H1 {
+    /// The regions of response heads and trailer sections: two slots of `head_bytes`. A slot
+    /// comes back when the transport takes its bytes.
+    heads: Pool,
     state: State,
     /// A request head that came while the response before it went out.
     pub(super) next: Option<RetainedRequest>,
@@ -53,8 +56,9 @@ pub(crate) struct H1 {
 }
 
 impl H1 {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(heads: Pool) -> Self {
         Self {
+            heads,
             state: State::Idle,
             next: None,
             method: MethodKind::Other,
@@ -209,7 +213,7 @@ impl Http {
         let Response { status, fields, length } = *response;
         let method = self.h1().method;
         let switches = response.switches(method)?;
-        let Ok(head) = self.heads.acquire() else {
+        let Ok(head) = self.h1().heads.acquire() else {
             return Ok(false);
         };
         let base = self.link.accepted().payload;
@@ -291,7 +295,7 @@ impl Http {
         if self.h1_parts().1.free() == 0 {
             return Ok(false);
         }
-        let Ok(region) = self.heads.acquire() else {
+        let Ok(region) = self.h1().heads.acquire() else {
             return Ok(false);
         };
         let (engine, outbound) = self.h1_parts();
@@ -365,7 +369,7 @@ impl Http {
     /// Answers the request that waits, which the application did not see, with `503` and
     /// `connection: close`. Gives `false` when no head region is free yet.
     fn h1_refuse(&mut self, now: Instant) -> Result<bool, Error> {
-        let Ok(region) = self.heads.acquire() else {
+        let Ok(region) = self.h1().heads.acquire() else {
             return Ok(false);
         };
         let (engine, outbound) = self.h1_parts();
