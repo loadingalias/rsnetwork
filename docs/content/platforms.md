@@ -24,7 +24,7 @@ platforms, what each one gives, and the last runs.
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | QUIC sends | Up to 64 datagrams in one segmented send (GSO) | Each datagram is a send of its own | Up to 64 datagrams in one segmented send (USO) |
-| QUIC receives | Many datagrams in one receive (GRO) | Each datagram is a receive of its own | Many datagrams in one receive (URO), and on rsasync one |
+| QUIC receives | Many datagrams in one receive (GRO) | Each datagram is a receive of its own | Many datagrams in one receive (URO) |
 | ECN marks, the local address of a datagram, and path MTU discovery | Yes | Yes | Yes |
 | The TCP connections of a server on several local workers of rsasync | One listener for each worker, and the kernel selects the worker | One listener, which gives each connection to the worker with the fewest | As on macOS |
 | The QUIC connections of a server on several local workers of rsasync | One socket for each worker, and the kernel selects the worker | One worker gets each connection | As on macOS |

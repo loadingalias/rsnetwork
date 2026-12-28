@@ -140,10 +140,13 @@ A completion host, for example io_uring, owns each buffer until its operation co
 
 Use this path when the driver owns admitted regions and sends their bytes in stream order across short writes.
 
-1. Take the next region with `output(&mut pool)`. Give it to the driver within its byte and region limits.
-2. On admission, call `admit(id)`. Save the returned ending byte offset if you need to wait for that region.
-   The queue then keeps only the byte count of the region. The driver owns the bytes, and frees them after their last use.
-3. On refusal, call `ack(id, 0)`. Wait for capacity or return the driver's terminal error.
+1. Take the next regions with `output(&mut pool)`. Give them to the driver within its byte and region limits.
+   When the driver takes several regions with one call, they can leave with one send.
+2. On admission, call `admit(id)` with the last region that the driver took. Save the returned ending byte
+   offset if you need to wait for that region. The queue then keeps only the byte counts. The driver owns the
+   bytes, and frees them after their last use.
+3. On refusal, call `ack(id, 0)` with the last region that you took. The regions that the driver refused come
+   again from `output`. Wait for capacity or return the driver's terminal error.
 4. Continue taking regions while the driver has room.
 5. When the kernel accepts bytes, call `accept_through(end)` with the total since the first output on the connection.
 6. On transport failure, report its final accepted prefix before calling `reset()`.

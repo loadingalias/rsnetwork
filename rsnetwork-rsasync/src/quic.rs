@@ -64,8 +64,7 @@ pub struct Socket<S> {
 }
 
 /// `options` with the options of a QUIC socket: the packet metadata, don't-fragment, and on Linux
-/// the coalesced receive. On Windows it stays off: some network drivers there merge datagrams and
-/// do not tell their size, and rsasync has no call that turns it off again.
+/// the coalesced receive.
 fn quic_options(options: UdpOptions) -> UdpOptions {
     UdpOptions {
         metadata: true,
@@ -101,15 +100,17 @@ fn lock<X>(mutex: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
 
 impl<S: Udp> Socket<S> {
     /// Binds a UDP socket of the mode of `S` to `address` with `options`, for a QUIC endpoint.
-    /// The bind adds the packet metadata and the don't-fragment option of path MTU discovery, and
-    /// on Linux the coalesced receive (GRO).
+    /// The bind adds the packet metadata, the don't-fragment option of path MTU discovery, and the
+    /// coalesced receive of Linux and Windows.
     ///
     /// Refuses when the worker has no room for the bind, or when the system refuses the address
     /// or an option.
     pub async fn bind(address: SocketAddr, options: UdpOptions) -> Result<Self, Error> {
-        Ok(Self::adopt(
-            S::bind(address, quic_options(options)).await?.map_err(bind_error)?,
-        ))
+        let socket = S::bind(address, quic_options(options)).await?.map_err(bind_error)?;
+        // A release of Windows with no coalesced receive refuses it, and each datagram arrives alone.
+        #[cfg(windows)]
+        let _plain = socket.set_gro(true);
+        Ok(Self::adopt(socket))
     }
 
     /// The socket of `socket`, which a bind with the packet metadata made: with [`quic_options`]
@@ -196,7 +197,11 @@ impl<S: Udp> bind::Socket for Socket<S> {
             Err(refused) => return refused_start(cx, &refused),
         };
         *region = Some(buffer);
-        Poll::Ready(self.path.arrival(&received?))
+        let received = received?;
+        if self.path.merged(&received) {
+            let _plain = self.socket.set_gro(false);
+        }
+        Poll::Ready(self.path.arrival(&received))
     }
 
     /// The send holds the region until the kernel ends with it.

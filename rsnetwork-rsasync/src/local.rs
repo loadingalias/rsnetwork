@@ -66,9 +66,8 @@ pub enum Placement {
     #[default]
     ListenerGroup,
     /// One listener on worker 0. Its accept task gives each connection to the worker with the
-    /// fewest live connections, which adopts its descriptor: one step between threads for each
-    /// connection, and an even spread also of a few long connections. The default on macOS and
-    /// Windows.
+    /// fewest live connections: one step between threads for each connection, and an even spread
+    /// also of a few long connections. The default on macOS and Windows.
     #[cfg_attr(not(target_os = "linux"), default)]
     Acceptor,
 }
@@ -431,10 +430,10 @@ async fn next(source: &mut Source, worker: usize) -> Event<TcpStream> {
         #[cfg(target_os = "linux")]
         Source::Listener(listener) => server::accepted(listener.accept()).await,
         Source::Inbox(hand) => {
-            let fd = poll_fn(|cx| hand.take(worker, cx)).await;
-            match TcpStream::adopt(fd) {
+            let connection = poll_fn(|cx| hand.take(worker, cx)).await;
+            match TcpStream::attach(connection) {
                 Ok(stream) => Event::Accepted(stream),
-                // A descriptor that the stream refused closes, and its place goes back.
+                // A connection that the driver refused closes, and its place goes back.
                 Err(_) => {
                     hand.release(worker);
                     Event::Refused
@@ -557,12 +556,12 @@ async fn give(
             .await
         };
         match event {
-            Event::Accepted(stream) => match stream.into_fd() {
-                Ok(fd) => {
+            Event::Accepted(stream) => match stream.detach() {
+                Ok(connection) => {
                     // The choice comes after the accept, so a connection that ended while the
                     // accept waited counts.
                     let worker = hand.reserve(last);
-                    hand.give(worker, fd);
+                    hand.give(worker, connection);
                     last = worker;
                 }
                 // A stream that ran no operation has no state, so this does not come: the

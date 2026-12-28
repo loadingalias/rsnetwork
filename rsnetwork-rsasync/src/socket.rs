@@ -25,7 +25,7 @@ use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
 use std::io;
 
-use rsasync::buffer::{Backing, Buffer as _, BufferMut as _};
+use rsasync::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rsasync::driver::{Close, Reason, SendLimits, TcpOptions};
 use rsasync::task::{TimerError, timer};
 use rsasync::timer::{Reason as Storage, Timer};
@@ -51,6 +51,9 @@ const ENDED: Error = Error::new(Kind::Cancelled, "the worker of the stream stopp
 /// in steps of this length.
 const TIMER_STEP: core::time::Duration = core::time::Duration::from_secs(60 * 60);
 
+/// The places of the send queue of each stream, and the most output regions of one call.
+const REGIONS_MAX: u16 = 16;
+
 /// The send queue of each stream. The connection bounds the bytes of its output, so the queue
 /// bounds only its places: an output that finds each place in use waits for the kernel. Each
 /// place costs 96 bytes of the budget of the runtime.
@@ -60,7 +63,7 @@ const TIMER_STEP: core::time::Duration = core::time::Duration::from_secs(60 * 60
 /// copy send between two hosts.
 const fn send_limits(bulk: bool) -> SendLimits {
     SendLimits {
-        regions: NonZeroU16::new(16).expect("not zero"),
+        regions: NonZeroU16::new(REGIONS_MAX).expect("not zero"),
         bytes: NonZeroUsize::MAX,
         zero_copy_bytes_min: if bulk { NonZeroUsize::new(64 * 1024) } else { None },
     }
@@ -144,7 +147,7 @@ impl shared::Interest for Interest {
 impl<S: Tcp, C: Io> Socket<S, C> {
     /// Binds `connection`, a connection of the core on the domain of the [`Clock`], to `stream`,
     /// a connected TCP stream: of the local worker of this thread, or movable. It sets
-    /// `TCP_NODELAY`, because each output region is its own send. `pools` give the regions that
+    /// `TCP_NODELAY`, because each send holds all output that is ready. `pools` give the regions that
     /// TLS seals its records into, from the pool of the worker of each call.
     ///
     /// Refuses with the error of the stream when it cannot set the option or read its two
@@ -650,33 +653,50 @@ impl Link {
     }
 
     /// Puts each output of the connection into the send queue, in stream order, until the queue
-    /// has no room. Refuses when the stream has another home.
+    /// has no room. A queue at rest sends the outputs of one call together. Refuses when the stream
+    /// has another home.
     fn send<S: Tcp, C: Io>(&mut self, stream: &mut S, connection: &mut C, slot: &mut SlotWait) -> Result<(), Error> {
         if self.failed {
             return Ok(());
         }
         let (mut admitted, mut full) = (self.admitted, None);
         let refused = self.pools.pump(slot, |pool| {
-            while let Some(output) = connection.output(pool) {
-                let len = output.region.initialized();
-                match stream.admit(output.region) {
-                    Ok(end) => {
-                        let counted = connection
-                            .admit(output.id)
-                            .expect("the connection offered the output that the queue took");
-                        assert_eq!(end, counted, "the send queue and the connection count each byte");
-                        admitted = end;
-                    }
-                    Err(refused) => {
+            while let Some(first) = connection.output(pool) {
+                let mut ids = [first.id; REGIONS_MAX as usize];
+                let mut leases = <[Lease; REGIONS_MAX as usize]>::default();
+                leases[0] = first.region;
+                let mut count = 1;
+                while count < leases.len()
+                    && let Some(next) = connection.output(pool)
+                {
+                    (ids[count], leases[count]) = (next.id, next.region);
+                    count += 1;
+                }
+                let (end, taken) = match stream.admit_vectored(&mut leases[..count]) {
+                    Ok(end) => (Ok(end), count),
+                    Err(refused) => (Err(refused.reason()), refused.into_inner()),
+                };
+                if taken > 0 {
+                    admitted = connection
+                        .admit(ids[taken - 1])
+                        .expect("the connection offered each output that the queue took");
+                }
+                match end {
+                    Ok(end) => assert_eq!(end, admitted, "the send queue and the connection count each byte"),
+                    Err(reason) => {
                         connection
-                            .ack(output.id, 0)
-                            .expect("the connection offered the output that the stream refused");
-                        if refused.reason() == Reason::Full {
-                            full = Some(len);
-                            return None;
+                            .ack(ids[count - 1], 0)
+                            .expect("the connection offered each output that the queue refused");
+                        if reason != Reason::Full {
+                            return Some(reason);
                         }
-                        return Some(refused.reason());
+                        full = Some(leases[taken].initialized());
+                        return None;
                     }
+                }
+                // A batch with a free place took all output that was ready.
+                if count < leases.len() {
+                    return None;
                 }
             }
             None

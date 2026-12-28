@@ -202,7 +202,7 @@ pub(crate) fn oversized<S: Socket>() {
 }
 
 /// A bulk upload of 1 MiB through the sockets of the binding: it goes in segmented sends on Linux
-/// and Windows (GSO and USO), and arrives in coalesced receives on Linux (GRO). macOS has no
+/// and Windows (GSO and USO), and arrives in coalesced receives there (GRO and URO). macOS has no
 /// segmentation offload.
 pub(crate) fn bulk() {
     use crate::quic_path::{Pair, feed, ms};
@@ -221,8 +221,29 @@ pub(crate) fn bulk() {
     });
     let offloads = cfg!(not(target_os = "macos"));
     assert_eq!(total.offloaded_datagrams > 0, offloads, "{total:?}");
-    if cfg!(not(windows)) {
-        assert_eq!(total.coalesced_receives > 0, offloads, "{total:?}");
+    assert_eq!(total.coalesced_receives > 0, offloads, "{total:?}");
+}
+
+/// A datagram above a packet of 1,500 bytes looks like the merged datagrams of a faulty network driver.
+/// After it, each datagram of a segmented send arrives alone.
+#[cfg(windows)]
+pub(crate) fn merged<S: Socket>() {
+    let address = (Ipv4Addr::LOCALHOST, 0).into();
+    let (mut sender, mut receiver) = (S::open(address, None), S::open(address, None));
+    for (len, datagrams, unsized_receives) in [(1_472, 1, 0), (1_473, 1, 1), (1_200, 16, 1)] {
+        let endpoint = Endpoint {
+            local: sender.local_addr(),
+            peer: receiver.local_addr(),
+            ecn: Ecn::NotEct,
+            segment: NonZeroUsize::new(len),
+        };
+        let mut batch = Outgoing::new(vec![7; len * datagrams], endpoint).unwrap();
+        assert_eq!(sender.send(&mut batch).unwrap(), datagrams);
+        for _ in 0..datagrams {
+            let arrival = receiver.recv(&mut region(1 << 16));
+            std::assert_matches!(arrival, Ok(Arrival::Received(received)) if received.len == len);
+        }
+        assert_eq!(receiver.report().unsized_receives, unsized_receives);
     }
 }
 

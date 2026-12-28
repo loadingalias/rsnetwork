@@ -362,10 +362,6 @@ of its own, which its budget charges:
   [waits for capacity](limits.md#wait-for-capacity), and the connection does not end. A slot that
   returns to the pool also ends this wait.
 
-An [ordered driver](adapters.md#give-output-to-an-ordered-driver) sends each region on its own. There
-the connection takes a slot only when the slot holds all the records that wait. Else they go into one
-region of the connection, and leave with one send.
-
 The handshake flights go into regions of the connection too. `close_notify` goes after the last
 plaintext that the engine queued. `client::Http1`, `client::Http2`, `server::Http`, and
 `tls::Stream` take the pool in the same call.

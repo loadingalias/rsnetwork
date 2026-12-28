@@ -90,6 +90,12 @@ fn a_datagram_above_the_send_buffer_is_passed_and_counted_and_the_next_one_goes(
     datagram_suite::oversized::<Tokio>();
 }
 
+#[cfg(windows)]
+#[test]
+fn a_receive_above_one_packet_with_no_segment_size_is_counted_and_ends_the_coalesced_receives() {
+    datagram_suite::merged::<Tokio>();
+}
+
 #[test]
 fn a_bulk_transfer_uses_the_offloads_of_the_system() {
     datagram_suite::bulk();

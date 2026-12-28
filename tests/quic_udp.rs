@@ -21,11 +21,7 @@ use core::num::NonZeroUsize;
 use datagram_suite::{PATIENCE, Socket};
 use rsnetwork::bind::quic::Outgoing;
 use rsnetwork::buffer::{Backing, WriteLoan};
-#[cfg(windows)]
-use rsnetwork::drive::{Ecn, Endpoint};
 use rsnetwork::host::udp::{Arrival, Report, Udp};
-#[cfg(windows)]
-use std::assert_matches;
 use std::{io, net::UdpSocket, time::Instant};
 
 fn ready<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -98,28 +94,10 @@ fn a_datagram_above_the_send_buffer_is_passed_and_counted_and_the_next_one_goes(
     datagram_suite::oversized::<Caller>();
 }
 
-/// A datagram above a packet of 1,500 bytes looks like the merged datagrams of a faulty network driver.
-/// After it, each datagram of a segmented send arrives alone.
 #[cfg(windows)]
 #[test]
 fn a_receive_above_one_packet_with_no_segment_size_is_counted_and_ends_the_coalesced_receives() {
-    let address = "127.0.0.1:0".parse().unwrap();
-    let (mut sender, mut receiver) = (Caller::open(address, None), Caller::open(address, None));
-    for (len, datagrams, unsized_receives) in [(1_472, 1, 0), (1_473, 1, 1), (1_200, 16, 1)] {
-        let endpoint = Endpoint {
-            local: sender.local_addr(),
-            peer: receiver.local_addr(),
-            ecn: Ecn::NotEct,
-            segment: NonZeroUsize::new(len),
-        };
-        let mut batch = Outgoing::new(vec![7; len * datagrams], endpoint).unwrap();
-        assert_eq!(sender.send(&mut batch).unwrap(), datagrams);
-        for _ in 0..datagrams {
-            let mut region = Some(Backing::from(Vec::with_capacity(1 << 16)));
-            assert_matches!(receiver.recv(&mut region), Ok(Arrival::Received(received)) if received.len == len);
-        }
-        assert_eq!(receiver.report().unsized_receives, unsized_receives);
-    }
+    datagram_suite::merged::<Caller>();
 }
 
 #[test]

@@ -2490,8 +2490,7 @@ impl<E: Engine> Tls<E> {
     ///
     /// The region is a free slot of `pool` that holds the next record. With no such slot, it is a
     /// region of the connection for all that waits, or on a short budget for one record. When the
-    /// budget cannot pay for that one, the connection waits for it. An ordered driver sends each
-    /// region on its own, so there a slot must hold all that waits, unless the budget is short.
+    /// budget cannot pay for that one, the connection waits for it.
     fn seal_region(&mut self, outbound: &mut Outbound, pool: &mut Pool) -> Result<(), Error> {
         let (Phase::Records(records), Some(wait)) = (&mut self.phase, &mut self.held.wait) else {
             return Ok(());
@@ -2507,15 +2506,11 @@ impl<E: Engine> Tls<E> {
             .min(self.sent.free().saturating_mul(CONTENT_MAX));
         let headers = bytes.div_ceil(CONTENT_MAX) * OVERHEAD;
         let all = bytes.saturating_add(ROOM + CLOSE_NOTIFY.len() + headers);
-        let least = if outbound.is_ordered() { all } else { one };
-        let mut slot = pool.acquire().ok().filter(|slot| slot.capacity() >= one);
         let own = |(bytes, charge)| (Backing::from(bytes), Some(charge));
-        let (region, charge) = if let Some(slot) = slot.take_if(|slot| slot.capacity() >= least) {
+        let (region, charge) = if let Some(slot) = pool.acquire().ok().filter(|slot| slot.capacity() >= one) {
             (slot, None)
         } else if let Some(all) = message::region(all, &self.budget) {
             own(all)
-        } else if let Some(slot) = slot {
-            (slot, None)
         } else if let Some(one) = wait.buffer(one, lease_size::<Permit>(one))? {
             own(one)
         } else {

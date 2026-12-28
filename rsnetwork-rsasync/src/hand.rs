@@ -1,4 +1,4 @@
-//! The hand-off of the single acceptor of a local server: the accepted descriptors that wait for
+//! The hand-off of the single acceptor of a local server: the accepted connections that wait for
 //! each worker, and the live connections of each worker, which the acceptor reads to choose one.
 //!
 //! The acceptor accepts a connection only while a worker has a free place. Then it reserves a place
@@ -13,11 +13,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
 use std::io;
-#[cfg(not(windows))]
-use std::os::fd::OwnedFd;
-#[cfg(windows)]
-use std::os::windows::io::OwnedSocket as OwnedFd;
 use std::sync::{Mutex, PoisonError};
+
+use rsasync::local::DetachedStream;
 
 use crate::server::wake_at;
 
@@ -37,8 +35,8 @@ pub(crate) struct Hand {
 
 /// What one worker takes from the acceptor.
 struct Inbox {
-    /// The descriptors that wait for the worker, and the waker of its accept task.
-    queue: Mutex<(VecDeque<OwnedFd>, Option<Waker>)>,
+    /// The connections that wait for the worker, and the waker of its accept task.
+    queue: Mutex<(VecDeque<DetachedStream>, Option<Waker>)>,
     /// The connections of the worker: in the queue, and running.
     live: AtomicUsize,
 }
@@ -106,12 +104,12 @@ impl Hand {
         self.inboxes.len()
     }
 
-    /// Gives `fd`, a connection that holds a place reserved on `worker`, to that worker.
-    pub(crate) fn give(&self, worker: usize, fd: OwnedFd) {
+    /// Gives `connection`, which holds a place reserved on `worker`, to that worker.
+    pub(crate) fn give(&self, worker: usize, connection: DetachedStream) {
         let waker = {
             let mut queue = lock(&self.inboxes[worker].queue);
             // The reserved place is a place of the queue, which holds each place of the worker.
-            queue.0.push_back(fd);
+            queue.0.push_back(connection);
             queue.1.take()
         };
         if let Some(waker) = waker {
@@ -121,10 +119,10 @@ impl Hand {
 
     /// Takes the next connection of `worker`, or `Poll::Pending`: then `cx`, the accept task of
     /// the worker, wakes at the next one.
-    pub(crate) fn take(&self, worker: usize, cx: &Context<'_>) -> Poll<OwnedFd> {
+    pub(crate) fn take(&self, worker: usize, cx: &Context<'_>) -> Poll<DetachedStream> {
         let mut queue = lock(&self.inboxes[worker].queue);
         match queue.0.pop_front() {
-            Some(fd) => Poll::Ready(fd),
+            Some(connection) => Poll::Ready(connection),
             None => {
                 wake_at(&mut queue.1, cx);
                 Poll::Pending
@@ -147,8 +145,8 @@ impl Hand {
         let mut closed = 0;
         loop {
             let waiting = lock(&self.inboxes[worker].queue).0.pop_front();
-            let Some(fd) = waiting else { return closed };
-            drop(fd);
+            let Some(connection) = waiting else { return closed };
+            drop(connection);
             self.release(worker);
             closed += 1;
         }

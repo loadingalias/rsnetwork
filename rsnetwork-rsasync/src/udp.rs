@@ -60,6 +60,8 @@ pub(crate) mod sealed {
         /// A TCP stream of the mode connected to `peer`, with the refusals of [`bind`](Self::bind).
         fn connect(peer: SocketAddr) -> impl Future<Output = Result<Self::Stream, ConnectError>>;
         fn local_addr(&self) -> SocketAddr;
+        /// Turns the coalesced receive on or off, for the receives that start after this call.
+        fn set_gro(&self, on: bool) -> std::io::Result<()>;
         /// Polls the receive that the socket keeps between two polls, into the region of `buffer`.
         fn poll_recv_from(
             &mut self,
@@ -99,6 +101,10 @@ macro_rules! calls {
 
         fn local_addr(&self) -> SocketAddr {
             $mode::UdpSocket::local_addr(self)
+        }
+
+        fn set_gro(&self, on: bool) -> io::Result<()> {
+            $mode::UdpSocket::set_gro(self, on)
         }
 
         fn poll_recv_from(

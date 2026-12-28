@@ -429,8 +429,8 @@ the mode, as the stream type does for TCP:
   move to each movable worker. Each operation of the socket ends at the worker that started it.
 
 `quic::Socket::<S>::bind(address, options).await` binds the socket. It adds the options that QUIC
-needs to your `UdpOptions`: the packet metadata, don't-fragment, and on Linux the coalesced
-receive. Call it, and the endpoint constructors, in a task of a worker or in the root of
+needs to your `UdpOptions`: the packet metadata, don't-fragment, and on Linux and Windows the
+coalesced receive. Call it, and the endpoint constructors, in a task of a worker or in the root of
 `Runtime::block_on`. This server answers each request with the same bytes:
 
 ```rust

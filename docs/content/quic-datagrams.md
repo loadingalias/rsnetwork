@@ -155,10 +155,9 @@ Some network drivers break an offload. rsnetwork finds two such faults while it 
 `rsasync::local::UdpSocket` or `rsasync::movable::UdpSocket` as `S`. Its endpoint drives it: see
 [run QUIC on rsasync](quic.md#run-quic-on-rsasync). It has no send and receive calls of its own.
 
-- `Socket::bind(address, options).await` binds it, with the packet metadata, don't-fragment, and on
-  Linux GRO added to your `rsasync::driver::UdpOptions`. URO stays off on Windows, because no call
-  can turn it off after the bind. To send datagrams above 9,216 bytes on macOS, set `send_buffer`
-  in the options.
+- `Socket::bind(address, options).await` binds it, with the packet metadata, don't-fragment, and GRO
+  or URO added to your `rsasync::driver::UdpOptions`. To send datagrams above 9,216 bytes on macOS,
+  set `send_buffer` in the options.
 - Each receive goes into a region of the pools of the endpoint, which the kernel writes and the
   transport opens in place, with no copy. The receive keeps its region while it waits.
 - Each batch goes in one operation from the output region of the endpoint: one segmented send on

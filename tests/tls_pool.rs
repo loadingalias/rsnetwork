@@ -9,6 +9,7 @@
 
 use core::alloc::Layout;
 use core::cell::RefCell;
+use core::iter;
 use core::mem::MaybeUninit;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::{NonZeroU32, NonZeroUsize};
@@ -305,11 +306,11 @@ fn output_with_no_free_slot_on_a_full_budget_waits_for_the_first_that_returns() 
     }
 }
 
-/// An ordered driver, such as rsasync, sends each region on its own. So a small write goes into a slot
-/// with no allocation, also while the driver owns a region, and a large write goes into one region.
-/// The rest of the large write waits as plaintext, with no copy.
+/// A driver such as rsasync owns the regions that it sends. A small write goes into a slot with no
+/// allocation, also while the driver owns the slots before it. Only a bounded part of a large write is
+/// sealed: the rest waits as plaintext, with no copy.
 #[test]
-fn an_ordered_driver_gets_small_writes_in_slots_and_a_large_write_in_one_bounded_region() {
+fn a_driver_that_owns_slots_gets_small_writes_in_slots_and_a_bounded_part_of_a_large_write() {
     let mut pool = pool(4);
     let (mut client, _server) = connected(&mut pool);
     let query = Lease::from(&QUERY[..]);
@@ -324,12 +325,11 @@ fn an_ordered_driver_gets_small_writes_in_slots_and_a_large_write_in_one_bounded
     });
     assert_eq!(count, 0, "a small write allocated");
     client.stream.write(&Lease::from(vec![b'd'; 1 << 20]), at(0)).unwrap();
-    let output = client.stream.output(&mut pool).unwrap();
-    client.stream.admit(output.id).unwrap();
+    let outputs = iter::from_fn(|| client.stream.output(&mut pool));
+    let sealed: usize = outputs.map(|output| output.region.initialized()).sum();
     // One record for each entry of the queue: 3 of the 16 entries hold the small writes. A record
     // adds a 5-byte header, its content type, and a 16-byte tag to its 16 KiB.
-    assert_eq!(output.region.initialized(), 13 * (16 * 1024 + 5 + 1 + 16));
-    assert!(client.stream.output(&mut pool).is_none(), "the client sealed more");
+    assert_eq!(sealed, 13 * (16 * 1024 + 5 + 1 + 16));
 }
 
 #[test]

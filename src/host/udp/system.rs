@@ -16,7 +16,6 @@ use crate::buffer::{BufferMut, WriteLoan};
 use crate::drive::{Ecn, Endpoint};
 
 /// The largest payload of an IPv4 packet of 1,500 bytes.
-#[cfg(windows)]
 const PACKET_BYTES_MAX: usize = 1_472;
 
 /// The state of one UDP socket of the caller: its addresses, what the host refused, and the counts.
@@ -247,16 +246,21 @@ impl Udp {
             }
         });
         let received = outcome?;
-        // Some network drivers merge datagrams and do not tell their size. QUIC drops such a receive
-        // and sends its data again, and the later datagrams arrive alone.
-        #[cfg(windows)]
-        if received.metadata.segment_size.is_none() && received.len > PACKET_BYTES_MAX {
-            if self.report.unsized_receives == 0 {
-                let _plain = rssocket::udp::set_uro(borrowed(socket), false);
-            }
-            self.report.unsized_receives = self.report.unsized_receives.saturating_add(1);
+        if self.merged(&received) {
+            #[cfg(windows)]
+            let _plain = rssocket::udp::set_uro(borrowed(socket), false);
         }
         self.arrival(&received)
+    }
+
+    /// Counts `received` when it is an [unsized receive](Report::unsized_receives) of Windows. Gives
+    /// whether it is the first one: then turn the coalesced receive of the socket off, so that the
+    /// later datagrams arrive alone. QUIC drops the merged ones and sends their data again.
+    pub fn merged(&mut self, received: &rssocket::udp::Received) -> bool {
+        let merged = cfg!(windows) && received.metadata.segment_size.is_none() && received.len > PACKET_BYTES_MAX;
+        let count = &mut self.report.unsized_receives;
+        *count = count.saturating_add(u64::from(merged));
+        merged && *count == 1
     }
 
     /// Counts `received`, one receive of the socket, and gives its arrival: the local address that

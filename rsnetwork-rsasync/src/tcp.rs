@@ -64,7 +64,9 @@ pub(crate) mod sealed {
         /// and the waker of the latest poll between two polls, so a poll borrows the stream only
         /// for its call.
         fn poll_recv_selected(&mut self, cx: &mut Context<'_>) -> Poll<Result<io::Result<Backing>, Refused<()>>>;
-        fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>>;
+        /// Gives `leases` to the send queue in their order. A refusal gives the number of leases that
+        /// the queue took, which are empty now.
+        fn admit_vectored(&mut self, leases: &mut [Lease]) -> Result<u64, Refused<usize>>;
         fn accepted(&self) -> io::Result<Accepted>;
         /// The two waits of the send queue. The queue keeps the waker of the latest poll, so poll
         /// one time and drop the future.
@@ -117,8 +119,8 @@ macro_rules! calls {
             $mode::TcpStream::poll_recv_selected(self, cx)
         }
 
-        fn admit(&mut self, lease: Lease) -> Result<u64, Refused<Lease>> {
-            $mode::TcpStream::admit(self, lease)
+        fn admit_vectored(&mut self, leases: &mut [Lease]) -> Result<u64, Refused<usize>> {
+            $mode::TcpStream::admit_vectored(self, leases)
         }
 
         fn accepted(&self) -> io::Result<Accepted> {

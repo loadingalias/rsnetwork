@@ -59,7 +59,7 @@ placement, and the report of the close names it too.
 | `Placement` | How the workers get their connections | `Topology` |
 | --- | --- | --- |
 | `ListenerGroup` (only on Linux, and the default there) | One listener on each worker, in one reuse-port group. The kernel gives each connection to a worker by a hash of its addresses, with no step between threads | `ListenerGroup { workers }` |
-| `Acceptor` (the default on macOS and Windows) | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections, which adopts its descriptor: one step between threads for each connection | `Acceptor { workers }` |
+| `Acceptor` (the default on macOS and Windows) | One listener on worker 0. Its acceptor gives each connection to the worker with the fewest live connections: one step between threads for each connection | `Acceptor { workers }` |
 
 macOS gives each connection of a reuse-port group to the listener that bound last, and Windows has no
 such group. Thus `Placement::ListenerGroup` and `Topology::ListenerGroup` are only on Linux, and code
@@ -154,11 +154,6 @@ To serve more connections:
 In a container, do this only for connections that are idle most of the time, such as WebSockets. In
 the kernel, an idle connection takes 4 KiB, and a full one takes 160 KiB. When more connections are
 full than the memory holds, Linux can kill the process.
-
-With `Placement::Acceptor`, the default on macOS and Windows, keep `connections_max` times the number
-of workers below `runtime.report().connections()`. The acceptor gives each connection to another
-worker, and its place in the limit of the runtime is then free again. So with a larger
-`connections_max`, a client above that limit can get a reset. `Report::refused` counts it.
 
 ## Serve all three HTTP versions
 
@@ -376,6 +371,7 @@ completion waits while its home worker runs a long poll: keep each poll short.
 ## Sends
 
 Each stream has a send queue of 16 regions. The runtime drains it in order, even between calls.
+When the queue is empty, all output that is ready goes with one system call.
 A local worker drains its own queues. In the movable pool, the worker that starts a drain finishes it.
 
 On HTTP/2, each stream can hold one body chunk. A write returns when the connection accepts that chunk.

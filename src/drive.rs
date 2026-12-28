@@ -338,8 +338,6 @@ pub struct Outbound {
     admitted: usize,
     /// The bytes in those regions that still await kernel acceptance.
     admitted_bytes: u64,
-    /// An ordered driver takes the regions, and sends each one on its own.
-    ordered: bool,
     /// The bytes that the queue took, since it was made.
     pushed: u64,
     /// The bytes that the transport accepted, since the queue was made.
@@ -385,7 +383,6 @@ impl Outbound {
             offered: 0,
             admitted: 0,
             admitted_bytes: 0,
-            ordered: false,
             pushed: 0,
             accepted: Accepted::default(),
         })
@@ -495,12 +492,6 @@ impl Outbound {
         }
     }
 
-    /// Whether an ordered driver took a region of the queue: it sends each region on its own.
-    #[cfg(feature = "tls")]
-    pub(crate) fn is_ordered(&self) -> bool {
-        self.ordered
-    }
-
     /// The bytes that the queue took, since it was made.
     pub(crate) fn pushed(&self) -> u64 {
         self.pushed
@@ -569,7 +560,6 @@ impl Outbound {
         self.admitted_bytes = self.admitted_bytes.strict_add(len as u64);
         self.admitted += count;
         self.offered -= count;
-        self.ordered = true;
         Ok(self.accepted.bytes.strict_add(self.admitted_bytes))
     }
 
