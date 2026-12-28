@@ -54,6 +54,8 @@
 # and the last errors of the server. A window that gives no result prints `FAILED`, the error of
 # Nighthawk, whether the server runs, and the end of the server log, and the probe goes on.
 set -euo pipefail
+# An error in `$(window ...)` ends the run. Without this, the ramp stops there, and the saturation is too low.
+shopt -s inherit_errexit
 
 target="${PROBE_TARGET:-aws-pair-x64}"
 port=8443
@@ -188,9 +190,11 @@ window() {
 		on "$server" "kill -0 $pid && echo 'the server runs' || echo 'the server ended'; tail -5 /tmp/probe-$name.log"
 		return
 	fi
-	local line
+	# The exit code comes before the pipe: SSH in the pipe takes a part of the JSON as its own input.
+	local line code
+	code="$(on "$client" 'cat /tmp/nh.exit')"
 	line="$(on "$client" 'cat /tmp/nh.json' |
-		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$(on "$client" 'cat /tmp/nh.exit')" "$connections" "$counts")"
+		python3 -I -c "$parse" "$rate" "$group" "$ticks" "$s0" "$s1" "$g0" "$g1" "$code" "$connections" "$counts")"
 	echo "$line"
 	if [[ "$line" == *COUNTERS* ]]; then
 		# The TCP counters of the server host since the start of the window, and the errors of the server.
