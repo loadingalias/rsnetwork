@@ -141,7 +141,7 @@ async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
 
 | Action | What the host does |
 | --- | --- |
-| `Open { socket, local }` | Bind a UDP socket to `local`: the unspecified address of its family and a port that the resolver drew. Give `Opened::Bound`, `Opened::PortInUse`, or `Opened::Failed` to `resolver.opened`. For a port in use, the resolver draws another port, at most 4 times |
+| `Open { socket, local }` | Bind a UDP socket to `local`: the unspecified address of its family and a port that the resolver drew. Give `Opened::Bound`, `Opened::PortInUse`, or `Opened::Failed` to `resolver.opened`. For a port in use, the resolver draws another port, at most 4 times. Windows reserves some ports, and a bind to one gives `PermissionDenied`: count it as a port in use |
 | `Send { socket, peer, bytes }` | Send `bytes` as one datagram from the socket to `peer`. A send that fails is a lost datagram: the timer of the query sends again |
 | `Connect { stream, peer, query }` | The server cut its UDP answer. Open a TCP connection to `peer`, and run `dns::Exchange::new(query, &budget)` on a `host::Connection` over it. At `Event::Answer`, give `exchange.answer()` to `resolver.receive_stream(stream, answer, now)`. If the connection fails, call `resolver.stream_failed(stream, now)` |
 | `Close { socket }` | Close the socket |

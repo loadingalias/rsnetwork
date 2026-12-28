@@ -140,8 +140,10 @@ fn a_lookup_runs_over_the_udp_sockets_of_the_host_and_a_cut_answer_completes_ove
                         sockets.insert(socket, (bound, udp));
                         Opened::Bound
                     }
-                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => Opened::PortInUse,
-                    Err(error) => panic!("{error}"),
+                    Err(error) => match error.kind() {
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied => Opened::PortInUse,
+                        _ => panic!("{error}"),
+                    },
                 };
                 resolver.opened(socket, opened);
             }

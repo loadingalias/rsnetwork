@@ -52,7 +52,8 @@ type Tcp<S> = <S as quic::Socket>::Tcp<host::Connection<Exchange>>;
 /// for a cut answer.
 pub trait Socket: quic::Socket {
     /// A UDP socket of the binding bound to `local`. Refuses with the error of the system:
-    /// [`io::ErrorKind::AddrInUse`] when another socket holds the port.
+    /// [`io::ErrorKind::AddrInUse`] when another socket holds the port, or
+    /// [`io::ErrorKind::PermissionDenied`] when the system reserves it, as Windows does for some.
     fn bind(local: SocketAddr) -> impl Future<Output = io::Result<Self>>;
 
     /// A TCP stream of the binding connected to `peer`.
@@ -184,8 +185,10 @@ impl<S: Socket> Resolver<S> {
                             });
                             Opened::Bound
                         }
-                        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Opened::PortInUse,
-                        Err(_) => Opened::Failed,
+                        Err(error) => match error.kind() {
+                            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied => Opened::PortInUse,
+                            _ => Opened::Failed,
+                        },
                     };
                     work.opening = None;
                     S::with(&self.shared, |resolver| resolver.opened(socket, opened));

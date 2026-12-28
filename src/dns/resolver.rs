@@ -162,7 +162,7 @@ pub struct StreamId {
 pub enum Opened {
     /// The socket is bound to the address.
     Bound,
-    /// Another socket holds the port: the resolver draws another one.
+    /// Another socket holds the port, or the system reserves it: the resolver draws another one.
     PortInUse,
     /// The host could not open the socket.
     Failed,
