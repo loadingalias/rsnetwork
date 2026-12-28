@@ -317,9 +317,9 @@ dependencies = [
 
 [[package]]
 name = "rscrypto"
-version = "0.16.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e8662130f1b199332fc8a85037bdbccee0ecd9fa7faf4e91d7e9dc9b5084d5e"
+checksum = "448cf28a919a9d518d7cf80bf47600d55a99031429f8c34930059a9ac26d8338"
 
 [[package]]
 name = "rsnetwork"
