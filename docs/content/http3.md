@@ -5,7 +5,7 @@ On [rsasync](#serve-http3-on-rsasync) and [Tokio](#serve-http3-on-tokio), one ha
 Both bindings advertise HTTP/3 in TCP responses while the QUIC listener accepts connections.
 [Your own event loop](#serve-and-send-from-your-own-event-loop) can also serve and send HTTP/3.
 
-rsnetwork is in development. See the [supported platforms](platforms.md).
+See the [supported platforms](platforms.md).
 
 ## Prerequisites
 

@@ -3,8 +3,7 @@
 The `websocket` feature gives one socket type over HTTP/1.1 (RFC 6455), HTTP/2 (RFC 8441), and
 HTTP/3 (RFC 9220). One handler serves the sockets of each version. The socket uses no extension.
 
-rsnetwork is in development. [Independent peers](#the-runs-against-independent-peers) tested the
-client and the server.
+[Independent peers](#the-runs-against-independent-peers) tested the client and the server.
 
 ## Serve sockets
 

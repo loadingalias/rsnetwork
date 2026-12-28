@@ -10,7 +10,7 @@ The `rsnetwork::h2` module is HTTP/2 (RFC 9113). It has two parts:
   and the drain after a GOAWAY. It ends the connection with a GOAWAY of the RFC 9113 code of each
   connection error, and resets a stream with the code of each stream error.
 
-rsnetwork is in development. Use the [client](client.md#http2) or the [server](server.md) for complete HTTP/2 messages.
+Use the [client](client.md#http2) or the [server](server.md) for complete HTTP/2 messages.
 The engine checks received pseudo-header fields and the syntax and consistency of `content-length` values.
 If you use the engine directly, check the body length against the declared length when the message permits a body.
 The client and server do this for you (RFC 9113, section 8.1.1).

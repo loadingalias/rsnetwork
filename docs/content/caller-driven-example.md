@@ -8,8 +8,6 @@ call that it uses. The example moves the bytes of each socket with its own loop,
 call of `host::Io`. With the `tcp` feature, [`host::Tcp`](caller-driven.md#bind-a-tcp-socket) is
 that loop.
 
-rsnetwork is in development.
-
 ## Run it
 
 ```sh

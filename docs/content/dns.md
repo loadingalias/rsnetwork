@@ -8,8 +8,7 @@ gives it sockets and time, so one call looks up a name: see
 [look up a name on Tokio or rsasync](#look-up-a-name-on-tokio-or-rsasync). On another host, your
 host opens its sockets, moves its datagrams, and gives it the time.
 
-rsnetwork is in development. The resolver does no DNSSEC validation: trust the
-servers that you configure, and the path to them.
+The resolver does no DNSSEC validation: trust the servers that you configure, and the path to them.
 
 To get addresses only, from the resolver of the operating system, see
 [resolve a name on the host](resolver.md). That resolver gives no TTL and no HTTPS record.
@@ -126,8 +125,6 @@ async fn look_up() -> Result<(), Box<dyn std::error::Error>> {
 - **rsasync.** Use `rsnetwork_rsasync::dns::Resolver<S>`, where `S` is `rsasync::local::UdpSocket`
   or `rsasync::movable::UdpSocket`, with `rsnetwork_rsasync::Clock`. Call `lookup` in a task of a
   worker, or in the root of `Runtime::block_on`.
-
-`rsnetwork-tokio/tests/dns.rs` and `rsnetwork-rsasync/tests/dns.rs` test these lookups.
 
 ## Run a lookup on your own loop
 

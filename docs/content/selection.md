@@ -5,10 +5,9 @@ on the connection that is expected to serve it soonest, among the candidates tha
 allows. No protocol order is fixed. The selector has no I/O: your host makes the lookups and the
 connections, and the selector tells it which candidates to start, and when.
 
-rsnetwork is in development. The selector is a policy of the core, with its
-tests in `tests/client_select.rs`. The automatic client of a binding does each step below for you:
-see [the automatic client](#the-automatic-client). To use one version only, see
-[choose a dedicated client](#choose-a-dedicated-client).
+The automatic client of a binding does each step below for you: see [the automatic
+client](#the-automatic-client). To use one version only, see [choose a dedicated
+client](#choose-a-dedicated-client).
 
 ## The automatic client
 
@@ -18,8 +17,7 @@ pool. Each HTTP/2 connection owns a driver task. The client joins it at close.
 
 On Tokio, use `rsnetwork_tokio::client::Client`. On rsasync, use
 `rsnetwork_rsasync::client::Client<S>`, where the UDP socket `S` selects the mode: see
-[the automatic client on rsasync](rsasync.md#the-automatic-client). The tests in
-`rsnetwork-tokio/tests/auto.rs` and `rsnetwork-rsasync/tests/auto.rs` run over loopback.
+[the automatic client on rsasync](rsasync.md#the-automatic-client).
 [Protocol selection](selection-example.md) is a complete program on each binding: it prints the
 connection, the protocol, and the reason of each case.
 

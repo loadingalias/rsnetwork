@@ -10,7 +10,7 @@ tasks share.
 datagrams, a trust failure, backpressure, a timeout, a cancellation, and a close, on Tokio and on
 rsasync.
 
-rsnetwork is in development. See the [supported platforms](platforms.md).
+See the [supported platforms](platforms.md).
 
 ## Prerequisites
 
@@ -562,9 +562,6 @@ each worker `Endpoint::server_in(socket, listener, &workers, pools)` with its li
 `workers.report(worker)` gives its counts. `server_in` refuses with `Kind::Misuse` when the worker
 number of the listener is not below the number of workers, or when another endpoint of the group has
 other keys.
-
-`rsnetwork-rsasync/tests/quic_workers.rs` checks the forward path. On macOS, two workers bind one
-address one after the other. On Linux, a client moves until another worker takes its datagrams.
 
 ## Drive QUIC from your own loop
 

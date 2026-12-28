@@ -7,8 +7,6 @@ clock, calls each connection, runs the handler of each request one step, pumps e
 waits. The example uses only the public API of `rsnetwork` and the standard library.
 [The caller-driven host](caller-driven.md#bind-a-tcp-socket) gives each call that it uses.
 
-rsnetwork is in development.
-
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, and the `tcp` feature, as for

@@ -6,8 +6,8 @@ offload and receives with coalescing (GSO and GRO, USO and URO). It carries the 
 local address of each datagram, reports a truncated receive, and sets the don't-fragment option for
 path MTU discovery.
 
-rsnetwork is in development. To run streams and datagrams of a protocol over
-QUIC on Tokio or rsasync, with no loop of your own, see [run a protocol over QUIC](quic.md).
+To run streams and datagrams of a protocol over QUIC on Tokio or rsasync, with no loop of your own,
+see [run a protocol over QUIC](quic.md).
 
 | Host | Type | Feature |
 | --- | --- | --- |

@@ -8,8 +8,6 @@ with a client of the same mode. The example uses only the public API of `rsnetwo
 `rsnetwork-rsasync`, and `rsasync`. [Run the engines on rsasync](rsasync.md) gives each call that
 it uses.
 
-rsnetwork is in development.
-
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins.

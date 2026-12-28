@@ -3,8 +3,6 @@
 rsnetwork supports a platform only after its tests ran and passed there. This page names these
 platforms, what each one gives, and the last runs.
 
-rsnetwork is in development.
-
 | Platform | [Tokio](tokio.md) | [rsasync](rsasync.md), both modes | [Your own event loop](caller-driven.md) |
 | --- | --- | --- | --- |
 | Linux on x86_64 and aarch64, with glibc or musl | Yes | Yes, on io_uring or epoll | Yes |
@@ -64,22 +62,22 @@ fn print_backends(runtime: &Runtime) {
 
 ## The last runs
 
-These runs are of 2026-12-27, on the library code of commit `d734397`. Each one is
+These runs are of 2026-12-28, on the library code of commit `ee3e0d0`. Each one is
 `cargo xtask test`: the tests and the examples of the three packages, and the doctests except on
 musl. On epoll, only the tests of `rsnetwork-rsasync` ran, the package that runs on rsasync.
 
 | Host | Kernel | C library | Backend of rsasync | Passed |
 | --- | --- | --- | --- | --- |
-| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | io_uring | 1,303 tests, 25 doctests |
-| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | epoll | 299 tests |
-| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | musl | io_uring | 1,303 tests |
-| Linux x86_64, Debian 12 | `6.1.0-59-cloud-amd64` | glibc 2.36 | io_uring | 1,303 tests, 25 doctests |
-| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | io_uring | 1,303 tests, 25 doctests |
-| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | epoll | 299 tests |
-| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | musl | io_uring | 1,303 tests |
-| Linux aarch64, Debian 12 | `6.1.0-59-cloud-arm64` | glibc 2.36 | io_uring | 1,303 tests, 25 doctests |
-| macOS aarch64, 27.2.1 (`26B131`) | Darwin 27.2.0 | libSystem | kqueue | 1,317 tests, 25 doctests |
-| Windows x86_64, Server 2025 | `10.0.26100.34034` | UCRT | I/O completion ports | 1,299 tests, 25 doctests |
+| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | io_uring | 1,308 tests, 25 doctests |
+| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | epoll | 301 tests |
+| Linux x86_64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | musl | io_uring | 1,308 tests |
+| Linux x86_64, Debian 12 | `6.1.0-59-cloud-amd64` | glibc 2.36 | io_uring | 1,308 tests, 25 doctests |
+| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | io_uring | 1,308 tests, 25 doctests |
+| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | glibc 2.43 | epoll | 301 tests |
+| Linux aarch64, Ubuntu 26.04.1 | `7.0.0-1021-aws` | musl | io_uring | 1,308 tests |
+| Linux aarch64, Debian 12 | `6.1.0-59-cloud-arm64` | glibc 2.36 | io_uring | 1,308 tests, 25 doctests |
+| macOS aarch64, 27.2.1 (`26B131`) | Darwin 27.2.0 | libSystem | kqueue | 1,322 tests, 25 doctests |
+| Windows x86_64, Server 2025 | `10.0.26100.34034` | UCRT | I/O completion ports | 1,304 tests, 25 doctests |
 
 The Linux and Windows hosts were EC2 instances: c8i (Intel Xeon 6975P-C) and c8g (Neoverse V2). The
 Mac has an Apple M1 Pro. On each push to `main`, CI runs the suite on Linux x86_64 with glibc and with

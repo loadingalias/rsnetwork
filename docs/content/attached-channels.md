@@ -10,9 +10,8 @@ channel.
 path can read its bytes and change them. Send only sealed payloads on it. A channel is never selected
 for you, and rsnetwork never reports it as encrypted transport.
 
-rsnetwork is in development. The channels run on Tokio, in both modes of rsasync, and on the
-caller-driven host, on the targets of [raw QUIC](quic.md). The wire format on this page is
-provisional.
+The channels run on Tokio, in both modes of rsasync, and on the caller-driven host, on the targets
+of [raw QUIC](quic.md). The wire format on this page is provisional.
 
 ## Prerequisites
 

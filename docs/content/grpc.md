@@ -8,9 +8,8 @@ A message is bytes. Your codec, for example Protocol Buffers, encodes and decode
 takes only the `identity` encoding. The client runs over HTTP/2 only. rsnetwork has no gRPC server,
 no gRPC over HTTP/3, and no gRPC-Web.
 
-rsnetwork is in development. The client runs on Tokio and on both modes of rsasync, on the
-[supported platforms](platforms.md). [Two independent servers](#the-runs-against-independent-servers)
-answered it.
+The client runs on Tokio and on both modes of rsasync, on the [supported platforms](platforms.md).
+[Two independent servers](#the-runs-against-independent-servers) answered it.
 
 ## Prerequisites
 

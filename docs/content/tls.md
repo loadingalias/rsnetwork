@@ -9,8 +9,7 @@ from rscrypto: the handshake through the `rscrypto-rustls` provider, and each re
 [host trust](host-trust.md) verifies a certificate chain outside rscrypto. On an Arm64 processor with
 data-independent timing (DIT), each record and each QUIC packet seals and opens with DIT on.
 
-rsnetwork is in development. TLS uses rustls `0.24.0-dev.3`, a development
-release of rustls, until rustls 0.24.0 is released.
+TLS uses rustls `0.24.0-dev.3`, a development release of rustls, until rustls 0.24.0 is released.
 
 ## Prerequisites
 

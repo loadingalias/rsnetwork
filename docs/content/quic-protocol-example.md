@@ -6,8 +6,6 @@ local workers of rsasync, and prints the same lines on each. It uses only the pu
 `rsnetwork`, of the binding, and of its runtime. [Run a protocol over QUIC](quic.md) gives the
 rules of each call.
 
-rsnetwork is in development.
-
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).

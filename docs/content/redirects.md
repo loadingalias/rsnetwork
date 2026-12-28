@@ -5,9 +5,7 @@ decides which redirect to follow, what the next request is, and when a failed re
 again. It has no I/O: your host, or a binding, sends each request with the HTTP/1.1, HTTP/2, or
 HTTP/3 client, under one `client::Operation`.
 
-rsnetwork is in development. The rules are a policy of the core, with their
-tests in `tests/client_follow.rs`. The [automatic client](#on-the-automatic-client) applies them
-for you.
+The [automatic client](#on-the-automatic-client) applies these rules for you.
 
 ## Use the rules
 
@@ -82,11 +80,6 @@ example `rsnetwork_tokio::client::Client`. The client then does steps 2 to 5 for
   resumes a session. The TLS configuration needs `Resumption::Process(n)`, and `h3` as its only
   protocol. With `KeyExchange::Hybrid` in the policy, the request waits for the handshake, because
   the keys of early data come from the key exchange of an earlier connection.
-
-The tests in `rsnetwork-tokio/tests/auto/redirects.rs` run each rule over loopback on Tokio:
-the credentials that a redirect drops on the wire, an egress policy on a pooled connection, a
-stream that a server refused at its shutdown, and a POST after a close, with and without
-`Replay::Safe`.
 
 ## Redirects
 

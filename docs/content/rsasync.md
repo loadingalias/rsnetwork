@@ -17,9 +17,9 @@ The raw QUIC API runs in both modes too, on the UDP sockets of rsasync: see
 [run QUIC on rsasync](quic.md#run-quic-on-rsasync). On Linux, `quic::Server` serves one QUIC
 address on each local worker: see [serve one address on several workers](quic.md#serve-one-address-on-several-workers).
 
-rsnetwork is in development. Both modes run on the [supported platforms](platforms.md): on
-[io_uring or epoll](platforms.md#io_uring-or-epoll) on Linux, on kqueue on macOS, and on I/O
-completion ports on Windows.
+Both modes run on the [supported platforms](platforms.md): on [io_uring or
+epoll](platforms.md#io_uring-or-epoll) on Linux, on kqueue on macOS, and on I/O completion ports on
+Windows.
 
 [Stream on both modes of rsasync](rsasync-example.md) is a complete program: one handler serves a
 local server and a movable server in one runtime, over TLS, with a trust failure, partial I/O,
@@ -105,10 +105,6 @@ new connections at a higher load is not measured.
   close whose future drops before it returns does the same. A handler that waits for another
   future drops then too, with its resources.
 
-The test `rsnetwork-rsasync/tests/placement.rs` serves requests on two workers with each
-placement. It checks that each request of a connection runs on one worker, and that the acceptor
-gives 4 of 8 connections to each worker.
-
 ## Serve requests on the movable pool
 
 `movable::Server::serve(listener, connections_max, pools, make, handler)` serves the connections
@@ -135,9 +131,6 @@ task.
   there, and goes to a movable task of its own at its first wait.
 - `server.close(deadline)`, a drop of the server, and a drop of the close future have the rules of
   the local server.
-
-The tests of `rsnetwork-rsasync/tests/send.rs` and `mount.rs` serve requests on two movable
-workers in this way.
 
 ## Set the number of connections
 
@@ -229,9 +222,6 @@ the mode of its QUIC endpoint and of its TCP connections.
    `send(follow, &mut operation)`, as on Tokio.
 
 A local client and its connections stay on the worker of its task. A movable client is `Send`.
-The tests in `rsnetwork-rsasync/tests/auto.rs` run in each mode. They cover the reuse, HTTP/3 after
-`alt-svc`, a late QUIC connection, a QUIC trust failure, and the stream limit. They also cover an idle
-close, the close of the client, and a runtime with no memory for a connection.
 
 ## HTTP/2: streams in tasks of their own
 
@@ -306,10 +296,6 @@ handlers, because a stream keeps its place until its exchange drops. When the ru
 task, the handler runs in the task of its connection, and the connection takes its next request
 after it.
 
-The tests of `rsnetwork-rsasync/tests/http2.rs` run each of these rules in both modes. One case
-of `movable.rs` moves the task that drives a connection to another worker, and each stream
-completes.
-
 ### Size the server task table
 
 Connections and handlers use the same task slots. Each worker has 4,096 slots, or more when you
@@ -357,7 +343,6 @@ must be `Send`: the handler future, the response body and the future of its `nex
 - A reset of the peer ends the request body with `Outcome::Reset`, as on each binding.
 - The loop lets the other tasks of the worker run after each 32 regions of a response body.
 
-The cases in `rsnetwork-rsasync/tests/mount.rs` and `http3.rs` stream bodies and trailers through both mounts.
 A client that cancels an HTTP/3 upload gives the handler `Outcome::Reset(Some(0x10c))`. Other streams can finish.
 
 ## The calls
@@ -384,14 +369,10 @@ on in its next poll.
 On a movable stream, a call keeps its receive across the polls of its task. When the task moves
 while the receive runs, the receive ends at its home worker, and the call takes the result on the
 worker that polls it. A call that ends while its receive runs leaves the receive with the stream,
-and the next call takes its bytes, also on another worker. The tests of
-`rsnetwork-rsasync/tests/movable.rs` check both rules. One moves a client task to the other worker
-while its receive runs, and the request completes. One sends 1,000 pipelined requests on each of 4
-connections to a server on 4 workers, and each request gets its response. A completion does not
-wait for the whole long poll of its home worker: another movable worker of the pool harvests the
-driver of a worker that held it for a millisecond. The two tests that move a task keep its home
-blocked until the response arrives. On Linux, the harvest needs the `membarrier` call. With no such
-call, a completion waits while its home worker runs a long poll: keep each poll short.
+and the next call takes its bytes, also on another worker. A completion does not wait for the whole
+long poll of its home worker: another movable worker of the pool harvests the driver of a worker that
+held it for a millisecond. On Linux, the harvest needs the `membarrier` call. With no such call, a
+completion waits while its home worker runs a long poll: keep each poll short.
 
 ## Sends
 
@@ -447,8 +428,7 @@ threads and its jobs, and charges each job to the budget of the runtime:
   cannot stop a job, so a lookup that its caller abandoned stays occupied until the resolver
   answers. A lookup has no timeout of its own.
 
-The cases of `rsnetwork-rsasync/tests/blocking.rs` run these rules on the local workers and in the
-movable pool. [Resolve a name on the host](resolver.md)
+[Resolve a name on the host](resolver.md)
 
 ## Errors
 

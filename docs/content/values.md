@@ -9,8 +9,6 @@ The parsers of the core make their values with the same rules. Thus a value from
 no second check. Use the constructors for values that your own code makes, and for values from a
 source that the core did not parse.
 
-rsnetwork is in development.
-
 ## Example
 
 The code runs in a function that returns `Result<(), InvalidValue>`. The module documentation of

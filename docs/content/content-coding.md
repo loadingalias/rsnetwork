@@ -13,10 +13,9 @@ that allow zstd also allow gzip.
 A build without `brotli` decodes no Brotli body: `Decoder::new` refuses `Coding::Brotli` with
 `Error::Unsupported`, so keep such a body as it is.
 
-rsnetwork is in development. Both features are off by default: turn on
-`coding`, or `brotli`, which includes `coding`, in `rsnetwork` or in `rsnetwork-tokio`. A build
-without `coding` has no codec. A build without `brotli` has no Brotli code and no Brotli
-dictionary, which takes 122,784 bytes.
+Both features are off by default: turn on `coding`, or `brotli`, which includes `coding`, in
+`rsnetwork` or in `rsnetwork-tokio`. A build without `coding` has no codec. A build without `brotli`
+has no Brotli code and no Brotli dictionary, which takes 122,784 bytes.
 
 ## Read the coding of a response
 

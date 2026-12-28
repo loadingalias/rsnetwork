@@ -6,8 +6,6 @@ sends a request frame, and the server answers it with one reply frame, in a task
 connection. The example uses only the public API of `rsnetwork`, `rsnetwork-tokio`, and `tokio`.
 [Send a byte stream over TLS](tls-stream.md) gives the rules of the stream.
 
-rsnetwork is in development.
-
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).

@@ -7,8 +7,6 @@ failure, and the close of the client. It runs the same cases on the Tokio bindin
 workers of rsasync, and prints the same lines on each. It uses only the public API of
 `rsnetwork`, of the binding, and of its runtime.
 
-rsnetwork is in development.
-
 ## Prerequisites
 
 - The nightly toolchain that rsnetwork pins, as for [the Tokio binding](tokio.md#prerequisites).
