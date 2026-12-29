@@ -234,14 +234,13 @@ mod movable {
             quic_api::echo::<Movable>(&ends.at_client, &ends.at_server, b"ping", 3).await;
             // One worker is blocked in each exchange, so each driver task runs on one worker in
             // the first, and on the other worker in the second, where it ends the receives that
-            // it started on the first. A blocked worker fires no timer, so each message fits one
-            // datagram, and no exchange waits for a timer.
+            // it started on the first.
             let first = leave().await;
-            quic_api::echo::<Movable>(&ends.at_client, &ends.at_server, b"one", 3).await;
+            quic_api::echo::<Movable>(&ends.at_client, &ends.at_server, b"one", 64 * 1024).await;
             // The first worker runs again before the task leaves the second one.
             drop(first);
             let second = leave().await;
-            quic_api::echo::<Movable>(&ends.at_client, &ends.at_server, b"other", 3).await;
+            quic_api::echo::<Movable>(&ends.at_client, &ends.at_server, b"other", 64 * 1024).await;
             drop(second);
             ends.close().await;
         });

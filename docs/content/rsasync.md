@@ -365,11 +365,10 @@ while the receive runs, the receive ends at its home worker, and the call takes 
 worker that polls it. A call that ends while its receive runs leaves the receive with the stream,
 and the next call takes its bytes, also on another worker.
 
-A completion does not wait for the whole long poll of its home worker: another movable worker of the
-pool harvests the driver of a worker that held it for a millisecond. On Linux, the harvest needs the
-`membarrier` call. With no such call, a completion waits while its home worker runs a long poll. A
-worker fires its timers only between its polls, so a deadline can also be late by a long poll: keep
-each poll short.
+A completion or a due timer does not wait for the whole long poll of its home worker. When a worker
+does not turn its driver for a millisecond, another movable worker of the pool takes its completions
+and fires its due timers. On Linux, this needs the `membarrier` call. With no such call, both wait
+while the home worker runs a long poll: keep each poll short.
 
 ## Sends
 
