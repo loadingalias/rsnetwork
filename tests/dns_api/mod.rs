@@ -125,11 +125,11 @@ impl Server {
                     let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
                     stream.read_exact(&mut query).unwrap();
                     let answer = answer(&query, true).unwrap();
+                    lock(&seen).exchanges += 1;
                     stream
                         .write_all(&u16::try_from(answer.len()).unwrap().to_be_bytes())
                         .unwrap();
                     stream.write_all(&answer).unwrap();
-                    lock(&seen).exchanges += 1;
                 }
             })
         };

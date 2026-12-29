@@ -365,9 +365,9 @@ where
         let mut served = pin!(serve(connection, handler, &mut handlers));
         let mut waits = false;
         poll_fn(|cx| {
-            // The close goes first, so no handler gets a request after it. A task keeps its waker, so the
-            // wait for the close needs one poll before the close: each one takes a lock that all
-            // connections share.
+            // The close goes first, so no handler gets a request in a poll that starts after it. A task
+            // keeps its waker, so the wait for the close needs one poll before the close: each one takes a
+            // lock that all connections share.
             let expired = (!replace(&mut waits, true) || signal.has_changed().unwrap_or(true))
                 && expired.as_mut().poll(cx).is_ready();
             match served.as_mut().poll(cx) {

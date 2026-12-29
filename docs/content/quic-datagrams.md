@@ -134,7 +134,9 @@ receive show that the offload ran:
 | `truncated_receives` | Receives that did not fit |
 | `oversized_datagrams` | Datagrams that the host refused as too large |
 
-On macOS, each datagram goes alone and arrives alone: macOS has no segmentation offload.
+On macOS, each datagram goes alone and arrives alone: macOS has no segmentation offload. On Windows,
+a network filter can [turn URO off](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/udp-rsc-offload),
+and then each datagram arrives alone.
 
 ## Faulty network drivers
 

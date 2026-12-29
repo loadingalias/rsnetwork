@@ -170,7 +170,7 @@ pub(crate) fn segments<S: Socket>() {
         (offloaded, 16 - offloaded)
     );
     assert_eq!(received.coalesced_datagrams + received.plain_receives, 16);
-    // A host with Windows coalesces what it can, and rsasync asks it for nothing.
+    // Windows decides which datagrams it coalesces.
     if cfg!(not(windows)) {
         assert_eq!(received.coalesced_datagrams, offloaded);
     }
@@ -202,8 +202,8 @@ pub(crate) fn oversized<S: Socket>() {
 }
 
 /// A bulk upload of 1 MiB through the sockets of the binding: it goes in segmented sends on Linux
-/// and Windows (GSO and USO), and arrives in coalesced receives there (GRO and URO). macOS has no
-/// segmentation offload.
+/// and Windows (GSO and USO), and arrives in coalesced receives on Linux (GRO). macOS has no
+/// segmentation offload. On Windows, a network filter can turn the coalesced receives (URO) off.
 pub(crate) fn bulk() {
     use crate::quic_path::{Pair, feed, ms};
     use rsnetwork::quic::Limits;
@@ -221,7 +221,9 @@ pub(crate) fn bulk() {
     });
     let offloads = cfg!(not(target_os = "macos"));
     assert_eq!(total.offloaded_datagrams > 0, offloads, "{total:?}");
-    assert_eq!(total.coalesced_receives > 0, offloads, "{total:?}");
+    if cfg!(not(windows)) {
+        assert_eq!(total.coalesced_receives > 0, offloads, "{total:?}");
+    }
 }
 
 /// A datagram above a packet of 1,500 bytes looks like the merged datagrams of a faulty network driver.

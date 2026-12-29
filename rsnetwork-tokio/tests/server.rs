@@ -181,10 +181,18 @@ fn a_close_drains_the_request_in_flight_refuses_the_one_that_the_handler_did_not
                 async move {
                     let _alive = Held(alive);
                     exchange.respond_with(Status::OK, &[], &Lease::from(&b"ok"[..])).await?;
-                    // The close comes before the connection takes `/b`.
+                    // The close comes before the connection takes `/b`. The event goes out at the end of a poll, so
+                    // the handler returns in a poll that starts after the close.
                     if exchange.head().target().as_bytes() == b"/a" {
-                        events.send(Event::First).unwrap();
-                        proceed.notified().await;
+                        let mut wait = pin!(proceed.notified());
+                        poll_fn(|cx| {
+                            let waited = wait.as_mut().poll(cx);
+                            if waited.is_pending() {
+                                events.send(Event::First).unwrap();
+                            }
+                            waited
+                        })
+                        .await;
                     }
                     Ok(())
                 }

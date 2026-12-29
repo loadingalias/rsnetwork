@@ -641,7 +641,7 @@ where
         let mut served = pin!(serve::<S, _, _, _, _, _>(connection, (handler, spawn), &handlers));
         let (mut closing, mut expiry) = (false, None);
         poll_fn(|cx| {
-            // The close goes first, so no handler gets a request after it.
+            // The close goes first, so no handler gets a request in a poll that starts after it.
             let close = poll_close::<S>(&ending.close, cx);
             if let Some(deadline) = close
                 && !replace(&mut closing, true)
