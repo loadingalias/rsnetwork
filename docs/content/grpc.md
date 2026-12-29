@@ -18,7 +18,8 @@ The client runs on Tokio and on both modes of rsasync, on the [supported platfor
 - An HTTP/2 client of the binding: see [Tokio](tokio.md) or [rsasync](rsasync.md). Over TLS, the
   server must select ALPN `h2`. Over TCP, make the client of the core with `client::Http2::plain`.
 - A codec for the messages of the service. The example uses the `protobuf` feature of
-  [rscodec](https://docs.rs/rscodec), the codec library of the family, from release 0.3.0.
+  [rscodec](https://docs.rs/rscodec) 0.4, the codec library of the family. rsnetwork uses the same
+  release, so your build has one copy of it.
 
 ## Make a unary call, and read a blob in parts
 
