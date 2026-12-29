@@ -7,14 +7,12 @@ platforms, what each one gives, and the last runs.
 | --- | --- | --- | --- |
 | Linux on x86_64 and aarch64, with glibc or musl | Yes | Yes, on io_uring or epoll | Yes |
 | macOS on aarch64 | Yes | Yes, on kqueue | Yes |
-| Windows on x86_64 | Yes | Yes, on I/O completion ports | Yes |
+| Windows on x86_64 and aarch64 | Yes | Yes, on I/O completion ports | Yes |
 
 "Yes" means each protocol: HTTP/1.1, HTTP/2, HTTP/3, QUIC, and TLS streams.
 
 **Other targets:**
 
-- **Windows on aarch64.** Each package builds. Only [host trust](host-trust.md) and the
-  [anchors of the system](tls.md#trust-the-anchors-of-the-system) have run there.
 - **WebAssembly.** The protocol core builds, and
   [its QUIC tests run in Wasmtime](quic-conformance.md#run-the-quic-tests-on-webassembly).
 - **macOS on x86_64, iOS, Android, and the BSDs.** No test has run there.
@@ -62,9 +60,10 @@ fn print_backends(runtime: &Runtime) {
 
 ## The last runs
 
-These runs are of 2026-12-28, on the library code of commit `ee3e0d0`. Each one is
-`cargo xtask test`: the tests and the examples of the three packages, and the doctests except on
-musl. On epoll, only the tests of `rsnetwork-rsasync` ran, the package that runs on rsasync.
+These runs are of 2026-12-28. The run on Windows aarch64 is on commit `1ca3a2e`, and each other run
+is on the library code of commit `ee3e0d0`. Each one is `cargo xtask test`: the tests and the examples
+of the three packages, and the doctests except on musl. On epoll, only the tests of
+`rsnetwork-rsasync` ran, the package that runs on rsasync.
 
 | Host | Kernel | C library | Backend of rsasync | Passed |
 | --- | --- | --- | --- | --- |
@@ -78,10 +77,11 @@ musl. On epoll, only the tests of `rsnetwork-rsasync` ran, the package that runs
 | Linux aarch64, Debian 12 | `6.1.0-59-cloud-arm64` | glibc 2.36 | io_uring | 1,308 tests, 25 doctests |
 | macOS aarch64, 27.2.1 (`26B131`) | Darwin 27.2.0 | libSystem | kqueue | 1,322 tests, 25 doctests |
 | Windows x86_64, Server 2025 | `10.0.26100.34034` | UCRT | I/O completion ports | 1,304 tests, 25 doctests |
+| Windows aarch64, Windows 11 Enterprise | `10.0.26200.10251` | UCRT | I/O completion ports | 1,314 tests, 25 doctests |
 
-The Linux and Windows hosts were EC2 instances: c8i (Intel Xeon 6975P-C) and c8g (Neoverse V2). The
-Mac has an Apple M1 Pro. On each push to `main`, CI runs the suite on Linux x86_64 with glibc and with
-musl.
+The Linux hosts and the Windows x86_64 host were EC2 instances: c8i (Intel Xeon 6975P-C) and c8g
+(Neoverse V2). The Windows aarch64 host was a `windows-11-arm` runner of GitHub. The Mac has an Apple
+M1 Pro. On each push to `main`, CI runs the suite on Linux x86_64 with glibc and with musl.
 
 To check a host of your own, run `cargo xtask test` in a clone of the repository. The run includes the
 [HTTP/1.1](conformance.md) and [QUIC](quic-conformance.md) conformance suites. The
