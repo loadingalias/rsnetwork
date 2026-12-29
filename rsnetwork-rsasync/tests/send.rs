@@ -19,12 +19,12 @@
 mod support;
 
 use core::alloc::Layout;
-use core::future::pending;
+use core::future::{pending, poll_fn};
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::task::{Context, Waker};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
@@ -386,11 +386,20 @@ each_mode! {
     #[test]
     fn a_tls_close_with_ciphertext_that_waits_gives_the_error_of_a_reset_of_the_peer() {
         mode::run(|| async {
-            const RECORDS: usize = 8;
             const RECORD: usize = 16 * 1024;
             let (mut client, server) = tls_pair().await;
-            for index in 0..RECORDS {
-                client.write(&Lease::from(region(index, RECORD))).await.unwrap();
+            // The kernel takes no more when a write waits through the timer. macOS takes more than
+            // `KERNEL_BUFFER`, so no fixed number of records fills it.
+            let mut full = false;
+            while !full {
+                let data = Lease::from(region(0, RECORD));
+                let mut write = pin!(client.write(&data));
+                let mut timer = pin!(rsasync::task::timer(Clock.deadline(Duration::from_millis(50))).unwrap());
+                full = poll_fn(|cx| match write.as_mut().poll(cx) {
+                    Poll::Ready(written) => Poll::Ready(written.map(|()| false).unwrap()),
+                    Poll::Pending => timer.as_mut().poll(cx).map(|_| true),
+                })
+                .await;
             }
             // The server read nothing, and its drop resets the connection.
             drop(server);
