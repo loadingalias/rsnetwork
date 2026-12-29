@@ -437,7 +437,11 @@ impl Http1 {
         self.live(now)?;
         self.writable()?;
         self.expire(now)?;
-        let region = (self.link.engine().1.free() > 0)
+        let region = self
+            .link
+            .engine()
+            .1
+            .room(1)
             .then(|| self.heads.acquire().ok())
             .flatten();
         let Some(region) = region else {

@@ -66,7 +66,7 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
-use std::collections::VecDeque;
+use std::collections::{TryReserveError, VecDeque};
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolError, WriteLoan};
 use rstypes::capacity::{Acquirer, Budget, Permit};
@@ -133,8 +133,8 @@ impl fmt::Debug for Received {
 /// its region, until a later drive consumes it or [`take_front`](Self::take_front) gives it to a
 /// new owner.
 ///
-/// The queue holds at most the number of regions that [`new`](Self::new) sets, and it reserves
-/// their space there, charged to the caller's budget. Thus a push never allocates.
+/// The queue holds at most the number of regions that [`new`](Self::new) sets. The caller's budget
+/// pays there for the space of each of them, and the queue takes that space when regions come.
 pub struct Inbound {
     regions: VecDeque<Received>,
     limit: usize,
@@ -156,9 +156,8 @@ enum InputEnd {
 }
 
 impl Inbound {
-    /// Makes a queue for at most `limit` regions. It charges their memory to `budget` before it
-    /// allocates it, and refuses with [`Kind::Overload`], with no allocation, when the budget
-    /// cannot pay.
+    /// Makes a queue for at most `limit` regions. It charges their memory to `budget`, and refuses
+    /// with [`Kind::Overload`], with no allocation, when the budget cannot pay.
     pub fn new(limit: NonZeroUsize, budget: &Budget) -> Result<Self, Error> {
         let (regions, charge) = reserve(limit, budget)?;
         Ok(Self {
@@ -211,8 +210,14 @@ impl Inbound {
         self.limit - self.regions.len()
     }
 
-    /// Adds a region after the others. Gives it back if the queue is full. An empty region has
-    /// no byte to consume, so the queue drops it.
+    /// Whether the queue can take a region now. It has the space for it then, so the push goes.
+    pub(crate) fn room(&mut self) -> bool {
+        let count = self.regions.len() + 1;
+        grow(&mut self.regions, count, self.limit)
+    }
+
+    /// Adds a region after the others. Gives it back if the queue is full, or if the allocator
+    /// refuses its space. An empty region has no byte to consume, so the queue drops it.
     // `Received` holds pointers, so it is above the threshold of the lint only on 64-bit targets.
     #[cfg_attr(
         target_pointer_width = "64",
@@ -225,7 +230,7 @@ impl Inbound {
         if received.region.initialized() == 0 {
             return Ok(());
         }
-        if self.regions.len() >= self.limit {
+        if !self.room() {
             return Err(received);
         }
         self.regions.push_back(received);
@@ -318,8 +323,8 @@ impl fmt::Debug for Output {
 /// responsibility for the regions with [`admit`](Self::admit) and report kernel progress with
 /// [`accept_through`](Self::accept_through).
 ///
-/// The queue holds at most the number of regions that [`new`](Self::new) sets, and it reserves
-/// their space there, charged to the caller's budget. Thus a push never allocates.
+/// The queue holds at most the number of regions that [`new`](Self::new) sets. The caller's budget
+/// pays there for the space of each of them, and the queue takes that space when regions come.
 pub struct Outbound {
     regions: VecDeque<Queued>,
     /// The slot that the small frames of an engine fill, one after the other. Its bytes go after
@@ -368,9 +373,8 @@ pub struct Accepted {
 }
 
 impl Outbound {
-    /// Makes a queue for at most `limit` regions. It charges their memory to `budget` before it
-    /// allocates it, and refuses with [`Kind::Overload`], with no allocation, when the budget
-    /// cannot pay.
+    /// Makes a queue for at most `limit` regions. It charges their memory to `budget`, and refuses
+    /// with [`Kind::Overload`], with no allocation, when the budget cannot pay.
     pub fn new(limit: NonZeroUsize, budget: &Budget) -> Result<Self, Error> {
         let (regions, charge) = reserve(limit, budget)?;
         Ok(Self {
@@ -410,8 +414,15 @@ impl Outbound {
         }
     }
 
-    /// Adds a region after the others. Gives it back if the queue is full or the ending byte offset exceeds `u64`.
-    /// The queue drops empty regions.
+    /// Whether the queue can take `n` regions now. It has the space for them then, so each push goes.
+    pub(crate) fn room(&mut self, n: usize) -> bool {
+        // The open slot becomes a region before the next one.
+        let count = self.regions.len() + usize::from(self.open.is_some()) + n;
+        n <= self.free() && grow(&mut self.regions, count.min(self.limit), self.limit)
+    }
+
+    /// Adds a region after the others. Gives it back if the queue is full, if the allocator refuses
+    /// its space, or if the ending byte offset exceeds `u64`. The queue drops empty regions.
     pub fn push(&mut self, region: Lease) -> Result<(), Lease> {
         self.queue(region, 0)
     }
@@ -428,7 +439,7 @@ impl Outbound {
         if len == 0 {
             return Ok(());
         }
-        if self.free() == 0 {
+        if !self.room(1) {
             return Err(region);
         }
         let Some(end) = self.pushed.checked_add(len as u64) else {
@@ -453,9 +464,9 @@ impl Outbound {
     pub(crate) fn fits(&mut self, pool: &mut Pool, room: usize) -> bool {
         let fits = |slot: &Backing| slot.capacity() - slot.initialized() >= room;
         if self.open.as_ref().is_some_and(fits) {
-            return self.open_len() > 0 || self.free() > 0;
+            return self.open_len() > 0 || self.room(1);
         }
-        if self.free() == 0 {
+        if !self.room(1) {
             return false;
         }
         let Some(slot) = pool.acquire().ok().filter(fits) else {
@@ -490,6 +501,11 @@ impl Outbound {
             });
             self.open = Some(rest);
         }
+    }
+
+    /// Gives the open slot back when it has no bytes.
+    pub(crate) fn rest(&mut self) {
+        self.open.take_if(|slot| slot.initialized() == 0);
     }
 
     /// The bytes that the queue took, since it was made.
@@ -674,21 +690,94 @@ impl Outstanding {
     }
 }
 
-/// Makes an empty queue with space for `limit` items. It charges that memory to `budget` before
-/// it allocates, and the permit pays for the queue until it drops.
+/// Makes an empty queue of at most `limit` items, whose space `budget` pays for until the permit
+/// drops. It has space for the first items, so an allocator that refuses more makes the queue
+/// shorter, and stops no connection.
 pub(crate) fn reserve<T>(limit: NonZeroUsize, budget: &Budget) -> Result<(VecDeque<T>, Permit), Error> {
-    // The conversion keeps the buffer of the `Vec`, with no new allocation.
-    storage(limit.get(), budget)
-        .map(|(items, charge)| (VecDeque::from(items), charge))
+    let mut items = VecDeque::new();
+    places::<T>(limit.get(), budget)
+        .filter(|_| grow(&mut items, 1, limit.get()))
+        .map(|charge| (items, charge))
         .ok_or(Error::new(Kind::Overload, "the budget or the memory refused the queue"))
+}
+
+/// Charges `budget` for the space of `n` items, and allocates nothing: [`grow`] takes the space as
+/// the items come. A tuple pays for one list of each of its types. Gives `None` when the budget
+/// refuses.
+pub(crate) fn places<T>(n: usize, budget: &Budget) -> Option<Permit> {
+    budget.reserve(Layout::array::<T>(n).ok()?.size() as u64).ok()
+}
+
+/// A list whose space [`grow`] takes.
+pub(crate) trait List: Default {
+    /// The count of its items, and of the items that it has space for.
+    fn size(&self) -> (usize, usize);
+    /// Takes the space for `more` items after its items.
+    fn take(&mut self, more: usize) -> Result<(), TryReserveError>;
+}
+
+impl<T> List for Vec<T> {
+    fn size(&self) -> (usize, usize) {
+        (self.len(), self.capacity())
+    }
+
+    #[cold]
+    fn take(&mut self, more: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_exact(more)
+    }
+}
+
+impl<T> List for VecDeque<T> {
+    fn size(&self) -> (usize, usize) {
+        (self.len(), self.capacity())
+    }
+
+    #[cold]
+    fn take(&mut self, more: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_exact(more)
+    }
+}
+
+/// Whether `list` has the space for `count` items. When it has less, it takes two times the space, at
+/// least for 2 items and at most for the `limit` items that its [`places`] paid for. Gives `false`,
+/// and changes nothing, when `count` passes `limit` or the allocator refuses.
+pub(crate) fn grow(list: &mut impl List, count: usize, limit: usize) -> bool {
+    let (len, space) = list.size();
+    count <= space
+        || count <= limit && {
+            let space = space.saturating_mul(2).max(count).max(2).min(limit);
+            list.take(space - len).is_ok()
+        }
+}
+
+/// The place of stream `id` in `list`, which is in the order of the identifiers, or the place where it
+/// goes. Two identifiers differ by at least `step`, so the distance to the first one gives the place
+/// of a stream with no gap before it. A new stream goes to the end. Only the others need the search.
+#[inline]
+pub(crate) fn place<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) -> u64) -> Result<usize, usize> {
+    let Some(ahead) = id.checked_sub(list.front().map_or(id, &key)) else {
+        return Err(0);
+    };
+    let at = usize::try_from(ahead / step).unwrap_or(usize::MAX);
+    match list.get(at) {
+        Some(item) if key(item) == id => Ok(at),
+        None if list.back().is_none_or(|last| key(last) < id) => Err(list.len()),
+        _ => list.binary_search_by_key(&id, key),
+    }
+}
+
+/// Gives the space of `list` back when it is empty: the next [`grow`] takes it again.
+pub(crate) fn rest<L: List>(list: &mut L) {
+    if list.size().0 == 0 {
+        *list = L::default();
+    }
 }
 
 /// Makes an empty `Vec` with space for `n` items. It charges that memory to `budget` before it
 /// allocates, and the permit pays for the memory until it drops. Gives `None` when the budget or
 /// the allocator refuses.
 pub(crate) fn storage<T>(n: usize, budget: &Budget) -> Option<(Vec<T>, Permit)> {
-    let size = Layout::array::<T>(n).ok()?.size();
-    let charge = budget.reserve(size as u64).ok()?;
+    let charge = places::<T>(n, budget)?;
     let mut items = Vec::new();
     items.try_reserve_exact(n).ok()?;
     Some((items, charge))
@@ -702,6 +791,12 @@ pub fn queued<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
         result => result.map(Some),
     }
 }
+
+/// The refusal of the table of the streams of a connection.
+pub(crate) const NO_PLACE: Error = Error::new(
+    Kind::Overload,
+    "the budget or the memory refused the table of the streams",
+);
 
 /// The refusal of a call for a stream that is not open.
 pub(crate) const NOT_OPEN: Error = misuse("the stream is not open");

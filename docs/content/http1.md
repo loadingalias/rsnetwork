@@ -19,10 +19,10 @@ values](values.md).
 5. When the drive gives a terminal turn, the host sends the rest of the `Outbound` queue and
    closes the connection.
 
-Body bytes are views of the received regions, with no copy. The engines allocate nothing after
-construction, except for a head or a trailer section that continues in the next received region.
-You give the region of each head that you send. The size line of each chunk comes from a pool of the
-engine. When the transport reports that the peer closed its side, call `Inbound::end`.
+Body bytes are views of the received regions, with no copy. After construction, the engines allocate
+only for the size lines of chunks, and for a head or a trailer section that continues in the next
+received region. You give the region of each head that you send. When the transport reports that the
+peer closed its side, call `Inbound::end`.
 When the transport fails, for example with a reset, call `Inbound::reset`: a body that did not end
 then ends `Outcome::Reset(None)`, never complete.
 
@@ -100,8 +100,8 @@ one, use the [server](server.md). It runs this engine. Use the engine directly w
 queues yourself:
 
 1. Make one `Server` for each connection with `Server::new(limits, body, turn, &outbound, &budget)`.
-   It makes its pool of chunk-size lines there, with one 16-byte slot for each `Outbound` entry.
-   The budget pays for the pool: see [admission](limits.md#admission).
+   It charges its chunk-size lines there: one 16-byte slot for each `Outbound` entry. See
+   [admission](limits.md#admission).
 2. Call `server.drive(&mut inbound, &mut outbound, now)` until it gives no event. Drive again when more
    bytes arrive or after the application answers.
 3. For `ServerEvent::Request(head)`, answer with `respond(outbound, status, fields, framing,
@@ -122,8 +122,8 @@ queues yourself:
 | `shutdown` | Takes no new request, and the application sees none after it. The response in flight gets `connection: close` when its head is not out yet. Else, after the exchange in flight or at once, the next request head that arrived whole gets `503` with `connection: close`, and then the connection ends. A part of a head stays unread. The next drive takes the step |
 | `hold_body(hold)` | While `hold` is true, a drive gives no event of the request body, and its bytes wait in the queue. Hold the body while your code cannot take a part of it. A drain goes on |
 
-`send` and `finish` refuse with `Kind::Overload` when the `Outbound` queue or the pool is full,
-and change nothing. Acknowledge output, then call again. A call in the wrong state, for example
+`send` and `finish` refuse with `Kind::Overload` when the `Outbound` queue is full, and change
+nothing. Acknowledge output, then call again. A call in the wrong state, for example
 `send` before `respond`, refuses with `Kind::Misuse`.
 
 ## Send requests

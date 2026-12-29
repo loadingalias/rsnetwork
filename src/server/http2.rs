@@ -15,7 +15,7 @@ use rstypes::time::{Deadline, Instant};
 
 use super::{BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{Error, Kind, NOT_OPEN, Outbound, misuse, queued, storage};
+use crate::drive::{Error, Kind, NO_PLACE, NOT_OPEN, Outbound, grow, misuse, place, places, queued, rest};
 use crate::h1;
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
@@ -70,10 +70,14 @@ fn h2_of(link: &mut Link<Protocol>) -> (&mut Session, &mut H2, &mut Outbound) {
     }
 }
 
+/// The place of stream `id` in `order`.
+fn at(order: &VecDeque<(u32, usize)>, id: u32) -> Option<usize> {
+    place(order, id.into(), 2, |&(id, _)| id.into()).ok()
+}
+
 /// The index of the exchange of stream `id`, from `order`.
-fn find(order: &[(u32, usize)], id: u32) -> Option<usize> {
-    let at = order.binary_search_by_key(&id, |&(id, _)| id).ok()?;
-    Some(order[at].1)
+fn find(order: &VecDeque<(u32, usize)>, id: u32) -> Option<usize> {
+    Some(order[at(order, id)?].1)
 }
 
 /// A finish of a body that its length does not allow.
@@ -165,7 +169,7 @@ pub(crate) struct H2 {
     exchanges: Vec<Exchange>,
     /// The identifier and the index of each exchange, in the order of their requests, which is
     /// the order of their identifiers.
-    order: Vec<(u32, usize)>,
+    order: VecDeque<(u32, usize)>,
     /// The streams whose work before the next drive [`Http::h2_before_drive`] does, oldest first.
     /// Each engine close of a stream comes in a call or an event of that stream, so a stream that
     /// is not in it has no such work.
@@ -176,7 +180,9 @@ pub(crate) struct H2 {
     next: usize,
     /// The record of a shared connection woke the call that takes the requests that wait.
     pub(super) woke: bool,
-    _charges: [Permit; 4],
+    /// The most exchanges. The charge pays for a place of each one in each list.
+    limit: usize,
+    _charge: Permit,
     /// The deadline of the connection while it has no stream.
     pub(super) idle: Option<Deadline>,
     /// The time of the drive that gave the requests and their body parts.
@@ -195,24 +201,17 @@ impl H2 {
     /// Makes the table of the streams: one entry for each of `max_concurrent_streams`, charged to
     /// `budget`.
     pub(super) fn new(limits: &Limits, budget: &Budget) -> Result<Self, Error> {
-        let count = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
-        let refused = Error::new(
-            Kind::Overload,
-            "the budget or the memory refused the table of the streams",
-        );
-        let (exchanges, table) = storage(count, budget).ok_or(refused)?;
-        let (order, ordered) = storage(count, budget).ok_or(refused)?;
-        let (settle, settled) = storage(count, budget).ok_or(refused)?;
-        let (changes, changed) = storage(count, budget).ok_or(refused)?;
+        let limit = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
+        let charge = places::<(Exchange, (u32, usize), [u32; 2])>(limit, budget).ok_or(NO_PLACE)?;
         Ok(Self {
-            exchanges,
-            order,
-            // The conversion keeps the buffer of the `Vec`, with no new allocation.
-            settle: VecDeque::from(settle),
-            changes,
+            exchanges: Vec::new(),
+            order: VecDeque::new(),
+            settle: VecDeque::new(),
+            changes: Vec::new(),
             next: 0,
             woke: false,
-            _charges: [table, ordered, settled, changed],
+            limit,
+            _charge: charge,
             idle: None,
             now: None,
             timeout: limits.head_timeout,
@@ -221,6 +220,17 @@ impl H2 {
             shutdown: false,
             body_bytes: limits.body.body_bytes,
         })
+    }
+
+    /// Gives the space of the lists back when no exchange is left: each exchange has its place in each
+    /// list.
+    pub(super) fn rest(&mut self) {
+        if self.exchanges.is_empty() {
+            rest(&mut self.exchanges);
+            rest(&mut self.order);
+            rest(&mut self.settle);
+            rest(&mut self.changes);
+        }
     }
 
     /// Gives each stream that changed since the last call, as [`Http::changed`] says.
@@ -264,11 +274,7 @@ impl H2 {
     fn remove(&mut self, index: usize) {
         let exchange = &self.exchanges[index];
         let (id, changed, settle) = (exchange.id, exchange.changed, exchange.settle);
-        let at = |order: &[(u32, usize)], id| {
-            order
-                .binary_search_by_key(&id, |&(id, _)| id)
-                .expect("each exchange is in the order")
-        };
+        let at = |order: &VecDeque<_>, id| at(order, id).expect("each exchange is in the order");
         let position = at(&self.order, id);
         self.order.remove(position);
         if position < self.next {
@@ -384,8 +390,8 @@ impl H2 {
     }
 
     /// Queue each request and body part directly in its exchange. A later reset keeps the
-    /// parts that arrived before it.
-    pub(super) fn event(&mut self, step: Step, budget: &Budget) {
+    /// parts that arrived before it. Refuses a request when the allocator has no space for its exchange.
+    pub(super) fn event(&mut self, step: Step, budget: &Budget) -> Result<(), Error> {
         let body_bytes = self.body_bytes;
         match step {
             Step::Request {
@@ -393,18 +399,27 @@ impl H2 {
                 end_stream,
                 head,
             } => {
+                let (index, limit) = (self.exchanges.len(), self.limit);
                 assert!(
-                    self.exchanges.len() < self.exchanges.capacity(),
+                    index < limit,
                     "the engine carries at most as many streams as the table holds"
                 );
                 assert!(
-                    self.order.last().is_none_or(|&(last, _)| last < stream),
+                    self.order.back().is_none_or(|&(last, _)| last < stream),
                     "the identifier of each new stream is larger than each before"
                 );
+                // The lists grow together, and `changes` is the last one.
+                if index >= self.changes.capacity()
+                    && !(grow(&mut self.exchanges, index + 1, limit)
+                        && grow(&mut self.order, index + 1, limit)
+                        && grow(&mut self.settle, index + 1, limit)
+                        && grow(&mut self.changes, index + 1, limit))
+                {
+                    return Err(NO_PLACE);
+                }
                 self.idle = None;
                 self.woke = false;
-                let index = self.exchanges.len();
-                self.order.push((stream, index));
+                self.order.push_back((stream, index));
                 // It is made in its place: a push copies its whole size.
                 self.exchanges
                     .resize_with(index + 1, || Exchange::new(stream, body_bytes));
@@ -460,7 +475,7 @@ impl H2 {
                 end_stream,
             } => {
                 let Some(exchange) = self.changed_exchange(stream) else {
-                    return;
+                    return Ok(());
                 };
                 if exchange.reset.is_some()
                     || exchange.inflow.ended()
@@ -468,7 +483,7 @@ impl H2 {
                 {
                     // The stream ends: its bytes only count for the credit of the peer.
                     exchange.inflow.discard(data);
-                    return;
+                    return Ok(());
                 }
                 match exchange
                     .inflow
@@ -501,6 +516,7 @@ impl H2 {
             // The engine drains the streams up to the last one, and then ends.
             Step::GoAway { .. } | Step::Response { .. } => {}
         }
+        Ok(())
     }
 
     /// Closes a connection that had no stream for the head timeout, with GOAWAY.

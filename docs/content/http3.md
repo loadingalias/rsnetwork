@@ -307,7 +307,7 @@ message order, the control streams, and both QPACK tables.
 4. Call `drive(&mut quic, &mut input, now)` with each event from QUIC, in the order of QUIC. Drive with `None` after transport progress or an application write. A credit grant can arrive without a QUIC event.
 5. On `Step::Again`, drive again. On `Step::Event`, handle the event and resume. On `Step::Wait`, resume at the next transport or application event.
 6. Continue to service QUIC transmission and its deadlines. On `Event::Closed`, finish pending exchanges with the transport outcome.
-7. When `deadline()` gives a time, drive with `None` at that time, also if nothing arrives. It is the rest of the QPACK encoder: while the peer gives no table capacity, the encoder keeps the bytes of its literal lines, and the engine frees them when no request was open for `hpack::REST_DELAY`, 1 second. A request that opens ends the delay. The next request keeps lines again, and its bytes are the same. See [QPACK](qpack.md#limits).
+7. When `deadline()` gives a time, drive with `None` at that time, also if nothing arrives. It is the rest of the connection: when no request was open for `hpack::REST_DELAY`, 1 second, the engine frees its request table, its output, and the literal lines that the QPACK encoder keeps while the peer gives no table capacity. The charge stays. A request that opens ends the delay, and takes the memory again. See [QPACK](qpack.md#limits).
 
 After negotiation, or with its early data, each endpoint opens a control stream and two QPACK streams. SETTINGS is the first control frame.
 Reserve these streams for the engine. It can receive a request before the peer’s SETTINGS arrives. [RFC 9114, section 6](https://www.rfc-editor.org/rfc/rfc9114.html#section-6)

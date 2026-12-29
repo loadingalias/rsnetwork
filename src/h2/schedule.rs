@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 
-use crate::drive::{Error, Kind};
+use crate::drive::{grow, rest};
 use crate::priority::Priority;
 
 /// The turn of the group of an urgency. No stream has the identifier 0.
@@ -24,7 +24,7 @@ const GROUP: u32 = 0;
 const URGENCIES: usize = 8;
 
 /// The streams whose chunk can go out, in the order of their next visit.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Schedule {
     /// The turns, in runs from urgency 0 to 7: an incremental stream, or [`GROUP`].
     turns: VecDeque<u32>,
@@ -36,19 +36,16 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
-    /// A schedule for at most `limit` streams. The caller charged two buffers of `limit`
-    /// identifiers.
-    pub(super) fn new(limit: usize) -> Result<Self, Error> {
-        let (mut turns, mut groups) = (VecDeque::new(), VecDeque::new());
-        turns
-            .try_reserve_exact(limit)
-            .and_then(|()| groups.try_reserve_exact(limit))
-            .map_err(|_| Error::new(Kind::Overload, "the memory for the stream table is not available"))?;
-        Ok(Self {
-            turns,
-            groups,
-            runs: [(0, 0); URGENCIES],
-        })
+    /// Whether the schedule has the space for `count` streams, of the `limit` streams that the caller
+    /// charged two buffers of identifiers for.
+    pub(super) fn grow(&mut self, count: usize, limit: usize) -> bool {
+        grow(&mut self.turns, count, limit) && grow(&mut self.groups, count, limit)
+    }
+
+    /// Gives the space of an empty schedule back.
+    pub(super) fn rest(&mut self) {
+        rest(&mut self.turns);
+        rest(&mut self.groups);
     }
 
     /// Whether no stream waits.

@@ -141,7 +141,7 @@ enum Key {
 }
 
 struct Registered {
-    connection: Box<Connection>,
+    connection: Connection,
     /// The route of the first Initial and 0-RTT packets, until the handshake is confirmed.
     initial: Option<Key>,
     ids: [Option<ConnectionId>; super::CONNECTION_IDS_MAX as usize],
@@ -155,7 +155,7 @@ struct Registered {
 struct Slot {
     generation: u64,
     free: Option<u16>,
-    entry: Option<Registered>,
+    entry: Option<Box<Registered>>,
 }
 
 /// A sans-I/O QUIC server listener for one worker.
@@ -173,7 +173,7 @@ pub struct Endpoint {
     connection_limits: Limits,
     stream: Option<rscrypto_rustls::replay::Stream>,
     budget: Budget,
-    routes: Table<Key, Handle>,
+    routes: Table,
     slots: Vec<Slot>,
     free: Option<u16>,
     handshakes: u16,
@@ -281,7 +281,28 @@ impl Endpoint {
     /// The connection that has the connection ID `cid` of this end, for example the parent that the
     /// attachment of a TCP stream names ([`attached`](super::attached)).
     pub fn holder(&self, cid: ConnectionId) -> Option<Handle> {
-        self.routes.get(&Key::Local(cid))
+        self.find(&Key::Local(cid))
+    }
+
+    /// The connection that has `route`.
+    fn find(&self, route: &Key) -> Option<Handle> {
+        let slot = self.routes.find(route, |slot| {
+            let entry = self.slots[usize::from(slot)].entry.as_ref();
+            entry.is_some_and(|entry| match route {
+                Key::Local(id) => entry.ids.contains(&Some(*id)),
+                Key::Initial(..) => entry.initial.as_ref() == Some(route),
+                // Only a match of the secret hash of the table pays for a check of the token.
+                Key::Reset(peer, token) => entry
+                    .resets
+                    .iter()
+                    .flatten()
+                    .any(|(at, expected)| at == peer && self.keys.matches_reset(expected, token)),
+            })
+        })?;
+        Some(Handle {
+            slot,
+            generation: self.slots[usize::from(slot)].generation,
+        })
     }
 
     /// The worker number of another endpoint of these keys whose connection `datagram` is of, as
@@ -293,7 +314,7 @@ impl Endpoint {
         let Ok(Header::Protected { kind, dcid, .. }) = Header::parse(V1, datagram, keys::CID_BYTES) else {
             return None;
         };
-        if self.routes.get(&Key::Local(dcid)).is_some() {
+        if self.holder(dcid).is_some() {
             return None;
         }
         self.elsewhere(kind, &dcid)
@@ -343,14 +364,11 @@ impl Endpoint {
         let peer = path.peer;
         if self.resets != 0
             && let Some(tail) = reset_suffix(bytes)
+            && let Some(h) = self.find(&Key::Reset(peer, *tail))
+            && let Some(entry) = &mut self.slots[usize::from(h.slot)].entry
         {
-            let key = Key::Reset(peer, *tail);
-            // Only a match of the secret table hash pays for a full token check.
-            if let Some(h) = self.routes.checked(&key, |found| matches!(found, Key::Reset(addr, expected) if *addr == peer && self.keys.matches_reset(expected, tail))) {
-                let entry = self.slots[usize::from(h.slot)].entry.as_mut().expect("a live reset token has an owner");
-                entry.connection.stateless_reset(now)?;
-                return Ok(Route::Reset(h))
-            }
+            entry.connection.stateless_reset(now)?;
+            return Ok(Route::Reset(h));
         }
         let Ok(header) = Header::parse(V1, bytes, keys::CID_BYTES) else {
             return Ok(Route::Dropped);
@@ -377,11 +395,11 @@ impl Endpoint {
             return Ok(Route::Dropped);
         }
         // The connection decides what a datagram from a new address means (RFC 9000, section 9).
-        if let Some(handle) = self.routes.get(&Key::Local(dcid)) {
+        if let Some(handle) = self.holder(dcid) {
             return Ok(Route::Existing(handle));
         }
         if matches!(kind, PacketKind::Initial | PacketKind::ZeroRtt)
-            && let Some(handle) = self.routes.get(&Key::Initial(path, dcid))
+            && let Some(handle) = self.find(&Key::Initial(path, dcid))
         {
             return Ok(Route::Existing(handle));
         }
@@ -427,7 +445,7 @@ impl Endpoint {
         }
         let storage = self
             .budget
-            .reserve(Layout::new::<Connection>().size() as u64 + Budget::ALLOCATION_BYTES)
+            .reserve(Layout::new::<Registered>().size() as u64 + Budget::ALLOCATION_BYTES)
             .map_err(|_| NO_ROOM)?;
         let budget = Budget::try_new(self.limits.connection_bytes_max).map_err(|_| NO_ROOM)?;
         let admission = Admission {
@@ -440,7 +458,7 @@ impl Endpoint {
             preferred: self.preferred,
             early_bytes_max: self.limits.early_bytes_max,
         };
-        let conn = Connection::server_admitted(
+        let connection = Connection::server_admitted(
             &self.config,
             &header,
             Some(admission),
@@ -449,33 +467,28 @@ impl Endpoint {
             &budget,
             now,
         )?;
-        let ids = conn.local_ids();
-        let connection = Box::try_new(conn).map_err(|_| NO_ROOM)?;
-        let slot = &mut self.slots[usize::from(index)];
-        let handle = Handle {
-            slot: index,
-            generation: slot.generation,
-        };
-        for cid in ids.into_iter().flatten() {
-            assert!(
-                self.routes.insert(Key::Local(cid), handle),
-                "the issuer never repeats a nonce"
-            );
-        }
-        assert!(
-            self.routes.insert(Key::Initial(path, dcid), handle),
-            "an existing Initial alias routes before admission"
-        );
-        self.free = slot.free;
-        self.handshakes += 1;
-        slot.entry = Some(Registered {
+        let initial = Key::Initial(path, dcid);
+        let entry = Box::try_new(Registered {
+            ids: connection.local_ids(),
             connection,
-            initial: Some(Key::Initial(path, dcid)),
-            ids,
+            initial: Some(initial),
             resets: [None; RESET_ROUTES],
             _storage: storage,
-        });
-        Ok(Route::Accepted(handle))
+        })
+        .map_err(|_| NO_ROOM)?;
+        // The issuer repeats no ID, and a datagram of a known Initial route does not come here.
+        for cid in entry.ids.into_iter().flatten() {
+            self.routes.insert(&Key::Local(cid), index);
+        }
+        self.routes.insert(&initial, index);
+        self.handshakes += 1;
+        let slot = &mut self.slots[usize::from(index)];
+        self.free = slot.free;
+        slot.entry = Some(entry);
+        Ok(Route::Accepted(Handle {
+            slot: index,
+            generation: slot.generation,
+        }))
     }
 
     /// Operates on the connection, then updates its routes and admission slot before the next datagram.
@@ -489,40 +502,41 @@ impl Endpoint {
         let result = work(&mut entry.connection);
         if let Some(ids) = entry.connection.changed_ids() {
             for old in entry.ids.into_iter().flatten().filter(|old| !ids.contains(&Some(*old))) {
-                self.routes.remove(&Key::Local(old));
+                self.routes.remove(&Key::Local(old), h.slot);
             }
             for new in ids.into_iter().flatten().filter(|new| !entry.ids.contains(&Some(*new))) {
-                assert!(
-                    self.routes.insert(Key::Local(new), h),
-                    "the issuer never repeats a nonce"
-                );
+                self.routes.insert(&Key::Local(new), h.slot);
             }
             entry.ids = ids;
-        }
-        let resets = entry.connection.resets();
-        if resets != entry.resets {
-            let held = entry.resets;
-            for (peer, token) in held.into_iter().flatten().filter(|old| !resets.contains(&Some(*old))) {
-                self.routes.remove(&Key::Reset(peer, token));
-                self.resets -= 1;
-            }
-            // The peer chose its tokens: when another connection has the same route, this one has none.
-            entry.resets = resets.map(|route| {
-                let (peer, token) = route?;
-                if !held.contains(&route) {
-                    if !self.routes.insert(Key::Reset(peer, token), h) {
-                        return None;
-                    }
-                    self.resets += 1;
-                }
-                route
-            });
         }
         if (entry.connection.is_confirmed() || entry.connection.ended())
             && let Some(initial) = entry.initial.take()
         {
-            self.routes.remove(&initial);
+            self.routes.remove(&initial, h.slot);
             self.handshakes -= 1;
+        }
+        let (resets, held) = (entry.connection.resets(), entry.resets);
+        if resets != held {
+            for (peer, token) in held.into_iter().flatten().filter(|old| !resets.contains(&Some(*old))) {
+                self.routes.remove(&Key::Reset(peer, token), h.slot);
+                self.resets -= 1;
+            }
+            // The peer chose its tokens: when another connection has the same route, this one has none.
+            let resets = resets.map(|route| {
+                let (peer, token) = route?;
+                if !held.contains(&route) {
+                    let key = Key::Reset(peer, token);
+                    if self.find(&key).is_some() {
+                        return None;
+                    }
+                    self.routes.insert(&key, h.slot);
+                    self.resets += 1;
+                }
+                route
+            });
+            if let Some(entry) = &mut self.slots[usize::from(h.slot)].entry {
+                entry.resets = resets;
+            }
         }
         Some(result)
     }
@@ -544,14 +558,14 @@ impl Endpoint {
         };
         let Some(entry) = slot.entry.take() else { return false };
         for cid in entry.ids.into_iter().flatten() {
-            self.routes.remove(&Key::Local(cid));
+            self.routes.remove(&Key::Local(cid), h.slot);
         }
         if let Some(initial) = entry.initial {
-            self.routes.remove(&initial);
+            self.routes.remove(&initial, h.slot);
             self.handshakes -= 1;
         }
         for (peer, token) in entry.resets.into_iter().flatten() {
-            self.routes.remove(&Key::Reset(peer, token));
+            self.routes.remove(&Key::Reset(peer, token), h.slot);
             self.resets -= 1;
         }
         if let Some(next) = slot.generation.checked_add(1) {

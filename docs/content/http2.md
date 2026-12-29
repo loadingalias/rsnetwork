@@ -170,14 +170,17 @@ connection with `Kind::Unsupported`.
 
 ### Rest
 
-While the limit of the peer gives the HPACK encoder no room, the encoder keeps the bytes of its
-literal lines: see [HPACK](hpack.md#limits). Its table also grows in quarter steps, so it can hold
-room that its entries do not use. The connection frees both when no stream was open for
-`hpack::REST_DELAY`, 1 second. The delay starts at the first drive that finds no open stream, and
-a stream that opens ends it. The turn gives the time of the rest as its deadline: drive the
-connection then, also with no input. The next request keeps lines again, and its bytes are the
-same. A drive with `now: None` rests nothing. A connection whose encoder holds nothing that a rest
-frees gives no such deadline.
+When no stream was open for `hpack::REST_DELAY`, 1 second, the connection frees the memory that only
+an open stream needs:
+
+- The stream table, the lists of the send scheduler, and the frame pool.
+- The bytes of the literal lines that the HPACK encoder keeps while the limit of the peer gives it no
+  room, and the room of its table that no entry uses: see [HPACK](hpack.md#limits).
+
+The charge stays, so the next stream takes the memory again with no need for the budget. The delay
+starts at the first drive that finds no open stream, and a stream that opens ends it. The turn gives
+the time of the rest as its deadline: drive the connection then, also with no input. A drive with
+`now: None` rests nothing. A connection that holds nothing that a rest frees gives no such deadline.
 
 ## Read frames
 
@@ -460,7 +463,8 @@ no event: see [streams](#streams).
 | `encoder_table_bytes` | The dynamic table of the HPACK encoder. The encoder uses at most the smaller of it and the peer's `SETTINGS_HEADER_TABLE_SIZE` |
 | `connection_window` | The DATA bytes of all streams that your consumers admit: the connection receive window, from 65,535 to 2^31 - 1 |
 
-`Connection::new` charges these parts to your budget:
+`Connection::new` charges these parts to your budget. The tables, the lists, and the frame pool take
+their memory when streams need it, and a [rest](#rest) frees it:
 
 - The HPACK decoder and the HPACK encoder.
 - The stream table, with `max_concurrent_streams` entries.

@@ -57,8 +57,8 @@ To change one limit, write it and take the rest of the default:
 `Limits { queue, ..Limits::DEFAULT }`.
 
 `Http1::plain(limits, clock, &budget)` makes a client over TCP. `Http2::plain` and `Http2::tls`
-take the same arguments. Each constructor refuses with `Kind::Overload`, and allocates nothing,
-when the budget cannot pay.
+take the same arguments. Each constructor refuses with `Kind::Overload` when the budget
+cannot pay.
 
 ## Send a request and read its body
 

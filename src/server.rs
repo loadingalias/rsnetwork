@@ -70,7 +70,7 @@ use crate::h1::{self, BodyLimits, ServerEvent};
 use crate::h2::session::Session;
 use crate::h2::{self, Role};
 use crate::host::{Connection, Engine, Io, Wait};
-use crate::link::{Link, TWO, earliest, heads, queues};
+use crate::link::{Link, Slots, TWO, earliest, queues};
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
@@ -352,7 +352,7 @@ impl Protocol {
             return Ok(Self::H2(session, H2::new(limits, budget)?));
         }
         let server = h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?;
-        let heads = heads(limits.head.head_bytes, budget, TWO)?;
+        let heads = Slots::new(TWO, limits.head.head_bytes, budget)?;
         Ok(Self::H1(server.head_timeout(limits.head_timeout), H1::new(heads)))
     }
 }
@@ -376,13 +376,18 @@ impl Engine for Protocol {
                     deadline: None,
                 },
             ),
-            Self::H1(server, _) => server.drive(inbound, outbound, now),
+            Self::H1(server, h1) => {
+                let (event, mut turn) = server.drive(inbound, outbound, now);
+                turn.deadline = earliest(turn.deadline, h1.rest(server, now));
+                (event, turn)
+            }
             Self::H2(session, h2) => {
                 h2.now = now;
-                (
-                    None,
-                    session.drive_server(inbound, outbound, now, |step, budget| h2.event(step, budget)),
-                )
+                let turn = session.drive_server(inbound, outbound, now, |step, budget| h2.event(step, budget));
+                if session.connection().at_rest() {
+                    h2.rest();
+                }
+                (None, turn)
             }
         }
     }

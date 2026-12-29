@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rstypes::capacity::{Budget, Credit, Permit};
+use rustls::CommonState;
 use rustls::client::{ClientSessionKey, ClientSessionStore, Tls12Session, Tls13Session};
 use rustls::crypto::kx::NamedGroup;
 use rustls::crypto::{Identity, VerifiedIdentity};
@@ -249,13 +250,14 @@ impl Owns {
     }
 }
 
-/// The bytes of the end-entity certificate of `identity`, which the connection keeps as the
-/// evidence of the peer.
-pub(crate) fn end_entity_bytes(identity: Option<&VerifiedIdentity<'_>>) -> u64 {
-    match identity.map(|identity| identity.identity()) {
-        Some(Identity::X509(chain)) => chain.end_entity.len() as u64,
+/// The bytes that a connection keeps as the evidence of its handshake: the end-entity certificate of
+/// the peer, and the name of the application protocol.
+pub(crate) fn evidence_bytes(common: &CommonState) -> u64 {
+    let certificate = match common.peer_identity().map(|identity| identity.identity()) {
+        Some(Identity::X509(chain)) => chain.end_entity.len(),
         _ => 0,
-    }
+    };
+    (certificate + common.alpn_protocol().map_or(0, |name| name.as_ref().len())) as u64
 }
 
 /// The bytes that one copy of the chain of `identity` holds: each certificate, and the list of
@@ -386,8 +388,7 @@ impl Held {
 
     /// After the last call of the handshake that sent `own`: rustls keeps two copies of the chain
     /// of `peer`, one for each later ticket and one for the facts of the connection, until the
-    /// hand-off. The hand-off copies `evidence` bytes of the end-entity certificate before it
-    /// drops them.
+    /// hand-off. The hand-off copies the `evidence` bytes before it drops them.
     pub(crate) fn finished(&mut self, peer: u64, evidence: u64, own: &Own) {
         self.keep(self.state + self.transcript(own) + 2 * peer + evidence + self.sessions + self.parameters);
     }

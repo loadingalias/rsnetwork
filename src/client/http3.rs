@@ -1,6 +1,7 @@
 //! The HTTP/3 client: many requests at a time on one QUIC connection.
 
 use core::mem;
+use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
@@ -8,7 +9,7 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Hints, Informational, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{Error, Kind, NOT_OPEN, misuse, queued, storage};
+use crate::drive::{Error, Kind, NO_PLACE, NOT_OPEN, grow, misuse, places, queued};
 use crate::h1;
 use crate::h2::message::{self, CHUNK_WAITS};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX, each_end};
@@ -134,7 +135,9 @@ pub struct Http3 {
     clock: ClockDomain,
     budget: Budget,
     body_bytes: u64,
-    exchanges: Vec<Exchange>,
+    exchanges: VecDeque<Exchange>,
+    /// The most exchanges. The charge pays for the place of each one.
+    limit: usize,
     _charge: Permit,
     /// The QUIC event that the engine did not take yet.
     input: Option<quic::Event>,
@@ -159,17 +162,14 @@ impl Http3 {
         budget: &Budget,
     ) -> Result<Self, Error> {
         let h3 = h3::Connection::new(transport, limits, budget)?;
-        let (exchanges, charge) = storage(limits.requests, budget).ok_or(Error::new(
-            Kind::Overload,
-            "the budget or the memory refused the table of the streams",
-        ))?;
         Ok(Self {
             h3,
             clock,
             budget: budget.clone(),
             body_bytes,
-            exchanges,
-            _charge: charge,
+            exchanges: VecDeque::new(),
+            limit: limits.requests,
+            _charge: places::<Exchange>(limits.requests, budget).ok_or(NO_PLACE)?,
             input: None,
             closing: false,
             goaway: false,
@@ -196,7 +196,7 @@ impl Http3 {
     }
 
     /// The time to drive the client with no event: the earliest deadline of the exchanges in
-    /// flight, and the rest of the QPACK encoder.
+    /// flight, and the rest of the engine.
     pub fn deadline(&self) -> Option<Deadline> {
         if self.end.is_some() {
             return None;
@@ -300,7 +300,8 @@ impl Http3 {
                 None => return Ok(None),
             }
         }
-        if self.exchanges.len() == self.exchanges.capacity() && !self.evict(q)? {
+        let count = self.exchanges.len() + 1;
+        if !grow(&mut self.exchanges, count, self.limit) && !self.evict(q)? {
             return Ok(None);
         }
         let Some(id) = open(&mut self.h3, q)? else {
@@ -329,12 +330,12 @@ impl Http3 {
             // The stream resets at the next drive, and its place frees.
             new.left = true;
             new.cancel = true;
-            self.exchanges.push(new);
+            self.exchanges.push_back(new);
             return Err(error.into());
         }
         new.out.ended = end;
         new.out.finished = end;
-        self.exchanges.push(new);
+        self.exchanges.push_back(new);
         self.watch.opened(stream);
         self.watch.request_sent(stream, method, fields);
         self.pump(q, now)?;

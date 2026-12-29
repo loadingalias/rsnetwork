@@ -30,12 +30,12 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// [`Outbound`] queue. Responses go in the order of the requests: the engine reads a pipelined
 /// request only after the response before it is complete.
 ///
-/// The caller gives the region of each response head. The size line of each chunk comes from a
-/// pool that the engine makes at construction, with one slot of 16 bytes for each entry of the
-/// output queue, charged to the caller's budget. A slot returns to the pool when the last view of
-/// its line drops. Thus the engine allocates after [`new`](Self::new) only for a request head or
-/// trailer section that continues in the next region: it joins their bytes into one region of at
-/// most the limit of the section, which the budget pays for until the last view of it drops.
+/// The caller gives the region of each response head. The size line of each chunk goes into a slot of
+/// 16 bytes: one for each entry of the output queue. [`new`](Self::new) charges them to the caller's
+/// budget, and the first chunk takes their memory. A slot is free again when the last view of its line
+/// drops. The engine also allocates for a request head or trailer section that continues in the next
+/// region: it joins their bytes into one region of at most the limit of the section, which the budget
+/// pays for until the last view of it drops.
 ///
 /// After the connection ends, each call that writes refuses with [`Kind::Misuse`] and queues
 /// nothing. Thus after a refusal, its error response is the last output.
@@ -147,9 +147,9 @@ impl Server {
     /// Makes the engine of one connection, for heads within `limits`, bodies within `body`, and
     /// drives within `turn`.
     ///
-    /// It makes its pool of chunk-size lines here: one slot for each entry of `outbound`, charged
-    /// to `budget`, which also pays for each join later. Refuses with [`Kind::Overload`], and
-    /// allocates nothing, when the budget or the memory refuses.
+    /// It charges `budget` for its chunk-size lines here: one slot for each entry of `outbound`. The
+    /// budget also pays for each join later. Refuses with [`Kind::Overload`] when the budget or the
+    /// memory refuses.
     pub fn new(
         limits: Limits,
         body: BodyLimits,
@@ -231,6 +231,11 @@ impl Server {
     /// [`Io::capacity_wait`](crate::host::Io::capacity_wait) lends it.
     pub fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
         self.wait.waiting()
+    }
+
+    /// Gives the memory of the chunk-size lines back.
+    pub(crate) fn rest(&mut self) {
+        self.writer.lines.rest();
     }
 
     /// Whether the engine has a timer, which needs the time of the host.
@@ -796,7 +801,7 @@ fn push_head(
     framing: Framing,
     connection: Option<&[u8]>,
 ) -> Result<(), Error> {
-    if outbound.free() == 0 {
+    if !outbound.room(1) {
         return Err(full());
     }
     let mut out = WriteLoan::new(region);

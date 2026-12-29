@@ -1126,8 +1126,7 @@ fn a_fragmented_blocked_body_replays_exactly_after_a_qpack_duplicate() {
 /// A peer that gives no table capacity leaves the encoder with the static table, so the encoder
 /// keeps the lines of its sections. The engine frees them when no request was open for the rest
 /// delay, and not before: a second request within the delay starts the delay again at its end.
-/// The engine gives the rest as its deadline. A table with room keeps no line, so its engine
-/// waits for no rest.
+/// The engine gives the rest as its deadline.
 #[test]
 fn the_encoder_rests_at_the_rest_delay_after_the_last_request_and_not_before() {
     // One exchange: a request whose `:authority` line is a literal, and a response with no body.
@@ -1168,11 +1167,7 @@ fn the_encoder_rests_at_the_rest_delay_after_the_last_request_and_not_before() {
     );
     n.ticks += 500;
     n.pump().unwrap();
-    assert!(heap() < held && deadline(&n).is_none(), "the lines went at the delay");
-
-    let mut n = Network::new(true, true);
-    exchange(&mut n);
-    assert_eq!(deadline(&n), None, "a table with room keeps no line");
+    assert_eq!((heap(), deadline(&n)), (0, None), "the lines went at the delay");
 }
 
 /// A PRIORITY_UPDATE frame of RFC 9218, section 7.2: of a request stream, or of a push.
@@ -1192,20 +1187,18 @@ fn priority_update(push: bool, id: u16, value: &[u8]) -> Vec<u8> {
 /// an idle stream in a list of its own, which grows with the frames.
 #[test]
 fn priority_updates_of_idle_streams_take_no_memory_past_the_stream_limit() {
-    // An update for each stream that the limit of 100 permits, a second one for 10 of them, each
-    // part in a turn of its own with no allocation, and then an update for the stream past the
-    // limit. The frames fit one datagram.
+    // The first updates give each stream that the limit of 100 permits its priority. Then each of them
+    // gets a second update, each part in a turn of its own with no allocation, and the stream past the
+    // limit gets its first one. Each batch fits one datagram.
     let mut n = limited_network();
     let control = n.client.stream(Direction::Unidirectional, b"\x00\x04\x00", false);
     n.pump().unwrap();
-    let mut frames = Vec::new();
-    for index in (0..100).chain(0..10) {
-        frames.extend(priority_update(false, index * 4, b"u=1"));
-    }
-    frames.extend(priority_update(false, 100 * 4, b"u=1"));
-    batch(&mut n, control, frames);
+    let updates = |count| (0..count).flat_map(|index| priority_update(false, index * 4, b"u=1"));
+    batch(&mut n, control, updates(100).collect());
+    n.pump().unwrap();
+    batch(&mut n, control, updates(101).collect());
     // Each frame takes three turns: its header, its identifier, and its value.
-    limited_turns(&mut n, 331..=331, Code::Id);
+    limited_turns(&mut n, 301..=301, Code::Id);
 }
 
 #[test]

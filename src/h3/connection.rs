@@ -2,13 +2,15 @@
 
 use core::fmt;
 use core::mem;
+use std::collections::VecDeque;
 
 use crate::body::{Outcome, Part as BodyPart, Trailers};
-use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
+use crate::buffer::{Buffer as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
-use crate::drive::{Error as HostError, Kind, storage};
+use crate::drive::{Error as HostError, Kind, grow, place, places, rest};
 use crate::h2::message::{self, Discard, Refusal, Section};
+use crate::link::Slots;
 use crate::message::{Marks, RequestHead, ResponseHead, Version, charged, copied, region};
 use crate::priority::Priority;
 use crate::qpack;
@@ -250,9 +252,9 @@ pub(super) fn misuse(reason: &'static str) -> Error {
 
 /// A copy of `data` in a slot of `headers`, when it fits and one is free, or in a region of its own
 /// that the first of `budgets` with room pays for.
-pub(super) fn copy(data: &[u8], headers: &mut Pool, budgets: [&Budget; 2]) -> Option<Lease> {
+pub(super) fn copy(data: &[u8], headers: &mut Slots, budgets: [&Budget; 2]) -> Option<Lease> {
     if data.len() <= HEADER
-        && let Ok(slot) = headers.acquire()
+        && let Ok(Some(slot)) = headers.acquire()
     {
         let mut out = WriteLoan::new(slot);
         out.fill_from(data);
@@ -272,13 +274,6 @@ impl Scratch {
             loan: WriteLoan::new(bytes),
             charge,
         })
-    }
-    pub(super) fn drain(&mut self, headers: &mut Pool, budgets: [&Budget; 2]) -> Option<Lease> {
-        let lease = copy(self.loan.filled(), headers, budgets)?;
-        let mut buffer = mem::replace(&mut self.loan, WriteLoan::new(Vec::new())).into_inner();
-        buffer.clear();
-        self.loan = WriteLoan::new(buffer);
-        Some(lease)
     }
     fn lease(self) -> Option<Lease> {
         charged(self.loan.into_inner(), self.charge)
@@ -420,10 +415,11 @@ pub struct Connection {
     /// next one starts with.
     predicted: [usize; 2],
     pub(super) out: Output,
-    pub(super) requests: Vec<Request>,
-    _requests: Permit,
+    /// In the order of the stream identifiers.
+    pub(super) requests: VecDeque<Request>,
     uni: Vec<(StreamId, Uni)>,
-    _uni: Permit,
+    /// The places of each entry of `requests`, `uni`, and `retained`.
+    _places: [Permit; 3],
     peer_streams: [Option<StreamId>; 3],
     control: frame::Decoder,
     settings: Settings,
@@ -438,7 +434,6 @@ pub struct Connection {
     /// The priorities that PRIORITY_UPDATE frames gave requests above the highest one, until they
     /// open: at most the stream limit of the client.
     retained: Vec<(StreamId, Priority)>,
-    _retained: Permit,
     update: Option<Update>,
     unblock: Unblock,
     blocked_used: usize,
@@ -446,8 +441,8 @@ pub struct Connection {
     frame_turn: usize,
     visit_turn: usize,
     byte_turn: usize,
-    /// The time at which the encoder rests: [`REST_DELAY`](crate::hpack::REST_DELAY) after the
-    /// first drive that found no open request, while the encoder holds lines.
+    /// The time at which the connection rests: [`REST_DELAY`](crate::hpack::REST_DELAY) after the
+    /// first drive that found no open request, while it has memory to give back.
     rest: Option<Deadline>,
     pub(super) failed: Option<Error>,
     /// A client has a request for early data: the critical streams start with the early data.
@@ -507,14 +502,15 @@ impl Connection {
             .min(transport.local_limits().turn.visits)
             .min(limits.blocked_bytes / 2);
         let side = transport.side();
-        let (requests, r) = storage(limits.requests, budget).ok_or(ROOM)?;
-        let uni_max = usize::try_from(transport.local_limits().streams_uni_max).map_err(|_| ROOM)?;
-        let (uni, u) = storage(uni_max, budget).ok_or(ROOM)?;
         let retained_max = match side {
-            Side::Server => usize::try_from(transport.local_limits().streams_bidi_max).map_err(|_| ROOM)?,
+            Side::Server => limit(transport, Direction::Bidirectional),
             Side::Client => 0,
         };
-        let (retained, retained_charge) = storage(retained_max, budget).ok_or(ROOM)?;
+        let places = [
+            places::<Request>(limits.requests, budget).ok_or(ROOM)?,
+            places::<(StreamId, Uni)>(limit(transport, Direction::Unidirectional), budget).ok_or(ROOM)?,
+            places::<(StreamId, Priority)>(retained_max, budget).ok_or(ROOM)?,
+        ];
         let settings = limits.settings().map(|(_, value)| value);
         transport.promise_http3(settings, CRITICAL_STREAMS, URGENCIES)?;
         Ok(Self {
@@ -525,10 +521,9 @@ impl Connection {
             decoder: qpack::Decoder::new(limits.decoder, budget)?,
             predicted: [0; 2],
             out: Output::new(limits, budget)?,
-            requests,
-            _requests: r,
-            uni,
-            _uni: u,
+            requests: VecDeque::new(),
+            uni: Vec::new(),
+            _places: places,
             peer_streams: [None; 3],
             control: frame::Decoder::new(if side == Side::Client {
                 Stream::ServerControl
@@ -543,8 +538,7 @@ impl Connection {
             local_goaway: None,
             highest: None,
             push_credit: None,
-            retained,
-            _retained: retained_charge,
+            retained: Vec::new(),
             update: None,
             unblock: Unblock::Idle,
             blocked_used: 0,
@@ -606,11 +600,20 @@ impl Connection {
     }
 
     pub(super) fn at(&self, id: StreamId) -> Result<usize, usize> {
-        self.requests.binary_search_by_key(&id, |s| s.id)
+        place(&self.requests, id.get(), 4, |request| request.id.get())
     }
     pub(super) fn index(&self, id: StreamId) -> Result<usize, Error> {
         self.at(id).map_err(|_| misuse("the HTTP/3 request is not open"))
     }
+    /// Takes the space for one more request and its write.
+    pub(super) fn grow(&mut self) -> Result<(), Error> {
+        let (count, limit) = (self.requests.len() + 1, self.limits.requests);
+        if grow(&mut self.requests, count, limit) && self.out.grow(count, limit) {
+            return Ok(());
+        }
+        Err(ROOM.into())
+    }
+    /// Inserts request `id` after a [`grow`](Self::grow).
     pub(super) fn insert(&mut self, id: StreamId, at: usize) {
         self.requests.insert(at, Request::new(id, self.side));
         // The rest delay starts again after the request.
@@ -653,23 +656,32 @@ impl Connection {
         self.peer.map(|settings| settings.enable_connect_protocol)
     }
 
-    /// The time of the next work of the engine that no event of QUIC starts: the rest of its
-    /// encoder. Drive with no input when it is reached, also if nothing arrives.
+    /// The time of the next work of the engine that no event of QUIC starts: its rest. Drive with no
+    /// input when it is reached, also if nothing arrives.
     pub fn deadline(&self) -> Option<Deadline> {
         self.rest
     }
 
-    /// Frees the lines that the encoder keeps while its table has no room, when no request was
-    /// open for [`REST_DELAY`](crate::hpack::REST_DELAY). The delay starts at the first drive
-    /// that finds no open request, and a request that opens ends it.
+    /// Gives back the memory of the requests, of the output, and of the lines that the encoder keeps
+    /// while its table has no room, when no request was open for
+    /// [`REST_DELAY`](crate::hpack::REST_DELAY). The delay starts at the first drive that finds no open
+    /// request, and a request that opens ends it.
     fn rest(&mut self, now: Instant) {
-        if !self.encoder.rests() || !self.requests.is_empty() {
+        if !self.requests.is_empty() || !self.out.holds() && !self.encoder.rests() {
             self.rest = None;
             return;
         }
         if crate::hpack::rest_due(&mut self.rest, now) {
+            self.out.rest();
+            rest(&mut self.requests);
+            rest(&mut self.retained);
             self.encoder.rest();
         }
+    }
+
+    /// Whether the connection gave its memory back, and took none since.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.requests.is_empty() && !self.out.holds()
     }
 
     fn turn(&mut self, q: &mut quic::Connection, input: &mut Option<quic::Event>) -> Result<Step, Error> {
@@ -834,6 +846,7 @@ impl Connection {
                     retained > id
                 });
                 q.set_priority(id, send_priority(update.unwrap_or(Priority::DEFAULT)))?;
+                self.grow()?;
                 self.insert(id, i);
                 self.requests[i].prioritized = update.is_some();
                 self.highest = Some(self.highest.map_or(id, |a| a.max(id)));
@@ -1204,7 +1217,8 @@ impl Connection {
         let i = match self.uni.binary_search_by_key(&r.id, |e| e.0) {
             Ok(i) => i,
             Err(i) => {
-                if self.uni.len() == self.uni.capacity() {
+                let count = self.uni.len() + 1;
+                if !grow(&mut self.uni, count, limit(q, Direction::Unidirectional)) {
                     return Err(Code::ExcessiveLoad.into());
                 }
                 self.uni.insert(i, (r.id, Uni::Type(Integer::default())));
@@ -1447,10 +1461,10 @@ impl Connection {
                 Some(retained) => retained.1 = priority,
                 // The stream limit bounds the requests above the highest one, so each has a place.
                 None => {
-                    assert!(
-                        self.retained.len() < self.retained.capacity(),
-                        "the stream limit bounds the retained priorities"
-                    );
+                    let count = self.retained.len() + 1;
+                    if !grow(&mut self.retained, count, limit(q, Direction::Bidirectional)) {
+                        return Err(ROOM.into());
+                    }
                     self.retained.push((id, priority));
                 }
             }
@@ -1520,6 +1534,16 @@ impl Connection {
         self.requests.remove(i);
         Ok(true)
     }
+}
+
+/// The most streams of `direction` that the peer has open.
+fn limit(q: &quic::Connection, direction: Direction) -> usize {
+    let limits = q.local_limits();
+    let streams = match direction {
+        Direction::Bidirectional => limits.streams_bidi_max,
+        Direction::Unidirectional => limits.streams_uni_max,
+    };
+    usize::try_from(streams).unwrap_or(usize::MAX)
 }
 
 pub(super) fn empty() -> Lease {

@@ -95,9 +95,7 @@ macro_rules! each_end {
         }
 
         fn find(&self, stream: Stream) -> Option<usize> {
-            self.exchanges
-                .iter()
-                .position(|exchange| exchange.id.get() == stream.0)
+            crate::drive::place(&self.exchanges, stream.0, 4, |exchange| exchange.id.get()).ok()
         }
     };
 }

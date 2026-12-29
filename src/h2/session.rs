@@ -101,22 +101,22 @@ impl Session {
         (event.and_then(|event| Self::step(event, self.connection.role())), turn)
     }
 
-    /// Places each event of the turn in its server exchange, in wire order.
+    /// Places each event of the turn in its server exchange, in wire order. A refusal ends the
+    /// connection.
     pub(crate) fn drive_server(
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
         now: Option<Instant>,
-        mut queue: impl FnMut(Step, &Budget),
+        mut queue: impl FnMut(Step, &Budget) -> Result<(), Error>,
     ) -> Turn {
-        self.connection
-            .drive_with(inbound, outbound, now, |event| {
-                if let Some(step) = Self::step(event, Role::Server) {
-                    queue(step, &self.budget);
-                }
-                None::<()>
-            })
-            .1
+        let (refused, turn) = self.connection.drive_with(inbound, outbound, now, |event| {
+            queue(Self::step(event, Role::Server)?, &self.budget).err()
+        });
+        if let Some(refused) = refused {
+            self.connection.overload(refused);
+        }
+        turn
     }
 
     fn step(event: Event, role: Role) -> Option<Step> {

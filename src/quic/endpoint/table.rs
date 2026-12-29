@@ -1,4 +1,5 @@
-//! A fixed-capacity routing table. Deletion closes the probe chain, so churn leaves no tombstones.
+//! A fixed-capacity routing table. It has 8 bytes for each place, because the connection holds the route.
+//! Deletion closes the probe chain, so churn leaves no tombstones.
 
 #[cfg(test)]
 mod tests;
@@ -21,19 +22,21 @@ pub(super) fn array<T>(
     Ok((entries, permit))
 }
 
-struct Entry<K, V> {
-    hash: u64,
-    key: K,
-    value: V,
+/// The place of one route: a part of its hash, and the slot of its connection. An empty place has no slot.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    hash: u32,
+    slot: Option<u16>,
 }
 
-pub(super) struct Table<K, V> {
-    slots: Vec<Option<Entry<K, V>>>,
+pub(super) struct Table {
+    places: Vec<Place>,
     key: SipRandomState,
     _storage: Permit,
 }
 
-impl<K: Hash + Eq, V: Copy> Table<K, V> {
+impl Table {
+    /// A table for `max` routes: at least half of its places stay empty.
     pub(super) fn new(
         max: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed>,
@@ -44,69 +47,63 @@ impl<K: Hash + Eq, V: Copy> Table<K, V> {
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or(NO_ROOM)?;
-        let (slots, storage) = array(size, budget, |_| None)?;
+        let (places, storage) = array(size, budget, |_| Place::default())?;
         Ok(Self {
-            slots,
+            places,
             key,
             _storage: storage,
         })
     }
 
-    fn home(&self, hash: u64) -> usize {
-        usize::try_from(hash & (self.slots.len() - 1) as u64).expect("a masked index fits the table")
+    fn hash(&self, route: &impl Hash) -> u32 {
+        (self.key.hash_one(route) >> 32) as u32
     }
 
-    fn position(&self, hash: u64, matches: impl Fn(&K) -> bool) -> Option<usize> {
-        let start = self.home(hash);
-        let mask = self.slots.len() - 1;
-        for distance in 0..self.slots.len() {
-            let i = start.wrapping_add(distance) & mask;
-            if self.slots[i].as_ref().is_none_or(|e| e.hash == hash && matches(&e.key)) {
-                return Some(i);
+    fn home(&self, hash: u32) -> usize {
+        hash as usize & (self.places.len() - 1)
+    }
+
+    /// The first place of the chain of `hash` that is empty, or that has this hash and a slot that `ends` the search.
+    fn seek(&self, hash: u32, ends: impl Fn(u16) -> bool) -> usize {
+        let (home, mask) = (self.home(hash), self.places.len() - 1);
+        (0..self.places.len())
+            .map(|distance| home.wrapping_add(distance) & mask)
+            .find(|&at| {
+                let place = self.places[at];
+                place.slot.is_none_or(|slot| place.hash == hash && ends(slot))
+            })
+            .expect("the table has two places for each route")
+    }
+
+    /// The slot of the connection that `has` this route.
+    pub(super) fn find(&self, route: &impl Hash, has: impl Fn(u16) -> bool) -> Option<u16> {
+        self.places[self.seek(self.hash(route), has)].slot
+    }
+
+    /// Adds a route of the connection in `slot`. No connection has this route.
+    pub(super) fn insert(&mut self, route: &impl Hash, slot: u16) {
+        let hash = self.hash(route);
+        let at = self.seek(hash, |_| false);
+        self.places[at] = Place { hash, slot: Some(slot) };
+    }
+
+    /// Removes a route of the connection in `slot`.
+    pub(super) fn remove(&mut self, route: &impl Hash, slot: u16) {
+        let mask = self.places.len() - 1;
+        let mut hole = self.seek(self.hash(route), |found| found == slot);
+        let mut at = hole;
+        for _ in 0..mask {
+            at = at.wrapping_add(1) & mask;
+            let next = self.places[at];
+            if next.slot.is_none() {
+                break;
+            }
+            let home = self.home(next.hash);
+            if (hole.wrapping_sub(home) & mask) < (at.wrapping_sub(home) & mask) {
+                self.places[hole] = next;
+                hole = at;
             }
         }
-        None
-    }
-
-    pub(super) fn get(&self, key: &K) -> Option<V> {
-        self.checked(key, |found| found == key)
-    }
-
-    pub(super) fn checked(&self, key: &K, matches: impl Fn(&K) -> bool) -> Option<V> {
-        self.slots[self.position(self.key.hash_one(key), matches)?]
-            .as_ref()
-            .map(|e| e.value)
-    }
-
-    pub(super) fn insert(&mut self, key: K, value: V) -> bool {
-        let hash = self.key.hash_one(&key);
-        let Some(i) = self.position(hash, |found| *found == key) else {
-            return false;
-        };
-        if self.slots[i].is_some() {
-            return false;
-        }
-        self.slots[i] = Some(Entry { hash, key, value });
-        true
-    }
-
-    pub(super) fn remove(&mut self, key: &K) {
-        let Some(mut hole) = self.position(self.key.hash_one(key), |found| found == key) else {
-            return;
-        };
-        if self.slots[hole].take().is_none() {
-            return;
-        }
-        let mask = self.slots.len() - 1;
-        let mut i = hole;
-        for _ in 0..self.slots.len() {
-            i = i.wrapping_add(1) & mask;
-            let Some(entry) = &self.slots[i] else { break };
-            let home = self.home(entry.hash);
-            if (hole.wrapping_sub(home) & mask) < (i.wrapping_sub(home) & mask) {
-                self.slots[hole] = self.slots[i].take();
-                hole = i;
-            }
-        }
+        self.places[hole] = Place::default();
     }
 }

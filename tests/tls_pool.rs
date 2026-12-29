@@ -306,23 +306,29 @@ fn output_with_no_free_slot_on_a_full_budget_waits_for_the_first_that_returns() 
     }
 }
 
-/// A driver such as rsasync owns the regions that it sends. A small write goes into a slot with no
-/// allocation, also while the driver owns the slots before it. Only a bounded part of a large write is
-/// sealed: the rest waits as plaintext, with no copy.
+/// A driver such as rsasync owns the regions that it sends. After the queue took its space, a small write
+/// goes into a slot with no allocation, also while the driver owns the slots before it. Only a bounded
+/// part of a large write is sealed: the rest waits as plaintext, with no copy.
 #[test]
 fn a_driver_that_owns_slots_gets_small_writes_in_slots_and_a_bounded_part_of_a_large_write() {
     let mut pool = pool(4);
     let (mut client, _server) = connected(&mut pool);
     let query = Lease::from(&QUERY[..]);
-    let mut owned = [const { None }; 3];
-    let ((), count) = allocations(|| {
+    let mut round = |client: &mut End| {
+        let mut owned = [const { None }; 3];
+        let mut end = None;
         for place in &mut owned {
             client.stream.write(&query, at(0)).unwrap();
             let output = client.stream.output(&mut pool).unwrap();
-            client.stream.admit(output.id).unwrap();
+            end = Some(client.stream.admit(output.id).unwrap());
             *place = Some(output.region);
         }
-    });
+        (owned, end.unwrap())
+    };
+    let (owned, end) = round(&mut client);
+    client.stream.accept_through(end).unwrap();
+    drop(owned);
+    let ((_owned, _), count) = allocations(|| round(&mut client));
     assert_eq!(count, 0, "a small write allocated");
     client.stream.write(&Lease::from(vec![b'd'; 1 << 20]), at(0)).unwrap();
     let outputs = iter::from_fn(|| client.stream.output(&mut pool));

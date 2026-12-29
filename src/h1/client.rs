@@ -29,10 +29,10 @@ use crate::value::{Authority, Field, Method, MethodKind, Status, Target};
 /// them, each [`Data`](ClientEvent::Data) event gives them, and the connection ends with them. The
 /// request must be complete before that response.
 ///
-/// As for the [`Server`](super::Server), the caller gives the region of each request head, and
-/// the size lines of chunks come from a pool of the engine. The engine allocates after
-/// [`new`](Self::new) only to join a response head or trailer section that continues in the next
-/// region, and the budget pays for the join.
+/// As for the [`Server`](super::Server), the caller gives the region of each request head, and the
+/// first chunk takes the memory of the size lines, which [`new`](Self::new) charges. The engine also
+/// allocates to join a response head or trailer section that continues in the next region, and the
+/// budget pays for the join.
 ///
 /// A response head with obsolete line folding gets one copy in a join, in which each folding
 /// becomes SP before the engine reads the fields (RFC 9112, section 5.2). A head with no folding
@@ -41,7 +41,7 @@ pub struct Client {
     limits: Limits,
     body: BodyLimits,
     writer: BodyWriter,
-    /// The budget that pays for the pool and for each request head with a credential.
+    /// The budget that pays for each request head with a credential.
     budget: Budget,
     /// The join of a response head that continues in the next region.
     join: Option<Join>,
@@ -128,9 +128,9 @@ impl Client {
     /// Makes the engine of one connection, for response heads within `limits`, bodies within
     /// `body`, and drives within `turn`.
     ///
-    /// It makes its pool of chunk-size lines here: one slot for each entry of `outbound`, charged
-    /// to `budget`, which also pays for each join later. Refuses with [`Kind::Overload`], and
-    /// allocates nothing, when the budget or the memory refuses.
+    /// It charges `budget` for its chunk-size lines here: one slot for each entry of `outbound`. The
+    /// budget also pays for each join later. Refuses with [`Kind::Overload`] when the budget or the
+    /// memory refuses.
     pub fn new(
         limits: Limits,
         body: BodyLimits,
@@ -208,7 +208,7 @@ impl Client {
         if fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"host")) {
             return Err(misuse("the engine writes the Host field from the authority"));
         }
-        if outbound.free() == 0 {
+        if !outbound.room(1) {
             return Err(full());
         }
         let host = Field::trusted(b"host", authority.as_bytes());

@@ -691,7 +691,10 @@ fn a_joined_header_block_is_charged_before_its_copy() {
 #[test]
 fn a_head_keeps_the_charge_of_its_own_bytes_until_it_drops() {
     let mut server = Peer::server();
+    // The lists of the streams take their space with the first stream.
     server.receive(&plain_request(1, true));
+    drop(server.run());
+    server.receive(&plain_request(3, true));
     let idle = server.budget.available();
     // Owner 1 owns each allocation of the drive.
     let live = || counting::LIVE.get()[1];
@@ -749,15 +752,18 @@ fn a_header_block_over_continuation_frames_decodes_as_one_block() {
 #[test]
 fn frames_parse_in_place_with_no_copy() {
     let mut server = Peer::server();
-    let data = frame(0x0, 0x1, 1, b"hello");
-    server.receive(&[plain_request(1, false), data].concat());
+    // The lists of the streams take their space with the first stream.
+    server.receive(&plain_request(1, true));
+    drop(server.run());
+    let data = frame(0x0, 0x1, 3, b"hello");
+    server.receive(&[plain_request(3, false), data].concat());
     let address = server.inbound.front().expect("a region").region.as_ptr();
     let (headers, count) = allocations(|| {
         let (event, _) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
         matches!(
             event,
             Some(Event::Headers {
-                stream: 1,
+                stream: 3,
                 message: Ok(_),
                 ..
             })
@@ -954,8 +960,13 @@ fn settings_with_no_acknowledgement_end_the_connection_at_their_deadline() {
     let mut prompt = Peer::server();
     prompt.receive(SETTINGS_ACK);
     assert_eq!(prompt.run(), (vec![], WAIT));
-    let (_, turn) = late.connection.drive(&mut late.inbound, &mut late.outbound, NOW);
-    let deadline = turn.deadline.expect("a deadline").instant();
+    let mut deadline = |now| {
+        let (_, turn) = late.connection.drive(&mut late.inbound, &mut late.outbound, now);
+        turn.deadline.map(Deadline::instant)
+    };
+    // The connection rests before that deadline.
+    let rest = deadline(NOW);
+    let deadline = deadline(rest).expect("a deadline");
     assert_eq!(deadline, at(10_000));
     for peer in [&mut late, &mut prompt] {
         peer.now = Some(deadline);
@@ -1853,12 +1864,13 @@ fn a_continuation_flood_ends_at_the_block_bound() {
 }
 
 /// A peer that sends PING and SETTINGS frames at line rate and reads nothing (the PING flood and
-/// the SETTINGS flood of CVE-2019-9512 and CVE-2019-9515) gets the answers that the two slots of
-/// the frame pool hold, 8 KiB each, and one more, which waits in the connection. Then the connection
-/// reads no frame. `new` charged the pool, so the flood allocates nothing and charges nothing. When
-/// the peer reads, each frame gets its answer in its order (RFC 9113, sections 6.5.3 and 6.7).
+/// the SETTINGS flood of CVE-2019-9512 and CVE-2019-9515) gets the answers that the two frame slots
+/// hold, 8 KiB each, and one more, which waits in the connection. Then the connection reads no frame.
+/// `new` charged the slots and the output queue, so the flood charges nothing, and allocates only the
+/// place of the second slot in the queue. When the peer reads, each frame gets its answer in its order
+/// (RFC 9113, sections 6.5.3 and 6.7).
 #[test]
-fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_pool() {
+fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_slots() {
     let mut server = Peer::acknowledged(LIMITS);
     let available = server.budget.available();
     let ping = frame(0x6, 0, 0, b"12345678");
@@ -1866,7 +1878,7 @@ fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_pool() {
     let settings = frame(0x4, 0, 0, b"\x00\x04\x00\x00\xff\xff");
     server.receive(&[ping, settings].concat().repeat(10_000));
     let ((events, progress), count) = allocations(|| server.flood());
-    assert_eq!(count, 0);
+    assert!(count <= 1, "{count} allocations");
     assert_eq!(progress, Progress::Blocked(Blocked::Output));
     // A PING frame of 17 bytes and a SETTINGS frame of 15 bytes get 26 bytes of answers.
     let held = server.outbound.outstanding().bytes;
@@ -1890,9 +1902,9 @@ fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_pool() {
 /// 10,000 frames of one kind. The empty frames are the flood of CVE-2019-9518. A PRIORITY_UPDATE
 /// of an idle stream takes the place of the update before it (RFC 9218, section 7). Each frame counts
 /// toward the frame limit of the turn, 1024. An event ends the turn, and an answer that finds no room
-/// in the two slots of 8 KiB of the frame pool ends it too. The flood keeps its state at the charges of
-/// `new`: it allocates nothing and charges nothing. Each PING and SETTINGS frame gets its answer,
-/// and no other frame gets one.
+/// in the two frame slots of 8 KiB ends it too. The flood keeps its state at the charges of `new`: it
+/// charges nothing, and allocates only the place of the second slot in the output queue. Each PING and
+/// SETTINGS frame gets its answer, and no other frame gets one.
 #[test]
 fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn() {
     let ping = frame(0x6, 0, 0, b"12345678");
@@ -1934,7 +1946,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
         assert_eq!(server.run().0.len(), 1, "{flood}: a request");
         let available = server.budget.available();
         server.receive(&bytes.repeat(10_000));
-        let mut sent = Vec::new();
+        let (mut sent, mut allocated) = (Vec::new(), 0);
         while server.unread() > 0 {
             let before = server.unread();
             let (progress, count) = allocations(|| {
@@ -1944,7 +1956,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
                     .1
                     .progress
             });
-            assert_eq!(count, 0, "{flood}");
+            allocated += count;
             assert!(
                 progress != WAIT || server.unread() == 0,
                 "{flood}: the connection waits with unread frames"
@@ -1953,6 +1965,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
             assert!(read <= most, "{flood}: {read} frames in one turn");
             sent.extend(server.sent());
         }
+        assert!(allocated <= 1, "{flood}: {allocated} allocations");
         assert_eq!(server.drive(), (None, WAIT), "{flood}");
         sent.extend(server.sent());
         assert_eq!(sent, answer.repeat(10_000), "{flood}");
@@ -2044,9 +2057,9 @@ fn starts(server: &mut Peer, started: &mut Vec<u32>, reset: &mut Vec<u32>) -> Pr
 ///   6.9.1).
 ///
 /// The client is within its limit, so the server refuses no stream: its input waits for a free
-/// slot. The flood allocates only the head of each stream that goes up, and charges nothing that
-/// stays. Its header blocks insert no entry, so
-/// the dynamic table takes no room: the growth of the table has tests of its own.
+/// slot. The flood allocates only the head of each stream that goes up and the lists of the streams,
+/// which `new` charged, and charges nothing that stays. Its header blocks insert no entry, so the
+/// dynamic table takes no room: the growth of the table has tests of its own.
 #[test]
 fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     /// The request on a stream, and the frame after it.
@@ -2094,8 +2107,9 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
         assert_eq!(started, first, "{form}: the handler starts");
         assert_eq!(reset, first, "{form}");
         assert_eq!(progress, Progress::Blocked(Blocked::Streams), "{form}");
-        // Only the head of each stream that went up allocates: its region and its lease.
-        assert_eq!(count, 2 * first.len() as u64, "{form}");
+        // The region and the lease of the head of each stream that went up. Each of the five lists of
+        // the streams doubles its space from 2 places to 100, in 7 steps.
+        assert_eq!(count, 2 * first.len() as u64 + 5 * 7, "{form}");
         assert_eq!(server.budget.available(), available, "{form}");
         // The server reset each second stream with the code of the form.
         let errors: Vec<u8> = (0..50).flat_map(|n| rst(4 * n + 3, code)).collect();
@@ -2137,7 +2151,7 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     }
 }
 
-/// DATA frames leave half of the output queue free, and 1 KiB of each slot of the frame pool. So the
+/// DATA frames leave half of the output queue free, and 1 KiB of each frame slot. So the
 /// calls of the application between two drives find room while bodies wait (the design: reserved
 /// progress for essential control). Four responses of 1 MiB, or 97 responses of 1 KiB, wait for a
 /// transport that takes 4 regions before each drive. After each drive, a `release` that gives back a

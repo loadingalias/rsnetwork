@@ -84,8 +84,8 @@ A `Received` is one received region with its facts:
 
 | Operation | Result |
 | --- | --- |
-| `Inbound::new(limit, &budget)` | A queue for at most `limit` regions. It charges their memory to `budget` and reserves it now, so a push never allocates. `Err` with `Kind::Overload`, and no allocation, if the budget or the memory refuses |
-| `push(received)` | Adds the region after the others. `Err(received)` gives it back when the queue is full. The queue drops an empty region |
+| `Inbound::new(limit, &budget)` | A queue for at most `limit` regions. It charges their memory to `budget` now, and takes it as the queue fills. `Err` with `Kind::Overload` if the budget or the memory refuses |
+| `push(received)` | Adds the region after the others. `Err(received)` gives it back when the queue is full, or when the allocator refuses the memory for one more. The queue drops an empty region |
 | `front()` | The front region, with the bytes that no drive consumed |
 | `consume(len)` | Acknowledges that the engine consumed the first `len` bytes of the front region. The queue keeps a view of the bytes after them and drops a region with no byte left. `Err(AckError::TooLarge)` if `len` is more than the front region has. The queue does not change |
 | `take_front()` | Removes the front region and gives exactly its unconsumed bytes, for example the bytes after an upgrade or a CONNECT head, to their new owner |
@@ -98,8 +98,8 @@ A `Received` is one received region with its facts:
 
 | Operation | Result |
 | --- | --- |
-| `Outbound::new(limit, &budget)` | A queue for at most `limit` regions, with their memory charged to `budget` and reserved. `Err` with `Kind::Overload`, and no allocation, if the budget or the memory refuses |
-| `push(region)` | Adds the region after the others. It returns the region if the queue is full or the ending byte offset exceeds `u64`. The queue drops empty regions |
+| `Outbound::new(limit, &budget)` | A queue for at most `limit` regions. It charges their memory to `budget` now, and takes it as the queue fills. `Err` with `Kind::Overload` if the budget or the memory refuses |
+| `push(region)` | Adds the region after the others. It returns the region if the queue is full, if the allocator refuses the memory for one more, or if the ending byte offset exceeds `u64`. The queue drops empty regions |
 | `limit()`, `free()` | The most regions that the queue holds, and the number that it can take now |
 | `submit()` | Offers the next region in stream order, after each offer before it. For one gather write, take several offers. It returns `None` when no region remains to offer |
 | `ack(id, accepted)` | Acknowledges that the transport accepted the first `accepted` bytes of the offers through output `id`. After a gather write, name its last output. The next output gives the bytes after them, at the same address, with no copy |

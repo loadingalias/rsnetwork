@@ -496,12 +496,11 @@ fn a_cancel_inside_the_request_body_ends_it_cancelled() {
     assert_matches!(progress, Progress::Terminal(Err(error)) if error.kind() == Kind::Cancelled);
 }
 
-/// After construction, the engine sends a long chunked body with no allocation: each size line
-/// comes from its pool, and the CR LF after each chunk and the last chunk are static. A slot
-/// returns to the pool when the queue drops its line after the acknowledgement. The head region
-/// is the caller's, so its freeze is outside the count.
+/// After its first full output queue, the engine sends a long chunked body with no allocation: each
+/// size line comes from its pool, and the CR LF after each chunk and the last chunk are static. A slot
+/// returns to the pool when the queue drops its line after the acknowledgement.
 #[test]
-fn a_long_chunked_body_sends_with_no_allocation_after_construction() {
+fn a_long_chunked_body_sends_with_no_allocation_after_the_first_full_queue() {
     let mut host = Host::new(BODY);
     host.receive(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     host.drive();
@@ -511,8 +510,10 @@ fn a_long_chunked_body_sends_with_no_allocation_after_construction() {
         .unwrap();
     let chunk = Lease::from(b"0123456789".to_vec());
     let mut sent = Vec::with_capacity(64 * 1024);
+    let queued = (0..1000).take_while(|_| host.server.send(&mut host.outbound, &chunk).is_ok());
+    let queued = queued.count();
     let ((), count) = allocations(|| {
-        for _ in 0..1000 {
+        for _ in queued..1000 {
             while host.server.send(&mut host.outbound, &chunk).is_err() {
                 let output = host.outbound.submit().unwrap();
                 sent.extend_from_slice(output.region.bytes());

@@ -199,7 +199,7 @@ pub trait Engine: sealed::Sealed {
 /// Freezes a received region of the host and queues it in `inbound`, with no copy. Gives it back
 /// when the queue is full.
 pub(crate) fn queue(inbound: &mut Inbound, region: Backing, endpoint: Endpoint, capacity: u64) -> Result<(), Backing> {
-    if inbound.free() == 0 {
+    if !inbound.room() {
         return Err(region);
     }
     let received = Received {

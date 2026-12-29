@@ -33,7 +33,6 @@
 //! until the stream opens, and it wins over the field. The streams of a client share the
 //! connection in turn, as incremental streams of one urgency.
 
-use core::alloc::Layout;
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, Lease};
@@ -43,7 +42,7 @@ use super::connection::{FULL, Fault};
 use super::frame::{ErrorCode, MAX_STREAM, MIN_FRAME_SIZE};
 use super::schedule::Schedule;
 use super::{Role, Settings};
-use crate::drive::{Error, Kind, NOT_OPEN};
+use crate::drive::{Error, Kind, NOT_OPEN, grow, place, places, rest};
 use crate::hpack::FieldLine;
 use crate::priority::Priority;
 
@@ -271,18 +270,18 @@ pub(super) enum Flow {
 pub(super) struct Streams {
     role: Role,
     /// The open and half-closed streams, in the order of their identifiers.
-    table: Vec<Stream>,
+    table: VecDeque<Stream>,
     /// The streams that a reset ended, whose handlers did not end. Each keeps its slot until the
     /// application closes it, so a peer that resets streams starts no more handlers than the
     /// limit (CVE-2023-44487), also when it makes the endpoint reset them (CVE-2025-8671).
-    held: Vec<(u32, Closed)>,
+    held: VecDeque<(u32, Closed)>,
     /// The last closed streams that no longer hold a slot, oldest first: at most `limit`.
     closed: VecDeque<(u32, Closed)>,
     /// The streams whose chunk can go out, in the order of their next visit.
     schedule: Schedule,
     /// The priorities that PRIORITY_UPDATE frames gave to idle streams of the client, until they
     /// open (RFC 9218, section 7). With the open streams, they stay within `limit`.
-    retained: Vec<(u32, Priority)>,
+    retained: VecDeque<(u32, Priority)>,
     /// The streams whose chunk went out, in order, for their `Event::Sent`.
     sent: VecDeque<u32>,
     /// The most streams of the table and of `held` together: the endpoint's
@@ -314,44 +313,23 @@ pub(super) struct Streams {
 impl Streams {
     /// Makes the streams of a connection of `role` with the endpoint's settings `local` and a
     /// connection receive window of `connection_window`. It charges a table of
-    /// `max_concurrent_streams` entries, and as many held identifiers, entries of each buffer of
-    /// the scheduler, and retained priorities, to `budget` before it allocates them.
+    /// `max_concurrent_streams` entries, and as many held and closed streams, entries of each buffer
+    /// of the scheduler, and retained priorities, to `budget`. [`room`](Self::room) takes their
+    /// space.
     pub(super) fn new(role: Role, local: &Settings, connection_window: u32, budget: &Budget) -> Result<Self, Error> {
+        /// An entry of each list: `u32` for the turns, the groups, and `sent`.
+        type Entries = (Stream, [(u32, Closed); 2], [u32; 3], (u32, Priority));
         let limit = usize::try_from(local.max_concurrent_streams).unwrap_or(usize::MAX);
-        let too_large = Error::new(Kind::Overload, "the stream table is too large");
-        let bytes = Layout::array::<Stream>(limit)
-            .and_then(|table| {
-                // The turns and the groups of the schedule, and the streams that wait for their
-                // `Event::Sent`.
-                let rings = table.extend(Layout::array::<u32>(limit)?.repeat(3)?.0)?.0;
-                Ok(rings
-                    .extend(Layout::array::<(u32, Closed)>(limit)?.repeat(2)?.0)?
-                    .0
-                    .extend(Layout::array::<(u32, Priority)>(limit)?)?
-                    .0
-                    .size())
-            })
-            .map_err(|_| too_large)?;
-        let charge = budget
-            .reserve(u64::try_from(bytes).map_err(|_| too_large)?)
-            .map_err(|_| Error::new(Kind::Overload, "the budget refused the stream table"))?;
-        let (mut table, mut held, mut sent, mut retained) = (Vec::new(), Vec::new(), VecDeque::new(), Vec::new());
-        let mut closed = VecDeque::new();
-        table
-            .try_reserve_exact(limit)
-            .and_then(|()| held.try_reserve_exact(limit))
-            .and_then(|()| closed.try_reserve_exact(limit))
-            .and_then(|()| sent.try_reserve_exact(limit))
-            .and_then(|()| retained.try_reserve_exact(limit))
-            .map_err(|_| Error::new(Kind::Overload, "the memory for the stream table is not available"))?;
+        let charge = places::<Entries>(limit, budget)
+            .ok_or(Error::new(Kind::Overload, "the budget refused the stream table"))?;
         Ok(Self {
             role,
-            table,
-            held,
-            closed,
-            schedule: Schedule::new(limit)?,
-            retained,
-            sent,
+            table: VecDeque::new(),
+            held: VecDeque::new(),
+            closed: VecDeque::new(),
+            schedule: Schedule::default(),
+            retained: VecDeque::new(),
+            sent: VecDeque::new(),
             limit,
             _charge: charge,
             highest: 0,
@@ -375,8 +353,34 @@ impl Streams {
             .filter(|&increment| increment > 0)
     }
 
+    /// Whether each list that can hold one more open stream has its place. A stream that is not open
+    /// or held is in no list but `closed`, so the lists take no space at another time.
+    fn room(&mut self) -> bool {
+        let (count, limit) = (self.table.len() + self.held.len() + 1, self.limit);
+        // The lists grow together, and `sent` is the last one.
+        count <= self.sent.capacity()
+            || grow(&mut self.table, count, limit)
+                && grow(&mut self.held, count, limit)
+                && self.schedule.grow(count, limit)
+                && grow(&mut self.sent, count, limit)
+    }
+
+    /// Whether the lists hold space that no stream needs: none is open or held.
+    pub(super) fn rests(&self) -> bool {
+        self.held.capacity() > 0 && self.table.is_empty() && self.held.is_empty()
+    }
+
+    /// Gives the space of each empty list back. The record of the closed streams stays.
+    pub(super) fn rest(&mut self) {
+        rest(&mut self.table);
+        rest(&mut self.held);
+        rest(&mut self.sent);
+        rest(&mut self.retained);
+        self.schedule.rest();
+    }
+
     fn find(&self, id: u32) -> Option<usize> {
-        self.table.binary_search_by_key(&id, |stream| stream.id).ok()
+        place(&self.table, id.into(), 2, |stream| stream.id.into()).ok()
     }
 
     /// Whether a stream with no entry is idle: no side can have used it. Push is off, so each
@@ -387,7 +391,7 @@ impl Streams {
 
     /// Removes the stream at `index` from the table and from the scheduler. Its chunk drops.
     fn remove(&mut self, index: usize) -> Stream {
-        let stream = self.table.remove(index);
+        let stream = self.table.remove(index).expect("the stream is in the table");
         match stream.body {
             Body::Chunk { queued: true, .. } => self.schedule.leave(stream.id, stream.priority),
             Body::Sent => self.sent.retain(|&id| id != stream.id),
@@ -434,15 +438,16 @@ impl Streams {
             self.table.len() + self.held.len() < self.limit,
             "the open and the held streams together fit in the limit"
         );
-        self.held.push((stream.id, closed));
+        self.held.push_back((stream.id, closed));
     }
 
-    /// Records how stream `id` closed, in place of the oldest record when the record is full.
+    /// Records how stream `id` closed, in place of the oldest record when the record has no more
+    /// space.
     fn record(&mut self, id: u32, closed: Closed) {
-        if self.closed.len() == self.limit {
-            self.closed.pop_front();
+        let count = self.closed.len() + 1;
+        if grow(&mut self.closed, count, self.limit) || self.closed.pop_front().is_some() {
+            self.closed.push_back((id, closed));
         }
-        self.closed.push_back((id, closed));
     }
 
     /// How stream `id`, with no entry and not idle, closed, from its slot or from the record, for a
@@ -472,8 +477,9 @@ impl Streams {
             Kind::Misuse,
             "the stream holds no slot: no reset ended it, or it was closed",
         ))?;
-        let (id, closed) = self.held.swap_remove(index);
-        self.record(id, closed);
+        if let Some((id, closed)) = self.held.swap_remove_back(index) {
+            self.record(id, closed);
+        }
         Ok(())
     }
 
@@ -599,10 +605,14 @@ impl Streams {
             self.table.len() + self.held.len() < self.limit,
             "a new stream waits at its HEADERS frame until a slot is free"
         );
+        if !self.room() {
+            self.record(id, Closed::Ours);
+            return Ok(Section::Refuse(ErrorCode::REFUSED_STREAM));
+        }
         let receiving = if end_stream { Part::Done } else { Part::Body };
         let windows = (self.send_initial, self.recv_initial);
         let stream = Stream::new(id, Part::Head, receiving, windows, update.unwrap_or(priority));
-        self.table.push(stream);
+        self.table.push_back(stream);
         self.last_stream = id;
         Ok(Section::Head)
     }
@@ -821,8 +831,8 @@ impl Streams {
     }
 
     /// The identifier of the next stream of a client that can send at most `peer_limit`
-    /// concurrent streams.
-    pub(super) fn next(&self, peer_limit: u32) -> Result<u32, Error> {
+    /// concurrent streams. The stream then has its place.
+    pub(super) fn next(&mut self, peer_limit: u32) -> Result<u32, Error> {
         if self.role == Role::Server {
             return Err(Error::new(Kind::Misuse, "a server opens no stream: push is off"));
         }
@@ -848,16 +858,20 @@ impl Streams {
                 "the connection has no free stream identifier: use a new connection",
             ));
         }
+        if !self.room() {
+            return Err(Error::new(Kind::Overload, "the memory for the stream is not available"));
+        }
         Ok(id)
     }
 
-    /// Records the stream `id` that the endpoint opened with a header block.
+    /// Records the stream `id` that the endpoint opened with a header block, after
+    /// [`next`](Self::next) gave it.
     pub(super) fn opened(&mut self, id: u32, end_stream: bool) {
         assert!(id > self.highest, "a stream opens above each earlier stream");
         self.highest = id;
         let sending = if end_stream { Part::Done } else { Part::Body };
         let stream = Stream::new(id, sending, Part::Head, (self.send_initial, self.recv_initial), UPLOAD);
-        self.table.push(stream);
+        self.table.push_back(stream);
     }
 
     /// Checks that the endpoint can send a header section on stream `id`: an interim response
@@ -986,18 +1000,17 @@ impl Streams {
                 "PRIORITY_UPDATE frames give more idle streams a priority than the stream limit permits",
             ));
         }
-        self.retained.push((id, priority));
+        // With no space, the stream opens with the priority of its `priority` field.
+        let count = self.retained.len() + 1;
+        if grow(&mut self.retained, count, self.limit) {
+            self.retained.push_back((id, priority));
+        }
         Ok(())
     }
 
     /// The index of stream `id` of the schedule, which holds only streams of the table.
     fn ringed(&self, id: u32) -> usize {
-        let (Ok(index) | Err(index)) = self.table.binary_search_by_key(&id, |stream| stream.id);
-        assert!(
-            self.table.get(index).is_some_and(|stream| stream.id == id),
-            "each stream of a ring is in the table"
-        );
-        index
+        self.find(id).expect("each stream of a ring is in the table")
     }
 
     /// Whether a stream of the schedule can send when the output queue has room: the schedule has

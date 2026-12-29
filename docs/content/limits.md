@@ -11,8 +11,14 @@ each charge.
 ## Admission
 
 Each part of a connection reserves its memory from the budget before it allocates. A refusal at
-construction is `Kind::Overload`, and it allocates nothing. Thus a connection is admitted whole,
-before the engine parses its first byte.
+construction is `Kind::Overload`. Thus a connection is admitted whole, before the engine parses its
+first byte.
+
+The charge pays for each limit in full until the connection drops, but the memory follows the use. A
+connection takes the memory of its tables, queues, and output regions when an exchange needs it. A
+server connection gives the memory of its tables and output regions back when no exchange was open
+for `hpack::REST_DELAY`, 1 second. So an idle server connection takes much less memory than its
+charge, and a larger limit does not change that.
 
 The budget pays for the one allocation of each lease of a charged buffer, but the system allocator
 can still refuse it. Then the bytes of that buffer are gone: a head or a received body part ends
@@ -26,7 +32,7 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | --- | --- | --- |
 | `Inbound` queue | `limit` entries of a received region | `Inbound::new(limit, &budget)` |
 | `Outbound` queue | `limit` entries of an output region | `Outbound::new(limit, &budget)` |
-| Chunk-size line pool of an engine | A pool of one 16-byte slot for each `Outbound` entry | `Server::new` and `Client::new` |
+| Chunk-size lines of an engine | A pool of one 16-byte slot for each `Outbound` entry | `Server::new` and `Client::new` |
 | Wait for capacity | Its place in the order of the budget, which the first poll of a wait allocates | `h1::Server::new`, `h1::Client::new`, and `h2::Connection::new`. Also at the start of a TLS connection, and at the start of a QUIC handshake, until that handshake completes |
 | Join of a head or a trailer section that continues in the next received region | `head_bytes` or `trailer_bytes`, and the one allocation of the lease that owns the join | When the section continues in a later region, until the last view of it drops |
 | HPACK decoder | Its dynamic table and the room of one entry in progress: see [HPACK](hpack.md#limits) | `hpack::Decoder::new(limits, &budget)` |
@@ -164,6 +170,7 @@ binding adds these charges:
 
 | Part | Charge | When |
 | --- | --- | --- |
+| Slots and routes of a listener | About 280 bytes for each of `EndpointLimits::connections_max` with the default limits, to its budget | `quic::Endpoint::new` |
 | Slots of a server endpoint | 96 bytes for each of `EndpointLimits::connections_max`, to the budget of the listener | `Endpoint::server` |
 | Server connection | Its value, about 10 KB, to the budget of the listener. When it is idle, its engine state is about 18 KB more, in its own budget | When the listener takes the connection, until its end |
 | Output region of the driver | 64 KiB, to the budget of the `Pools` of the endpoint | `Endpoint::server` and `Endpoint::client` |
@@ -241,7 +248,7 @@ of a message. Over HTTP/3, a server does not send a field section over the limit
 | `qpack::Limits`, `qpack::EncoderLimits` | The dynamic tables, the blocked streams, the decoded lines of one HTTP/3 field section, the sections that wait for an acknowledgement, and the work of one read of the encoder stream | [QPACK](qpack.md#limits) |
 | `h3::Limits` | Concurrent requests, encoded field sections, bytes retained on blocked streams, critical-stream storage, and QPACK state | [HTTP/3](http3.md#limits-and-shutdown) |
 | `quic::Settings` of a binding, and the `body_bytes` of `server::Http3::new` and `client::Http3::new` | The `h3::Limits` of each HTTP/3 connection of an endpoint, and the most bytes of one received body | [HTTP/3](http3.md#prerequisites) |
-| `hpack::REST_DELAY` | The time with no open stream after which the HTTP/2 and HTTP/3 engines free the lines that an encoder keeps while its table has no room, and the room of an HPACK table that its entries do not use: 1 second | [HPACK](hpack.md#limits), [QPACK](qpack.md#limits) |
+| `hpack::REST_DELAY` | The time with no open exchange after which a server connection frees its tables and output regions, and the HTTP/2 and HTTP/3 engines free what their encoder does not need: 1 second | [Admission](#admission), [HPACK](hpack.md#limits), [QPACK](qpack.md#limits) |
 | `h2::Limits` | The settings that an HTTP/2 endpoint sends, the largest header block, the encoder table, and the connection receive window | [HTTP/2](http2.md#limits) |
 | `server::Limits`, `server::Linger` | The limits of an HTTP/1.1 server connection, its head timeout, and its linger after the last output | [Serve requests](server.md) |
 | `tls::Limits` | The capacity of each TLS input region, which also bounds the largest handshake message, the records under one key, and the work of one drive | [TLS](tls.md#limits) |

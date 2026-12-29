@@ -1,10 +1,9 @@
 //! The H1 body reader and body writer that the server and the client engines share.
 
-use core::alloc::Layout;
 use core::fmt;
 use core::num::{NonZeroU32, NonZeroUsize};
 
-use rstypes::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rstypes::capacity::Budget;
 
 use super::head::{BodyLimits, Limits, ParseError};
@@ -13,10 +12,11 @@ use super::write::{begin_chunk, last_chunk};
 use super::{ChunkDecoder, ChunkStep, Framing, WriteError};
 use crate::body::{Outcome, Trailers};
 use crate::drive::{CapacityWait, Error, Inbound, Kind, Outbound, Work, misuse};
+use crate::link::Slots;
 use crate::message::Marks;
 use crate::value::Field;
 
-/// The size of a slot of the chunk-size line pool: 14 hexadecimal digits and CR LF.
+/// The size of a slot of a chunk-size line: 14 hexadecimal digits and CR LF.
 const LINE: usize = 16;
 
 /// What a read of a body found.
@@ -236,27 +236,28 @@ impl BodyReader {
     }
 }
 
-/// Writes one body into the output queue, with no copy of its bytes and no allocation.
+/// Writes one body into the output queue, with no copy of its bytes.
 ///
-/// The size line of each chunk comes from a pool that the writer makes at construction, with one
-/// slot of 16 bytes for each entry of the output queue. The CR LF after each chunk and the last
-/// chunk with no trailers are static regions.
+/// The size line of each chunk goes into a slot of 16 bytes: one for each entry of the output queue.
+/// The first chunk takes the memory of the slots. The CR LF after each chunk and the last chunk with
+/// no trailers are static regions.
 pub(super) struct BodyWriter {
-    pool: Pool,
+    pub(super) lines: Slots,
     /// The framing of the open body, if one is open: a length is the bytes that remain.
     open: Option<Framing>,
 }
 
 impl BodyWriter {
-    /// Makes the writer and its pool: one slot for each entry of `outbound`, charged to `budget`.
+    /// Makes the writer, and charges `budget` for its slots.
     pub(super) fn new(outbound: &Outbound, budget: &Budget) -> Result<Self, Error> {
-        let slots = u32::try_from(outbound.limit())
+        let count = u32::try_from(outbound.limit())
             .ok()
             .and_then(NonZeroU32::new)
             .ok_or_else(|| misuse("the output queue has too many entries for a pool"))?;
-        let pool = Pool::new(budget, slots, Layout::new::<[u8; LINE]>())
-            .map_err(|_| Error::new(Kind::Overload, "the budget or the memory refused the chunk-line pool"))?;
-        Ok(Self { pool, open: None })
+        Ok(Self {
+            lines: Slots::new(count, LINE, budget)?,
+            open: None,
+        })
     }
 
     /// Opens a body with `framing`. `Length(0)` is a body with no byte.
@@ -285,11 +286,11 @@ impl BodyWriter {
             }
             Some(Framing::Close) => outbound.push_payload(data.clone()).map_err(|_| full()),
             Some(Framing::Chunked) => {
-                if outbound.free() < 3 {
+                if !outbound.room(3) {
                     return Err(full());
                 }
                 let size = NonZeroUsize::new(len).ok_or_else(|| misuse("an empty chunk"))?;
-                let mut line = WriteLoan::new(self.pool.acquire().map_err(|_| full())?);
+                let mut line = WriteLoan::new(self.lines.acquire()?.ok_or_else(full)?);
                 begin_chunk(&mut line, size).map_err(|_| misuse("the chunk is too large for a size line"))?;
                 outbound.push(Lease::from(line.into_inner())).map_err(|_| full())?;
                 outbound.push_payload(data.clone()).map_err(|_| full())?;
@@ -321,7 +322,7 @@ impl BodyWriter {
         if self.open != Some(Framing::Chunked) {
             return Err(misuse("only a chunked body has trailers"));
         }
-        if outbound.free() == 0 {
+        if !outbound.room(1) {
             return Err(full());
         }
         let mut out = WriteLoan::new(region);
@@ -340,9 +341,9 @@ impl fmt::Debug for BodyWriter {
     }
 }
 
-/// The refusal of a full output queue or pool.
+/// The refusal of a full output queue, or of size lines that are all in it.
 pub(super) fn full() -> Error {
-    Error::new(Kind::Overload, "the output queue or the chunk-line pool is full")
+    Error::new(Kind::Overload, "the output queue is full")
 }
 
 /// The error of a refused head write.

@@ -1288,10 +1288,10 @@ impl Records {
 
 /// The type and the length of the next record of this end: the `plaintext` that waits, while a mark is
 /// free. After all of it, the `close_notify` that the connection owes.
-fn next_record(plaintext: &Outbound, sent: &Sent, notify: bool) -> Option<(Content, usize)> {
+fn next_record(plaintext: &Outbound, sent: &mut Sent, notify: bool) -> Option<(Content, usize)> {
     match usize::try_from(plaintext.outstanding().bytes).unwrap_or(usize::MAX) {
         0 => notify.then_some((Content::Alert, CLOSE_NOTIFY.len())),
-        bytes => (sent.free() > 0).then_some((Content::Data, bytes.min(CONTENT_MAX))),
+        bytes => sent.room().then_some((Content::Data, bytes.min(CONTENT_MAX))),
     }
 }
 
@@ -1350,34 +1350,12 @@ enum Phase {
     Failed,
 }
 
-/// The application protocol that ALPN selected: at most 255 bytes (RFC 7301, section 3.1).
-#[derive(Clone, Copy)]
-struct Protocol {
-    bytes: [u8; 255],
-    len: u8,
-}
-
-impl Protocol {
-    fn new(name: &[u8]) -> Option<Self> {
-        let mut bytes = [0; 255];
-        bytes.get_mut(..name.len())?.copy_from_slice(name);
-        Some(Self {
-            bytes,
-            len: u8::try_from(name.len()).ok()?,
-        })
-    }
-
-    fn name(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-}
-
 /// What the handshake negotiated. The connection keeps it after rustls gives its keys.
 pub(crate) struct Facts {
     cipher_suite: CipherSuite,
     group: Group,
     classical_selection: Option<ClassicalSelection>,
-    protocol: Option<Protocol>,
+    protocol: Option<ApplicationProtocol<'static>>,
     handshake: Handshake,
     peer: Option<Evidence>,
     trust: Profiled,
@@ -1398,7 +1376,7 @@ impl Facts {
             cipher_suite: self.cipher_suite,
             group: self.group,
             classical_selection: self.classical_selection,
-            protocol: self.protocol.as_ref().map(Protocol::name),
+            protocol: self.protocol.as_ref().map(AsRef::as_ref),
             handshake: self.handshake,
             peer: self.peer.as_ref().map(|evidence| Peer {
                 certificate: &evidence.certificate,
@@ -1443,13 +1421,6 @@ impl Facts {
         ) else {
             return Ok(None);
         };
-        let protocol = match common.alpn_protocol() {
-            Some(name) => match Protocol::new(name.as_ref()) {
-                Some(protocol) => Some(protocol),
-                None => return Ok(None),
-            },
-            None => None,
-        };
         let group = Group(u16::from(group.name()));
         let classical_selection = match (group, report.if_classical) {
             (Group::X25519, Some(reason)) => Some(reason),
@@ -1466,7 +1437,7 @@ impl Facts {
             cipher_suite: CipherSuite(suite.suite()),
             group,
             classical_selection,
-            protocol,
+            protocol: common.alpn_protocol().cloned(),
             handshake: match kind {
                 HandshakeKind::Full => Handshake::Full,
                 HandshakeKind::FullWithHelloRetryRequest => Handshake::Retried,
@@ -2083,7 +2054,7 @@ impl<E: Engine> Tls<E> {
         // The next turn opens the records that waited for a place, or reads the queued bytes that
         // the full input region had no room for.
         let more = if stopped {
-            self.inbound.free() > 0
+            self.inbound.room()
         } else {
             inbound.front().is_some() && self.lent.is_none()
         };
@@ -2315,8 +2286,8 @@ impl<E: Engine> Tls<E> {
                 self.phase = Phase::Handshake(session);
                 continue;
             };
-            let identity = connection.peer_identity();
-            let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
+            let peer = memory::chain_bytes(connection.peer_identity());
+            let evidence = memory::evidence_bytes(connection);
             self.held.finished(peer, evidence, &own);
             let facts = Facts::of(connection, session.ech_accepted(), &self.report)?;
             return self.hand_off(session, facts, (peer, evidence)).map(|()| false);
@@ -2325,8 +2296,7 @@ impl<E: Engine> Tls<E> {
 
     /// Gives the traffic keys of the completed handshake to the record layer, at the sequence
     /// numbers of rustls. A client keeps one copy of the `peer` bytes of the chain of the server
-    /// for its tickets, and each end keeps the `evidence` bytes of the end-entity certificate of
-    /// its peer.
+    /// for its tickets, and each end keeps the `evidence` bytes of the handshake.
     fn hand_off(&mut self, session: Session, facts: Option<Facts>, (peer, evidence): (u64, u64)) -> Result<(), Error> {
         if self.region.as_ref().is_some_and(|region| region.start < region.seen) {
             return Err(Error::new(
@@ -2362,7 +2332,7 @@ impl<E: Engine> Tls<E> {
         loop {
             // The plaintext of a record in its second region goes before each later record.
             if let Some(plaintext) = self.unqueued.take() {
-                if self.inbound.free() == 0 {
+                if !self.inbound.room() {
                     self.unqueued = Some(plaintext);
                     return Ok(true);
                 }
@@ -2384,7 +2354,7 @@ impl<E: Engine> Tls<E> {
             if pending.len() + rest.len() < len {
                 return Ok(false);
             }
-            if self.inbound.free() == 0 || work.reached(&self.limits.turn) {
+            if !self.inbound.room() || work.reached(&self.limits.turn) {
                 return Ok(true);
             }
             // The first `seam` bytes of the record are in this region, and the rest in the next.
@@ -2429,7 +2399,7 @@ impl<E: Engine> Tls<E> {
                     }
                     if !in_second.is_empty() {
                         let plaintext = region.freeze(in_second);
-                        if self.inbound.free() > 0 {
+                        if self.inbound.room() {
                             push(&mut self.inbound, plaintext, endpoint, self.capacity);
                         } else {
                             self.unqueued = Some(plaintext);
@@ -2495,7 +2465,7 @@ impl<E: Engine> Tls<E> {
         let (Phase::Records(records), Some(wait)) = (&mut self.phase, &mut self.held.wait) else {
             return Ok(());
         };
-        let next = next_record(&self.outbound, &self.sent, self.notify).map(|(_, len)| len);
+        let next = next_record(&self.outbound, &mut self.sent, self.notify).map(|(_, len)| len);
         // A KeyUpdate that the peer asked for goes out also when no record waits.
         let Some(content) = next.or_else(|| records.update.then_some(0)) else {
             return Ok(());
@@ -2518,7 +2488,7 @@ impl<E: Engine> Tls<E> {
         };
         wait.stop();
         let mut loan = WriteLoan::new(region);
-        while let Some((content, len)) = next_record(&self.outbound, &self.sent, self.notify)
+        while let Some((content, len)) = next_record(&self.outbound, &mut self.sent, self.notify)
             && loan.capacity() - loan.filled().len() >= ROOM + len
         {
             if content == Content::Alert {
@@ -2549,7 +2519,7 @@ impl<E: Engine> Tls<E> {
     /// place. When the allocator refuses the lease of the bytes, they are gone, so the connection
     /// ends, with no `close_notify` after them.
     fn flush(&mut self, outbound: &mut Outbound) {
-        if self.written.bytes.is_empty() || outbound.free() == 0 {
+        if self.written.bytes.is_empty() || !outbound.room(1) {
             return;
         }
         let written = core::mem::replace(&mut self.written, Bytes::output(&self.budget));
@@ -2683,7 +2653,7 @@ impl<E: Engine> Tls<E> {
         let encrypted = self.copies.encrypted;
         // After a fault, only its alert goes.
         if (self.end.is_none() || self.notify)
-            && outbound.free() > 0
+            && outbound.room(1)
             && let Err(error) = self.seal_region(outbound, pool)
         {
             self.notify = false;

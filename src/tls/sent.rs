@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 
 use rstypes::capacity::{Budget, Permit};
 
-use crate::drive::{Accepted, Error, reserve};
+use crate::drive::{Accepted, Error, grow, reserve};
 
 /// A sealed data record.
 #[derive(Clone, Copy, Debug)]
@@ -49,10 +49,15 @@ impl Sent {
         self.max - self.marks.len()
     }
 
-    /// Marks a record whose ciphertext ends at `end`, and whose last byte ends `plaintext`. The caller
-    /// checked that a mark is free.
+    /// Whether a mark is free now. It has its space then, for the next push.
+    pub(super) fn room(&mut self) -> bool {
+        let count = self.marks.len() + 1;
+        grow(&mut self.marks, count, self.max)
+    }
+
+    /// Marks a record whose ciphertext ends at `end`, and whose last byte ends `plaintext`.
     pub(super) fn push(&mut self, end: u64, plaintext: Accepted) {
-        assert!(self.free() > 0, "the record layer seals data only when a mark is free");
+        assert!(self.room(), "the record layer seals data only when a mark is free");
         self.marks.push_back(Mark { end, plaintext });
     }
 

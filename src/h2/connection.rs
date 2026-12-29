@@ -2,11 +2,11 @@
 //! of `stream` acts.
 
 use core::fmt;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Buffer as _, Lease, Pool};
+use rstypes::buffer::{Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
@@ -20,15 +20,15 @@ use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
 use crate::body::Trailers;
 use crate::drive::{
     Blocked, CapacityWait, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Turn, TurnLimits, Work,
-    storage,
+    grow, reserve,
 };
 use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
-use crate::link::{TWO, heads};
+use crate::link::{Slots, TWO, heads};
 use crate::message::{RequestHead, ResponseHead, Version};
 use crate::priority::Priority;
 
-/// The size of each of the two slots of the frame pool. The frames that the connection writes go into
-/// a slot one after the other, so a batch of them is one region of the output.
+/// The size of each of the two frame slots. The frames that the connection writes go into a slot one
+/// after the other, so a batch of them is one region of the output.
 const SLOT: usize = 8 * 1024;
 
 /// The room that a call finds before it writes control frames. The preface of a client needs the
@@ -84,8 +84,11 @@ pub const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
 /// The connection keeps at most one answer that the output queue has no room for: a SETTINGS
 /// acknowledgement, a PING answer, a RST_STREAM, a WINDOW_UPDATE, or a GOAWAY. It reads no frame
 /// while it keeps one, so a peer that does not read cannot make it keep more. It writes its frames
-/// one after the other into the two slots of 8 KiB of a pool that [`new`](Self::new) makes, charged
-/// to the caller's budget. So a batch of small frames is one region of the output.
+/// one after the other into two slots of 8 KiB. So a batch of small frames is one region of the output.
+///
+/// The budget pays for the slots and for the state of each stream from [`new`](Self::new) on. The
+/// connection takes their memory as frames and streams come, and gives it back when no stream was open
+/// for [`hpack::REST_DELAY`].
 pub struct Connection {
     role: Role,
     /// The settings that the endpoint sent.
@@ -107,7 +110,7 @@ pub struct Connection {
     /// next one starts with.
     predicted: [usize; 2],
     turn: TurnLimits,
-    pool: Pool,
+    frames: Slots,
     budget: Budget,
     /// Pays for the join of each header block, or waits until the budget can pay.
     capacity: CapacityWait,
@@ -126,8 +129,8 @@ pub struct Connection {
     settings_timeout: Option<Duration>,
     /// The deadline of the acknowledgement of the endpoint's settings.
     deadline: Option<Deadline>,
-    /// The time at which the encoder rests: [`hpack::REST_DELAY`] after the first drive that found
-    /// no open stream, while the encoder holds lines.
+    /// The time at which the connection rests: [`hpack::REST_DELAY`] after the first drive that found
+    /// no open stream, while it has memory to give back.
     rest: Option<Deadline>,
     /// The end of the connection.
     end: Option<Result<(), Error>>,
@@ -150,13 +153,8 @@ pub(crate) struct Mark {
 /// The marks of the frames that the transport has not accepted, in their order.
 struct Marks {
     ring: VecDeque<Mark>,
+    limit: NonZeroUsize,
     _charge: Permit,
-}
-
-impl Marks {
-    fn full(&self) -> bool {
-        self.ring.len() == self.ring.capacity()
-    }
 }
 
 /// The checked head of a received header section (RFC 9113, section 8).
@@ -420,7 +418,7 @@ impl Connection {
     /// `limits.connection_window` is above 65,535, a WINDOW_UPDATE on stream 0 follows, which
     /// raises the connection window to it.
     ///
-    /// It charges its HPACK tables, its stream table, and its frame pool to `budget`, which also
+    /// It charges its HPACK tables, its stream table, and its frame slots to `budget`, which also
     /// pays for the join of each header block later. The decoder table holds at least 4096 bytes,
     /// because the peer's encoder can use 4096 until the peer acknowledges the settings. Refuses
     /// with [`Kind::Misuse`](crate::drive::Kind::Misuse) when a limit is past its range or the
@@ -466,7 +464,7 @@ impl Connection {
             header,
             predicted: [0; 2],
             turn,
-            pool: heads(SLOT, budget, TWO)?,
+            frames: Slots::new(TWO, SLOT, budget)?,
             budget: budget.clone(),
             capacity: CapacityWait::new(budget)?,
             read: match role {
@@ -504,7 +502,7 @@ impl Connection {
         }
         let settings =
             Entries::new(&settings[..len]).ok_or(Error::new(ErrorKind::Misuse, "a setting is not 6 bytes"))?;
-        if !outbound.fits(&mut connection.pool, CONTROL) {
+        if !connection.frames.fits(outbound, CONTROL)? {
             return Err(Error::new(
                 ErrorKind::Overload,
                 "the output queue has no room for the preface",
@@ -644,7 +642,7 @@ impl Connection {
         {
             self.deadline = now.checked_add(timeout).ok().map(Deadline::at);
         }
-        self.rest(now);
+        self.rest(outbound, now);
         let deadline = match (self.deadline, self.rest) {
             (Some(settings), Some(rest)) if rest.instant().as_nanos() < settings.instant().as_nanos() => Some(rest),
             (settings, rest) => settings.or(rest),
@@ -653,19 +651,37 @@ impl Connection {
         (event, Turn { progress, deadline })
     }
 
-    /// Frees the lines that the encoder keeps while its table has no room, when no stream was
-    /// open for [`hpack::REST_DELAY`]. The delay starts at the first drive that finds no open
-    /// stream, and a stream that opens ends it: a stream of the peer stays open until the
-    /// response went, and [`open`](Self::open) ends it for a stream of a client. It needs the
-    /// time of the host.
-    fn rest(&mut self, now: Option<Instant>) {
-        let Some(now) = now.filter(|_| self.encoder.rests() && !self.streams.active()) else {
+    /// Gives back the memory of the frame slots, of the lists of the streams, and of the lines that the
+    /// encoder keeps while its table has no room, when no stream was open for
+    /// [`hpack::REST_DELAY`]. The delay starts at the first drive that finds no open stream, and a
+    /// stream that opens ends it: a stream of the peer stays open until the response went, and
+    /// [`open`](Self::open) ends it for a stream of a client. It needs the time of the host.
+    fn rest(&mut self, outbound: &mut Outbound, now: Option<Instant>) {
+        let holds = self.frames.holds() || self.streams.rests() || self.encoder.rests();
+        let Some(now) = now.filter(|_| holds && !self.streams.active()) else {
             self.rest = None;
             return;
         };
         if hpack::rest_due(&mut self.rest, now) {
+            self.frames.rest();
+            outbound.rest();
+            self.streams.rest();
             self.encoder.rest();
         }
+    }
+
+    /// Whether the connection gave its memory back, and took none since.
+    pub(crate) fn at_rest(&self) -> bool {
+        !self.frames.holds()
+    }
+
+    /// Ends the connection with a GOAWAY, after `refused`: the application has no memory for a stream.
+    pub(crate) fn overload(&mut self, refused: Error) {
+        self.fail(Fault {
+            code: ErrorCode::INTERNAL_ERROR,
+            kind: refused.kind(),
+            reason: refused.reason(),
+        });
     }
 
     /// Sends a PING with `opaque`. Its answer comes as [`Event::PingAck`]. During the shutdown of
@@ -698,7 +714,7 @@ impl Connection {
     ///
     /// Refuses, and writes nothing, for a server, after the end of the connection, and when the
     /// stream is not open ([`Kind::Misuse`](crate::drive::Kind::Misuse)), and when the output
-    /// queue or the frame pool is full ([`Kind::Overload`](crate::drive::Kind::Overload)).
+    /// queue has no room ([`Kind::Overload`](crate::drive::Kind::Overload)).
     pub fn priority_update(&mut self, outbound: &mut Outbound, stream: u32, priority: Priority) -> Result<(), Error> {
         if self.role == Role::Server {
             return Err(Error::new(ErrorKind::Misuse, "a server sends no PRIORITY_UPDATE"));
@@ -748,11 +764,11 @@ impl Connection {
     /// final response. After the final response or the request, a header section is the trailer
     /// section, which ends the stream.
     ///
-    /// The frames go out as one region, with no copy: in a slot of the frame pool, or, for a section
-    /// that can be longer than a slot, in a region of its own, which the budget pays for. Refuses,
-    /// and writes and changes nothing, when the output queue or the pool is full, when the budget
-    /// cannot pay ([`Kind::Overload`](crate::drive::Kind::Overload)), when the stream is not open or
-    /// sent its end, when an interim response has `end_stream`, and when a trailer section does not.
+    /// The frames go out as one region, with no copy: in a frame slot, or, for a section that can be
+    /// longer than a slot, in a region of its own, which the budget pays for. Refuses, and writes and
+    /// changes nothing, when the output queue has no room, when the budget cannot pay
+    /// ([`Kind::Overload`](crate::drive::Kind::Overload)), when the stream is not open or sent its
+    /// end, when an interim response has `end_stream`, and when a trailer section does not.
     pub fn headers<'a>(
         &mut self,
         outbound: &mut Outbound,
@@ -788,8 +804,11 @@ impl Connection {
         let room = needed.saturating_add(heads_len);
         // A section that can be longer than a slot gets a slot of its own.
         let long = (room > SLOT).then(|| heads(room, &self.budget, NonZeroU32::MIN));
-        let mut long = long.transpose().map_err(|_| LONG)?;
-        if !outbound.fits(long.as_mut().unwrap_or(&mut self.pool), room) {
+        let fits = match long.transpose().map_err(|_| LONG)? {
+            Some(mut long) => outbound.fits(&mut long, room),
+            None => self.fits(outbound, room),
+        };
+        if !fits {
             return Err(FULL);
         }
         // The block goes after the room of its frame headers. Then each fragment moves to its place
@@ -835,7 +854,7 @@ impl Connection {
     /// stream is not open, sent its end, or sent no header section, from an earlier `data` to its
     /// `Event::Sent`, and for an empty `data` with no `end_stream`
     /// ([`Kind::Misuse`](crate::drive::Kind::Misuse)). The empty frame also refuses when the
-    /// output queue or the pool is full ([`Kind::Overload`](crate::drive::Kind::Overload)).
+    /// output queue has no room ([`Kind::Overload`](crate::drive::Kind::Overload)).
     pub fn data(&mut self, outbound: &mut Outbound, stream: u32, data: Lease, end_stream: bool) -> Result<(), Error> {
         self.prefixed(outbound, stream, Prefix::default(), data, end_stream)
     }
@@ -906,7 +925,7 @@ impl Connection {
         while self.streams.ready()
             && self.mark_room()
             && outbound.free() >= 2 + outbound.limit() / DATA_SHARE
-            && outbound.fits(&mut self.pool, HEAD + PREFIX + COPIED + RESERVED)
+            && self.fits(outbound, HEAD + PREFIX + COPIED + RESERVED)
         {
             let Some((stream, prefix, part, end_stream)) = self.streams.next_frame() else {
                 return Ok(false);
@@ -936,9 +955,9 @@ impl Connection {
     /// The connection discards each later frame of the peer on it, and keeps the HPACK state and
     /// the connection window in step.
     ///
-    /// Refuses, and queues nothing, when the output queue or the pool has no room, when the
-    /// stream is not open, and for a server with `REFUSED_STREAM`: each stream that a server
-    /// knows went up to it, so it is not "unprocessed" (section 8.7).
+    /// Refuses, and queues nothing, when the output queue has no room, when the stream is not open,
+    /// and for a server with `REFUSED_STREAM`: each stream that a server knows went up to it, so it is
+    /// not "unprocessed" (section 8.7).
     pub fn reset(&mut self, outbound: &mut Outbound, stream: u32, code: ErrorCode) -> Result<(), Error> {
         self.streams.resettable(stream, code)?;
         self.reset_stream(outbound, stream, code)
@@ -997,14 +1016,9 @@ impl Connection {
     /// two for each entry of `outbound`, charged to `budget`. A batch of small frames can fill them:
     /// then DATA and the end of a stream wait until the transport accepts output.
     pub(crate) fn track(&mut self, outbound: &Outbound, budget: &Budget) -> Result<(), Error> {
-        let (ring, charge) = storage(outbound.limit().saturating_mul(2), budget).ok_or(Error::new(
-            ErrorKind::Overload,
-            "the budget or the memory refused the marks of the output",
-        ))?;
-        self.marks = Some(Marks {
-            ring: VecDeque::from(ring),
-            _charge: charge,
-        });
+        let limit = NonZeroUsize::new(outbound.limit().saturating_mul(2)).unwrap_or(NonZeroUsize::MIN);
+        let (ring, _charge) = reserve(limit, budget)?;
+        self.marks = Some(Marks { ring, limit, _charge });
         Ok(())
     }
 
@@ -1020,17 +1034,20 @@ impl Connection {
     }
 
     /// Whether a new mark has room: always, when the application tracks no delivery.
-    fn mark_room(&self) -> bool {
-        !self.marks.as_ref().is_some_and(Marks::full)
+    fn mark_room(&mut self) -> bool {
+        self.marks.as_mut().is_none_or(|marks| {
+            let count = marks.ring.len() + 1;
+            grow(&mut marks.ring, count, marks.limit.get())
+        })
     }
 
     /// Records the frame on `stream` that ends with the last byte of `outbound`.
     fn mark(&mut self, outbound: &Outbound, stream: u32, payload: u32, end_stream: bool) {
+        assert!(
+            self.mark_room(),
+            "each push of a marked frame checks the room of the marks"
+        );
         if let Some(marks) = &mut self.marks {
-            assert!(
-                !marks.full(),
-                "each push of a marked frame checks the room of the marks"
-            );
             marks.ring.push_back(Mark {
                 stream,
                 end: outbound.pushed(),
@@ -1047,11 +1064,11 @@ impl Connection {
     /// the peer can send at most the windows that the limits admit.
     ///
     /// Release the bytes of a stream that ended too. Refuses, and changes nothing, when the
-    /// consumer of the stream or of the connection holds fewer bytes, and when the output queue or
-    /// the pool has no room for the frames.
+    /// consumer of the stream or of the connection holds fewer bytes, and when the output queue has no
+    /// room for the frames.
     pub fn release(&mut self, outbound: &mut Outbound, stream: u32, bytes: u32) -> Result<(), Error> {
         self.writable(outbound)?;
-        let room = if outbound.fits(&mut self.pool, CONTROL) { 2 } else { 0 };
+        let room = if self.fits(outbound, CONTROL) { 2 } else { 0 };
         for (stream, increment) in self.streams.release(stream, bytes, room)?.into_iter().flatten() {
             put(outbound, &Frame::WindowUpdate { stream, increment });
         }
@@ -1065,7 +1082,7 @@ impl Connection {
     /// with `NO_ERROR` and the last stream 2^31 - 1, and a PING with [`SHUTDOWN_PING`]. At its
     /// answer, the server sends GOAWAY with the last stream that went up, and discards each later
     /// stream. Thus no request in flight is lost. Refuses, and queues nothing, when the output
-    /// queue or the pool has no room. A second call changes nothing.
+    /// queue has no room. A second call changes nothing.
     pub fn shutdown(&mut self, outbound: &mut Outbound) -> Result<(), Error> {
         self.writable(outbound)?;
         if self.streams.drain != Drain::Open {
@@ -1099,9 +1116,19 @@ impl Connection {
         if self.flush(outbound) { Ok(()) } else { Err(FULL) }
     }
 
-    /// Queues the control frame `frame`. Refuses when the output queue or the frame pool is full.
+    /// Finds `room` free bytes for frames in `outbound`. With no memory for a slot, the connection cannot
+    /// answer, so it ends, and no GOAWAY can tell it to the peer.
+    fn fits(&mut self, outbound: &mut Outbound, room: usize) -> bool {
+        self.frames.fits(outbound, room).unwrap_or_else(|refused| {
+            self.owed = None;
+            self.end.get_or_insert(Err(refused));
+            false
+        })
+    }
+
+    /// Queues the control frame `frame`. Refuses when the output queue is full.
     fn control(&mut self, outbound: &mut Outbound, frame: &Frame<'_>) -> Result<(), Error> {
-        if !outbound.fits(&mut self.pool, CONTROL) {
+        if !self.fits(outbound, CONTROL) {
             return Err(FULL);
         }
         put(outbound, frame);
@@ -1787,8 +1814,8 @@ fn put(outbound: &mut Outbound, frame: &Frame<'_>) {
     outbound.fill(0, |out| frame.write(out).expect("the slot has the room of the frame"));
 }
 
-/// The refusal of a full output queue or frame pool.
-pub(super) const FULL: Error = Error::new(ErrorKind::Overload, "the output queue or the frame pool is full");
+/// The refusal of a full output queue, or while the queue has the bytes of each frame slot.
+pub(super) const FULL: Error = Error::new(ErrorKind::Overload, "the output queue is full");
 
 /// The refusal of a header section that needs a region of its own. No output frees that region, so
 /// a call does not wait for it.

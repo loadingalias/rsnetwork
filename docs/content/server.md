@@ -59,8 +59,8 @@ of 30 seconds for the TLS handshake and for each request head, and a [linger](#l
 `Http::plain(limits, clock, &budget)` makes a server over TCP, of the version of
 `limits.cleartext`. `Cleartext::Http2` takes HTTP/2 with prior knowledge (RFC 9113, section 3.3):
 the client sends the HTTP/2 preface first. HTTP/2 has no upgrade from HTTP/1.1. Each constructor
-refuses with `Kind::Overload`, and allocates nothing, when the budget cannot pay. Over TLS, the
-server charges the engine of the selected version after the handshake.
+refuses with `Kind::Overload` when the budget cannot pay. Over TLS, the server charges the engine of
+the selected version after the handshake.
 
 ## Serve requests
 

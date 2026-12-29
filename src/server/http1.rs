@@ -1,12 +1,14 @@
 //! The exchanges of a server connection on HTTP/1.1: one stream at a time.
 
-use rstypes::buffer::{Lease, Pool};
-use rstypes::time::Instant;
+use rstypes::buffer::Lease;
+use rstypes::time::{Deadline, Instant};
 
 use super::{Delivery, Http, Protocol, Response};
 use crate::body::{Consumer, Outcome};
 use crate::drive::{Accepted, Error, Kind, Outbound, misuse};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
+use crate::hpack::rest_due;
+use crate::link::Slots;
 use crate::message::{RequestHead, Stream};
 use crate::value::{Field, MethodKind, Status};
 
@@ -37,7 +39,9 @@ struct Track {
 pub(crate) struct H1 {
     /// The regions of response heads and trailer sections: two slots of `head_bytes`. A slot
     /// comes back when the transport takes its bytes.
-    heads: Pool,
+    heads: Slots,
+    /// The time at which the slots rest: 1 s after the first drive that found no exchange.
+    rest: Option<Deadline>,
     state: State,
     /// A request head that came while the response before it went out.
     pub(super) next: Option<RetainedRequest>,
@@ -56,9 +60,10 @@ pub(crate) struct H1 {
 }
 
 impl H1 {
-    pub(super) const fn new(heads: Pool) -> Self {
+    pub(super) const fn new(heads: Slots) -> Self {
         Self {
             heads,
+            rest: None,
             state: State::Idle,
             next: None,
             method: MethodKind::Other,
@@ -69,6 +74,20 @@ impl H1 {
             open: false,
             changed: false,
         }
+    }
+
+    /// Gives the memory of the slots back, also those of `engine`, when no exchange was in flight for
+    /// 1 s. Gives the deadline of that rest.
+    pub(super) fn rest(&mut self, engine: &mut h1::Server, now: Option<Instant>) -> Option<Deadline> {
+        match now.filter(|_| self.heads.holds() && self.state != State::Exchange) {
+            None => self.rest = None,
+            Some(now) if rest_due(&mut self.rest, now) => {
+                self.heads.rest();
+                engine.rest();
+            }
+            Some(_) => {}
+        }
+        self.rest
     }
 
     /// Whether `stream` is the stream of the last exchange.
@@ -180,6 +199,7 @@ impl Http {
             return Ok(None);
         };
         h1.state = State::Exchange;
+        h1.rest = None;
         h1.method = MethodKind::of(head.head().method());
         h1.accepted = false;
         h1.body = Consumer::new();
@@ -213,7 +233,7 @@ impl Http {
         let Response { status, fields, length } = *response;
         let method = self.h1().method;
         let switches = response.switches(method)?;
-        let Ok(head) = self.h1().heads.acquire() else {
+        let Some(head) = self.h1().heads.acquire()? else {
             return Ok(false);
         };
         let base = self.link.accepted().payload;
@@ -292,10 +312,10 @@ impl Http {
         now: Instant,
     ) -> Result<bool, Error> {
         self.h1_responding(stream)?;
-        if self.h1_parts().1.free() == 0 {
+        if !self.h1_parts().1.room(1) {
             return Ok(false);
         }
-        let Ok(region) = self.h1().heads.acquire() else {
+        let Some(region) = self.h1().heads.acquire()? else {
             return Ok(false);
         };
         let (engine, outbound) = self.h1_parts();
@@ -369,7 +389,7 @@ impl Http {
     /// Answers the request that waits, which the application did not see, with `503` and
     /// `connection: close`. Gives `false` when no head region is free yet.
     fn h1_refuse(&mut self, now: Instant) -> Result<bool, Error> {
-        let Ok(region) = self.h1().heads.acquire() else {
+        let Some(region) = self.h1().heads.acquire()? else {
             return Ok(false);
         };
         let (engine, outbound) = self.h1_parts();

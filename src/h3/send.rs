@@ -1,17 +1,18 @@
 //! Admission and ordered output for the three critical streams and each request.
 
-use core::alloc::Layout;
+use core::mem;
 use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::VecDeque;
 
-use super::connection::{Code, Connection, Error, Limits, Phase, ROOM, Scratch, copy, empty, misuse, send_priority};
+use super::connection::{Code, Connection, Error, Limits, Phase, ROOM, copy, empty, misuse, send_priority};
 use super::frame::{Header, Kind};
-use crate::buffer::{Buffer as _, Lease, Pool, WriteLoan};
+use crate::buffer::{Buffer as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
-use crate::drive::storage;
+use crate::drive::{grow, places};
 use crate::h2::message;
-use crate::message::{LEASE_REFUSED, charged, lease_size, region};
+use crate::link::Slots;
+use crate::message::{LEASE_REFUSED, charged, lease_charge, lease_size, region};
 use crate::priority::Priority;
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
@@ -32,21 +33,24 @@ pub(super) const REQUEST_PRIORITY: quic::Priority = send_priority(Priority::DEFA
 
 struct Critical {
     id: Option<StreamId>,
-    bytes: Scratch,
+    /// The bytes that wait for [`Connection::flush`].
+    bytes: WriteLoan<Vec<u8>>,
     waiting: bool,
     busy: bool,
     staged: u64,
     acknowledged: u64,
+    _charge: Permit,
 }
 impl Critical {
     fn new(cap: usize, budget: &Budget) -> Result<Self, Error> {
         Ok(Self {
             id: None,
-            bytes: Scratch::new(cap, budget)?,
+            bytes: WriteLoan::new(Vec::new()),
             waiting: false,
             busy: false,
             staged: 0,
             acknowledged: 0,
+            _charge: lease_charge(cap, budget).ok_or(ROOM)?,
         })
     }
 }
@@ -59,6 +63,8 @@ struct Write {
 
 pub(super) struct Output {
     critical: [Critical; CRITICAL_STREAMS],
+    /// The room of the bytes that wait for each critical stream: [`Limits::control_bytes`].
+    room: usize,
     writes: VecDeque<Write>,
     _places: Permit,
     attempts: usize,
@@ -69,7 +75,7 @@ pub(super) struct Output {
     encoder_room: usize,
     /// A slot of [`HEADER`] bytes for each place of `writes`: for the header of a DATA frame, and
     /// for a few bytes of a critical stream. Other bytes copy into a region of their own.
-    headers: Pool,
+    headers: Slots,
     /// The part of the budget that only the frames of this connection use, while the budget is
     /// full: it has room for one frame of [`Limits::control_bytes`]. The units of a frame come
     /// back when the peer acknowledged it.
@@ -81,10 +87,7 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let count = limits.requests.checked_add(CRITICAL_STREAMS).ok_or(ROOM)?;
-        let (writes, places) = storage::<Write>(count, budget).ok_or(ROOM)?;
-        let writes = VecDeque::from(writes);
         let slots = u32::try_from(count).ok().and_then(NonZeroU32::new).ok_or(ROOM)?;
-        let headers = Pool::new(budget, slots, Layout::new::<[u8; HEADER]>()).map_err(|_| ROOM)?;
         let units = NonZeroU64::new(lease_size::<Permit>(limits.control_bytes)).ok_or(ROOM)?;
         let charge = budget.reserve(units.get().saturating_add(Budget::ALLOCATION_BYTES));
         Ok(Self {
@@ -93,14 +96,15 @@ impl Output {
                 Critical::new(limits.control_bytes, budget)?,
                 Critical::new(limits.control_bytes, budget)?,
             ],
-            writes,
-            _places: places,
+            room: limits.control_bytes,
+            writes: VecDeque::new(),
+            _places: places::<Write>(count, budget).ok_or(ROOM)?,
             attempts: 0,
             storage_reserve: 0,
             flow_reserve: 0,
             encoder_pending: 0,
             encoder_room: 0,
-            headers,
+            headers: Slots::new(slots, HEADER, budget)?,
             _reserve: charge.map_err(|_| ROOM)?,
             reserve: Budget::try_new(units).map_err(|_| ROOM)?,
             starved: None,
@@ -122,8 +126,36 @@ impl Output {
     pub(super) fn critical(&self, id: StreamId) -> Option<usize> {
         self.critical.iter().position(|c| c.id == Some(id))
     }
+    /// The bytes that wait for critical stream `k`. The first call takes their memory, and they have no
+    /// room when the allocator refuses it.
     pub(super) fn loan(&mut self, k: usize) -> &mut WriteLoan<Vec<u8>> {
-        &mut self.critical[k].bytes.loan
+        let loan = &mut self.critical[k].bytes;
+        let mut bytes = Vec::new();
+        if loan.capacity() == 0 && bytes.try_reserve_exact(self.room).is_ok() {
+            *loan = WriteLoan::new(bytes);
+        }
+        loan
+    }
+    /// Whether the output can hold a write of each critical stream and of `requests` requests.
+    pub(super) fn grow(&mut self, requests: usize, limit: usize) -> bool {
+        grow(&mut self.writes, CRITICAL_STREAMS + requests, CRITICAL_STREAMS + limit)
+    }
+    /// Whether the output has memory that a rest gives back.
+    pub(super) fn holds(&self) -> bool {
+        self.headers.holds() || self.critical.iter().any(|c| c.bytes.capacity() > 0)
+    }
+    /// Gives back the memory that no write uses. The writes of the critical streams keep their places.
+    pub(super) fn rest(&mut self) {
+        self.headers.rest();
+        for c in &mut self.critical {
+            if c.bytes.filled().is_empty() {
+                c.bytes = WriteLoan::new(Vec::new());
+            }
+        }
+        let mut writes = VecDeque::new();
+        if self.writes.is_empty() && grow(&mut writes, CRITICAL_STREAMS, CRITICAL_STREAMS) {
+            self.writes = writes;
+        }
     }
     pub(super) fn ack(&mut self, id: StreamId, offset: u64) {
         if let Some(k) = self.critical(id) {
@@ -138,7 +170,7 @@ impl Output {
             || self
                 .critical
                 .iter()
-                .any(|c| !c.busy && !c.waiting && !c.bytes.loan.filled().is_empty())
+                .any(|c| !c.busy && !c.waiting && !c.bytes.filled().is_empty())
     }
     fn push(&mut self, w: Write) {
         assert!(self.writes.len() < self.writes.capacity());
@@ -155,6 +187,9 @@ impl Connection {
         if q.streams_left(Direction::Unidirectional) < CRITICAL_STREAMS as u64 {
             return Err(Code::StreamCreation.into());
         }
+        if !self.out.grow(0, self.limits.requests) {
+            return Err(ROOM.into());
+        }
         let limit = usize::try_from(q.local_limits().send_bytes_max).unwrap_or(usize::MAX);
         self.out.storage_reserve = (limit / 4).max(usize::from(limit >= 2)).min(self.limits.control_bytes);
         for (k, prefix) in [(CONTROL, 0), (ENCODER, 2), (DECODER, 3)] {
@@ -167,7 +202,9 @@ impl Connection {
                 },
             )?;
             self.out.critical[k].id = Some(stream);
-            assert_eq!(self.out.loan(k).fill_from(&[prefix]), 1);
+            if self.out.loan(k).fill_from(&[prefix]) == 0 {
+                return Err(ROOM.into());
+            }
             self.log(|trace, now| trace.h3_stream(now, Initiator::Local, stream.get(), u64::from(prefix)));
         }
         self.out.encoder_pending = 1; // The encoder stream starts with its type.
@@ -294,6 +331,7 @@ impl Connection {
         {
             return Ok(None);
         }
+        self.grow()?;
         let id = q.open_early(Direction::Bidirectional)?;
         if let Some(id) = id {
             q.set_priority(id, REQUEST_PRIORITY)?;
@@ -576,7 +614,7 @@ impl Connection {
                 .out
                 .critical
                 .iter()
-                .all(|c| c.bytes.loan.filled().is_empty() && !c.busy && c.acknowledged >= c.staged)
+                .all(|c| c.bytes.filled().is_empty() && !c.busy && c.acknowledged >= c.staged)
     }
 
     /// Leaves connection credit for a GOAWAY and a decoder instruction, including their largest identifiers.
@@ -605,14 +643,17 @@ impl Connection {
                 ..
             } = &mut self.out;
             let c = &mut critical[k];
-            if c.busy || c.bytes.loan.filled().is_empty() {
+            if c.busy || c.bytes.filled().is_empty() {
                 continue;
             }
             let id = c.id.expect("the critical streams started");
-            let Some(first) = c.bytes.drain(headers, [&self.budget, reserve]) else {
+            let Some(first) = copy(c.bytes.filled(), headers, [&self.budget, reserve]) else {
                 c.waiting = true;
                 continue;
             };
+            let mut bytes = mem::replace(&mut c.bytes, WriteLoan::new(Vec::new())).into_inner();
+            bytes.clear();
+            c.bytes = WriteLoan::new(bytes);
             c.waiting = false;
             c.staged = c
                 .staged

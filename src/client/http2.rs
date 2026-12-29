@@ -1,12 +1,16 @@
 //! The HTTP/2 client: many requests at a time on one connection.
 
+use std::collections::VecDeque;
+
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Hints, Informational, Limits, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{CapacityWait, Error, Inbound, Kind, NOT_OPEN, Outbound, Turn, misuse, queued, storage};
+use crate::drive::{
+    CapacityWait, Error, Inbound, Kind, NO_PLACE, NOT_OPEN, Outbound, Turn, grow, misuse, place, places, queued,
+};
 use crate::h1;
 use crate::h2::Role;
 use crate::h2::frame::ErrorCode;
@@ -47,6 +51,11 @@ impl Engine for Session {
     fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
         self.connection().capacity_wait()
     }
+}
+
+/// The index of the exchange of `stream`.
+fn find(exchanges: &VecDeque<Exchange>, stream: u64) -> Option<usize> {
+    place(exchanges, stream, 2, |exchange| exchange.id.into()).ok()
 }
 
 /// One exchange of the connection.
@@ -155,7 +164,9 @@ pub struct Http2 {
     clock: ClockDomain,
     limits: Limits,
     scheme: Scheme<'static>,
-    exchanges: Vec<Exchange>,
+    exchanges: VecDeque<Exchange>,
+    /// The most exchanges. The charge pays for the place of each one.
+    limit: usize,
     _charge: Permit,
     /// The failure that ended the client before its connection did.
     end: Option<Error>,
@@ -227,11 +238,8 @@ impl Http2 {
         (clock, limits, budget): (ClockDomain, Limits, &Budget),
         scheme: Scheme<'static>,
     ) -> Result<Self, Error> {
-        let count = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
-        let (exchanges, charge) = storage(count, budget).ok_or(Error::new(
-            Kind::Overload,
-            "the budget or the memory refused the table of the streams",
-        ))?;
+        let limit = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
+        let charge = places::<Exchange>(limit, budget).ok_or(NO_PLACE)?;
         Ok(Self {
             link: link(),
             #[cfg(feature = "tls")]
@@ -239,7 +247,8 @@ impl Http2 {
             clock,
             limits,
             scheme,
-            exchanges,
+            exchanges: VecDeque::new(),
+            limit,
             _charge: charge,
             end: None,
             closing: false,
@@ -331,7 +340,8 @@ impl Http2 {
         }
         message::sendable(fields)?;
         self.settle()?;
-        if self.exchanges.len() == self.exchanges.capacity() && !self.evict()? {
+        let count = self.exchanges.len() + 1;
+        if !grow(&mut self.exchanges, count, self.limit) && !self.evict()? {
             return Ok(None);
         }
         let mut digits = [0; 20];
@@ -354,7 +364,7 @@ impl Http2 {
             return Ok(None);
         };
         let stream = Stream(u64::from(id));
-        self.exchanges.push(Exchange {
+        self.exchanges.push_back(Exchange {
             id,
             waits: Waits::new(),
             deadline,
@@ -371,7 +381,7 @@ impl Http2 {
             left: false,
             changed: false,
         });
-        if let Some(exchange) = self.exchanges.last_mut() {
+        if let Some(exchange) = self.exchanges.back_mut() {
             exchange.inflow.watch(self.watch.ends(stream));
         }
         self.watch.opened(stream);
@@ -692,9 +702,7 @@ impl Http2 {
     }
 
     fn find(&self, stream: Stream) -> Option<usize> {
-        self.exchanges
-            .iter()
-            .position(|exchange| u64::from(exchange.id) == stream.0)
+        find(&self.exchanges, stream.0)
     }
 
     /// Refuses a call after the end of the client, and a time on another clock.
@@ -887,8 +895,8 @@ impl Http2 {
         };
         let budget = self.link.engine_ref().budget();
         let body_bytes = self.limits.body.body_bytes;
-        let at = |exchanges: &mut [Exchange], stream: u32| {
-            let index = exchanges.iter().position(|exchange| exchange.id == stream)?;
+        let at = |exchanges: &mut VecDeque<Exchange>, stream: u32| {
+            let index = find(exchanges, stream.into())?;
             exchanges[index].changed = true;
             Some(index)
         };

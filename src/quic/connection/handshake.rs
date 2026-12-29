@@ -285,8 +285,8 @@ impl Connection {
             ),
             _ => (false, false),
         };
-        let identity = common.peer_identity();
-        let (peer, evidence) = (memory::chain_bytes(identity), memory::end_entity_bytes(identity));
+        let peer = memory::chain_bytes(common.peer_identity());
+        let evidence = memory::evidence_bytes(common);
         let facts = Facts::of(common, ech_accepted, &self.report)?.ok_or(Error::new(
             Kind::Unsupported,
             "rustls did not give the facts of the QUIC handshake",

@@ -463,8 +463,9 @@ fn each_change_before_the_owner_runs_wakes_one_call_that_waits_for_a_place() {
     assert_eq!((held.wakes(), next.wakes()), (1, 1));
 }
 
-/// The deadline of a new request wakes the owner of the I/O, and a change comes before the owner
-/// runs. The next wait of the owner wakes the handle that waits for the connection.
+/// The deadline of a new request comes before the deadline that the owner of the I/O waits for, the rest
+/// of the connection. So it wakes the owner, and a change comes before the owner runs. The next wait of
+/// the owner wakes the handle that waits for the connection.
 #[test]
 fn a_change_before_the_owner_runs_reaches_the_handle_that_waits_for_the_connection() {
     let mut shared = Shared::new(Memory::new(8));
@@ -473,7 +474,7 @@ fn a_change_before_the_owner_runs_reaches_the_handle_that_waits_for_the_connecti
     let drive = |client: &mut client::Http2, now| client.drive(now).map(|()| None::<()>);
     assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Drives);
     assert_eq!(poll(&mut shared, &mut watch, drive), Polled::Waits);
-    send(&mut shared, later());
+    send(&mut shared, Deadline::at(at(500)));
     assert_eq!((owner.wakes(), watch.wakes()), (1, 0));
     waking(|wakes| shared.change(|_| (), wakes));
     assert_eq!(poll(&mut shared, &mut owner, drive), Polled::Drives);

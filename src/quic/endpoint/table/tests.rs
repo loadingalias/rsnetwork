@@ -1,4 +1,3 @@
-use core::hash::BuildHasher as _;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZeroU64;
 
@@ -33,40 +32,44 @@ fn chosen_initial_ids_keep_lookup_work_bounded_and_change_placement_with_the_end
             &budget,
         )
         .unwrap();
-        for (i, key) in ids.iter().enumerate() {
-            assert!(table.insert(*key, i));
+        for (key, slot) in ids.iter().zip(0..) {
+            table.insert(key, slot);
         }
         table
     };
     let mut structured = build(&chosen, 1);
     let baseline = build(&random, 1);
     let independent = build(&chosen, 2);
-    let position = |table: &Table<Key, usize>, key: &Key| {
-        let hash = table.key.hash_one(key);
-        let slot = table.position(hash, |found| found == key).unwrap();
-        (
-            slot,
-            1 + (slot.wrapping_sub(table.home(hash)) & (table.slots.len() - 1)),
-        )
+    let position = |table: &Table, key: &Key, slot: u16| {
+        let hash = table.hash(key);
+        let at = table.seek(hash, |found| found == slot);
+        (at, 1 + (at.wrapping_sub(table.home(hash)) & (table.places.len() - 1)))
     };
     let equal = chosen
         .iter()
-        .filter(|k| position(&structured, k).0 == position(&independent, k).0)
+        .zip(0..)
+        .filter(|(k, slot)| position(&structured, k, *slot).0 == position(&independent, k, *slot).0)
         .count();
     assert!(
         equal < COUNT / 4,
         "{equal} of {COUNT} chosen IDs retained their slot across independent endpoint keys"
     );
-    let visits = |table: &Table<Key, usize>, ids: &[Key]| ids.iter().map(|k| position(table, k).1).sum::<usize>();
+    let visits = |table: &Table, ids: &[Key]| {
+        let work = ids.iter().zip(0..).map(|(k, slot)| position(table, k, slot).1);
+        work.sum::<usize>()
+    };
     let (a, b) = (visits(&structured, &chosen), visits(&baseline, &random));
     assert!(
         a <= 2 * b,
         "{a} chosen-ID slot visits exceed twice {b} random-ID visits"
     );
-    for k in chosen.iter().step_by(2) {
-        structured.remove(k);
+    for (k, slot) in chosen.iter().zip(0..).step_by(2) {
+        structured.remove(k, slot);
     }
-    for (i, k) in chosen.iter().enumerate() {
-        assert_eq!(structured.get(k), (i % 2 == 1).then_some(i));
+    for (k, slot) in chosen.iter().zip(0..) {
+        assert_eq!(
+            structured.find(k, |found| found == slot),
+            (slot % 2 == 1).then_some(slot)
+        );
     }
 }

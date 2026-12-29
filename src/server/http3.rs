@@ -2,6 +2,7 @@
 //! one QUIC connection.
 
 use core::mem;
+use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
@@ -9,7 +10,7 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{BodyEnd, Closed, Delivery, Expect, Response};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{Error, Kind, NOT_OPEN, misuse, storage};
+use crate::drive::{Error, Kind, NO_PLACE, NOT_OPEN, grow, misuse, place, places, rest};
 use crate::h1;
 use crate::h2::message::{self, CHUNK_WAITS};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX, each_end};
@@ -142,7 +143,9 @@ impl Exchange {
 #[derive(Debug)]
 pub struct Http3 {
     h3: h3::Connection,
-    exchanges: Vec<Exchange>,
+    exchanges: VecDeque<Exchange>,
+    /// The most exchanges. The charge pays for the place of each one.
+    limit: usize,
     _charge: Permit,
     /// The QUIC event that the engine did not take yet.
     input: Option<quic::Event>,
@@ -172,14 +175,11 @@ impl Http3 {
         budget: &Budget,
     ) -> Result<Self, Error> {
         let h3 = h3::Connection::new(transport, limits, budget)?;
-        let (exchanges, charge) = storage(limits.requests, budget).ok_or(Error::new(
-            Kind::Overload,
-            "the budget or the memory refused the table of the streams",
-        ))?;
         Ok(Self {
             h3,
-            exchanges,
-            _charge: charge,
+            exchanges: VecDeque::new(),
+            limit: limits.requests,
+            _charge: places::<Exchange>(limits.requests, budget).ok_or(NO_PLACE)?,
             input: None,
             clock,
             budget: budget.clone(),
@@ -218,8 +218,7 @@ impl Http3 {
         Ok(())
     }
 
-    /// The time to drive the server with no event: of the shutdown, and of the rest of the QPACK
-    /// encoder.
+    /// The time to drive the server with no event: of the shutdown, and of its rest.
     pub fn deadline(&self) -> Option<Deadline> {
         if self.ended {
             return None;
@@ -624,7 +623,7 @@ impl Http3 {
         if self.ended {
             return Ok(());
         }
-        let result = self.settle(q);
+        let mut result = self.settle(q);
         for _ in 0..TURNS_MAX {
             let step = match result.and_then(|()| self.h3.drive(q, &mut self.input, now).map_err(Error::from)) {
                 Ok(step) => step,
@@ -641,13 +640,16 @@ impl Http3 {
                     if self.h3.regained() {
                         self.exchanges.iter_mut().for_each(|exchange| exchange.changed = true);
                     }
+                    if self.h3.at_rest() {
+                        rest(&mut self.exchanges);
+                    }
                     if self.shutdown.is_some() && self.h3.drained() {
                         self.close_quic(q, now);
                     }
                     return Ok(());
                 }
                 Step::Again => {}
-                Step::Event(event) => self.on(event),
+                Step::Event(event) => result = self.on(event),
             }
         }
         let error = Error::new(Kind::Overload, "the HTTP/3 engine did not reach a wait");
@@ -748,8 +750,24 @@ impl Http3 {
         Ok(())
     }
 
+    /// Adds `exchange` in the order of the identifiers, and gives its index. Refuses when the allocator
+    /// has no space for it.
+    fn push(&mut self, exchange: Exchange) -> Result<usize, Error> {
+        let count = self.exchanges.len() + 1;
+        assert!(
+            count <= self.limit,
+            "the engine carries at most as many requests as the table holds"
+        );
+        if !grow(&mut self.exchanges, count, self.limit) {
+            return Err(NO_PLACE);
+        }
+        let (Ok(index) | Err(index)) = place(&self.exchanges, exchange.id.get(), 4, |exchange| exchange.id.get());
+        self.exchanges.insert(index, exchange);
+        Ok(index)
+    }
+
     /// Takes one event of the engine.
-    fn on(&mut self, event: Event) {
+    fn on(&mut self, event: Event) -> Result<(), Error> {
         let (id, part) = match event {
             Event::Request(id, head) => {
                 let mut exchange = Exchange::new(id, Stage::Refused, self.body_bytes);
@@ -764,23 +782,21 @@ impl Http3 {
                     }
                     exchange.stage = Stage::Fresh(head);
                 }
-                assert!(
-                    self.exchanges.len() < self.exchanges.capacity(),
-                    "the engine carries at most as many requests as the table holds"
-                );
-                self.exchanges.push(exchange);
-                return;
+                return self.push(exchange).map(drop);
             }
             Event::Body(id, part) => (id, Some(part)),
             Event::Stopped(id, _) => (id, None),
-            Event::Closed(result) => return self.end(result),
-            Event::Settings(_) | Event::GoAway(_) | Event::Informational(..) | Event::Response(..) => return,
+            Event::Closed(result) => {
+                self.end(result);
+                return Ok(());
+            }
+            Event::Settings(_) | Event::GoAway(_) | Event::Informational(..) | Event::Response(..) => return Ok(()),
         };
-        // A stream that the engine refused before its head still needs its retire.
-        let index = self.find(Stream(id.get())).unwrap_or_else(|| {
-            self.exchanges.push(Exchange::new(id, Stage::Refused, self.body_bytes));
-            self.exchanges.len() - 1
-        });
+        let index = match self.find(Stream(id.get())) {
+            Some(index) => index,
+            // A stream that the engine refused before its head still needs its retire.
+            None => self.push(Exchange::new(id, Stage::Refused, self.body_bytes))?,
+        };
         let exchange = &mut self.exchanges[index];
         exchange.changed = true;
         match part {
@@ -826,6 +842,7 @@ impl Http3 {
                 }
             }
         }
+        Ok(())
     }
 
     /// The connection ended with `result`: each exchange in flight ends with it.

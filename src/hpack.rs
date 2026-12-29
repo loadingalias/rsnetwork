@@ -100,10 +100,10 @@ pub(crate) use huffman::Case;
 pub use decoder::{Decoder, Flow, Sink, Text};
 pub use encoder::Encoder;
 
-/// The time with no open stream after which the HTTP/2 and HTTP/3 engines rest their encoders:
-/// [`Encoder::rest`] and [`qpack::Encoder::rest`](crate::qpack::Encoder::rest) free the lines
-/// that an encoder keeps while its table has no room. A connection that takes requests more often
-/// keeps the lines, and an idle connection holds none of them.
+/// The time with no open exchange after which a server connection and the HTTP/2 and HTTP/3 engines
+/// rest: they free their tables and output regions, and the lines that [`Encoder::rest`] and
+/// [`qpack::Encoder::rest`](crate::qpack::Encoder::rest) free. A connection that takes requests more
+/// often keeps this memory, and an idle connection holds none of it.
 pub const REST_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
 
 /// Whether the delay of `rest` passed at `now`: then the encoder rests, and the delay ends. The
