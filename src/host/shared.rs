@@ -26,7 +26,6 @@ use core::cell::Cell;
 use core::task::Waker;
 use std::collections::VecDeque;
 
-use crate::body::{Outcome, Read};
 use crate::drive::Error;
 use crate::host::{Io, Wait, leave_order};
 use crate::message::Stream;
@@ -256,7 +255,7 @@ impl<T: Transport> Shared<T> {
     /// that waits for the connection, the first one of each order that waits for a place, and the
     /// driver: the change can leave work for the transport, for example a reset to send. While the
     /// owner of the I/O runs and no handle waits for a place, its next turn does all of this.
-    pub fn change<R>(&mut self, change: impl FnOnce(&mut T::Connection) -> R, wakes: &mut Vec<Waker>) -> R {
+    pub fn change<R>(&mut self, change: impl FnOnce(&mut T::Connection) -> R, wakes: &mut Wakes) -> R {
         let result = change(self.transport.connection_mut());
         if self.defers() {
             self.owes_wake = true;
@@ -270,6 +269,13 @@ impl<T: Transport> Shared<T> {
         result
     }
 
+    /// The transport, for a call of the owner of the I/O that needs no turn, while it keeps the drive and
+    /// runs.
+    pub(crate) fn owned(&mut self, owner: &Registration) -> Option<&mut T> {
+        let runs = |driver: &Driver<_>| driver.key == owner.key && driver.armed.is_none();
+        self.driver.as_ref().is_some_and(runs).then_some(&mut self.transport)
+    }
+
     /// Calls the core alone while another handle owns the I/O. Even a call that needs room
     /// leaves the socket to the owner. Without an owner the binding must turn the transport.
     pub(crate) fn follow<V>(
@@ -277,7 +283,7 @@ impl<T: Transport> Shared<T> {
         registration: &mut Registration,
         waker: &Waker,
         call: impl FnOnce(&mut T::Connection) -> Result<Option<V>, Error>,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) -> Option<Step<V, T::Interest>> {
         let driver = self.driver.as_ref()?;
         if !driver.owner || driver.key == registration.key {
@@ -308,7 +314,7 @@ impl<T: Transport> Shared<T> {
         &mut self,
         waits: Waits,
         call: impl FnOnce(&mut T::Connection) -> Result<Option<V>, Error>,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) -> Option<Result<V, Error>> {
         if !self.driver.as_ref().is_some_and(|driver| driver.owner) {
             return None;
@@ -337,7 +343,7 @@ impl<T: Transport> Shared<T> {
         registration: &mut Registration,
         waker: &Waker,
         turn: impl FnOnce(&mut T) -> Result<Turn<V, T::Interest>, Error>,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) -> Step<V, T::Interest> {
         let (key, waits) = (registration.key, registration.waits);
         let turn = turn(&mut self.transport);
@@ -418,7 +424,7 @@ impl<T: Transport> Shared<T> {
     /// or drove the connection, and no call drives it then, the next call that waits wakes to
     /// drive it. When it woke for a place that it did not take, the next call that waits for one
     /// wakes.
-    pub fn leave(&mut self, registration: &Registration, wakes: &mut Vec<Waker>) {
+    pub fn leave(&mut self, registration: &Registration, wakes: &mut Wakes) {
         let key = registration.key;
         let waits = self.waits();
         self.streams.retain(|&(_, waiter, _)| waiter != key);
@@ -458,7 +464,7 @@ impl<T: Transport> Shared<T> {
 
     /// Wakes the handle of each stream that changed, other than `key`, and each handle at the end
     /// of the connection. Gives whether a stream changed.
-    fn changes(&mut self, key: u64, wakes: &mut Vec<Waker>) -> bool {
+    fn changes(&mut self, key: u64, wakes: &mut Wakes) -> bool {
         let mut changed = false;
         let streams = &mut self.streams;
         self.transport.connection_mut().changed(|stream| {
@@ -486,7 +492,7 @@ impl<T: Transport> Shared<T> {
 
     /// The connection moved: wakes each handle that waits for the connection, and the first one
     /// of each order that waits for a place, other than `key`.
-    fn moved(&mut self, key: Option<u64>, wakes: &mut Vec<Waker>) {
+    fn moved(&mut self, key: Option<u64>, wakes: &mut Wakes) {
         self.owes_wake = false;
         self.transport.connection_mut().woke();
         wakes.extend(
@@ -498,7 +504,7 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Wakes the first handle of each order that waits for a place, other than `key`.
-    fn wake_place(&mut self, key: Option<u64>, wakes: &mut Vec<Waker>) {
+    fn wake_place(&mut self, key: Option<u64>, wakes: &mut Wakes) {
         for order in &mut self.places {
             if let Some(index) = order.iter().position(|&(waiter, _)| Some(waiter) != key)
                 && let Some((_, waker)) = order.remove(index)
@@ -510,7 +516,7 @@ impl<T: Transport> Shared<T> {
 
     /// Records that the call of `registration` waits, with `waker`. A wait for a place that woke
     /// keeps its turn: it goes back to the place of its call in the order.
-    fn enter(&mut self, registration: &mut Registration, waker: &Waker, wakes: &mut Vec<Waker>) {
+    fn enter(&mut self, registration: &mut Registration, waker: &Waker, wakes: &mut Wakes) {
         let key = registration.key;
         let stream = match registration.waits {
             Waits::Stream(stream) | Waits::Head(stream) => Some(stream),
@@ -552,7 +558,7 @@ impl<T: Transport> Shared<T> {
 
     /// Wakes the driver when the connection waits for an event that its last turn does not wait
     /// for, or has more work now (`None`). Its next turn waits for each event again.
-    fn rearm(&mut self, interest: Option<T::Interest>, wakes: &mut Vec<Waker>) {
+    fn rearm(&mut self, interest: Option<T::Interest>, wakes: &mut Wakes) {
         if let Some(driver) = &mut self.driver
             && let Some(armed) = driver.armed
             && interest.is_none_or(|interest| !armed.covers(interest))
@@ -565,7 +571,7 @@ impl<T: Transport> Shared<T> {
     /// Wakes one call to drive the connection, when none drives it. The call keeps its place, so
     /// a call that drops before it drives wakes the next one. With no call that waits, the
     /// connection leaves the order of its budget.
-    fn vacate(&mut self, wakes: &mut Vec<Waker>) {
+    fn vacate(&mut self, wakes: &mut Wakes) {
         if self.driver.is_some() {
             return;
         }
@@ -588,60 +594,44 @@ impl<T: Transport> Shared<T> {
 }
 
 thread_local! {
-    /// The list of the wakers that a turn of the current thread wakes. It keeps its capacity, so
-    /// a steady exchange allocates no list.
+    /// The list of [`Wakes`] on the current thread. It keeps its capacity, so a steady exchange allocates no
+    /// list.
     static WAKES: Cell<Vec<Waker>> = const { Cell::new(Vec::new()) };
+}
+
+/// The wakers of the handles that a turn wakes. The first one takes the list of the thread, so a turn that
+/// wakes no handle costs nothing.
+#[derive(Debug, Default)]
+pub struct Wakes(Option<Vec<Waker>>);
+
+impl Wakes {
+    /// Adds the waker of one more handle.
+    pub fn push(&mut self, waker: Waker) {
+        // A thread that exits has no list: it takes a new one.
+        let list = self
+            .0
+            .get_or_insert_with(|| WAKES.try_with(Cell::take).unwrap_or_default());
+        list.push(waker);
+    }
+}
+
+impl Extend<Waker> for Wakes {
+    fn extend<I: IntoIterator<Item = Waker>>(&mut self, wakers: I) {
+        wakers.into_iter().for_each(|waker| self.push(waker));
+    }
 }
 
 /// Runs `collect`, which puts the handles to wake in the list and releases the lock of the
 /// connection before it returns, and then wakes them: a waker can call the connection.
-pub fn waking<R>(collect: impl FnOnce(&mut Vec<Waker>) -> R) -> R {
-    // A thread that exits has no list: it takes a new one.
-    let mut wakes = WAKES.try_with(Cell::take).unwrap_or_default();
+pub fn waking<R>(collect: impl FnOnce(&mut Wakes) -> R) -> R {
+    let mut wakes = Wakes::default();
     let result = collect(&mut wakes);
-    // Most turns wake no handle.
-    if !wakes.is_empty() {
-        wakes.drain(..).for_each(Waker::wake);
+    if let Some(mut list) = wakes.0 {
+        list.drain(..).for_each(Waker::wake);
+        // A waker that ran a turn of its own put its list back: this one takes its place.
+        let _replaced = WAKES.try_with(|kept| kept.set(list));
     }
-    // A waker that ran a turn of its own put its list back: this one takes its place.
-    let _replaced = WAKES.try_with(|list| list.set(wakes));
     result
-}
-
-/// What a body read gave, with no borrow: [`Read`] borrows its outcome.
-pub(crate) enum BodyStep {
-    Bytes(usize),
-    Full,
-    Done,
-}
-
-impl BodyStep {
-    /// The step of `read`, or `None` when no byte waits.
-    pub(crate) fn of(read: &Read<'_>) -> Option<Self> {
-        match read {
-            Read::Bytes(count) => Some(Self::Bytes(*count)),
-            Read::Full => Some(Self::Full),
-            Read::Done(_) => Some(Self::Done),
-            Read::Wait => None,
-        }
-    }
-
-    /// The step of `read`, which keeps the outcome of a body that ended in `end`.
-    pub(crate) fn keep(read: &Read<'_>, end: &mut Option<Outcome>) -> Option<Self> {
-        if let Read::Done(outcome) = read {
-            *end = Some(Outcome::clone(outcome));
-        }
-        Self::of(read)
-    }
-
-    /// The read of this step, with the outcome that [`keep`](Self::keep) left in `end`.
-    pub(crate) fn read(self, end: &Option<Outcome>) -> Read<'_> {
-        match self {
-            Self::Bytes(count) => Read::Bytes(count),
-            Self::Full => Read::Full,
-            Self::Done => Read::Done(end.as_ref().expect("the read that ended kept the outcome")),
-        }
-    }
 }
 
 /// Only the connections of this crate give their changed streams.

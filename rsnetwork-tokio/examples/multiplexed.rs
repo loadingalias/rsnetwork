@@ -194,7 +194,7 @@ trait Sent: Send + 'static {
     fn read_into<'a>(
         &'a mut self,
         region: &'a mut WriteLoan<Vec<u8>>,
-    ) -> impl Future<Output = core::result::Result<Read<'a>, Error>>;
+    ) -> impl Future<Output = core::result::Result<Read, Error>>;
     fn write(&mut self, data: &Lease) -> impl Future<Output = core::result::Result<(), Error>>;
     fn finish(&mut self) -> impl Future<Output = core::result::Result<(), Error>>;
     fn collect(
@@ -234,7 +234,7 @@ macro_rules! sent {
             async fn read_into<'a>(
                 &'a mut self,
                 region: &'a mut WriteLoan<Vec<u8>>,
-            ) -> core::result::Result<Read<'a>, Error> {
+            ) -> core::result::Result<Read, Error> {
                 Self::read_into(self, region).await
             }
 

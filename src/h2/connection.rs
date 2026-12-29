@@ -14,13 +14,13 @@ use super::frame::{
     self, ACK, ENABLE_PUSH, END_HEADERS, END_STREAM, Entries, ErrorCode, Fixed, Frame, FrameError, HEAD, Head,
     INITIAL_WINDOW_SIZE, Kind, MAX_STREAM, NO_RFC7540_PRIORITIES, PREFACE, flag,
 };
-use super::message::{self, Discard, Refusal};
+use super::message::{self, Discard, Heads, Refusal};
 use super::stream::{self, Drain, Flow, INITIAL_WINDOW, PREFIX, Prefix, Section, Streams};
 use super::{Limits, Role, SETTINGS_TIMEOUT, Settings};
 use crate::body::Trailers;
 use crate::drive::{
-    Blocked, CapacityWait, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Turn, TurnLimits, Work,
-    grow, reserve,
+    Blocked, CapacityWait, Error, Inbound, Kind as ErrorKind, NOT_OPEN, Outbound, Progress, Received, Turn, TurnLimits,
+    Work, grow, reserve,
 };
 use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
 use crate::link::{Slots, TWO, heads};
@@ -89,7 +89,10 @@ pub const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
 /// The budget pays for the slots and for the state of each stream from [`new`](Self::new) on. The
 /// connection takes their memory as frames and streams come, and gives it back when no stream was open
 /// for [`hpack::REST_DELAY`].
-pub struct Connection {
+///
+/// `X` is what the client and the server of this crate keep with each stream, in the record that the
+/// connection has of it.
+pub struct Connection<X = ()> {
     role: Role,
     /// The settings that the endpoint sent.
     local: Settings,
@@ -106,23 +109,21 @@ pub struct Connection {
     encoder: Encoder,
     /// The limits of the decoder.
     header: hpack::Limits,
-    /// The size of the last received head, and of the last trailer section: the room that the
-    /// next one starts with.
-    predicted: [usize; 2],
+    /// The regions of the received heads.
+    heads: Heads,
     turn: TurnLimits,
     frames: Slots,
     budget: Budget,
     /// Pays for the join of each header block, or waits until the budget can pay.
     capacity: CapacityWait,
     read: Read,
-    /// The bytes of a frame header or of fixed fields that cross two regions.
     carry: Carry,
     /// The header block that the connection reads.
     block: Option<Assembly>,
     /// The answer that waits for room in the output queue.
     owed: Option<Owed>,
-    /// The streams and the flow-control windows.
-    streams: Streams,
+    /// The streams, each with what the application keeps of it, and the flow-control windows.
+    pub(crate) streams: Streams<X>,
     /// The largest `SETTINGS_INITIAL_WINDOW_SIZE` of the peer in the SETTINGS frame that the
     /// connection reads, with the value before the frame.
     window_peak: u32,
@@ -291,18 +292,16 @@ impl fmt::Debug for Event {
 enum Read {
     /// The server reads the client preface: this many of its bytes matched.
     Preface(usize),
-    /// Before a frame header.
-    Head,
-    /// The fixed fields of a frame: this many bytes.
-    Fixed(Head, usize),
+    /// Before the header and the fixed fields of a frame.
+    Frame,
     /// The variable part of a frame: this many more bytes.
     Body(Head, Fixed, u32),
     /// The padding of a frame: this many more bytes.
     Padding(Head, Fixed, u32),
 }
 
-/// The bytes of a frame header, of fixed fields, or of the value of a PRIORITY_UPDATE that the
-/// connection gathers across regions.
+/// The bytes of a frame header with its fixed fields, of a setting, or of the value of a PRIORITY_UPDATE that
+/// cross two regions.
 #[derive(Clone, Copy, Debug)]
 struct Carry {
     bytes: [u8; PRIORITY_VALUE_MAX],
@@ -402,8 +401,9 @@ impl Fault {
 }
 
 /// What a step of the reader found.
-enum Next {
-    Event(Event),
+enum Next<T> {
+    /// An event, and what its taker gave.
+    Event(Option<T>),
     Wait(Blocked),
     /// The turn reached a limit, and work remains.
     Limit,
@@ -426,6 +426,35 @@ impl Connection {
     /// [`Kind::Overload`](crate::drive::Kind::Overload) when the budget, the memory, or the free
     /// room of the queue refuses. A refusal keeps no memory and no charge.
     pub fn new(
+        role: Role,
+        limits: Limits,
+        turn: TurnLimits,
+        outbound: &mut Outbound,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        Self::with(role, limits, turn, outbound, budget)
+    }
+}
+
+impl<X: Default> Connection<X> {
+    /// Makes the connection of `role` for the application API, which keeps `X` with each stream: a stream that
+    /// ended holds its slot until [`close_at`](Self::close_at), and a server tracks the delivery of each stream.
+    pub(crate) fn held(
+        role: Role,
+        limits: Limits,
+        turn: TurnLimits,
+        outbound: &mut Outbound,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        let mut connection = Self::with(role, limits, turn, outbound, budget)?;
+        connection.streams.hold_done = true;
+        if role == Role::Server {
+            connection.track(outbound, budget)?;
+        }
+        Ok(connection)
+    }
+
+    fn with(
         role: Role,
         limits: Limits,
         turn: TurnLimits,
@@ -461,14 +490,14 @@ impl Connection {
             peer_priorities: None,
             decoder: Decoder::new(header, budget)?,
             encoder: Encoder::new(limits.encoder_table_bytes, budget)?,
+            heads: Heads::new(header.list_bytes, budget)?,
             header,
-            predicted: [0; 2],
             turn,
             frames: Slots::new(TWO, SLOT, budget)?,
             budget: budget.clone(),
             capacity: CapacityWait::new(budget)?,
             read: match role {
-                Role::Client => Read::Head,
+                Role::Client => Read::Frame,
                 Role::Server => Read::Preface(0),
             },
             carry: Carry::default(),
@@ -559,17 +588,18 @@ impl Connection {
         outbound: &mut Outbound,
         now: Option<Instant>,
     ) -> (Option<Event>, Turn) {
-        self.drive_with(inbound, outbound, now, Some)
+        self.drive_with(inbound, outbound, now, |_, _, event| Some(event))
     }
 
-    /// A public drive returns the first event. The server puts events in the exchanges until
-    /// the reader must wait or the turn reaches a limit. All events share one work count.
+    /// Drives as [`drive`](Self::drive) does, and gives each event to `take`, with the streams and the place of
+    /// its stream, until it gives a value. Thus a server takes each event of a turn in one drive. An event of
+    /// the connection has no place that counts.
     pub(crate) fn drive_with<T>(
         &mut self,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
         now: Option<Instant>,
-        mut take: impl FnMut(Event) -> Option<T>,
+        mut take: impl FnMut(&mut Streams<X>, usize, Event) -> Option<T>,
     ) -> (Option<T>, Turn) {
         self.expire(now);
         let mut event = None;
@@ -585,9 +615,9 @@ impl Connection {
                 }
                 break Progress::Blocked(Blocked::Output);
             }
-            match self.step(inbound, outbound, &mut work) {
-                Ok(Next::Event(next)) => {
-                    event = take(next);
+            match self.step(inbound, outbound, &mut work, &mut take) {
+                Ok(Next::Event(taken)) => {
+                    event = taken;
                     if event.is_some() || work.reached(&self.turn) {
                         break Progress::Pending;
                     }
@@ -613,9 +643,9 @@ impl Connection {
                 Err(fault) => self.fail(fault),
             }
             while event.is_none()
-                && let Some(stream) = self.take_sent()
+                && let Some((stream, at)) = self.take_sent()
             {
-                event = take(Event::Sent { stream });
+                event = take(&mut self.streams, at, Event::Sent { stream });
                 delivered = true;
             }
         }
@@ -657,17 +687,28 @@ impl Connection {
     /// stream that opens ends it: a stream of the peer stays open until the response went, and
     /// [`open`](Self::open) ends it for a stream of a client. It needs the time of the host.
     fn rest(&mut self, outbound: &mut Outbound, now: Option<Instant>) {
-        let holds = self.frames.holds() || self.streams.rests() || self.encoder.rests();
-        let Some(now) = now.filter(|_| holds && !self.streams.active()) else {
+        let Some(now) = now.filter(|_| self.idle()) else {
             self.rest = None;
             return;
         };
         if hpack::rest_due(&mut self.rest, now) {
             self.frames.rest();
+            self.heads.rest();
             outbound.rest();
             self.streams.rest();
             self.encoder.rest();
         }
+    }
+
+    /// Whether no stream is open, and the connection has memory to give back.
+    fn idle(&self) -> bool {
+        !self.streams.active()
+            && (self.frames.holds() || self.heads.holds() || self.streams.rests() || self.encoder.rests())
+    }
+
+    /// Whether the next drive starts the delay of the rest: the last stream closed after the last drive.
+    pub(crate) fn rests(&self) -> bool {
+        self.rest.is_none() && self.idle()
     }
 
     /// Whether the connection gave its memory back, and took none since.
@@ -722,9 +763,7 @@ impl Connection {
         if self.end.is_some() {
             return Err(Error::new(ErrorKind::Misuse, "the connection ended"));
         }
-        if !self.streams.is_open(stream) {
-            return Err(NOT_OPEN);
-        }
+        self.streams.opened_at(stream)?;
         if self.preface && self.peer_priorities != Some(true) {
             return Ok(());
         }
@@ -751,7 +790,7 @@ impl Connection {
     ) -> Result<u32, Error> {
         self.writable(outbound)?;
         let stream = self.streams.next(self.peer.max_concurrent_streams)?;
-        self.block(outbound, stream, lines, end_stream)?;
+        self.block(outbound, stream, (None, lines), end_stream, &[])?;
         self.streams.opened(stream, end_stream);
         // The stream can close before the next drive: the rest delay starts again after it.
         self.rest = None;
@@ -778,34 +817,82 @@ impl Connection {
     ) -> Result<(), Error> {
         self.writable(outbound)?;
         let interim = stream::interim(lines.clone().next());
-        self.streams.sendable(stream, interim, end_stream)?;
+        let at = self.streams.opened_at(stream)?;
+        self.streams.sendable(at, interim, end_stream)?;
         if end_stream && !self.mark_room() {
             return Err(FULL);
         }
-        self.block(outbound, stream, lines, end_stream)?;
+        self.block(outbound, stream, (None, lines), end_stream, &[])?;
         if end_stream {
             self.mark(outbound, stream, 0, true);
         }
-        self.streams.sent(stream, interim, end_stream);
+        self.streams.sent(at, interim, end_stream, 0);
         Ok(())
     }
 
-    /// Writes a header block on `stream` as its frames, in one region.
+    /// Sends the response section of `head` and `fields` on the stream at `at` of a server, as
+    /// [`headers`](Self::headers) does. `end` is the whole body that ends the stream: at most
+    /// [`COPIED`] bytes go in the region of the section, when no chunk waits before them and the windows
+    /// have the credit. Gives whether the stream sent its end. Else give the body to
+    /// [`prefixed`](Self::prefixed).
+    pub(crate) fn respond<'a>(
+        &mut self,
+        outbound: &mut Outbound,
+        at: usize,
+        (head, fields): (hpack::Response, impl Iterator<Item = FieldLine<'a>> + Clone),
+        end: Option<&[u8]>,
+    ) -> Result<bool, Error> {
+        self.writable(outbound)?;
+        if !self.streams[at].is_open() {
+            return Err(NOT_OPEN);
+        }
+        self.streams.sendable(at, false, false)?;
+        let stream = self.streams[at].id;
+        let body = end.filter(|body| body.len() <= COPIED && self.streams.takes(at, body.len()));
+        if body.is_some() && !self.mark_room() {
+            return Err(FULL);
+        }
+        let mut whole = body.is_some();
+        let lines = (Some(head), fields);
+        let sent = match body {
+            Some(body) if !body.is_empty() => match self.block(outbound, stream, lines.clone(), false, body) {
+                // The section can go alone, in the room that DATA leaves free.
+                Err(FULL) => {
+                    whole = false;
+                    self.block(outbound, stream, lines, false, &[])
+                }
+                sent => sent,
+            },
+            _ => self.block(outbound, stream, lines, whole, &[]),
+        };
+        sent?;
+        let len = body.filter(|_| whole).map_or(0, <[u8]>::len);
+        if whole {
+            self.mark(outbound, stream, narrow(len), true);
+        }
+        self.streams.sent(at, false, whole, len);
+        Ok(whole)
+    }
+
+    /// Writes a header block on `stream` as its frames, and then `body` as the DATA frame that ends the
+    /// stream, when it has a byte, in one region.
     fn block<'a>(
         &mut self,
         outbound: &mut Outbound,
         stream: u32,
-        lines: impl Iterator<Item = FieldLine<'a>> + Clone,
+        (head, lines): (Option<hpack::Response>, impl Iterator<Item = FieldLine<'a>> + Clone),
         end_stream: bool,
+        body: &[u8],
     ) -> Result<(), Error> {
         let max = self.peer.max_frame_size as usize;
-        let needed = self.encoder.needed(lines.clone());
+        let needed = self.encoder.needed(lines.clone()) + head.map_or(0, |_| hpack::Response::LEN_MAX);
         let heads_len = needed.div_ceil(max).max(1).saturating_mul(HEAD);
-        let room = needed.saturating_add(heads_len);
+        let block_room = needed.saturating_add(heads_len);
+        let room = block_room + if body.is_empty() { 0 } else { HEAD + body.len() };
         // A section that can be longer than a slot gets a slot of its own.
         let long = (room > SLOT).then(|| heads(room, &self.budget));
         let fits = match long.transpose().map_err(|_| LONG)? {
-            Some(mut long) => outbound.fits(&mut long, room),
+            Some(mut long) => outbound.fits(room, || Ok::<_, Error>(long.acquire().ok()))?,
             None => self.fits(outbound, room),
         };
         if !fits {
@@ -813,10 +900,10 @@ impl Connection {
         }
         // The block goes after the room of its frame headers. Then each fragment moves to its place
         // behind its own header.
-        outbound.fill(0, |out| {
+        outbound.fill(body.len(), |out| {
             let filled = out.fill_with(|free| {
-                let free = free[..room].write_filled(0);
-                let block = self.encoder.block(lines, &mut free[heads_len..]);
+                let free = free[..block_room].write_filled(0);
+                let block = self.encoder.block(head, lines, &mut free[heads_len..]);
                 let mut end = 0;
                 for at in (0..block.max(1)).step_by(max) {
                     let len = (block - at).min(max);
@@ -837,6 +924,16 @@ impl Connection {
                 &mut free[..end]
             });
             assert!(filled >= HEAD, "the frames start at the first free byte");
+            if !body.is_empty() {
+                let head = Head {
+                    length: narrow(body.len()),
+                    kind: Kind::Data,
+                    flags: END_STREAM,
+                    stream,
+                };
+                out.fill_from(&head.encode());
+                out.fill_from(body);
+            }
         });
         Ok(())
     }
@@ -872,11 +969,12 @@ impl Connection {
         if self.end.is_some() {
             return Err(Error::new(ErrorKind::Misuse, "the connection ended"));
         }
+        let at = self.streams.opened_at(stream)?;
         if self
             .streams
-            .sendable_data(stream, prefix.bytes().len() + data.initialized(), end_stream)?
+            .sendable_data(at, prefix.bytes().len() + data.initialized(), end_stream)?
         {
-            self.streams.chunk(stream, prefix, data, end_stream);
+            self.streams.chunk(at, prefix, data, end_stream);
             return Ok(());
         }
         // The empty frame goes after the answer that waits, so the frames stay in their order.
@@ -892,7 +990,7 @@ impl Connection {
         };
         self.control(outbound, &end)?;
         self.mark(outbound, stream, 0, true);
-        self.streams.sent(stream, false, true);
+        self.streams.sent(at, false, true, 0);
         Ok(())
     }
 
@@ -909,8 +1007,8 @@ impl Connection {
         }
     }
 
-    /// The next stream whose chunk went into the output queue, for its `Event::Sent`.
-    pub(crate) fn take_sent(&mut self) -> Option<u32> {
+    /// The next stream whose chunk went into the output queue, and its place, for its `Event::Sent`.
+    pub(crate) fn take_sent(&mut self) -> Option<(u32, usize)> {
         if self.end.is_some() {
             return None;
         }
@@ -959,24 +1057,24 @@ impl Connection {
     /// and for a server with `REFUSED_STREAM`: each stream that a server knows went up to it, so it is
     /// not "unprocessed" (section 8.7).
     pub fn reset(&mut self, outbound: &mut Outbound, stream: u32, code: ErrorCode) -> Result<(), Error> {
-        self.streams.resettable(stream, code)?;
-        self.reset_stream(outbound, stream, code)
-    }
-
-    /// Resets `stream` of a server, whose header section did not go up to the application, with
-    /// `REFUSED_STREAM`: the server did not process it, so the client can send it again (RFC
-    /// 9113, section 8.7). Refuses as [`reset`](Self::reset) does.
-    pub(crate) fn refuse(&mut self, outbound: &mut Outbound, stream: u32) -> Result<(), Error> {
-        self.reset_stream(outbound, stream, ErrorCode::REFUSED_STREAM)
-    }
-
-    fn reset_stream(&mut self, outbound: &mut Outbound, stream: u32, code: ErrorCode) -> Result<(), Error> {
-        self.writable(outbound)?;
-        if !self.streams.is_open(stream) {
-            return Err(NOT_OPEN);
+        let at = self.streams.opened_at(stream)?;
+        // Section 8.7: each stream of a server's table went up, so it cannot be refused.
+        if self.role == Role::Server && code == ErrorCode::REFUSED_STREAM {
+            return Err(Error::new(
+                ErrorKind::Misuse,
+                "a stream whose header section went up cannot be refused",
+            ));
         }
+        self.reset_at(outbound, at, code)
+    }
+
+    /// Resets the open stream at `at`, as [`reset`](Self::reset) does. A server gives `REFUSED_STREAM` for a request
+    /// that it did not process, so the client can send it again (RFC 9113, section 8.7).
+    pub(crate) fn reset_at(&mut self, outbound: &mut Outbound, at: usize, code: ErrorCode) -> Result<(), Error> {
+        self.writable(outbound)?;
+        let stream = self.streams[at].id;
         self.control(outbound, &Frame::RstStream { stream, code })?;
-        self.streams.close(stream);
+        self.streams.close(at);
         Ok(())
     }
 
@@ -991,31 +1089,20 @@ impl Connection {
         self.streams.free(stream)
     }
 
-    /// Keeps the slot of each stream that ended, also with no reset, until [`close`](Self::close):
-    /// the application then holds at most `max_concurrent_streams` streams.
-    pub(crate) fn hold_streams(&mut self) {
-        self.streams.hold_done = true;
-    }
-
-    /// The role of the endpoint.
-    pub(crate) fn role(&self) -> Role {
-        self.role
-    }
-
-    /// Whether `stream` is open or half-closed.
-    pub(crate) fn is_open(&self, stream: u32) -> bool {
-        self.streams.is_open(stream)
-    }
-
-    /// Whether `stream` ended and holds its slot until [`close`](Self::close).
-    pub(crate) fn is_held(&self, stream: u32) -> bool {
-        self.streams.is_held(stream)
+    /// Frees the slot of the stream at `at`, which ended, as [`close`](Self::close) does.
+    pub(crate) fn close_at(&mut self, at: usize) {
+        // Nothing asks for the delivery of a closed stream.
+        if let Some(marks) = &mut self.marks {
+            let stream = self.streams[at].id;
+            while marks.ring.pop_back_if(|mark| mark.stream == stream).is_some() {}
+        }
+        self.streams.free_at(at);
     }
 
     /// Records a [`Mark`] for each frame that carries DATA or ends a stream, from now on: at most
     /// two for each entry of `outbound`, charged to `budget`. A batch of small frames can fill them:
     /// then DATA and the end of a stream wait until the transport accepts output.
-    pub(crate) fn track(&mut self, outbound: &Outbound, budget: &Budget) -> Result<(), Error> {
+    fn track(&mut self, outbound: &Outbound, budget: &Budget) -> Result<(), Error> {
         let limit = NonZeroUsize::new(outbound.limit().saturating_mul(2)).unwrap_or(NonZeroUsize::MIN);
         let (ring, _charge) = reserve(limit, budget)?;
         self.marks = Some(Marks { ring, limit, _charge });
@@ -1114,6 +1201,11 @@ impl Connection {
             return Err(Error::new(ErrorKind::Misuse, "the connection ended"));
         }
         if self.flush(outbound) { Ok(()) } else { Err(FULL) }
+    }
+
+    /// Whether `outbound` has room for the frames of one more small response.
+    pub(crate) fn has_room(&mut self, outbound: &mut Outbound) -> bool {
+        self.fits(outbound, HEAD + PREFIX + COPIED + RESERVED)
     }
 
     /// Finds `room` free bytes for frames in `outbound`. With no memory for a slot, the connection cannot
@@ -1229,7 +1321,13 @@ impl Connection {
     }
 
     /// Reads frames from `inbound` until an event, a wait, or a limit of the turn.
-    fn step(&mut self, inbound: &mut Inbound, outbound: &mut Outbound, work: &mut Work) -> Result<Next, Fault> {
+    fn step<T>(
+        &mut self,
+        inbound: &mut Inbound,
+        outbound: &mut Outbound,
+        work: &mut Work,
+        take: &mut impl FnMut(&mut Streams<X>, usize, Event) -> Option<T>,
+    ) -> Result<Next<T>, Fault> {
         loop {
             if !self.answered(inbound, outbound) {
                 return Ok(Next::Wait(Blocked::Output));
@@ -1246,43 +1344,52 @@ impl Connection {
                     }
                     consume(inbound, take, work)?;
                     self.read = match matched + take {
-                        24 => Read::Head,
+                        24 => Read::Frame,
                         matched => Read::Preface(matched),
                     };
                 }
-                Read::Head => {
-                    if !self.gather(HEAD, inbound, work)? {
+                Read::Frame => {
+                    let Some(bytes) = peek(&mut self.carry, HEAD, inbound, work)? else {
                         let boundary = self.carry.len == 0 && self.block.is_none();
                         return Ok(self.wait(inbound, boundary));
-                    }
-                    let head = Head::parse(self.carry.bytes.first_chunk().copied().ok_or(internal())?);
-                    let fixed = self.begin(&head)?;
+                    };
+                    let head = Head::parse(bytes.first_chunk().copied().ok_or(internal())?);
+                    let len = HEAD + self.begin(&head)?;
                     if head.kind == Kind::Headers && self.streams.waits(head.stream) {
-                        // The header stays in the carry, and a later drive reads it again.
+                        // The frame stays, and a later drive reads it again.
                         return Ok(Next::Wait(Blocked::Streams));
                     }
-                    self.carry.len = 0;
-                    work.add(0, 1);
-                    self.read = Read::Fixed(head, fixed);
-                }
-                Read::Fixed(head, len) => {
-                    if !self.gather(len, inbound, work)? {
+                    let Some(bytes) = peek(&mut self.carry, len, inbound, work)? else {
                         return Ok(self.wait(inbound, false));
-                    }
-                    let fixed = Fixed::parse(&head, &self.carry.bytes[..len]);
-                    self.carry.len = 0;
+                    };
+                    let fixed = Fixed::parse(&head, &bytes[HEAD..]);
+                    self.took(len, inbound, work)?;
+                    work.add(0, 1);
                     match fixed {
                         Ok(fixed) => {
-                            let variable = head.length - narrow(len) - u32::from(fixed.padding());
-                            if let Some(event) = self.fixed(&head, fixed, variable)? {
-                                return Ok(Next::Event(event));
+                            let rest = head.length - narrow(len - HEAD);
+                            let variable = rest - u32::from(fixed.padding());
+                            // A header block that the front region holds, with its padding, decodes in place.
+                            if head.kind == Kind::Headers
+                                && head.flags & END_HEADERS != 0
+                                && variable as usize <= self.header.work
+                                && let Some(front) = inbound.front()
+                                && let Some(block) = front.region.bytes().get(..rest as usize)
+                            {
+                                let end_stream = head.flags & END_STREAM != 0;
+                                let next = self.section(head.stream, end_stream, &block[..variable as usize], take);
+                                consume(inbound, rest as usize, work)?;
+                                return next;
+                            }
+                            if let Some((at, event)) = self.fixed(&head, fixed, variable)? {
+                                return Ok(Next::Event(take(&mut self.streams, at, event)));
                             }
                         }
                         // A WINDOW_UPDATE of 0 on a stream.
                         Err(FrameError::Stream(code)) => {
-                            self.read = Read::Head;
-                            if self.streams.zero_window(head.stream)? {
-                                return Ok(Next::Event(self.reset_by_error(head.stream, code)));
+                            if let Some(at) = self.streams.zero_window(head.stream)? {
+                                let event = self.reset_by_error(head.stream, code);
+                                return Ok(Next::Event(take(&mut self.streams, at, event)));
                             }
                         }
                         Err(error) => return Err(fault(error)),
@@ -1303,30 +1410,18 @@ impl Connection {
                     let mut padding = if left == 0 { u32::from(fixed.padding()) } else { 0 };
                     let complete = left == 0 && skip(inbound, &mut padding, work)?;
                     self.read = match (left, complete) {
-                        (0, true) => Read::Head,
+                        (0, true) => Read::Frame,
                         (0, false) => Read::Padding(head, fixed, padding),
                         (left, _) => Read::Body(head, fixed, left),
                     };
-                    if let Some(event) = self.delivered(head.stream, data, complete && head.flags & END_STREAM != 0) {
-                        return Ok(Next::Event(event));
+                    if let Some((at, event)) =
+                        self.delivered(head.stream, data, complete && head.flags & END_STREAM != 0)
+                    {
+                        return Ok(Next::Event(take(&mut self.streams, at, event)));
                     }
                 }
                 Read::Body(head, fixed @ (Fixed::Headers { .. } | Fixed::Continuation), left) => {
                     let padding = u32::from(fixed.padding());
-                    let rest = left as usize + padding as usize;
-                    let available = inbound.front().map_or(0, |front| front.region.initialized());
-                    let assembly = self.block.as_mut().ok_or(internal())?;
-                    if assembly.join.is_none() && head.flags & END_HEADERS != 0 && available >= rest {
-                        // The rest of the frame is in the front region, and no fragment before it
-                        // has a byte: the block decodes in place.
-                        let (stream, end_stream) = (assembly.stream, assembly.end_stream);
-                        self.block = None;
-                        self.read = Read::Head;
-                        let bytes = inbound.front().map_or(&[][..], |front| front.region.bytes());
-                        let next = self.section(stream, end_stream, &bytes[..left as usize]);
-                        consume(inbound, rest, work)?;
-                        return next;
-                    }
                     if left == 0 {
                         self.read = Read::Padding(head, fixed, padding);
                         continue;
@@ -1334,6 +1429,7 @@ impl Connection {
                     let Some(front) = inbound.front() else {
                         return Ok(self.wait(inbound, false));
                     };
+                    let assembly = self.block.as_mut().ok_or(internal())?;
                     if assembly.join.is_none() {
                         // A last fragment joins only its own bytes. A block that continues
                         // reserves the bound of a block, which no later fragment passes.
@@ -1363,17 +1459,17 @@ impl Connection {
                 }
                 Read::Body(head, Fixed::Settings, left) => {
                     if left == 0 {
-                        self.read = Read::Head;
+                        self.read = Read::Frame;
                         self.streams.settings(self.window_peak, self.peer.initial_window_size)?;
                         self.owed = Some(Owed::SettingsAck);
-                        return Ok(Next::Event(Event::Settings(self.peer)));
+                        return Ok(Next::Event(take(&mut self.streams, 0, Event::Settings(self.peer))));
                     }
-                    if !self.gather(6, inbound, work)? {
+                    let Some(setting) = peek(&mut self.carry, 6, inbound, work)? else {
                         return Ok(self.wait(inbound, false));
-                    }
-                    let [i0, i1, v0, v1, v2, v3, ..] = self.carry.bytes;
-                    self.carry.len = 0;
-                    let (id, value) = frame::setting_of([i0, i1, v0, v1, v2, v3]);
+                    };
+                    let setting = setting.first_chunk().copied().ok_or(internal())?;
+                    self.took(6, inbound, work)?;
+                    let (id, value) = frame::setting_of(setting);
                     frame::check_setting(id, value).map_err(fault)?;
                     if self.role == Role::Client && id == ENABLE_PUSH && value == 1 {
                         return Err(Fault::peer(ErrorCode::PROTOCOL_ERROR, "the server enabled push"));
@@ -1400,12 +1496,12 @@ impl Connection {
                         self.read = Read::Body(head, Fixed::Unknown, left);
                         continue;
                     }
-                    if !self.gather(len, inbound, work)? {
+                    let Some(value) = peek(&mut self.carry, len, inbound, work)? else {
                         return Ok(self.wait(inbound, false));
-                    }
-                    self.read = Read::Head;
-                    let priority = Priority::parse(&self.carry.bytes[..len]);
-                    self.carry.len = 0;
+                    };
+                    let priority = Priority::parse(value);
+                    self.took(len, inbound, work)?;
+                    self.read = Read::Frame;
                     // A value that does not parse is ignored (RFC 9218, section 7), as nghttp2
                     // does.
                     if let Some(priority) = priority {
@@ -1421,10 +1517,11 @@ impl Connection {
                         self.read = Read::Body(head, fixed, left);
                         return Ok(self.wait(inbound, false));
                     }
-                    self.read = Read::Head;
+                    self.read = Read::Frame;
                     if let Fixed::GoAway { last_stream, code } = fixed {
                         self.streams.goaway(last_stream)?;
-                        return Ok(Next::Event(Event::GoAway { last_stream, code }));
+                        let event = Event::GoAway { last_stream, code };
+                        return Ok(Next::Event(take(&mut self.streams, 0, event)));
                     }
                 }
                 Read::Padding(head, fixed, padding) => {
@@ -1433,18 +1530,18 @@ impl Connection {
                         self.read = Read::Padding(head, fixed, padding);
                         return Ok(self.wait(inbound, false));
                     }
-                    self.read = Read::Head;
+                    self.read = Read::Frame;
                     match fixed {
                         Fixed::Data { .. } if head.flags & END_STREAM != 0 => {
                             let empty = Lease::from(<&[u8]>::default());
-                            if let Some(event) = self.delivered(head.stream, empty, true) {
-                                return Ok(Next::Event(event));
+                            if let Some((at, event)) = self.delivered(head.stream, empty, true) {
+                                return Ok(Next::Event(take(&mut self.streams, at, event)));
                             }
                         }
                         Fixed::Headers { .. } | Fixed::Continuation if head.flags & END_HEADERS != 0 => {
                             let assembly = self.block.take().ok_or(internal())?;
                             let bytes = assembly.join.as_ref().map_or(&[][..], |join| &join.bytes[..]);
-                            return self.section(assembly.stream, assembly.end_stream, bytes);
+                            return self.section(assembly.stream, assembly.end_stream, bytes, take);
                         }
                         _ => {}
                     }
@@ -1485,13 +1582,13 @@ impl Connection {
     }
 
     /// Acts on the fixed fields of a frame, and sets the place of its variable part of `variable`
-    /// bytes. Gives the event of a frame that has no variable part.
-    fn fixed(&mut self, head: &Head, fixed: Fixed, variable: u32) -> Result<Option<Event>, Fault> {
+    /// bytes. Gives the event of a frame that has no variable part, and the place of its stream.
+    fn fixed(&mut self, head: &Head, fixed: Fixed, variable: u32) -> Result<Option<(usize, Event)>, Fault> {
         self.read = Read::Body(*head, fixed, variable);
         let event = match fixed {
             Fixed::Data { .. } => {
                 let end_stream = head.flags & END_STREAM != 0;
-                let (flow, grant) = self.streams.data(head.stream, head.length, variable, end_stream)?;
+                let (flow, at, grant) = self.streams.data(head.stream, head.length, variable, end_stream)?;
                 if let Some(increment) = grant {
                     self.owed = Some(Owed::Window(head.stream, increment));
                 }
@@ -1502,7 +1599,7 @@ impl Connection {
                         let rest = variable + u32::from(fixed.padding());
                         self.read = Read::Body(*head, Fixed::Unknown, rest);
                         match flow {
-                            Flow::Reset(code) => Some(self.reset_by_error(head.stream, code)),
+                            Flow::Reset(code) => at.map(|at| (at, self.reset_by_error(head.stream, code))),
                             Flow::Refuse(code) => {
                                 self.owed = Some(Owed::Reset(head.stream, code));
                                 None
@@ -1550,7 +1647,7 @@ impl Connection {
                 self.deadline = None;
                 self.decoder.set_limit(self.local.header_table_size as usize);
                 self.streams.acknowledged();
-                self.read = Read::Head;
+                self.read = Read::Frame;
                 None
             }
             Fixed::Settings => {
@@ -1559,7 +1656,7 @@ impl Connection {
                 None
             }
             Fixed::Ping(opaque) => {
-                self.read = Read::Head;
+                self.read = Read::Frame;
                 if head.flags & ACK == 0 {
                     self.owed = Some(Owed::PingAck(opaque));
                     None
@@ -1571,24 +1668,22 @@ impl Connection {
                     self.streams.drain = Drain::Sent(last_stream);
                     None
                 } else {
-                    Some(Event::PingAck(opaque))
+                    Some((0, Event::PingAck(opaque)))
                 }
             }
             Fixed::RstStream(code) => {
-                self.read = Read::Head;
-                self.streams.reset(head.stream)?.then_some(Event::Reset {
-                    stream: head.stream,
-                    code,
-                })
+                self.read = Read::Frame;
+                let stream = head.stream;
+                let at = self.streams.reset(stream)?;
+                at.map(|at| (at, Event::Reset { stream, code }))
             }
             Fixed::WindowUpdate(increment) => {
-                self.read = Read::Head;
-                self.streams
-                    .window(head.stream, increment)?
-                    .map(|code| self.reset_by_error(head.stream, code))
+                self.read = Read::Frame;
+                let at = self.streams.window(head.stream, increment)?;
+                at.map(|at| (at, self.reset_by_error(head.stream, ErrorCode::FLOW_CONTROL_ERROR)))
             }
             Fixed::Priority(_) => {
-                self.read = Read::Head;
+                self.read = Read::Frame;
                 None
             }
             // RFC 9218, section 7.1: only a client sends it. Push is off, so an even stream is a
@@ -1616,8 +1711,15 @@ impl Connection {
     ///
     /// Gives the event of the section, or `Next::Limit` when no event goes up: one header block
     /// decodes in each drive.
-    fn section(&mut self, stream: u32, end_stream: bool, block: &[u8]) -> Result<Next, Fault> {
-        let section = match (self.streams.expects(stream, end_stream), self.role) {
+    fn section<T>(
+        &mut self,
+        stream: u32,
+        end_stream: bool,
+        block: &[u8],
+        take: &mut impl FnMut(&mut Streams<X>, usize, Event) -> Option<T>,
+    ) -> Result<Next<T>, Fault> {
+        let entry = (stream, self.streams.open(stream));
+        let section = match (self.streams.expects(entry, end_stream), self.role) {
             (Section::Trailers, _) => Some(message::Section::Trailers),
             (Section::Head, Role::Server) => Some(message::Section::Request),
             (Section::Head, Role::Client) => Some(message::Section::Response),
@@ -1625,15 +1727,12 @@ impl Connection {
         };
         // The head has one place from its first line to its event.
         let mut head = match section {
-            Some(section) => {
-                let predicted = self.predicted[usize::from(section == message::Section::Trailers)];
-                message::Head::new(section, predicted, self.header.list_bytes, &self.budget)
-            }
+            Some(section) => self.heads.head(section, &self.budget),
             // No event goes up, so the refusal is never read.
             None => Err(Refusal::Malformed),
         };
         let decoded = match &mut head {
-            Ok(head) => self.decoder.decode(block, head),
+            Ok(head) => self.decoder.decode(block, &mut head.sink(&self.budget)),
             Err(_) => self.decoder.decode(block, &mut Discard),
         };
         let head = match decoded {
@@ -1666,63 +1765,57 @@ impl Connection {
             (Ok(head), Role::Server) => head.priority(),
             _ => Priority::DEFAULT,
         };
-        Ok(
-            match self
-                .streams
-                .headers(stream, end_stream, (interim, priority), self.acknowledged)?
-            {
-                Section::Head => {
-                    if let Ok(head) = &head {
-                        self.predicted[0] = head.len();
-                    }
-                    let message = head.and_then(|head| match self.role {
-                        Role::Server => head
-                            .request(self.local.enable_connect_protocol)
-                            .map(|head| Message::Request(RequestHead::multiplexed(head, Version::Http2))),
-                        Role::Client => head
-                            .response()
-                            .map(|head| Message::Response(ResponseHead::multiplexed(head, Version::Http2))),
-                    });
-                    Next::Event(Event::Headers {
-                        stream,
-                        end_stream,
-                        message,
-                    })
+        let (section, at) = self
+            .streams
+            .headers(entry, end_stream, (interim, priority), self.acknowledged)?;
+        let event = match section {
+            Section::Head => {
+                let message = head.and_then(|head| match self.role {
+                    Role::Server => head
+                        .request(self.local.enable_connect_protocol, &mut self.heads)
+                        .map(|head| Message::Request(RequestHead::multiplexed(head, Version::Http2))),
+                    Role::Client => head
+                        .response(&mut self.heads)
+                        .map(|head| Message::Response(ResponseHead::multiplexed(head, Version::Http2))),
+                });
+                Event::Headers {
+                    stream,
+                    end_stream,
+                    message,
                 }
-                Section::Trailers => {
-                    if let Ok(head) = &head {
-                        self.predicted[1] = head.len();
-                    }
-                    let trailers = head.and_then(message::Head::trailers).map(|lines| Trailers {
+            }
+            Section::Trailers => {
+                let trailers = head
+                    .and_then(|head| head.trailers(&mut self.heads))
+                    .map(|lines| Trailers {
                         lines,
                         marks: crate::message::Marks::Tab,
                     });
-                    Next::Event(Event::Trailers { stream, trailers })
-                }
-                Section::Discard => Next::Limit,
-                Section::Refuse(code) => {
-                    self.owed = Some(Owed::Reset(stream, code));
-                    Next::Limit
-                }
-                Section::Reset(code) => Next::Event(self.reset_by_error(stream, code)),
-            },
-        )
+                Event::Trailers { stream, trailers }
+            }
+            Section::Discard => return Ok(Next::Limit),
+            Section::Refuse(code) => {
+                self.owed = Some(Owed::Reset(stream, code));
+                return Ok(Next::Limit);
+            }
+            Section::Reset(code) => self.reset_by_error(stream, code),
+        };
+        Ok(Next::Event(take(&mut self.streams, at, event)))
     }
 
-    /// The event of DATA bytes that the peer sent on `stream`, or `None` when the stream no
-    /// longer receives: the application reset it inside the frame.
-    fn delivered(&mut self, stream: u32, data: Lease, end_stream: bool) -> Option<Event> {
-        if !self.streams.receive(stream, narrow(data.initialized())) {
-            return None;
-        }
+    /// The event of DATA bytes that the peer sent on `stream`, and the place of the stream, or `None` when the
+    /// stream no longer receives: the application reset it inside the frame.
+    fn delivered(&mut self, stream: u32, data: Lease, end_stream: bool) -> Option<(usize, Event)> {
+        let at = self.streams.receive(stream, narrow(data.initialized()))?;
         if end_stream {
-            self.streams.end(stream);
+            self.streams.end(at);
         }
-        Some(Event::Data {
+        let event = Event::Data {
             stream,
             data,
             end_stream,
-        })
+        };
+        Some((at, event))
     }
 
     /// Queues the RST_STREAM of a stream error of `code` on `stream`, which the stream layer
@@ -1732,23 +1825,17 @@ impl Connection {
         Event::StreamError { stream, code }
     }
 
-    /// Copies bytes from the front of `inbound` into the carry until it holds `len` bytes, and
-    /// gives whether it holds them.
-    fn gather(&mut self, len: usize, inbound: &mut Inbound, work: &mut Work) -> Result<bool, Fault> {
-        while self.carry.len < len {
-            let Some(front) = inbound.front() else { return Ok(false) };
-            let bytes = front.region.bytes();
-            let take = (len - self.carry.len).min(bytes.len());
-            self.carry.bytes[self.carry.len..self.carry.len + take].copy_from_slice(&bytes[..take]);
-            self.carry.len += take;
-            consume(inbound, take, work)?;
+    /// Consumes the `len` bytes that [`peek`] gave.
+    fn took(&mut self, len: usize, inbound: &mut Inbound, work: &mut Work) -> Result<(), Fault> {
+        if core::mem::take(&mut self.carry.len) > 0 {
+            return Ok(());
         }
-        Ok(true)
+        consume(inbound, len, work)
     }
 
     /// The result of a read that needs more input: a wait, or the end when the transport gives no
     /// more bytes. The end at a frame boundary (`boundary`) ends the connection with no error.
-    fn wait(&mut self, inbound: &Inbound, boundary: bool) -> Next {
+    fn wait<T>(&mut self, inbound: &Inbound, boundary: bool) -> Next<T> {
         if inbound.ended() && inbound.front().is_none() {
             self.end = Some(match (boundary, self.streams.active()) {
                 (true, false) => Ok(()),
@@ -1760,7 +1847,7 @@ impl Connection {
     }
 }
 
-impl fmt::Debug for Connection {
+impl<X> fmt::Debug for Connection<X> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
             .field("role", &self.role)
@@ -1780,6 +1867,24 @@ const fn fault(error: FrameError) -> Fault {
     match error {
         FrameError::Connection(code) | FrameError::Stream(code) => Fault::frame(code),
     }
+}
+
+/// The next `len` bytes of `inbound`: in place, or joined in `carry` when they cross two regions. Gives `None` when
+/// more bytes must come.
+fn peek<'a>(
+    carry: &'a mut Carry,
+    len: usize,
+    inbound: &'a mut Inbound,
+    work: &mut Work,
+) -> Result<Option<&'a [u8]>, Fault> {
+    let whole = |front: &Received| front.region.initialized() >= len;
+    if carry.len == 0 && inbound.front().is_some_and(whole) {
+        return Ok(inbound.front().map(|front| &front.region.bytes()[..len]));
+    }
+    let have = carry.len;
+    let joined = inbound.gather(&mut carry.bytes[..len], &mut carry.len);
+    work.add(carry.len - have, 0);
+    Ok(joined.then_some(&carry.bytes[..len]))
 }
 
 /// Consumes `len` bytes of the front region and counts them.

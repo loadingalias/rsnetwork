@@ -10,13 +10,13 @@ use crate::buffer::{Buffer as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
 use crate::drive::{grow, places};
-use crate::h2::message;
+use crate::h2::message::{Facts, Section};
 use crate::link::Slots;
 use crate::message::{LEASE_REFUSED, charged, lease_charge, lease_size, region};
 use crate::priority::Priority;
 use crate::qpack::FieldLine;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
-use crate::value::{Method, MethodKind};
+use crate::value::MethodKind;
 use crate::varint;
 
 pub(super) const CONTROL: usize = 0;
@@ -407,29 +407,27 @@ impl Connection {
         let mut method = r.method;
         let next = match r.send {
             Phase::Head if self.side == Side::Client => {
-                let h = message::request_fields(lines()).map_err(|_| bad())?;
-                method = MethodKind::of(Method(h.method));
-                Phase::Body(h.length())
+                let facts = Facts::of(Section::Request, lines()).map_err(|_| bad())?;
+                method = MethodKind::of(facts.method().map_err(|_| bad())?);
+                Phase::Body(facts.length)
             }
             Phase::Head => {
                 if r.recv == Phase::Head {
                     return Err(bad());
                 }
-                let h = message::ResponseFields::check(lines()).map_err(|_| bad())?;
-                let status = h.status.code();
-                if (status < 200 || status == 204 || method.switches(h.status))
-                    && lines().any(|line| line.name == b"content-length")
-                {
+                let facts = Facts::of(Section::Response, lines()).map_err(|_| bad())?;
+                let (status, length) = facts.response().map_err(|_| bad())?;
+                if (status.code() < 200 || status.code() == 204 || method.switches(status)) && facts.length.is_some() {
                     return Err(bad());
                 }
-                if status < 200 {
+                if status.code() < 200 {
                     Phase::Head
                 } else {
-                    Phase::Body(method.length(h.status, h.length))
+                    Phase::Body(method.length(status, length))
                 }
             }
             Phase::Body(None | Some(0)) => {
-                message::check_trailers(lines()).map_err(|_| bad())?;
+                Facts::of(Section::Trailers, lines()).map_err(|_| bad())?;
                 Phase::Trailers
             }
             _ => return Err(bad()),

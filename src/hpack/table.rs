@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 use super::huffman::{Case, put};
 use super::index::Static;
+use super::{Class, Sink};
 
 /// The entries of the static table: index 1 is the first row. The rows are the rows of RFC 7541,
 /// Appendix A, which a script took from the text of the RFC.
@@ -159,12 +160,43 @@ fn position(at: usize) -> u32 {
     u32::try_from(at).expect("a table addresses each position of its ring in 32 bits")
 }
 
-/// One entry: where its name starts in the ring, and the lengths of its name and value, in 12
-/// bytes. The value comes after the name.
+/// The bits of the length of a name. The bits above them hold the class of the line.
+const NAME: u32 = 28;
+
+/// One entry: where its name starts in the ring, the lengths of its name and value, and the class of its line, in
+/// 12 bytes. The value comes after the name.
+#[derive(Clone, Copy)]
 struct Entry {
     start: u32,
-    name: u32,
+    /// The length of the name, and the class in the bits from [`NAME`].
+    named: u32,
     value: u32,
+}
+
+impl Entry {
+    /// An entry whose line had no check.
+    fn new(start: usize, name: usize, value: usize) -> Self {
+        Self {
+            start: position(start),
+            named: position(name),
+            value: position(value),
+        }
+    }
+
+    #[inline(always)]
+    const fn name(&self) -> usize {
+        (self.named & ((1 << NAME) - 1)) as usize
+    }
+
+    #[inline(always)]
+    const fn class(&self) -> Class {
+        Class::of_number(self.named >> NAME)
+    }
+
+    /// The bytes of the name and the value.
+    const fn bytes(&self) -> usize {
+        self.name() + self.value as usize
+    }
 }
 
 /// A dynamic table (RFC 7541, section 2.3.2): its entries, newest first, in a ring of bytes.
@@ -200,17 +232,15 @@ pub(crate) fn entry_size(name: &[u8], value: &[u8]) -> usize {
 
 impl Table {
     /// The memory of a table whose maximum size can reach `limit`: its ring, and the positions of
-    /// its entries. `None` when 32 bits cannot address a position, or when it does not fit in a
-    /// `usize`.
+    /// its entries. `None` for a limit of 256 MiB or more, whose positions and lengths an entry cannot hold.
     pub(crate) fn memory(limit: usize) -> Option<usize> {
-        u32::try_from(limit).ok()?;
-        (limit / OVERHEAD).checked_mul(size_of::<Entry>())?.checked_add(limit)
+        (limit >> NAME == 0).then_some(limit / OVERHEAD * size_of::<Entry>() + limit)
     }
 
     /// Makes an empty table whose maximum size is `limit`, with no memory. Charge
     /// [`memory`](Self::memory) first: it refuses a limit whose positions 32 bits cannot address.
     pub(crate) fn new(limit: usize) -> Self {
-        assert!(u32::try_from(limit).is_ok(), "`memory` refused the limit");
+        assert!(limit >> NAME == 0, "`memory` refused the limit");
         Self {
             ring: Vec::new(),
             head: 0,
@@ -250,10 +280,40 @@ impl Table {
     /// The name and the value of entry `index`, where 0 is the newest.
     #[inline(always)]
     pub(crate) fn get(&self, index: usize) -> Option<(Bytes<'_>, Bytes<'_>)> {
-        let entry = self.entries.get(index)?;
-        let (start, name) = (entry.start as usize, entry.name as usize);
+        Some(self.views(*self.entries.get(index)?))
+    }
+
+    #[inline(always)]
+    fn views(&self, entry: Entry) -> (Bytes<'_>, Bytes<'_>) {
+        let (start, name) = (entry.start as usize, entry.name());
         let value = self.wrap(start + name);
-        Some((self.span(start, name), self.span(value, entry.value as usize)))
+        (self.span(start, name), self.span(value, entry.value as usize))
+    }
+
+    /// Entry `index`, as [`get`](Self::get) gives it, with the class of its line when `S` reads it. The first such
+    /// call checks the line, and the entry keeps the class.
+    #[inline(always)]
+    pub(crate) fn line<S: Sink>(&mut self, index: usize) -> Option<(Class, Bytes<'_>, Bytes<'_>)> {
+        let entry = *self.entries.get(index)?;
+        let class = match entry.named >> NAME {
+            _ if !S::CLASSES => Class::Unknown,
+            0 => self.check(index, entry),
+            _ => entry.class(),
+        };
+        let (name, value) = self.views(entry);
+        Some((class, name, value))
+    }
+
+    /// The check of [`line`](Self::line), out of line. A line that wraps at the end of the ring keeps no class.
+    #[cold]
+    #[inline(never)]
+    fn check(&mut self, index: usize, entry: Entry) -> Class {
+        let (Bytes(name, []), Bytes(value, [])) = self.views(entry) else {
+            return Class::Unknown;
+        };
+        let class = Class::of_name(name).with(value);
+        self.entries[index].named |= (class as u32) << NAME;
+        class
     }
 
     /// Whether entry `index`, where 0 is the newest, has the name `name` and the value `value`. One
@@ -315,7 +375,7 @@ impl Table {
             if held + size <= self.max {
                 break;
             }
-            let entry_bytes = (entry.name + entry.value) as usize;
+            let entry_bytes = entry.bytes();
             (used, held, count) = (used - entry_bytes, held - entry_bytes - OVERHEAD, count - 1);
         }
         let room = |need: usize, first: usize, most: usize| quarter(need.max(first)).min(most);
@@ -410,11 +470,7 @@ impl Table {
             // The eviction of each entry put the head at 0, and the new entry did not move.
             self.head = start;
         }
-        self.entries.push_front(Entry {
-            start: position(start),
-            name: position(name),
-            value: position(value),
-        });
+        self.entries.push_front(Entry::new(start, name, value));
         self.used += bytes;
         self.size += size;
         true
@@ -503,11 +559,7 @@ impl Table {
         let start = self.wrap(self.head + self.used);
         self.write(name, case);
         self.write(value, Case::Same);
-        self.entries.push_front(Entry {
-            start: position(start),
-            name: position(name.len()),
-            value: position(value.len()),
-        });
+        self.entries.push_front(Entry::new(start, name.len(), value.len()));
         self.size += size;
     }
 
@@ -535,7 +587,7 @@ impl Table {
 
     fn evict(&mut self) {
         let Some(entry) = self.entries.pop_back() else { return };
-        let bytes = (entry.name + entry.value) as usize;
+        let bytes = entry.bytes();
         self.size -= bytes + OVERHEAD;
         self.used -= bytes;
         self.head = if self.entries.is_empty() {

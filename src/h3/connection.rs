@@ -9,7 +9,7 @@ use crate::buffer::{Buffer as _, Lease, WriteLoan};
 use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
 use crate::drive::{Error as HostError, Kind, grow, place, places, rest};
-use crate::h2::message::{self, Discard, Refusal, Section};
+use crate::h2::message::{Discard, Heads, Refusal, Section};
 use crate::link::Slots;
 use crate::message::{Marks, RequestHead, ResponseHead, Version, charged, copied, region};
 use crate::priority::Priority;
@@ -411,9 +411,8 @@ pub struct Connection {
     pub(super) budget: Budget,
     pub(super) encoder: qpack::Encoder,
     decoder: qpack::Decoder,
-    /// The size of the last received head, and of the last trailer section: the room that the
-    /// next one starts with.
-    predicted: [usize; 2],
+    /// The regions of the received heads.
+    heads: Heads,
     pub(super) out: Output,
     /// In the order of the stream identifiers.
     pub(super) requests: VecDeque<Request>,
@@ -519,7 +518,7 @@ impl Connection {
             budget: budget.clone(),
             encoder: qpack::Encoder::new(limits.encoder, budget)?,
             decoder: qpack::Decoder::new(limits.decoder, budget)?,
-            predicted: [0; 2],
+            heads: Heads::new(limits.decoder.list_bytes, budget)?,
             out: Output::new(limits, budget)?,
             requests: VecDeque::new(),
             uni: Vec::new(),
@@ -667,12 +666,13 @@ impl Connection {
     /// [`REST_DELAY`](crate::hpack::REST_DELAY). The delay starts at the first drive that finds no open
     /// request, and a request that opens ends it.
     fn rest(&mut self, now: Instant) {
-        if !self.requests.is_empty() || !self.out.holds() && !self.encoder.rests() {
+        if !self.requests.is_empty() || !self.out.holds() && !self.heads.holds() && !self.encoder.rests() {
             self.rest = None;
             return;
         }
         if crate::hpack::rest_due(&mut self.rest, now) {
             self.out.rest();
+            self.heads.rest();
             rest(&mut self.requests);
             rest(&mut self.retained);
             self.encoder.rest();
@@ -1006,11 +1006,14 @@ impl Connection {
             (Phase::Head, Side::Client) => Section::Response,
             _ => Section::Trailers,
         };
-        let predicted = self.predicted[usize::from(kind == Section::Trailers)];
-        let mut head = message::Head::new(kind, predicted, self.limits.decoder.list_bytes, &self.budget);
+        let mut head = self.heads.head(kind, &self.budget);
         let loan = self.out.loan(DECODER);
         let decoded = match &mut head {
-            Ok(head) => self.decoder.decode_section(id.get(), section.bytes(), head, loan, None),
+            Ok(head) => {
+                let mut sink = head.sink(&self.budget);
+                self.decoder
+                    .decode_section(id.get(), section.bytes(), &mut sink, loan, None)
+            }
             Err(_) => self
                 .decoder
                 .decode_section(id.get(), section.bytes(), &mut Discard, loan, None),
@@ -1040,23 +1043,21 @@ impl Connection {
             let head = head.as_mut().map_err(|refusal| *refusal)?;
             if kind == Section::Trailers {
                 r.recv.finish().map_err(|_| Refusal::Malformed)?;
-                self.predicted[1] = head.len();
                 r.trailers = Some(Trailers {
-                    lines: head.trailers()?,
+                    lines: head.trailers(&mut self.heads)?,
                     marks: Marks::Tab,
                 });
                 r.recv = Phase::Trailers;
                 return Ok(None);
             }
-            self.predicted[0] = head.len();
             if self.side == Side::Server {
-                let mut head = head.request(self.limits.enable_connect_protocol)?;
+                let mut head = head.request(self.limits.enable_connect_protocol, &mut self.heads)?;
                 head.early = r.early;
                 r.method = MethodKind::of(head.method());
                 r.recv = Phase::Body(head.length());
                 Ok(Some(Event::Request(id, RequestHead::multiplexed(head, Version::Http3))))
             } else {
-                let head = head.response()?;
+                let head = head.response(&mut self.heads)?;
                 if head.status().code() < 200 {
                     return Ok(Some(Event::Informational(
                         id,

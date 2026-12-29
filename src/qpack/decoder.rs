@@ -82,7 +82,7 @@ impl Decoder {
     /// one entry in progress of `table_bytes` after the entries of the table, and a list of
     /// `blocked_streams` streams to `budget` before it allocates. It refuses with
     /// [`Kind::Overload`], with no allocation, when the budget cannot pay, or when `table_bytes`
-    /// is above `u32::MAX`.
+    /// is 256 MiB or more.
     pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let memory = Table::memory(limits.table_bytes)
             .and_then(|table| table.checked_add(limits.table_bytes))
@@ -417,7 +417,7 @@ impl Decoder {
     }
 
     /// Gives the lines of a section after its prefix to `sink`.
-    fn lines(&self, mut rest: &[u8], required: u64, base: u64, sink: &mut impl Sink) -> Result<(), DecodeError> {
+    fn lines<S: Sink>(&mut self, mut rest: &[u8], required: u64, base: u64, sink: &mut S) -> Result<(), DecodeError> {
         // A section is bounded by its bytes and its list, so its work needs no other limit.
         let mut out = Out::new(sink, self.limits.list_bytes, usize::MAX);
         // One more than the largest absolute index of a reference.
@@ -428,11 +428,11 @@ impl Decoder {
                 let (index, used) = integer::decode(rest, 6).ok_or(DecodeError::Malformed)?;
                 rest = &rest[used..];
                 if byte & 0x40 != 0 {
-                    let &(name, value) = usize::try_from(index)
+                    let &(name, value, class) = usize::try_from(index)
                         .ok()
                         .and_then(|index| QPACK.get(index))
                         .ok_or(DecodeError::Malformed)?;
-                    out.views(Bytes(name, &[]), Bytes(value, &[]), false).map_err(lines)?;
+                    out.views(class, Bytes(name, &[]), Bytes(value, &[])).map_err(lines)?;
                 } else {
                     let absolute = base
                         .checked_sub(index)
@@ -440,8 +440,8 @@ impl Decoder {
                         .filter(|&absolute| absolute < required)
                         .ok_or(DecodeError::Malformed)?;
                     needed = needed.max(absolute + 1);
-                    let (name, value) = self.table.get(absolute).ok_or(DecodeError::Malformed)?;
-                    out.views(name, value, false).map_err(lines)?;
+                    let (class, name, value) = self.table.line::<S>(absolute).ok_or(DecodeError::Malformed)?;
+                    out.views(class, name, value).map_err(lines)?;
                 }
                 continue;
             }
@@ -494,7 +494,7 @@ impl Decoder {
         let (index, used) = integer::decode(rest, prefix).ok_or(DecodeError::Malformed)?;
         *rest = &rest[used..];
         let (name, value, reference) = if table != 0 {
-            let &(name, value) = usize::try_from(index)
+            let &(name, value, _) = usize::try_from(index)
                 .ok()
                 .and_then(|index| QPACK.get(index))
                 .ok_or(DecodeError::Malformed)?;

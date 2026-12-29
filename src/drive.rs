@@ -68,7 +68,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolError, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, PoolError, WriteLoan};
 use rstypes::capacity::{Acquirer, Budget, Permit};
 use rstypes::time::Deadline;
 
@@ -459,22 +459,26 @@ impl Outbound {
         self.open.as_ref().map_or(0, Backing::initialized)
     }
 
-    /// Finds `room` free bytes for the next [`fill`](Self::fill): in the open slot, or else in a
-    /// slot of `pool`. Gives `false`, and changes nothing, when the queue or the pool is full.
-    pub(crate) fn fits(&mut self, pool: &mut Pool, room: usize) -> bool {
+    /// Finds `room` free bytes for the next [`fill`](Self::fill): in the open slot, or else in the one that
+    /// `slot` gives. Gives `false`, and changes nothing, when the queue is full or there is no such slot.
+    pub(crate) fn fits<E>(
+        &mut self,
+        room: usize,
+        slot: impl FnOnce() -> Result<Option<Backing>, E>,
+    ) -> Result<bool, E> {
         let fits = |slot: &Backing| slot.capacity() - slot.initialized() >= room;
         if self.open.as_ref().is_some_and(fits) {
-            return self.open_len() > 0 || self.room(1);
+            return Ok(self.open_len() > 0 || self.room(1));
         }
         if !self.room(1) {
-            return false;
+            return Ok(false);
         }
-        let Some(slot) = pool.acquire().ok().filter(fits) else {
-            return false;
+        let Some(slot) = slot()?.filter(fits) else {
+            return Ok(false);
         };
         self.freeze();
         self.open = Some(slot);
-        true
+        Ok(true)
     }
 
     /// Adds the bytes that `write` puts into the open slot, after [`fits`](Self::fits) found their

@@ -12,6 +12,7 @@ use rstypes::buffer::Backing;
 use rstypes::capacity::{Budget, Permit};
 
 use crate::drive::{Error, Kind};
+use crate::host::shared::Wakes;
 use crate::host::udp::Received;
 use crate::quic::EndpointKeys;
 
@@ -168,7 +169,7 @@ impl Workers {
     /// Gives `region` from the worker `from` to the queue of the worker `to`, and puts the waker
     /// of its driver in `wakes`. Counts it as forwarded by `from`, or as dropped when the queue
     /// has no place or no driver, or `to` has no queue.
-    pub(super) fn give(&self, from: usize, to: u64, region: Backing, received: Received, wakes: &mut Vec<Waker>) {
+    pub(super) fn give(&self, from: usize, to: u64, region: Backing, received: Received, wakes: &mut Wakes) {
         let inbox = usize::try_from(to).ok().and_then(|to| self.0.inboxes.get(to));
         let refused = match inbox {
             Some(inbox) => {

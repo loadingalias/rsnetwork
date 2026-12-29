@@ -67,9 +67,8 @@ use crate::drive::{
     Received, Turn, TurnLimits, misuse, queued,
 };
 use crate::h1::{self, BodyLimits, ServerEvent};
-use crate::h2::session::Session;
 use crate::h2::{self, Role};
-use crate::host::{Connection, Engine, Io, Wait};
+use crate::host::{Connection, Engine, Io, Pools, Wait};
 use crate::link::{Link, Slots, TWO, earliest, queues};
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
@@ -79,7 +78,7 @@ use crate::value::{Field, MethodKind, Status};
 use crate::watch::{Waits, Watch};
 
 use http1::H1;
-use http2::H2;
+use http2::{Exchange, H2};
 #[cfg(feature = "tls")]
 pub use http3::Http3;
 
@@ -341,15 +340,15 @@ pub(crate) enum Protocol {
     )]
     Pending,
     H1(h1::Server, H1),
-    H2(Session, H2),
+    H2(h2::Connection<Exchange>, H2),
 }
 
 impl Protocol {
     /// The engine and the exchanges of the selected version, charged to `budget`.
     fn new(h2: bool, limits: &Limits, outbound: &mut Outbound, budget: &Budget) -> Result<Self, Error> {
         if h2 {
-            let session = Session::new(Role::Server, limits.h2, limits.turn, outbound, budget)?;
-            return Ok(Self::H2(session, H2::new(limits, budget)?));
+            let connection = h2::Connection::held(Role::Server, limits.h2, limits.turn, outbound, budget)?;
+            return Ok(Self::H2(connection, H2::new(limits, budget)?));
         }
         let server = h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?;
         let heads = Slots::new(TWO, limits.head.head_bytes, budget)?;
@@ -381,10 +380,15 @@ impl Engine for Protocol {
                 turn.deadline = earliest(turn.deadline, h1.rest(server, now));
                 (event, turn)
             }
-            Self::H2(session, h2) => {
+            Self::H2(connection, h2) => {
                 h2.now = now;
-                let turn = session.drive_server(inbound, outbound, now, |step, budget| h2.event(step, budget));
-                if session.connection().at_rest() {
+                let (refused, turn) = connection.drive_with(inbound, outbound, now, |streams, at, event| {
+                    h2.event(streams, at, event).err()
+                });
+                if let Some(refused) = refused {
+                    connection.overload(refused);
+                }
+                if connection.at_rest() && connection.streams.len() == 0 {
                     h2.rest();
                 }
                 (None, turn)
@@ -400,7 +404,7 @@ impl Engine for Protocol {
         match self {
             Self::Pending => None,
             Self::H1(server, _) => server.capacity_wait(),
-            Self::H2(session, _) => session.connection().capacity_wait(),
+            Self::H2(connection, _) => connection.capacity_wait(),
         }
     }
 }
@@ -540,6 +544,21 @@ impl Http {
         Ok(None)
     }
 
+    /// Gives the next request of HTTP/2 that a drive took before, with no drive, while the frames of its
+    /// response have room. The frame slots that are full go into a sealed region of `pools`.
+    pub(crate) fn waiting(&mut self, pools: &Pools) -> Option<(Stream, RequestHead)> {
+        if self.ended() || !matches!(self.link.engine_ref(), Protocol::H2(_, h2) if h2.ready()) {
+            return None;
+        }
+        if !self.h2_room() {
+            pools.with(|pool| self.link.seal(pool)).ok()?;
+            if !self.h2_room() {
+                return None;
+            }
+        }
+        self.h2_next()
+    }
+
     /// Copies the next bytes of the request body of `stream` into the free capacity of `region`,
     /// as many as fit, or gives its outcome after its last byte. [`Read::Wait`] means that no byte
     /// arrived: wait as [`wait`](Self::wait) says, and read again. Refuses with [`Kind::Misuse`]
@@ -549,10 +568,10 @@ impl Http {
         stream: Stream,
         now: Instant,
         region: &mut WriteLoan<B>,
-    ) -> Result<Read<'_>, Error> {
+    ) -> Result<Read, Error> {
         self.fill(stream, now)?;
         let read = match self.link.engine().0 {
-            Protocol::H2(_, h2) => h2.read_into(stream, region)?,
+            Protocol::H2(connection, h2) => h2.read_into(&mut connection.streams, stream, region)?,
             Protocol::H1(_, h1) => h1.body.read_into(region),
             Protocol::Pending => return Err(NOT_OPEN),
         };
@@ -565,7 +584,7 @@ impl Http {
     pub fn next(&mut self, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
         self.fill(stream, now)?;
         match self.link.engine().0 {
-            Protocol::H2(_, h2) => h2.next(stream),
+            Protocol::H2(connection, h2) => h2.next(&mut connection.streams, stream),
             Protocol::H1(_, h1) => Ok(h1.body.next()),
             Protocol::Pending => Err(NOT_OPEN),
         }
@@ -590,7 +609,7 @@ impl Http {
                 return Ok(Collect::More);
             }
             let collect = match self.link.engine().0 {
-                Protocol::H2(_, h2) => h2.collect(stream, region)?,
+                Protocol::H2(connection, h2) => h2.collect(&mut connection.streams, stream, region)?,
                 Protocol::H1(_, h1) => h1.body.collect(region),
                 Protocol::Pending => return Err(NOT_OPEN),
             };
@@ -644,7 +663,23 @@ impl Http {
     /// and respond again. Refuses with [`Kind::Misuse`] when the stream waits for no response, with
     /// a field that the version forbids, and with a length for a response that changes the protocol.
     pub fn respond(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
-        self.respond_head(stream, response, BodyEnd::Length, now)
+        self.respond_head(stream, response, (BodyEnd::Length, None), now)
+    }
+
+    /// Sends a whole response, as [`respond`](Self::respond) does: its head, with the length of `data`,
+    /// and `data` as its body. Then the response is finished. A response to HEAD, or a status of 204 or
+    /// 304, sends only its head. Gives `false`, and sends nothing, when the output has no room.
+    pub fn respond_with(
+        &mut self,
+        stream: Stream,
+        status: Status,
+        fields: &[Field<'_>],
+        data: &Lease,
+        now: Instant,
+    ) -> Result<bool, Error> {
+        let length = Some(data.initialized() as u64);
+        let response = Response { status, fields, length };
+        self.respond_head(stream, &response, (BodyEnd::Length, Some(data)), now)
     }
 
     /// Sends the head as [`respond`](Self::respond) does. On HTTP/2, the body stays open for
@@ -652,20 +687,20 @@ impl Http {
     /// its declared length. A response to HEAD or a status of 204 or 304 still ends at its head.
     /// On HTTP/1.1, only chunked framing permits trailers.
     pub fn respond_streaming(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
-        self.respond_head(stream, response, BodyEnd::Finish, now)
+        self.respond_head(stream, response, (BodyEnd::Finish, None), now)
     }
 
     fn respond_head(
         &mut self,
         stream: Stream,
         response: &Response<'_>,
-        end: BodyEnd,
+        (end, body): (BodyEnd, Option<&Lease>),
         now: Instant,
     ) -> Result<bool, Error> {
         self.writable(now)?;
         let sent = match self.link.engine_ref() {
-            Protocol::H1(..) => self.h1_respond(stream, response, now),
-            Protocol::H2(..) => self.h2_respond(stream, response, end),
+            Protocol::H1(..) => self.h1_respond(stream, response, body, now),
+            Protocol::H2(..) => self.h2_respond(stream, response, end, body),
             Protocol::Pending => Err(NOT_OPEN),
         };
         if let Ok(true) = sent {
@@ -758,7 +793,7 @@ impl Http {
     pub fn delivery(&self, stream: Stream) -> Option<Delivery> {
         match self.link.engine_ref() {
             Protocol::H1(_, h1) => h1.delivery(stream, self.link.accepted()),
-            Protocol::H2(_, h2) => h2.delivery(stream),
+            Protocol::H2(connection, _) => http2::delivery(&connection.streams, stream),
             Protocol::Pending => None,
         }
     }
@@ -805,7 +840,7 @@ impl Http {
     pub fn changed(&mut self, each: impl FnMut(Stream)) {
         match self.link.engine().0 {
             Protocol::H1(_, h1) => h1.changed(each),
-            Protocol::H2(_, h2) => h2.changed(each),
+            Protocol::H2(connection, h2) => h2.changed(&mut connection.streams, each),
             Protocol::Pending => {}
         }
     }
@@ -925,7 +960,7 @@ impl Http {
     fn body_waits(&self, stream: Stream) -> bool {
         match self.link.engine_ref() {
             Protocol::H1(_, h1) => h1.body.wants_data(),
-            Protocol::H2(_, h2) => h2.body_waits(stream),
+            Protocol::H2(connection, _) => http2::body_waits(&connection.streams, stream),
             Protocol::Pending => false,
         }
     }
@@ -938,11 +973,11 @@ impl Http {
         }
         match self.link.engine().0 {
             Protocol::H1(..) => self.h1_before_drive(),
-            Protocol::H2(_, h2) => {
-                h2.idle_at(now);
+            Protocol::H2(connection, h2) => {
+                h2.idle_at(&connection.streams, now);
                 if h2.has_work() {
                     self.h2_before_drive(now)?;
-                } else if self.link.waits_for_input(now) {
+                } else if !connection.rests() && self.link.waits_for_input(now) {
                     return Ok(false);
                 }
             }
@@ -1049,7 +1084,7 @@ impl Http {
         let accepted = self.link.accepted();
         match self.link.engine().0 {
             Protocol::H1(_, h1) => h1.fail(error, accepted),
-            Protocol::H2(_, h2) => h2.fail(error),
+            Protocol::H2(connection, _) => http2::fail(&mut connection.streams, error),
             Protocol::Pending => {}
         }
     }
@@ -1201,7 +1236,7 @@ impl Io for Http {
             let error = Error::new(Kind::Partial, "the transport failed before the connection closed");
             let busy = match self.link.engine_ref() {
                 Protocol::H1(_, h1) => h1.busy(self.link.accepted()),
-                Protocol::H2(_, h2) => h2.busy(),
+                Protocol::H2(connection, _) => http2::busy(&connection.streams),
                 Protocol::Pending => false,
             };
             // A reset before the TLS handshake completed is a failure. The connection closes here,
@@ -1214,15 +1249,22 @@ impl Io for Http {
                 // The output of a connection that ended did not go.
                 self.cleanup.get_or_insert(error);
             }
-            if let Protocol::H2(_, h2) = self.link.engine().0 {
-                h2.reset_bodies();
+            if let Protocol::H2(connection, _) = self.link.engine().0 {
+                http2::reset_bodies(&mut connection.streams);
             }
         }
         self.closed = true;
     }
 
+    /// On HTTP/2, the frames that waited for a frame slot go in the same send: a TLS seal gave the slots
+    /// back.
     fn output(&mut self, pool: &mut Pool) -> Option<Output> {
-        self.link.output(pool)
+        let output = self.link.output(pool);
+        if output.is_none() && matches!(self.link.engine_ref(), Protocol::H2(..)) {
+            self.h2_send_now();
+            return self.link.output(pool);
+        }
+        output
     }
 
     /// On HTTP/2, it counts the accepted bytes into the delivery of each stream.

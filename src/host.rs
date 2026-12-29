@@ -220,7 +220,7 @@ mod sealed {
     impl Sealed for crate::h1::Server {}
     impl Sealed for crate::h1::Client {}
     impl Sealed for crate::server::Protocol {}
-    impl Sealed for crate::h2::session::Session {}
+    impl<X> Sealed for crate::h2::Connection<X> {}
     #[cfg(feature = "dns")]
     impl Sealed for crate::dns::Exchange {}
     #[cfg(feature = "tls")]
@@ -614,6 +614,19 @@ impl<E: Engine> Connection<E> {
         self.reset
     }
 
+    /// Seals the output that waits into its next region, with no offer. After the seal took plaintext, the
+    /// connection waits for nothing: drive it again.
+    pub(crate) fn seal(&mut self, pool: &mut Pool) {
+        if self.reset || matches!(self.wait, Wait::Ended(_)) {
+            return;
+        }
+        match self.engine.seal(&mut self.outbound, pool) {
+            Some(Progress::Terminal(end)) => self.wait = Wait::Ended(end),
+            Some(_) => self.wait = Wait::Now,
+            None => {}
+        }
+    }
+
     /// Drops the connection before its terminal release, and reports the output that the
     /// transport has not accepted. The transport keeps its own view of the submitted output until
     /// its terminal event.
@@ -672,18 +685,13 @@ impl<E: Engine> Io for Connection<E> {
         leave_order(self);
     }
 
-    /// When no region waits, a TLS engine seals the next one. After the seal took plaintext, the
-    /// connection waits for nothing: drive it again.
+    /// When no region waits, a TLS engine seals the next one.
     fn output(&mut self, pool: &mut Pool) -> Option<Output> {
         let waiting = self.outbound.submit();
-        if waiting.is_some() || self.reset || matches!(self.wait, Wait::Ended(_)) {
+        if waiting.is_some() {
             return waiting;
         }
-        match self.engine.seal(&mut self.outbound, pool) {
-            Some(Progress::Terminal(end)) => self.wait = Wait::Ended(end),
-            Some(_) => self.wait = Wait::Now,
-            None => {}
-        }
+        self.seal(pool);
         self.outbound.submit()
     }
 

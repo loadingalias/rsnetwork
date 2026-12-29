@@ -21,12 +21,12 @@ use crate::bind::Share;
 use crate::bind::server::Exchange as StreamExchange;
 #[cfg(feature = "http")]
 use crate::bind::server::Incoming as StreamIncoming;
-use crate::body::{Collect, Outcome, Part, Read};
+use crate::body::{Collect, Part, Read};
 use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
 use crate::h3;
 use crate::host::Pools;
-use crate::host::shared::BodyStep;
+use crate::host::shared::Wakes;
 #[cfg(feature = "tower")]
 use crate::http::tower::{self, ReadBody, RequestBody, Service};
 #[cfg(feature = "http")]
@@ -155,7 +155,7 @@ impl Layer {
         transport: &mut quic::Connection,
         event: quic::Event,
         now: Instant,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) {
         let _ended = match &mut self.core {
             Core::Server(server) => server.event(transport, event, now),
@@ -165,7 +165,7 @@ impl Layer {
     }
 
     /// Drives the core at `now` with no event. A failure ends the core, and each call gets it.
-    pub(super) fn drive(&mut self, transport: &mut quic::Connection, now: Instant, wakes: &mut Vec<Waker>) {
+    pub(super) fn drive(&mut self, transport: &mut quic::Connection, now: Instant, wakes: &mut Wakes) {
         let _ended = match &mut self.core {
             Core::Server(server) => server.drive(transport, now),
             Core::Client(client) => client.drive(transport, now),
@@ -183,14 +183,14 @@ impl Layer {
     }
 
     /// Wakes each call: the connection ended.
-    pub(super) fn wake_all(&mut self, wakes: &mut Vec<Waker>) {
+    pub(super) fn wake_all(&mut self, wakes: &mut Wakes) {
         wakes.extend(self.streams.drain(..).map(|(_, waker)| waker));
         self.connection.wake(wakes);
     }
 
     /// Wakes the calls of each stream that changed. A client wakes the calls of its connection at
     /// each turn, because a place for a request can free with no change of a stream.
-    fn wake(&mut self, wakes: &mut Vec<Waker>) {
+    fn wake(&mut self, wakes: &mut Wakes) {
         let Self { core, streams, .. } = self;
         let mut changed = false;
         let each = |stream: Stream| {
@@ -425,7 +425,6 @@ impl<S: Socket> Server<S> {
             connection: self.connection.clone(),
             stream,
             head,
-            end: None,
             #[cfg(feature = "http")]
             regions: 0,
         }))
@@ -476,8 +475,6 @@ pub struct Exchange<S: Socket> {
     pub(in crate::bind) connection: Connection<S>,
     pub(in crate::bind) stream: Stream,
     head: RequestHead,
-    /// The outcome of the request body, after the read that gave it.
-    end: Option<Outcome>,
     /// The regions that the response loop of a mount sent, which pace its yields.
     #[cfg(feature = "http")]
     regions: u32,
@@ -588,15 +585,12 @@ impl<S: Socket> Exchange<S> {
     /// Copies the next bytes of the request body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let (stream, end) = (self.stream, &mut self.end);
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let stream = self.stream;
         let read = |core: &mut Core, transport: &mut quic::Connection, now| {
-            Ok(BodyStep::keep(
-                &core.server()?.read_into(transport, stream, now, region)?,
-                end,
-            ))
+            Ok(core.server()?.read_into(transport, stream, now, region)?.ended())
         };
-        Ok(self.connection.http(Some(stream), read).await?.read(&self.end))
+        self.connection.http(Some(stream), read).await
     }
 
     /// Collects the request body into `region`, whose free capacity bounds it. It waits until the
@@ -812,7 +806,6 @@ impl<S: Socket> Client<S> {
         Sent {
             connection: self.connection.clone(),
             stream,
-            end: None,
         }
     }
 
@@ -845,8 +838,6 @@ impl<S: Socket> Client<S> {
 pub struct Sent<S: Socket> {
     pub(in crate::bind) connection: Connection<S>,
     pub(in crate::bind) stream: Stream,
-    /// The outcome of the response body, after the read that gave it.
-    end: Option<Outcome>,
 }
 
 impl<S: Socket> fmt::Debug for Sent<S> {
@@ -935,15 +926,12 @@ impl<S: Socket> Sent<S> {
     /// Copies the next bytes of the response body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let (stream, end) = (self.stream, &mut self.end);
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let stream = self.stream;
         let read = |core: &mut Core, transport: &mut quic::Connection, now| {
-            Ok(BodyStep::keep(
-                &core.client()?.read_into(transport, stream, now, region)?,
-                end,
-            ))
+            Ok(core.client()?.read_into(transport, stream, now, region)?.ended())
         };
-        Ok(self.connection.http(Some(stream), read).await?.read(&self.end))
+        self.connection.http(Some(stream), read).await
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until the
@@ -1091,7 +1079,7 @@ impl<B: Share<Connection = server::Http>, S: Socket> Any<B, S> {
 
     /// Copies the next bytes of the request body into the free capacity of `region`, or gives its
     /// outcome after its last byte.
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
         each!(self, exchange => exchange.read_into(region).await)
     }
 

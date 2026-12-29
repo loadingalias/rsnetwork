@@ -225,7 +225,13 @@ impl Http {
         Ok(())
     }
 
-    pub(super) fn h1_respond(&mut self, stream: Stream, response: &Response<'_>, now: Instant) -> Result<bool, Error> {
+    pub(super) fn h1_respond(
+        &mut self,
+        stream: Stream,
+        response: &Response<'_>,
+        body: Option<&Lease>,
+        now: Instant,
+    ) -> Result<bool, Error> {
         self.h1_current(stream)?;
         if self.h1().response.is_some() {
             return Err(misuse("the request in flight has its response"));
@@ -233,6 +239,9 @@ impl Http {
         let Response { status, fields, length } = *response;
         let method = self.h1().method;
         let switches = response.switches(method)?;
+        if body.is_some() && !self.h1_parts().1.room(2) {
+            return Ok(false);
+        }
         let Some(head) = self.h1().heads.acquire()? else {
             return Ok(false);
         };
@@ -246,7 +255,11 @@ impl Http {
         let (engine, outbound) = self.h1_parts();
         engine.respond_with(outbound, status, (alt_svc, fields), framing, head)?;
         let empty = length == Some(0) || response.bodiless(method);
-        if empty {
+        if let Some(body) = body.filter(|_| !empty) {
+            engine.send(outbound, body)?;
+        }
+        let ends = empty || body.is_some();
+        if ends {
             engine.finish(outbound)?;
         }
         let h1 = self.h1();
@@ -259,7 +272,7 @@ impl Http {
             // The next part is the first bytes of the new protocol.
             h1.body = Consumer::new();
         }
-        if empty {
+        if ends {
             self.h1_finished();
         }
         self.pump(now)?;

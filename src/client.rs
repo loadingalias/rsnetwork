@@ -504,7 +504,7 @@ impl Http1 {
     /// fit, or gives its outcome after its last byte. [`Read::Wait`] means that no byte arrived:
     /// wait as [`wait`](Self::wait) says, and read again. Refuses with [`Kind::Misuse`] when no
     /// response head arrived, and with [`Kind::Deadline`] at the deadline.
-    pub fn read_into<B: BufferMut>(&mut self, now: Instant, region: &mut WriteLoan<B>) -> Result<Read<'_>, Error> {
+    pub fn read_into<B: BufferMut>(&mut self, now: Instant, region: &mut WriteLoan<B>) -> Result<Read, Error> {
         self.fill(now)?;
         Ok(self.body.read_into(region))
     }

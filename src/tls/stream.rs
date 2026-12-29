@@ -158,7 +158,7 @@ impl Stream {
     /// gives the outcome of the stream after its last byte. [`Read::Wait`] means that no byte
     /// arrived: wait as [`wait`](Self::wait) says, and read again. Refuses with the error of the
     /// connection when it ended with one, and with [`Kind::Misuse`] for a time on another clock.
-    pub fn read_into<B: BufferMut>(&mut self, now: Instant, region: &mut WriteLoan<B>) -> Result<Read<'_>, Error> {
+    pub fn read_into<B: BufferMut>(&mut self, now: Instant, region: &mut WriteLoan<B>) -> Result<Read, Error> {
         self.fill(now)?;
         Ok(self.read.read_into(region))
     }

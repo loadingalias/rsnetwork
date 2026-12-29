@@ -12,11 +12,11 @@ use crate::drive::{
     CapacityWait, Error, Inbound, Kind, NO_PLACE, NOT_OPEN, Outbound, Turn, grow, misuse, place, places, queued,
 };
 use crate::h1;
-use crate::h2::Role;
+use crate::h2::flow::{Outflow, section};
 use crate::h2::frame::ErrorCode;
 use crate::h2::message::{self, CHUNK_WAITS, Refusal};
-use crate::h2::session::{Breach, Outflow, Session, Step, section};
 use crate::h2::stream::Prefix;
+use crate::h2::{Connection as H2, Event, Message, Role};
 use crate::host::{Connection, Engine, Io, Wait, pass_on};
 use crate::hpack::FieldLine;
 use crate::link::{Link, earliest, queues};
@@ -37,10 +37,10 @@ const TOO_LARGE: Error = Error::new(Kind::Overload, "the body is longer than its
 /// A response head or trailer section larger than the list limit.
 const HEAD_TOO_LARGE: Error = Error::new(Kind::Overload, "the response head is larger than the list limit");
 
-impl Engine for Session {
-    type Event = Step;
+impl Engine for H2 {
+    type Event = Event;
 
-    fn drive(&mut self, inbound: &mut Inbound, outbound: &mut Outbound, now: Option<Instant>) -> (Option<Step>, Turn) {
+    fn drive(&mut self, inbound: &mut Inbound, outbound: &mut Outbound, now: Option<Instant>) -> (Option<Event>, Turn) {
         Self::drive(self, inbound, outbound, now)
     }
 
@@ -49,7 +49,7 @@ impl Engine for Session {
     }
 
     fn capacity_wait(&mut self) -> Option<&mut CapacityWait> {
-        self.connection().capacity_wait()
+        Self::capacity_wait(self)
     }
 }
 
@@ -158,7 +158,8 @@ impl Exchange {
 ///   to no protocol, ends with [`Kind::Unsupported`].
 #[derive(Debug)]
 pub struct Http2 {
-    link: Link<Session>,
+    link: Link<H2>,
+    budget: Budget,
     #[cfg(feature = "tls")]
     pub(super) tunnel: Option<super::proxy::Destination>,
     clock: ClockDomain,
@@ -205,8 +206,8 @@ impl Http2 {
     /// A client connection with no TLS of its own, whose requests have `scheme`.
     fn over(scheme: Scheme<'static>, limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
-        let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
-        let connection = Connection::new(session, inbound, outbound, Some(clock))?;
+        let engine = H2::held(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
+        let connection = Connection::new(engine, inbound, outbound, Some(clock))?;
         Self::new(|| Link::Plain(connection), (clock, limits, budget), scheme)
     }
 
@@ -224,8 +225,8 @@ impl Http2 {
         budget: &Budget,
     ) -> Result<Self, Error> {
         let (inbound, mut outbound) = queues(limits.queue, budget)?;
-        let session = Session::new(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
-        let tls = Tls::client(config, name, session, (inbound, outbound), tls, budget)?;
+        let engine = H2::held(Role::Client, limits.h2, limits.turn, &mut outbound, budget)?;
+        let tls = Tls::client(config, name, engine, (inbound, outbound), tls, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let connection = Connection::new(tls, inbound, outbound, Some(clock))?;
         Self::new(|| Link::Tls(connection), (clock, limits, budget), Scheme::HTTPS)
@@ -234,7 +235,7 @@ impl Http2 {
     /// The client of the connection that `link` gives. `link` runs after each part that the
     /// budget can refuse, so a refusal leaves the connection with the caller.
     pub(super) fn new(
-        link: impl FnOnce() -> Link<Session>,
+        link: impl FnOnce() -> Link<H2>,
         (clock, limits, budget): (ClockDomain, Limits, &Budget),
         scheme: Scheme<'static>,
     ) -> Result<Self, Error> {
@@ -244,6 +245,7 @@ impl Http2 {
             link: link(),
             #[cfg(feature = "tls")]
             tunnel: None,
+            budget: budget.clone(),
             clock,
             limits,
             scheme,
@@ -289,7 +291,7 @@ impl Http2 {
     /// The budget that the connection charges.
     #[cfg(feature = "websocket")]
     pub(crate) fn budget(&self) -> &Budget {
-        self.link.engine_ref().budget()
+        &self.budget
     }
 
     /// Sends `request` as [`send`](Self::send) does, with the fields `front` before its own.
@@ -332,7 +334,7 @@ impl Http2 {
             length,
         } = *request;
         if method == Method::CONNECT {
-            match self.link.engine().0.connection().peer_connects() {
+            match self.link.engine().0.peer_connects() {
                 Some(true) => {}
                 Some(false) => return Err(NO_PROTOCOL),
                 None => return Ok(None),
@@ -359,8 +361,8 @@ impl Http2 {
         .chain(message::lines(fields))
         .chain(length_line);
         let end_stream = length == Some(0);
-        let (session, outbound) = self.link.engine();
-        let Some(id) = section(session.connection().open(outbound, lines, end_stream))? else {
+        let (connection, outbound) = self.link.engine();
+        let Some(id) = section(connection.open(outbound, lines, end_stream))? else {
             return Ok(None);
         };
         let stream = Stream(u64::from(id));
@@ -422,10 +424,9 @@ impl Http2 {
         };
         let exchange = &mut self.exchanges[index];
         exchange.waits.went(&self.watch, stream);
-        let (session, outbound) = self.link.engine();
         exchange
             .out
-            .write((session.connection(), outbound), exchange.id, (prefix, data), last)?;
+            .write(self.link.engine(), exchange.id, (prefix, data), last)?;
         exchange.out.finished |= last;
         self.pump(now).map(drop)
     }
@@ -466,11 +467,7 @@ impl Http2 {
         };
         let exchange = &mut self.exchanges[index];
         exchange.waits.went(&self.watch, stream);
-        let (session, outbound) = self.link.engine();
-        if !exchange
-            .out
-            .trailers((session.connection(), outbound), exchange.id, trailers)?
-        {
+        if !exchange.out.trailers(self.link.engine(), exchange.id, trailers)? {
             return Ok(false);
         }
         self.pump(now)?;
@@ -484,8 +481,7 @@ impl Http2 {
         if exchange.ended || exchange.reset.is_some() {
             return Ok(false);
         }
-        let (session, outbound) = self.link.engine();
-        exchange.out.end(session.connection(), outbound, exchange.id)
+        exchange.out.end(self.link.engine(), exchange.id)
     }
 
     /// Gives the response head of `stream`, or `None` when it has not arrived: wait as
@@ -545,7 +541,7 @@ impl Http2 {
         stream: Stream,
         now: Instant,
         region: &mut WriteLoan<B>,
-    ) -> Result<Read<'_>, Error> {
+    ) -> Result<Read, Error> {
         let index = self.fill(stream, now)?;
         Ok(self.exchanges[index].inflow.consumer().read_into(region))
     }
@@ -608,9 +604,8 @@ impl Http2 {
         let index = self.expire(stream, now)?;
         let exchange = &self.exchanges[index];
         let (id, ended) = (exchange.id, exchange.ended || exchange.inflow.ended());
-        let (session, outbound) = self.link.engine();
-        let connection = session.connection();
-        if ended || !connection.is_open(id) {
+        let (connection, outbound) = self.link.engine();
+        if ended || connection.streams.open(id).is_none() {
             return Ok(true);
         }
         if queued(connection.priority_update(outbound, id, priority))?.is_none() {
@@ -659,8 +654,8 @@ impl Http2 {
             return Ok(());
         }
         self.settle()?;
-        let (session, outbound) = self.link.engine();
-        session.connection().shutdown(outbound)?;
+        let (connection, outbound) = self.link.engine();
+        connection.shutdown(outbound)?;
         self.turn(now).map(drop)
     }
 
@@ -802,24 +797,26 @@ impl Http2 {
             if self.end_body(index)? {
                 return Ok(());
             }
-            let (session, outbound) = self.link.engine();
-            let connection = session.connection();
+            let (connection, outbound) = self.link.engine();
             let exchange = &mut self.exchanges[index];
             let id = exchange.id;
-            if !exchange.inflow.credit(connection, outbound, id)? {
-                return Ok(());
-            }
             if let Some(code) = exchange.reset {
-                if connection.is_open(id) && queued(connection.reset(outbound, id, code))?.is_none() {
+                if let Some(at) = connection.streams.open(id)
+                    && queued(connection.reset_at(outbound, at, code))?.is_none()
+                {
                     return Ok(());
                 }
                 exchange.reset = None;
             }
-            exchange.ended |= !connection.is_open(id);
-            if !(exchange.left && exchange.ended) {
-                index += 1;
-            } else if !self.remove(index)? {
+            exchange.ended |= connection.streams.open(id).is_none();
+            let done = exchange.left && exchange.ended;
+            if !exchange.inflow.credit((connection, outbound), id, done)? {
                 return Ok(());
+            }
+            if done {
+                self.remove(index);
+            } else {
+                index += 1;
             }
         }
         self.output_full = false;
@@ -836,27 +833,26 @@ impl Http2 {
         else {
             return Ok(false);
         };
-        self.remove(index)
-    }
-
-    /// Removes the exchange at `index`, whose stream ended: the credit of its bytes goes back, and
-    /// its slot is free. Gives `false`, and keeps the exchange, when the output queue has no room
-    /// for that credit.
-    fn remove(&mut self, index: usize) -> Result<bool, Error> {
-        let (session, outbound) = self.link.engine();
-        let connection = session.connection();
         let exchange = &mut self.exchanges[index];
-        if !exchange.inflow.retire(connection, outbound, exchange.id)? {
+        if !exchange.inflow.credit(self.link.engine(), exchange.id, true)? {
             return Ok(false);
         }
-        self.exchanges.remove(index);
+        self.remove(index);
         Ok(true)
+    }
+
+    /// Removes the exchange at `index`, whose stream ended and gave its credit back.
+    fn remove(&mut self, index: usize) {
+        if let Some(exchange) = self.exchanges.remove(index) {
+            // A stream that ended with the connection holds no slot.
+            let _unheld = self.link.engine().0.close(exchange.id);
+        }
     }
 
     /// Drives the connection one time at `now`. Over TLS, a server that selected a protocol other
     /// than HTTP/2 ends the client.
-    fn turn(&mut self, now: Instant) -> Result<Option<Step>, Error> {
-        let step = self.link.drive(now)?;
+    fn turn(&mut self, now: Instant) -> Result<Option<Event>, Error> {
+        let event = self.link.drive(now)?;
         #[cfg(feature = "tls")]
         if let Some(negotiated) = self.link.negotiated()
             && negotiated.protocol != Some(b"h2")
@@ -867,7 +863,7 @@ impl Http2 {
             return Err(error);
         }
         self.watch.link(&mut self.link, Version::Http2);
-        Ok(step)
+        Ok(event)
     }
 
     /// A write of `stream` waits for the chunk before.
@@ -886,31 +882,34 @@ impl Http2 {
             exchange.lapse(now)?;
         }
         self.settle()?;
-        let step = self.turn(now)?;
-        let Some(step) = step else {
+        let Some(event) = self.turn(now)? else {
             if let Wait::Ended(end) = self.link.wait() {
                 self.ended(end);
             }
             return Ok(self.link.wait() == Wait::Now);
         };
-        let budget = self.link.engine_ref().budget();
+        let budget = &self.budget;
         let body_bytes = self.limits.body.body_bytes;
         let at = |exchanges: &mut VecDeque<Exchange>, stream: u32| {
             let index = find(exchanges, stream.into())?;
             exchanges[index].changed = true;
             Some(index)
         };
-        match step {
-            Step::Response {
+        match event {
+            Event::Headers {
                 stream,
                 end_stream,
-                head,
+                message,
             } => {
                 let Some(index) = at(&mut self.exchanges, stream) else {
                     return Ok(true);
                 };
                 let exchange = &mut self.exchanges[index];
-                match head.map(|head| head.answering(exchange.method)) {
+                let head = message.and_then(|message| match message {
+                    Message::Response(head) => Ok(head.answering(exchange.method)),
+                    Message::Request(_) => Err(Refusal::Malformed),
+                });
+                match head {
                     // The client discards an interim response.
                     Ok(response) if response.status().code() < 200 => exchange.hints.push(response, budget),
                     Ok(response) if response.length().is_some_and(|length| length > body_bytes) => {
@@ -941,7 +940,7 @@ impl Http2 {
                     ),
                 }
             }
-            Step::Trailers { stream, trailers } => {
+            Event::Trailers { stream, trailers } => {
                 if let Some(index) = at(&mut self.exchanges, stream) {
                     let exchange = &mut self.exchanges[index];
                     match exchange.inflow.trailers(trailers, exchange.declared) {
@@ -960,7 +959,7 @@ impl Http2 {
                     }
                 }
             }
-            Step::Data {
+            Event::Data {
                 stream,
                 data,
                 end_stream,
@@ -982,16 +981,18 @@ impl Http2 {
                     .receive(data, end_stream, exchange.declared, limit, budget)
                 {
                     Ok(()) => {}
-                    Err(Breach::Malformed) => exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed),
-                    Err(Breach::TooLarge) => exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed),
-                    Err(Breach::Capacity) => exchange.refuse(
+                    Err(Refusal::Malformed) => {
+                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed)
+                    }
+                    Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed),
+                    Err(Refusal::Capacity) => exchange.refuse(
                         ErrorCode::CANCEL,
                         Error::new(Kind::Overload, "the budget refused a part of the body"),
                         Outcome::Cancelled,
                     ),
                 }
             }
-            Step::Reset { stream, code } => {
+            Event::Reset { stream, code } | Event::StreamError { stream, code } => {
                 if let Some(index) = at(&mut self.exchanges, stream) {
                     let exchange = &mut self.exchanges[index];
                     exchange.ended = true;
@@ -1004,12 +1005,12 @@ impl Http2 {
                     exchange.end(error, Outcome::Reset(Some(u64::from(code.0))));
                 }
             }
-            Step::Sent { stream } => {
+            Event::Sent { stream } => {
                 if let Some(index) = at(&mut self.exchanges, stream) {
                     self.exchanges[index].out.sent();
                 }
             }
-            Step::GoAway { last_stream } => {
+            Event::GoAway { last_stream, .. } => {
                 self.goaway = true;
                 for exchange in self.exchanges.iter_mut().filter(|exchange| exchange.id > last_stream) {
                     exchange.changed = true;
@@ -1018,7 +1019,7 @@ impl Http2 {
                     exchange.end(super::UNPROCESSED_AFTER_GOAWAY, Outcome::Reset(None));
                 }
             }
-            Step::Request { .. } => {}
+            Event::Settings(_) | Event::PingAck(_) => {}
         }
         Ok(true)
     }

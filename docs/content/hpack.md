@@ -136,6 +136,9 @@ The decoder keeps no decoded line. Each name and value is a `Text`:
   last room of the sink. So a sink that gives the free end of its own buffer as the room gets each
   string in its place, with no copy.
 
+`line` gives a whole line of a table. The default calls `name` and `value`. With `Sink::CLASSES`, the
+table also keeps the `Class` of each line, so a sink of HTTP/2 heads checks such a line only one time.
+
 `value` gets the `never_indexed` mark when the peer sent the line as a literal that is never
 indexed. A sink that gives `Flow::Stop` takes no more lines, and `room` that gives `None` does the
 same: the decoder still decodes the block to its end, so the table stays in step. HPACK carries any
@@ -156,8 +159,8 @@ decoded line, so an idle connection holds only the entries of its dynamic table.
 
 | Limit | Bounds | Memory that it sets |
 | --- | --- | --- |
-| `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed. A value above `u32::MAX` refuses with `Kind::Overload` | `Decoder::new` charges two times `table_bytes`, the table and the room of one entry in progress, and 12 bytes for the position of each of at most `table_bytes / 32` entries |
-| `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | None in the decoder. A Huffman string decodes into at most the rest of the list in the room of the sink. The head of an HTTP/2 message charges `list_bytes` while it decodes, and keeps the charge of its bytes |
+| `table_bytes` | The dynamic table. Send it as your `SETTINGS_HEADER_TABLE_SIZE`. A size update above it, or above the limit of `set_limit`, is malformed. A value of 256 MiB or more refuses with `Kind::Overload` | `Decoder::new` charges two times `table_bytes`, the table and the room of one entry in progress, and 12 bytes for the position of each of at most `table_bytes / 32` entries |
+| `list_bytes` | The decoded lines of one block, in the size of RFC 7541, section 4.1: each name and value, and 32 for each line. Send it as your `SETTINGS_MAX_HEADER_LIST_SIZE` | None in the decoder. A Huffman string decodes into at most the rest of the list in the room of the sink. A received head of HTTP/2 charges `list_bytes` only when the [regions of its connection](limits.md#admission) are full |
 | `work` | The work of one block: its bytes, each byte that the decoder gives to the sink, and each byte that it writes into the dynamic table | None. The decoder checks the work before each write |
 
 A block of lines that fit in `list_bytes` costs at most its own bytes and two times `list_bytes`.

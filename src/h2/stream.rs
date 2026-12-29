@@ -3,8 +3,8 @@
 //! level and at the connection level (sections 5.2 and 6.9), the parts of a message (section
 //! 8.1), and the drain after a GOAWAY (section 6.8).
 //!
-//! The table holds each stream that is open or half-closed. Push is off, so only a client opens
-//! streams, with odd identifiers. A stream with no entry is idle when its identifier is even or
+//! The table holds each stream that is open or half-closed, or that closed and holds its slot, with what
+//! the application API keeps of it. Push is off, so only a client opens streams, with odd identifiers. A stream with no entry is idle when its identifier is even or
 //! above the highest identifier that the client used, and closed otherwise. The last
 //! `SETTINGS_MAX_CONCURRENT_STREAMS` closed streams keep how they closed, which decides what a
 //! later DATA or HEADERS frame of the peer on them means (section 5.1): after a reset of the
@@ -17,10 +17,10 @@
 //! toward the connection window. WINDOW_UPDATE and RST_STREAM on a closed stream change nothing
 //! (sections 5.1 and 6.9).
 //!
-//! A stream that a reset closed keeps only its identifier, which holds its slot: the open and the
-//! held streams together stay within the endpoint's `SETTINGS_MAX_CONCURRENT_STREAMS`. The slot is
-//! free when the application closes the stream, after its handler ended. Thus the handlers in
-//! flight never pass the limit, however fast the peer opens and resets streams.
+//! A stream that a reset closed holds its slot: the open and the held streams together stay within the
+//! endpoint's `SETTINGS_MAX_CONCURRENT_STREAMS`. The slot is free when the application closes the
+//! stream, after its handler ended. Thus the handlers in flight never pass the limit, however fast the
+//! peer opens and resets streams.
 //!
 //! The send scheduler sends the body of each stream from its own slot: one chunk, which the
 //! application gives. The [`Schedule`] of the streams whose chunk can go out orders them by their
@@ -33,6 +33,7 @@
 //! until the stream opens, and it wins over the field. The streams of a client share the
 //! connection in turn, as incremental streams of one urgency.
 
+use core::ops::{Index, IndexMut};
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, Lease};
@@ -195,12 +196,14 @@ enum Body {
     Sent,
 }
 
-/// One stream that is open or half-closed.
+/// One stream that is open or half-closed, or that closed and holds its slot for the application.
 #[derive(Debug)]
-struct Stream {
-    id: u32,
+pub(crate) struct Stream<X> {
+    pub(crate) id: u32,
     sending: Part,
     receiving: Part,
+    /// How it closed. Then it only holds its slot.
+    closed: Option<Closed>,
     /// The DATA bytes that the endpoint can send. It is negative after the peer makes its
     /// `SETTINGS_INITIAL_WINDOW_SIZE` smaller (section 6.9.2).
     window: i64,
@@ -208,20 +211,20 @@ struct Stream {
     body: Body,
     /// The priority of the stream's body in the schedule.
     priority: Priority,
+    /// What the application keeps of the stream.
+    pub(crate) app: X,
 }
 
-impl Stream {
-    const fn new(id: u32, sending: Part, receiving: Part, (window, credit): (i64, i64), priority: Priority) -> Self {
-        Self {
-            id,
-            sending,
-            receiving,
-            window,
-            credit: Credit::new(credit),
-            body: Body::Idle,
-            priority,
-        }
+impl<X> Stream<X> {
+    /// Whether the stream is open or half-closed.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.closed.is_none()
     }
+}
+
+/// The stream at the place `at` of `table`.
+fn of<X>(table: &mut [Option<Stream<X>>], at: usize) -> &mut Stream<X> {
+    table[at].as_mut().expect("a place in the order has its stream")
 }
 
 /// The shutdown of the endpoint.
@@ -267,14 +270,19 @@ pub(super) enum Flow {
 }
 
 /// The streams of one connection, and its flow-control windows.
-pub(super) struct Streams {
+pub(crate) struct Streams<X> {
     role: Role,
-    /// The open and half-closed streams, in the order of their identifiers.
-    table: VecDeque<Stream>,
-    /// The streams that a reset ended, whose handlers did not end. Each keeps its slot until the
-    /// application closes it, so a peer that resets streams starts no more handlers than the
-    /// limit (CVE-2023-44487), also when it makes the endpoint reset them (CVE-2025-8671).
-    held: VecDeque<(u32, Closed)>,
+    /// The streams, each in one place until it goes. The place of a stream that went is `None`.
+    table: Vec<Option<Stream<X>>>,
+    /// The places that are free.
+    free: Vec<usize>,
+    /// The identifier and the place of each stream, in the order of the identifiers. A stream that a reset
+    /// ended keeps its slot until the application closes it, so a peer that resets streams starts no more
+    /// handlers than the limit (CVE-2023-44487), also when it makes the endpoint reset them
+    /// (CVE-2025-8671).
+    order: VecDeque<(u32, usize)>,
+    /// The count of the open and half-closed streams.
+    open: usize,
     /// The last closed streams that no longer hold a slot, oldest first: at most `limit`.
     closed: VecDeque<(u32, Closed)>,
     /// The streams whose chunk can go out, in the order of their next visit.
@@ -284,8 +292,7 @@ pub(super) struct Streams {
     retained: VecDeque<(u32, Priority)>,
     /// The streams whose chunk went out, in order, for their `Event::Sent`.
     sent: VecDeque<u32>,
-    /// The most streams of the table and of `held` together: the endpoint's
-    /// `SETTINGS_MAX_CONCURRENT_STREAMS`.
+    /// The most streams of the table: the endpoint's `SETTINGS_MAX_CONCURRENT_STREAMS`.
     limit: usize,
     _charge: Permit,
     /// The highest stream identifier that the client used. Each client stream at or below it
@@ -310,22 +317,30 @@ pub(super) struct Streams {
     pub(super) hold_done: bool,
 }
 
-impl Streams {
+impl<X: Default> Streams<X> {
     /// Makes the streams of a connection of `role` with the endpoint's settings `local` and a
     /// connection receive window of `connection_window`. It charges a table of
-    /// `max_concurrent_streams` entries, and as many held and closed streams, entries of each buffer
-    /// of the scheduler, and retained priorities, to `budget`. [`room`](Self::room) takes their
-    /// space.
+    /// `max_concurrent_streams` entries, and as many entries of each list, to `budget`.
+    /// [`room`](Self::room) takes their space.
     pub(super) fn new(role: Role, local: &Settings, connection_window: u32, budget: &Budget) -> Result<Self, Error> {
         /// An entry of each list: `u32` for the turns, the groups, and `sent`.
-        type Entries = (Stream, [(u32, Closed); 2], [u32; 3], (u32, Priority));
+        type Entries<X> = (
+            Option<Stream<X>>,
+            usize,
+            (u32, usize),
+            (u32, Closed),
+            [u32; 3],
+            (u32, Priority),
+        );
         let limit = usize::try_from(local.max_concurrent_streams).unwrap_or(usize::MAX);
-        let charge = places::<Entries>(limit, budget)
+        let charge = places::<Entries<X>>(limit, budget)
             .ok_or(Error::new(Kind::Overload, "the budget refused the stream table"))?;
         Ok(Self {
             role,
-            table: VecDeque::new(),
-            held: VecDeque::new(),
+            table: Vec::new(),
+            free: Vec::new(),
+            order: VecDeque::new(),
+            open: 0,
             closed: VecDeque::new(),
             schedule: Schedule::default(),
             retained: VecDeque::new(),
@@ -353,34 +368,64 @@ impl Streams {
             .filter(|&increment| increment > 0)
     }
 
-    /// Whether each list that can hold one more open stream has its place. A stream that is not open
-    /// or held is in no list but `closed`, so the lists take no space at another time.
+    /// Whether each list that can hold one more open stream has its place.
     fn room(&mut self) -> bool {
-        let (count, limit) = (self.table.len() + self.held.len() + 1, self.limit);
+        let (count, limit) = (self.order.len() + 1, self.limit);
         // The lists grow together, and `sent` is the last one.
         count <= self.sent.capacity()
             || grow(&mut self.table, count, limit)
-                && grow(&mut self.held, count, limit)
+                && grow(&mut self.free, count, limit)
+                && grow(&mut self.order, count, limit)
                 && self.schedule.grow(count, limit)
                 && grow(&mut self.sent, count, limit)
     }
 
-    /// Whether the lists hold space that no stream needs: none is open or held.
+    /// Whether the lists hold space that no stream needs.
     pub(super) fn rests(&self) -> bool {
-        self.held.capacity() > 0 && self.table.is_empty() && self.held.is_empty()
+        self.table.capacity() > 0 && self.order.is_empty()
     }
 
     /// Gives the space of each empty list back. The record of the closed streams stays.
     pub(super) fn rest(&mut self) {
-        rest(&mut self.table);
-        rest(&mut self.held);
+        if self.order.is_empty() {
+            (self.table, self.free) = (Vec::new(), Vec::new());
+        }
+        rest(&mut self.order);
         rest(&mut self.sent);
         rest(&mut self.retained);
         self.schedule.rest();
     }
 
-    fn find(&self, id: u32) -> Option<usize> {
-        place(&self.table, id.into(), 2, |stream| stream.id.into()).ok()
+    /// The place of stream `id`, which is open or holds its slot.
+    pub(crate) fn find(&self, id: u32) -> Option<usize> {
+        let index = place(&self.order, id.into(), 2, |&(id, _)| id.into()).ok()?;
+        Some(self.order[index].1)
+    }
+
+    /// The place of stream `id` when it is open or half-closed.
+    pub(crate) fn open(&self, id: u32) -> Option<usize> {
+        self.find(id).filter(|&at| self[at].is_open())
+    }
+
+    /// The count of the streams that are open or hold a slot.
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// The place of the stream that is `index` streams after the oldest one.
+    pub(crate) fn at(&self, index: usize) -> usize {
+        self.order[index].1
+    }
+
+    /// Ends each open stream, because the connection ended. Each one holds its slot until the application closes
+    /// it.
+    pub(crate) fn end_all(&mut self) {
+        for index in 0..self.order.len() {
+            let at = self.at(index);
+            if self[at].is_open() {
+                self.hold(at, Closed::Ours);
+            }
+        }
     }
 
     /// Whether a stream with no entry is idle: no side can have used it. Push is off, so each
@@ -389,56 +434,79 @@ impl Streams {
         id.is_multiple_of(2) || id > self.highest
     }
 
-    /// Removes the stream at `index` from the table and from the scheduler. Its chunk drops.
-    fn remove(&mut self, index: usize) -> Stream {
-        let stream = self.table.remove(index).expect("the stream is in the table");
+    /// Adds the open stream `id`, above each other one, in the place that [`room`](Self::room) found.
+    fn add(&mut self, id: u32, sending: Part, receiving: Part, priority: Priority) -> usize {
+        let stream = Some(Stream {
+            id,
+            sending,
+            receiving,
+            closed: None,
+            window: self.send_initial,
+            credit: Credit::new(self.recv_initial),
+            body: Body::Idle,
+            priority,
+            app: X::default(),
+        });
+        let at = self.free.pop().unwrap_or(self.table.len());
+        match self.table.get_mut(at) {
+            Some(place) => *place = stream,
+            None => self.table.push(stream),
+        }
+        self.order.push_back((id, at));
+        self.open += 1;
+        at
+    }
+
+    /// Ends the open stream at `at` as `closed`. Its chunk drops, and its slot stays held until the application
+    /// closes it.
+    fn hold(&mut self, at: usize, closed: Closed) {
+        let stream = of(&mut self.table, at);
         match stream.body {
             Body::Chunk { queued: true, .. } => self.schedule.leave(stream.id, stream.priority),
             Body::Sent => self.sent.retain(|&id| id != stream.id),
             Body::Idle | Body::Chunk { .. } => {}
         }
-        stream
+        stream.body = Body::Idle;
+        stream.closed = Some(closed);
+        self.open -= 1;
     }
 
-    /// Removes the stream at `index` when both of its sides sent END_STREAM. With `hold_done`, its
-    /// slot stays held until the application closes it.
-    fn close_done(&mut self, index: usize) {
-        let stream = &self.table[index];
-        if stream.sending == Part::Done && stream.receiving == Part::Done && !matches!(stream.body, Body::Sent) {
-            self.end_at(index, Closed::Ended);
-        }
-    }
-
-    /// Ends the stream at `index` as `closed`. With `hold_done`, its slot stays held until the
+    /// Ends the open stream at `at` as `closed`. With `hold_done`, its slot stays held until the
     /// application closes it.
-    fn end_at(&mut self, index: usize, closed: Closed) {
-        if self.hold_done {
-            self.hold(index, closed);
-        } else {
-            let stream = self.remove(index);
-            self.record(stream.id, closed);
+    fn end_at(&mut self, at: usize, closed: Closed) {
+        self.hold(at, closed);
+        if !self.hold_done {
+            self.free_at(at);
         }
     }
 
-    /// Whether stream `id` is open or half-closed.
-    pub(super) fn is_open(&self, id: u32) -> bool {
-        self.find(id).is_some()
+    /// Ends the stream at `at` when both of its sides sent END_STREAM.
+    fn close_done(&mut self, at: usize) {
+        let stream = &self[at];
+        if stream.sending == Part::Done && stream.receiving == Part::Done && !matches!(stream.body, Body::Sent) {
+            self.end_at(at, Closed::Ended);
+        }
     }
 
-    /// Whether stream `id` holds a slot until the application closes it.
-    pub(super) fn is_held(&self, id: u32) -> bool {
-        self.held.iter().any(|&(held, _)| held == id)
+    /// Removes the stream at `at`, with no record of its end.
+    pub(crate) fn remove(&mut self, at: usize) {
+        if self[at].is_open() {
+            self.hold(at, Closed::Ours);
+        }
+        if let Ok(index) = place(&self.order, self[at].id.into(), 2, |&(id, _)| id.into()) {
+            self.order.remove(index);
+        }
+        self.table[at] = None;
+        self.free.push(at);
     }
 
-    /// Ends the stream at `index` with a reset of the peer or of the endpoint. The stream is
-    /// closed, and its slot stays held until the application closes it.
-    fn hold(&mut self, index: usize, closed: Closed) {
-        let stream = self.remove(index);
-        assert!(
-            self.table.len() + self.held.len() < self.limit,
-            "the open and the held streams together fit in the limit"
-        );
-        self.held.push_back((stream.id, closed));
+    /// Frees the slot of the stream at `at`, which ended, and records how it closed.
+    pub(super) fn free_at(&mut self, at: usize) {
+        let Stream { id, closed, .. } = self[at];
+        self.remove(at);
+        if let Some(closed) = closed {
+            self.record(id, closed);
+        }
     }
 
     /// Records how stream `id` closed, in place of the oldest record when the record has no more
@@ -450,7 +518,7 @@ impl Streams {
         }
     }
 
-    /// How stream `id`, with no entry and not idle, closed, from its slot or from the record, for a
+    /// How stream `id`, not open and not idle, closed, from its slot or from the record, for a
     /// frame of the peer on it. The endpoint answers a frame on a stream that the peer reset with
     /// its own reset, its last frame on the stream (section 5.4.2), so the record changes to that
     /// reset. After a GOAWAY of the endpoint, a stream above its last stream is ignored as a reset
@@ -459,11 +527,13 @@ impl Streams {
         if matches!(self.drain, Drain::Sent(last) if id > last) {
             return Some(Closed::Ours);
         }
-        let (_, closed) = self
-            .held
-            .iter_mut()
-            .chain(&mut self.closed)
-            .find(|entry| entry.0 == id)?;
+        let closed = match self.find(id) {
+            Some(at) => of(&mut self.table, at).closed.as_mut(),
+            None => {
+                let entry = self.closed.iter_mut().find(|entry| entry.0 == id);
+                entry.map(|(_, closed)| closed)
+            }
+        }?;
         let was = *closed;
         if was == Closed::Peer {
             *closed = Closed::Ours;
@@ -473,31 +543,29 @@ impl Streams {
 
     /// Frees the slot of stream `id`, which a reset ended, when its handler ended.
     pub(super) fn free(&mut self, id: u32) -> Result<(), Error> {
-        let index = self.held.iter().position(|&(held, _)| held == id).ok_or(Error::new(
+        let held = self.find(id).filter(|&at| !self[at].is_open());
+        self.free_at(held.ok_or(Error::new(
             Kind::Misuse,
             "the stream holds no slot: no reset ended it, or it was closed",
-        ))?;
-        if let Some((id, closed)) = self.held.swap_remove_back(index) {
-            self.record(id, closed);
-        }
+        ))?);
         Ok(())
     }
 
-    /// Acts on a decoded header block on stream `id`, whose first line is `first`. `acknowledged`
-    /// tells whether the peer acknowledged the endpoint's settings, so that it knows the
-    /// concurrency limit. A block that opens a stream of the client gives it `priority`, the
-    /// priority of its `priority` field.
+    /// Acts on a decoded header block on stream `id`, at the place `at` when it is open. `interim` tells
+    /// whether it is an interim response, and `acknowledged` whether the peer acknowledged the endpoint's
+    /// settings, so that it knows the concurrency limit. A block that opens a stream of the client gives it
+    /// `priority`, the priority of its `priority` field. Gives the place of the stream with the section.
     pub(super) fn headers(
         &mut self,
-        id: u32,
+        (id, at): (u32, Option<usize>),
         end_stream: bool,
         (interim, priority): (bool, Priority),
         acknowledged: bool,
-    ) -> Result<Section, Fault> {
-        let Some(index) = self.find(id) else {
+    ) -> Result<(Section, usize), Fault> {
+        let Some(at) = at else {
             return self.open_remote(id, end_stream, priority, acknowledged);
         };
-        let stream = &mut self.table[index];
+        let stream = of(&mut self.table, at);
         let interim = stream.receiving == Part::Head && interim;
         let (section, next) = match stream.receiving {
             // Section 5.1: half-closed (remote).
@@ -514,18 +582,18 @@ impl Streams {
         match next {
             Some(part) => {
                 stream.receiving = part;
-                self.close_done(index);
+                self.close_done(at);
             }
-            None => self.hold(index, Closed::Ours),
+            None => self.hold(at, Closed::Ours),
         }
-        Ok(section)
+        Ok((section, at))
     }
 
     /// The section that a header block on stream `id` can give, before its decode: `Head`,
     /// `Trailers`, or `Discard` when no section of the block can go up, as [`headers`](Self::headers)
     /// finds after it. Then the block only keeps the HPACK state, and needs no head.
-    pub(super) fn expects(&self, id: u32, end_stream: bool) -> Section {
-        match self.find(id).map(|index| self.table[index].receiving) {
+    pub(super) fn expects(&self, (id, at): (u32, Option<usize>), end_stream: bool) -> Section {
+        match at.map(|at| self[at].receiving) {
             Some(Part::Head) => Section::Head,
             Some(Part::Body) if end_stream => Section::Trailers,
             Some(_) => Section::Discard,
@@ -538,28 +606,29 @@ impl Streams {
     /// a free slot: the peer is within its limit, and streams that a reset ended hold the other
     /// slots. A stream that the endpoint discards after its GOAWAY needs no slot.
     pub(super) fn waits(&self, id: u32) -> bool {
-        let discarded = matches!(self.drain, Drain::Sent(last) if id > last);
-        self.role == Role::Server
+        self.order.len() >= self.limit
+            && self.open < self.limit
+            && self.role == Role::Server
             && !id.is_multiple_of(2)
             && id > self.highest
-            && !discarded
-            && self.table.len() < self.limit
-            && self.table.len() + self.held.len() >= self.limit
+            && !matches!(self.drain, Drain::Sent(last) if id > last)
     }
 
-    /// Acts on a header block on a stream with no entry: a new stream of the client on a server,
-    /// a closed stream, or an idle stream that the peer cannot open.
+    /// Acts on a header block on a stream that is not open: a new stream of the client on a server,
+    /// a closed stream, or an idle stream that the peer cannot open. Gives the place of a new stream.
     fn open_remote(
         &mut self,
         id: u32,
         end_stream: bool,
         priority: Priority,
         acknowledged: bool,
-    ) -> Result<Section, Fault> {
+    ) -> Result<(Section, usize), Fault> {
+        /// The place that goes with a section that no stream takes.
+        const NOWHERE: usize = usize::MAX;
         if !self.idle(id) {
             return match self.closed(id) {
-                Some(Closed::Ours) => Ok(Section::Discard),
-                Some(Closed::Peer) => Ok(Section::Refuse(ErrorCode::STREAM_CLOSED)),
+                Some(Closed::Ours) => Ok((Section::Discard, NOWHERE)),
+                Some(Closed::Peer) => Ok((Section::Refuse(ErrorCode::STREAM_CLOSED), NOWHERE)),
                 Some(Closed::Ended) => Err(Fault::peer(
                     ErrorCode::STREAM_CLOSED,
                     "a header block came on a stream that both sides ended",
@@ -589,46 +658,45 @@ impl Streams {
         if let Drain::Sent(last) = self.drain
             && id > last
         {
-            return Ok(Section::Discard);
+            return Ok((Section::Discard, NOWHERE));
         }
         // Section 5.1.2: a peer that knows the limit gets PROTOCOL_ERROR, and a peer that cannot
         // know it yet gets REFUSED_STREAM, which permits a retry. The rule of nghttp2 and Go.
-        if self.table.len() >= self.limit {
+        if self.open >= self.limit {
             self.record(id, Closed::Ours);
-            return Ok(Section::Refuse(if acknowledged {
+            let code = if acknowledged {
                 ErrorCode::PROTOCOL_ERROR
             } else {
                 ErrorCode::REFUSED_STREAM
-            }));
+            };
+            return Ok((Section::Refuse(code), NOWHERE));
         }
         assert!(
-            self.table.len() + self.held.len() < self.limit,
+            self.order.len() < self.limit,
             "a new stream waits at its HEADERS frame until a slot is free"
         );
         if !self.room() {
             self.record(id, Closed::Ours);
-            return Ok(Section::Refuse(ErrorCode::REFUSED_STREAM));
+            return Ok((Section::Refuse(ErrorCode::REFUSED_STREAM), NOWHERE));
         }
         let receiving = if end_stream { Part::Done } else { Part::Body };
-        let windows = (self.send_initial, self.recv_initial);
-        let stream = Stream::new(id, Part::Head, receiving, windows, update.unwrap_or(priority));
-        self.table.push_back(stream);
+        let at = self.add(id, Part::Head, receiving, update.unwrap_or(priority));
         self.last_stream = id;
-        Ok(Section::Head)
+        Ok((Section::Head, at))
     }
 
     /// Acts on the header of a DATA frame of `flow` bytes, with its padding, on stream `id`,
     /// whose data is `data` bytes. Each DATA frame counts toward the connection window (section
-    /// 6.9), and its bytes that do not go up are free at once. Gives the increment of a
-    /// WINDOW_UPDATE on the stream that is due: none for a frame with `end_stream`, after which
-    /// the peer sends no DATA.
+    /// 6.9), and its bytes that do not go up are free at once. Gives the place of the stream that the
+    /// verdict delivers to or resets, and the increment of a WINDOW_UPDATE on the stream that is due: none
+    /// for a frame with `end_stream`, after which the peer sends no DATA.
     pub(super) fn data(
         &mut self,
         id: u32,
         flow: u32,
         data: u32,
         end_stream: bool,
-    ) -> Result<(Flow, Option<u32>), Fault> {
+    ) -> Result<(Flow, Option<usize>, Option<u32>), Fault> {
         let (flow, data) = (i64::from(flow), i64::from(data));
         if self.idle(id) {
             return Err(Fault::peer(ErrorCode::PROTOCOL_ERROR, "DATA came on an idle stream"));
@@ -640,7 +708,8 @@ impl Streams {
             ));
         }
         let mut grant = None;
-        let verdict = match self.find(id) {
+        let at = self.open(id);
+        let verdict = match at {
             None => match self.closed(id) {
                 Some(Closed::Ours) => Flow::Discard,
                 Some(Closed::Peer) => Flow::Refuse(ErrorCode::STREAM_CLOSED),
@@ -648,8 +717,8 @@ impl Streams {
                     return Err(Fault::peer(ErrorCode::STREAM_CLOSED, "DATA came on a closed stream"));
                 }
             },
-            Some(index) => {
-                let stream = &mut self.table[index];
+            Some(at) => {
+                let stream = of(&mut self.table, at);
                 let code = match stream.receiving {
                     Part::Body if flow > stream.credit.window => Some(ErrorCode::FLOW_CONTROL_ERROR),
                     Part::Body => None,
@@ -660,7 +729,7 @@ impl Streams {
                 };
                 match code {
                     Some(code) => {
-                        self.hold(index, Closed::Ours);
+                        self.hold(at, Closed::Ours);
                         Flow::Reset(code)
                     }
                     None => {
@@ -675,50 +744,46 @@ impl Streams {
             }
         };
         self.credit.take(flow, if verdict == Flow::Deliver { data } else { 0 });
-        Ok((verdict, grant))
+        Ok((verdict, at, grant))
     }
 
     /// Counts `bytes` data bytes of a DATA frame on stream `id` whose header [`data`](Self::data)
-    /// delivered, and gives whether they go up. The consumer holds them from now on. They are free
-    /// at once when the stream no longer receives: the application reset it inside the frame.
-    pub(super) fn receive(&mut self, id: u32, bytes: u32) -> bool {
+    /// delivered, and gives the place of the stream when they go up. The consumer holds them from now on.
+    /// They are free at once when the stream no longer receives: the application reset it inside the frame.
+    pub(super) fn receive(&mut self, id: u32, bytes: u32) -> Option<usize> {
         let bytes = i64::from(bytes);
-        match self.find(id).filter(|&index| self.table[index].receiving == Part::Body) {
-            Some(index) => {
-                self.table[index].credit.held += bytes;
+        let at = self.open(id).filter(|&at| self[at].receiving == Part::Body);
+        match at {
+            Some(at) => {
+                of(&mut self.table, at).credit.held += bytes;
                 self.credit.held += bytes;
-                true
             }
-            None => {
-                self.credit.free += bytes;
-                false
-            }
+            None => self.credit.free += bytes,
         }
+        at
     }
 
-    /// Records the END_STREAM of a DATA frame on stream `id`.
-    pub(super) fn end(&mut self, id: u32) {
-        if let Some(index) = self.find(id) {
-            self.table[index].receiving = Part::Done;
-            self.close_done(index);
-        }
+    /// Records the END_STREAM of a DATA frame on the stream at `at`.
+    pub(super) fn end(&mut self, at: usize) {
+        of(&mut self.table, at).receiving = Part::Done;
+        self.close_done(at);
     }
 
-    /// Acts on a RST_STREAM on stream `id`, and gives whether it ended a stream (section 6.4).
-    pub(super) fn reset(&mut self, id: u32) -> Result<bool, Fault> {
+    /// Acts on a RST_STREAM on stream `id`, and gives the place of the stream that it ended (section 6.4).
+    pub(super) fn reset(&mut self, id: u32) -> Result<Option<usize>, Fault> {
         if self.idle(id) {
             return Err(Fault::peer(
                 ErrorCode::PROTOCOL_ERROR,
                 "RST_STREAM came on an idle stream",
             ));
         }
-        Ok(self.find(id).map(|index| self.hold(index, Closed::Peer)).is_some())
+        Ok(self.open(id).inspect(|&at| self.hold(at, Closed::Peer)))
     }
 
     /// Acts on a WINDOW_UPDATE of `increment` on stream `id`, or on the connection for 0
     /// (section 6.9). A stream whose chunk waits for credit goes back into the ring of the
-    /// scheduler. Gives the code of a stream error.
-    pub(super) fn window(&mut self, id: u32, increment: u32) -> Result<Option<ErrorCode>, Fault> {
+    /// scheduler. Gives the place of a stream that ends with the stream error `FLOW_CONTROL_ERROR`.
+    pub(super) fn window(&mut self, id: u32, increment: u32) -> Result<Option<usize>, Fault> {
         let increment = i64::from(increment);
         if id == 0 {
             if self.window + increment > MAX {
@@ -737,29 +802,29 @@ impl Streams {
             ));
         }
         // Section 5.1: a stream that sent its end can ignore the frame.
-        let Some(index) = self.find(id).filter(|&index| self.table[index].sending != Part::Done) else {
+        let Some(at) = self.open(id).filter(|&at| self[at].sending != Part::Done) else {
             return Ok(None);
         };
-        let stream = &mut self.table[index];
+        let stream = of(&mut self.table, at);
         if stream.window + increment > MAX {
-            self.hold(index, Closed::Ours);
-            return Ok(Some(ErrorCode::FLOW_CONTROL_ERROR));
+            self.hold(at, Closed::Ours);
+            return Ok(Some(at));
         }
         stream.window += increment;
-        self.requeue(index);
+        self.requeue(at);
         Ok(None)
     }
 
-    /// Acts on a WINDOW_UPDATE of 0 on stream `id`, and gives whether it ended a stream with a
+    /// Acts on a WINDOW_UPDATE of 0 on stream `id`, and gives the place of the stream that it ended with a
     /// stream error (section 6.9).
-    pub(super) fn zero_window(&mut self, id: u32) -> Result<bool, Fault> {
+    pub(super) fn zero_window(&mut self, id: u32) -> Result<Option<usize>, Fault> {
         if self.idle(id) {
             return Err(Fault::peer(
                 ErrorCode::PROTOCOL_ERROR,
                 "WINDOW_UPDATE came on an idle stream",
             ));
         }
-        Ok(self.find(id).map(|index| self.hold(index, Closed::Ours)).is_some())
+        Ok(self.open(id).inspect(|&at| self.hold(at, Closed::Ours)))
     }
 
     /// Applies the peer's `SETTINGS_INITIAL_WINDOW_SIZE` of `initial` at the end of a SETTINGS
@@ -770,19 +835,19 @@ impl Streams {
         if peak == self.send_initial && initial == self.send_initial {
             return Ok(());
         }
-        let mut sending = self.table.iter_mut().filter(|stream| stream.sending != Part::Done);
-        if sending.any(|stream| stream.window + peak - self.send_initial > MAX) {
-            return Err(Fault::peer(
-                ErrorCode::FLOW_CONTROL_ERROR,
-                "SETTINGS_INITIAL_WINDOW_SIZE takes a stream window past 2^31 - 1",
-            ));
-        }
-        for index in 0..self.table.len() {
-            let stream = &mut self.table[index];
-            if stream.sending != Part::Done {
-                stream.window += initial - self.send_initial;
-                self.requeue(index);
+        for at in 0..self.table.len() {
+            let sends = |stream: &&mut Stream<X>| stream.is_open() && stream.sending != Part::Done;
+            let Some(stream) = self.table[at].as_mut().filter(sends) else {
+                continue;
+            };
+            if stream.window + peak - self.send_initial > MAX {
+                return Err(Fault::peer(
+                    ErrorCode::FLOW_CONTROL_ERROR,
+                    "SETTINGS_INITIAL_WINDOW_SIZE takes a stream window past 2^31 - 1",
+                ));
             }
+            stream.window += initial - self.send_initial;
+            self.requeue(at);
         }
         self.send_initial = initial;
         Ok(())
@@ -792,7 +857,7 @@ impl Streams {
     /// the peer applied it to each stream before it sent the acknowledgement.
     pub(super) fn acknowledged(&mut self) {
         let difference = self.local_initial - self.recv_initial;
-        for stream in &mut self.table {
+        for stream in self.table.iter_mut().flatten() {
             stream.credit.window += difference;
         }
         self.recv_initial = self.local_initial;
@@ -809,13 +874,12 @@ impl Streams {
         }
         self.peer_goaway = Some(last);
         if self.role == Role::Client {
-            for stream in self.table.iter().filter(|stream| stream.id > last) {
-                if let Body::Chunk { queued: true, .. } = stream.body {
-                    self.schedule.leave(stream.id, stream.priority);
+            for index in (0..self.order.len()).rev() {
+                let (id, at) = self.order[index];
+                if id > last && self[at].is_open() {
+                    self.remove(at);
                 }
             }
-            self.table.retain(|stream| stream.id <= last);
-            self.sent.retain(|&id| id <= last);
         }
         Ok(())
     }
@@ -826,8 +890,8 @@ impl Streams {
     }
 
     /// Whether a stream is open or half-closed.
-    pub(super) fn active(&self) -> bool {
-        !self.table.is_empty()
+    pub(super) const fn active(&self) -> bool {
+        self.open > 0
     }
 
     /// The identifier of the next stream of a client that can send at most `peer_limit`
@@ -842,10 +906,10 @@ impl Streams {
                 "the connection takes no new stream after a GOAWAY: use a new connection",
             ));
         }
-        if self.table.len() >= self.limit.min(usize::try_from(peer_limit).unwrap_or(usize::MAX)) {
+        if self.open >= self.limit.min(usize::try_from(peer_limit).unwrap_or(usize::MAX)) {
             return Err(Error::new(Kind::Overload, "the connection has its most streams open"));
         }
-        if self.table.len() + self.held.len() >= self.limit {
+        if self.order.len() >= self.limit {
             return Err(Error::new(
                 Kind::Overload,
                 "each free stream is held by a reset stream: close it when its handler ends",
@@ -870,14 +934,13 @@ impl Streams {
         assert!(id > self.highest, "a stream opens above each earlier stream");
         self.highest = id;
         let sending = if end_stream { Part::Done } else { Part::Body };
-        let stream = Stream::new(id, sending, Part::Head, (self.send_initial, self.recv_initial), UPLOAD);
-        self.table.push_back(stream);
+        self.add(id, sending, Part::Head, UPLOAD);
     }
 
-    /// Checks that the endpoint can send a header section on stream `id`: an interim response
+    /// Checks that the endpoint can send a header section on the stream at `at`: an interim response
     /// (`interim`), the header section, or the trailer section, which ends the stream.
-    pub(super) fn sendable(&self, id: u32, interim: bool, end_stream: bool) -> Result<(), Error> {
-        let stream = &self.table[self.open_index(id)?];
+    pub(super) fn sendable(&self, at: usize, interim: bool, end_stream: bool) -> Result<(), Error> {
+        let stream = &self[at];
         match (stream.sending, interim, end_stream) {
             (Part::Head, true, true) => Err(Error::new(Kind::Misuse, "an interim response cannot end the stream")),
             (Part::Body, _, true) if !matches!(stream.body, Body::Idle) => Err(Error::new(
@@ -890,24 +953,33 @@ impl Streams {
         }
     }
 
-    /// Records a header section that the endpoint sent on stream `id`.
-    pub(super) fn sent(&mut self, id: u32, interim: bool, end_stream: bool) {
-        if let Some(index) = self.find(id) {
-            let stream = &mut self.table[index];
-            stream.sending = match (end_stream, interim) {
-                (true, _) => Part::Done,
-                (false, true) => Part::Head,
-                (false, false) => Part::Body,
-            };
-            self.close_done(index);
-        }
+    /// Whether a body of `len` bytes of the stream at `at` can go behind its header section now: no
+    /// chunk waits before it, and each window has its credit.
+    pub(super) fn takes(&self, at: usize, len: usize) -> bool {
+        let window = self.window.min(self[at].window);
+        self.schedule.is_empty() && i64::try_from(len).is_ok_and(|len| len <= window)
     }
 
-    /// Checks that the endpoint can send DATA on stream `id`, and gives whether a chunk of `len`
+    /// Records a header section that the endpoint sent on the stream at `at`, with `len` body bytes
+    /// behind it.
+    pub(super) fn sent(&mut self, at: usize, interim: bool, end_stream: bool, len: usize) {
+        let len = i64::try_from(len).unwrap_or(MAX);
+        self.window -= len;
+        let stream = of(&mut self.table, at);
+        stream.window -= len;
+        stream.sending = match (end_stream, interim) {
+            (true, _) => Part::Done,
+            (false, true) => Part::Head,
+            (false, false) => Part::Body,
+        };
+        self.close_done(at);
+    }
+
+    /// Checks that the endpoint can send DATA on the stream at `at`, and gives whether a chunk of `len`
     /// bytes goes into its send slot: an empty DATA frame with `end_stream` needs no slot and no
     /// credit (section 6.9.1), so it goes out at once.
-    pub(super) fn sendable_data(&self, id: u32, len: usize, end_stream: bool) -> Result<bool, Error> {
-        let stream = &self.table[self.open_index(id)?];
+    pub(super) fn sendable_data(&self, at: usize, len: usize, end_stream: bool) -> Result<bool, Error> {
+        let stream = &self[at];
         match stream.sending {
             Part::Head => Err(Error::new(Kind::Misuse, "send the header section first")),
             Part::Done => Err(Error::new(Kind::Misuse, "the stream sent its end")),
@@ -922,25 +994,23 @@ impl Streams {
         }
     }
 
-    /// Puts `prefix` and `data` into the send slot of stream `id`, which
+    /// Puts `prefix` and `data` into the send slot of the stream at `at`, which
     /// [`sendable_data`](Self::sendable_data) checked. The stream joins the schedule when it has
     /// send credit.
-    pub(super) fn chunk(&mut self, id: u32, prefix: Prefix, data: Lease, end_stream: bool) {
-        if let Some(index) = self.find(id) {
-            self.table[index].body = Body::Chunk {
-                prefix,
-                data,
-                end_stream,
-                queued: false,
-            };
-            self.requeue(index);
-        }
+    pub(super) fn chunk(&mut self, at: usize, prefix: Prefix, data: Lease, end_stream: bool) {
+        of(&mut self.table, at).body = Body::Chunk {
+            prefix,
+            data,
+            end_stream,
+            queued: false,
+        };
+        self.requeue(at);
     }
 
-    /// Puts the stream at `index` back into the schedule when its chunk waits outside it and its
+    /// Puts the stream at `at` back into the schedule when its chunk waits outside it and its
     /// send window has credit.
-    fn requeue(&mut self, index: usize) {
-        let stream = &mut self.table[index];
+    fn requeue(&mut self, at: usize) {
+        let stream = of(&mut self.table, at);
         if let Body::Chunk {
             queued: queued @ false, ..
         } = &mut stream.body
@@ -951,10 +1021,10 @@ impl Streams {
         }
     }
 
-    /// Gives the stream at `index` the priority `priority`: in the schedule, it moves to the place
+    /// Gives the stream at `at` the priority `priority`: in the schedule, it moves to the place
     /// of that priority.
-    fn reprioritize(&mut self, index: usize, priority: Priority) {
-        let stream = &mut self.table[index];
+    fn reprioritize(&mut self, at: usize, priority: Priority) {
+        let stream = of(&mut self.table, at);
         if stream.priority == priority {
             return;
         }
@@ -971,8 +1041,8 @@ impl Streams {
     /// Gives stream `id`, which is open, the priority that the application of a server chose
     /// (RFC 9218, section 8). A later PRIORITY_UPDATE of the client changes it again.
     pub(super) fn prioritize(&mut self, id: u32, priority: Priority) -> Result<(), Error> {
-        let index = self.open_index(id)?;
-        self.reprioritize(index, priority);
+        let at = self.opened_at(id)?;
+        self.reprioritize(at, priority);
         Ok(())
     }
 
@@ -982,8 +1052,8 @@ impl Streams {
     /// priority and the open streams more than the endpoint's `SETTINGS_MAX_CONCURRENT_STREAMS` is
     /// a connection error.
     pub(super) fn priority_update(&mut self, id: u32, priority: Priority) -> Result<(), Fault> {
-        if let Some(index) = self.find(id) {
-            self.reprioritize(index, priority);
+        if let Some(at) = self.open(id) {
+            self.reprioritize(at, priority);
             return Ok(());
         }
         let discarded = matches!(self.drain, Drain::Sent(last) if id > last);
@@ -994,7 +1064,7 @@ impl Streams {
             retained.1 = priority;
             return Ok(());
         }
-        if self.retained.len() + self.table.len() >= self.limit {
+        if self.retained.len() + self.open >= self.limit {
             return Err(Fault::peer(
                 ErrorCode::PROTOCOL_ERROR,
                 "PRIORITY_UPDATE frames give more idle streams a priority than the stream limit permits",
@@ -1008,7 +1078,7 @@ impl Streams {
         Ok(())
     }
 
-    /// The index of stream `id` of the schedule, which holds only streams of the table.
+    /// The place of stream `id` of the schedule, which holds only open streams.
     fn ringed(&self, id: u32) -> usize {
         self.find(id).expect("each stream of a ring is in the table")
     }
@@ -1029,8 +1099,8 @@ impl Streams {
             if self.window <= 0 {
                 return None;
             }
-            let index = self.ringed(id);
-            let stream = &mut self.table[index];
+            let at = self.ringed(id);
+            let stream = of(&mut self.table, at);
             assert!(
                 matches!(stream.body, Body::Chunk { queued: true, .. }),
                 "each stream of the schedule has a chunk that waits"
@@ -1093,35 +1163,20 @@ impl Streams {
         None
     }
 
-    /// The next stream whose chunk went into the output queue, for its `Event::Sent`. Its send
+    /// The place of the next stream whose chunk went into the output queue, for its `Event::Sent`. Its send
     /// slot is free again.
-    pub(super) fn take_sent(&mut self) -> Option<u32> {
+    pub(super) fn take_sent(&mut self) -> Option<(u32, usize)> {
         let id = self.sent.pop_front()?;
-        let index = self.ringed(id);
-        self.table[index].body = Body::Idle;
-        self.close_done(index);
-        Some(id)
+        let at = self.ringed(id);
+        of(&mut self.table, at).body = Body::Idle;
+        self.close_done(at);
+        Some((id, at))
     }
 
-    /// Checks that the endpoint can reset stream `id` with `code`.
-    pub(super) fn resettable(&self, id: u32, code: ErrorCode) -> Result<(), Error> {
-        self.open_index(id)?;
-        // Section 8.7: each stream of a server's table went up, so it cannot be refused.
-        if self.role == Role::Server && code == ErrorCode::REFUSED_STREAM {
-            return Err(Error::new(
-                Kind::Misuse,
-                "a stream whose header section went up cannot be refused",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Ends stream `id`, which the endpoint reset. Its chunk drops. With `hold_done`, its slot
+    /// Ends the stream at `at`, which the endpoint reset. Its chunk drops. With `hold_done`, its slot
     /// stays held until the application closes it.
-    pub(super) fn close(&mut self, id: u32) {
-        if let Some(index) = self.find(id) {
-            self.end_at(index, Closed::Ours);
-        }
+    pub(super) fn close(&mut self, at: usize) {
+        self.end_at(at, Closed::Ours);
     }
 
     /// Releases `bytes` bytes of stream `id` that the consumer held, and gives the WINDOW_UPDATE
@@ -1136,17 +1191,17 @@ impl Streams {
         let mut connection = self.credit;
         connection.release(bytes);
         let mut stream = None;
-        if let Some(index) = self.find(id) {
-            let mut credit = self.table[index].credit;
+        if let Some(at) = self.open(id) {
+            let mut credit = self[at].credit;
             if bytes > credit.held {
                 return Err(more);
             }
             credit.release(bytes);
-            stream = Some((index, credit));
+            stream = Some((at, credit));
         }
         // A stream whose peer sent its end needs no credit.
         let stream_grant = stream
-            .filter(|&(index, _)| self.table[index].receiving == Part::Body)
+            .filter(|&(at, _)| self[at].receiving == Part::Body)
             .and_then(|(_, credit)| credit.due());
         let grants = [
             stream_grant.map(|increment| (id, increment)),
@@ -1155,11 +1210,11 @@ impl Streams {
         if grants.iter().flatten().count() > room {
             return Err(FULL);
         }
-        if let Some((index, mut credit)) = stream {
+        if let Some((at, mut credit)) = stream {
             if let Some(increment) = stream_grant {
                 credit.grant(increment);
             }
-            self.table[index].credit = credit;
+            of(&mut self.table, at).credit = credit;
         }
         if let Some((_, increment)) = grants[1] {
             connection.grant(increment);
@@ -1179,8 +1234,23 @@ impl Streams {
         self.credit.grant(increment);
     }
 
-    fn open_index(&self, id: u32) -> Result<usize, Error> {
-        self.find(id).ok_or(NOT_OPEN)
+    /// The place of stream `id`. Refuses when it is not open.
+    pub(super) fn opened_at(&self, id: u32) -> Result<usize, Error> {
+        self.open(id).ok_or(NOT_OPEN)
+    }
+}
+
+impl<X> Index<usize> for Streams<X> {
+    type Output = Stream<X>;
+
+    fn index(&self, at: usize) -> &Stream<X> {
+        self.table[at].as_ref().expect("a place in the order has its stream")
+    }
+}
+
+impl<X> IndexMut<usize> for Streams<X> {
+    fn index_mut(&mut self, at: usize) -> &mut Stream<X> {
+        of(&mut self.table, at)
     }
 }
 

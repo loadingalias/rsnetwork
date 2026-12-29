@@ -8,9 +8,9 @@
 //! - **HTTP/1.1.** The head is a view of the received bytes, with no copy. The field names keep
 //!   their case. [`RequestHead::h1`] and [`ResponseHead::h1`] give the facts that only HTTP/1.1
 //!   has, such as persistence and `100 Continue`.
-//! - **HTTP/2 and HTTP/3.** The connection decodes field sections with HPACK or QPACK.
-//!   The head copies the decoded lines into a charged region of their exact size, so its memory
-//!   follows the size of the head. The field names are lowercase. Each field keeps the
+//! - **HTTP/2 and HTTP/3.** The connection decodes field sections with HPACK or QPACK. The head is a
+//!   view of a region of 8 KiB that the heads of the connection share, or of a charged region of its
+//!   own while the two shared regions are full. The field names are lowercase. Each field keeps the
 //!   never-indexed mark of its line.
 //!
 //! [`length`](RequestHead::length) is the length of the body when the sender declared it, and

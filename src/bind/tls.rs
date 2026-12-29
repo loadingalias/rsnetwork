@@ -7,7 +7,6 @@ use super::{Transport, release};
 use crate::body::{Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::drive::{Error, Kind, queued};
-use crate::host::shared::BodyStep;
 use crate::host::{Io as _, Pools};
 use crate::tls::{self, Closure, ExportError, Negotiated};
 
@@ -55,16 +54,11 @@ impl<B: Transport<Connection = tls::Stream>> Stream<B> {
     /// Copies the next received bytes into the free capacity of `region`, or gives the outcome of
     /// the stream after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let step = super::until(&mut self.transport, |stream, now| {
-            Ok(BodyStep::of(&stream.read_into(now, region)?))
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let read = super::until(&mut self.transport, |stream, now| {
+            Ok(stream.read_into(now, region)?.ended())
         });
-        match step.await?.ok_or(ENDED)? {
-            BodyStep::Bytes(count) => Ok(Read::Bytes(count)),
-            BodyStep::Full => Ok(Read::Full),
-            // The outcome stays in the stream, so the read gives it again.
-            BodyStep::Done => self.transport.connection_mut().read_into(B::now(), region),
-        }
+        read.await?.ok_or(ENDED)
     }
 
     /// Gives the next received bytes as a view of their received region, with no copy, or the

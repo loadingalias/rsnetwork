@@ -1,9 +1,9 @@
 //! The static table of RFC 9204, Appendix A, and the dynamic table of one encoder or decoder,
 //! with the absolute indices of RFC 9204, section 3.2.4.
 
-use crate::hpack::Case;
 use crate::hpack::index::Static;
 use crate::hpack::table::{Bytes, Table};
+use crate::hpack::{Case, Class, Sink};
 
 /// The entries of the static table: index 0 is the first row. The rows are the rows of RFC 9204,
 /// Appendix A, which a script took from the XML source of the RFC. The text form of the RFC
@@ -141,6 +141,13 @@ impl Dynamic {
     pub(crate) fn get(&self, index: u64) -> Option<(Bytes<'_>, Bytes<'_>)> {
         let position = self.inserted.checked_sub(index)?.checked_sub(1)?;
         self.ring.get(usize::try_from(position).ok()?)
+    }
+
+    /// The entry with absolute index `index`, as [`Table::line`] gives it.
+    #[inline(always)]
+    pub(crate) fn line<S: Sink>(&mut self, index: u64) -> Option<(Class, Bytes<'_>, Bytes<'_>)> {
+        let position = self.inserted.checked_sub(index)?.checked_sub(1)?;
+        self.ring.line::<S>(usize::try_from(position).ok()?)
     }
 
     /// Adds an entry after it evicts the oldest entries until the entry fits. The caller checks

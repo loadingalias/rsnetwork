@@ -106,7 +106,7 @@ pub struct Consumer {
 
 /// What [`Consumer::read_into`] did.
 #[derive(Debug)]
-pub enum Read<'a> {
+pub enum Read {
     /// It copied this many bytes into the region.
     Bytes(usize),
     /// Bytes wait, and the region has no free capacity: give another region.
@@ -114,7 +114,14 @@ pub enum Read<'a> {
     /// No byte waits: give the next part of the body.
     Wait,
     /// The body ended with this outcome after its last byte.
-    Done(&'a Outcome),
+    Done(Outcome),
+}
+
+impl Read {
+    /// The result of a read that ended, or `None` for [`Wait`](Self::Wait): a binding waits for the next part then.
+    pub(crate) fn ended(self) -> Option<Self> {
+        (!matches!(self, Self::Wait)).then_some(self)
+    }
 }
 
 /// What [`Consumer::collect`] found.
@@ -173,14 +180,14 @@ impl Consumer {
     }
 
     /// Copies the waiting bytes into the free capacity of `region`, as many as fit.
-    pub fn read_into<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Read<'_> {
+    pub fn read_into<B: BufferMut>(&mut self, region: &mut WriteLoan<B>) -> Read {
         self.read_with(|bytes| region.fill_from(bytes))
     }
 
     /// Copies the waiting bytes with `fill`, which gives how many it took, as
     /// [`read_into`](Self::read_into) does: also for a reader that has a slice, such as the read
     /// traits of a runtime.
-    pub(crate) fn read_with(&mut self, fill: impl FnOnce(&[u8]) -> usize) -> Read<'_> {
+    pub(crate) fn read_with(&mut self, fill: impl FnOnce(&[u8]) -> usize) -> Read {
         if let Some(waiting) = &mut self.waiting {
             let copied = fill(waiting.bytes());
             if copied == 0 {
@@ -194,7 +201,7 @@ impl Consumer {
         }
         self.given = self.outcome.is_some();
         match &self.outcome {
-            Some(outcome) => Read::Done(outcome),
+            Some(outcome) => Read::Done(outcome.clone()),
             None => Read::Wait,
         }
     }
@@ -214,8 +221,8 @@ impl Consumer {
                     };
                 }
                 Read::Wait => return Collect::More,
-                Read::Done(Outcome::Complete(trailers)) => return Collect::Complete(trailers.clone()),
-                Read::Done(outcome) => return Collect::Interrupted(outcome.clone()),
+                Read::Done(Outcome::Complete(trailers)) => return Collect::Complete(trailers),
+                Read::Done(outcome) => return Collect::Interrupted(outcome),
             }
         }
     }

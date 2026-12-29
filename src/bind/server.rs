@@ -18,10 +18,10 @@ use rstypes::capacity::{Budget, Permit};
 #[cfg(feature = "tower")]
 use super::Wait;
 use super::{Handle, Share};
-use crate::body::{Collect, Outcome, Part, Read};
-use crate::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
+use crate::body::{Collect, Part, Read};
+use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::drive::{Error, Kind, queued};
-use crate::host::shared::{BodyStep, Registration, Waits};
+use crate::host::shared::{Registration, Waits};
 use crate::host::{Io as _, Pools};
 #[cfg(feature = "tower")]
 use crate::http::tower::{self, ReadBody, RequestBody, Service};
@@ -33,7 +33,7 @@ use crate::server::{self, Closed, Delivery, Response};
 use crate::time::{Deadline, Instant};
 #[cfg(feature = "tls")]
 use crate::tls::{ExportError, Negotiated};
-use crate::value::{Field, MethodKind, Status};
+use crate::value::{Field, Status};
 
 /// The refusal of a call after the connection ended.
 const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
@@ -263,19 +263,27 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// Dropping a pending request releases the drive so a waiting handler can finish.
     /// Refuses as [`server::Http::request`] does.
     pub async fn request(&mut self) -> Result<Option<Exchange<B>>, Error> {
-        // The request goes straight to its place here, so the layers of the call move no head.
-        let mut request = None;
-        let call = |server: &mut server::Http, now| {
-            request = server.request(now)?;
-            Ok((request.is_some() || server.ended()).then_some(()))
-        };
-        match &mut self.owner {
-            Some(owner) => {
-                let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
-                self.handle.until_owned(owner, timer, call).await
-            }
-            None => self.handle.until(Waits::Connection, call).await,
-        }?;
+        // The other requests of one receive come with no turn.
+        let mut request = self.owner.as_ref().and_then(|owner| {
+            B::with(&self.handle.0, |state| {
+                let link = state.owned(owner)?;
+                link.socket.connection_mut().waiting(&self.pools)
+            })
+        });
+        if request.is_none() {
+            // The request goes straight to its place here, so the layers of the call move no head.
+            let call = |server: &mut server::Http, now| {
+                request = server.request(now)?;
+                Ok((request.is_some() || server.ended()).then_some(()))
+            };
+            match &mut self.owner {
+                Some(owner) => {
+                    let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
+                    self.handle.until_owned(owner, timer, call).await
+                }
+                None => self.handle.until(Waits::Connection, call).await,
+            }?;
+        }
         match &mut request {
             Some((_, head)) if matches!(head.version(), Version::Http2 | Version::Http3) => {}
             // A handler of HTTP/1.1 runs in this task, and the drain waits for the handlers: then
@@ -295,7 +303,6 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             handle: self.handle.clone(),
             stream,
             head,
-            end: None,
             #[cfg(feature = "http")]
             regions: 0,
         }))
@@ -348,8 +355,6 @@ pub struct Exchange<B: Share<Connection = server::Http>> {
     pub(super) handle: Handle<B>,
     pub(super) stream: Stream,
     pub(super) head: RequestHead,
-    /// The outcome of the request body, after the read that gave it.
-    end: Option<Outcome>,
     /// The regions that the response loop of a mount sent, which pace its yields.
     #[cfg(feature = "http")]
     regions: u32,
@@ -400,26 +405,12 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
         responded.await?.ok_or(ENDED)
     }
 
-    /// Sends a whole response: its head, with the length of `data`, and `data` as its body, with
-    /// no copy. Then the response is finished. A response to HEAD, or a status of 204 or 304, sends
-    /// only its head. It waits as [`respond`](Self::respond) and [`write`](Self::write) do.
+    /// Sends a whole response, as [`server::Http::respond_with`] does. It waits as
+    /// [`respond`](Self::respond) does.
     pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
         let stream = self.stream;
-        let length = Some(data.initialized() as u64);
-        let response = Response { status, fields, length };
-        let empty = length == Some(0) || response.bodiless(MethodKind::of(self.head.method()));
-        let mut headed = false;
-        // After the head, only HTTP/1.1 can wait, and it has no other exchange to hold back.
         let responded = self.handle.until(Waits::Head(stream), |server, now| {
-            headed = headed || server.respond(stream, &response, now)?;
-            if headed && empty {
-                return Ok(Some(()));
-            }
-            if !headed || queued(server.write(stream, data, now))?.is_none() {
-                return Ok(None);
-            }
-            // The body ended at its length, so its end needs no room in the output.
-            server.finish(stream, now).map(Some)
+            Ok(server.respond_with(stream, status, fields, data, now)?.then_some(()))
         });
         responded.await?.ok_or(ENDED)
     }
@@ -473,12 +464,12 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// Copies the next bytes of the request body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let (stream, end) = (self.stream, &mut self.end);
-        let step = self.handle.until(Waits::Stream(stream), |server, now| {
-            Ok(BodyStep::keep(&server.read_into(stream, now, region)?, end))
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let stream = self.stream;
+        let read = self.handle.until(Waits::Stream(stream), |server, now| {
+            Ok(server.read_into(stream, now, region)?.ended())
         });
-        Ok(step.await?.ok_or(ENDED)?.read(&self.end))
+        read.await?.ok_or(ENDED)
     }
 
     /// Collects the request body into `region`, whose free capacity bounds it. It waits until the

@@ -369,9 +369,7 @@ impl Eq for Field<'_> {}
 impl<'a> Field<'a> {
     /// Checks a field line, or refuses it. The field has no mark.
     pub fn new(name: &'a [u8], value: &'a [u8]) -> Result<Self, InvalidValue> {
-        let edge = |byte: Option<&u8>| matches!(byte, Some(b' ' | b'\t'));
-        let value_ok = !edge(value.first()) && !edge(value.last()) && field_text_len(value) == value.len();
-        if is_token(name) && value_ok {
+        if is_token(name) && is_field_value(value) {
             Ok(Self::trusted(name, value))
         } else {
             Err(InvalidValue::Field)
@@ -696,6 +694,12 @@ pub(crate) fn field_control<const N: usize>(block: &[u8; N]) -> Option<usize> {
     let bytes = Simd::from_array(*block);
     let low = bytes.simd_lt(Simd::splat(32)) & bytes.simd_ne(Simd::splat(b'\t'));
     (low | bytes.simd_eq(Simd::splat(127))).first_set()
+}
+
+/// Whether `value` is a field value (RFC 9110, section 5.5): field text with no whitespace at its start or end.
+pub(crate) fn is_field_value(value: &[u8]) -> bool {
+    let edge = |byte: Option<&u8>| matches!(byte, Some(b' ' | b'\t'));
+    !edge(value.first()) && !edge(value.last()) && field_text_len(value) == value.len()
 }
 
 /// The leading field text, including spaces, tabs, and bytes above DEL (RFC 9110, section 5.5).

@@ -86,6 +86,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod class;
 pub(crate) mod decoder;
 mod encoder;
 pub(crate) mod huffman;
@@ -97,8 +98,10 @@ pub(crate) mod table;
 use core::fmt;
 pub(crate) use huffman::Case;
 
+pub use class::Class;
 pub use decoder::{Decoder, Flow, Sink, Text};
 pub use encoder::Encoder;
+pub(crate) use encoder::Response;
 
 /// The time with no open exchange after which a server connection and the HTTP/2 and HTTP/3 engines
 /// rest: they free their tables and output regions, and the lines that [`Encoder::rest`] and

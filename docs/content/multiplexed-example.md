@@ -75,8 +75,8 @@ later case, the example checks that the body of `/idle` still waits. The server 
 
 ## Borrows, views, and release
 
-- An immediate borrow is valid only during its call: the negotiated protocol in the closure of
-  `negotiated`, and the outcome of `Read::Done`. Copy what you keep.
+- The negotiated protocol is an immediate borrow: it is valid only in the closure of `negotiated`. Copy
+  what you keep.
 - An owned view, a `Lease`, keeps its received region alive after the call, with no copy. The
   client keeps the parts of `/idle` as views, and the server sends the parts of the body of
   `/echo` back as views. A view that you keep holds the memory of its region, so drop each view

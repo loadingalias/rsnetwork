@@ -64,8 +64,8 @@ connection uses them.
 
 ## Borrows, views, and release
 
-- An immediate borrow is valid only during its call: the result of `read_into`, and the bytes of
-  `region.filled()` until the next read into the region. Copy what you keep.
+- The bytes of `region.filled()` are an immediate borrow: they are valid until the next read into the
+  region. Copy what you keep.
 - An owned view, a `Lease`, keeps its received region alive after the call, with no copy. The
   server sends the parts of the body of `/echo` back as views. A view that you keep holds a slot
   of the pool of the loop, so drop each view when you are done with it, as the backpressure case

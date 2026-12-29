@@ -43,7 +43,7 @@ use rstypes::time::{Deadline, Instant};
 use super::Transport;
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Blocked, Endpoint as Addresses, Error, Kind, Progress, Turn};
-use crate::host::shared::{BodyStep, waking};
+use crate::host::shared::{Wakes, waking};
 use crate::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received};
 use crate::host::{Io, Pools, SlotWait};
 use crate::message::copied;
@@ -291,8 +291,8 @@ impl Wakers {
         }
     }
 
-    fn wake(&mut self, wakes: &mut Vec<Waker>) {
-        wakes.append(&mut self.0);
+    fn wake(&mut self, wakes: &mut Wakes) {
+        wakes.extend(self.0.drain(..));
     }
 }
 
@@ -716,7 +716,7 @@ impl<S: Socket> Conn<S> {
 
     /// The place of stream `id` of an event, made when the peer opened it. Gives `None` for a stream of
     /// this end that the application closed, and when the budget refuses the state of the stream.
-    fn arrived(&mut self, id: StreamId, wakes: &mut Vec<Waker>) -> Option<usize> {
+    fn arrived(&mut self, id: StreamId, wakes: &mut Wakes) -> Option<usize> {
         match self.at(id) {
             Ok(at) => Some(at),
             Err(_) if id.initiator() == self.side => None,
@@ -732,7 +732,7 @@ impl<S: Socket> Conn<S> {
 
     /// Wakes each call that waits on the connection, because it ended. Each stream whose data did
     /// not end ends as the reset of the connection.
-    fn wake_all(&mut self, wakes: &mut Vec<Waker>) {
+    fn wake_all(&mut self, wakes: &mut Wakes) {
         for stream in &mut self.streams {
             if let Some(inflow) = &mut stream.inflow {
                 inflow.end(Outcome::Reset(None));
@@ -752,7 +752,7 @@ impl<S: Socket> Conn<S> {
     }
 
     /// Takes `event` of `connection` at `now`.
-    fn event(&mut self, event: Event, connection: &mut quic::Connection, now: Instant, wakes: &mut Vec<Waker>) {
+    fn event(&mut self, event: Event, connection: &mut quic::Connection, now: Instant, wakes: &mut Wakes) {
         if let Some(layer) = &mut self.http {
             if let Event::Closed(outcome) = event {
                 self.end.get_or_insert(outcome);
@@ -1044,12 +1044,12 @@ impl<S: Socket> State<S> {
     }
 
     /// Wakes the driver: a call gave the endpoint work.
-    fn wake_driver(&mut self, wakes: &mut Vec<Waker>) {
+    fn wake_driver(&mut self, wakes: &mut Wakes) {
         wakes.extend(self.driver.take());
     }
 
     /// Wakes the driver when the connection of `key` has work.
-    fn wake_for(&mut self, key: Key, wakes: &mut Vec<Waker>) {
+    fn wake_for(&mut self, key: Key, wakes: &mut Wakes) {
         if self.conn(key).is_some_and(|conn| conn.dirty) {
             self.wake_driver(wakes);
         }
@@ -1110,7 +1110,7 @@ impl<S: Socket> State<S> {
         key: Key,
         call: impl FnOnce(&mut quic::Connection) -> (Option<Event>, Turn),
         now: Instant,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) -> Option<(bool, Turn)> {
         let (evented, turn, ready, token) = self.with(key, |conn, connection| {
             let known = connection.peer_parameters().is_some();
@@ -1154,7 +1154,7 @@ impl<S: Socket> State<S> {
 
     /// Drives the connection of `key` until it has no event and no work now. Then its HTTP/3
     /// layer drives, because a turn of QUIC can grant credit with no event.
-    fn settle(&mut self, key: Key, now: Instant, wakes: &mut Vec<Waker>) {
+    fn settle(&mut self, key: Key, now: Instant, wakes: &mut Wakes) {
         let mut settled = false;
         for _ in 0..EVENTS_PER_STEP {
             let Some((evented, turn)) = self.step(key, |connection| connection.drive(now), now, wakes) else {
@@ -1179,7 +1179,7 @@ impl<S: Socket> State<S> {
 
     /// The connection of `key` reached its terminal outcome: its core connection drops, with its
     /// memory and its wait for capacity. Its slot frees when the application holds no handle of it.
-    fn terminal(&mut self, key: Key, outcome: Result<(), Error>, wakes: &mut Vec<Waker>) {
+    fn terminal(&mut self, key: Key, outcome: Result<(), Error>, wakes: &mut Wakes) {
         let Some(slot) = self.slots.get_mut(key.index) else {
             return;
         };
@@ -1226,7 +1226,7 @@ impl<S: Socket> State<S> {
         }: Arrived,
         reply: &mut [u8; REPLY_BYTES],
         now: Instant,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) -> Option<(usize, Path)> {
         let cid_bytes = self.cid_bytes?;
         // Route the first datagram while the worker can still give the whole region to its owner.
@@ -1359,7 +1359,7 @@ impl<S: Socket> State<S> {
         segments: NonZeroUsize,
         out: &mut Outgoing,
         now: Instant,
-        wakes: &mut Vec<Waker>,
+        wakes: &mut Wakes,
     ) -> bool {
         for _ in 0..self.ready[port].len {
             let index = self.ready[port].pop(&self.slots).expect("the list has its length");
@@ -1438,7 +1438,7 @@ impl<S: Socket> State<S> {
 
     /// Ends the endpoint with `outcome`: each connection that did not end gets its error, and each
     /// call wakes.
-    fn stop(&mut self, outcome: Result<(), Error>, wakes: &mut Vec<Waker>) {
+    fn stop(&mut self, outcome: Result<(), Error>, wakes: &mut Wakes) {
         let error = outcome.err().unwrap_or(CLOSED);
         for index in 0..self.slots.len() {
             let key = self.key(index);
@@ -1732,7 +1732,7 @@ impl<S: Socket> Driver<S> {
 }
 
 /// Runs `f` with the state under its lock, and then wakes the calls that `f` put in its list.
-fn locked<S: Socket, R>(shared: &S::Shared<State<S>>, f: impl FnOnce(&mut State<S>, &mut Vec<Waker>) -> R) -> R {
+fn locked<S: Socket, R>(shared: &S::Shared<State<S>>, f: impl FnOnce(&mut State<S>, &mut Wakes) -> R) -> R {
     waking(|wakes| S::with(shared, |state| f(state, wakes)))
 }
 
@@ -2206,7 +2206,7 @@ impl<S: Socket> Drop for Connection<S> {
 impl<S: Socket> State<S> {
     /// The application dropped one handle of the connection of `key`. After the last one, a
     /// connection that did not end closes with the code 0, and its slot frees after its end.
-    fn let_go(&mut self, key: Key, wakes: &mut Vec<Waker>) {
+    fn let_go(&mut self, key: Key, wakes: &mut Wakes) {
         let Some(conn) = self.conn(key) else {
             return;
         };
@@ -2232,8 +2232,8 @@ impl<S: Socket> State<S> {
     fn call<R>(
         &mut self,
         key: Key,
-        wakes: &mut Vec<Waker>,
-        f: impl FnOnce(&mut Conn<S>, &mut quic::Connection, &mut Vec<Waker>) -> Result<R, Error>,
+        wakes: &mut Wakes,
+        f: impl FnOnce(&mut Conn<S>, &mut quic::Connection, &mut Wakes) -> Result<R, Error>,
     ) -> Result<R, Error> {
         if self.stopped.is_some() || self.conn(key).is_none_or(|conn| conn.terminal) {
             return Err(self.gone(key));
@@ -2250,8 +2250,8 @@ impl<S: Socket> State<S> {
     fn poll<R>(
         &mut self,
         key: Key,
-        wakes: &mut Vec<Waker>,
-        f: impl FnOnce(&mut Conn<S>, &mut quic::Connection, &mut Vec<Waker>) -> Poll<Result<R, Error>>,
+        wakes: &mut Wakes,
+        f: impl FnOnce(&mut Conn<S>, &mut quic::Connection, &mut Wakes) -> Poll<Result<R, Error>>,
     ) -> Poll<Result<R, Error>> {
         self.call(key, wakes, |conn, connection, wakes| Ok(f(conn, connection, wakes)))
             .unwrap_or_else(|error| Poll::Ready(Err(error)))
@@ -2259,7 +2259,7 @@ impl<S: Socket> State<S> {
 }
 
 impl<S: Socket> Connection<S> {
-    fn locked<R>(&self, f: impl FnOnce(&mut State<S>, &mut Vec<Waker>) -> R) -> R {
+    fn locked<R>(&self, f: impl FnOnce(&mut State<S>, &mut Wakes) -> R) -> R {
         locked::<S, _>(&self.shared, f)
     }
 
@@ -2805,14 +2805,18 @@ impl<S: Socket> RecvStream<S> {
     /// Copies the next bytes of the stream into the free capacity of `region`, or gives its
     /// outcome after its last byte, as [`next`](Self::next) says. It waits until a byte arrives,
     /// so it never gives [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let (shared, key, id, end) = (&self.shared, self.key, self.id, &mut self.end);
-        let step = poll_fn(|cx| {
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let (shared, key, id) = (&self.shared, self.key, self.id);
+        let read = poll_fn(|cx| {
             poll_read::<S, _>(shared, key, id, cx, |inflow| {
-                BodyStep::keep(&inflow.consumer().read_into(region), end)
+                inflow.consumer().read_into(region).ended()
             })
         });
-        Ok(step.await?.read(&self.end))
+        let read = read.await?;
+        if let Read::Done(outcome) = &read {
+            self.end = Some(outcome.clone());
+        }
+        Ok(read)
     }
 
     /// Collects the stream into `region`, whose free capacity bounds it. It waits until the
@@ -2839,7 +2843,7 @@ impl<S: Socket> RecvStream<S> {
             match inflow.consumer().read_with(copy) {
                 Read::Bytes(count) => Some(count),
                 Read::Done(outcome) => {
-                    ended = Some(outcome.clone());
+                    ended = Some(outcome);
                     Some(0)
                 }
                 Read::Full | Read::Wait => None,
@@ -2932,7 +2936,7 @@ enum Half {
 impl<S: Socket> State<S> {
     /// The application dropped a half of stream `id` of the connection of `key`. A direction that
     /// did not end resets or stops with [`DROP_CODE`]. After the last half, the stream closes.
-    fn drop_half(&mut self, key: Key, id: StreamId, half: Half, wakes: &mut Vec<Waker>) {
+    fn drop_half(&mut self, key: Key, id: StreamId, half: Half, wakes: &mut Wakes) {
         let last = self.conn(key).and_then(|conn| conn.stream(id)).is_some_and(|stream| {
             stream.halves = stream.halves.saturating_sub(1);
             stream.done()

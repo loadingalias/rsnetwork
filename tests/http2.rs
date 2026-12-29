@@ -293,6 +293,34 @@ fn a_body_of_declared_length_ends_at_its_last_byte_and_a_later_finish_completes_
     assert_eq!(pair.server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
 }
 
+/// The server writes the status and the length with no search: seven statuses are an entry of the static table
+/// (RFC 7541, Appendix A), and the others are literals.
+#[test]
+fn the_client_gets_each_status_and_each_length_that_the_server_gave() {
+    let mut pair = Pair::plain();
+    let request = Request {
+        method: Method::HEAD,
+        ..get(b"/")
+    };
+    for code in 200..600 {
+        let stream = pair.send(&request, later(), at(0));
+        let (served, _) = pair.request(at(0));
+        let length = u64::MAX >> (code % 64);
+        let response = Response {
+            status: Status::new(code).unwrap(),
+            ..ok(Some(length))
+        };
+        assert!(pair.server.respond(served, &response, at(0)).unwrap());
+        pair.server.close(served);
+        let head = pair.response(stream, at(0)).unwrap();
+        // A 204 and a 304 send no length.
+        let sent = (!matches!(code, 204 | 304)).then(|| length.to_string());
+        let received = head.fields().get(b"content-length").map(|field| field.value().to_vec());
+        assert_eq!((head.status().code(), received), (code, sent.map(String::into_bytes)));
+        assert_matches!(pair.collect(stream, at(0)), (body, Collect::Complete(None)) if body.is_empty());
+    }
+}
+
 #[test]
 fn a_complete_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_partial() {
     // Over TCP, the count is exact: each DATA payload byte that the transport accepted.
@@ -431,7 +459,7 @@ fn the_cancel_of_one_stream_resets_it_and_the_connection_carries_the_others() {
     let mut region = WriteLoan::new(Backing::from(Vec::with_capacity(64)));
     assert_matches!(
         pair.server.read_into(upload, at(0), &mut region).unwrap(),
-        Read::Done(Outcome::Reset(Some(code))) if *code == u64::from(ErrorCode::CANCEL.0)
+        Read::Done(Outcome::Reset(Some(code))) if code == u64::from(ErrorCode::CANCEL.0)
     );
     assert_matches!(pair.server.respond(upload, &ok(Some(0)), at(0)), Err(error) if error.kind() == Kind::Partial);
     pair.server.close(upload);

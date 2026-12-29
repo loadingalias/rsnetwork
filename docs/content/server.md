@@ -123,7 +123,7 @@ fn echo(
 
 A response with the length `Some(0)`, a response to HEAD, and a status of 204 or 304 finish at `respond`. Call `finish` for each other response.
 A declared length ends the body at its last byte. On HTTP/2, the DATA frame of that byte ends the stream.
-On a binding, `exchange.respond_with(status, &fields, &data)` sends a whole response with one call: the head with the length of `data`, the body, and its end.
+`respond_with` sends a whole response with one call: the head with the length of `data`, the body, and its end.
 To send HTTP/2 trailers after a body of declared length, use `respond_streaming`, then `finish_with_trailers`.
 An unknown length selects chunks on HTTP/1.1. On HTTP/1.0, the body ends at connection close. On HTTP/2, it ends with the stream.
 
@@ -152,6 +152,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `collect(stream, now, &mut region)` | Collects the whole body into one region, whose free capacity bounds it: `Collect::Complete(trailers)`, `Collect::TooLarge`, `Collect::Interrupted(outcome)`, or `Collect::More` while bytes are still to come |
 | `accept(stream, now)` | `true`: the request body is accepted, and a request that waits for `100 Continue` gets it before the response head. `false`, on HTTP/1.1 only: the output queue has no room: send the output, and call again. See [100 Continue](#100-continue) |
 | `respond(stream, &response, now)` | `true`: the response head went out. `false`: the output has no room for it: send the output, and call again |
+| `respond_with(stream, status, &fields, &data, now)` | A whole response: its head, `data` as its body, and its end. `false` as for `respond` |
 | `write(stream, &data, now)`, `finish(stream, now)` | The response body, with no copy, and its end. A call that finds no room refuses with `Kind::Overload`: send the output, and call again. Over TLS, `output(&mut pool)` seals the plaintext that waits |
 | `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the output has no room, or, on HTTP/2, while the chunk before waits for it: send the output, and call again. On HTTP/1.1, a section larger than `head.head_bytes` refuses at once with `Kind::Overload`, and only a body of unknown length, in chunks, has trailers. On HTTP/2, a body of `respond` that ended at its declared length has none |
 | `prioritize(stream, priority)` | On HTTP/2, gives the response the priority, and the send scheduler orders it by it from the next frame. A later PRIORITY_UPDATE of the client changes it again. On HTTP/1.1, and for a stream whose response ended, it changes nothing. See [multiplexing](multiplexing.md#set-the-priority-of-a-response) |
@@ -214,7 +215,7 @@ For WebSockets, use the calls that do this for you: [serve sockets](websocket.md
 The HTTP/1.1 head refers to the current request bytes. If the head spans receive regions, the server joins them in one region.
 The server can also save up to 256 bytes of [selected request fields](http1.md#reuse-a-request-parser) for later requests on that connection.
 
-The HTTP/2 head copies the decoded lines into a charged region of their exact size.
+The HTTP/2 heads of a connection share two regions of 8 KiB. A head that finds no room there has a charged region of its own.
 Use [field lookup](values.md#find-a-field) to read one or all values by name.
 To send a secret in a field, give the field the [never-indexed mark](values.md#mark-a-secret-field).
 The [instrumentation hook](hook.md) gives the events of each connection and exchange to a consumer, such as a tracing library.

@@ -140,6 +140,10 @@ impl<E: Engine> Link<E> {
         each!(self, connection => connection.is_reset())
     }
 
+    pub(crate) fn seal(&mut self, pool: &mut Pool) {
+        each!(self, connection => connection.seal(pool));
+    }
+
     pub(crate) fn output(&mut self, pool: &mut Pool) -> Option<Output> {
         each!(self, connection => connection.output(pool))
     }
@@ -222,36 +226,40 @@ pub(crate) fn heads(head_bytes: usize, budget: &Budget) -> Result<Pool, Error> {
     })
 }
 
-/// The regions that a connection writes its heads, chunk-size lines, and frames into. The budget
-/// pays for all of them until the drop. The first use takes their memory, and [`rest`](Self::rest)
-/// gives it back, so a connection with no work holds none.
+/// The regions that a connection writes its heads, chunk-size lines, and frames into, and the regions of the heads
+/// that it receives. The budget pays for all of them until the drop. The first use takes the memory of one half of
+/// them, and a use that finds no free slot there takes that of the other half. [`rest`](Self::rest) gives the
+/// memory back, so a connection with no work holds none.
 #[derive(Debug)]
 pub(crate) struct Slots {
-    pool: Option<Pool>,
+    halves: [Option<Pool>; 2],
+    /// The slots of one half.
     count: NonZeroU32,
     slot: Layout,
-    /// The part of the charge that pays for one pool. The slots in the output keep the memory of a pool
-    /// that rests, and the next pool comes after the last of them drops.
+    /// The part of the charge that pays for the halves. The slots in the output keep the memory of a half
+    /// that rests, and the next one comes after the last of them drops.
     own: Budget,
     _charge: Permit,
 }
 
 impl Slots {
-    /// Charges `budget` for `count` slots of `bytes` bytes each.
+    /// Charges `budget` for `count` slots of `bytes` bytes each, and for one more when `count` is odd.
     pub(crate) fn new(count: NonZeroU32, bytes: usize, budget: &Budget) -> Result<Self, Error> {
         let slot = Layout::array::<u8>(bytes).map_err(|_| misuse("the output region is too large"))?;
-        // A pool takes 12 bytes for each slot, and less than 256 for its state.
+        let count = count.div_ceil(TWO);
+        // A pool takes 16 bytes for each slot, and less than 256 for its state.
         let own = (bytes as u64)
             .saturating_add(16)
             .saturating_mul(count.get().into())
-            .saturating_add(256);
+            .saturating_add(256)
+            .saturating_mul(2);
         let refused = Error::new(Kind::Overload, "the budget or the memory refused the output regions");
         let charge = budget
             .reserve(own.saturating_add(Budget::ALLOCATION_BYTES))
             .map_err(|_| refused)?;
         let own = NonZeroU64::new(own).and_then(|own| Budget::try_new(own).ok());
         Ok(Self {
-            pool: None,
+            halves: [None, None],
             count,
             slot,
             own: own.ok_or(refused)?,
@@ -259,36 +267,36 @@ impl Slots {
         })
     }
 
-    /// The pool of the slots, or `None` while a slot of the last pool is in the output. Refuses when the
-    /// allocator does: then no slot comes back, so a wait has no end.
-    fn pool(&mut self) -> Result<Option<&mut Pool>, Error> {
-        if self.pool.is_none() {
-            self.pool = match Pool::new(&self.own, self.count, self.slot) {
-                Err(PoolError::Budget(_)) => None,
-                made => Some(made?),
-            };
-        }
-        Ok(self.pool.as_mut())
-    }
-
-    /// A free slot, or `None` until the transport takes the bytes of one.
+    /// A free slot, or `None` until one comes back. Refuses when the allocator does: then no slot can come
+    /// back, so a wait has no end.
     pub(crate) fn acquire(&mut self) -> Result<Option<Backing>, Error> {
-        Ok(self.pool()?.and_then(|pool| pool.acquire().ok()))
+        for half in &mut self.halves {
+            if half.is_none() {
+                *half = match Pool::new(&self.own, self.count, self.slot) {
+                    Err(PoolError::Budget(_)) => return Ok(None),
+                    made => Some(made?),
+                };
+            }
+            if let Some(slot) = half.as_mut().and_then(|pool| pool.acquire().ok()) {
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
     }
 
-    /// Finds `room` free bytes in `outbound`, as [`Outbound::fits`] does with a pool.
+    /// Finds `room` free bytes in `outbound`, which takes a slot when it needs one.
     pub(crate) fn fits(&mut self, outbound: &mut Outbound, room: usize) -> Result<bool, Error> {
-        Ok(self.pool()?.is_some_and(|pool| outbound.fits(pool, room)))
+        outbound.fits(room, || self.acquire())
     }
 
-    /// Whether the slots have their memory.
+    /// Whether the slots have memory.
     pub(crate) fn holds(&self) -> bool {
-        self.pool.is_some()
+        self.halves[0].is_some()
     }
 
-    /// Gives the memory back when the last slot in the output drops.
+    /// Gives the memory back when the last slot in use drops.
     pub(crate) fn rest(&mut self) {
-        self.pool = None;
+        self.halves = [None, None];
     }
 }
 

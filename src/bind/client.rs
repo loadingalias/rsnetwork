@@ -10,11 +10,11 @@ use core::task::Poll;
 use std::io;
 
 use super::{Handle, Share, Transport, release};
-use crate::body::{Collect, Outcome, Part, Read};
+use crate::body::{Collect, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
-use crate::host::shared::{BodyStep, Registration, Streams, Waits};
+use crate::host::shared::{Registration, Streams, Waits};
 use crate::host::{Io, Pools};
 use crate::message::{ResponseHead, Stream};
 use crate::priority::Priority;
@@ -209,16 +209,11 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Copies the next bytes of the response body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let step = super::until(&mut *self.transport, |client, now| {
-            Ok(BodyStep::of(&client.carried().read_into(now, region)?))
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let read = super::until(&mut *self.transport, |client, now| {
+            Ok(client.carried().read_into(now, region)?.ended())
         });
-        match step.await?.ok_or(ENDED)? {
-            BodyStep::Bytes(count) => Ok(Read::Bytes(count)),
-            BodyStep::Full => Ok(Read::Full),
-            // The outcome stays in the client, so the read gives it again.
-            BodyStep::Done => self.transport.connection_mut().carried().read_into(B::now(), region),
-        }
+        read.await?.ok_or(ENDED)
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until
@@ -497,7 +492,6 @@ impl<B: Spawn> Http2<B> {
         Exchange {
             handle: self.handle.clone(),
             stream,
-            end: None,
         }
     }
 
@@ -548,8 +542,6 @@ impl<B: Spawn> Http2<B> {
 pub struct Exchange<B: Spawn> {
     pub(super) handle: Handle<B, Task<B>>,
     pub(super) stream: Stream,
-    /// The outcome of the response body, after the read that gave it.
-    end: Option<Outcome>,
 }
 
 impl<B: Spawn> fmt::Debug for Exchange<B> {
@@ -631,12 +623,12 @@ impl<B: Spawn> Exchange<B> {
     /// Copies the next bytes of the response body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
-        let (stream, end) = (self.stream, &mut self.end);
-        let step = self.handle.until(Waits::Stream(stream), |client, now| {
-            Ok(BodyStep::keep(&client.carried().read_into(stream, now, region)?, end))
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
+        let stream = self.stream;
+        let read = self.handle.until(Waits::Stream(stream), |client, now| {
+            Ok(client.carried().read_into(stream, now, region)?.ended())
         });
-        Ok(step.await?.ok_or(ENDED)?.read(&self.end))
+        read.await?.ok_or(ENDED)
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until

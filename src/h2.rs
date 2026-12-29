@@ -96,10 +96,10 @@
 //! ```
 
 mod connection;
+pub(crate) mod flow;
 pub mod frame;
 pub(crate) mod message;
 mod schedule;
-pub(crate) mod session;
 pub(crate) mod stream;
 
 use core::time::Duration;

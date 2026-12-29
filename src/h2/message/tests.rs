@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use rstypes::buffer::Buffer as _;
 use rstypes::capacity::Budget;
 
-use super::{Head, Refusal, Request, Section};
+use super::{Head, Heads, Refusal, Request, Section};
 use crate::hpack::{Decoder, Limits};
 use crate::value::MethodKind;
 
@@ -37,18 +37,44 @@ fn block(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
     block
 }
 
-/// Decodes `lines` into the head of a `section`, and ends the head with `end`.
-fn checked<T>(lines: &[(&[u8], &[u8])], section: Section, end: impl FnOnce(&mut Head) -> T) -> T {
+/// Decodes `lines` into the head of a `section`, and ends the head with `end`. The lines come as literals, and then
+/// as entries of the dynamic table, which a block names for the second time.
+fn checked<T>(
+    lines: &[(&[u8], &[u8])],
+    section: Section,
+    end: impl Fn(&mut Head, &mut Heads) -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
     let budget = budget();
     let mut decoder = Decoder::new(LIMITS, &budget).unwrap();
-    let mut head = Head::new(section, 0, LIMITS.list_bytes, &budget).unwrap();
-    decoder.decode(&block(lines), &mut head).unwrap();
-    end(&mut head)
+    let mut heads = Heads::new(LIMITS.list_bytes, &budget).unwrap();
+    let mut decode = |block: &[u8]| {
+        let mut head = heads.head(section, &budget)?;
+        decoder.decode(block, &mut head.sink(&budget)).unwrap();
+        end(&mut head, &mut heads)
+    };
+    let literals = decode(&block(lines));
+    // The index of the newest entry is 62 (RFC 7541, section 2.3.3).
+    let mut inserted = block(lines);
+    let mut at = 0;
+    for (name, value) in lines {
+        inserted[at] = 0x40;
+        at += name.len() + value.len() + 3;
+    }
+    let entries: Vec<_> = (0..lines.len())
+        .rev()
+        .map(|age| 0x80 | u8::try_from(62 + age).unwrap())
+        .collect();
+    for block in [&inserted, &entries] {
+        assert_eq!(decode(block).err(), literals.as_ref().err().copied());
+    }
+    let kept = decode(&entries);
+    assert_eq!(kept.as_ref().err(), literals.as_ref().err());
+    kept
 }
 
 /// Ends the head of a request to a server with no extended CONNECT.
-fn plain(head: &mut Head) -> Result<Request, Refusal> {
-    head.request(false)
+fn plain(head: &mut Head, heads: &mut Heads) -> Result<Request, Refusal> {
+    head.request(false, heads)
 }
 
 /// The pseudo-header fields of an extended CONNECT request (RFC 8441, section 4).
@@ -150,7 +176,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         ),
     ];
     for (case, lines) in malformed {
-        let checked = checked(&lines, Section::Request, |head| head.request(true));
+        let checked = checked(&lines, Section::Request, |head, heads| head.request(true, heads));
         assert!(matches!(checked, Err(Refusal::Malformed)), "{case}");
     }
 
@@ -200,7 +226,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
     assert!(connect.scheme().is_none());
     assert!(connect.protocol().is_none());
     // An extended CONNECT request has each of them, and only a server that enabled it takes one.
-    let extended = checked(&EXTENDED, Section::Request, |head| head.request(true)).unwrap();
+    let extended = checked(&EXTENDED, Section::Request, |head, heads| head.request(true, heads)).unwrap();
     assert_eq!(extended.protocol(), Some(&b"websocket"[..]));
     assert_eq!(extended.target().as_bytes(), b"/chat");
     let refused = checked(&EXTENDED, Section::Request, plain);

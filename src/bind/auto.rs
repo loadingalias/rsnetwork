@@ -1422,7 +1422,7 @@ impl<D: Dialer> Sent<'_, D> {
     }
 
     /// Copies the next bytes of the response body into `region`, or gives its outcome.
-    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read<'_>, Error> {
+    pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
         each!(&mut self.leased.leg, client => client.read_into(region).await)
     }
 

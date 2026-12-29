@@ -173,7 +173,8 @@ connection with `Kind::Unsupported`.
 When no stream was open for `hpack::REST_DELAY`, 1 second, the connection frees the memory that only
 an open stream needs:
 
-- The stream table, the lists of the send scheduler, and the frame pool.
+- The stream table, the lists of the send scheduler, the frame pool, and the regions of the received
+  heads. A head that you keep holds its region.
 - The bytes of the literal lines that the HPACK encoder keeps while the limit of the peer gives it no
   room, and the room of its table that no entry uses: see [HPACK](hpack.md#limits).
 
@@ -369,12 +370,11 @@ connection, each call refuses with `Kind::Misuse`.
 A server cannot reset a stream with `REFUSED_STREAM`, because each stream that it knows went up to
 it: a client can retry a refused request on a new connection, also a POST (RFC 9113, section 8.7).
 
-The connection writes its frames one after the other into the two slots of its frame pool, 8 KiB
-each. So a batch of small responses is one region of the output: one write, and over TLS one record.
-The frames of a header section that can be longer than a slot go into a region of their own, which
-the budget pays for. A DATA frame with at most 1 KiB of your chunk holds a copy of it in the slot. For
-a longer part, the slot holds the frame header, and a view of your chunk goes out after it with no
-copy.
+The connection writes its frames one after the other into two slots of 8 KiB each. So a batch of
+small responses is one region of the output: one write, and over TLS one record. The frames of a
+header section that can be longer than a slot go into a region of their own, which the budget pays
+for. A DATA frame with at most 1 KiB of your chunk holds a copy of it in the slot. For a longer
+part, the slot holds the frame header, and a view of your chunk goes out after it with no copy.
 
 The connection keeps at most one answer that the output queue has no room for: a SETTINGS
 acknowledgement, a PING answer, a RST_STREAM, a WINDOW_UPDATE, or a GOAWAY. While it keeps one, it
@@ -467,13 +467,14 @@ no event: see [streams](#streams).
 their memory when streams need it, and a [rest](#rest) frees it:
 
 - The HPACK decoder and the HPACK encoder.
-- The stream table, with `max_concurrent_streams` entries.
+- The stream table, with `max_concurrent_streams` entries, and two lists of its places: 24 bytes for
+  each entry.
 - Three lists of the send scheduler, each with as many 4-byte identifiers: its turns, its groups, and
   the streams whose `Sent` event waits.
-- Three lists, each with as many 8-byte records: the reset streams that hold a slot, the last closed
-  streams, and the priorities of idle streams.
-- The frame pool, with two slots of 8 KiB. Each pool also charges an entry for each slot and its
-  shared state: see [admission](limits.md#admission).
+- Two lists, each with as many 8-byte records: the last closed streams, and the priorities of idle
+  streams.
+- Two slots of 8 KiB for frames, and two for the received heads. Each slot has a pool of its own, which
+  also charges its entry and its shared state: see [admission](limits.md#admission).
 
 `TurnLimits` bounds the work of each drive: `frames` counts each frame header, and `bytes` each
 received byte that the drive reads. See [limits](limits.md).

@@ -57,7 +57,7 @@ macro_rules! each_end {
             stream: Stream,
             now: Instant,
             region: &mut WriteLoan<B>,
-        ) -> Result<Read<'_>, Error> {
+        ) -> Result<Read, Error> {
             let index = self.fill(q, stream, now)?;
             Ok(self.exchanges[index].inflow.consumer().read_into(region))
         }

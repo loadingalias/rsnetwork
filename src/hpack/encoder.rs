@@ -5,11 +5,14 @@ use core::fmt;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
+use super::huffman::put;
 use super::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
 use super::kept::Kept;
 use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table, entry_size};
 use super::{Case, EncodeError, FieldLine, integer, sensitive, string};
 use crate::drive::{Error, Kind};
+use crate::h1;
+use crate::value::Status;
 
 /// The maximum size of a dynamic table when an HTTP/2 connection starts: the initial value of
 /// `SETTINGS_HEADER_TABLE_SIZE` (RFC 9113, section 6.5.2).
@@ -19,6 +22,54 @@ const INITIAL: usize = 4096;
 /// with incremental indexing costs as many bytes as one without, so a line that does not come
 /// again costs only the entries that it evicts.
 const ALLOWED: u8 = 3;
+
+/// The first lines of a response: `:status`, and `content-length` when the response has it. They are
+/// an entry of the static table or literals without indexing, as in h2o and nghttp2, because a length
+/// often has a new value: so they need no search, and change no table.
+#[derive(Clone, Copy)]
+pub(crate) struct Response {
+    pub(crate) status: Status,
+    pub(crate) length: Option<u64>,
+}
+
+impl Response {
+    /// The most bytes of the lines: 5 for the status, and 3 and 20 digits for the length.
+    pub(crate) const LEN_MAX: usize = 28;
+
+    /// Writes the lines at the start of `out`, and gives their length.
+    fn write(self, out: &mut [u8]) -> usize {
+        let code = self.status.code();
+        let mut at = match code {
+            200 => 1,
+            204 => 2,
+            206 => 3,
+            304 => 4,
+            400 => 5,
+            404 => 6,
+            500 => 7,
+            _ => 0,
+        };
+        if at > 0 {
+            out[0] = 0x87 + at;
+            at = 1;
+        } else {
+            out[..2].copy_from_slice(&[0x08, 3]);
+            for (place, unit) in out[2..5].iter_mut().zip([100, 10, 1]) {
+                *place = b'0' + (code / unit % 10) as u8;
+            }
+            at = 5;
+        }
+        let mut at = usize::from(at);
+        if let Some(length) = self.length {
+            let mut digits = [0; 20];
+            let digits = h1::digits(length, 10, &mut digits);
+            out[at..at + 3].copy_from_slice(&[0x0f, 0x0d, digits.len().to_le_bytes()[0]]);
+            put(&mut out[at + 3..at + 3 + digits.len()], digits);
+            at += 3 + digits.len();
+        }
+        at
+    }
+}
 
 /// The HPACK encoder of one connection: the one owner of its dynamic table.
 ///
@@ -147,7 +198,7 @@ impl Encoder {
         let mut len = 0;
         let filled = out.fill_with(|free| {
             let block = free[..needed].write_filled(0);
-            len = self.block(lines, block);
+            len = self.block(None, lines, block);
             &mut block[..len]
         });
         assert_eq!(filled, len, "the block starts at the first free byte");
@@ -156,7 +207,12 @@ impl Encoder {
 
     /// Writes the block of `lines` at the start of `out`, which holds the longest block
     /// ([`needed`](Self::needed)). Gives its length.
-    pub(crate) fn block<'a>(&mut self, lines: impl Iterator<Item = FieldLine<'a>>, out: &mut [u8]) -> usize {
+    pub(crate) fn block<'a>(
+        &mut self,
+        head: Option<Response>,
+        lines: impl Iterator<Item = FieldLine<'a>>,
+        out: &mut [u8],
+    ) -> usize {
         let mut at = 0;
         if let Some(low) = self.low.take() {
             let max = self.table.max();
@@ -164,6 +220,9 @@ impl Encoder {
             if low != max {
                 at += integer::write(max as u64, 5, 0x20, &mut out[at..]);
             }
+        }
+        if let Some(head) = head {
+            at += head.write(&mut out[at..]);
         }
         let mut lower = [0; FOLDED];
         for (index, line) in lines.enumerate() {

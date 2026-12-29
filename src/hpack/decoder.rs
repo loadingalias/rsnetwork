@@ -6,7 +6,7 @@ use rstypes::capacity::{Budget, Permit};
 
 use super::huffman::{self, Output, Partial};
 use super::table::{Bytes, OVERHEAD, STATIC, Table};
-use super::{DecodeError, Limits, integer};
+use super::{Class, DecodeError, Limits, integer};
 use crate::drive::{Error, Kind};
 use crate::qpack::table::STATIC as QPACK_STATIC;
 
@@ -46,6 +46,20 @@ pub trait Sink {
     /// Takes the value of the line of the last name, with its mark (RFC 7541, section 6.2.3),
     /// and ends the line.
     fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow;
+
+    /// Whether [`line`](Self::line) reads the class of its line. Then the decoder checks each line of its dynamic
+    /// table one time, when a block names it, and keeps the class.
+    const CLASSES: bool = false;
+
+    /// Takes the whole line of a table entry. `class` is [`Class::Unknown`] when the decoder did not check it. The
+    /// default takes the name and the value.
+    #[inline(always)]
+    fn line(&mut self, _class: Class, name: Text<'_>, value: Text<'_>) -> Flow {
+        match self.name(name) {
+            Flow::Next => self.value(value, false),
+            Flow::Stop => Flow::Stop,
+        }
+    }
 }
 
 /// The bytes of a name or a value that a decode gives to a [`Sink`].
@@ -93,9 +107,22 @@ pub enum Flow {
     Stop,
 }
 
-/// The static tables, as statics: a view of an entry needs no copy of the table.
-static HPACK: [(&[u8], &[u8]); STATIC.len()] = STATIC;
-pub(crate) static QPACK: [(&[u8], &[u8]); QPACK_STATIC.len()] = QPACK_STATIC;
+/// The lines of a static table with their classes, as a static: a view of a line needs no copy of the table.
+type Classed<const N: usize> = [(&'static [u8], &'static [u8], Class); N];
+
+const fn classed<const N: usize>(lines: [(&'static [u8], &'static [u8]); N]) -> Classed<N> {
+    let mut classed: Classed<N> = [(&[], &[], Class::Unknown); N];
+    let mut at = 0;
+    while at < N {
+        let (name, value) = lines[at];
+        classed[at] = (name, value, Class::of_static(name, value));
+        at += 1;
+    }
+    classed
+}
+
+static HPACK: Classed<{ STATIC.len() }> = classed(STATIC);
+pub(crate) static QPACK: Classed<{ QPACK_STATIC.len() }> = classed(QPACK_STATIC);
 
 /// The source of the bytes of a name or a value: a view, or a Huffman string of the block.
 #[derive(Clone, Copy)]
@@ -170,7 +197,7 @@ impl Decoder {
     /// Makes a decoder for `limits`. It charges its dynamic table of `table_bytes`, the positions
     /// of at most `table_bytes / 32` entries, and the room of one entry in progress, to `budget`
     /// before it allocates. It refuses with [`Kind::Overload`], with no allocation, when the
-    /// budget cannot pay, or when `table_bytes` is above `u32::MAX`. The maximum size of the table
+    /// budget cannot pay, or when `table_bytes` is 256 MiB or more. The maximum size of the table
     /// starts at `table_bytes`.
     pub fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
         let memory = Table::memory(limits.table_bytes)
@@ -257,12 +284,13 @@ fn run<S: Sink>(table: &mut Table, out: &mut Out<'_, S>, limit: usize, block: &[
             let index = usize::try_from(index).map_err(|_| DecodeError::Malformed)?;
             match index.checked_sub(1) {
                 Some(position) if position < HPACK.len() => {
-                    let (name, value) = HPACK[position];
-                    out.views(Bytes(name, &[]), Bytes(value, &[]), false)?;
+                    let (name, value, class) = HPACK[position];
+                    out.views(class, Bytes(name, &[]), Bytes(value, &[]))?;
                 }
                 Some(position) => {
-                    let (name, value) = table.get(position - HPACK.len()).ok_or(DecodeError::Malformed)?;
-                    out.views(name, value, false)?;
+                    let line = table.line::<S>(position - HPACK.len()).ok_or(DecodeError::Malformed)?;
+                    let (class, name, value) = line;
+                    out.views(class, name, value)?;
                 }
                 None => return Err(DecodeError::Malformed),
             }
@@ -341,7 +369,7 @@ fn insert<S: Sink>(table: &mut Table, out: &mut Out<'_, S>, line: Literal<'_>) -
         return Err(DecodeError::Memory);
     }
     let (name, value) = table.get(0).ok_or(DecodeError::Memory)?;
-    out.views(name, value, line.never_indexed)
+    out.views(Class::Unknown, name, value)
 }
 
 /// Writes `part` into the free room of `table`, `at` bytes after the entries, while the entry
@@ -458,9 +486,9 @@ impl<'s, S: Sink> Out<'s, S> {
         left
     }
 
-    /// Gives the line of the views `name` and `value` to the sink.
+    /// Gives the line of the views `name` and `value` of a table to the sink.
     #[inline(always)]
-    pub(crate) fn views(&mut self, name: Bytes<'_>, value: Bytes<'_>, never_indexed: bool) -> Result<(), DecodeError> {
+    pub(crate) fn views(&mut self, class: Class, name: Bytes<'_>, value: Bytes<'_>) -> Result<(), DecodeError> {
         let len = name.len() + value.len();
         match self.left(0) {
             Some(left) if len <= left => {}
@@ -472,8 +500,8 @@ impl<'s, S: Sink> Out<'s, S> {
         }
         self.charge(len)?;
         self.list += len + OVERHEAD;
-        self.give = self.sink.name(Text::Bytes(name.0, name.1)) == Flow::Next
-            && self.sink.value(Text::Bytes(value.0, value.1), never_indexed) == Flow::Next;
+        let (name, value) = (Text::Bytes(name.0, name.1), Text::Bytes(value.0, value.1));
+        self.give = self.sink.line(class, name, value) == Flow::Next;
         Ok(())
     }
 

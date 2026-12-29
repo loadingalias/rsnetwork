@@ -160,7 +160,7 @@ fn an_idle_server_connection_takes_no_memory_for_its_limits() {
     ] {
         assert_eq!(small.admitted, large.admitted, "{protocol}: {small:?}, {large:?}");
         assert!(
-            large.busy > 32 << 10 && large.idle < 8 << 10,
+            large.busy > 16 << 10 && large.idle < 8 << 10,
             "{protocol}: {small:?}, {large:?}"
         );
     }

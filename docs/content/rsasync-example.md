@@ -70,8 +70,8 @@ movable: shutdown: the close waited for /drain, the client released, and the rep
 
 ## Borrows, views, and release
 
-- An immediate borrow is valid only during its call: the outcome of `Read::Done`, and the bytes of
-  `region.filled()` until the next read into the region. Copy what you keep.
+- The bytes of `region.filled()` are an immediate borrow: they are valid until the next read into the
+  region. Copy what you keep.
 - An owned view, a `Lease`, keeps its received region alive after the call, with no copy. The
   server sends the parts of the body of `/echo` back as views. A view that you keep holds a
   receive buffer of its worker, so drop each view when you are done with it, as the backpressure
