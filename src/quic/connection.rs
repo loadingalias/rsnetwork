@@ -103,7 +103,8 @@ pub struct Limits {
     /// datagrams. A datagram that carries an ack-eliciting Initial packet or a client Initial has
     /// at least 1,200 bytes (RFC 9000, section 14.1).
     pub datagram_bytes_max: usize,
-    /// The bytes of the connection ID that this end chooses for itself: 0 to 20.
+    /// The bytes of the connection ID that this end chooses for itself: 0 to 20. With 0, only the
+    /// address of the server tells the connections of a client socket apart.
     pub cid_bytes: usize,
     /// The connection IDs that each end keeps of the other: 2 to [`CONNECTION_IDS_MAX`]. This end
     /// advertises it as its `active_connection_id_limit`, and issues at most this many IDs, and

@@ -527,6 +527,57 @@ pub(crate) async fn a_keep_alive_holds_an_idle_connection_open_past_its_idle_tim
     assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
 }
 
+/// The deadline of one connection hides no earlier deadline of another one.
+pub(crate) async fn each_connection_of_an_endpoint_ends_at_its_own_idle_timeout<B: Binding>() {
+    let (client_config, server_config) = configs();
+    let server = B::server(listener(&server_config, Limits::DEFAULT)).await;
+    let client = B::client().await;
+    let mut connections = Vec::new();
+    for idle_ms in [60_000, 500, 200, 600, 300, 550, 400, 250] {
+        let limits = Limits {
+            idle_timeout: Some(Duration::from_millis(idle_ms)),
+            ..Limits::DEFAULT
+        };
+        connections.push(connect::<B>(&client, &server, server.local_addr(), &client_config, limits).await);
+    }
+    for (at_client, at_server) in &connections[1..] {
+        let ended = B::within(join!(at_client.closed(), at_server.closed())).await;
+        assert_eq!(ended.0.map_err(|error| error.kind()), Err(Kind::Deadline));
+        assert_eq!(ended.1.map_err(|error| error.kind()), Err(Kind::Deadline));
+    }
+    echo::<B>(&connections[0].0, &connections[0].1, b"still here", 3).await;
+    drop(connections);
+    assert_eq!(join!(B::close(&client), B::close(&server)).await, (Ok(()), Ok(())));
+}
+
+/// Empty connection IDs name no connection, so the address of the server does.
+pub(crate) async fn a_client_with_empty_connection_ids_has_one_connection_to_each_of_its_servers<B: Binding>() {
+    let (client_config, server_config) = configs();
+    let limits = Limits {
+        cid_bytes: 0,
+        ..Limits::DEFAULT
+    };
+    let client = B::client().await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let server = B::server(listener(&server_config, Limits::DEFAULT)).await;
+        let ends = connect::<B>(&client, &server, server.local_addr(), &client_config, limits).await;
+        held.push((server, ends));
+    }
+    for (server, (at_client, at_server)) in &held {
+        echo::<B>(at_client, at_server, b"by address", 3).await;
+        let path = client.path(server.local_addr()).unwrap();
+        let second = quic::Connection::client(&client_config, NAME, path, limits, &budget(), B::now()).unwrap();
+        let refused = client.connect_early(second).map(drop);
+        assert_eq!(refused.map_err(|error| error.kind()), Err(Kind::Misuse));
+    }
+    for (server, ends) in held {
+        drop(ends);
+        assert_eq!(B::close(&server).await, Ok(()));
+    }
+    assert_eq!(B::close(&client).await, Ok(()));
+}
+
 /// The budget of the client pays for the packets of the handshake, and for no call of rustls, until
 /// another owner releases its units.
 pub(crate) async fn a_handshake_that_meets_a_full_budget_completes_after_a_release<B: Binding>() {
@@ -674,6 +725,14 @@ macro_rules! cases {
         #[test]
         fn a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout() {
             $run(quic_api::a_keep_alive_holds_an_idle_connection_open_past_its_idle_timeout::<$binding>);
+        }
+        #[test]
+        fn each_connection_of_an_endpoint_ends_at_its_own_idle_timeout() {
+            $run(quic_api::each_connection_of_an_endpoint_ends_at_its_own_idle_timeout::<$binding>);
+        }
+        #[test]
+        fn a_client_with_empty_connection_ids_has_one_connection_to_each_of_its_servers() {
+            $run(quic_api::a_client_with_empty_connection_ids_has_one_connection_to_each_of_its_servers::<$binding>);
         }
         #[test]
         fn a_handshake_that_meets_a_full_budget_completes_after_a_release() {

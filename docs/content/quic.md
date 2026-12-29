@@ -133,7 +133,9 @@ async fn ask(
 
 One client endpoint can hold many connections. Each of them has connection IDs of one length,
 `Limits::cid_bytes`, because a short header does not carry the length. `connect` refuses with
-`Kind::Misuse` for a path whose local address is not of the socket, and for another length.
+`Kind::Misuse` for a path whose local address is not of the socket, and for another length. With a
+length of 0, only the address of the server tells the connections apart. `connect` then also refuses
+a second connection to one address.
 
 ## Connect again to a server
 

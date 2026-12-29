@@ -32,9 +32,10 @@ use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker, ready};
 use core::time::Duration;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 
+use rscrypto::{SipHashKey, SipRandomState};
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
@@ -108,6 +109,10 @@ const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused the state 
 const CID_BYTES: Error = Error::new(
     Kind::Misuse,
     "each connection of a QUIC client endpoint has connection IDs of one length",
+);
+const SAME_PEER: Error = Error::new(
+    Kind::Misuse,
+    "a QUIC client endpoint with empty connection IDs has one connection to each address",
 );
 const PATH: Error = Error::new(
     Kind::Misuse,
@@ -442,10 +447,13 @@ struct Conn<S: Socket> {
     /// The local address of the path of the connection: the socket of this address sends its
     /// batches.
     local: SocketAddr,
-    /// The connection has work for the driver: a datagram, a call, or more events.
+    /// The connection has work for the driver: a datagram, a call, a deadline that came, or more
+    /// events. It is then in the list of its socket: [`State::with`] puts it there.
     dirty: bool,
     /// The handshake waits for the verdict of the host trust service, or for capacity.
     waits: bool,
+    /// The connection is in [`State::waiting`].
+    waiting: bool,
     /// The handles that the application holds: the connection and the halves of its streams.
     holders: usize,
     /// A listener gave the connection, and it waits for an accept.
@@ -459,13 +467,42 @@ struct Conn<S: Socket> {
 struct Slot<S: Socket> {
     generation: u64,
     entry: Option<Box<(Place, Conn<S>)>>,
+    /// The next slot of the list that holds this one.
+    next: usize,
+    /// The place of this slot in the heap of the deadlines, or `usize::MAX`.
+    timer: usize,
 }
 
 impl<S: Socket> Slot<S> {
-    const FREE: Self = Self {
-        generation: 0,
-        entry: None,
-    };
+    /// The bytes of a slot, of its deadline, and of its wait.
+    const BYTES: usize = size_of::<Self>() + size_of::<(Instant, usize)>() + size_of::<Key>();
+}
+
+/// A list of slots, in their order. Each slot links to the next one, so it is in one list at most.
+#[derive(Clone, Copy, Default)]
+struct List {
+    first: usize,
+    last: usize,
+    len: usize,
+}
+
+impl List {
+    fn push<S: Socket>(&mut self, slots: &mut [Slot<S>], index: usize) {
+        if self.len == 0 {
+            self.first = index;
+        } else {
+            slots[self.last].next = index;
+        }
+        self.last = index;
+        self.len += 1;
+    }
+
+    fn pop<S: Socket>(&mut self, slots: &[Slot<S>]) -> Option<usize> {
+        self.len = self.len.checked_sub(1)?;
+        let index = self.first;
+        self.first = slots[index].next;
+        Some(index)
+    }
 }
 
 /// One socket of an endpoint, with the output region of its batches and the batch that waits
@@ -500,12 +537,47 @@ fn covers(socket: SocketAddr, local: SocketAddr) -> bool {
         || (socket.ip().is_unspecified() && socket.is_ipv4() == local.is_ipv4() && local.port() == socket.port())
 }
 
+/// The slot of each connection ID of a client endpoint. The endpoint draws each ID at random, so the
+/// hash needs no secret key.
+type Ids = HashMap<ConnectionId, usize, SipRandomState>;
+
+/// Gives the slot `index` the connection IDs `new` in place of `old`. A datagram of an ID that finds
+/// no room here goes to its connection by the address of the server.
+fn follow(ids: &mut Ids, index: usize, old: &[Option<ConnectionId>], new: &[Option<ConnectionId>]) {
+    if old == new {
+        return;
+    }
+    for id in old.iter().flatten() {
+        ids.remove(id);
+    }
+    if ids.try_reserve(new.len()).is_ok() {
+        let new = new.iter().flatten().filter(|id| !id.as_bytes().is_empty());
+        ids.extend(new.map(|&id| (id, index)));
+    }
+}
+
 /// The state that the driver of one socket and the handles of its connections share.
+///
+/// A turn of the driver costs the connections that have work, not those that the endpoint holds: it
+/// visits the connections of `ready`, and of `timers` those whose deadline came.
 pub struct State<S: Socket> {
     end: End,
     slots: Vec<Slot<S>>,
+    /// The slots with no connection. A slot of `ready` comes here when the driver passes it.
+    free: List,
+    /// For each socket: the connections that have work, the one that waits the longest first.
+    ready: [List; SOCKETS_MAX],
+    /// A binary heap of the deadlines, the earliest one first, each with its slot. A visit of the
+    /// driver sets the deadline of a connection.
+    timers: Vec<(Instant, usize)>,
+    /// The connections whose handshake waits for a verdict or for capacity.
+    waiting: Vec<Key>,
+    /// The number of connections that did not reach their terminal outcome.
+    open: usize,
     /// For a listener: the key of the connection in each slot of the listener.
     by_slot: Vec<Option<Key>>,
+    /// For a client: the slot of each connection ID of its connections that is not empty.
+    by_id: Ids,
     /// The connections that the listener gave, which wait for an accept, and the calls that wait
     /// for them.
     accepts: VecDeque<Key>,
@@ -532,18 +604,13 @@ pub struct State<S: Socket> {
     budget: Budget,
     /// The forward queues of a server of a group, and the index of the queue of this endpoint.
     group: Option<(Workers, usize)>,
-    /// The connection that sends first in the next turn.
-    next: usize,
     _slots: Option<Permit>,
 }
 
 impl<S: Socket> core::fmt::Debug for State<S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("State")
-            .field(
-                "connections",
-                &self.slots.iter().filter(|slot| slot.entry.is_some()).count(),
-            )
+            .field("connections", &self.open)
             .field("closing", &self.closing)
             .field("stopped", &self.stopped)
             .finish_non_exhaustive()
@@ -614,8 +681,9 @@ impl<S: Socket> Conn<S> {
             last: None,
             deadline: None,
             local: connection.path().local,
-            dirty: true,
+            dirty: false,
             waits: false,
+            waiting: false,
             holders: 0,
             queued: false,
             http: None,
@@ -834,7 +902,13 @@ impl<S: Socket> State<S> {
             group: None,
             end,
             slots: Vec::new(),
+            free: List::default(),
+            ready: Default::default(),
+            timers: Vec::new(),
+            waiting: Vec::new(),
+            open: 0,
             by_slot: Vec::new(),
+            by_id: Ids::with_hasher(SipRandomState::new(SipHashKey::from_bytes([0; 16]))),
             accepts: VecDeque::new(),
             accepting: Wakers::default(),
             driver: None,
@@ -844,18 +918,16 @@ impl<S: Socket> State<S> {
             stopped: None,
             stopping: Wakers::default(),
             cid_bytes: None,
-            next: 0,
             _slots: None,
         };
         if let End::Server(listener) = &state.end {
             let (capacity, budget) = listener.capacity();
-            let bytes = capacity.saturating_mul(size_of::<Slot<S>>() + size_of::<Option<Key>>());
+            let bytes = capacity.saturating_mul(Slot::<S>::BYTES + size_of::<Option<Key>>());
             let permit = budget
-                .reserve(bytes as u64 + 2 * Budget::ALLOCATION_BYTES)
+                .reserve(bytes as u64 + 4 * Budget::ALLOCATION_BYTES)
                 .map_err(|_| NO_ROOM)?;
-            state.slots.try_reserve_exact(capacity).map_err(|_| NO_ROOM)?;
+            state.reserve(capacity)?;
             state.by_slot.try_reserve_exact(capacity).map_err(|_| NO_ROOM)?;
-            state.slots.resize_with(capacity, || Slot::FREE);
             state.by_slot.resize(capacity, None);
             state.cid_bytes = Some(quic::LISTENER_CID_BYTES);
             state._slots = Some(permit);
@@ -872,43 +944,135 @@ impl<S: Socket> State<S> {
         Some(conn)
     }
 
-    /// Calls `f` with the state of the connection of `key` and its core connection. Gives `None`
-    /// when the core connection left.
+    /// Calls `f` with the state of the connection of `key` and its core connection. A connection
+    /// that `f` gave work goes to the list of its socket. Gives `None` when the core connection left.
     fn with<R>(&mut self, key: Key, f: impl FnOnce(&mut Conn<S>, &mut quic::Connection) -> R) -> Option<R> {
         let slot = self.slots.get_mut(key.index)?;
         let (place, conn) = slot
             .entry
             .as_deref_mut()
             .filter(|_| slot.generation == key.generation)?;
-        match (&mut self.end, place) {
-            (_, Place::Client { connection, .. }) => Some(f(conn, connection)),
-            (End::Server(listener), Place::Server(handle)) => listener.with_connection(*handle, |c| f(conn, c)),
-            _ => None,
+        let listed = conn.dirty;
+        let result = match (&mut self.end, place) {
+            (_, Place::Client { connection, .. }) => {
+                let ids = connection.local_ids();
+                let result = f(conn, connection);
+                follow(&mut self.by_id, key.index, &ids, &connection.local_ids());
+                result
+            }
+            (End::Server(listener), Place::Server(handle)) => listener.with_connection(*handle, |c| f(conn, c))?,
+            _ => return None,
+        };
+        if conn.dirty && !listed {
+            self.list(key.index);
+        }
+        Some(result)
+    }
+
+    /// Puts the connection in slot `index` at the end of the list of its socket: it has work.
+    fn list(&mut self, index: usize) {
+        if let Some((_, conn)) = self.slots[index].entry.as_deref_mut() {
+            conn.dirty = true;
+            let local = conn.local;
+            let port = self.port(local);
+            self.ready[port].push(&mut self.slots, index);
         }
     }
 
-    /// Wakes the driver: a call gave a connection work.
+    /// The key of the connection in slot `index`.
+    fn key(&self, index: usize) -> Key {
+        Key {
+            index,
+            generation: self.slots[index].generation,
+        }
+    }
+
+    /// Room for `count` more slots, each with a deadline and a wait.
+    fn reserve(&mut self, count: usize) -> Result<(), Error> {
+        let slots = self.slots.len() + count;
+        self.slots
+            .try_reserve(count)
+            .and_then(|()| self.timers.try_reserve(slots - self.timers.len()))
+            .and_then(|()| self.waiting.try_reserve(slots.saturating_sub(self.waiting.len())))
+            .map_err(|_| NO_ROOM)
+    }
+
+    /// Sets the deadline of the slot `index` in the heap: its entry moves up or down to its place.
+    fn arm(&mut self, index: usize, deadline: Option<Instant>) {
+        let Self { slots, timers, .. } = self;
+        let mut at = slots[index].timer.min(timers.len());
+        match deadline {
+            Some(deadline) if at < timers.len() => timers[at].0 = deadline,
+            Some(deadline) => timers.push((deadline, index)),
+            None if at < timers.len() => {
+                timers.swap_remove(at);
+                slots[index].timer = usize::MAX;
+            }
+            None => {}
+        }
+        while at < timers.len() {
+            let nanos = |at: &usize| timers[*at].0.as_nanos();
+            let parent = at.saturating_sub(1) / 2;
+            let child = (2 * at + 1..timers.len().min(2 * at + 3)).min_by_key(nanos);
+            let to = match child {
+                _ if nanos(&at) < nanos(&parent) => parent,
+                Some(child) if nanos(&child) < nanos(&at) => child,
+                _ => at,
+            };
+            slots[timers[to].1].timer = at;
+            if to == at {
+                return;
+            }
+            timers.swap(at, to);
+            at = to;
+        }
+    }
+
+    /// Gives work to each connection whose deadline came.
+    fn expire(&mut self, now: Instant) {
+        while let Some(&(at, index)) = self.timers.first()
+            && at.as_nanos() <= now.as_nanos()
+        {
+            self.arm(index, None);
+            self.with(self.key(index), |conn, _| conn.dirty = true);
+        }
+    }
+
+    /// Wakes the driver: a call gave the endpoint work.
     fn wake_driver(&mut self, wakes: &mut Vec<Waker>) {
         wakes.extend(self.driver.take());
     }
 
-    /// Puts a connection in a free slot, and gives its key.
+    /// Wakes the driver when the connection of `key` has work.
+    fn wake_for(&mut self, key: Key, wakes: &mut Vec<Waker>) {
+        if self.conn(key).is_some_and(|conn| conn.dirty) {
+            self.wake_driver(wakes);
+        }
+    }
+
+    /// Puts a connection, which has work, in a free slot, and gives its key.
     fn insert(&mut self, place: Place, conn: Conn<S>) -> Result<Key, Error> {
-        let index = match self.slots.iter().position(|slot| slot.entry.is_none()) {
+        let entry = Box::try_new((place, conn)).map_err(|_| NO_ROOM)?;
+        let index = match self.free.pop(&self.slots) {
             Some(index) => index,
             None => {
-                self.slots.try_reserve(1).map_err(|_| NO_ROOM)?;
-                self.slots.push(Slot::FREE);
+                self.reserve(1)?;
+                self.slots.push(Slot {
+                    generation: 0,
+                    entry: None,
+                    next: 0,
+                    timer: usize::MAX,
+                });
                 self.slots.len() - 1
             }
         };
-        let entry = Box::try_new((place, conn)).map_err(|_| NO_ROOM)?;
-        let slot = &mut self.slots[index];
-        slot.entry = Some(entry);
-        Ok(Key {
-            index,
-            generation: slot.generation,
-        })
+        if let Place::Client { connection, .. } = &entry.0 {
+            follow(&mut self.by_id, index, &[], &connection.local_ids());
+        }
+        self.slots[index].entry = Some(entry);
+        self.open += 1;
+        self.list(index);
+        Ok(self.key(index))
     }
 
     /// Frees the slot of `key` when the connection left, and the application holds no handle of
@@ -921,13 +1085,17 @@ impl<S: Socket> State<S> {
         else {
             return;
         };
-        if slot
-            .entry
-            .as_deref()
-            .is_some_and(|(_, conn)| conn.terminal && conn.holders == 0 && !conn.queued)
+        if let Some((_, conn)) = slot.entry.as_deref()
+            && conn.terminal
+            && conn.holders == 0
+            && !conn.queued
         {
+            let listed = conn.dirty;
             slot.entry = None;
             slot.generation = slot.generation.wrapping_add(1);
+            if !listed {
+                self.free.push(&mut self.slots, key.index);
+            }
         }
     }
 
@@ -963,6 +1131,7 @@ impl<S: Socket> State<S> {
             if matches!(turn.progress, Progress::Terminal(_)) {
                 conn.last = Some((connection.traffic(), connection.recovery()));
             }
+            conn.deadline = turn.deadline.map(Deadline::instant);
             (evented, turn, ready, connection.take_address_token())
         })?;
         if let (Some(token), End::Client(tokens)) = (token, &mut self.end) {
@@ -975,13 +1144,8 @@ impl<S: Socket> State<S> {
             }
             self.accepting.wake(wakes);
         }
-        match turn.progress {
-            Progress::Terminal(outcome) => self.terminal(key, outcome, wakes),
-            _ => {
-                if let Some(conn) = self.conn(key) {
-                    conn.deadline = turn.deadline.map(Deadline::instant);
-                }
-            }
+        if let Progress::Terminal(outcome) = turn.progress {
+            self.terminal(key, outcome, wakes);
         }
         Some((evented, turn))
     }
@@ -1022,20 +1186,26 @@ impl<S: Socket> State<S> {
         };
         conn.end.get_or_insert(outcome);
         conn.terminal = true;
-        conn.deadline = None;
         conn.attached.clear();
         conn.wake_all(wakes);
         if conn.queued {
             conn.queued = false;
             self.accepts.retain(|queued| *queued != key);
         }
-        let left = core::mem::replace(place, Place::Left);
-        if let (End::Server(listener), Place::Server(handle)) = (&mut self.end, left) {
-            listener.remove(handle);
-            if let Some(by_slot) = self.by_slot.get_mut(handle.slot()) {
-                *by_slot = None;
+        match (&mut self.end, core::mem::replace(place, Place::Left)) {
+            (End::Server(listener), Place::Server(handle)) => {
+                listener.remove(handle);
+                if let Some(by_slot) = self.by_slot.get_mut(handle.slot()) {
+                    *by_slot = None;
+                }
             }
+            (_, Place::Client { connection, .. }) => {
+                follow(&mut self.by_id, key.index, &connection.local_ids(), &[]);
+            }
+            _ => {}
         }
+        self.open -= 1;
+        self.arm(key.index, None);
         self.release(key);
     }
 
@@ -1120,9 +1290,7 @@ impl<S: Socket> State<S> {
                     break;
                 }
             }
-            if let Some(conn) = self.conn(key) {
-                conn.dirty = true;
-            }
+            self.with(key, |conn, _| conn.dirty = true);
         }
         answer
     }
@@ -1144,17 +1312,16 @@ impl<S: Socket> State<S> {
             })
             .and_then(Result::ok)
             .filter(|_| self.closing.is_none());
-        let Some(conn) = conn else {
+        let key = conn.and_then(|conn| self.insert(Place::Server(handle), conn).ok());
+        if let (None, End::Server(listener)) = (key, &mut self.end) {
             listener.remove(handle);
-            return None;
-        };
-        let key = self.insert(Place::Server(handle), conn).ok()?;
-        *self.by_slot.get_mut(handle.slot())? = Some(key);
-        Some(key)
+        }
+        *self.by_slot.get_mut(handle.slot())? = key;
+        key
     }
 
     /// The client connection of a datagram: the connection of its destination ID, or else the
-    /// first connection to its peer, which reads a stateless reset.
+    /// first connection to its peer, which has empty IDs or reads a stateless reset.
     fn client_route(&self, bytes: &[u8], path: Path, cid_bytes: usize) -> Option<Key> {
         let dcid = match Header::parse(V1, bytes, cid_bytes) {
             Ok(Header::Protected { dcid, .. } | Header::Retry { dcid, .. }) => Some(dcid),
@@ -1169,27 +1336,22 @@ impl<S: Socket> State<S> {
     fn holder(&self, cid: ConnectionId) -> Option<Key> {
         match &self.end {
             End::Server(listener) => *self.by_slot.get(listener.holder(cid)?.slot())?,
-            End::Client(_) => self.client(|connection| connection.is_local_id(cid)),
+            End::Client(_) => Some(self.key(*self.by_id.get(&cid)?)),
         }
     }
 
     /// The first connection of a client endpoint that `is` selects, and that did not end.
     fn client(&self, is: impl Fn(&quic::Connection) -> bool) -> Option<Key> {
-        self.slots.iter().enumerate().find_map(|(index, slot)| {
-            let (Place::Client { connection, .. }, _) = slot.entry.as_deref()? else {
-                return None;
-            };
-            is(connection).then_some(Key {
-                index,
-                generation: slot.generation,
-            })
-        })
+        let index = self.slots.iter().position(|slot| {
+            let place = slot.entry.as_deref().map(|(place, _)| place);
+            matches!(place, Some(Place::Client { connection, .. }) if is(connection))
+        })?;
+        Some(self.key(index))
     }
 
-    /// Drives the connections of the socket `port` that have work or a deadline, from the one
-    /// after the last that sent, and builds the next batch of one of them into `out`, a region with
-    /// no batch, for a socket of `segments`. Gives whether it built one. The batch can be for the
-    /// path of another socket: a probe of a new path.
+    /// Drives the connections of the socket `port` that have work, each one time at most, until one
+    /// of them builds a batch into `out`, a region with no batch, for a socket of `segments`. Gives
+    /// whether one did. The batch can be for the path of another socket: a probe of a new path.
     fn transmit(
         &mut self,
         port: usize,
@@ -1198,32 +1360,34 @@ impl<S: Socket> State<S> {
         now: Instant,
         wakes: &mut Vec<Waker>,
     ) -> bool {
-        let count = self.slots.len();
-        for offset in 0..count {
-            let index = (self.next + offset) % count;
-            let slot = &self.slots[index];
-            let Some((_, conn)) = slot.entry.as_deref() else {
+        for _ in 0..self.ready[port].len {
+            let index = self.ready[port].pop(&self.slots).expect("the list has its length");
+            let key = self.key(index);
+            let Some(conn) = self.conn(key) else {
+                self.free.push(&mut self.slots, index);
                 continue;
             };
-            let due = conn.deadline.is_some_and(|at| at.as_nanos() <= now.as_nanos());
-            if conn.terminal || !(conn.dirty || due) || self.port(conn.local) != port {
+            conn.dirty = false;
+            let (local, terminal) = (conn.local, conn.terminal);
+            if terminal {
                 continue;
             }
-            let key = Key {
-                index,
-                generation: slot.generation,
-            };
+            // Its path can be of another socket since it got its work.
+            if self.port(local) != port {
+                self.list(index);
+                continue;
+            }
             self.settle(key, now, wakes);
             let len = BATCH_BYTES_MAX.min(out.region.len());
             let region = &mut out.region[..len];
-            let sent = self.with(key, |_, connection| connection.transmit_ecn(region, segments, now));
-            if let Some(Ok(Some(sent))) = sent {
-                self.next = index + 1;
+            let sent = self.with(key, |conn, connection| {
+                let sent = connection.transmit_ecn(region, segments, now);
                 // The deadline of the connection is from before this batch. A probe changes it:
                 // the next turn drives the connection again, also when no datagram arrives.
-                if let Some(conn) = self.conn(key) {
-                    conn.dirty = true;
-                }
+                conn.dirty |= matches!(sent, Ok(Some(_)));
+                sent
+            });
+            if let Some(Ok(Some(sent))) = sent {
                 (out.start, out.end) = (0, sent.len);
                 out.addresses = Addresses {
                     local: sent.path.local,
@@ -1233,52 +1397,35 @@ impl<S: Socket> State<S> {
                 };
                 return true;
             }
-            if let Some(conn) = self.conn(key) {
-                conn.dirty = false;
-            }
             // The events of the packets that went out, and the next deadline.
             self.settle(key, now, wakes);
+            if let Some(conn) = self.conn(key).filter(|conn| !conn.terminal) {
+                let (deadline, waits) = (conn.deadline, conn.waits && !conn.waiting);
+                conn.waiting |= waits;
+                self.arm(index, deadline);
+                if waits {
+                    self.waiting.push(key);
+                }
+            }
         }
         false
-    }
-
-    /// The connections whose socket has no batch that waits: the socket of each port in `free`
-    /// can take a batch. A connection of a socket that waits goes on when the socket can write.
-    fn sending<'a>(&'a self, free: &'a [bool]) -> impl Iterator<Item = &'a Conn<S>> {
-        self.slots
-            .iter()
-            .filter_map(|slot| Some(&slot.entry.as_deref()?.1))
-            .filter(|conn| free.get(self.port(conn.local)).copied().unwrap_or(false))
-    }
-
-    /// The earliest deadline of a connection whose socket is in `free`.
-    fn deadline(&self, free: &[bool]) -> Option<Instant> {
-        self.sending(free)
-            .filter_map(|conn| conn.deadline)
-            .min_by_key(|at| at.as_nanos())
     }
 
     /// Gives work to each connection whose verdict or capacity came. Else the task of `cx` wakes when
     /// it comes.
     fn poll_waits(&mut self, cx: &mut Context<'_>) {
-        for index in 0..self.slots.len() {
-            let slot = &self.slots[index];
-            if slot.entry.as_deref().is_some_and(|(_, conn)| conn.waits) {
-                let key = Key {
-                    index,
-                    generation: slot.generation,
-                };
-                self.with(key, |conn, connection| {
-                    conn.dirty |= connection.poll_verdict(cx).is_ready()
-                        && connection.capacity_wait().is_none_or(|wait| wait.poll(cx).is_ready());
-                });
-            }
-        }
-    }
-
-    /// Whether a connection whose socket is in `free` has work now.
-    fn dirty(&self, free: &[bool]) -> bool {
-        self.sending(free).any(|conn| conn.dirty && !conn.terminal)
+        let mut waiting = core::mem::take(&mut self.waiting);
+        waiting.retain(|&key| {
+            let waits = self.with(key, |conn, connection| {
+                let came = connection.poll_verdict(cx).is_ready()
+                    && connection.capacity_wait().is_none_or(|wait| wait.poll(cx).is_ready());
+                conn.dirty |= conn.waits && came;
+                conn.waiting = conn.waits && !came;
+                conn.waiting
+            });
+            waits == Some(true)
+        });
+        self.waiting = waiting;
     }
 
     /// The socket of the local address `local`: the socket of that address, or else one of a
@@ -1288,22 +1435,12 @@ impl<S: Socket> State<S> {
         at(|socket, local| socket == local).or_else(|| at(covers)).unwrap_or(0)
     }
 
-    /// Whether each connection reached its terminal outcome.
-    fn drained(&self) -> bool {
-        self.slots
-            .iter()
-            .all(|slot| slot.entry.as_deref().is_none_or(|(_, conn)| conn.terminal))
-    }
-
     /// Ends the endpoint with `outcome`: each connection that did not end gets its error, and each
     /// call wakes.
     fn stop(&mut self, outcome: Result<(), Error>, wakes: &mut Vec<Waker>) {
         let error = outcome.err().unwrap_or(CLOSED);
         for index in 0..self.slots.len() {
-            let key = Key {
-                index,
-                generation: self.slots[index].generation,
-            };
+            let key = self.key(index);
             if self.conn(key).is_some_and(|conn| !conn.terminal) {
                 self.terminal(key, Err(error), wakes);
             }
@@ -1422,6 +1559,7 @@ impl<S: Socket> Driver<S> {
                         Some((port, state.arrive(arrived, reply, now, wakes)?))
                     });
                     state.driver = Some(cx.waker().clone());
+                    state.expire(now);
                     for port in 0..ports.len() {
                         let Port { socket, out, .. } = &mut ports[port];
                         // A region that a send holds is empty, so no batch waits in it, and none
@@ -1443,16 +1581,13 @@ impl<S: Socket> Driver<S> {
                             }
                         }
                     }
+                    state.poll_waits(cx);
                     // While a batch waits for a socket, the connections of that socket wait with
                     // their work.
-                    let mut free = [false; SOCKETS_MAX];
-                    for (port, free) in ports.iter().zip(&mut free) {
-                        *free = port.out.is_empty();
-                    }
-                    state.poll_waits(cx);
-                    moved |= state.dirty(&free);
-                    let done = state.closing.is_some() && state.drained();
-                    (state.deadline(&free), answer, done)
+                    let mut lists = ports.iter().zip(&state.ready);
+                    moved |= lists.any(|(port, ready)| port.out.is_empty() && ready.len > 0);
+                    let done = state.closing.is_some() && state.open == 0;
+                    (state.timers.first().map(|&(at, _)| at), answer, done)
                 })
             });
             if let Some((port, (len, path))) = answer {
@@ -1726,9 +1861,9 @@ impl<S: Socket> Endpoint<S> {
     /// waits until its handshake completes. Its path has the local address of the socket, or on a
     /// socket of a wildcard address, an address of the host with the port of the socket.
     ///
-    /// Refuses with [`Kind::Misuse`] on a server endpoint, for another local address, and for a
+    /// Refuses with [`Kind::Misuse`] on a server endpoint, for another local address, for a
     /// connection whose connection IDs have another length than those of the connections before
-    /// it. Refuses with the error of the connection when its handshake fails, and with
+    /// it, and for a second connection to one address when the IDs are empty. Refuses with the error of the connection when its handshake fails, and with
     /// [`Kind::Cancelled`] after the close of the endpoint. Drop the future to give up the
     /// connection: it closes.
     pub async fn connect(&self, connection: quic::Connection) -> Result<Connection<S>, Error> {
@@ -1761,11 +1896,17 @@ impl<S: Socket> Endpoint<S> {
             if *state.cid_bytes.get_or_insert(cid_bytes) != cid_bytes {
                 return Err(CID_BYTES);
             }
+            let peer = connection.path().peer;
+            if cid_bytes == 0 && state.client(|held| held.path().peer == peer).is_some() {
+                return Err(SAME_PEER);
+            }
             let mut conn = Conn::new(&connection)?;
             conn.http = http;
             conn.holders = 1;
-            // The box of the connection, and its slot.
-            let bytes = size_of::<quic::Connection>() + size_of::<Slot<S>>();
+            // The box of the connection, its slot, and its IDs in a table that is 7/16 full at least.
+            let ids = usize::from(connection.local_limits().connection_ids_max);
+            let ids = ids * (size_of::<(ConnectionId, usize)>() + 1) * 16 / 7;
+            let bytes = size_of::<quic::Connection>() + Slot::<S>::BYTES + ids;
             let permit = connection
                 .budget()
                 .reserve(bytes as u64 + Budget::ALLOCATION_BYTES)
@@ -2000,14 +2141,8 @@ impl<S: Socket> Endpoint<S> {
 impl<S: Socket> State<S> {
     /// The key of the connection in slot `index`, when it did not end.
     fn live(&self, index: usize) -> Option<Key> {
-        let slot = self.slots.get(index)?;
-        slot.entry
-            .as_deref()
-            .filter(|(_, conn)| !conn.terminal && conn.end.is_none())?;
-        Some(Key {
-            index,
-            generation: slot.generation,
-        })
+        let (_, conn) = self.slots.get(index)?.entry.as_deref()?;
+        (!conn.terminal && conn.end.is_none()).then(|| self.key(index))
     }
 
     /// Whether a socket of the endpoint sends from `local`.
@@ -2079,7 +2214,7 @@ impl<S: Socket> State<S> {
             });
         }
         self.release(key);
-        self.wake_driver(wakes);
+        self.wake_for(key, wakes);
     }
 
     /// The error of the connection of `key`, which can take no call.
@@ -2088,7 +2223,7 @@ impl<S: Socket> State<S> {
     }
 
     /// Calls `f` with the connection of `key` for a call of the application, and wakes the
-    /// driver after it. Refuses with the error of a connection that left.
+    /// driver when the connection has work. Refuses with the error of a connection that left.
     fn call<R>(
         &mut self,
         key: Key,
@@ -2099,7 +2234,7 @@ impl<S: Socket> State<S> {
             return Err(self.gone(key));
         }
         let result = self.with(key, |conn, connection| f(conn, connection, wakes));
-        self.wake_driver(wakes);
+        self.wake_for(key, wakes);
         match result {
             Some(result) => result,
             None => Err(self.gone(key)),
