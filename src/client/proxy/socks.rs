@@ -6,7 +6,6 @@
 //! constant. A refusal never selects a direct route.
 
 use core::net::IpAddr;
-use core::num::NonZeroU32;
 
 use rstypes::buffer::{Lease, WriteLoan};
 use rstypes::capacity::Budget;
@@ -262,7 +261,7 @@ fn refusal(code: u8) -> Error {
 /// One charged message whose bytes are cleared when the transport releases it.
 fn message(parts: &[&[u8]], budget: &Budget) -> Result<Lease, Error> {
     let len = parts.iter().map(|part| part.len()).sum();
-    let head = heads(len, budget, NonZeroU32::MIN)?.acquire().map_err(|_| ROOM)?;
+    let head = heads(len, budget)?.acquire().map_err(|_| ROOM)?;
     let mut out = WriteLoan::new(head);
     for part in parts {
         out.fill_from(part);

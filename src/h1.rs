@@ -10,11 +10,10 @@
 //! The engines apply the framing and the connection rules of RFC 9112: Content-Length and the
 //! chunked coding, informational responses, persistence and reuse, pipelined requests, the drain
 //! of an unread body, cancellation, and the change to another protocol after an upgrade or a
-//! CONNECT request. The caller gives the region of each head that the engine writes, and the size
-//! line of each chunk comes from a small pool of the engine. Thus an engine allocates only for a
-//! received head or trailer section that continues in the next region, and the client also for a
-//! response head with obsolete line folding. It joins their bytes into one region that the caller's
-//! budget pays for.
+//! CONNECT request. The caller gives the region of each head that the engine writes. After its
+//! construction, an engine allocates only for the size lines of chunks, and for a received head or
+//! trailer section that continues in the next region. The client also allocates for a response head
+//! with obsolete line folding. The budget of the caller pays for each allocation.
 //!
 //! The parsers and writers that the engines use are public too: [`RequestParser`],
 //! [`ResponseParser`], [`ChunkDecoder`], [`write_head`], [`write_request`], and the chunk

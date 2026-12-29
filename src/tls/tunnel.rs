@@ -1,7 +1,6 @@
 //! HTTP CONNECT or SOCKS5 on the path to an origin TLS connection.
 
 use core::net::IpAddr;
-use core::num::NonZeroU32;
 
 use rstypes::buffer::Pool;
 use rstypes::capacity::{Budget, Permit};
@@ -84,9 +83,7 @@ impl<E: Engine> Connection<Tls<E>> {
         };
         let outbound = outer.as_mut().map_or(wire, |tls| &mut tls.outbound);
         let mut connect = h1::Client::new(limits.head, limits.body, limits.turn, outbound, budget)?;
-        let head = heads(limits.head.head_bytes, budget, NonZeroU32::MIN)?
-            .acquire()
-            .map_err(|_| ROOM)?;
+        let head = heads(limits.head.head_bytes, budget)?.acquire().map_err(|_| ROOM)?;
         let authority = destination.authority();
         let request = Request {
             method: Method::CONNECT,

@@ -2,7 +2,7 @@
 //! of `stream` acts.
 
 use core::fmt;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::VecDeque;
 
@@ -803,7 +803,7 @@ impl Connection {
         let heads_len = needed.div_ceil(max).max(1).saturating_mul(HEAD);
         let room = needed.saturating_add(heads_len);
         // A section that can be longer than a slot gets a slot of its own.
-        let long = (room > SLOT).then(|| heads(room, &self.budget, NonZeroU32::MIN));
+        let long = (room > SLOT).then(|| heads(room, &self.budget));
         let fits = match long.transpose().map_err(|_| LONG)? {
             Some(mut long) => outbound.fits(&mut long, room),
             None => self.fits(outbound, room),

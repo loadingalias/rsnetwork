@@ -66,7 +66,7 @@ use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
-use std::collections::{TryReserveError, VecDeque};
+use std::collections::VecDeque;
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, Pool, PoolError, WriteLoan};
 use rstypes::capacity::{Acquirer, Budget, Permit};
@@ -708,45 +708,45 @@ pub(crate) fn places<T>(n: usize, budget: &Budget) -> Option<Permit> {
     budget.reserve(Layout::array::<T>(n).ok()?.size() as u64).ok()
 }
 
-/// A list whose space [`grow`] takes.
-pub(crate) trait List: Default {
+/// A list of `T` whose space [`grow`] takes.
+pub(crate) trait List<T>: Default {
     /// The count of its items, and of the items that it has space for.
     fn size(&self) -> (usize, usize);
-    /// Takes the space for `more` items after its items.
-    fn take(&mut self, more: usize) -> Result<(), TryReserveError>;
+    /// Takes the space for `more` items after its items. Gives `false` when the allocator refuses.
+    fn take(&mut self, more: usize) -> bool;
 }
 
-impl<T> List for Vec<T> {
+impl<T> List<T> for Vec<T> {
     fn size(&self) -> (usize, usize) {
         (self.len(), self.capacity())
     }
 
     #[cold]
-    fn take(&mut self, more: usize) -> Result<(), TryReserveError> {
-        self.try_reserve_exact(more)
+    fn take(&mut self, more: usize) -> bool {
+        self.try_reserve_exact(more).is_ok()
     }
 }
 
-impl<T> List for VecDeque<T> {
+impl<T> List<T> for VecDeque<T> {
     fn size(&self) -> (usize, usize) {
         (self.len(), self.capacity())
     }
 
     #[cold]
-    fn take(&mut self, more: usize) -> Result<(), TryReserveError> {
-        self.try_reserve_exact(more)
+    fn take(&mut self, more: usize) -> bool {
+        self.try_reserve_exact(more).is_ok()
     }
 }
 
 /// Whether `list` has the space for `count` items. When it has less, it takes two times the space, at
 /// least for 2 items and at most for the `limit` items that its [`places`] paid for. Gives `false`,
 /// and changes nothing, when `count` passes `limit` or the allocator refuses.
-pub(crate) fn grow(list: &mut impl List, count: usize, limit: usize) -> bool {
+pub(crate) fn grow<T>(list: &mut impl List<T>, count: usize, limit: usize) -> bool {
     let (len, space) = list.size();
     count <= space
         || count <= limit && {
             let space = space.saturating_mul(2).max(count).max(2).min(limit);
-            list.take(space - len).is_ok()
+            list.take(space - len)
         }
 }
 
@@ -767,7 +767,7 @@ pub(crate) fn place<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) 
 }
 
 /// Gives the space of `list` back when it is empty: the next [`grow`] takes it again.
-pub(crate) fn rest<L: List>(list: &mut L) {
+pub(crate) fn rest<T, L: List<T>>(list: &mut L) {
     if list.size().0 == 0 {
         *list = L::default();
     }

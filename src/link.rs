@@ -208,11 +208,11 @@ impl<E: Engine> Link<E> {
 /// Two slots, for a pool of heads.
 pub(crate) const TWO: NonZeroU32 = NonZeroU32::new(2).expect("two is not zero");
 
-/// The pool of the regions of heads: `slots` slots of `head_bytes`, charged to `budget`.
-pub(crate) fn heads(head_bytes: usize, budget: &Budget, slots: NonZeroU32) -> Result<Pool, Error> {
+/// A pool of one region of `head_bytes` for the heads of a connection, charged to `budget`.
+pub(crate) fn heads(head_bytes: usize, budget: &Budget) -> Result<Pool, Error> {
     let too_large = || misuse("the head region is too large");
     let slot = Layout::array::<u8>(head_bytes).map_err(|_| too_large())?;
-    Pool::new(budget, slots, slot).map_err(|refused| match refused {
+    Pool::new(budget, NonZeroU32::MIN, slot).map_err(|refused| match refused {
         PoolError::Budget(_) => Error::new(Kind::Overload, "the budget refused the regions of the heads"),
         PoolError::Layout => too_large(),
         _ => Error::new(
@@ -222,9 +222,9 @@ pub(crate) fn heads(head_bytes: usize, budget: &Budget, slots: NonZeroU32) -> Re
     })
 }
 
-/// The regions that a connection writes its heads, chunk-size lines, and frames into. The budget pays for all of them
-/// until the drop. The first use takes their memory, and [`rest`](Self::rest) gives it back, so a
-/// connection with no work holds none.
+/// The regions that a connection writes its heads, chunk-size lines, and frames into. The budget
+/// pays for all of them until the drop. The first use takes their memory, and [`rest`](Self::rest)
+/// gives it back, so a connection with no work holds none.
 #[derive(Debug)]
 pub(crate) struct Slots {
     pool: Option<Pool>,

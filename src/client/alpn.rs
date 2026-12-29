@@ -1,7 +1,6 @@
 //! One client connection over TLS whose version the server selects with ALPN.
 
 use core::net::IpAddr;
-use core::num::NonZeroU32;
 use core::task::{Context, Poll};
 
 use rstypes::buffer::{Backing, Pool};
@@ -353,7 +352,7 @@ fn client(slot: &mut Option<Handshake>, h2: bool) -> Result<State, Error> {
         }
         Ok(State::Http2(client))
     } else {
-        let heads = heads(limits.head.head_bytes, &budget, NonZeroU32::MIN)?;
+        let heads = heads(limits.head.head_bytes, &budget)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, plaintext, &budget)?;
         let Handshake { connection, route, .. } = slot.take().expect(HELD);
         let link = Link::Tls(connection.map(|tls| tls.with_engine(engine)));

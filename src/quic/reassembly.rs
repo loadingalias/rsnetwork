@@ -20,6 +20,8 @@ use std::collections::VecDeque;
 use rstypes::buffer::{Backing, Lease, Pool};
 use rstypes::capacity::{Budget, Credit};
 
+use crate::drive::List;
+
 /// The bytes of one page. A page holds the data of about three full packets, so a stream with one
 /// small piece out of order keeps little memory, and a filled page goes up in one event.
 const PAGE: usize = 4096;
@@ -45,54 +47,18 @@ pub(super) enum Refused {
     Budget,
 }
 
-/// A vector or a queue of the engine, which [`grow`] makes larger.
-pub(super) trait Table {
-    /// The bytes of one entry.
-    const ENTRY_BYTES: usize;
-
-    /// The entries of the table, and the entries that its memory holds.
-    fn places(&self) -> (usize, usize);
-
-    /// Takes memory for exactly `more` entries after the last one. Gives `false` on a refusal.
-    fn reserve(&mut self, more: usize) -> bool;
-}
-
-impl<T> Table for Vec<T> {
-    const ENTRY_BYTES: usize = size_of::<T>();
-
-    fn places(&self) -> (usize, usize) {
-        (self.len(), self.capacity())
-    }
-
-    fn reserve(&mut self, more: usize) -> bool {
-        self.try_reserve_exact(more).is_ok()
-    }
-}
-
-impl<T> Table for VecDeque<T> {
-    const ENTRY_BYTES: usize = size_of::<T>();
-
-    fn places(&self) -> (usize, usize) {
-        (self.len(), self.capacity())
-    }
-
-    fn reserve(&mut self, more: usize) -> bool {
-        self.try_reserve_exact(more).is_ok()
-    }
-}
-
 /// Makes room in `table` for `count` more entries. A table with too little memory gets at least as
 /// much again, and `credit` pays for it first. Gives the bytes that it charged.
-pub(super) fn grow<T: Table>(table: &mut T, count: usize, credit: &mut Credit) -> Result<u64, Refused> {
-    let (len, capacity) = table.places();
+pub(super) fn grow<T>(table: &mut impl List<T>, count: usize, credit: &mut Credit) -> Result<u64, Refused> {
+    let (len, capacity) = table.size();
     let free = capacity - len;
     if count <= free {
         return Ok(0);
     }
     let more = capacity.max(4).max(count - free);
-    let bytes = (more * T::ENTRY_BYTES) as u64;
+    let bytes = (more * size_of::<T>()) as u64;
     credit.charge(bytes).map_err(|_| Refused::Budget)?;
-    if !table.reserve(free + more) {
+    if !table.take(free + more) {
         let refunded = credit.refund(bytes);
         assert!(refunded.is_ok(), "a credit refunds what it charged");
         return Err(Refused::Budget);

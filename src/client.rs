@@ -47,7 +47,7 @@ pub mod select;
 pub use establish::{Operation, ResponseDeadline};
 
 use core::mem;
-use core::num::{NonZeroU32, NonZeroUsize};
+use core::num::NonZeroUsize;
 
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
@@ -255,7 +255,7 @@ impl Http1 {
     /// connection is charged to `budget`. Refuses with [`Kind::Overload`], and allocates nothing,
     /// when the budget cannot pay.
     pub fn plain(limits: Limits, clock: ClockDomain, budget: &Budget) -> Result<Self, Error> {
-        let heads = heads(limits.head.head_bytes, budget, NonZeroU32::MIN)?;
+        let heads = heads(limits.head.head_bytes, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, &outbound, budget)?;
         let connection = Connection::new(engine, inbound, outbound, Some(clock))?;
@@ -275,7 +275,7 @@ impl Http1 {
         clock: ClockDomain,
         budget: &Budget,
     ) -> Result<Self, Error> {
-        let heads = heads(limits.head.head_bytes, budget, NonZeroU32::MIN)?;
+        let heads = heads(limits.head.head_bytes, budget)?;
         let (inbound, outbound) = queues(limits.queue, budget)?;
         let engine = h1::Client::new(limits.head, limits.body, limits.turn, &outbound, budget)?;
         let tls = Tls::client(config, name, engine, (inbound, outbound), tls, budget)?;
