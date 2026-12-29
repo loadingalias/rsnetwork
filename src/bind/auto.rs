@@ -1416,7 +1416,7 @@ impl<D: Dialer> Sent<'_, D> {
         Ok(())
     }
 
-    /// Gives the next part of the response body, with no copy, or its end.
+    /// Gives the next part of the response body as a view of its received region, or its end.
     pub async fn next(&mut self) -> Result<Part, Error> {
         each!(&mut self.leased.leg, client => client.next().await)
     }

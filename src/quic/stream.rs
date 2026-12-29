@@ -122,9 +122,10 @@ pub enum Event {
     /// This side flow needs fresh acknowledgement state. The next parent packet probes the path.
     /// Only authenticated side feedback acknowledges its data.
     SideProbe(super::SideFlow),
-    /// The next bytes of a stream, in order: a view of the region that they arrived in, with no
-    /// copy, or of a page of the engine for bytes that arrived out of order. The view keeps its
-    /// whole region, so copy the bytes out, or hold the view only as long as the region can stay.
+    /// The next bytes of a stream, in order: a view of the region that they arrived in, or of a page
+    /// of the engine for bytes that arrived out of order. The bytes of packets in a row in one
+    /// region are one view: the engine moves them together in their region. The view keeps its whole
+    /// region, so copy the bytes out, or hold the view only as long as the region can stay.
     /// Give the bytes back to flow control with
     /// [`Connection::release`](super::Connection::release).
     Stream {
@@ -261,6 +262,28 @@ pub(super) struct Segment {
     pub(super) fin: bool,
     /// The packet was a 0-RTT packet.
     pub(super) early: bool,
+}
+
+/// The data of a STREAM frame that goes up now: the next bytes of `stream`, after the first `old`
+/// bytes of the frame, which went up before.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Fresh {
+    pub(super) stream: StreamId,
+    pub(super) old: usize,
+    pub(super) end: bool,
+    pub(super) early: bool,
+}
+
+impl Fresh {
+    /// The event of the data, whose bytes are `data`.
+    pub(super) const fn event(self, data: Lease) -> Event {
+        Event::Stream {
+            stream: self.stream,
+            data,
+            end: self.end,
+            early: self.early,
+        }
+    }
 }
 
 /// The limits of the caller that the layer keeps.
@@ -1108,21 +1131,20 @@ impl Streams {
         Ok(grown)
     }
 
-    /// A STREAM frame: the bytes at `range` of `payload` are the data of stream `id` at the
-    /// offset of its segment.
+    /// A STREAM frame: `data` is the data of stream `id` at the offset of its segment. Gives what
+    /// goes up now, in the order of the stream.
     pub(super) fn stream_in(
         &mut self,
         id: u64,
         Segment { offset, fin, early }: Segment,
-        range: Range<usize>,
-        payload: &Lease,
-    ) -> Result<Option<Event>, Stop> {
+        data: &[u8],
+    ) -> Result<Option<Fresh>, Stop> {
         const FRAME: u64 = 0x08;
         let id = StreamId(id);
         let Some(slot) = self.named(id, FRAME, Part::Receive)? else {
             return Ok(None);
         };
-        let end = offset + range.len() as u64;
+        let end = offset + data.len() as u64;
         let grown = self.admit(slot, end, fin, FRAME)?;
         let Some(recv) = &mut self.slots[slot].recv else {
             return Ok(None);
@@ -1138,8 +1160,7 @@ impl Streams {
             recv.early_end = recv.early_end.max(end + u64::from(fin));
         }
         let open = recv.state == Receiving::Open;
-        if open && offset > recv.next && !range.is_empty() {
-            let data = payload.bytes().get(range.clone()).unwrap_or_default();
+        if open && offset > recv.next && !data.is_empty() {
             self.reassembly.insert(&mut recv.reorder, offset, data)?;
         }
         if !open {
@@ -1156,11 +1177,7 @@ impl Streams {
         if offset > recv.next || (fresh == 0 && !ends) {
             return Ok(None);
         }
-        // The bytes are in order: the ones that did not go up before go up as a view.
-        let start = range.end - usize::try_from(fresh).unwrap_or(usize::MAX).min(range.len());
-        let Some(data) = payload.view(start..range.end) else {
-            return Ok(None);
-        };
+        let old = data.len().saturating_sub(usize::try_from(fresh).unwrap_or(usize::MAX));
         let early = recv.next < recv.early_end;
         recv.next += fresh;
         recv.up += fresh;
@@ -1171,9 +1188,9 @@ impl Streams {
         if waits {
             self.tell(slot, notify::READABLE);
         }
-        Ok(Some(Event::Stream {
+        Ok(Some(Fresh {
             stream: id,
-            data,
+            old,
             end: ends,
             early,
         }))
@@ -1313,18 +1330,18 @@ impl Streams {
         self.named(id, FRAME, Part::Receive).map(drop)
     }
 
-    /// A DATAGRAM frame of `frame_bytes` bytes, whose data is at `range` of `payload`.
-    pub(super) fn unreliable_in(
-        &self,
-        frame_bytes: usize,
-        range: Range<usize>,
-        payload: &Lease,
-    ) -> Result<Option<Event>, Stop> {
+    /// A DATAGRAM frame of `frame_bytes` bytes.
+    pub(super) fn unreliable_in(&self, frame_bytes: usize) -> Result<(), Stop> {
         // RFC 9221, section 3: a frame that this end did not offer to take, or a larger one.
         if self.config.unreliable_bytes.is_none() || frame_bytes as u64 > UNRELIABLE_FRAME_BYTES_MAX {
             return Err(Stop::Violation(ErrorCode::PROTOCOL_VIOLATION, 0x30));
         }
-        Ok(payload.view(range).map(Event::Unreliable))
+        Ok(())
+    }
+
+    /// Whether a stream has an event that waits.
+    pub(super) fn tells(&self) -> bool {
+        self.slots.get(self.fifo[list::NOTIFY][0] as usize).is_some()
     }
 
     /// The next event that waits. Each stream that the scan visits counts in `work`: at a limit of

@@ -177,6 +177,23 @@ fn data_out_of_order_past_its_bound_is_refused_and_counted_and_the_stream_comple
 }
 
 #[test]
+fn the_data_after_a_gap_that_fills_inside_one_receive_needs_no_page() {
+    const LEN: usize = 30 * 1024;
+    let server = Limits {
+        reassembly_bytes_max: PAGE,
+        ..Limits::DEFAULT
+    };
+    let mut pair = Pair::new(Limits::DEFAULT, server);
+    let (stream, mut datagrams) = flight(&mut pair, LEN);
+    // The second datagram takes the only page. The others arrive in one receive after it.
+    deliver(&mut pair, [&datagrams.remove(1)]);
+    let events = give_segments(&mut pair.server, &datagrams.concat(), datagrams[0].len(), now());
+    pair.at_server.take(&mut pair.server, events, |_| true);
+    assert!(pair.at_server.complete(stream, LEN));
+    assert_eq!(pair.server.reassembly_refused(), 0);
+}
+
+#[test]
 fn a_transfer_with_many_gaps_completes_and_pieces_with_no_neighbor_reach_the_bound_first() {
     const LEN: usize = 200 * 1024;
     // Each second datagram arrives late. A second flight arrives in reverse order.
@@ -1062,7 +1079,7 @@ fn each_datagram_of_a_batch_opens_alone_and_the_unsent_rest_arrives_in_its_segme
     // Later the host sends the rest from the third datagram, with the same segment size.
     let rest = &out[2 * batch.segment_bytes..batch.len];
     let events = give_segments(&mut pair.client, rest, batch.segment_bytes, ms(1));
-    assert_eq!(data_events(&events), datagrams.len() - 2);
+    assert_eq!(data_events(&events), 1, "the data of one receive joins");
     pair.at_client.take(&mut pair.client, events, |_| true);
     pair.run_at(ms(1), |_| true);
     assert!(pair.at_client.complete(stream, 30_000));

@@ -25,11 +25,11 @@
 //!   or draining period of three probe timeouts.
 //! - **Streams.** After the handshake, each end opens streams, gives them regions to send, and
 //!   takes an [`Event`] for each call of [`Connection::receive`] and [`Connection::drive`]. Stream
-//!   data in order goes up as views of the received regions, with no copy. The flow control of
-//!   QUIC is the only credit layer: the peer gets more credit only for the bytes that the consumer
-//!   releases. Data out of order waits in pages under [`Limits::reassembly_bytes_max`]. The send
-//!   scheduler orders the streams by their [`Priority`]. Unreliable datagrams (RFC 9221) go when
-//!   both ends take them.
+//!   data in order goes up as views of the received regions, one view for the packets of a stream in
+//!   a row. The flow control of QUIC is the only credit layer: the peer gets more credit only for
+//!   the bytes that the consumer releases. Data out of order waits in pages under
+//!   [`Limits::reassembly_bytes_max`]. The send scheduler orders the streams by their [`Priority`].
+//!   Unreliable datagrams (RFC 9221) go when both ends take them.
 //! - **Recovery.** Each packet number space acknowledges accepted packets and discards duplicates.
 //!   Lost stream and handshake bytes go into new packets. Each path uses paced CUBIC by default.
 //!   Select NewReno with [`Limits::congestion_control`]. Parent and side datagrams share the window and the pacer.

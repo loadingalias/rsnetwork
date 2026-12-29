@@ -1284,7 +1284,8 @@ impl<S: Socket> State<S> {
             let Some(key) = key else {
                 continue;
             };
-            for _ in 0..EVENTS_PER_STEP {
+            // Each call takes an event that waits, or bytes of the region.
+            for _ in 0..EVENTS_PER_STEP + received.len {
                 let step = self.step(key, |connection| connection.receive(&mut walk, path, now), now, wakes);
                 if step.is_none_or(|(evented, turn)| !evented && turn.progress != Progress::Pending) {
                     break;
@@ -2794,10 +2795,9 @@ impl<S: Socket> RecvStream<S> {
         self.id
     }
 
-    /// Gives the next bytes of the stream as a view of their received region, with no copy, or
-    /// its end with its outcome: [`Outcome::Complete`] after the end of the peer,
-    /// [`Outcome::Reset`] with the code of a reset of the peer, or of the end of the connection
-    /// with no code.
+    /// Gives the next bytes of the stream as a view of their received region, or its end with its
+    /// outcome: [`Outcome::Complete`] after the end of the peer, [`Outcome::Reset`] with the code
+    /// of a reset of the peer, or of the end of the connection with no code.
     pub async fn next(&mut self) -> Result<Part, Error> {
         poll_fn(|cx| poll_read::<S, _>(&self.shared, self.key, self.id, cx, |inflow| inflow.consumer().next())).await
     }

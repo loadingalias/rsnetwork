@@ -20,7 +20,7 @@
 //! The traits lend the bytes only for the call, so each write copies its bytes one time into a
 //! region charged to the budget of the connection, and each read copies the received bytes one
 //! time into the buffer of the caller. [`bind::SendStream::write`] sends a region with no copy, and
-//! [`bind::RecvStream::next`] gives a view of the received region with no copy.
+//! [`bind::RecvStream::next`] gives a view of the received region.
 
 use core::net::SocketAddr;
 use core::ops::{Deref, DerefMut};

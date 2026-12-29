@@ -63,7 +63,7 @@ macro_rules! each_end {
         }
 
         /// Gives the next part of the received body of `stream` as a view of its received region,
-        /// with no copy, or its end with its outcome, or `None` when no byte arrived. Refuses as
+        /// or its end with its outcome, or `None` when no byte arrived. Refuses as
         /// [`read_into`](Self::read_into) does.
         pub fn next(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
             let index = self.fill(q, stream, now)?;

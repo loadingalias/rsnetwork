@@ -21,8 +21,14 @@ impl Connection {
         {
             self.outcome = Some(Err(error));
         }
+        let mut joined = None;
         loop {
-            if let Some(event) = self.next_event(&mut work, now) {
+            // An event that waits goes up after the data that joined, which came before it.
+            if joined.is_some() {
+                if self.ending.is_some() || self.streams.tells() {
+                    break;
+                }
+            } else if let Some(event) = self.next_event(&mut work, now) {
                 return (Some(event), self.turn());
             }
             if self.outcome.is_some() {
@@ -53,28 +59,42 @@ impl Connection {
             }
             let suffix = datagram.and_then(endpoint::reset_suffix).copied();
             let Some(next) = datagrams.next_packet(V1) else {
-                if self.reopen(&mut work, now) {
+                if joined.is_none() && self.reopen(&mut work, now) {
                     continue;
                 }
                 break;
             };
-            match next {
-                Ok(packet) if self.ending.is_some() => self.heard(&packet, path, &mut work),
-                Ok(packet) => {
-                    if let Err(failure) = self.packet(packet, path, &mut work, now, ecn) {
-                        self.fail(failure, now);
-                    }
+            let opened = match next {
+                Ok(packet) if self.ending.is_some() => {
+                    self.heard(&packet, path, &mut work);
+                    None
                 }
-                Err(_) => work.add(1, 1),
-            }
-            if self.reading.is_none()
-                && suffix.is_some_and(|tail| self.matches_reset(&tail, path.peer))
+                Ok(packet) => self
+                    .packet(packet, path, &mut work, now, ecn)
+                    .unwrap_or_else(|failure| {
+                        self.fail(failure, now);
+                        None
+                    }),
+                Err(_) => {
+                    work.add(1, 1);
+                    None
+                }
+            };
+            if let Some((reading, packet)) = opened {
+                match self.frames(&mut work, reading, Payload::Region(packet, &mut joined)) {
+                    Ok(Some(event)) => return (Some(event), self.turn()),
+                    Ok(None) => {}
+                    Err(failure) => self.fail(failure, now),
+                }
+            } else if suffix.is_some_and(|tail| self.matches_reset(&tail, path.peer))
                 && let Err(error) = self.stateless_reset(now)
             {
                 self.outcome = Some(Err(error));
             }
         }
-        (None, self.turn())
+        let event = joined.map(|fresh| fresh.event(datagrams.joined()));
+        self.more |= event.is_some();
+        (event, self.turn())
     }
 
     /// Counts a datagram of the peer for a closing end, which reads no packet. A copy of the
@@ -171,10 +191,12 @@ impl Connection {
                 self.more = true;
                 return Some(Event::SideProbe(flow));
             }
-            let event = self
-                .streams
-                .event(work, &self.limits.turn)
-                .map_or_else(|| self.frames(work), |event| Ok(Some(event)));
+            let event = match self.streams.event(work, &self.limits.turn) {
+                None if let Some((reading, view)) = self.reading.take() => {
+                    self.frames(work, reading, Payload::View(view))
+                }
+                event => Ok(event),
+            };
             match event {
                 Ok(Some(event)) => {
                     self.more = true;
@@ -531,14 +553,17 @@ impl Connection {
             self.ahead = Vec::new();
         }
         let mut region = Datagrams::new(Backing::from(ahead.bytes), None, self.local_cid.as_bytes().len());
-        if let Some(Ok(packet)) = region.next_packet(V1)
-            && let Err(failure) = self.packet(packet, ahead.path, work, now, ahead.ecn)
-        {
-            self.fail(failure, now);
-        }
-        // So the delay of its acknowledgement has the wait for the keys (RFC 9000, section 13.2.5).
-        if let Some(reading) = &mut self.reading {
-            reading.received_at = ahead.received_at;
+        if let Some(Ok(packet)) = region.next_packet(V1) {
+            match self.packet(packet, ahead.path, work, now, ahead.ecn) {
+                Ok(Some((mut reading, packet))) => {
+                    // So the delay of its acknowledgement has the wait for the keys (RFC 9000,
+                    // section 13.2.5).
+                    reading.received_at = ahead.received_at;
+                    self.reading = Some((reading, packet.payload()));
+                }
+                Ok(None) => {}
+                Err(failure) => self.fail(failure, now),
+            }
         }
         true
     }
@@ -633,20 +658,21 @@ impl Connection {
         history.detect(paths, now, (work, &turn), gone, again)
     }
 
-    /// Opens one packet, which arrived on `path`, and reads its frames.
-    fn packet(
+    /// Opens one packet, which arrived on `path`. Gives it with the place of its first frame, and
+    /// `None` for a packet that this end discards or holds.
+    fn packet<'a>(
         &mut self,
-        packet: packet::Protected<'_>,
+        packet: packet::Protected<'a>,
         path: Path,
         work: &mut Work,
         now: Instant,
         ecn: Ecn,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<(Reading, packet::Packet<'a>)>, Failure> {
         work.add(packet.header().end(), 0);
         let active = path == self.paths.active.addresses;
         let Header::Protected { kind, dcid, scid, .. } = *packet.header() else {
             if !active {
-                return Ok(());
+                return Ok(None);
             }
             if matches!(self.end, End::Client { .. })
                 && matches!(packet.header(), Header::Negotiation { .. })
@@ -660,7 +686,7 @@ impl Connection {
                     Kind::Unsupported,
                     "the peer offered no supported QUIC version",
                 )));
-                return Ok(());
+                return Ok(None);
             }
             if let Header::Retry { dcid, scid, token, .. } = packet.header()
                 && matches!(self.end, End::Client { .. })
@@ -694,7 +720,7 @@ impl Connection {
                 self.retry_cid = Some(*scid);
                 self.validation_at = now;
             }
-            return Ok(());
+            return Ok(None);
         };
         let server = matches!(self.end, End::Server { .. });
         let ours = self.ours(kind, dcid);
@@ -706,10 +732,10 @@ impl Connection {
             self.paths.received(path, bytes as u64);
         }
         if server && kind == PacketKind::Initial && bytes < DATAGRAM_MIN {
-            return Ok(());
+            return Ok(None);
         }
         if !ours {
-            return Ok(());
+            return Ok(None);
         }
         let level = Level::of(kind);
         let one_rtt = kind == PacketKind::OneRtt;
@@ -726,26 +752,26 @@ impl Connection {
             || self.paths.probe.as_ref().is_some_and(|probe| probe.path == path)
             || matches!(self.end, End::Client { left: Some(left), .. } if left == path);
         if !active && !(one_rtt && self.confirmed && (server || known)) {
-            return Ok(());
+            return Ok(None);
         }
         // A client takes the connection ID of the server from its first Initial packet, and drops
         // each later packet with another one (RFC 9000, section 7.2).
         if !one_rtt && self.initial_peer.is_some_and(|first| first != scid) {
-            return Ok(());
+            return Ok(None);
         }
         let space = &self.spaces[level as usize];
         let expected = space.ranges.largest().map_or(0, |largest| largest + 1);
         let opened = match kind {
             PacketKind::ZeroRtt => {
                 let End::Server { early: Some(early), .. } = &self.end else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let Some(keys) = &early.keys else {
-                    return self.hold(packet, kind, path, (ecn, now), work);
+                    return self.hold(packet, kind, path, (ecn, now), work).map(|()| None);
                 };
                 // The client sends the frames of a packet past the limit again after the handshake.
                 if packet.bytes().len() as u64 > early.left {
-                    return Ok(());
+                    return Ok(None);
                 }
                 packet
                     .unmask(&*keys.header, expected)
@@ -756,11 +782,11 @@ impl Connection {
                 // No 1-RTT packet is read before the handshake completes (RFC 9001, section
                 // 5.7).
                 let Some(keys) = self.one_rtt.as_mut().filter(|_| self.facts.is_some()) else {
-                    return self.hold(packet, kind, path, (ecn, now), work);
+                    return self.hold(packet, kind, path, (ecn, now), work).map(|()| None);
                 };
                 let unmasked = match packet.unmask(&*keys.remote.header, expected) {
                     Ok(unmasked) => unmasked,
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(None),
                 };
                 // A packet of the other phase is of the previous phase while the old key stays and
                 // its number is below each packet of this phase, and else of the next phase (RFC
@@ -779,7 +805,7 @@ impl Connection {
             }
             PacketKind::Initial | PacketKind::Handshake => {
                 let Some(keys) = &space.keys else {
-                    return self.hold(packet, kind, path, (ecn, now), work);
+                    return self.hold(packet, kind, path, (ecn, now), work).map(|()| None);
                 };
                 packet
                     .unmask(&*keys.remote.header, expected)
@@ -789,8 +815,8 @@ impl Connection {
         };
         let (packet, updated, forward) = match opened {
             Ok(opened) => opened,
-            Err(OpenError::Authentication) => return self.authentication_failed(level),
-            Err(OpenError::Short) => return Ok(()),
+            Err(OpenError::Authentication) => return self.authentication_failed(level).map(|()| None),
+            Err(OpenError::Short) => return Ok(None),
             Err(OpenError::Violation) => return Err(Failure::transport(ErrorCode::PROTOCOL_VIOLATION, 0, VIOLATION)),
         };
         // The newer keys protect a packet below one of the older keys (RFC 9001, section 6.4).
@@ -806,7 +832,7 @@ impl Connection {
         }
         let number = packet.number();
         if self.spaces[level as usize].ranges.seen(number) {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(trace) = &self.qlog {
             let scid = (!one_rtt).then_some(scid);
@@ -840,7 +866,7 @@ impl Connection {
             && path.local == local
             && number > largest
         {
-            return Ok(());
+            return Ok(None);
         }
         // Another address counts only a datagram whose first packet opens, so no forged datagram
         // changes its credit.
@@ -888,12 +914,11 @@ impl Connection {
         }
         self.received = true;
         self.last_activity = now;
-        self.reading = Some(Reading {
+        let reading = Reading {
             destination: dcid,
             path,
             probing: true,
             kind,
-            payload: packet.payload(),
             at: 0,
             number,
             received_at: now,
@@ -902,8 +927,8 @@ impl Connection {
             first_datagram: None,
             accepted: false,
             refused: false,
-        });
-        Ok(())
+        };
+        Ok(Some((reading, packet)))
     }
 
     /// Counts a packet of `level` that failed authentication. The packets of each level that
@@ -927,19 +952,36 @@ impl Connection {
         Ok(())
     }
 
-    /// Reads the frames of the opened packet, up to a frame that gives an event: the rest waits
-    /// for the next call. A packet with a frame whose data or state finds no room is not received,
-    /// but the engine takes its other frames. The data in order among them can be all that the peer
-    /// needs to go on.
-    fn frames(&mut self, work: &mut Work) -> Result<Option<Event>, Failure> {
-        let Some(mut reading) = self.reading.take() else {
-            return Ok(None);
+    /// Keeps the rest of an opened packet for the next call, and gives the event of the data that
+    /// joined.
+    fn keep(&mut self, reading: Reading, payload: Payload<'_>) -> Option<Event> {
+        let (event, frames) = match payload {
+            Payload::Region(packet, joined) => {
+                let (data, frames) = packet.freeze();
+                (joined.take().map(|fresh| fresh.event(data)), frames)
+            }
+            Payload::View(view) => (None, view),
         };
+        self.reading = Some((reading, frames));
+        self.more |= event.is_some();
+        event
+    }
+
+    /// Reads the frames of an opened packet. The data of one stream joins in the region. A frame
+    /// that gives another event waits for the next call, with the rest of the packet, in a view. A
+    /// packet with a frame whose data or state finds no room is not received, but the engine takes
+    /// its other frames. The data in order among them can be all that the peer needs to go on.
+    fn frames(
+        &mut self,
+        work: &mut Work,
+        mut reading: Reading,
+        mut payload: Payload<'_>,
+    ) -> Result<Option<Event>, Failure> {
         let server = matches!(self.end, End::Server { .. });
         let level = Level::of(reading.kind);
         let (early, handshake_level) = (reading.kind == PacketKind::ZeroRtt, level != Level::Data);
         loop {
-            let bytes = reading.payload.bytes().get(reading.at..).unwrap_or_default();
+            let bytes = payload.bytes().get(reading.at..).unwrap_or_default();
             if bytes.is_empty() {
                 if reading.refused {
                     self.refused = self.refused.saturating_add(1);
@@ -971,12 +1013,14 @@ impl Connection {
             }
             if work.reached(&self.limits.turn) {
                 self.more = true;
-                self.reading = Some(reading);
-                return Ok(None);
+                return Ok(self.keep(reading, payload));
             }
             let start = reading.at;
             let (frame, len) =
                 Frame::parse(bytes).map_err(|error| Failure::transport(error.code, error.frame_type, VIOLATION))?;
+            if !payload.takes(&frame) {
+                return Ok(self.keep(reading, payload));
+            }
             reading.at += len;
             work.add(0, 1);
             if early && !frame.permitted(reading.kind) {
@@ -1005,9 +1049,8 @@ impl Connection {
                         // A limit of the turn stopped the walk of the frame: the next turn reads
                         // the frame again, and the walk goes on.
                         reading.at = start;
-                        self.reading = Some(reading);
                         self.more = true;
-                        return Ok(None);
+                        return Ok(self.keep(reading, payload));
                     }
                     Ok(None)
                 }
@@ -1060,9 +1103,12 @@ impl Connection {
                     offset,
                     data: bytes,
                     fin,
-                } => self
-                    .streams
-                    .stream_in(stream, Segment { offset, fin, early }, data(bytes), &reading.payload),
+                } => {
+                    let data = data(bytes);
+                    self.streams
+                        .stream_in(stream, Segment { offset, fin, early }, bytes)
+                        .map(|fresh| payload.fresh(data, fresh?))
+                }
                 Frame::ResetStream {
                     stream,
                     code,
@@ -1079,21 +1125,19 @@ impl Connection {
                     Ok(None)
                 }
                 Frame::StreamDataBlocked { stream, .. } => self.streams.blocked_in(stream).map(|()| None),
-                Frame::Datagram { data: bytes } => {
-                    self.streams
-                        .unreliable_in(len, data(bytes), &reading.payload)
-                        .map(|event| {
-                            if reading.accepted {
-                                return event;
-                            }
-                            // The event of an unreliable datagram has no mark of early data, so an
-                            // early one drops.
-                            if !early {
-                                reading.first_datagram.get_or_insert(start);
-                            }
-                            None
-                        })
-                }
+                Frame::Datagram { data: bytes } => self.streams.unreliable_in(len).map(|()| {
+                    if let Payload::View(view) = &payload
+                        && reading.accepted
+                    {
+                        return view.view(data(bytes)).map(Event::Unreliable);
+                    }
+                    // The event of an unreliable datagram has no mark of early data, so an early
+                    // one drops.
+                    if !early {
+                        reading.first_datagram.get_or_insert(start);
+                    }
+                    None
+                }),
                 Frame::NewConnectionId {
                     sequence,
                     retire_prior_to,
@@ -1182,7 +1226,7 @@ impl Connection {
             match taken {
                 Ok(None) => {}
                 Ok(Some(event)) => {
-                    self.reading = Some(reading);
+                    self.keep(reading, payload);
                     return Ok(Some(event));
                 }
                 Err(Stop::Violation(code, frame_type)) => {

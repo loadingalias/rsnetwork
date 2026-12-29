@@ -259,7 +259,7 @@ early data. HTTP/3 has [its own calls](http3.md#send-a-request-as-early-data).
 | `SendStream::reset(code)` | Ends the stream early with a code of your protocol |
 | `SendStream::set_priority` | Gives the stream its send priority (RFC 9218 urgency and incremental) |
 | `SendStream::stopped` | The code of a STOP_SENDING of the peer, or `None` |
-| `RecvStream::next` | Gives the next bytes as a view of their received region, with no copy, or the end |
+| `RecvStream::next` | Gives the next bytes as a view of their received region, or the end. The bytes of packets in a row in one receive are one view |
 | `RecvStream::read_into`, `collect` | Copy the bytes into your region, as the [body calls](body.md) do |
 | `RecvStream::is_early` | Whether [early data](#send-early-data) can be in the bytes that arrived |
 | `RecvStream::stop(code)` | Ends the receive direction early, with a code of your protocol |
@@ -579,8 +579,9 @@ which receives and sends in its call, and a completion socket, whose kernel work
 later, keep one contract with no copy. Without a runtime, drive a `quic::Connection` from your own
 loop:
 see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
-of one coalesced receive to several connections splits the walk with `Datagrams::split`, and gives
-each datagram to its connection. `quic::Endpoint::route` gives `Route::Forward(worker)` for a
+of one coalesced receive to several connections splits the walk with `Datagrams::split`. The walk then
+stops before each datagram that can be of another connection: route that datagram, and give the
+walk to its connection. `quic::Endpoint::route` gives `Route::Forward(worker)` for a
 datagram of a connection of another worker of the same keys, and `worker_of(datagram)` tells it
 before the route, with no change of the listener: give that datagram to the listener of that
 worker.

@@ -1012,9 +1012,11 @@ fn a_split_walk_gives_each_datagram_of_one_region_to_the_connection_that_it_rout
     let a = handshake(&mut endpoint, &mut first, address(4301)).handle;
     let mut second = client(&config);
     let b = handshake(&mut endpoint, &mut second, address(4301)).handle;
-    first.ping();
-    second.ping();
-    let mut datagrams = [Pair::send(&mut first, at(0)), Pair::send(&mut second, at(0))].map(|mut sent| sent.remove(0));
+    let ping = |connection: &mut Connection| {
+        connection.ping();
+        Pair::send(connection, at(0)).remove(0)
+    };
+    let mut datagrams = [ping(&mut first), ping(&mut first), ping(&mut second)];
     // Each datagram of a coalesced region has the size of the first, but for the last.
     datagrams.sort_by_key(|datagram| core::cmp::Reverse(datagram.len()));
     let segment = NonZeroUsize::new(datagrams[0].len());
@@ -1023,7 +1025,9 @@ fn a_split_walk_gives_each_datagram_of_one_region_to_the_connection_that_it_rout
     let before = [received(&mut endpoint, a), received(&mut endpoint, b)];
     let mut walk = Datagrams::new(Backing::from(datagrams.concat()), segment, 17).split();
     let mut reply = [0; 1200];
+    let mut routes = 0;
     while let Some(bytes) = walk.datagram() {
+        routes += 1;
         let Route::Existing(h) = endpoint.route(address(4301), bytes, &mut reply, at(0)).unwrap() else {
             panic!("each datagram routes to its connection");
         };
@@ -1039,5 +1043,6 @@ fn a_split_walk_gives_each_datagram_of_one_region_to_the_connection_that_it_rout
             .unwrap();
     }
     let after = [received(&mut endpoint, a), received(&mut endpoint, b)];
-    assert_eq!(after, [before[0] + 1, before[1] + 1]);
+    assert_eq!(after, [before[0] + 2, before[1] + 1]);
+    assert_eq!(routes, 2, "the datagrams of one connection in a row take one route");
 }

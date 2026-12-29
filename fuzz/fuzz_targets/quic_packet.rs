@@ -63,8 +63,7 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
                 frames(payload.bytes());
             }
         } else {
-            let taken = protected.take();
-            assert!(!taken.bytes().is_empty(), "a packet has no byte");
+            assert!(!protected.bytes().is_empty(), "a packet has no byte");
         }
     }
 

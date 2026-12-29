@@ -343,39 +343,27 @@ fn coalesced_packets_and_segmented_datagrams_open_in_place_one_after_another() {
         packet::initial_keys(V1, &later_id, Side::Server),
     );
     let mut datagrams = Datagrams::new(region, NonZeroUsize::new(segment), dcid.as_bytes().len());
-    let opened = |datagrams: &mut Datagrams, keys: &DirectionalKeys| {
-        datagrams
-            .next_packet(V1)
-            .unwrap()
-            .unwrap()
-            .unmask(&*keys.header, 0)
-            .unwrap()
-            .open(&*keys.packet)
-            .unwrap()
+    let opened = |datagrams: &mut Datagrams, kind, keys: &DirectionalKeys| {
+        let packet = datagrams.next_packet(V1).unwrap().unwrap();
+        assert_matches!(packet.header(), Header::Protected { kind: found, .. } if *found == kind);
+        let packet = packet.unmask(&*keys.header, 0).unwrap().open(&*keys.packet).unwrap();
+        assert_eq!(packet.key_phase(), kind == Kind::OneRtt);
+        packet.payload()
     };
-    let initial_packet = opened(&mut datagrams, &server.remote);
+    let initial_packet = opened(&mut datagrams, Kind::Initial, &server.remote);
     // The Initial packet stays frozen while the next packet of its datagram opens in place.
-    let handshake_packet = opened(&mut datagrams, &later_server.remote);
-    assert_matches!(
-        handshake_packet.header(),
-        Header::Protected {
-            kind: Kind::Handshake,
-            ..
-        }
-    );
+    let handshake_packet = opened(&mut datagrams, Kind::Handshake, &later_server.remote);
     // The bytes of zero after the two packets are not a packet: the rest of the datagram goes.
     assert_matches!(datagrams.next_packet(V1), Some(Err(Malformed)));
-    let one_rtt = opened(&mut datagrams, &later_server.remote);
-    assert!(one_rtt.key_phase());
+    let one_rtt = opened(&mut datagrams, Kind::OneRtt, &later_server.remote);
     assert!(datagrams.next_packet(V1).is_none());
     // Each plaintext payload is in the received region, before the tag of its packet: no packet
     // was copied before its decryption.
-    for (packet, end) in [
+    for (payload, end) in [
         (&initial_packet, first.len()),
         (&handshake_packet, first.len() + second.len()),
         (&one_rtt, segment + third.len()),
     ] {
-        let payload = packet.payload();
         assert_eq!(
             payload.as_ptr().addr(),
             start + end - packet::TAG - payload.bytes().len()

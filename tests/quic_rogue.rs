@@ -441,8 +441,19 @@ fn give_on(connection: &mut Connection, path: Path, datagram: &[u8]) -> Vec<Even
 
 /// Gives `datagram` to `connection` as a datagram that arrived on `path` at the time `at`.
 fn give_at(connection: &mut Connection, path: Path, datagram: &[u8], at: Instant) -> Vec<Event> {
+    give_segments(connection, path, datagram, None, at)
+}
+
+/// Gives `region` to `connection` as datagrams of `segment` bytes that arrived in one receive.
+fn give_segments(
+    connection: &mut Connection,
+    path: Path,
+    region: &[u8],
+    segment: Option<NonZeroUsize>,
+    at: Instant,
+) -> Vec<Event> {
     let len = connection.local_cid().as_bytes().len();
-    let mut datagrams = Datagrams::new(Backing::from(datagram.to_vec()), None, len);
+    let mut datagrams = Datagrams::new(Backing::from(region.to_vec()), segment, len);
     let mut events = Vec::new();
     for _ in 0..64 {
         match connection.receive(&mut datagrams, path, at) {
@@ -775,6 +786,66 @@ fn stream_bytes(events: &[Event]) -> Vec<u8> {
         bytes.extend_from_slice(data.bytes());
     }
     bytes
+}
+
+#[test]
+fn the_packets_of_one_receive_give_each_stream_its_own_bytes_in_order_and_keep_the_other_frames() {
+    const SEGMENT: usize = 1200;
+    let limits = Limits {
+        unreliable_bytes_max: Some(4096),
+        ..Limits::DEFAULT
+    };
+    let (mut server, mut rogue) = pair(limits, true);
+    let bytes: Vec<u8> = (0..=250).cycle().take(3000).collect();
+    let packets: [&[Frame<'_>]; 5] = [
+        &[stream(0, 0, &bytes[..1000], false)],
+        // The stream data moves behind the data of the packet before it, over this first frame.
+        &[
+            Frame::Datagram { data: b"unreliable" },
+            stream(0, 1000, &bytes[1000..2000], false),
+        ],
+        &[
+            stream(0, 2000, &bytes[2000..2500], false),
+            stream(4, 0, &bytes[..500], false),
+        ],
+        // The first 500 bytes of this frame went up before.
+        &[stream(0, 2000, &bytes[2000..], true)],
+        &[
+            stream(4, 500, &bytes[500..900], false),
+            Frame::ResetStream {
+                stream: 4,
+                code: 7,
+                final_size: 1000,
+            },
+        ],
+    ];
+    let mut region = Vec::new();
+    for frames in packets {
+        let len = rogue.packet_at(DATA, rogue.numbers[DATA], None, frames).len();
+        let padding = Frame::Padding { len: SEGMENT - len };
+        region.extend(rogue.data(&[frames, &[padding]].concat()));
+    }
+    let path = server.path();
+    let events = give_segments(&mut server, path, &region, NonZeroUsize::new(SEGMENT), now());
+
+    let (mut got, mut ends, mut unreliable) = ([Vec::new(), Vec::new()], Vec::new(), Vec::new());
+    for event in &events {
+        match event {
+            Event::Stream { stream, data, end, .. } => {
+                let got = &mut got[usize::from(stream.get() == 4)];
+                got.extend_from_slice(data.bytes());
+                ends.extend(end.then_some((stream.get(), got.len())));
+            }
+            Event::Unreliable(data) => unreliable.push(data.bytes()),
+            // The reset comes after each byte that arrived before it.
+            Event::Reset { stream, code } => assert_eq!((stream.get(), *code, got[1].len()), (4, 7, 900)),
+            _ => panic!("an event that no frame of the test gives: {event:?}"),
+        }
+    }
+    assert!(got[0] == bytes && got[1] == bytes[..900]);
+    assert_eq!(ends, [(0, 3000)]);
+    assert_eq!(unreliable, [b"unreliable"]);
+    assert_matches!(events.last(), Some(Event::Reset { .. }));
 }
 
 #[test]
@@ -1111,18 +1182,25 @@ fn a_probe_from_another_path_gets_its_answer_there_within_the_limit_and_moves_no
 fn a_datagram_from_a_new_address_pays_for_three_times_its_bytes_one_time() {
     let (mut server, mut rogue) = pair(Limits::DEFAULT, true);
     let moved = path(4400);
-    // One datagram from a new address: a probe of the path, and then data. The data gives an
-    // event, so the host can send before the server reads the end of the packet.
-    let datagram = rogue.data(&[Frame::PathChallenge { data: [7; 8] }, stream(0, 0, b"data", false)]);
+    // One datagram from a new address: a probe of the path, and then data of two streams. The data
+    // of the first one gives an event, so the host can send before the server reads the end of the
+    // packet.
+    let datagram = rogue.data(&[
+        Frame::PathChallenge { data: [7; 8] },
+        Frame::MaxStreamData { stream: 0, max: 4096 },
+        stream(0, 0, b"data", false),
+        stream(4, 0, b"data", false),
+    ]);
     let len = server.local_cid().as_bytes().len();
     let mut datagrams = Datagrams::new(Backing::from(datagram.clone()), None, len);
-    assert_matches!(
-        server.receive(&mut datagrams, moved, now()).0,
-        Some(Event::Stream { .. })
-    );
+    let Some(Event::Stream { stream, .. }) = server.receive(&mut datagrams, moved, now()).0 else {
+        panic!("the data of the first stream gives an event");
+    };
     let bytes = |sent: Vec<Vec<u8>>| sent.iter().map(Vec::len).sum::<usize>();
     let answer = bytes(answers_to(&mut server, moved));
     assert!(answer > 0, "the answer to the probe goes to its path");
+    // The response takes the credit that the answer and the challenge of the server leave.
+    server.send(stream, Lease::from(vec![0; 4096]), false).unwrap();
     // The packet was not a probe: at its end the server follows the client to the new address.
     for _ in 0..64 {
         let (event, turn) = server.receive(&mut datagrams, moved, now());

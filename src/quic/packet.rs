@@ -4,9 +4,11 @@
 //! A received region goes to [`Datagrams`], which gives each packet in its order. A packet opens
 //! in two steps, in its place in the region: [`Protected::unmask`] removes the header protection
 //! and gives the packet number and the key phase, and [`Unmasked::open`] decrypts the payload with
-//! the packet key of that key phase. Then the packet freezes as a [`Lease`], and its frames are
-//! views of it. The rest of the region stays writable, so the next packet of the datagram can
-//! open with keys that this packet gave.
+//! the packet key of that key phase. The next packet opens with keys that this packet gave.
+//!
+//! The region stays writable until a view of it goes up. So the connection moves the stream data of
+//! each packet behind the data of the packet before it, and the packets of one region give one
+//! view for each run of a stream. A move costs less than a view, an event, and their drops.
 
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -39,6 +41,8 @@ const SAMPLE: usize = 16;
 const NUMBER_MAX: usize = 4;
 /// The length of the authentication tag in both versions.
 pub const TAG: usize = 16;
+
+const IN_REGION: &str = "a packet is in the initialized bytes of its region";
 
 /// The kind of a packet that carries frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,18 +300,22 @@ impl core::error::Error for OpenError {}
 #[derive(Debug)]
 pub struct Datagrams {
     pub(super) ecn: Ecn,
-    /// The bytes that no packet took yet.
-    rest: Option<Backing>,
-    /// The bytes of the rest that belong to the current datagram.
+    /// The region, from its first byte that no view took, until its last packet goes up.
+    region: Option<Backing>,
+    /// The start of the next packet in the region.
+    at: usize,
+    /// The stream data in the region that goes up as one view.
+    joined: Range<usize>,
+    /// The bytes of the current datagram that no packet took yet.
     datagram: usize,
     /// The full UDP payload, including all coalesced packets.
     datagram_bytes: usize,
     /// The size of each datagram of the region, or `None` for one datagram.
     segment: Option<NonZeroUsize>,
     short_dcid_len: usize,
-    /// The walk stops at the end of each datagram, for a host that routes each datagram.
+    /// The walk stops before a datagram that can be of another connection, for a host that routes.
     split: bool,
-    /// A split walk is at the end of a datagram: the host starts the next one.
+    /// A split walk stopped: the host starts the next datagram.
     held: bool,
 }
 
@@ -317,9 +325,15 @@ impl Datagrams {
         if self.datagram != 0 || self.held {
             return None;
         }
-        let rest = self.rest.as_ref()?.bytes();
+        let rest = self.rest();
         let bytes = self.segment.map_or(rest.len(), |size| rest.len().min(size.get()));
         rest.get(..bytes).filter(|d| !d.is_empty())
+    }
+
+    /// The bytes that no packet took yet.
+    fn rest(&self) -> &[u8] {
+        let region = self.region.as_ref().map_or(&[][..], |region| region.bytes());
+        region.get(self.at..).unwrap_or_default()
     }
 
     /// The packets of `region`, whose initialized bytes are one datagram, or datagrams of
@@ -328,7 +342,9 @@ impl Datagrams {
     pub fn new(region: Backing, segment: Option<NonZeroUsize>, short_dcid_len: usize) -> Self {
         Self {
             ecn: Ecn::NotEct,
-            rest: Some(region),
+            region: Some(region),
+            at: 0,
+            joined: 0..0,
             datagram: 0,
             datagram_bytes: 0,
             segment,
@@ -338,11 +354,12 @@ impl Datagrams {
         }
     }
 
-    /// Splits the walk at each datagram, for a host whose region holds the datagrams of several
+    /// Splits the walk between connections, for a host whose region holds the datagrams of several
     /// connections, for example a coalesced receive (GRO) on a socket that a listener shares.
-    /// Then [`next_packet`](Self::next_packet) gives `None` at the end of each datagram, until
-    /// [`datagram`](Self::datagram) starts the next one. Route each datagram with its bytes, and
-    /// give the walk to its connection.
+    /// Then [`next_packet`](Self::next_packet) gives `None` before a datagram that can be of
+    /// another connection, until [`datagram`](Self::datagram) starts it. Route that datagram with
+    /// its bytes, and give the walk to its connection. The walk goes on by itself through each
+    /// next datagram of a short header with the same destination connection ID.
     pub fn split(mut self) -> Self {
         self.split = true;
         self.held = true;
@@ -358,9 +375,7 @@ impl Datagrams {
             if self.datagram == 0 {
                 self.datagram = self.next_datagram().map_or(0, <[u8]>::len);
             }
-            if self.datagram != 0 {
-                drop(self.take(self.datagram));
-            }
+            self.at += core::mem::take(&mut self.datagram);
         }
         self.held = false;
         self.next_datagram()
@@ -378,43 +393,63 @@ impl Datagrams {
         if self.held {
             return None;
         }
-        let rest = self.rest.as_ref()?;
-        if rest.initialized() == 0 {
-            self.rest = None;
-            return None;
-        }
         if self.datagram == 0 {
-            let all = rest.initialized();
-            self.datagram = self.segment.map_or(all, |segment| segment.get().min(all));
+            self.datagram = self.next_datagram()?.len();
             self.datagram_bytes = self.datagram;
         }
-        match Header::parse(version, &rest.bytes()[..self.datagram], self.short_dcid_len) {
+        match Header::parse(version, &self.rest()[..self.datagram], self.short_dcid_len) {
             Ok(header) => Some(Ok(Protected {
                 inner: Some((self, header)),
             })),
             Err(malformed) => {
-                drop(self.take(self.datagram));
+                self.at += core::mem::take(&mut self.datagram);
+                self.held = self.split;
                 Some(Err(malformed))
             }
         }
     }
 
-    /// Freezes the first `len` bytes of the rest, which belong to the current datagram.
-    fn take(&mut self, len: usize) -> Lease {
-        let rest = self.rest.take().expect("a packet is in the rest of the region");
-        let (taken, rest) = rest
-            .freeze_prefix(len)
-            .expect("a packet is in the initialized bytes of the region");
-        self.rest = Some(rest);
-        self.datagram -= len;
-        self.held = self.split && self.datagram == 0;
-        taken
+    /// Passes the packet of `header`. At the end of its datagram, a split walk goes on only with a
+    /// datagram that has the same destination, so it is of the same connection.
+    fn pass(&mut self, header: &Header) {
+        self.at += header.end();
+        self.datagram -= header.end();
+        self.held = self.split
+            && self.datagram == 0
+            && !matches!(
+                (header, self.rest().split_first()),
+                (Header::Protected { kind: Kind::OneRtt, dcid, .. }, Some((first, next)))
+                    if first & LONG == 0 && next.starts_with(dcid.as_bytes())
+            );
     }
 
-    /// The bytes of the next `len` bytes of the rest, writable.
+    /// Freezes the packets that the walk passed. The last one takes the region, with no count.
+    fn freeze(&mut self) -> Lease {
+        let region = self.region.take().expect(IN_REGION);
+        let end = core::mem::take(&mut self.at);
+        if end == region.initialized() {
+            return Lease::from(region);
+        }
+        let (passed, rest) = region.freeze_prefix(end).expect(IN_REGION);
+        self.region = Some(rest);
+        passed
+    }
+
+    /// Gives the joined data of the packets that the walk passed, as one view.
+    pub(super) fn joined(&mut self) -> Lease {
+        let joined = core::mem::take(&mut self.joined);
+        if joined.is_empty() {
+            return Lease::default();
+        }
+        let mut data = self.freeze();
+        data.narrow(joined).expect(IN_REGION);
+        data
+    }
+
+    /// The next `len` bytes of the region, writable.
     fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
-        let rest = self.rest.as_mut().expect("a packet is in the rest of the region");
-        &mut rest.bytes_mut()[..len]
+        let region = self.region.as_mut().expect(IN_REGION);
+        &mut region.bytes_mut()[self.at..][..len]
     }
 }
 
@@ -445,15 +480,7 @@ impl<'a> Protected<'a> {
     /// another version, or of a Version Negotiation packet.
     pub fn bytes(&self) -> &[u8] {
         let (datagrams, header) = self.inner();
-        let rest = datagrams.rest.as_ref().expect("a packet is in the rest of the region");
-        &rest.bytes()[..header.end()]
-    }
-
-    /// Takes the packet with no opening, as a frozen view of the region: a Retry, a Version
-    /// Negotiation, or a packet whose keys the connection does not have yet.
-    pub fn take(mut self) -> Lease {
-        let (datagrams, header) = self.inner.take().expect("the packet is there until it leaves");
-        datagrams.take(header.end())
+        &datagrams.rest()[..header.end()]
     }
 
     /// Removes the header protection of a packet that carries frames with `key`, in place, and
@@ -502,7 +529,7 @@ impl<'a> Protected<'a> {
 impl Drop for Protected<'_> {
     fn drop(&mut self) {
         if let Some((datagrams, header)) = self.inner.take() {
-            drop(datagrams.take(header.end()));
+            datagrams.pass(&header);
         }
     }
 }
@@ -521,7 +548,7 @@ pub struct Unmasked<'a> {
     violation: bool,
 }
 
-impl Unmasked<'_> {
+impl<'a> Unmasked<'a> {
     /// The packet number.
     pub const fn number(&self) -> u64 {
         self.number
@@ -532,25 +559,26 @@ impl Unmasked<'_> {
         self.key_phase
     }
 
-    /// Decrypts the payload in place with `key`, and gives the packet, frozen. Refuses, and
-    /// discards the packet, as [`OpenError`] says.
-    pub fn open(mut self, key: &dyn PacketKey) -> Result<Packet, OpenError> {
+    /// Decrypts the payload in place with `key`, and gives the packet. Refuses, and discards the
+    /// packet, as [`OpenError`] says.
+    pub fn open(mut self, key: &dyn PacketKey) -> Result<Packet<'a>, OpenError> {
         let (datagrams, header) = self.inner.take().expect("the packet is there until it leaves");
+        let start = datagrams.at + self.payload.start;
         let packet = datagrams.bytes_mut(header.end());
         let (head, payload) = packet.split_at_mut(self.payload.start);
         let opened = with_data_independent_timing(|| key.decrypt_in_place(self.number, head, payload, None));
         let plaintext = opened.map(<[u8]>::len);
-        let bytes = datagrams.take(header.end());
+        datagrams.pass(&header);
         let plaintext = plaintext.map_err(|_| OpenError::Authentication)?;
         if self.violation || plaintext == 0 {
             return Err(OpenError::Violation);
         }
         Ok(Packet {
-            header,
+            datagrams,
             number: self.number,
             key_phase: self.key_phase,
-            payload: self.payload.start..self.payload.start + plaintext,
-            bytes,
+            len: header.end(),
+            payload: start..start + plaintext,
         })
     }
 }
@@ -558,28 +586,24 @@ impl Unmasked<'_> {
 impl Drop for Unmasked<'_> {
     fn drop(&mut self) {
         if let Some((datagrams, header)) = self.inner.take() {
-            drop(datagrams.take(header.end()));
+            datagrams.pass(&header);
         }
     }
 }
 
-/// A packet that opened in place, frozen in its region.
-#[derive(Clone, Debug)]
-pub struct Packet {
-    header: Header,
+/// A packet that opened in its place in the region. The walk passed it.
+#[derive(Debug)]
+pub struct Packet<'a> {
+    datagrams: &'a mut Datagrams,
     number: u64,
     key_phase: bool,
-    /// The plaintext payload in `bytes`.
+    /// The bytes of the packet on the wire.
+    len: usize,
+    /// The plaintext payload in the region.
     payload: Range<usize>,
-    bytes: Lease,
 }
 
-impl Packet {
-    /// The header of the packet.
-    pub const fn header(&self) -> &Header {
-        &self.header
-    }
-
+impl Packet<'_> {
     /// The packet number.
     pub const fn number(&self) -> u64 {
         self.number
@@ -592,20 +616,46 @@ impl Packet {
 
     /// The plaintext frames of the packet.
     pub(crate) fn plaintext(&self) -> &[u8] {
-        &self.bytes.bytes()[self.payload.clone()]
+        let region = self.datagrams.region.as_ref().expect(IN_REGION);
+        &region.bytes()[self.payload.clone()]
     }
 
     /// The bytes of the packet on the wire: its header, its payload, and its tag.
-    pub(crate) fn wire_bytes(&self) -> usize {
-        self.bytes.bytes().len()
+    pub(crate) const fn wire_bytes(&self) -> usize {
+        self.len
+    }
+
+    /// Joins the bytes at `data` of the payload to the joined data of the region: they move behind
+    /// it. That place is before them, so a later byte of the packet stays.
+    pub(super) fn join(&mut self, data: Range<usize>) {
+        let Datagrams { region, joined, .. } = &mut *self.datagrams;
+        let (from, len) = (self.payload.start + data.start, data.len());
+        if Range::is_empty(joined) {
+            *joined = from..from + len;
+            return;
+        }
+        let region = region.as_mut().expect(IN_REGION).bytes_mut();
+        region.copy_within(from..from + len, joined.end);
+        joined.end += len;
+    }
+
+    /// Freezes the packet, and gives the joined data, which can be empty, and the frames.
+    pub(super) fn freeze(self) -> (Lease, Lease) {
+        let joined = core::mem::take(&mut self.datagrams.joined);
+        let mut frames = self.datagrams.freeze();
+        let data = if joined.is_empty() {
+            Lease::default()
+        } else {
+            frames.view(joined).expect(IN_REGION)
+        };
+        frames.narrow(self.payload).expect(IN_REGION);
+        (data, frames)
     }
 
     /// The frames of the packet, as a view of the region that it arrived in. Parse them with
     /// [`Frame::parse`].
-    pub fn payload(&self) -> Lease {
-        self.bytes
-            .view(self.payload.clone())
-            .expect("the payload is in the packet")
+    pub fn payload(self) -> Lease {
+        self.freeze().1
     }
 }
 

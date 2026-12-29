@@ -579,8 +579,8 @@ impl<S: Socket> Exchange<S> {
         self.connection.http(Some(stream), finish).await
     }
 
-    /// Gives the next part of the request body as a view of its received region, with no copy,
-    /// or its end with its outcome.
+    /// Gives the next part of the request body as a view of its received region, or its end with
+    /// its outcome.
     pub async fn next(&mut self) -> Result<Part, Error> {
         next_part(&self.connection, self.stream).await
     }
@@ -924,8 +924,8 @@ impl<S: Socket> Sent<S> {
         self.connection.http(Some(stream), response).await
     }
 
-    /// Gives the next part of the response body as a view of its received region, with no copy,
-    /// or its end with its outcome.
+    /// Gives the next part of the response body as a view of its received region, or its end with
+    /// its outcome.
     pub async fn next(&mut self) -> Result<Part, Error> {
         let stream = self.stream;
         let next = |core: &mut Core, transport: &mut quic::Connection, now| core.client()?.next(transport, stream, now);

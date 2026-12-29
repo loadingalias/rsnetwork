@@ -3,7 +3,7 @@
 use core::hint::black_box;
 use core::time::Duration;
 use criterion::{BatchSize, Criterion, Throughput};
-use rstypes::buffer::{Buffer as _, Lease};
+use rstypes::buffer::Buffer as _;
 
 use super::super::{UNBOUNDED, at, connection, packet};
 use super::budget;
@@ -119,13 +119,11 @@ const fn segment(offset: u64) -> Segment {
 
 /// Return the bytes that went straight to the consumer on receipt of each STREAM frame.
 #[inline(never)]
-fn insert_frames(receiver: &mut Streams, offsets: &[u64], payload: &Lease) -> usize {
+fn insert_frames(receiver: &mut Streams, offsets: &[u64]) -> usize {
     let mut received = 0;
     for &offset in offsets {
-        if let Some(Event::Stream { data, .. }) =
-            receiver.stream_in(0, segment(offset), 0..FRAME_BYTES, payload).unwrap()
-        {
-            received += black_box(data).initialized();
+        if let Some(fresh) = receiver.stream_in(0, segment(offset), black_box(&DATA)).unwrap() {
+            received += FRAME_BYTES - black_box(fresh).old;
         }
     }
     received
@@ -143,14 +141,13 @@ fn drain(receiver: &mut Streams) -> usize {
 
 /// Keep setup on a separate stack so a profile can select only the timed insertions.
 #[inline(never)]
-fn buffered(offsets: &[u64], payload: &Lease) -> Streams {
+fn buffered(offsets: &[u64]) -> Streams {
     let mut streams = receiver();
-    assert_eq!(insert_frames(&mut streams, offsets, payload), 0);
+    assert_eq!(insert_frames(&mut streams, offsets), 0);
     streams
 }
 
 pub(super) fn streams(c: &mut Criterion) {
-    let payload = Lease::from(DATA.as_slice());
     let mut group = c.benchmark_group("reassembly");
     let mut offsets: Vec<_> = (0..256).map(|i| i * FRAME_BYTES as u64).collect();
     for order in ["ordered", "descending"] {
@@ -158,14 +155,14 @@ pub(super) fn streams(c: &mut Criterion) {
             offsets.reverse();
         }
         let mut verify = receiver();
-        let mut received = insert_frames(&mut verify, &offsets, &payload);
+        let mut received = insert_frames(&mut verify, &offsets);
         received += drain(&mut verify);
         assert_eq!(received, offsets.len() * FRAME_BYTES);
         group.throughput(Throughput::Elements(offsets.len() as u64));
         group.bench_function(order, |b| {
             b.iter_batched_ref(
                 receiver,
-                |streams| black_box(insert_frames(streams, black_box(&offsets), &payload)),
+                |streams| black_box(insert_frames(streams, black_box(&offsets))),
                 BatchSize::PerIteration,
             )
         });
@@ -175,20 +172,20 @@ pub(super) fn streams(c: &mut Criterion) {
         let middle: Vec<_> = (spans / 2 - 32..spans / 2 + 32)
             .map(|i| 2 * i * FRAME_BYTES as u64)
             .collect();
-        let prepare = || buffered(&before, &payload);
+        let prepare = || buffered(&before);
         let mut verify = prepare();
-        assert_eq!(insert_frames(&mut verify, &middle, &payload), 0);
+        assert_eq!(insert_frames(&mut verify, &middle), 0);
         let gaps: Vec<_> = (0..spans)
             .map(|i| 2 * i * FRAME_BYTES as u64)
             .filter(|offset| !middle.contains(offset))
             .collect();
-        let received = insert_frames(&mut verify, &gaps, &payload) + drain(&mut verify);
+        let received = insert_frames(&mut verify, &gaps) + drain(&mut verify);
         assert_eq!(received as u64, 2 * spans * FRAME_BYTES as u64);
         group.throughput(Throughput::Elements(middle.len() as u64));
         group.bench_function(format!("middle_{spans}"), |b| {
             b.iter_batched_ref(
                 &prepare,
-                |streams| black_box(insert_frames(streams, black_box(&middle), &payload)),
+                |streams| black_box(insert_frames(streams, black_box(&middle))),
                 BatchSize::PerIteration,
             )
         });

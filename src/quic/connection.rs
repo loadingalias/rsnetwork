@@ -31,6 +31,7 @@ use core::fmt;
 use core::mem::size_of;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use core::ops::Range;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -60,7 +61,7 @@ use super::reassembly::{Refused, grow};
 use super::recovery::{
     self, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats, Segmentation, Sent,
 };
-use super::stream::{self, Event, Priority, Segment, Stop, StreamId, Streams};
+use super::stream::{self, Event, Fresh, Priority, Segment, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
 use crate::diagnostic::capture::Datagram;
 use crate::diagnostic::qlog::{self, Initiator, Trace};
@@ -919,7 +920,7 @@ pub struct Connection {
     streams: Streams,
     channels: Channels,
     /// The opened packet whose frames the engine reads, after a frame that gave an event.
-    reading: Option<Reading>,
+    reading: Option<(Reading, Lease)>,
     /// The packets with a frame that the engine had no room for.
     refused: u64,
     /// The capture of each datagram of this end, or `None`.
@@ -928,7 +929,7 @@ pub struct Connection {
     qlog: Option<Trace>,
 }
 
-/// The frames of an opened packet: its payload, and the offset of the next frame.
+/// An opened packet, and the offset of its next frame in its payload.
 struct Reading {
     destination: ConnectionId,
     /// The path of the datagram of the packet.
@@ -936,7 +937,6 @@ struct Reading {
     /// Each frame so far only probes a path (RFC 9000, section 9.1).
     probing: bool,
     kind: PacketKind,
-    payload: Lease,
     at: usize,
     number: u64,
     received_at: Instant,
@@ -946,6 +946,52 @@ struct Reading {
     accepted: bool,
     /// The engine had no room for a frame, so the packet gets no acknowledgement.
     refused: bool,
+}
+
+/// Where the frames of an opened packet are.
+enum Payload<'a> {
+    /// In the received region, where the data of one stream joins that of the packets before it.
+    Region(packet::Packet<'a>, &'a mut Option<Fresh>),
+    /// In a view of the region, which stays after the call.
+    View(Lease),
+}
+
+impl Payload<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Region(packet, _) => packet.plaintext(),
+            Self::View(view) => view.bytes(),
+        }
+    }
+
+    /// Whether the engine can take `frame` here. In the region, the data of a second stream cannot
+    /// join, and a frame that gives another event needs a view.
+    fn takes(&self, frame: &Frame<'_>) -> bool {
+        match (self, frame) {
+            (Self::Region(_, Some(joined)), Frame::Stream { stream, .. }) => joined.stream.get() == *stream,
+            (Self::Region(..), frame) => !matches!(
+                frame,
+                Frame::Datagram { .. } | Frame::NewConnectionId { .. } | Frame::ChannelReset { .. }
+            ),
+            (Self::View(_), _) => true,
+        }
+    }
+
+    /// Takes the data at `data` of the payload, which goes up now. In the region it joins, and a
+    /// view gives its event at once.
+    fn fresh(&mut self, data: Range<usize>, fresh: Fresh) -> Option<Event> {
+        let data = data.start + fresh.old..data.end;
+        match self {
+            Self::Region(packet, joined) => {
+                packet.join(data);
+                let first = joined.get_or_insert(fresh);
+                first.end |= fresh.end;
+                first.early |= fresh.early;
+                None
+            }
+            Self::View(view) => view.view(data).map(|data| fresh.event(data)),
+        }
+    }
 }
 
 impl fmt::Debug for Connection {
