@@ -6,8 +6,7 @@
 //! a reuse-port group, and runs the client cases on a local stream in the root of the runtime;
 //! `acceptor` serves on the local workers through one acceptor (`Placement::Acceptor`); `movable`
 //! serves each connection in a movable task, and runs the client cases in a movable task. The
-//! other arguments are those of `cases.rs`. `WORKERS` in the environment sets the workers, 4 by
-//! default. `ALPN=h2` makes the server accept HTTP/2 in place of HTTP/1.1, for the probe of N234.
+//! other arguments are those of `cases.rs`.
 
 #[cfg(target_os = "linux")]
 #[path = "../../../tests/h1/cases.rs"]
@@ -61,37 +60,16 @@ mod linux {
         };
         // Each worker has buffers that each hold a whole TLS record.
         let buffers = ReceiveBuffers::new(NonZeroU32::new(64).expect("not zero"), Layout::array::<u8>(17 * 1024)?);
-        let mut builder = Runtime::builder().receive_buffers(Some(buffers));
-        let workers = match std::env::var("WORKERS") {
-            Ok(workers) => workers.parse()?,
-            Err(_) => WORKERS,
-        };
-        let protocols: &[&[u8]] = if role == "server" && std::env::var("ALPN").as_deref() == Ok("h2") {
-            // The listener, each connection and each handler need a task. A full worker
-            // refuses the next connection before TLS. Movable workers share one pool.
-            const STREAMS: usize = cases::server_limits().h2.settings.max_concurrent_streams as usize;
-            const TASKS: usize = 1 + cases::CONNECTIONS.get() * (1 + STREAMS);
-            if workers == 0 {
-                return Err("the HTTP/2 server needs a worker".into());
-            }
-            builder = builder.task_slots(match mode.as_str() {
-                "movable" => u32::try_from(TASKS)?.div_ceil(workers),
-                "acceptor" => u32::try_from(TASKS + 1)?, // The first worker also runs the acceptor.
-                _ => u32::try_from(TASKS)?,
-            });
-            &[b"h2"]
-        } else {
-            &[b"http/1.1"]
-        };
+        let builder = Runtime::builder().receive_buffers(Some(buffers));
         let runtime = match mode.as_str() {
-            "local" | "acceptor" => builder.local_workers(workers),
-            "movable" => builder.movable_workers(workers),
+            "local" | "acceptor" => builder.local_workers(WORKERS),
+            "movable" => builder.movable_workers(WORKERS),
             _ => return Err("the mode is local, acceptor, or movable".into()),
         }
         .build()?;
         match (role.as_str(), mode.as_str(), rest) {
             ("server", mode, [address, directory]) => {
-                let config = cases::server_config(Path::new(directory), protocols)?;
+                let config = cases::server_config(Path::new(directory))?;
                 serve(&runtime, mode, address.parse()?, config)
             }
             ("client", "local" | "acceptor", rest) => {

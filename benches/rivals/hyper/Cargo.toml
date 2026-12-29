@@ -5,7 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# The hyper rival of the HTTP/2 probe of N234, in a workspace of its own: its closure, with the C of
+# The hyper rival of the load suite (`benches/load`), in a workspace of its own: its closure, with the C of
 # aws-lc, never enters a lock file of rsnetwork, and its release profile is the fastest of hyper.
 [workspace]
 

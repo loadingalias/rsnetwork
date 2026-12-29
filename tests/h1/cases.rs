@@ -142,13 +142,13 @@ pub(crate) fn budget() -> Budget {
     Budget::new(NonZeroU64::new(1 << 30).expect("not zero"))
 }
 
-pub(crate) fn server_config(directory: &Path, protocols: &[&[u8]]) -> Result<ServerConfig> {
+pub(crate) fn server_config(directory: &Path) -> Result<ServerConfig> {
     Ok(ServerConfig::new(ServerOptions::new(
         Identity {
             chain: vec![CertificateDer::from(std::fs::read(directory.join("server.der"))?)],
             key: PrivateKeyDer::try_from(std::fs::read(directory.join("server.key.der"))?)?,
         },
-        protocols,
+        &[b"http/1.1"],
         &budget(),
     ))?)
 }
@@ -235,12 +235,6 @@ pub(crate) async fn route<E: Exchange>(mut exchange: E) -> core::result::Result<
             exchange
                 .respond_with(Status::OK, &Lease::from(&b"rsnetwork http/1"[..]))
                 .await
-        }
-        // The small response of the probes (N211, N234): 1024 bytes of one static region. As the
-        // rival does, it does not read the request body.
-        b"/1k" => {
-            static KIB: [u8; 1024] = [b'k'; 1024];
-            exchange.respond_with(Status::OK, &Lease::from(&KIB[..])).await
         }
         _ => {
             discard(&mut exchange).await?;

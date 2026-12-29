@@ -52,6 +52,11 @@ path = "tests/h1/interop.rs"
 name = "quic_bulk"
 path = "tests/quic/bulk.rs"
 
+# The endpoint of the load suite (`benches/load/run.py` of the repository).
+[[example]]
+name = "load"
+path = "../benches/load/endpoint.rs"
+
 # An unmodified axum application behind the Tower adapter of both modes, which `cargo xtask test`
 # runs as a test.
 [[example]]

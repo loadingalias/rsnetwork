@@ -17,8 +17,7 @@
 //!   exchanges in flight end, and `REPORT accepted=<n> failed=<n> aborted=<n>`.
 //! - `/urgency/<name>`: 16 MiB, after two of these requests arrived, so both bodies wait together
 //!   and only their priorities (RFC 9218) order them (N212, N409).
-//! - `/1k`: 1024 bytes, a view of one static region, for the small-response probe of N211. It
-//!   discards a request body.
+//! - `/1k`: 1024 bytes, a view of one static region. It discards a request body.
 //! - `/browser` and `/goaway`: the pages of the browser cells. `POST /report` prints `BROWSER <body>`.
 //! - `/socket`, with the feature `websocket`: a WebSocket that sends each message back (N610).
 //!   `SOCKET <version>`.

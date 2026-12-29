@@ -1,4 +1,4 @@
-//! The hyper rival of the HTTP/2 probe of N234: hyper with h2 on tokio-rustls, with the aws-lc-rs
+//! The hyper rival of the load suite (`benches/load`): hyper with h2 on tokio-rustls, with the aws-lc-rs
 //! provider of rustls, its fastest. `rsnetwork-rival-hyper <address> <tls-dir>` serves 1024 bytes
 //! to each request over TLS 1.3 with ALPN `h2`, with the certificate of `server.test` in `<tls-dir>`
 //! (`server.der` and `server.key.der`). The Tokio runtime has one worker for each CPU that the
