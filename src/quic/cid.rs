@@ -35,6 +35,8 @@ struct Retire {
 pub(super) struct Ids {
     /// The IDs of this end. The first `issue` places hold them.
     local: [Option<Local>; PLACES],
+    /// Whether `local` changed after the endpoint took its IDs.
+    changed: bool,
     /// The IDs of the peer. The first `keep` places hold them.
     remote: [Option<Id>; PLACES],
     /// The IDs of the peer that this end keeps: its own limit.
@@ -63,6 +65,7 @@ impl Ids {
         };
         let mut ids = Self {
             local: [None; PLACES],
+            changed: true,
             remote: [None; PLACES],
             keep: usize::from(keep),
             issue: LIMIT_MIN,
@@ -87,6 +90,11 @@ impl Ids {
 
     pub(super) fn issued(&self) -> [Option<ConnectionId>; PLACES] {
         self.local.each_ref().map(|slot| slot.as_ref().map(|l| l.id.id))
+    }
+
+    /// The IDs of this end when they changed after the last call. Each step of a connection asks.
+    pub(super) fn changed(&mut self) -> Option<[Option<ConnectionId>; PLACES]> {
+        core::mem::take(&mut self.changed).then(|| self.issued())
     }
 
     /// Whether `id` is a live ID of this end. Each packet asks, so this reads the IDs in place.
@@ -146,6 +154,7 @@ impl Ids {
             },
             send: true,
         });
+        self.changed = true;
         Ok(())
     }
 
@@ -180,6 +189,7 @@ impl Ids {
             return Err(ErrorCode::PROTOCOL_VIOLATION);
         }
         *slot = None;
+        self.changed = true;
         Ok(true)
     }
 

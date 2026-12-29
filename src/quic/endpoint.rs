@@ -487,8 +487,7 @@ impl Endpoint {
             .filter(|s| s.generation == h.generation)?;
         let entry = slot.entry.as_mut()?;
         let result = work(&mut entry.connection);
-        let ids = entry.connection.local_ids();
-        if ids != entry.ids {
+        if let Some(ids) = entry.connection.changed_ids() {
             for old in entry.ids.into_iter().flatten().filter(|old| !ids.contains(&Some(*old))) {
                 self.routes.remove(&Key::Local(old));
             }

@@ -368,13 +368,19 @@ impl Tokens {
 enum Place {
     /// In the listener, under this handle.
     Server(quic::Handle),
-    /// In the slot, with the charge of its box.
-    Client {
-        connection: Box<quic::Connection>,
-        _charge: Permit,
-    },
+    /// In the slot.
+    Client(Box<Client>),
     /// Nowhere: the connection reached its terminal outcome.
     Left,
+}
+
+/// A core connection of a client endpoint.
+#[derive(Debug)]
+struct Client {
+    connection: quic::Connection,
+    /// The IDs that the index of the endpoint has for it.
+    ids: [Option<ConnectionId>; quic::CONNECTION_IDS_MAX as usize],
+    _charge: Permit,
 }
 
 /// What the send direction of a stream did.
@@ -544,9 +550,6 @@ type Ids = HashMap<ConnectionId, usize, SipRandomState>;
 /// Gives the slot `index` the connection IDs `new` in place of `old`. A datagram of an ID that finds
 /// no room here goes to its connection by the address of the server.
 fn follow(ids: &mut Ids, index: usize, old: &[Option<ConnectionId>], new: &[Option<ConnectionId>]) {
-    if old == new {
-        return;
-    }
     for id in old.iter().flatten() {
         ids.remove(id);
     }
@@ -954,10 +957,12 @@ impl<S: Socket> State<S> {
             .filter(|_| slot.generation == key.generation)?;
         let listed = conn.dirty;
         let result = match (&mut self.end, place) {
-            (_, Place::Client { connection, .. }) => {
-                let ids = connection.local_ids();
-                let result = f(conn, connection);
-                follow(&mut self.by_id, key.index, &ids, &connection.local_ids());
+            (_, Place::Client(client)) => {
+                let result = f(conn, &mut client.connection);
+                if let Some(ids) = client.connection.changed_ids() {
+                    follow(&mut self.by_id, key.index, &client.ids, &ids);
+                    client.ids = ids;
+                }
                 result
             }
             (End::Server(listener), Place::Server(handle)) => listener.with_connection(*handle, |c| f(conn, c))?,
@@ -1066,9 +1071,6 @@ impl<S: Socket> State<S> {
                 self.slots.len() - 1
             }
         };
-        if let Place::Client { connection, .. } = &entry.0 {
-            follow(&mut self.by_id, index, &[], &connection.local_ids());
-        }
         self.slots[index].entry = Some(entry);
         self.open += 1;
         self.list(index);
@@ -1199,9 +1201,7 @@ impl<S: Socket> State<S> {
                     *by_slot = None;
                 }
             }
-            (_, Place::Client { connection, .. }) => {
-                follow(&mut self.by_id, key.index, &connection.local_ids(), &[]);
-            }
+            (_, Place::Client(client)) => follow(&mut self.by_id, key.index, &client.ids, &[]),
             _ => {}
         }
         self.open -= 1;
@@ -1344,7 +1344,7 @@ impl<S: Socket> State<S> {
     fn client(&self, is: impl Fn(&quic::Connection) -> bool) -> Option<Key> {
         let index = self.slots.iter().position(|slot| {
             let place = slot.entry.as_deref().map(|(place, _)| place);
-            matches!(place, Some(Place::Client { connection, .. }) if is(connection))
+            matches!(place, Some(Place::Client(client)) if is(&client.connection))
         })?;
         Some(self.key(index))
     }
@@ -1906,22 +1906,26 @@ impl<S: Socket> Endpoint<S> {
             // The box of the connection, its slot, and its IDs in a table that is 7/16 full at least.
             let ids = usize::from(connection.local_limits().connection_ids_max);
             let ids = ids * (size_of::<(ConnectionId, usize)>() + 1) * 16 / 7;
-            let bytes = size_of::<quic::Connection>() + Slot::<S>::BYTES + ids;
-            let permit = connection
+            let bytes = size_of::<Client>() + Slot::<S>::BYTES + ids;
+            let charge = connection
                 .budget()
                 .reserve(bytes as u64 + Budget::ALLOCATION_BYTES)
                 .map_err(|_| NO_ROOM)?;
-            let mut connection = Box::try_new(connection).map_err(|_| NO_ROOM)?;
-            if let End::Client(tokens) = &mut state.end
-                && let Some(token) = connection.token_service().and_then(|service| tokens.take(service))
-            {
-                connection.use_address_token(token)?;
-            }
-            let place = Place::Client {
+            let mut client = Box::try_new(Client {
                 connection,
-                _charge: permit,
-            };
-            let key = state.insert(place, conn)?;
+                ids: [None; _],
+                _charge: charge,
+            })
+            .map_err(|_| NO_ROOM)?;
+            if let End::Client(tokens) = &mut state.end
+                && let Some(token) = client
+                    .connection
+                    .token_service()
+                    .and_then(|service| tokens.take(service))
+            {
+                client.connection.use_address_token(token)?;
+            }
+            let key = state.insert(Place::Client(client), conn)?;
             state.wake_driver(wakes);
             Ok(key)
         })?;

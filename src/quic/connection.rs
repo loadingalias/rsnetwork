@@ -1480,6 +1480,12 @@ impl Connection {
         self.ids.issued()
     }
 
+    /// The live local destination IDs when they changed after the last call, for the endpoint that
+    /// routes them.
+    pub(crate) fn changed_ids(&mut self) -> Option<[Option<ConnectionId>; CONNECTION_IDS_MAX as usize]> {
+        self.ids.changed()
+    }
+
     /// Whether `id` is a live local destination ID, with no copy of the IDs.
     pub fn is_local_id(&self, id: ConnectionId) -> bool {
         self.ids.issues(id)
