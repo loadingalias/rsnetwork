@@ -363,10 +363,13 @@ on in its next poll.
 On a movable stream, a call keeps its receive across the polls of its task. When the task moves
 while the receive runs, the receive ends at its home worker, and the call takes the result on the
 worker that polls it. A call that ends while its receive runs leaves the receive with the stream,
-and the next call takes its bytes, also on another worker. A completion does not wait for the whole
-long poll of its home worker: another movable worker of the pool harvests the driver of a worker that
-held it for a millisecond. On Linux, the harvest needs the `membarrier` call. With no such call, a
-completion waits while its home worker runs a long poll: keep each poll short.
+and the next call takes its bytes, also on another worker.
+
+A completion does not wait for the whole long poll of its home worker: another movable worker of the
+pool harvests the driver of a worker that held it for a millisecond. On Linux, the harvest needs the
+`membarrier` call. With no such call, a completion waits while its home worker runs a long poll. A
+worker fires its timers only between its polls, so a deadline can also be late by a long poll: keep
+each poll short.
 
 ## Sends
 
