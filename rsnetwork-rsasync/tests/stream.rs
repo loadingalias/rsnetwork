@@ -76,10 +76,7 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
         .await
     }
 
-    // More than the kernel holds, and no more than the core seals ahead of it: so the write returns
-    // while the peer reads nothing, and output still waits at the end of the runtime.
-    const PAYLOAD: usize = 16 * RECORD;
-    // A paused reader can still receive the full payload in the TCP buffers. Limit both sockets.
+    // The writer fills small buffers soon. macOS gives the accepted socket more than this.
     const BUFFER: u32 = 16 * 1024;
     let (addresses, address) = mpsc::channel();
     let (ended, ends) = mpsc::channel::<()>();
@@ -98,16 +95,16 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
             stream.handshake().await.unwrap();
             // Pause this peer's own thread until the writer stops its runtime.
             ends.recv_timeout(PATIENCE).unwrap();
-            let mut bytes = 0;
             // macOS can discard a reset after data that the peer did not acknowledge (N132).
             // A write after a quiet period gets a second reset from the closed port.
             let end = support::within(async {
                 loop {
                     match quiet(stream.next()).await {
-                        Some(part) => match part.unwrap() {
-                            Part::Data(data) => bytes += data.initialized(),
-                            Part::End(end) => break end,
-                        },
+                        Some(part) => {
+                            if let Part::End(end) = part.unwrap() {
+                                break end;
+                            }
+                        }
                         None => {
                             let _reset = stream.write(&Lease::from(vec![0])).await;
                         }
@@ -115,7 +112,7 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
                 }
             })
             .await;
-            (bytes, end, stream.closure())
+            (end, stream.closure())
         })
     });
     let address = address.recv_timeout(PATIENCE).unwrap();
@@ -129,18 +126,17 @@ fn a_runtime_that_ends_before_close_notify_went_gives_the_peer_a_cut_not_a_clean
         let tcp = support::local::connect_with(address, options).await;
         let mut stream = Stream::new(core, tcp, support::pools()).unwrap();
         stream.handshake().await.unwrap();
-        support::within(stream.write(&Lease::from(vec![7; PAYLOAD])))
-            .await
-            .unwrap();
-        assert!(stream.sent() < stream.written(), "the socket took the full payload");
+        // The peer reads nothing. When a write stays in its wait, the kernel has no room, so output
+        // still waits at the end of the runtime.
+        while let Some(written) = quiet(stream.write(&Lease::from(vec![7; RECORD]))).await {
+            written.unwrap();
+        }
         let mut close = Box::pin(stream.close());
         assert!(support::once(close.as_mut()).await.is_none(), "the close did not wait");
         support::local::spawn(close);
     });
     ended.send(()).unwrap();
-    let (bytes, end, closure) = peer.join().unwrap();
-    assert!(bytes < PAYLOAD, "the peer read {bytes} bytes, {end:?}, {closure:?}");
-    std::assert_matches!((end, closure), (Outcome::Reset(None), Some(Closure::Reset)));
+    std::assert_matches!(peer.join().unwrap(), (Outcome::Reset(None), Some(Closure::Reset)));
 }
 
 /// The material of `export`, a derivation into 32 bytes.
