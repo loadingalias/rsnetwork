@@ -14,20 +14,18 @@ use rsasync::driver::UdpOptions;
 use rsasync::runtime::Handle;
 use rsasync::task::{CancelHandle, JoinHandle, spawn_local, spawn_movable, spawn_movable_spread};
 use rsnetwork::bind::quic::{Forwards, Workers, http3};
-use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
-use rsnetwork::message::Version;
 use rsnetwork::quic;
-use rsnetwork::server::{Advertisement, AltSvc, Closed, Http as Core};
+use rsnetwork::server::{Advertisement, AltSvc, Http as Core};
 use rsnetwork::time::Deadline;
 
-use super::{Counts, Ending, Event, Serves, Signal, Tally, run};
+use super::{Counts, Ending, Event, Signal, Tally, run};
 use crate::local::Accept;
 use crate::movable::spawn_refusal;
 use crate::quic::{Endpoint, Http3, Settings, Socket, group};
 use crate::tcp::sealed::Stream;
-use crate::{Clock, Tcp, Udp, local, movable};
+use crate::{Clock, Tcp, local, movable};
 
 /// A request and its response on any HTTP version. `S` is the TCP stream of the runtime mode.
 pub type AnyExchange<S> = http3::Any<crate::Socket<S, Core>, Socket<<S as Stream>::Datagram>>;
@@ -69,26 +67,6 @@ impl<M: Fn(u64) -> Result<quic::Endpoint, Error>> Http3Listener<M> {
             pools,
             make,
         }
-    }
-}
-
-impl<U: Udp> Serves for Http3<U> {
-    type Exchange = http3::Exchange<Socket<U>>;
-
-    async fn next(&mut self) -> Result<Option<(Version, Self::Exchange)>, Error> {
-        Ok(self.request().await?.map(|exchange| (Version::Http3, exchange)))
-    }
-
-    fn budget(&self) -> Budget {
-        Self::budget(self)
-    }
-
-    fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
-        Self::shutdown(self, deadline)
-    }
-
-    async fn close(self) -> Result<Closed, Error> {
-        Self::close(self).await
     }
 }
 
@@ -241,10 +219,9 @@ impl local::Server {
                     index,
                     move |conn, ending| {
                         let handler = handler.clone();
-                        let task = run(
+                        let task = run::<rsasync::local::TcpStream, local::Handler, _, _, _>(
                             conn,
                             move |e| handler(AnyExchange::Quic(e)),
-                            local::spawn_handler,
                             ending,
                         );
                         spawn_local(task).ok().map(|task| task.cancel_handle())
@@ -326,10 +303,9 @@ impl movable::Server {
             let handler = handler.clone();
             move |conn, ending| {
                 let handler = handler.clone();
-                let task = run(
+                let task = run::<rsasync::movable::TcpStream, movable::Handler, _, _, _>(
                     conn,
                     move |e| handler(AnyExchange::Quic(e)),
-                    movable::spawn_handler,
                     ending,
                 );
                 spawn_movable_spread(task).ok().map(|task| task.cancel_handle())

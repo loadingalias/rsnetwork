@@ -187,7 +187,7 @@ pub trait Share: Transport {
     /// A value that the handles share, under its lock: for example `Arc<Mutex<X>>`, or
     /// `Rc<RefCell<X>>` for handles that stay on one thread. A clone is one more handle of the
     /// same value.
-    type Shared<X>: Clone;
+    type Shared<X>: Clone + Unpin;
     /// A pointer of a shared value that does not keep it.
     type Weak<X>;
 
@@ -372,35 +372,38 @@ impl<B: Share<Connection: Streams>, A> Handle<B, A> {
     /// A call whose output waits for the transport holds its value only while no other call of the
     /// connection waits. Then no other call moves that output. With another call that waits, it
     /// gives its value at once, and that call drives.
-    async fn until<T>(
+    #[expect(clippy::manual_async_fn, reason = "an `async fn` moves its call one time more")]
+    fn until<T>(
         &self,
         waits: Waits,
         mut call: impl FnMut(&mut B::Connection, Instant) -> Result<Option<T>, Error>,
-    ) -> Result<Option<T>, Error> {
-        // With an owner that moves the bytes, a call that completes needs no place and no wait.
-        let settled = waking(|wakes| {
-            B::with(&self.0, |shared| {
-                shared.settled(
-                    waits,
-                    |core| {
-                        let now = core.wake_time(waits).unwrap_or_else(B::now);
-                        call(core, now)
-                    },
-                    wakes,
-                )
-            })
-        });
-        if let Some(result) = settled {
-            return result.map(Some);
+    ) -> impl Future<Output = Result<T, Error>> {
+        async move {
+            // With an owner that moves the bytes, a call that completes needs no place and no wait.
+            let settled = waking(|wakes| {
+                B::with(&self.0, |shared| {
+                    shared.settled(
+                        waits,
+                        |core| {
+                            let now = core.wake_time(waits).unwrap_or_else(B::now);
+                            call(core, now)
+                        },
+                        wakes,
+                    )
+                })
+            });
+            if let Some(result) = settled {
+                return result;
+            }
+            // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
+            let mut wait = DropGuard::new(self.wait(waits), |wait| self.leave(&wait.registration));
+            let mut timer = pin!(B::Timer::default());
+            let value = poll_fn(|cx| {
+                let Wait { registration, state } = &mut *wait;
+                self.poll(cx, registration, state, &mut call, timer.as_mut())
+            });
+            value.await?.ok_or(B::Connection::ENDED)
         }
-        // A wait that drops, also in a cancel, leaves its place, and gives its drive on.
-        let mut wait = DropGuard::new(self.wait(waits), |wait| self.leave(&wait.registration));
-        let mut timer = pin!(B::Timer::default());
-        poll_fn(|cx| {
-            let Wait { registration, state } = &mut *wait;
-            self.poll(cx, registration, state, &mut call, timer.as_mut())
-        })
-        .await
     }
 
     /// Calls `call` as [`until`](Self::until) does, for the owner of the I/O of the connection:

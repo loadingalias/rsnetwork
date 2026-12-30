@@ -8,6 +8,7 @@
 
 use core::fmt;
 use core::future::poll_fn;
+use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 #[cfg(feature = "http")]
 use std::sync::Arc;
@@ -18,9 +19,9 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Connection, Driver, End, Endpoint, Socket, Wakers, charge};
 use crate::bind::Share;
-use crate::bind::server::Exchange as StreamExchange;
 #[cfg(feature = "http")]
 use crate::bind::server::Incoming as StreamIncoming;
+use crate::bind::server::{Exchange as StreamExchange, Serves};
 use crate::body::{Collect, Part, Read};
 use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
@@ -430,12 +431,6 @@ impl<S: Socket> Server<S> {
         }))
     }
 
-    /// The budget of the endpoint, which pays for the first polls of the handlers of the
-    /// connection ([`First`](crate::bind::server::First)).
-    pub fn budget(&self) -> Budget {
-        S::with(&self.connection.shared, |state| state.budget.clone())
-    }
-
     /// Closes the connection with `deadline`, as [`server::Http3::shutdown`] does.
     pub fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
         self.connection
@@ -445,7 +440,31 @@ impl<S: Socket> Server<S> {
     /// Ends the connection, as [`shutdown`](Self::shutdown) does with no deadline, and waits for
     /// its end: the drain of each exchange in flight, so drop or finish them first. Gives the end
     /// of the connection.
-    pub async fn close(self) -> Result<Closed, Error> {
+    pub async fn close(mut self) -> Result<Closed, Error> {
+        Serves::close(&mut self).await
+    }
+
+    fn release(&self) -> Option<Closed> {
+        self.connection.look(|core| core.server().ok()?.release()).flatten()
+    }
+}
+
+impl<S: Socket> Serves for Server<S> {
+    type Exchange = Exchange<S>;
+
+    async fn request(&mut self) -> Result<Option<Exchange<S>>, Error> {
+        Self::request(self).await
+    }
+
+    fn budget(&self) -> Budget {
+        S::with(&self.connection.shared, |state| state.budget.clone())
+    }
+
+    fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
+        Self::shutdown(self, deadline)
+    }
+
+    async fn close(&mut self) -> Result<Closed, Error> {
         let never = Deadline::at(Instant::new(S::now().domain(), u64::MAX));
         // A connection that ended refuses the shutdown, and gives its end.
         let _ended = self.shutdown(never);
@@ -459,10 +478,6 @@ impl<S: Socket> Server<S> {
             Ok(closed) => Ok(closed),
             Err(error) => self.release().ok_or(error),
         }
-    }
-
-    fn release(&self) -> Option<Closed> {
-        self.connection.look(|core| core.server().ok()?.release()).flatten()
     }
 }
 
@@ -1011,6 +1026,28 @@ impl<B: Share<Connection = server::Http>, S: Socket> fmt::Debug for Any<B, S> {
     }
 }
 
+/// The call of an exchange of one of the versions. It polls the call in its place, so the arguments of
+/// the call move one time: a small response has no time for a second move.
+enum Either<A, B> {
+    Stream(A),
+    Quic(B),
+}
+
+impl<A: Future, B: Future<Output = A::Output>> Future for Either<A, B> {
+    type Output = A::Output;
+
+    #[expect(unsafe_code, reason = "the call stays in its pinned place")]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<A::Output> {
+        // SAFETY: the call is pinned with its enum: nothing moves it out, and the enum has no `Drop`.
+        unsafe {
+            match self.get_unchecked_mut() {
+                Self::Stream(call) => Pin::new_unchecked(call).poll(cx),
+                Self::Quic(call) => Pin::new_unchecked(call).poll(cx),
+            }
+        }
+    }
+}
+
 /// Runs `$call` on the exchange of each version, as `$exchange`.
 macro_rules! each {
     ($any:expr, $exchange:ident => $call:expr) => {
@@ -1048,8 +1085,16 @@ impl<B: Share<Connection = server::Http>, S: Socket> Any<B, S> {
     }
 
     /// Sends a whole response: its head, with the length of `data`, and `data` as its body.
-    pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
-        each!(self, exchange => exchange.respond_with(status, fields, data).await)
+    pub fn respond_with(
+        &mut self,
+        status: Status,
+        fields: &[Field<'_>],
+        data: &Lease,
+    ) -> impl Future<Output = Result<(), Error>> {
+        match self {
+            Self::Stream(exchange) => Either::Stream(exchange.respond_with(status, fields, data)),
+            Self::Quic(exchange) => Either::Quic(exchange.respond_with(status, fields, data)),
+        }
     }
 
     /// Sends a streaming head: on HTTP/1.1, only chunked framing carries trailers.

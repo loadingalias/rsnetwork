@@ -48,7 +48,7 @@ pub(crate) mod sealed {
         /// A cell that the handles of one connection share.
         type Cell<X>;
         /// The pointer that the handles of one connection share.
-        type Rc<X>: Clone + Deref<Target = X>;
+        type Rc<X>: Clone + Deref<Target = X> + Unpin;
         /// The pointer of a handle that does not keep the connection.
         type Weak<X>;
 

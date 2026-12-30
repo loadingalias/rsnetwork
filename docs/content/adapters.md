@@ -184,11 +184,11 @@ the first handle that waits for a place, and a new driver when the driver ends. 
 loop did not take yet costs the other handles no turn. A wake of each handle at each event costs
 work for each stream at each turn. A wake of only the driver stalls the others.
 
-Call `own_io` if your server loop takes the next request immediately and starts a task for each HTTP/2 handler.
-The Tokio and rsasync servers use this mode. The loop moves the bytes of all streams.
-A handler that needs room waits for the loop. It does no socket I/O.
-The next `request` call can send output from several streams together.
+`bind::server::serve` is the request loop of the Tokio and the rsasync server. It polls each HTTP/2 handler one
+time, and starts a task for each handler that waits. The loop moves the bytes of all streams, so one
+write can send the output of several streams. A handler that needs room waits for the loop. It does no socket I/O.
 
+Call `own_io` if you write such a loop with `request`: it takes the next request immediately.
 Call `yield_drive` before you run an HTTP/2 handler in the loop itself.
 Otherwise, the handler can wait for the task that runs it.
 Dropping a pending `request` releases the drive so a waiting handler can finish during shutdown.
@@ -221,9 +221,12 @@ reaches each binding at once.
 3. For HTTP/2 clients, implement `bind::client::Spawn`. Return a task handle from `spawn(driver)`.
    Run `driver.run()` on the caller's runtime. Implement `cancel` for the last handle and `join` for close.
    Cancelling the wait must leave the task available for another join.
-4. Name the types of the binding as aliases of the types of `rsnetwork::bind`, on the socket of
+4. For servers, implement `bind::server::Task` for a handle that cancels a task. Return it from
+   `spawn(handler)`, which runs `handler` on the caller's runtime. Give `handler` back if the runtime has no
+   room. Run `bind::server::serve` in the task of each connection.
+5. Name the types of the binding as aliases of the types of `rsnetwork::bind`, on the socket of
    each connection of the core.
-5. Mount a handler on an exchange of the server. Use `Exchange::mount(&adapter, &handler)` for an
+6. Mount a handler on an exchange of the server. Use `Exchange::mount(&adapter, &handler)` for an
    `http`-typed handler, and `Exchange::mount_tower(&adapter, &service, reader)` for a Tower
    service. A caller-driven host uses `server::Http::mount` and `mount_tower` instead: see
    [use your own event loop](tower.md#use-your-own-event-loop).

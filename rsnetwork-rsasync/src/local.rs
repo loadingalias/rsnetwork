@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rsasync::driver::TcpOptions;
 use rsasync::local::{TcpListener, TcpStream};
 use rsasync::runtime::{Handle, WorkerId};
-use rsasync::task::{JoinHandle, SpawnRefused, spawn_local};
+use rsasync::task::{CancelHandle, JoinHandle, SpawnRefused, spawn_local};
+use rsnetwork::bind::server::Task;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
@@ -411,17 +412,19 @@ impl Start {
     }
 }
 
-/// A refused spawn returns the handler to the connection task.
-pub(crate) fn spawn_handler<F>(
-    handler: F,
-    token: server::Token<TcpStream>,
-) -> Result<rsasync::task::CancelHandle, impl Future<Output = ()>>
-where
-    F: Future<Output = Result<(), Error>> + 'static,
-{
-    spawn_local(server::handle(handler, token))
-        .map(|task| task.cancel_handle())
-        .map_err(SpawnRefused::into_inner)
+/// The task of a handler that waits.
+pub(crate) struct Handler(CancelHandle);
+
+impl<F: Future<Output = ()> + 'static> Task<F> for Handler {
+    fn spawn(handler: F) -> Result<Self, F> {
+        spawn_local(handler)
+            .map(|task| Self(task.cancel_handle()))
+            .map_err(SpawnRefused::into_inner)
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
 }
 
 /// The next connection of `source` for the worker with the index `worker`.
@@ -472,9 +475,13 @@ where
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(Rc::new(tally), |tally| tally.cancel());
     let serve = move |stream, ending| {
-        let mut connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
-        connection.own_io();
-        let task = spawn_local(server::run(connection, handler.clone(), spawn_handler, ending)).ok()?;
+        let connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
+        let task = spawn_local(server::run::<TcpStream, Handler, _, _, _>(
+            connection,
+            handler.clone(),
+            ending,
+        ))
+        .ok()?;
         Some(task.cancel_handle())
     };
     let next = async |source: &mut Source| next(source, worker).await;

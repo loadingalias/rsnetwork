@@ -11,7 +11,8 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use rsasync::movable::{TcpListener, TcpStream};
-use rsasync::task::{JoinHandle, Reason, SpawnRefused, spawn_movable, spawn_movable_spread};
+use rsasync::task::{CancelHandle, JoinHandle, Reason, SpawnRefused, spawn_movable, spawn_movable_spread};
+use rsnetwork::bind::server::Task;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::server::Http as Core;
@@ -199,17 +200,19 @@ impl Drop for Server {
     }
 }
 
-/// A refused spawn returns the handler to the connection task.
-pub(crate) fn spawn_handler<F>(
-    handler: F,
-    token: server::Token<TcpStream>,
-) -> Result<rsasync::task::CancelHandle, impl Future<Output = ()>>
-where
-    F: Future<Output = Result<(), Error>> + Send + 'static,
-{
-    spawn_movable(server::handle(handler, token))
-        .map(|task| task.cancel_handle())
-        .map_err(SpawnRefused::into_inner)
+/// The task of a handler that waits.
+pub(crate) struct Handler(CancelHandle);
+
+impl<F: Future<Output = ()> + Send + 'static> Task<F> for Handler {
+    fn spawn(handler: F) -> Result<Self, F> {
+        spawn_movable(handler)
+            .map(|task| Self(task.cancel_handle()))
+            .map_err(SpawnRefused::into_inner)
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
 }
 
 /// Accepts the connections of `listener` with the places of `tally` until the close, and then
@@ -230,10 +233,14 @@ where
     // A cancel of this task, as at the drop of the server, cancels the task of each connection.
     let tally = DropGuard::new(Arc::new(tally), |tally| tally.cancel());
     let serve = move |stream, ending| {
-        let mut connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
-        connection.own_io();
+        let connection = Http::new(make().ok()?, stream, pools.clone()).ok()?;
         // Start the connection on a parked worker when one is available.
-        let task = spawn_movable_spread(server::run(connection, handler.clone(), spawn_handler, ending)).ok()?;
+        let task = spawn_movable_spread(server::run::<TcpStream, Handler, _, _, _>(
+            connection,
+            handler.clone(),
+            ending,
+        ))
+        .ok()?;
         Some(task.cancel_handle())
     };
     let next = async |listener: &mut TcpListener| server::accepted(listener.accept()).await;

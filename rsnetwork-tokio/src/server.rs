@@ -7,20 +7,18 @@ use core::future::{pending, poll_fn};
 use core::mem::{replace, take};
 use core::num::NonZeroUsize;
 use core::pin::pin;
-use core::task::{Poll, ready};
+use core::task::Poll;
 use core::time::Duration;
 use std::panic;
 use std::sync::Arc;
 
-use rsnetwork::bind::server::{First, Polled};
-use rsnetwork::capacity::Budget;
+use rsnetwork::bind::server::{Serves, Task, serve};
 use rsnetwork::drive::Error;
-use rsnetwork::message::Version;
 use rsnetwork::server::{Advertisement, AltSvc, Http as Core};
 use rsnetwork::time::Deadline;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 
 use crate::{Clock, Pools, Socket};
 
@@ -84,37 +82,16 @@ pub type Exchange = rsnetwork::bind::quic::http3::Any<Socket<Core>, crate::udp::
 #[cfg(feature = "websocket")]
 pub type WebSocket = rsnetwork::bind::websocket::Socket<Exchange>;
 
-/// A server connection that the tasks of a [`Server`] serve: over TCP, or over QUIC.
-trait Serves: Clone + Send + 'static {
-    /// The next request, or `None` when the connection takes no more requests.
-    fn next(&mut self) -> impl Future<Output = Result<Option<Exchange>, Error>> + Send;
+/// The task of a handler that waits.
+struct Handler(AbortHandle);
 
-    /// The budget that pays for the first polls of the handlers.
-    fn budget(&self) -> Budget;
-
-    /// Starts the shutdown with `deadline`. A connection that ended refuses it.
-    fn shutdown(&self, deadline: Deadline);
-
-    /// Ends the connection, and gives whether it ended with no error.
-    fn end(self) -> impl Future<Output = bool> + Send;
-}
-
-impl Serves for Http {
-    async fn next(&mut self) -> Result<Option<Exchange>, Error> {
-        Ok(self.request().await?.map(Exchange::Stream))
+impl<F: Future<Output = ()> + Send + 'static> Task<F> for Handler {
+    fn spawn(handler: F) -> Result<Self, F> {
+        Ok(Self(tokio::spawn(handler).abort_handle()))
     }
 
-    fn budget(&self) -> Budget {
-        Self::budget(self).clone()
-    }
-
-    fn shutdown(&self, deadline: Deadline) {
-        // A connection that ended refuses the shutdown, and its next request gives the end.
-        let _refused = Self::shutdown(self, deadline);
-    }
-
-    async fn end(self) -> bool {
-        self.close().await.is_ok_and(|closed| closed.result.is_ok())
+    fn cancel(&self) {
+        self.0.abort();
     }
 }
 
@@ -190,12 +167,15 @@ impl Server {
             let (stream, _) = accepted.ok()?;
             let mut core = make().ok()?;
             core.advertise(Arc::clone(&advertised));
-            let mut connection = Http::new(core, stream, pools.clone()).ok()?;
-            connection.own_io();
-            Some(connection)
+            Http::new(core, stream, pools.clone()).ok()
+        };
+        let handler = Arc::new(handler);
+        let serve = move |connection, signal| {
+            let handler = Arc::clone(&handler);
+            run(connection, move |exchange| handler(Exchange::Stream(exchange)), signal)
         };
         Self {
-            task: tokio::spawn(accept(next, connections_max.get(), Arc::new(handler), signal)),
+            task: tokio::spawn(accept(next, connections_max.get(), serve, signal)),
             close,
             advert,
             http3: None,
@@ -250,7 +230,12 @@ impl Server {
             port: endpoint.local_addr().port(),
             max_age,
         }));
-        let task = tokio::spawn(accept(next, usize::MAX, Arc::new(handler), self.close.subscribe()));
+        let handler = Arc::new(handler);
+        let serve = move |connection, signal| {
+            let handler = Arc::clone(&handler);
+            run(connection, move |exchange| handler(Exchange::Quic(exchange)), signal)
+        };
+        let task = tokio::spawn(accept(next, usize::MAX, serve, self.close.subscribe()));
         self.http3 = Some((task, endpoint));
     }
 }
@@ -275,23 +260,21 @@ async fn join(task: &mut JoinHandle<Report>) -> Report {
 enum Event<C> {
     /// The next connection, or `None` when it could not start.
     Accepted(Option<C>),
-    Ended(Result<Ended, JoinError>),
+    Ended(Result<Option<bool>, JoinError>),
     Close,
 }
 
-/// Serves each connection that `next` gives in a task of its own until the close of the server, which
-/// `signal` gives, and then drains and joins them. A server that dropped aborts this task, and each
-/// connection aborts with it.
-async fn accept<C, H, F>(
+/// Runs `serve` in a task of its own for each connection that `next` gives, until the close of the
+/// server, which `signal` gives, and then drains and joins them. A server that dropped aborts this task,
+/// and each connection aborts with it.
+async fn accept<C, F>(
     mut next: impl AsyncFnMut() -> Option<C>,
     connections_max: usize,
-    handler: Arc<H>,
+    serve: impl Fn(C, watch::Receiver<Option<Deadline>>) -> F,
     mut signal: watch::Receiver<Option<Deadline>>,
 ) -> Report
 where
-    C: Serves,
-    H: Fn(Exchange) -> F + Send + Sync + 'static,
-    F: Future<Output = Result<(), Error>> + Send + 'static,
+    F: Future<Output = Option<bool>> + Send + 'static,
 {
     let mut tasks = JoinSet::new();
     let mut report = Report::default();
@@ -319,7 +302,7 @@ where
             Event::Accepted(None) => report.refused = report.refused.saturating_add(1),
             Event::Accepted(Some(connection)) => {
                 report.accepted = report.accepted.saturating_add(1);
-                tasks.spawn(run(connection, Arc::clone(&handler), signal.clone()));
+                tasks.spawn(serve(connection, signal.clone()));
             }
         }
     }
@@ -332,161 +315,46 @@ where
     report
 }
 
-/// What the task of a connection waits for.
-enum Next<F: Future> {
-    /// The handler of a request of HTTP/2 or HTTP/3 had its first poll.
-    Polled(Polled<F, Exchange>),
-    /// A request of HTTP/1.1, or the end of the requests.
-    Request(Result<Option<Exchange>, Error>),
-}
-
-/// How the task of a connection ended.
-enum Ended {
-    /// The connection and each of its handlers ended with no error.
-    Served,
-    /// The connection or a handler ended with an error, or a handler panicked.
-    Failed,
-    /// The deadline of the close of the server came first.
-    Aborted,
-}
-
-/// Serves `connection` until the deadline of the close of the server. At that deadline, the
-/// connection drops with its HTTP/1.1 handler, and each HTTP/2 handler aborts. The task ends
-/// after each handler ended, so no handler outlives the close.
-async fn run<C, H, F>(connection: C, handler: Arc<H>, signal: watch::Receiver<Option<Deadline>>) -> Ended
+/// Serves `connection` until the deadline of the close of the server, which `signal` gives, as [`serve`]
+/// says.
+async fn run<C, H, F>(mut connection: C, handler: H, signal: watch::Receiver<Option<Deadline>>) -> Option<bool>
 where
     C: Serves,
-    H: Fn(Exchange) -> F,
+    H: Fn(C::Exchange) -> F,
     F: Future<Output = Result<(), Error>> + Send + 'static,
 {
-    let mut handlers = JoinSet::new();
-    let served = {
-        let mut expired = pin!(expiry(connection.clone(), signal.clone()));
-        let mut served = pin!(serve(connection, handler, &mut handlers));
-        let mut waits = false;
-        poll_fn(|cx| {
-            // The close goes first, so no handler gets a request in a poll that starts after it. A task
-            // keeps its waker, so the wait for the close needs one poll before the close: each one takes a
-            // lock that all connections share.
-            let expired = (!replace(&mut waits, true) || signal.has_changed().unwrap_or(true))
-                && expired.as_mut().poll(cx).is_ready();
-            match served.as_mut().poll(cx) {
-                Poll::Pending if expired => Poll::Ready(None),
-                served => served.map(Some),
-            }
-        })
-        .await
-    };
-    match served {
-        Some(true) => Ended::Served,
-        Some(false) => Ended::Failed,
-        None => {
-            handlers.abort_all();
-            while handlers.join_next().await.is_some() {}
-            Ended::Aborted
-        }
-    }
+    let expiry = pin!(expiry(connection.clone(), signal));
+    serve::<Socket<Core>, Handler, _, _, _>(&mut connection, handler, expiry).await
 }
 
 /// Starts the shutdown of `connection` at the close of the server, which `signal` gives, and waits for
 /// its deadline. A server that drops gives none: its accept task then aborts this task.
-async fn expiry(connection: impl Serves, mut signal: watch::Receiver<Option<Deadline>>) {
-    let deadline = signal
-        .wait_for(Option::is_some)
-        .await
-        .ok()
-        .and_then(|deadline| *deadline);
+async fn expiry(connection: impl Serves, signal: watch::Receiver<Option<Deadline>>) {
+    let mut closes = signal.clone();
+    let mut closed = pin!(closes.wait_for(Option::is_some));
+    let mut waits = false;
+    let deadline = poll_fn(|cx| {
+        // A task keeps its waker, so the wait for the close needs one poll before the close: each one
+        // takes a lock that all connections share.
+        if replace(&mut waits, true) && !signal.has_changed().unwrap_or(true) {
+            return Poll::Pending;
+        }
+        closed.as_mut().poll(cx).map(|deadline| *deadline.ok()?)
+    })
+    .await;
     let Some(deadline) = deadline else {
         return pending().await;
     };
-    connection.shutdown(deadline);
+    // A connection that ended refuses the shutdown, and its next request gives the end.
+    let _refused = connection.shutdown(deadline);
     tokio::time::sleep_until(Clock.tokio(deadline)).await;
 }
 
-/// Serves `connection`: it runs `handler` for each request, and then drives the rest of the
-/// connection. The first poll of each HTTP/2 and HTTP/3 handler runs here, and a handler that
-/// waits is a task of `handlers`. Gives whether the connection and each handler ended with no
-/// error.
-async fn serve<C, H, F>(mut connection: C, handler: Arc<H>, handlers: &mut JoinSet<Result<(), Error>>) -> bool
-where
-    C: Serves,
-    H: Fn(Exchange) -> F,
-    F: Future<Output = Result<(), Error>> + Send + 'static,
-{
-    let mut failed = false;
-    let mut first = First::new(&connection.budget());
-    loop {
-        // An ended handler leaves the set here, so its end adds no turn of the loop.
-        while let Some(handled) = handlers.try_join_next() {
-            failed |= !matches!(handled, Ok(Ok(())));
-        }
-        let next = {
-            let mut request = pin!(connection.next());
-            poll_fn(|cx| {
-                ready!(first.pace(cx));
-                Poll::Ready(match request.as_mut().poll(cx) {
-                    Poll::Ready(Ok(Some(exchange)))
-                        if !matches!(exchange.head().version(), Version::Http10 | Version::Http11) =>
-                    {
-                        Next::Polled(first.poll(cx, &mut &*handler, exchange))
-                    }
-                    Poll::Ready(request) => Next::Request(request),
-                    Poll::Pending => {
-                        // A connection that waits holds no place for a handler.
-                        first.rest();
-                        return Poll::Pending;
-                    }
-                })
-            })
-            .await
-        };
-        match next {
-            // A handler that completes in its first poll needs no task.
-            Next::Polled(Polled::Done(handled)) => failed |= handled.is_err(),
-            Next::Polled(Polled::Panicked) => failed = true,
-            Next::Polled(Polled::Waiting(waiting)) => drop(handlers.spawn(waiting)),
-            // With no place, the handler starts in its task.
-            Next::Polled(Polled::Refused(exchange)) => drop(handlers.spawn(handler(exchange))),
-            // An HTTP/1.1 handler runs in this task.
-            Next::Request(Ok(Some(exchange))) => failed |= handler(exchange).await.is_err(),
-            Next::Request(Ok(None)) => break,
-            Next::Request(Err(_)) => {
-                failed = true;
-                break;
-            }
-        }
-    }
-    // The connection takes no more requests: each handler ends, and then the connection releases.
-    while let Some(handled) = handlers.join_next().await {
-        failed |= !matches!(handled, Ok(Ok(())));
-    }
-    !failed & connection.end().await
-}
-
-impl Serves for crate::quic::Http3 {
-    async fn next(&mut self) -> Result<Option<Exchange>, Error> {
-        Ok(self.request().await?.map(Exchange::Quic))
-    }
-
-    fn budget(&self) -> Budget {
-        Self::budget(self)
-    }
-
-    fn shutdown(&self, deadline: Deadline) {
-        // A connection that ended refuses the shutdown, and its next request gives the end.
-        let _refused = Self::shutdown(self, deadline);
-    }
-
-    async fn end(self) -> bool {
-        self.close().await.is_ok_and(|closed| closed.result.is_ok())
-    }
-}
-
 /// Adds the end of a connection task to `report`. A task that panicked failed.
-fn record(report: &mut Report, ended: Result<Ended, JoinError>) {
+fn record(report: &mut Report, ended: Result<Option<bool>, JoinError>) {
     match ended {
-        Ok(Ended::Served) => {}
-        Ok(Ended::Aborted) => report.aborted = report.aborted.saturating_add(1),
-        Ok(Ended::Failed) | Err(_) => report.failed = report.failed.saturating_add(1),
+        Ok(Some(true)) => {}
+        Ok(None) => report.aborted = report.aborted.saturating_add(1),
+        Ok(Some(false)) | Err(_) => report.failed = report.failed.saturating_add(1),
     }
 }

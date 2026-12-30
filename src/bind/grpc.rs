@@ -1,7 +1,7 @@
 //! gRPC calls on a shared HTTP/2 client of a binding: the calls of [`grpc::Call`], each of which
 //! awaits the progress that it needs.
 
-use super::client::{Carry as _, ENDED, Exchange, Http2, Spawn};
+use super::client::{Carry as _, Exchange, Http2, Spawn};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
 use crate::drive::{Error, queued};
 use crate::grpc::{self, Piece, Reply};
@@ -41,49 +41,56 @@ impl<B: Spawn> Call<B> {
     /// while the message before waits for the output.
     pub async fn send(&mut self, message: &Lease) -> Result<(), Error> {
         let (call, stream) = (&mut self.call, self.exchange.stream);
-        let sent = self.exchange.handle.until(Waits::Stream(stream), |client, now| {
-            queued(call.send(client.carried(), message, now))
-        });
-        sent.await?.ok_or(ENDED)
+        self.exchange
+            .handle
+            .until(Waits::Stream(stream), |client, now| {
+                queued(call.send(client.carried(), message, now))
+            })
+            .await
     }
 
     /// Queues `message` as the last message, as [`grpc::Call::send_last`] does.
     pub async fn send_last(&mut self, message: &Lease) -> Result<(), Error> {
         let (call, stream) = (&mut self.call, self.exchange.stream);
-        let sent = self.exchange.handle.until(Waits::Stream(stream), |client, now| {
-            queued(call.send_last(client.carried(), message, now))
-        });
-        sent.await?.ok_or(ENDED)
+        self.exchange
+            .handle
+            .until(Waits::Stream(stream), |client, now| {
+                queued(call.send_last(client.carried(), message, now))
+            })
+            .await
     }
 
     /// Ends the request with no more messages.
     pub async fn finish(&mut self) -> Result<(), Error> {
         let (call, stream) = (&mut self.call, self.exchange.stream);
-        let finished = self.exchange.handle.until(Waits::Stream(stream), |client, now| {
-            queued(call.finish(client.carried(), now))
-        });
-        finished.await?.ok_or(ENDED)
+        self.exchange
+            .handle
+            .until(Waits::Stream(stream), |client, now| {
+                queued(call.finish(client.carried(), now))
+            })
+            .await
     }
 
     /// Gives the next piece of the response when it arrives, as [`grpc::Call::next`] does: bytes
     /// of a message, or the end of the call.
     pub async fn next(&mut self) -> Result<Piece, Error> {
         let (call, stream) = (&mut self.call, self.exchange.stream);
-        let next = self
-            .exchange
+        self.exchange
             .handle
-            .until(Waits::Stream(stream), |client, now| call.next(client.carried(), now));
-        next.await?.ok_or(ENDED)
+            .until(Waits::Stream(stream), |client, now| call.next(client.carried(), now))
+            .await
     }
 
     /// Collects the rest of the current message, or the next message, into `region`, or gives the
     /// end of the call, as [`grpc::Call::collect`] does. It waits until the message is complete.
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Reply, Error> {
         let (call, stream) = (&mut self.call, self.exchange.stream);
-        let collected = self.exchange.handle.until(Waits::Stream(stream), |client, now| {
-            call.collect(client.carried(), now, region)
-        });
-        collected.await?.ok_or(ENDED)
+        self.exchange
+            .handle
+            .until(Waits::Stream(stream), |client, now| {
+                call.collect(client.carried(), now, region)
+            })
+            .await
     }
 
     /// The head of the response, with the initial metadata, after the first read that took it.

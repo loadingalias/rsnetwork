@@ -169,61 +169,67 @@ fn tower_asks_for_a_request_body_that_the_router_holds_and_refuses_one_that_it_d
 
 #[test]
 fn tower_echoes_http2_request_data_and_trailers_and_contains_a_handler_panic() {
-    on_each_runtime(|| async {
-        let (listener, address) = support::listener().await;
-        async fn broken() -> StatusCode {
-            panic!("application panic");
-        }
-        let app = Router::new()
-            .route("/echo", post(|request: Request| async move { request.into_body() }))
-            .route("/panic", get(broken));
-        let server = Server::serve_tower(
-            listener,
-            NonZeroUsize::MIN,
-            support::pools(&support::budget()),
-            || Ok(connection(support::core_h2_server)),
-            Adapter::new(HEAD, &support::budget()),
-            app,
-        );
-        let client = support::h2_client(Transport::Plain, address).await;
-        let head = rsnetwork::client::Request {
-            target: Target::new(b"/panic").unwrap(),
-            ..support::get(b"/")
-        };
-        let mut broken = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
-        assert_eq!(broken.response().await.unwrap_err().kind(), Kind::Uncertain);
-        drop(broken);
-        let head = rsnetwork::client::Request {
-            method: Method::POST,
-            target: Target::new(b"/echo").unwrap(),
-            length: None,
-            ..support::get(b"/")
-        };
-        let mut exchange = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
-        exchange.write(&Lease::from(b"from peer".as_slice())).await.unwrap();
-        exchange
-            .finish_with_trailers(&[Field::new(b"x-final", b"yes").unwrap()])
-            .await
-            .unwrap();
-        assert_eq!(exchange.response().await.unwrap().status().code(), 200);
-        let mut seen = Vec::new();
-        loop {
-            match exchange.next().await.unwrap() {
-                Part::Data(bytes) => seen.extend_from_slice(bytes.as_ref()),
-                Part::End(Outcome::Complete(Some(trailers))) => {
-                    assert!(trailers.fields().eq([Field::new(b"x-final", b"yes").unwrap()]));
-                    break;
+    // The handler panics in the task of its connection, and then in a task of its own.
+    for waits in [false, true] {
+        on_each_runtime(move || async move {
+            let (listener, address) = support::listener().await;
+            async fn broken(waits: bool) -> StatusCode {
+                if waits {
+                    tokio::task::yield_now().await;
                 }
-                other => panic!("expected the echoed trailers, got {other:?}"),
+                panic!("application panic");
             }
-        }
-        assert_eq!(seen, b"from peer");
-        drop(exchange);
-        client.close().await.unwrap();
-        let report = server.close(Clock.deadline(PATIENCE)).await;
-        assert_eq!(report.accepted, 1);
-        assert_eq!(report.failed, 1);
-    });
+            let app = Router::new()
+                .route("/echo", post(|request: Request| async move { request.into_body() }))
+                .route("/panic", get(move || broken(waits)));
+            let server = Server::serve_tower(
+                listener,
+                NonZeroUsize::MIN,
+                support::pools(&support::budget()),
+                || Ok(connection(support::core_h2_server)),
+                Adapter::new(HEAD, &support::budget()),
+                app,
+            );
+            let client = support::h2_client(Transport::Plain, address).await;
+            let head = rsnetwork::client::Request {
+                target: Target::new(b"/panic").unwrap(),
+                ..support::get(b"/")
+            };
+            let mut broken = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
+            assert_eq!(broken.response().await.unwrap_err().kind(), Kind::Uncertain);
+            drop(broken);
+            let head = rsnetwork::client::Request {
+                method: Method::POST,
+                target: Target::new(b"/echo").unwrap(),
+                length: None,
+                ..support::get(b"/")
+            };
+            let mut exchange = client.send(&head, Clock.deadline(PATIENCE)).await.unwrap();
+            exchange.write(&Lease::from(b"from peer".as_slice())).await.unwrap();
+            exchange
+                .finish_with_trailers(&[Field::new(b"x-final", b"yes").unwrap()])
+                .await
+                .unwrap();
+            assert_eq!(exchange.response().await.unwrap().status().code(), 200);
+            let mut seen = Vec::new();
+            loop {
+                match exchange.next().await.unwrap() {
+                    Part::Data(bytes) => seen.extend_from_slice(bytes.as_ref()),
+                    Part::End(Outcome::Complete(Some(trailers))) => {
+                        assert!(trailers.fields().eq([Field::new(b"x-final", b"yes").unwrap()]));
+                        break;
+                    }
+                    other => panic!("expected the echoed trailers, got {other:?}"),
+                }
+            }
+            assert_eq!(seen, b"from peer");
+            drop(exchange);
+            client.close().await.unwrap();
+            let report = server.close(Clock.deadline(PATIENCE)).await;
+            assert_eq!(report.accepted, 1);
+            assert_eq!(report.failed, 1);
+        });
+    }
 }
 
 #[test]

@@ -24,7 +24,7 @@ use crate::tls::{ExportError, Negotiated};
 use crate::value::Field;
 
 /// The refusal of a call after the connection ended.
-pub(super) const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
+pub(super) const ENDED: Error = <client::Http1 as Streams>::ENDED;
 
 /// A connection of the core that carries a client of one version: the client itself, or a
 /// `client::Http` after the server selected that version. The calls of this module take either.
@@ -463,28 +463,25 @@ impl<B: Spawn> Http2<B> {
                 "the deadline is not on the clock of the client",
             ));
         }
-        let sent = {
-            let mut sent = pin!(
-                self.handle
-                    .until(Waits::Place(None), |client, now| { open(client.carried(), now) })
-            );
-            let mut timer = pin!(B::Timer::default());
-            poll_fn(|cx| {
-                if let Poll::Ready(sent) = sent.as_mut().poll(cx) {
-                    return Poll::Ready(sent);
-                }
-                match B::expired(cx, lifetime, timer.as_mut()) {
-                    Ok(false) => Poll::Pending,
-                    Ok(true) => Poll::Ready(Err(Error::new(
-                        Kind::Deadline,
-                        "the deadline came before the request went out",
-                    ))),
-                    Err(error) => Poll::Ready(Err(error)),
-                }
-            })
-            .await
-        };
-        sent?.ok_or(ENDED)
+        let mut sent = pin!(
+            self.handle
+                .until(Waits::Place(None), |client, now| open(client.carried(), now))
+        );
+        let mut timer = pin!(B::Timer::default());
+        poll_fn(|cx| {
+            if let Poll::Ready(sent) = sent.as_mut().poll(cx) {
+                return Poll::Ready(sent);
+            }
+            match B::expired(cx, lifetime, timer.as_mut()) {
+                Ok(false) => Poll::Pending,
+                Ok(true) => Poll::Ready(Err(Error::new(
+                    Kind::Deadline,
+                    "the deadline came before the request went out",
+                ))),
+                Err(error) => Poll::Ready(Err(error)),
+            }
+        })
+        .await
     }
 
     /// The exchange of `stream`, a stream of this connection.
@@ -557,32 +554,35 @@ impl<B: Spawn> Exchange<B> {
     /// before waits for the output.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
         let stream = self.stream;
-        let written = self.handle.until(Waits::Stream(stream), |client, now| {
-            queued(client.carried().write(stream, data, now))
-        });
-        written.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |client, now| {
+                queued(client.carried().write(stream, data, now))
+            })
+            .await
     }
 
     /// Ends the request body.
     pub async fn finish(&mut self) -> Result<(), Error> {
         let stream = self.stream;
-        let finished = self.handle.until(Waits::Stream(stream), |client, now| {
-            queued(client.carried().finish(stream, now))
-        });
-        finished.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |client, now| {
+                queued(client.carried().finish(stream, now))
+            })
+            .await
     }
 
     /// Ends the request body with `trailers`, as [`finish`](Self::finish) does. Refuses as
     /// [`client::Http2::finish_with_trailers`] does.
     pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
         let stream = self.stream;
-        let finished = self.handle.until(Waits::Place(Some(stream)), |client, now| {
-            Ok(client
-                .carried()
-                .finish_with_trailers(stream, trailers, now)?
-                .then_some(()))
-        });
-        finished.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Place(Some(stream)), |client, now| {
+                Ok(client
+                    .carried()
+                    .finish_with_trailers(stream, trailers, now)?
+                    .then_some(()))
+            })
+            .await
     }
 
     /// Gives the next informational (1xx) head when it arrives, as
@@ -590,34 +590,35 @@ impl<B: Spawn> Exchange<B> {
     /// informational head before it.
     pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
         let stream = self.stream;
-        let next = self.handle.until(Waits::Stream(stream), |client, now| {
-            let client = client.carried();
-            Ok(match client.informational(stream, now)? {
-                Some(next) => Some(Some(next)),
-                None => client.response(stream, now)?.map(|_| None),
+        self.handle
+            .until(Waits::Stream(stream), |client, now| {
+                let client = client.carried();
+                Ok(match client.informational(stream, now)? {
+                    Some(next) => Some(Some(next)),
+                    None => client.response(stream, now)?.map(|_| None),
+                })
             })
-        });
-        next.await?.ok_or(ENDED)
+            .await
     }
 
     /// Gives the response head when it arrives. Refuses as [`client::Http2::response`] does, for
     /// example with [`Kind::Deadline`] at the deadline.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
         let stream = self.stream;
-        let response = self.handle.until(Waits::Stream(stream), |client, now| {
-            client.carried().response(stream, now)
-        });
-        response.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |client, now| {
+                client.carried().response(stream, now)
+            })
+            .await
     }
 
     /// Gives the next part of the response body as a view of its received region, with no copy,
     /// or its end with its outcome. Only `Outcome::Complete` makes the body complete.
     pub async fn next(&mut self) -> Result<Part, Error> {
         let stream = self.stream;
-        let part = self
-            .handle
-            .until(Waits::Stream(stream), |client, now| client.carried().next(stream, now));
-        part.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |client, now| client.carried().next(stream, now))
+            .await
     }
 
     /// Copies the next bytes of the response body into the free capacity of `region`, or gives
@@ -625,10 +626,11 @@ impl<B: Spawn> Exchange<B> {
     /// [`Read::Wait`].
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
         let stream = self.stream;
-        let read = self.handle.until(Waits::Stream(stream), |client, now| {
-            Ok(client.carried().read_into(stream, now, region)?.ended())
-        });
-        read.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |client, now| {
+                Ok(client.carried().read_into(stream, now, region)?.ended())
+            })
+            .await
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until
@@ -636,10 +638,11 @@ impl<B: Spawn> Exchange<B> {
     /// [`Collect::Complete`] holds a complete body.
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
         let stream = self.stream;
-        let collected = self.handle.until(Waits::Stream(stream), |client, now| {
-            Ok(client.carried().collect(stream, now, region)?.ended())
-        });
-        collected.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |client, now| {
+                Ok(client.carried().collect(stream, now, region)?.ended())
+            })
+            .await
     }
 
     /// The bytes of the response body that the exchange gave so far. After a deadline, this is
@@ -659,10 +662,11 @@ impl<B: Spawn> Exchange<B> {
     /// does. It waits while the output has no room.
     pub async fn prioritize(&mut self, priority: Priority) -> Result<(), Error> {
         let stream = self.stream;
-        let sent = self.handle.until(Waits::Place(Some(stream)), |client, now| {
-            Ok(client.carried().prioritize(stream, priority, now)?.then_some(()))
-        });
-        sent.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Place(Some(stream)), |client, now| {
+                Ok(client.carried().prioritize(stream, priority, now)?.then_some(()))
+            })
+            .await
     }
 }
 

@@ -26,7 +26,7 @@ use core::cell::Cell;
 use core::task::Waker;
 use std::collections::VecDeque;
 
-use crate::drive::Error;
+use crate::drive::{Error, Kind};
 use crate::host::{Io, Wait, leave_order};
 use crate::message::Stream;
 
@@ -34,6 +34,9 @@ use crate::message::Stream;
 ///
 /// [`server::Http`]: crate::server::Http
 pub trait Streams: Io + sealed::Sealed {
+    /// The refusal of a call after the connection ended.
+    const ENDED: Error = Error::new(Kind::Misuse, "the connection ended: make a new client");
+
     /// Gives each stream that changed since the last call. An HTTP/1.1 client has no stream.
     fn changed(&mut self, _each: impl FnMut(Stream)) {}
 
@@ -684,6 +687,8 @@ impl Streams for crate::client::Http {
 }
 
 impl Streams for crate::server::Http {
+    const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
+
     fn changed(&mut self, each: impl FnMut(Stream)) {
         Self::changed(self, each);
     }

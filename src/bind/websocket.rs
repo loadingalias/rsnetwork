@@ -199,10 +199,9 @@ impl<B: Share<Connection = crate::server::Http>> Duplex for server::Exchange<B> 
         &self,
         mut call: impl FnMut(&mut dyn Carrier, Instant) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
-        let called = self
-            .handle
-            .until(self.sending(), |server, now| call(&mut (server, self.stream), now));
-        called.await?.ok_or(ENDED)
+        self.handle
+            .until(self.sending(), |server, now| call(&mut (server, self.stream), now))
+            .await
     }
 
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut B::Timer>) -> Result<bool, Error> {
@@ -258,10 +257,9 @@ impl<B: Share<Connection: Carry<client::Http1> + Streams>> Duplex for Upgraded<B
         &self,
         mut call: impl FnMut(&mut dyn Carrier, Instant) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
-        let called = self
-            .0
-            .until(Waits::Connection, |client, now| call(client.carried(), now));
-        called.await?.ok_or(ENDED)
+        self.0
+            .until(Waits::Connection, |client, now| call(client.carried(), now))
+            .await
     }
 
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut B::Timer>) -> Result<bool, Error> {
@@ -308,10 +306,11 @@ impl<B: Spawn> Duplex for Exchange<B> {
         &self,
         mut call: impl FnMut(&mut dyn Carrier, Instant) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
-        let called = self.handle.until(Waits::Stream(self.stream), |client, now| {
-            call(&mut (client.carried(), self.stream), now)
-        });
-        called.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(self.stream), |client, now| {
+                call(&mut (client.carried(), self.stream), now)
+            })
+            .await
     }
 
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut B::Timer>) -> Result<bool, Error> {

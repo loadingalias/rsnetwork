@@ -3,13 +3,10 @@
 //! Tower service.
 
 use core::fmt;
-use core::panic::AssertUnwindSafe;
 use core::pin::Pin;
 #[cfg(feature = "tower")]
-use core::task::ready;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, ready};
 use std::io;
-use std::panic::catch_unwind;
 #[cfg(feature = "http")]
 use std::sync::Arc;
 
@@ -20,7 +17,9 @@ use super::Wait;
 use super::{Handle, Share};
 use crate::body::{Collect, Part, Read};
 use crate::buffer::{BufferMut, Lease, WriteLoan};
-use crate::drive::{Error, Kind, queued};
+use crate::drive::{Error, queued};
+#[cfg(feature = "http")]
+use crate::host::shared::Streams;
 use crate::host::shared::{Registration, Waits};
 use crate::host::{Io as _, Pools};
 #[cfg(feature = "tower")]
@@ -35,143 +34,12 @@ use crate::time::{Deadline, Instant};
 use crate::tls::{ExportError, Negotiated};
 use crate::value::{Field, Status};
 
-/// The refusal of a call after the connection ended.
-const ENDED: Error = Error::new(Kind::Misuse, "the connection ended");
+/// The refusal of a read of the body after its connection ended.
+#[cfg(feature = "http")]
+const ENDED: Error = <server::Http as Streams>::ENDED;
 
-/// The first polls that a connection makes before it lets the other tasks of its thread run.
-const FIRST_POLLS_MAX: u32 = 32;
-
-/// The first poll of each handler of one connection, in the task of the connection.
-///
-/// A handler that completes in its first poll, such as the handler of a small response, costs no
-/// task: its calls queue its response, and the next turn of the connection sends it. A handler
-/// that waits keeps its pinned place as a [`Waiting`], for a task of its own. So the part of a
-/// handler before its first wait runs in the task of its connection. A handler that computes for
-/// long lets the other streams of its connection run when it yields first.
-///
-/// A place costs one allocation, which the budget pays for. The handlers of one poll of the
-/// connection use the same place, and [`rest`](Self::rest) frees it.
-pub struct First<F> {
-    budget: Budget,
-    /// The free place of the next handler.
-    place: Option<Place<F>>,
-    /// The first polls since the task let the other tasks run.
-    polls: u32,
-}
-
-/// The pinned place of one handler, with its charge.
-struct Place<F> {
-    handler: Pin<Box<Option<F>>>,
-    _charge: Permit,
-}
-
-/// What the first poll of a handler gave. `E` is its exchange.
-pub enum Polled<F: Future, E> {
-    /// The handler completed with this output.
-    Done(F::Output),
-    /// The handler panicked. It dropped, as the task of a handler that panics drops it.
-    Panicked,
-    /// The handler waits: give it a task.
-    Waiting(Waiting<F>),
-    /// The budget or the allocator refused the place. No handler took the exchange.
-    Refused(E),
-}
-
-/// A handler that waits after its first poll, in its pinned place.
-pub struct Waiting<F>(Place<F>);
-
-impl<F: Future> Future for Waiting<F> {
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let handler = self.0.handler.as_mut().as_pin_mut();
-        handler.expect("a handler that waits is in its place").poll(cx)
-    }
-}
-
-impl<F> fmt::Debug for Waiting<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Waiting").finish_non_exhaustive()
-    }
-}
-
-impl<F: Future, E> fmt::Debug for Polled<F, E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Done(_) => "Done",
-            Self::Panicked => "Panicked",
-            Self::Waiting(_) => "Waiting",
-            Self::Refused(_) => "Refused",
-        })
-    }
-}
-
-impl<F> fmt::Debug for First<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("First").finish_non_exhaustive()
-    }
-}
-
-impl<F: Future> First<F> {
-    /// The first polls of the handlers of one connection. `budget` pays for each place.
-    pub fn new(budget: &Budget) -> Self {
-        Self {
-            budget: budget.clone(),
-            place: None,
-            polls: 0,
-        }
-    }
-
-    /// Lets the other tasks of the thread run after each 32 first polls: then it gives
-    /// [`Poll::Pending`] one time, and wakes the task of `cx`. Call it before each request.
-    pub fn pace(&mut self, cx: &Context<'_>) -> Poll<()> {
-        if self.polls < FIRST_POLLS_MAX {
-            return Poll::Ready(());
-        }
-        self.polls = 0;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-
-    /// Starts `handler` with `exchange` and polls it one time, in the task of the caller, and gives
-    /// what the poll gave. A handler that panics is contained here, as a task contains it.
-    pub fn poll<E>(&mut self, cx: &mut Context<'_>, handler: &mut impl FnMut(E) -> F, exchange: E) -> Polled<F, E> {
-        let place = self.place.take().or_else(|| {
-            let charge = self.budget.reserve(size_of::<Option<F>>() as u64).ok()?;
-            // `Box::try_new(None)` copies the whole size of a handler.
-            let place = Box::try_new_uninit().ok()?;
-            Some(Place {
-                handler: Box::into_pin(Box::write(place, None)),
-                _charge: charge,
-            })
-        });
-        let Some(mut place) = place else {
-            return Polled::Refused(exchange);
-        };
-        self.polls += 1;
-        let polled = catch_unwind(AssertUnwindSafe(|| {
-            place.handler.set(Some(handler(exchange)));
-            let handler = place.handler.as_mut().as_pin_mut();
-            handler.expect("the place holds the handler").poll(cx)
-        }));
-        if matches!(polled, Ok(Poll::Pending)) {
-            return Polled::Waiting(Waiting(place));
-        }
-        // The handler drops in its place, which the next handler takes.
-        place.handler.set(None);
-        self.place = Some(place);
-        match polled {
-            Ok(Poll::Ready(output)) => Polled::Done(output),
-            _ => Polled::Panicked,
-        }
-    }
-
-    /// Frees the place. Call it when the connection waits for its next request, so a connection
-    /// that waits holds no place.
-    pub fn rest(&mut self) {
-        self.place = None;
-    }
-}
+mod serve;
+pub use serve::{Handling, Serves, Task, serve};
 
 /// One server connection on the transport of a binding, for HTTP/1.1 and HTTP/2.
 ///
@@ -236,12 +104,6 @@ impl<B: Share<Connection = server::Http>> Http<B> {
         })
     }
 
-    /// The budget of the pools of the connection, which pays for the [`First`] polls of its
-    /// handlers.
-    pub fn budget(&self) -> &Budget {
-        self.pools.budget()
-    }
-
     /// Makes the calls of [`request`](Self::request) the owner of the I/O of the connection, for
     /// a loop that calls `request` again soon after each request and runs each handler of HTTP/2
     /// in a task of its own, as the server of a binding does. Only the loop moves the bytes.
@@ -250,7 +112,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     pub fn own_io(&mut self) {
         if self.owner.is_none() {
             self.owner = Some(self.handle.own());
-            let charge = self.budget().reserve(size_of::<B::Timer>() as u64).ok();
+            let charge = self.pools.budget().reserve(size_of::<B::Timer>() as u64).ok();
             self.timer = charge.and_then(|charge| {
                 let timer = Box::try_new(B::Timer::default()).ok()?;
                 Some((Box::into_pin(timer), charge))
@@ -264,25 +126,21 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// Refuses as [`server::Http::request`] does.
     pub async fn request(&mut self) -> Result<Option<Exchange<B>>, Error> {
         // The other requests of one receive come with no turn.
-        let mut request = self.owner.as_ref().and_then(|owner| {
-            B::with(&self.handle.0, |state| {
-                let link = state.owned(owner)?;
-                link.socket.connection_mut().waiting(&self.pools)
-            })
-        });
-        if request.is_none() {
-            // The request goes straight to its place here, so the layers of the call move no head.
-            let call = |server: &mut server::Http, now| {
-                request = server.request(now)?;
-                Ok((request.is_some() || server.ended()).then_some(()))
-            };
-            match &mut self.owner {
-                Some(owner) => {
-                    let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
-                    self.handle.until_owned(owner, timer, call).await
-                }
-                None => self.handle.until(Waits::Connection, call).await,
-            }?;
+        if let Some(exchange) = Serves::waiting(self) {
+            return Ok(Some(exchange));
+        }
+        let mut request = None;
+        // The request goes straight to its place here, so the layers of the call move no head.
+        let call = |server: &mut server::Http, now| {
+            request = server.request(now)?;
+            Ok((request.is_some() || server.ended()).then_some(()))
+        };
+        match &mut self.owner {
+            Some(owner) => {
+                let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
+                self.handle.until_owned(owner, timer, call).await?;
+            }
+            None => self.handle.until(Waits::Connection, call).await?,
         }
         match &mut request {
             Some((_, head)) if matches!(head.version(), Version::Http2 | Version::Http3) => {}
@@ -329,7 +187,53 @@ impl<B: Share<Connection = server::Http>> Http<B> {
     /// or finish them first. It also waits for the client, which can read slowly, or, on HTTP/2,
     /// never answer the PING of the close. To bound that wait, call [`shutdown`](Self::shutdown)
     /// with a deadline first. Then it closes the transport. Gives the end of the connection.
-    pub async fn close(self) -> Result<Closed, Error> {
+    pub async fn close(mut self) -> Result<Closed, Error> {
+        Serves::close(&mut self).await
+    }
+}
+
+impl<B: Share<Connection = server::Http>> Serves for Http<B> {
+    type Exchange = Exchange<B>;
+
+    fn own_io(&mut self) {
+        Self::own_io(self);
+    }
+
+    fn yield_drive(&self) {
+        Self::yield_drive(self);
+    }
+
+    async fn request(&mut self) -> Result<Option<Exchange<B>>, Error> {
+        Self::request(self).await
+    }
+
+    fn waiting(&mut self) -> Option<Exchange<B>> {
+        let owner = self.owner.as_ref()?;
+        let (stream, head) = B::with(&self.handle.0, |state| {
+            state.owned(owner)?.socket.connection_mut().waiting(&self.pools)
+        })?;
+        Some(Exchange {
+            handle: self.handle.clone(),
+            stream,
+            head,
+            #[cfg(feature = "http")]
+            regions: 0,
+        })
+    }
+
+    fn concurrent(exchange: &Exchange<B>) -> bool {
+        matches!(exchange.head.version(), Version::Http2 | Version::Http3)
+    }
+
+    fn budget(&self) -> Budget {
+        self.pools.budget().clone()
+    }
+
+    fn shutdown(&self, deadline: Deadline) -> Result<(), Error> {
+        Self::shutdown(self, deadline)
+    }
+
+    async fn close(&mut self) -> Result<Closed, Error> {
         let now = B::now();
         let never = Deadline::at(Instant::new(now.domain(), u64::MAX));
         self.yield_drive();
@@ -339,7 +243,7 @@ impl<B: Share<Connection = server::Http>> Http<B> {
             server.request(now)?;
             Ok(server.release())
         });
-        let closed = released.await?.ok_or(ENDED)?;
+        let closed = released.await?;
         self.handle.close().await;
         Ok(closed)
     }
@@ -389,70 +293,76 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// while the output has no room.
     pub async fn accept(&mut self) -> Result<(), Error> {
         let stream = self.stream;
-        let accepted = self.handle.until(self.sending(), |server, now| {
-            Ok(server.accept(stream, now)?.then_some(()))
-        });
-        accepted.await?.ok_or(ENDED)
+        self.handle
+            .until(self.sending(), |server, now| {
+                Ok(server.accept(stream, now)?.then_some(()))
+            })
+            .await
     }
 
     /// Sends the head of `response`, as [`server::Http::respond`] does. It waits while the output
     /// has no room, in the order of the exchanges that wait.
     pub async fn respond(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
-        let responded = self.handle.until(Waits::Head(stream), |server, now| {
-            Ok(server.respond(stream, response, now)?.then_some(()))
-        });
-        responded.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Head(stream), |server, now| {
+                Ok(server.respond(stream, response, now)?.then_some(()))
+            })
+            .await
     }
 
     /// Sends a whole response, as [`server::Http::respond_with`] does. It waits as
     /// [`respond`](Self::respond) does.
-    pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
+    pub fn respond_with(
+        &mut self,
+        status: Status,
+        fields: &[Field<'_>],
+        data: &Lease,
+    ) -> impl Future<Output = Result<(), Error>> {
         let stream = self.stream;
-        let responded = self.handle.until(Waits::Head(stream), |server, now| {
+        self.handle.until(Waits::Head(stream), move |server, now| {
             Ok(server.respond_with(stream, status, fields, data, now)?.then_some(()))
-        });
-        responded.await?.ok_or(ENDED)
+        })
     }
 
     /// Sends a streaming head, as [`server::Http::respond_streaming`] does: on HTTP/1.1, only
     /// chunked framing carries trailers.
     pub async fn respond_streaming(&mut self, response: &Response<'_>) -> Result<(), Error> {
         let stream = self.stream;
-        let responded = self.handle.until(Waits::Head(stream), |server, now| {
-            Ok(server.respond_streaming(stream, response, now)?.then_some(()))
-        });
-        responded.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Head(stream), |server, now| {
+                Ok(server.respond_streaming(stream, response, now)?.then_some(()))
+            })
+            .await
     }
 
     /// Queues `data` as the next bytes of the response body, with no copy. It waits while the
     /// output has no room for it.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
         let stream = self.stream;
-        let written = self
-            .handle
-            .until(self.sending(), |server, now| queued(server.write(stream, data, now)));
-        written.await?.ok_or(ENDED)
+        self.handle
+            .until(self.sending(), |server, now| queued(server.write(stream, data, now)))
+            .await
     }
 
     /// Ends the response body: the handler is complete, and [`delivery`](Self::delivery) tracks
     /// the rest. It waits while the output has no room.
     pub async fn finish(&mut self) -> Result<(), Error> {
         let stream = self.stream;
-        let finished = self
-            .handle
-            .until(self.sending(), |server, now| queued(server.finish(stream, now)));
-        finished.await?.ok_or(ENDED)
+        self.handle
+            .until(self.sending(), |server, now| queued(server.finish(stream, now)))
+            .await
     }
 
     /// Ends the response body with `trailers`, as [`finish`](Self::finish) does. On HTTP/1.1,
     /// only a chunked body carries them.
     pub async fn finish_with_trailers(&mut self, trailers: &[Field<'_>]) -> Result<(), Error> {
         let stream = self.stream;
-        let finished = self.handle.until(Waits::Place(Some(stream)), |server, now| {
-            Ok(server.finish_with_trailers(stream, trailers, now)?.then_some(()))
-        });
-        finished.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Place(Some(stream)), |server, now| {
+                Ok(server.finish_with_trailers(stream, trailers, now)?.then_some(()))
+            })
+            .await
     }
 
     /// Gives the next part of the request body as a view of its received region, with no copy,
@@ -466,20 +376,22 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// [`Read::Wait`].
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
         let stream = self.stream;
-        let read = self.handle.until(Waits::Stream(stream), |server, now| {
-            Ok(server.read_into(stream, now, region)?.ended())
-        });
-        read.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |server, now| {
+                Ok(server.read_into(stream, now, region)?.ended())
+            })
+            .await
     }
 
     /// Collects the request body into `region`, whose free capacity bounds it. It waits until the
     /// body ends or no longer fits, so it never gives [`Collect::More`].
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
         let stream = self.stream;
-        let collected = self.handle.until(Waits::Stream(stream), |server, now| {
-            Ok(server.collect(stream, now, region)?.ended())
-        });
-        collected.await?.ok_or(ENDED)
+        self.handle
+            .until(Waits::Stream(stream), |server, now| {
+                Ok(server.collect(stream, now, region)?.ended())
+            })
+            .await
     }
 
     /// Cancels the exchange, as [`server::Http::cancel`] does: the client sees an incomplete
@@ -527,8 +439,7 @@ impl<B: Share<Connection = server::Http>> Exchange<B> {
 async fn next_part<B: Share<Connection = server::Http>>(handle: &Handle<B>, stream: Stream) -> Result<Part, Error> {
     handle
         .until(Waits::Stream(stream), |server, now| server.next(stream, now))
-        .await?
-        .ok_or(ENDED)
+        .await
 }
 
 impl<B: Share<Connection = server::Http>> Drop for Exchange<B> {
