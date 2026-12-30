@@ -729,6 +729,34 @@ fn a_head_keeps_the_charge_of_its_own_bytes_until_it_drops() {
     assert_eq!(server.budget.available(), idle);
 }
 
+/// A request whose head finds no memory goes up as a refusal, never as a request with a field missing. The field `a`
+/// has 16,304 bytes, more than the connection charged for its heads: `0` as it is, and as a Huffman string, in which
+/// it is five zero bits (RFC 7541, Appendix B).
+#[test]
+fn a_head_that_finds_no_memory_is_refused_and_loses_no_field() {
+    let settings = Settings {
+        max_header_list_size: 64 * 1024,
+        ..SETTINGS
+    };
+    let plain = [&b"\x00\x01a\x7f\xb1\x7e"[..], &[b'0'; 16_304]].concat();
+    let huffman = [&b"\x00\x01a\xff\xcf\x4e"[..], &[0; 10_190]].concat();
+    for field in [plain, huffman] {
+        let request = |stream| frame(0x1, 0x5, stream, &[C31_PLAIN, &field].concat());
+        let mut server = Peer::server_with(Limits { settings, ..LIMITS });
+        let rest = server
+            .budget
+            .reserve(server.budget.available())
+            .expect("the rest of the budget");
+        server.receive(&request(1));
+        assert_eq!(server.drive().0, Some(Seen::Headers(1, true, Err(Refusal::Capacity))));
+        drop(rest);
+        server.receive(&request(3));
+        let mut expected = lines(&C31_LINES).expect("the lines");
+        expected.push((b"a".to_vec(), vec![b'0'; 16_304]));
+        assert_eq!(server.drive().0, Some(Seen::Headers(3, true, Ok(expected))));
+    }
+}
+
 /// A header block split over HEADERS and CONTINUATION frames decodes as one block (RFC 9113,
 /// section 4.3), with the lines of RFC 7541, C.3.1. The HEADERS frame has padding and the
 /// deprecated priority fields, which the connection skips. The input arrives in one region and

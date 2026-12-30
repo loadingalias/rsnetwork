@@ -570,6 +570,7 @@ impl Sink for Lines<'_> {
     #[inline(always)]
     fn room(&mut self, len: usize) -> Option<&mut [u8]> {
         if !self.reserve(len) {
+            self.head.refuse(Refusal::Capacity);
             return None;
         }
         Some(&mut self.head.bytes[self.head.len..])

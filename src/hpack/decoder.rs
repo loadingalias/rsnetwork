@@ -37,7 +37,8 @@ pub struct Decoder {
 pub trait Sink {
     /// The free room after the bytes of the sink, of at least `len` bytes: the decoder writes the
     /// next Huffman string to its start. `None` when the memory for it is not available: the
-    /// decoder then gives the sink no more lines, and keeps its table in step.
+    /// decoder then gives the sink no more lines, and keeps its table in step. The block still gives
+    /// `Ok`, so the sink must keep that its lines are not complete.
     fn room(&mut self, len: usize) -> Option<&mut [u8]>;
 
     /// Takes the name of the next line.
