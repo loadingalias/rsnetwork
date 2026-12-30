@@ -68,7 +68,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, PoolError, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, Lease, PoolError, WriteLoan};
 use rstypes::capacity::{Acquirer, Budget, Permit};
 use rstypes::time::Deadline;
 
@@ -329,7 +329,7 @@ pub struct Outbound {
     regions: VecDeque<Queued>,
     /// The slot that the small frames of an engine fill, one after the other. Its bytes go after
     /// `regions`. They become a region there when the host takes them, or when another region comes.
-    open: Option<Backing>,
+    open: Option<WriteLoan<Backing>>,
     /// The body bytes in the open slot.
     open_payload: usize,
     limit: usize,
@@ -456,7 +456,7 @@ impl Outbound {
     }
 
     fn open_len(&self) -> usize {
-        self.open.as_ref().map_or(0, Backing::initialized)
+        self.open.as_ref().map_or(0, |slot| slot.filled().len())
     }
 
     /// Finds `room` free bytes for the next [`fill`](Self::fill): in the open slot, or else in the one that
@@ -466,14 +466,14 @@ impl Outbound {
         room: usize,
         slot: impl FnOnce() -> Result<Option<Backing>, E>,
     ) -> Result<bool, E> {
-        let fits = |slot: &Backing| slot.capacity() - slot.initialized() >= room;
+        let fits = |slot: &WriteLoan<Backing>| slot.capacity() - slot.filled().len() >= room;
         if self.open.as_ref().is_some_and(fits) {
             return Ok(self.open_len() > 0 || self.room(1));
         }
         if !self.room(1) {
             return Ok(false);
         }
-        let Some(slot) = slot()?.filter(fits) else {
+        let Some(slot) = slot()?.map(WriteLoan::new).filter(fits) else {
             return Ok(false);
         };
         self.freeze();
@@ -484,11 +484,12 @@ impl Outbound {
     /// Adds the bytes that `write` puts into the open slot, after [`fits`](Self::fits) found their
     /// room. `payload` of them are body bytes.
     pub(crate) fn fill(&mut self, payload: usize, write: impl FnOnce(&mut WriteLoan<Backing>)) {
-        let mut slot = WriteLoan::new(self.open.take().expect("`fits` found the room"));
-        write(&mut slot);
-        self.pushed = self.pushed.strict_add(slot.filled().len() as u64);
+        // The slot stays in its place: a move right after a write waits for that write.
+        let slot = self.open.as_mut().expect("`fits` found the room");
+        let before = slot.filled().len();
+        write(slot);
+        self.pushed = self.pushed.strict_add((slot.filled().len() - before) as u64);
         self.open_payload += payload;
-        self.open = Some(slot.into_inner());
     }
 
     /// Makes the bytes of the open slot a region of the queue. The rest of the slot stays open.
@@ -497,19 +498,19 @@ impl Outbound {
         if len > 0
             && let Some(slot) = self.open.take()
         {
-            let (region, rest) = slot.freeze_prefix(len).expect("the slot holds its bytes");
+            let (region, rest) = slot.into_inner().freeze_prefix(len).expect("the slot holds its bytes");
             self.regions.push_back(Queued {
                 region: Some(region),
                 len,
                 payload: core::mem::take(&mut self.open_payload),
             });
-            self.open = Some(rest);
+            self.open = Some(WriteLoan::new(rest));
         }
     }
 
     /// Gives the open slot back when it has no bytes.
     pub(crate) fn rest(&mut self) {
-        self.open.take_if(|slot| slot.initialized() == 0);
+        self.open.take_if(|slot| slot.filled().is_empty());
     }
 
     /// The bytes that the queue took, since it was made.
@@ -527,7 +528,7 @@ impl Outbound {
     #[cfg(feature = "tls")]
     pub(crate) fn first(&self, mut len: usize) -> impl Iterator<Item = &[u8]> + Clone {
         let regions = self.regions.iter().filter_map(|queued| queued.region.as_ref());
-        let parts = regions.map(Lease::bytes).chain(self.open.iter().map(Backing::bytes));
+        let parts = regions.map(Lease::bytes).chain(self.open.iter().map(WriteLoan::filled));
         parts.map_while(move |part| {
             let part = &part[..part.len().min(len)];
             len -= part.len();
@@ -1206,6 +1207,9 @@ pub(crate) const HANDSHAKE_RESET: Error =
     Error::new(Kind::Partial, "the transport reset before the TLS handshake completed");
 
 /// The kind of an [`Error`]. Each kind has its own recovery.
+// The eight bytes fill the padding of an `Error`. A result moves right after its store, and the load of
+// eight bytes waits for a store of one.
+#[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// The caller broke a contract of the API, or gave a configuration that cannot work. Correct

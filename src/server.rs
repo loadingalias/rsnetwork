@@ -55,6 +55,7 @@ use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
+use std::io::Write as _;
 use std::sync::Arc;
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, Pool, WriteLoan};
@@ -286,28 +287,35 @@ impl Advertisement {
         });
         self.0.store(word, Ordering::Relaxed);
     }
+}
 
-    /// The field for a response with `fields`, whose value goes to `out`. Gives `None` with no
-    /// endpoint, and when the handler gave its own `alt-svc` field.
-    fn field<'a>(&self, fields: &[Field<'_>], out: &'a mut [u8; 40]) -> Option<Field<'a>> {
-        let word = self.0.load(Ordering::Relaxed);
+/// The [`Advertisement`] of a connection, and the `alt-svc` value of its last word: only a change
+/// writes the value again.
+#[derive(Debug)]
+struct Advertised {
+    shared: Arc<Advertisement>,
+    word: u64,
+    /// A port of 5 digits and an age of 15 make 31 bytes.
+    value: [u8; 32],
+    len: usize,
+}
+
+impl Advertised {
+    /// The `alt-svc` value for a response with `fields`. Gives `None` with no endpoint, and when the
+    /// handler gave its own `alt-svc` field.
+    fn value(&mut self, fields: &[Field<'_>]) -> Option<&[u8]> {
+        let word = self.shared.0.load(Ordering::Relaxed);
         let port = word & u64::from(u16::MAX);
         if port == 0 || fields.iter().any(|field| field.name.eq_ignore_ascii_case(b"alt-svc")) {
             return None;
         }
-        let (mut port_digits, mut age_digits) = ([0; 20], [0; 20]);
-        let parts: [&[u8]; 4] = [
-            b"h3=\":",
-            h1::digits(port, 10, &mut port_digits),
-            b"\"; ma=",
-            h1::digits(word >> 16, 10, &mut age_digits),
-        ];
-        let mut len = 0;
-        for part in parts {
-            out[len..len + part.len()].copy_from_slice(part);
-            len += part.len();
+        if word != self.word {
+            let mut free = &mut self.value[..];
+            write!(free, "h3=\":{port}\"; ma={}", word >> 16).expect("the longest value has 31 bytes");
+            let free = free.len();
+            (self.word, self.len) = (word, self.value.len() - free);
         }
-        Some(Field::trusted(b"alt-svc", &out[..len]))
+        Some(&self.value[..self.len])
     }
 }
 
@@ -438,7 +446,7 @@ pub struct Http {
     /// The transport failed.
     reset: bool,
     /// The HTTP/3 endpoint that each response advertises.
-    advertised: Option<Arc<Advertisement>>,
+    advertised: Option<Advertised>,
     failure: Option<Error>,
     cleanup: Option<Error>,
     /// The connection can drop.
@@ -838,7 +846,12 @@ impl Http {
     /// head, while it has one. A response whose fields have their own `alt-svc` field keeps it, and
     /// gets no second one.
     pub fn advertise(&mut self, advertisement: Arc<Advertisement>) {
-        self.advertised = Some(advertisement);
+        self.advertised = Some(Advertised {
+            shared: advertisement,
+            word: 0,
+            value: [0; 32],
+            len: 0,
+        });
     }
 
     /// Gives each stream whose exchange changed since the last call: a part or the end of its

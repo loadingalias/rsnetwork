@@ -8,6 +8,7 @@
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
+use std::sync::Arc;
 
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
@@ -19,7 +20,7 @@ use rsnetwork::h2::{self, Connection, Event, Message, Role};
 use rsnetwork::host::{Io, Wait};
 use rsnetwork::hpack::FieldLine;
 use rsnetwork::message::{Stream, Version};
-use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Response};
+use rsnetwork::server::{Advertisement, AltSvc, Cleartext, Closed, Delivery, Http, Limits, Response};
 use rsnetwork::time::{Deadline, Instant};
 use rsnetwork::value::{Field, Method, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
@@ -317,6 +318,37 @@ fn the_client_gets_each_status_and_each_length_that_the_server_gave() {
         let sent = (!matches!(code, 204 | 304)).then(|| length.to_string());
         let received = head.fields().get(b"content-length").map(|field| field.value().to_vec());
         assert_eq!((head.status().code(), received), (code, sent.map(String::into_bytes)));
+        assert_matches!(pair.collect(stream, at(0)), (body, Collect::Complete(None)) if body.is_empty());
+    }
+}
+
+/// The wrong implementation that this test catches: a connection that keeps the first `alt-svc` value that it
+/// wrote, after the server moved its HTTP/3 endpoint.
+#[test]
+fn each_change_of_the_http3_endpoint_reaches_the_next_response_of_an_open_connection() {
+    let mut pair = Pair::plain();
+    let advertisement = Arc::<Advertisement>::default();
+    pair.server.advertise(Arc::clone(&advertisement));
+    let endpoint = |port, max_age| Some(AltSvc { port, max_age });
+    for (alt_svc, value) in [
+        (None, None),
+        (endpoint(443, Duration::from_secs(60)), Some("h3=\":443\"; ma=60")),
+        // The longest value: an age has 48 bits.
+        (
+            endpoint(65535, Duration::MAX),
+            Some("h3=\":65535\"; ma=281474976710655"),
+        ),
+        (None, None),
+        (endpoint(8443, Duration::ZERO), Some("h3=\":8443\"; ma=0")),
+    ] {
+        advertisement.set(alt_svc);
+        let stream = pair.send(&get(b"/"), later(), at(0));
+        let (served, _) = pair.request(at(0));
+        pair.answer(served, b"", at(0));
+        pair.server.close(served);
+        let head = pair.response(stream, at(0)).unwrap();
+        let received = head.fields().get(b"alt-svc").map(|field| field.value().to_vec());
+        assert_eq!(received.as_deref(), value.map(str::as_bytes));
         assert_matches!(pair.collect(stream, at(0)), (body, Collect::Complete(None)) if body.is_empty());
     }
 }

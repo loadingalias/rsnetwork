@@ -9,7 +9,7 @@ use crate::body::{Consumer, Outcome};
 use crate::drive::{Accepted, Error, Kind, NO_PLACE, Outbound, misuse, places};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
 use crate::hpack::rest_due;
-use crate::link::{Slots, TWO};
+use crate::link::{Link, Slots, TWO};
 use crate::message::{RequestHead, Shared, Stream};
 use crate::value::{Field, MethodKind, Status};
 
@@ -158,6 +158,19 @@ impl H1 {
     }
 }
 
+/// The engine and the plaintext output queue of the HTTP/1.1 connection of `link`. It borrows only the
+/// link, so a call can borrow the other fields of the server with it.
+#[expect(
+    clippy::unreachable,
+    reason = "`Http` calls an HTTP/1.1 method only after it matched `Protocol::H1`"
+)]
+fn h1_of(link: &mut Link<Protocol>) -> (&mut h1::Server, &mut Outbound) {
+    match link.engine() {
+        (Protocol::H1(server, _), outbound) => (server, outbound),
+        _ => unreachable!("an HTTP/1.1 call comes only on an HTTP/1.1 connection"),
+    }
+}
+
 impl Http {
     /// The exchanges of the connection.
     #[expect(
@@ -167,18 +180,6 @@ impl Http {
     fn h1(&mut self) -> &mut H1 {
         match self.link.engine().0 {
             Protocol::H1(_, h1) => h1,
-            _ => unreachable!("an HTTP/1.1 call comes only on an HTTP/1.1 connection"),
-        }
-    }
-
-    /// The engine and the plaintext output queue.
-    #[expect(
-        clippy::unreachable,
-        reason = "`Http` calls an HTTP/1.1 method only after it matched `Protocol::H1`"
-    )]
-    fn h1_parts(&mut self) -> (&mut h1::Server, &mut Outbound) {
-        match self.link.engine() {
-            (Protocol::H1(server, _), outbound) => (server, outbound),
             _ => unreachable!("an HTTP/1.1 call comes only on an HTTP/1.1 connection"),
         }
     }
@@ -234,7 +235,7 @@ impl Http {
         self.h1_current(stream)
             .map_err(|_| misuse("no request body of the stream waits"))?;
         if !self.h1().accepted && !self.closed {
-            let (engine, outbound) = self.h1_parts();
+            let (engine, outbound) = h1_of(&mut self.link);
             engine.accept_body(outbound)?;
             self.h1().accepted = true;
         }
@@ -255,7 +256,7 @@ impl Http {
         let Response { status, fields, length } = *response;
         let method = self.h1().method;
         let switches = response.switches(method)?;
-        if body.is_some() && !self.h1_parts().1.room(2) {
+        if body.is_some() && !h1_of(&mut self.link).1.room(2) {
             return Ok(false);
         }
         let Some(head) = self.h1().heads.acquire()? else {
@@ -263,12 +264,9 @@ impl Http {
         };
         let base = self.link.accepted().payload;
         let framing = length.map_or(Framing::Chunked, Framing::Length);
-        let mut value = [0; 40];
-        let alt_svc = self
-            .advertised
-            .as_ref()
-            .and_then(|advert| advert.field(fields, &mut value));
-        let (engine, outbound) = self.h1_parts();
+        let alt_svc = self.advertised.as_mut().and_then(|advertised| advertised.value(fields));
+        let alt_svc = alt_svc.map(|value| Field::trusted(b"alt-svc", value));
+        let (engine, outbound) = h1_of(&mut self.link);
         engine.respond_with(outbound, status, (alt_svc, fields), framing, head)?;
         let empty = length == Some(0) || response.bodiless(method);
         if let Some(body) = body.filter(|_| !empty) {
@@ -297,7 +295,7 @@ impl Http {
 
     pub(super) fn h1_write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.h1_responding(stream)?;
-        let (engine, outbound) = self.h1_parts();
+        let (engine, outbound) = h1_of(&mut self.link);
         let sent = engine.send(outbound, data);
         match &sent {
             Ok(()) => self.waits.went(&self.watch, stream),
@@ -311,7 +309,7 @@ impl Http {
 
     pub(super) fn h1_finish(&mut self, stream: Stream, now: Instant) -> Result<(), Error> {
         self.h1_responding(stream)?;
-        let (engine, outbound) = self.h1_parts();
+        let (engine, outbound) = h1_of(&mut self.link);
         engine.finish(outbound)?;
         self.h1_finished();
         self.pump(now).map(drop)
@@ -341,13 +339,13 @@ impl Http {
         now: Instant,
     ) -> Result<bool, Error> {
         self.h1_responding(stream)?;
-        if !self.h1_parts().1.room(1) {
+        if !h1_of(&mut self.link).1.room(1) {
             return Ok(false);
         }
         let Some(region) = self.h1().heads.acquire()? else {
             return Ok(false);
         };
-        let (engine, outbound) = self.h1_parts();
+        let (engine, outbound) = h1_of(&mut self.link);
         // The queue has a place, so a refusal is final: the section is larger than the region.
         engine.finish_with_trailers(outbound, trailers, region)?;
         self.h1_finished();
@@ -380,7 +378,7 @@ impl Http {
             return;
         }
         let error = Error::new(Kind::Cancelled, "the application cancelled the response");
-        self.h1_parts().0.cancel();
+        h1_of(&mut self.link).0.cancel();
         self.fail(error);
         self.watch.reset(stream);
         self.h1_cancelled();
@@ -405,7 +403,7 @@ impl Http {
     }
 
     pub(super) fn h1_shutdown(&mut self, now: Instant) -> Result<(), Error> {
-        self.h1_parts().0.shutdown();
+        h1_of(&mut self.link).0.shutdown();
         if self.h1().state == State::Exchange {
             self.tick(now);
             self.pump(now).map(drop)
@@ -421,7 +419,7 @@ impl Http {
         let Some(region) = self.h1().heads.acquire()? else {
             return Ok(false);
         };
-        let (engine, outbound) = self.h1_parts();
+        let (engine, outbound) = h1_of(&mut self.link);
         engine.respond(outbound, Status(503), &[], Framing::Length(0), region)?;
         engine.finish(outbound)?;
         self.pump(now)?;
@@ -433,7 +431,7 @@ impl Http {
     pub(super) fn h1_before_drive(&mut self) {
         let h1 = self.h1();
         let hold = !h1.body.wants_data() || h1.next.is_some();
-        self.h1_parts().0.hold_body(hold);
+        h1_of(&mut self.link).0.hold_body(hold);
     }
 
     pub(super) fn h1_event(&mut self, event: ServerEvent) {
@@ -461,6 +459,6 @@ impl Http {
         if h1.state == State::Exchange {
             self.h1_cancelled();
         }
-        self.h1_parts().0.cancel();
+        h1_of(&mut self.link).0.cancel();
     }
 }

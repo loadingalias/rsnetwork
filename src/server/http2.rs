@@ -680,8 +680,12 @@ impl Http {
                     }
                 }
             } else if let Stage::Answer(status) = exchange.stage {
-                let head = hpack::Response { status, length: None };
-                let answer = connection.respond(outbound, at, (head, core::iter::empty()), Some(&[]));
+                let head = hpack::Response {
+                    status,
+                    length: None,
+                    alt_svc: None,
+                };
+                let answer = connection.respond(outbound, at, (&head, core::iter::empty()), Some(&[]));
                 if queued(answer)?.is_none() {
                     return Ok(Settled::Full);
                 }
@@ -813,37 +817,27 @@ impl Http {
         let switches = response.switches(method)?;
         message::sendable(fields)?;
         let bodiless = response.bodiless(method);
+        let end_stream = bodiless || (length == Some(0) && end == BodyEnd::Length);
+        // An accepted body gets its 100 before this head.
+        if exchange.expect == Expect::Owed && !self.h2_continue(at)? {
+            return Ok(false);
+        }
         let head = hpack::Response {
             status,
             length: length.filter(|_| !matches!(status.code(), 204 | 304)),
+            alt_svc: self.advertised.as_mut().and_then(|advertised| advertised.value(fields)),
         };
-        let mut value = [0; 40];
-        let alt_svc = self
-            .advertised
-            .as_ref()
-            .and_then(|advert| advert.field(fields, &mut value));
-        let first = alt_svc.map(|field| FieldLine::new(field.name, field.value));
-        let lines = first.into_iter().chain(message::lines(fields));
-        let end_stream = bodiless || (length == Some(0) && end == BodyEnd::Length);
-        // An accepted body gets its 100 before this head.
-        if !self.h2_continue(at)? {
-            return Ok(false);
-        }
         let (connection, _, outbound) = h2_of(&mut self.link);
         let body = body.filter(|_| !end_stream);
         let whole = body.map(Lease::bytes).or_else(|| end_stream.then_some(&[]));
-        let Some(ended) = section(connection.respond(outbound, at, (head, lines), whole))? else {
+        let Some(ended) = section(connection.respond(outbound, at, (&head, message::lines(fields)), whole))? else {
             return Ok(false);
         };
-        let mut flow = Outflow::new(if bodiless { Some(0) } else { length }, ended);
-        if let Some(body) = body {
-            if ended {
-                flow.written = body.initialized() as u64;
-            } else {
-                let id = connection.streams[at].id;
-                flow.write((connection, outbound), id, (Prefix::default(), body), true)?;
-                flow.finished = true;
-            }
+        // A body that did not go with the head waits as the last chunk.
+        let chunk = !ended && body.is_some();
+        if chunk && let Some(body) = body {
+            let id = connection.streams[at].id;
+            connection.prefixed(outbound, id, Prefix::default(), body.clone(), true)?;
         }
         let exchange = &mut connection.streams[at].app;
         // A body that still waits gets no 100 after the final head.
@@ -852,14 +846,21 @@ impl Http {
             exchange.body_bytes = u64::MAX;
         }
         exchange.out = Some(Out {
-            flow,
+            flow: Outflow {
+                length: if bodiless { Some(0) } else { length },
+                written: body.map_or(0, |body| body.initialized() as u64),
+                chunk,
+                last: chunk,
+                finished: ended || chunk,
+                ended,
+            },
             accepted: 0,
             partial: 0,
             complete: false,
             end,
             error: None,
         });
-        if flow.chunk {
+        if chunk {
             self.h2_send_now();
         }
         // The head is in the output queue: the output or the next drive moves it.

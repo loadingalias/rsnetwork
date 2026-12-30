@@ -159,11 +159,7 @@ pub struct RequestHead(RequestForm);
 #[derive(Clone)]
 enum RequestForm {
     H1(Shared<RetainedRequest>),
-    Multiplexed {
-        head: Shared<Head>,
-        version: Version,
-        early: bool,
-    },
+    Multiplexed(Shared<Head>),
 }
 
 #[cfg(feature = "http")]
@@ -171,7 +167,7 @@ impl AsRef<[u8]> for RequestForm {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::H1(head) => head.region.bytes(),
-            Self::Multiplexed { head, .. } => head.bytes(),
+            Self::Multiplexed(head) => head.bytes(),
         }
     }
 }
@@ -205,7 +201,7 @@ impl RequestHead {
     /// The memory of an HTTP/2 or HTTP/3 head, for the next one.
     pub(crate) fn into_multiplexed(self) -> Option<Shared<Head>> {
         match self.0 {
-            RequestForm::Multiplexed { head, .. } => Some(head),
+            RequestForm::Multiplexed(head) => Some(head),
             RequestForm::H1(_) => None,
         }
     }
@@ -221,16 +217,19 @@ impl RequestHead {
         }
     }
 
-    /// The head of an HTTP/2 or HTTP/3 request. A part of it came as QUIC early data when `early` says so.
-    pub(crate) fn multiplexed(head: Shared<Head>, version: Version, early: bool) -> Self {
-        Self(RequestForm::Multiplexed { head, version, early })
+    /// The head of an HTTP/2 or HTTP/3 request, which has no other owner. A part of it came as QUIC early data
+    /// when `early` says so.
+    pub(crate) fn multiplexed(mut head: Shared<Head>, version: Version, early: bool) -> Self {
+        let request = head.alone().expect("a decoded head has one owner");
+        (request.version, request.early) = (version, early);
+        Self(RequestForm::Multiplexed(head))
     }
 
     /// The method. An unknown method stays as it is.
     pub fn method(&self) -> Method<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().method(),
-            RequestForm::Multiplexed { head, .. } => head.method(),
+            RequestForm::Multiplexed(head) => head.method(),
         }
     }
 
@@ -239,7 +238,7 @@ impl RequestHead {
     pub fn target(&self) -> Target<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().target(),
-            RequestForm::Multiplexed { head, .. } => head.target(),
+            RequestForm::Multiplexed(head) => head.target(),
         }
     }
 
@@ -249,7 +248,7 @@ impl RequestHead {
     pub fn authority(&self) -> Option<Authority<'_>> {
         match &self.0 {
             RequestForm::H1(head) => head.head().authority(),
-            RequestForm::Multiplexed { head, .. } => head.authority(),
+            RequestForm::Multiplexed(head) => head.authority(),
         }
     }
 
@@ -261,7 +260,7 @@ impl RequestHead {
                 TargetForm::Absolute { scheme, .. } => Some(scheme),
                 _ => None,
             },
-            RequestForm::Multiplexed { head, .. } => head.scheme(),
+            RequestForm::Multiplexed(head) => head.scheme(),
         }
     }
 
@@ -271,7 +270,7 @@ impl RequestHead {
     pub fn protocol(&self) -> Option<&[u8]> {
         match &self.0 {
             RequestForm::H1(_) => None,
-            RequestForm::Multiplexed { head, .. } => head.protocol(),
+            RequestForm::Multiplexed(head) => head.protocol(),
         }
     }
 
@@ -280,14 +279,14 @@ impl RequestHead {
     pub fn fields(&self) -> Fields<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().fields(),
-            RequestForm::Multiplexed { head, .. } => head.fields(),
+            RequestForm::Multiplexed(head) => head.fields(),
         }
     }
 
     pub(crate) fn expects_continue(&self) -> bool {
         match &self.0 {
             RequestForm::H1(head) => head.head().expects_continue(),
-            RequestForm::Multiplexed { head, .. } => head
+            RequestForm::Multiplexed(head) => head
                 .fields()
                 .named(b"expect")
                 .any(|field| field.value().eq_ignore_ascii_case(b"100-continue")),
@@ -299,7 +298,7 @@ impl RequestHead {
     pub fn length(&self) -> Option<u64> {
         match &self.0 {
             RequestForm::H1(head) => head.head().framing().length(),
-            RequestForm::Multiplexed { head, .. } => head.length(),
+            RequestForm::Multiplexed(head) => head.length(),
         }
     }
 
@@ -307,7 +306,7 @@ impl RequestHead {
     pub fn version(&self) -> Version {
         match &self.0 {
             RequestForm::H1(head) => head.head().version(),
-            RequestForm::Multiplexed { version, .. } => *version,
+            RequestForm::Multiplexed(head) => head.version,
         }
     }
 
@@ -319,17 +318,14 @@ impl RequestHead {
     /// For each other one, wait for the end of the handshake, or answer `425 (Too Early)`: the
     /// client then sends the request again after its handshake.
     pub fn is_early(&self) -> bool {
-        match &self.0 {
-            RequestForm::H1(_) => false,
-            RequestForm::Multiplexed { early, .. } => *early,
-        }
+        matches!(&self.0, RequestForm::Multiplexed(head) if head.early)
     }
 
     /// The HTTP/1.1 head, with the facts that only HTTP/1.1 has, or `None` on HTTP/2 and HTTP/3.
     pub fn h1(&self) -> Option<h1::RequestHead<'_>> {
         match &self.0 {
             RequestForm::H1(head) => Some(head.head()),
-            RequestForm::Multiplexed { .. } => None,
+            RequestForm::Multiplexed(_) => None,
         }
     }
 }

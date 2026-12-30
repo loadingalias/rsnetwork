@@ -219,6 +219,13 @@ impl Head {
         [l0, l1, l2, self.kind.code(), self.flags, s0, s1, s2, s3]
     }
 
+    /// Writes the header after the filled bytes of `out`, which has its room.
+    pub(crate) fn write<B: BufferMut>(&self, out: &mut WriteLoan<B>) {
+        // The length is constant here, so the copy is two stores, and no call.
+        let filled = out.fill_with(|free| free[..HEAD].write_copy_of_slice(&self.encode()));
+        assert_eq!(filled, HEAD, "the header starts at the first free byte");
+    }
+
     /// Checks the rules of section 4.2 and of the frame type in section 6 that the header alone
     /// decides, before any byte of the payload. `max` is the `SETTINGS_MAX_FRAME_SIZE` of the
     /// receiver.
@@ -788,7 +795,7 @@ impl<'a> Frame<'a> {
         if needed > available {
             return Err(WriteError::Full { needed, available });
         }
-        out.fill_from(&head.encode());
+        head.write(out);
         out.fill_from(&fixed[..fixed_len]);
         out.fill_from(variable);
         out.fill_from(&[0; 255][..usize::from(padding)]);

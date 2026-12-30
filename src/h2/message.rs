@@ -23,7 +23,7 @@ use crate::drive::{Error, Kind};
 use crate::hpack::huffman::put;
 use crate::hpack::table::quarter;
 use crate::hpack::{Class, FieldLine, Flow, Sink, Text};
-use crate::message::{Fields, Marks, Shared, charged, lease_size};
+use crate::message::{Fields, Marks, Shared, Version, charged, lease_size};
 use crate::priority::Priority;
 use crate::value::{Authority, Field, Method, Scheme, Status, Target, decimal};
 
@@ -284,6 +284,8 @@ impl Heads {
             priority: None,
             priorities: false,
             refusal: None,
+            version: Version::Http2,
+            early: false,
         };
         Shared::try_new(head).ok()
     }
@@ -361,6 +363,9 @@ pub(crate) struct Head {
     priority: Option<Span>,
     priorities: bool,
     refusal: Option<Refusal>,
+    /// The version of a request, and whether a part of it came as QUIC early data.
+    pub(crate) version: Version,
+    pub(crate) early: bool,
 }
 
 impl Head {

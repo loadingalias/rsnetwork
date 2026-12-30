@@ -5,7 +5,6 @@ use core::fmt;
 use rstypes::buffer::{BufferMut, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 
-use super::huffman::put;
 use super::index::{self, Entries, Entry, FOLDED, Keys, Prediction};
 use super::kept::Kept;
 use super::table::{OVERHEAD, STATIC, STATIC_INDEX, Table, entry_size};
@@ -25,19 +24,25 @@ const ALLOWED: u8 = 3;
 
 /// The first lines of a response: `:status`, and `content-length` when the response has it. They are
 /// an entry of the static table or literals without indexing, as in h2o and nghttp2, because a length
-/// often has a new value: so they need no search, and change no table.
-#[derive(Clone, Copy)]
-pub(crate) struct Response {
+/// often has a new value: so they need no search, and change no table. Then `alt-svc` when the response
+/// has it, as each other line.
+pub(crate) struct Response<'a> {
     pub(crate) status: Status,
     pub(crate) length: Option<u64>,
+    pub(crate) alt_svc: Option<&'a [u8]>,
 }
 
-impl Response {
-    /// The most bytes of the lines: 5 for the status, and 3 and 20 digits for the length.
-    pub(crate) const LEN_MAX: usize = 28;
+impl Response<'_> {
+    /// The most bytes of the status and the length: 5, and 3 and 20 digits.
+    const LEN_MAX: usize = 28;
 
-    /// Writes the lines at the start of `out`, and gives their length.
-    fn write(self, out: &mut [u8]) -> usize {
+    /// The line of `alt-svc`.
+    fn line(&self) -> Option<FieldLine<'_>> {
+        self.alt_svc.map(|value| FieldLine::new(b"alt-svc", value))
+    }
+
+    /// Writes the status and the length at the start of `out`, and gives their length.
+    fn write(&self, out: &mut [u8]) -> usize {
         let code = self.status.code();
         let mut at = match code {
             200 => 1,
@@ -61,11 +66,11 @@ impl Response {
         }
         let mut at = usize::from(at);
         if let Some(length) = self.length {
-            let mut digits = [0; 20];
-            let digits = h1::digits(length, 10, &mut digits);
-            out[at..at + 3].copy_from_slice(&[0x0f, 0x0d, digits.len().to_le_bytes()[0]]);
-            put(&mut out[at + 3..at + 3 + digits.len()], digits);
-            at += 3 + digits.len();
+            // The digits go to their place at once: a copy waits for the store of each one.
+            let len = length.checked_ilog10().map_or(1, |log| log as usize + 1);
+            out[at..at + 3].copy_from_slice(&[0x0f, 0x0d, len.to_le_bytes()[0]]);
+            h1::digits(length, 10, &mut out[at + 3..at + 3 + len]);
+            at += 3 + len;
         }
         at
     }
@@ -152,16 +157,22 @@ impl Encoder {
         self.entries.trim(&self.table);
     }
 
-    /// The longest block that [`encode`](Self::encode) can give for `lines` now: the free bytes
+    /// The longest block that [`block`](Self::block) can give for `head` and `lines` now: the free bytes
     /// that it needs in its output region.
-    pub(crate) fn needed<'a>(&self, lines: impl Iterator<Item = FieldLine<'a>>) -> usize {
+    pub(crate) fn needed<'a>(
+        &self,
+        head: Option<&'a Response<'_>>,
+        lines: impl Iterator<Item = FieldLine<'a>>,
+    ) -> usize {
         let max = self.table.max();
         let updates = self
             .low
             .map_or(0, |low| integer::len(low as u64, 5) + integer::len(max as u64, 5));
+        let fixed = updates + head.map_or(0, |_| Response::LEN_MAX);
         // The largest index in the block: the dynamic table holds at most `max / 32` entries.
         let index = (STATIC.len() + max / OVERHEAD) as u64;
-        lines.fold(updates, |needed, line| {
+        let lines = head.and_then(Response::line).into_iter().chain(lines);
+        lines.fold(fixed, |needed, line| {
             needed
                 .saturating_add(integer::len(index, 4))
                 .saturating_add(string_len(line.name))
@@ -190,7 +201,7 @@ impl Encoder {
         lines: impl Iterator<Item = FieldLine<'a>> + Clone,
         out: &mut WriteLoan<B>,
     ) -> Result<(), EncodeError> {
-        let needed = self.needed(lines.clone());
+        let needed = self.needed(None, lines.clone());
         let available = out.capacity() - out.filled().len();
         if needed > available {
             return Err(EncodeError::Full { needed, available });
@@ -205,11 +216,11 @@ impl Encoder {
         Ok(())
     }
 
-    /// Writes the block of `lines` at the start of `out`, which holds the longest block
+    /// Writes the block of `head` and `lines` at the start of `out`, which holds the longest block
     /// ([`needed`](Self::needed)). Gives its length.
     pub(crate) fn block<'a>(
         &mut self,
-        head: Option<Response>,
+        head: Option<&'a Response<'_>>,
         lines: impl Iterator<Item = FieldLine<'a>>,
         out: &mut [u8],
     ) -> usize {
@@ -225,6 +236,7 @@ impl Encoder {
             at += head.write(&mut out[at..]);
         }
         let mut lower = [0; FOLDED];
+        let lines = head.and_then(Response::line).into_iter().chain(lines);
         for (index, line) in lines.enumerate() {
             at += self.line(index, line, &mut lower, &mut out[at..]);
         }

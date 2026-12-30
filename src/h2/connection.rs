@@ -12,7 +12,7 @@ use rstypes::time::{Deadline, Instant};
 
 use super::frame::{
     self, ACK, ENABLE_PUSH, END_HEADERS, END_STREAM, Entries, ErrorCode, Fixed, Frame, FrameError, HEAD, Head,
-    INITIAL_WINDOW_SIZE, Kind, MAX_STREAM, NO_RFC7540_PRIORITIES, PREFACE, flag,
+    INITIAL_WINDOW_SIZE, Kind, MAX_STREAM, MIN_FRAME_SIZE, NO_RFC7540_PRIORITIES, PREFACE, flag,
 };
 use super::message::{self, Discard, Heads, Refusal};
 use super::stream::{self, Drain, Flow, INITIAL_WINDOW, PREFIX, Prefix, Section, Streams};
@@ -466,7 +466,7 @@ impl<X: Default> Connection<X> {
         if local.initial_window_size > MAX_STREAM {
             return misuse("SETTINGS_INITIAL_WINDOW_SIZE is past 2^31 - 1");
         }
-        if !(frame::MIN_FRAME_SIZE..=frame::MAX_LENGTH).contains(&local.max_frame_size) {
+        if !(MIN_FRAME_SIZE..=frame::MAX_LENGTH).contains(&local.max_frame_size) {
             return misuse("SETTINGS_MAX_FRAME_SIZE is outside 2^14 to 2^24 - 1");
         }
         if !(INITIAL_WINDOW..=MAX_STREAM).contains(&limits.connection_window) {
@@ -847,7 +847,7 @@ impl<X: Default> Connection<X> {
         &mut self,
         outbound: &mut Outbound,
         at: usize,
-        (head, fields): (hpack::Response, impl Iterator<Item = FieldLine<'a>> + Clone),
+        (head, fields): (&'a hpack::Response<'_>, impl Iterator<Item = FieldLine<'a>> + Clone),
         end: Option<&[u8]>,
     ) -> Result<bool, Error> {
         self.writable(outbound)?;
@@ -860,21 +860,9 @@ impl<X: Default> Connection<X> {
         if body.is_some() && !self.mark_room() {
             return Err(FULL);
         }
-        let mut whole = body.is_some();
-        let lines = (Some(head), fields);
-        let sent = match body {
-            Some(body) if !body.is_empty() => match self.block(outbound, stream, lines.clone(), false, body) {
-                // The section can go alone, in the room that DATA leaves free.
-                Err(FULL) => {
-                    whole = false;
-                    self.block(outbound, stream, lines, false, &[])
-                }
-                sent => sent,
-            },
-            _ => self.block(outbound, stream, lines, whole, &[]),
-        };
-        sent?;
-        let len = body.filter(|_| whole).map_or(0, <[u8]>::len);
+        let ends = body.is_some_and(<[u8]>::is_empty);
+        let len = self.block(outbound, stream, (Some(head), fields), ends, body.unwrap_or_default())?;
+        let whole = ends || len > 0;
         if whole {
             self.mark(outbound, stream, narrow(len), true);
         }
@@ -883,37 +871,48 @@ impl<X: Default> Connection<X> {
     }
 
     /// Writes a header block on `stream` as its frames, and then `body` as the DATA frame that ends the
-    /// stream, when it has a byte, in one region.
+    /// stream, when it has a byte, in one region. Gives the bytes of `body` that went: all, or none when only
+    /// the block has room.
     fn block<'a>(
         &mut self,
         outbound: &mut Outbound,
         stream: u32,
-        (head, lines): (Option<hpack::Response>, impl Iterator<Item = FieldLine<'a>> + Clone),
+        (head, lines): (
+            Option<&'a hpack::Response<'_>>,
+            impl Iterator<Item = FieldLine<'a>> + Clone,
+        ),
         end_stream: bool,
-        body: &[u8],
-    ) -> Result<(), Error> {
+        mut body: &[u8],
+    ) -> Result<usize, Error> {
         let max = self.peer.max_frame_size as usize;
-        let needed = self.encoder.needed(lines.clone()) + head.map_or(0, |_| hpack::Response::LEN_MAX);
-        let heads_len = needed.div_ceil(max).max(1).saturating_mul(HEAD);
+        let needed = self.encoder.needed(head, lines.clone());
+        // The most frames, at the smallest `SETTINGS_MAX_FRAME_SIZE`.
+        let heads_len = (needed / MIN_FRAME_SIZE as usize + 1).saturating_mul(HEAD);
         let block_room = needed.saturating_add(heads_len);
-        let room = block_room + if body.is_empty() { 0 } else { HEAD + body.len() };
-        // A section that can be longer than a slot gets a slot of its own.
-        let long = (room > SLOT).then(|| heads(room, &self.budget));
-        let fits = match long.transpose().map_err(|_| LONG)? {
-            Some(mut long) => outbound.fits(room, || Ok::<_, Error>(long.acquire().ok()))?,
-            None => self.fits(outbound, room),
-        };
-        if !fits {
-            return Err(FULL);
+        loop {
+            let room = block_room + if body.is_empty() { 0 } else { HEAD + body.len() };
+            // A section that can be longer than a slot gets a slot of its own.
+            let long = (room > SLOT).then(|| heads(room, &self.budget));
+            let fits = match long.transpose().map_err(|_| LONG)? {
+                Some(mut long) => outbound.fits(room, || Ok::<_, Error>(long.acquire().ok()))?,
+                None => self.fits(outbound, room),
+            };
+            if fits {
+                break;
+            }
+            if body.is_empty() {
+                return Err(FULL);
+            }
+            body = &[];
         }
         // The block goes after the room of its frame headers. Then each fragment moves to its place
-        // behind its own header.
+        // behind its own header. The fragment of a short block is there already.
         outbound.fill(body.len(), |out| {
             let filled = out.fill_with(|free| {
                 let free = free[..block_room].write_filled(0);
                 let block = self.encoder.block(head, lines, &mut free[heads_len..]);
-                let mut end = 0;
-                for at in (0..block.max(1)).step_by(max) {
+                let (mut at, mut end) = (0, 0);
+                loop {
                     let len = (block - at).min(max);
                     let (kind, first) = match at {
                         0 => (Kind::Headers, flag(end_stream, END_STREAM)),
@@ -926,8 +925,13 @@ impl<X: Default> Connection<X> {
                         stream,
                     };
                     free[end..end + HEAD].copy_from_slice(&head.encode());
-                    free.copy_within(heads_len + at..heads_len + at + len, end + HEAD);
-                    end += HEAD + len;
+                    if heads_len + at > end + HEAD {
+                        free.copy_within(heads_len + at..heads_len + at + len, end + HEAD);
+                    }
+                    (at, end) = (at + len, end + HEAD + len);
+                    if at == block {
+                        break;
+                    }
                 }
                 &mut free[..end]
             });
@@ -939,11 +943,11 @@ impl<X: Default> Connection<X> {
                     flags: END_STREAM,
                     stream,
                 };
-                out.fill_from(&head.encode());
+                head.write(out);
                 out.fill_from(body);
             }
         });
-        Ok(())
+        Ok(body.len())
     }
 
     /// Gives `data`, the next chunk of the body of `stream`, to the send scheduler, with no copy.
@@ -1045,9 +1049,9 @@ impl<X: Default> Connection<X> {
             };
             let copied = if part.initialized() > COPIED { &[] } else { part.bytes() };
             outbound.fill(prefix.bytes().len() + copied.len(), |out| {
-                for bytes in [&head.encode()[..], prefix.bytes(), copied] {
-                    out.fill_from(bytes);
-                }
+                head.write(out);
+                out.fill_from(prefix.bytes());
+                out.fill_from(copied);
             });
             if part.initialized() > COPIED {
                 outbound.push_payload(part).map_err(|_| internal())?;
@@ -1138,11 +1142,11 @@ impl<X: Default> Connection<X> {
 
     /// Records the frame on `stream` that ends with the last byte of `outbound`.
     fn mark(&mut self, outbound: &Outbound, stream: u32, payload: u32, end_stream: bool) {
-        assert!(
-            self.mark_room(),
-            "each push of a marked frame checks the room of the marks"
-        );
         if let Some(marks) = &mut self.marks {
+            assert!(
+                marks.ring.len() < marks.ring.capacity(),
+                "each push of a marked frame makes the room of its mark"
+            );
             marks.ring.push_back(Mark {
                 stream,
                 end: outbound.pushed(),
