@@ -9,7 +9,7 @@
 use core::time::Duration;
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
+use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
@@ -924,10 +924,10 @@ impl Http {
         Ok(())
     }
 
-    /// Whether the frame slot has room for one more small response.
-    pub(super) fn h2_room(&mut self) -> bool {
+    /// Whether the frame slot, or else the slot that `more` gives, has room for one more small response.
+    pub(super) fn h2_room(&mut self, more: impl FnOnce() -> Option<Backing>) -> bool {
         let (connection, _, outbound) = h2_of(&mut self.link);
-        connection.has_room(outbound)
+        connection.has_room(outbound, more)
     }
 
     /// Flush the scheduler and take each completed chunk before the next call.

@@ -21,7 +21,7 @@ use rstypes::capacity::Budget;
 
 use crate::drive::{Error, Kind};
 
-/// The receive regions and the TLS output regions of the connections of a binding: one [`Pool`]
+/// The receive regions and the output regions of the connections of a binding: one [`Pool`]
 /// for each thread, which the thread makes at its first use.
 ///
 /// Give one `Pools` to the connections that share a budget, for example each connection of a
@@ -40,7 +40,8 @@ use crate::drive::{Error, Kind};
 /// waits, and it loses no byte. Thus `slots` sets the speed, and the budget sets the limit.
 ///
 /// A TLS connection decrypts in place in a slot of at least `tls::RECORD_BYTES_MAX` bytes, and
-/// seals its records into slots. With smaller slots, it uses regions of its own.
+/// seals its records into slots. With smaller slots, it uses regions of its own. An HTTP/2 server
+/// over TCP writes its responses into slots when its frame slot is full.
 ///
 /// When the budget or the allocator refuses the pool of a thread, each call on that thread
 /// refuses with [`Kind::Overload`], until a later call can make the pool. A `slot` that a

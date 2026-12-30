@@ -13,7 +13,8 @@ mod peer;
 #[expect(dead_code, reason = "the HTTP/2 cases use only the HTTP/2 helpers and the proxy")]
 mod support;
 use peer::{
-    C31, STARVED, STREAMS, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake,
+    C31, STARVED, STREAMS, answer_a_batch, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve,
+    starve_a_handshake,
 };
 
 use core::alloc::Layout;
@@ -940,6 +941,19 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
         // The client answers no PING of a graceful close.
         drop(client);
         within(server.close(Clock.deadline(PATIENCE))).await;
+    });
+}
+
+#[test]
+fn each_small_response_to_the_requests_of_one_receive_costs_no_task() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let client = TcpStream::connect(address).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let slot = Layout::array::<u8>(16 * 1024).unwrap();
+        let pools = Pools::new(&support::budget(), NonZeroU32::MIN, slot);
+        let bind = |core| Http::new(core, stream, pools).unwrap();
+        within(answer_a_batch(client, bind)).await;
     });
 }
 

@@ -6,7 +6,7 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::collections::VecDeque;
 
-use rstypes::buffer::{Buffer as _, Lease};
+use rstypes::buffer::{Backing, Buffer as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
@@ -1216,9 +1216,11 @@ impl<X: Default> Connection<X> {
         if self.flush(outbound) { Ok(()) } else { Err(FULL) }
     }
 
-    /// Whether `outbound` has room for the frames of one more small response.
-    pub(crate) fn has_room(&mut self, outbound: &mut Outbound) -> bool {
-        self.fits(outbound, HEAD + PREFIX + COPIED + RESERVED)
+    /// Whether `outbound` has room for the frames of one more small response: in the frame slot, or else in the
+    /// one that `more` gives.
+    pub(crate) fn has_room(&mut self, outbound: &mut Outbound, more: impl FnOnce() -> Option<Backing>) -> bool {
+        const ROOM: usize = HEAD + PREFIX + COPIED + RESERVED;
+        self.fits(outbound, ROOM) || outbound.fits(ROOM, || Ok::<_, !>(more())) == Ok(true) && outbound.once()
     }
 
     /// Finds `room` free bytes for frames in `outbound`. With no memory for a slot, the connection cannot

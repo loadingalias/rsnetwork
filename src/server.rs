@@ -553,14 +553,21 @@ impl Http {
     }
 
     /// Gives the next request of HTTP/2 that a drive took before, with no drive, while the frames of its
-    /// response have room. Over TLS, the frames of a full slot go into a sealed region of `pools`.
+    /// response have room. When the frame slot is full, a TLS seal takes its bytes. Over TCP, the next frames
+    /// go into a slot of `pools`, or into a region that its budget pays for.
     pub(crate) fn waiting(&mut self, pools: &Pools) -> Option<(Stream, RequestHead)> {
         if self.ended() || !matches!(self.link.engine_ref(), Protocol::H2(_, h2) if h2.ready()) {
             return None;
         }
-        if !self.h2_room() {
-            pools.with(|pool| self.link.seal(pool)).ok()?;
-            if !self.h2_room() {
+        if !self.h2_room(|| None) {
+            let more = pools.with(|pool| {
+                self.link.seal(pool);
+                self.h2_room(|| match pool.acquire() {
+                    Ok(slot) => Some(slot),
+                    Err(_) => pool.acquire_extra(|budget, units| budget.reserve(units).ok()),
+                })
+            });
+            if more != Ok(true) {
                 return None;
             }
         }

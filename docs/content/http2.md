@@ -371,8 +371,10 @@ A server cannot reset a stream with `REFUSED_STREAM`, because each stream that i
 it: a client can retry a refused request on a new connection, also a POST (RFC 9113, section 8.7).
 
 The connection writes its frames one after the other into a slot of 16 KiB. So a batch of small
-responses is one region of the output: one write, and over TLS one record. The frames of a header
-section that can be longer than the slot go into a region of their own, which the budget pays for.
+responses is one region of the output: one write, and over TLS one record. Over TCP, the server of a
+binding writes the rest of a larger batch into [slots of its pool](tokio.md#receive-regions), and one
+write takes them all. The frames of a header section that can be longer than the slot go into a region
+of their own, which the budget pays for.
 A DATA frame with at most 1 KiB of your chunk holds a copy of it in the slot. For a longer part, the
 slot holds the frame header, and a view of your chunk goes out after it with no copy.
 

@@ -110,9 +110,9 @@ does not change. Give the pools slots of at least `tls::RECORD_BYTES_MAX` (16 64
 
 ## Receive regions
 
-`Pools::new(&budget, slots, slot)` gives the receive regions of the connections, and the regions
-that TLS seals its records into. Give one `Pools` to the connections that share a budget, for
-example the `Server` and its clients. `new` makes no pool:
+`Pools::new(&budget, slots, slot)` gives the receive regions and the output regions of the
+connections. Give one `Pools` to the connections that share a budget, for example the `Server` and
+its clients. `new` makes no pool:
 
 - Each thread that drives a connection makes its own pool of `slots` slots of `slot` at its first
   use, and charges it to `budget`. A multi-thread runtime of 8 workers can thus charge 8 pools.
@@ -125,10 +125,11 @@ example the `Server` and its clients. `new` makes no pool:
   slots, so a steady exchange allocates nothing. A slot smaller than `tls::RECORD_BYTES_MAX` cannot
   hold a record: the connection then allocates a region of its own for each receive. See
   [input regions from the pool of the host](tls.md#input-regions-from-the-pool-of-the-host).
-- When each slot of its thread is in use, a connection receives and seals into regions of its own. The
-  budget pays for each one until the last view of its bytes drops. When the budget cannot pay, the
-  connection waits until a slot returns, and loses no byte. The calls that wait take the returned
-  slots in their order.
+- Over TCP, an HTTP/2 server writes the responses to one receive into slots when its
+  [frame slot](http2.md#send-frames) is full. They come back when the socket took their bytes.
+- When each slot of its thread is in use, a connection takes regions of its own. The budget pays for
+  each one until the last view of its bytes drops. When the budget cannot pay, the connection waits
+  until a slot returns, and loses no byte. The calls that wait take the returned slots in their order.
 
 So `slots` sets the speed, and the budget sets the limit: slow peers and kept bytes cannot stop the
 other connections. To size `slots`, count the slots that the connections of one thread hold at one

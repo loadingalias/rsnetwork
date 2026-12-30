@@ -93,8 +93,8 @@ impl<B: Share<Connection = server::Http>> fmt::Debug for Http<B> {
 
 impl<B: Share<Connection = server::Http>> Http<B> {
     /// Binds `server`, a server of the core on the clock of the binding, to `stream`, an accepted
-    /// TCP stream. `pools` give the receive regions, and the regions that TLS seals its records
-    /// into. Refuses with the error of the stream, as [`Transport::new`](super::Transport::new) does.
+    /// TCP stream. `pools` give the receive regions and the output regions. Refuses with the error of
+    /// the stream, as [`Transport::new`](super::Transport::new) does.
     pub fn new(server: server::Http, stream: B::Stream, pools: Pools) -> io::Result<Self> {
         Ok(Self {
             handle: Handle::new(server, stream, pools.clone())?,

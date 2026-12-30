@@ -1,8 +1,9 @@
-//! The loopback HTTP/2 peer for both runtime bindings, and the cases of a server that waits for its
-//! budget, on HTTP/1.1, on HTTP/2 and in a TLS handshake, or for a stream slot.
+//! The loopback HTTP/2 peer for both runtime bindings, the batch of small responses, and the cases of a
+//! server that waits for its budget, on HTTP/1.1, on HTTP/2 and in a TLS handshake, or for a stream slot.
 
-use core::future::{join, poll_fn};
+use core::future::{join, pending, poll_fn};
 use core::net::SocketAddr;
+use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
@@ -10,13 +11,14 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 
 use rsnetwork::bind::client::Http1;
-use rsnetwork::bind::server::Http;
+use rsnetwork::bind::server::{Exchange, Http, Task, serve};
 use rsnetwork::bind::{self, Share, Transport};
 use rsnetwork::buffer::Lease;
 use rsnetwork::capacity::Budget;
 use rsnetwork::client;
 use rsnetwork::drive::Kind;
 use rsnetwork::server::{self, Cleartext};
+use rsnetwork::value::Status;
 
 use super::Clock;
 use super::support::{
@@ -98,6 +100,56 @@ pub(super) async fn hold_each_slot<B: Transport<Connection = server::Http>>(
     assert_eq!(refused.kind(), Kind::Overload);
     server.connection_mut().close(taken[0]);
     assert!(bind::until(&mut server, server::Http::request).await.unwrap().is_some());
+}
+
+/// The task of a handler that waits.
+struct NoTask;
+
+impl<F> Task<F> for NoTask {
+    fn spawn(_: F) -> Result<Self, F> {
+        panic!("a handler that sends 1 KiB waits");
+    }
+
+    fn cancel(&self) {}
+}
+
+/// Serves `client`, which sends 200 requests in one write, on the server that `bind` makes with the default
+/// limits. Each handler sends its response of 1 KiB in its first poll, so none of them costs a task.
+pub(super) async fn answer_a_batch<B: Share<Connection = server::Http>>(
+    mut client: TcpStream,
+    bind: impl FnOnce(server::Http) -> Http<B>,
+) {
+    static BODY: [u8; 1024] = [b'k'; 1024];
+    let streams = || (0..200).map(|index| 2 * index + 1);
+    // The window of the connection holds each response.
+    let window = frame(0x8, 0, 0, &(1_u32 << 20).to_be_bytes());
+    let requests = streams().flat_map(|stream| frame(0x1, 0x5, stream, C31));
+    let bytes: Vec<u8> = preface().into_iter().chain(window).chain(requests).collect();
+    client.write_all(&bytes).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let reading = thread::spawn(move || {
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        reply
+    });
+    let limits = server::Limits {
+        cleartext: Cleartext::Http2,
+        ..server::Limits::DEFAULT
+    };
+    let mut server = bind(server::Http::plain(limits, Clock.domain(), &budget()).unwrap());
+    let handler =
+        async |mut exchange: Exchange<B>| exchange.respond_with(Status::OK, &[], &Lease::from(&BODY[..])).await;
+    let served = serve::<B, NoTask, _, _, _>(&mut server, handler, pin!(pending())).await;
+    assert_eq!(served, Some(true));
+    drop(server);
+    let reply = reading.join().unwrap();
+    let mut rest = &reply[..];
+    for stream in streams() {
+        let data = frame(0x0, 0x1, stream, &BODY);
+        let at = rest.windows(data.len()).position(|part| part == data);
+        rest = &rest[at.expect("each request gets its response") + data.len()..];
+    }
 }
 
 /// Dropping an exchange can send RST_STREAM before TCP resets. This peer resets TCP only.

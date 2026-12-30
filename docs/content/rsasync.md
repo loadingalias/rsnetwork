@@ -36,8 +36,8 @@ local server and a movable server in one runtime.
   buffers of at least `tls::RECORD_BYTES_MAX` (16 645) bytes: then the connection opens each record
   in place in one or two buffers. With smaller buffers, a record that spans more buffers is copied
   into a region of the connection, and `Copies::partial` counts the copy.
-- A `host::Pools` for the regions that TLS seals its records into. Each call takes the pool of the
-  worker that runs it. A plain connection uses no slot of it. See
+- A `host::Pools` for the output regions of TLS, and of a batch of HTTP/2 responses over TCP. Each call
+  takes the pool of the worker that runs it. No other plain connection uses a slot of it. See
   [receive regions](tokio.md#receive-regions): the same type serves each binding.
 - The limits and the budget of each connection, as for the core [client](client.md) and
   [server](server.md). Over TLS, also a configuration, as on the [TLS page](tls.md).

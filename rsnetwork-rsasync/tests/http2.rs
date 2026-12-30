@@ -18,7 +18,8 @@ mod support;
 #[path = "../../tests/binding/h2.rs"]
 mod peer;
 use peer::{
-    C31, STARVED, STREAMS, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake,
+    C31, STARVED, STREAMS, answer_a_batch, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve,
+    starve_a_handshake,
 };
 
 use core::alloc::Layout;
@@ -573,6 +574,19 @@ each_mode! {
             !runtime.shutdown().expired(),
             "each operation ended in the grace period"
         );
+    }
+
+    #[test]
+    fn each_small_response_to_the_requests_of_one_receive_costs_no_task() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let client = TcpStream::connect(address).unwrap();
+            let stream = mode::accept(&mut listener).await;
+            let slot = Layout::array::<u8>(16 * 1024).unwrap();
+            let pools = Pools::new(&support::budget(), NonZeroU32::MIN, slot);
+            let bind = |core| Http::new(core, stream, pools).unwrap();
+            within(answer_a_batch(client, bind)).await;
+        });
     }
 
     #[test]
