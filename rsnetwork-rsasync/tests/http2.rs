@@ -413,9 +413,9 @@ each_mode! {
             let window = 0x7fff_ffff_u32;
             let settings = [&[0, 4][..], &window.to_be_bytes()].concat();
             let update = (window - 65_535).to_be_bytes();
-            socket
-                .write_all(&[frame(4, 0, 0, &settings), frame(8, 0, 0, &update)].concat())
-                .unwrap();
+            // It acknowledges the settings of the client first, whose deadline also runs while it reads nothing.
+            let opening = [frame(4, 0, 0, &settings), frame(4, 1, 0, b""), frame(8, 0, 0, &update)];
+            socket.write_all(&opening.concat()).unwrap();
             resume.recv_timeout(PATIENCE).unwrap();
             let (mut bytes, mut chunk) = (Vec::new(), vec![0; 256 * 1024]);
             loop {
