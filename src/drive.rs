@@ -779,10 +779,19 @@ pub(crate) fn grow<T>(list: &mut impl List<T>, count: usize, limit: usize) -> bo
 }
 
 /// The place of stream `id` in `list`, which is in the order of the identifiers, or the place where it
-/// goes. Two identifiers differ by at least `step`, so the distance to the first one gives the place
-/// of a stream with no gap before it. A new stream goes to the end. Only the others need the search.
+/// goes. The oldest stream often ends first. Two identifiers differ by at least `step`, so the distance to
+/// the first one gives the place of a stream with no gap before it. A new stream goes to the end. Only the
+/// others need the search.
 #[inline]
 pub(crate) fn place<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) -> u64) -> Result<usize, usize> {
+    if list.front().is_some_and(|first| key(first) == id) {
+        return Ok(0);
+    }
+    search(list, id, step, key)
+}
+
+#[inline(never)]
+fn search<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) -> u64) -> Result<usize, usize> {
     let Some(ahead) = id.checked_sub(list.front().map_or(id, &key)) else {
         return Err(0);
     };

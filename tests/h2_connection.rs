@@ -1379,6 +1379,27 @@ fn a_client_stream_closes_after_the_request_and_the_response_end() {
     assert_eq!(client.sent(), goaway(0, ErrorCode::STREAM_CLOSED));
 }
 
+/// HEADERS on a stream that both sides ended is a connection error `STREAM_CLOSED` (RFC 9113, section
+/// 5.1), however many streams ended after it. A table that forgets how a stream ended fails here: it
+/// takes the stream for one that the client skipped, a `PROTOCOL_ERROR` (section 5.1.1).
+#[test]
+fn a_request_on_a_stream_that_both_sides_ended_is_stream_closed() {
+    let settings = Settings {
+        max_concurrent_streams: 1,
+        ..SETTINGS
+    };
+    let mut server = Peer::server_with(Limits { settings, ..LIMITS });
+    for stream in [1, 3] {
+        server.receive(&request(stream, true));
+        assert_eq!(server.run().0.len(), 1, "a request");
+        assert_eq!(server.section(stream, ":status", "200", true), Ok(()));
+    }
+    server.sent();
+    server.receive(&request(1, true));
+    ended(server.run().1, Kind::Malformed);
+    assert_eq!(server.sent(), goaway(3, ErrorCode::STREAM_CLOSED));
+}
+
 /// A stream that the connection refuses still decodes its header block, so the HPACK state stays
 /// in step and the next stream decodes (RFC 9113, sections 4.3 and 5.1.2). Each refused block
 /// adds an entry, and a later stream reads it: a block in one frame, which decodes in place, and

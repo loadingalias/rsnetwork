@@ -231,7 +231,8 @@ Push is off, so only a client opens streams. A client stream has an odd identifi
 each stream that the client opened before (RFC 9113, section 5.1.1). A stream is idle until its
 first header section, open after it, half-closed when one side sent END_STREAM, and closed when
 both sides did or a side reset it (section 5.1). The connection keeps the state of open and
-half-closed streams, and how each of the last `max_concurrent_streams` closed streams closed.
+half-closed streams, and which side reset each of the last `max_concurrent_streams` streams that a
+reset closed.
 
 | Frame of the peer | Idle stream | Open or half-closed (local) | Half-closed (remote) | Closed |
 | --- | --- | --- | --- | --- |
@@ -259,13 +260,15 @@ section 5.1). A header block always decodes first, so the HPACK state stays in s
 | --- | --- |
 | A reset of the connection, a refused stream, or a stream above the last stream of your GOAWAY | Ignored: the peer sent it before it read the reset or the GOAWAY. DATA counts toward the connection window |
 | A reset of the peer | The first frame: stream error `STREAM_CLOSED`, a RST_STREAM, and no event, because the stream has no exchange. That RST_STREAM is the last frame of the connection on the stream (section 5.4.2), so it ignores each later frame there, as after a reset of the connection |
-| The end of both sides | Connection error `STREAM_CLOSED` |
-| None that the connection knows: a skipped stream below the last stream of the client, or a stream past the record | HEADERS: connection error `PROTOCOL_ERROR`, an unexpected stream identifier (section 5.1.1). DATA: connection error `STREAM_CLOSED` |
+| The end of both sides, or a reset past the record | Connection error `STREAM_CLOSED` |
+| A later stream of the client, which skipped this one | HEADERS: connection error `PROTOCOL_ERROR`, an unexpected stream identifier (section 5.1.1). DATA: connection error `STREAM_CLOSED` |
 
-The connection keeps how each of the last `max_concurrent_streams` closed streams closed, charged
-to the budget with the stream table. Section 5.1 permits an endpoint to limit the time in which
-it ignores the late frames of the peer. WINDOW_UPDATE and RST_STREAM on a closed stream change
-nothing: section 6.9 says that a WINDOW_UPDATE after END_STREAM is not an error.
+The connection keeps which side reset each of the last `max_concurrent_streams` streams that a reset
+closed, charged to the budget with the stream table. Section 5.1 permits an endpoint to limit the time
+in which it ignores the late frames of the peer. It keeps no record of the end of both sides. So after
+a client skipped a stream, HEADERS on an ended stream also gives `PROTOCOL_ERROR`. WINDOW_UPDATE and
+RST_STREAM on a closed stream change nothing: section 6.9 says that a WINDOW_UPDATE after END_STREAM is
+not an error.
 
 ### Handler slots
 
@@ -473,8 +476,8 @@ their memory when streams need it, and a [rest](#rest) frees it:
   each entry.
 - Three lists of the send scheduler, each with as many 4-byte identifiers: its turns, its groups, and
   the streams whose `Sent` event waits.
-- Two lists, each with as many 8-byte records: the last closed streams, and the priorities of idle
-  streams.
+- Two lists, each with as many 8-byte records: the last streams that a reset closed, and the
+  priorities of idle streams.
 - The frame slot of 16 KiB. Its pool also charges its entry and its shared state: see
   [admission](limits.md#admission).
 - 16 KiB for the received heads.

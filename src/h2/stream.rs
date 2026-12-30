@@ -4,17 +4,17 @@
 //! 8.1), and the drain after a GOAWAY (section 6.8).
 //!
 //! The table holds each stream that is open or half-closed, or that closed and holds its slot, with what
-//! the application API keeps of it. Push is off, so only a client opens streams, with odd identifiers. A stream with no entry is idle when its identifier is even or
-//! above the highest identifier that the client used, and closed otherwise. The last
-//! `SETTINGS_MAX_CONCURRENT_STREAMS` closed streams keep how they closed, which decides what a
-//! later DATA or HEADERS frame of the peer on them means (section 5.1): after a reset of the
-//! endpoint the frame is ignored, after a reset of the peer it is a stream error `STREAM_CLOSED`,
-//! and after the end of both sides it is a connection error `STREAM_CLOSED`. The reset of that
-//! stream error is the last frame of the endpoint on the stream (section 5.4.2), so the endpoint
-//! ignores each later frame on it. A header block on a closed stream that the record does not
-//! hold is a connection error `PROTOCOL_ERROR` (section 5.1.1), and DATA on it a connection error
-//! `STREAM_CLOSED`. An ignored header block decodes and is discarded, and ignored DATA counts
-//! toward the connection window. WINDOW_UPDATE and RST_STREAM on a closed stream change nothing
+//! the application API keeps of it. Push is off, so only a client opens streams, with odd identifiers. A
+//! stream with no entry is idle when its identifier is even or above the highest identifier that the
+//! client used, and closed otherwise. The last `SETTINGS_MAX_CONCURRENT_STREAMS` streams that a reset
+//! closed keep whose reset it was, which decides what a later DATA or HEADERS frame of the peer on them
+//! means (section 5.1): after a reset of the endpoint the frame is ignored, and after a reset of the peer
+//! it is a stream error `STREAM_CLOSED`. The reset of that stream error is the last frame of the endpoint
+//! on the stream (section 5.4.2), so the endpoint ignores each later frame on it. On each other closed
+//! stream, the frame is a connection error `STREAM_CLOSED`: both sides ended the stream. When the client
+//! skipped identifiers, a header block can also name one that it never used, which is a connection error
+//! `PROTOCOL_ERROR` (section 5.1.1). An ignored header block decodes and is discarded, and ignored DATA
+//! counts toward the connection window. WINDOW_UPDATE and RST_STREAM on a closed stream change nothing
 //! (sections 5.1 and 6.9).
 //!
 //! A stream that a reset closed holds its slot: the open and the held streams together stay within the
@@ -283,7 +283,7 @@ pub(crate) struct Streams<X> {
     order: VecDeque<(u32, usize)>,
     /// The count of the open and half-closed streams.
     open: usize,
-    /// The last closed streams that no longer hold a slot, oldest first: at most `limit`.
+    /// The last streams that a reset closed and that no longer hold a slot, oldest first: at most `limit`.
     closed: VecDeque<(u32, Closed)>,
     /// The streams whose chunk can go out, in the order of their next visit.
     schedule: Schedule,
@@ -298,6 +298,8 @@ pub(crate) struct Streams<X> {
     /// The highest stream identifier that the client used. Each client stream at or below it
     /// with no entry is closed.
     highest: u32,
+    /// The client skipped an identifier.
+    skips: bool,
     /// The highest stream of the peer whose header section went up: the last stream of each
     /// GOAWAY of the endpoint.
     pub(super) last_stream: u32,
@@ -348,6 +350,7 @@ impl<X: Default> Streams<X> {
             limit,
             _charge: charge,
             highest: 0,
+            skips: false,
             last_stream: 0,
             window: i64::from(INITIAL_WINDOW),
             credit: Credit::new(i64::from(connection_window)),
@@ -402,8 +405,11 @@ impl<X: Default> Streams<X> {
         Some(self.order[index].1)
     }
 
-    /// The place of stream `id` when it is open or half-closed.
+    /// The place of stream `id` when it is open or half-closed. A new stream needs no search.
     pub(crate) fn open(&self, id: u32) -> Option<usize> {
+        if self.idle(id) {
+            return None;
+        }
         self.find(id).filter(|&at| self[at].is_open())
     }
 
@@ -460,15 +466,22 @@ impl<X: Default> Streams<X> {
     /// Ends the open stream at `at` as `closed`. Its chunk drops, and its slot stays held until the application
     /// closes it.
     fn hold(&mut self, at: usize, closed: Closed) {
+        if !matches!(self[at].body, Body::Idle) {
+            self.discard(at);
+        }
+        of(&mut self.table, at).closed = Some(closed);
+        self.open -= 1;
+    }
+
+    /// Drops the chunk of the stream at `at`.
+    #[cold]
+    fn discard(&mut self, at: usize) {
         let stream = of(&mut self.table, at);
-        match stream.body {
+        match core::mem::replace(&mut stream.body, Body::Idle) {
             Body::Chunk { queued: true, .. } => self.schedule.leave(stream.id, stream.priority),
             Body::Sent => self.sent.retain(|&id| id != stream.id),
             Body::Idle | Body::Chunk { .. } => {}
         }
-        stream.body = Body::Idle;
-        stream.closed = Some(closed);
-        self.open -= 1;
     }
 
     /// Ends the open stream at `at` as `closed`. With `hold_done`, its slot stays held until the
@@ -500,17 +513,18 @@ impl<X: Default> Streams<X> {
         self.free.push(at);
     }
 
-    /// Frees the slot of the stream at `at`, which ended, and records how it closed.
+    /// Frees the slot of the stream at `at`, which ended, and records a reset.
     pub(super) fn free_at(&mut self, at: usize) {
         let Stream { id, closed, .. } = self[at];
         self.remove(at);
-        if let Some(closed) = closed {
-            self.record(id, closed);
+        if let Some(reset @ (Closed::Ours | Closed::Peer)) = closed {
+            self.record(id, reset);
         }
     }
 
-    /// Records how stream `id` closed, in place of the oldest record when the record has no more
+    /// Records the reset that closed stream `id`, in place of the oldest record when the record has no more
     /// space.
+    #[cold]
     fn record(&mut self, id: u32, closed: Closed) {
         let count = self.closed.len() + 1;
         if grow(&mut self.closed, count, self.limit) || self.closed.pop_front().is_some() {
@@ -629,13 +643,13 @@ impl<X: Default> Streams<X> {
             return match self.closed(id) {
                 Some(Closed::Ours) => Ok((Section::Discard, NOWHERE)),
                 Some(Closed::Peer) => Ok((Section::Refuse(ErrorCode::STREAM_CLOSED), NOWHERE)),
-                Some(Closed::Ended) => Err(Fault::peer(
-                    ErrorCode::STREAM_CLOSED,
-                    "a header block came on a stream that both sides ended",
-                )),
-                None => Err(Fault::peer(
+                None if self.skips => Err(Fault::peer(
                     ErrorCode::PROTOCOL_ERROR,
                     "a header block came on a closed stream below the last stream of the peer",
+                )),
+                Some(Closed::Ended) | None => Err(Fault::peer(
+                    ErrorCode::STREAM_CLOSED,
+                    "a header block came on a stream that both sides ended",
                 )),
             };
         }
@@ -647,6 +661,7 @@ impl<X: Default> Streams<X> {
         }
         // Section 5.1.1: each client stream below it that is still idle is now closed. The update
         // that the stream got while it was idle applies now.
+        self.skips |= id > self.highest + 2;
         self.highest = id;
         let mut update = None;
         self.retained.retain(|&(retained, priority)| {

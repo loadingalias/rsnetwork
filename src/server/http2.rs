@@ -1039,8 +1039,10 @@ impl Http {
         let Ok(at) = given(&connection.streams, stream) else {
             return;
         };
-        connection.streams[at].app.closed = true;
-        if !live {
+        let stream = &mut connection.streams[at];
+        stream.app.closed = true;
+        // A stream that ended and has no body has nothing to settle.
+        if !live || !stream.is_open() && stream.app.inflow.is_none() {
             h2.remove(connection, at);
         } else if !matches!(self.h2_settle(at), Ok(Settled::Removed)) {
             // The next drive goes on, and reports an error.

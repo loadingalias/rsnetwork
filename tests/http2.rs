@@ -591,6 +591,48 @@ fn a_left_stream_whose_credit_finds_a_full_output_waits_and_its_credit_goes_back
 }
 
 #[test]
+fn the_unread_body_of_an_ended_request_gives_its_window_back_at_the_close() {
+    let limits = Limits {
+        h2: h2::Limits {
+            connection_window: 65_535,
+            ..H2
+        },
+        ..SERVER_LIMITS
+    };
+    let mut pair = Pair {
+        client: client::Http2::plain(CLIENT_LIMITS, clock(), &budget()).unwrap(),
+        server: Http::plain(limits, clock(), &budget()).unwrap(),
+    };
+    let post = Request {
+        method: Method::POST,
+        length: Some(65_535),
+        ..get(b"/upload")
+    };
+    // Each body takes the complete connection window, and arrives before the server reads a byte of it.
+    let upload = |pair: &mut Pair| {
+        let sent = pair.send(&post, later(), at(0));
+        pair.client.write(sent, &Lease::from(vec![7; 65_535]), at(0)).unwrap();
+        pair.client.finish(sent, at(0)).unwrap();
+        let (stream, _) = pair.request(at(0));
+        for _ in 0..8 {
+            pair.transport(at(0));
+            assert!(pair.server.request(at(0)).unwrap().is_none());
+        }
+        stream
+    };
+    let unread = upload(&mut pair);
+    pair.answer(unread, b"", at(0));
+    pair.server.close(unread);
+    let read = upload(&mut pair);
+    let mut region = WriteLoan::new(Vec::with_capacity(1 << 16));
+    assert_matches!(
+        pair.server.collect(read, at(0), &mut region).unwrap(),
+        Collect::Complete(None)
+    );
+    assert_eq!(region.filled().len(), 65_535);
+}
+
+#[test]
 fn a_write_goes_on_when_its_wait_for_the_chunk_before_removes_a_stream_that_the_server_closed() {
     let mut pair = Pair::plain();
     let a = pair.send(&get(b"/a"), later(), at(0));
