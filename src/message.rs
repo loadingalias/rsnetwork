@@ -8,22 +8,27 @@
 //! - **HTTP/1.1.** The head is a view of the received bytes, with no copy. The field names keep
 //!   their case. [`RequestHead::h1`] and [`ResponseHead::h1`] give the facts that only HTTP/1.1
 //!   has, such as persistence and `100 Continue`.
-//! - **HTTP/2 and HTTP/3.** The connection decodes field sections with HPACK or QPACK. The head is a
-//!   view of a region of 8 KiB that the heads of the connection share, or of a charged region of its
-//!   own while the two shared regions are full. The field names are lowercase. Each field keeps the
-//!   never-indexed mark of its line.
+//! - **HTTP/2 and HTTP/3.** The connection decodes field sections with HPACK or QPACK into the head,
+//!   which has its own charge. The field names are lowercase. Each field keeps the never-indexed mark
+//!   of its line.
+//!
+//! A move of a head moves a pointer, and a clone shares it.
 //!
 //! [`length`](RequestHead::length) is the length of the body when the sender declared it, and
 //! `None` when the body ends with its stream or with its last chunk.
 
+use core::alloc::AllocError;
 use core::fmt;
+use core::ops::Deref;
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::Arc;
 
 use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease};
 use rstypes::capacity::{Budget, Permit};
 
 use crate::drive::{Error, Kind};
 use crate::h1::{self, RetainedRequest, RetainedResponse};
-use crate::h2::message::{Request as H2Request, Response as H2Response};
+use crate::h2::message::Head;
 use crate::value::{Authority, Field, Method, MethodKind, Scheme, Status, Target, TargetForm};
 
 /// The version of a message.
@@ -153,43 +158,79 @@ pub struct RequestHead(RequestForm);
 
 #[derive(Clone)]
 enum RequestForm {
-    H1(RetainedRequest),
-    Multiplexed(H2Request, Version),
+    H1(Shared<RetainedRequest>),
+    Multiplexed {
+        head: Shared<Head>,
+        version: Version,
+        early: bool,
+    },
+}
+
+#[cfg(feature = "http")]
+impl AsRef<[u8]> for RequestForm {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::H1(head) => head.region.bytes(),
+            Self::Multiplexed { head, .. } => head.bytes(),
+        }
+    }
 }
 
 impl RequestHead {
+    /// The bytes of the head, which keep it alive.
     #[cfg(feature = "http")]
-    pub(crate) fn backing(&self) -> &Lease {
-        match &self.0 {
-            RequestForm::H1(head) => &head.region,
-            RequestForm::Multiplexed(head, _) => &head.bytes,
-        }
+    pub(crate) fn backing(&self) -> bytes::Bytes {
+        bytes::Bytes::from_owner(self.0.clone())
     }
 
-    pub(crate) fn h1_form(head: RetainedRequest) -> Self {
-        Self(RequestForm::H1(head))
+    /// The head of an HTTP/1.1 request, in the place of `spare` when no other owner has it. Gives `None` when the
+    /// allocator refuses its place.
+    pub(crate) fn h1_form(head: RetainedRequest, spare: Option<Shared<RetainedRequest>>) -> Option<Self> {
+        if let Some(mut spare) = spare
+            && let Some(place) = spare.alone()
+        {
+            *place = head;
+            return Some(Self(RequestForm::H1(spare)));
+        }
+        Some(Self(RequestForm::H1(Shared::try_new(head).ok()?)))
+    }
+
+    /// The memory of an HTTP/1.1 head, for the next one. It no longer views the received region.
+    pub(crate) fn into_h1(self) -> Option<Shared<RetainedRequest>> {
+        let RequestForm::H1(mut head) = self.0 else { return None };
+        head.alone()?.region = Lease::from(&[][..]);
+        Some(head)
+    }
+
+    /// The memory of an HTTP/2 or HTTP/3 head, for the next one.
+    pub(crate) fn into_multiplexed(self) -> Option<Shared<Head>> {
+        match self.0 {
+            RequestForm::Multiplexed { head, .. } => Some(head),
+            RequestForm::H1(_) => None,
+        }
     }
 
     /// Moves an HTTP/1.1 head out of the received region that it views, when `budget` pays for its
     /// copy: a head that stays for long, as the one of a WebSocket, must not keep that region.
     pub(crate) fn detach(&mut self, budget: &Budget) {
         if let RequestForm::H1(head) = &mut self.0
+            && let Some(head) = head.alone()
             && let Some(copy) = copied(head.region.bytes(), budget)
         {
             head.region = copy;
         }
     }
 
-    /// The head of an HTTP/2 or HTTP/3 request.
-    pub(crate) fn multiplexed(head: H2Request, version: Version) -> Self {
-        Self(RequestForm::Multiplexed(head, version))
+    /// The head of an HTTP/2 or HTTP/3 request. A part of it came as QUIC early data when `early` says so.
+    pub(crate) fn multiplexed(head: Shared<Head>, version: Version, early: bool) -> Self {
+        Self(RequestForm::Multiplexed { head, version, early })
     }
 
     /// The method. An unknown method stays as it is.
     pub fn method(&self) -> Method<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().method(),
-            RequestForm::Multiplexed(head, _) => head.method(),
+            RequestForm::Multiplexed { head, .. } => head.method(),
         }
     }
 
@@ -198,7 +239,7 @@ impl RequestHead {
     pub fn target(&self) -> Target<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().target(),
-            RequestForm::Multiplexed(head, _) => head.target(),
+            RequestForm::Multiplexed { head, .. } => head.target(),
         }
     }
 
@@ -208,7 +249,7 @@ impl RequestHead {
     pub fn authority(&self) -> Option<Authority<'_>> {
         match &self.0 {
             RequestForm::H1(head) => head.head().authority(),
-            RequestForm::Multiplexed(head, _) => head.authority(),
+            RequestForm::Multiplexed { head, .. } => head.authority(),
         }
     }
 
@@ -220,7 +261,7 @@ impl RequestHead {
                 TargetForm::Absolute { scheme, .. } => Some(scheme),
                 _ => None,
             },
-            RequestForm::Multiplexed(head, _) => head.scheme(),
+            RequestForm::Multiplexed { head, .. } => head.scheme(),
         }
     }
 
@@ -230,7 +271,7 @@ impl RequestHead {
     pub fn protocol(&self) -> Option<&[u8]> {
         match &self.0 {
             RequestForm::H1(_) => None,
-            RequestForm::Multiplexed(head, _) => head.protocol(),
+            RequestForm::Multiplexed { head, .. } => head.protocol(),
         }
     }
 
@@ -239,14 +280,14 @@ impl RequestHead {
     pub fn fields(&self) -> Fields<'_> {
         match &self.0 {
             RequestForm::H1(head) => head.head().fields(),
-            RequestForm::Multiplexed(head, _) => head.fields(),
+            RequestForm::Multiplexed { head, .. } => head.fields(),
         }
     }
 
     pub(crate) fn expects_continue(&self) -> bool {
         match &self.0 {
             RequestForm::H1(head) => head.head().expects_continue(),
-            RequestForm::Multiplexed(head, _) => head
+            RequestForm::Multiplexed { head, .. } => head
                 .fields()
                 .named(b"expect")
                 .any(|field| field.value().eq_ignore_ascii_case(b"100-continue")),
@@ -258,7 +299,7 @@ impl RequestHead {
     pub fn length(&self) -> Option<u64> {
         match &self.0 {
             RequestForm::H1(head) => head.head().framing().length(),
-            RequestForm::Multiplexed(head, _) => head.length(),
+            RequestForm::Multiplexed { head, .. } => head.length(),
         }
     }
 
@@ -266,7 +307,7 @@ impl RequestHead {
     pub fn version(&self) -> Version {
         match &self.0 {
             RequestForm::H1(head) => head.head().version(),
-            RequestForm::Multiplexed(_, version) => *version,
+            RequestForm::Multiplexed { version, .. } => *version,
         }
     }
 
@@ -280,7 +321,7 @@ impl RequestHead {
     pub fn is_early(&self) -> bool {
         match &self.0 {
             RequestForm::H1(_) => false,
-            RequestForm::Multiplexed(head, _) => head.early,
+            RequestForm::Multiplexed { early, .. } => *early,
         }
     }
 
@@ -288,7 +329,7 @@ impl RequestHead {
     pub fn h1(&self) -> Option<h1::RequestHead<'_>> {
         match &self.0 {
             RequestForm::H1(head) => Some(head.head()),
-            RequestForm::Multiplexed(..) => None,
+            RequestForm::Multiplexed { .. } => None,
         }
     }
 }
@@ -311,35 +352,51 @@ pub struct ResponseHead(ResponseForm);
 
 #[derive(Clone)]
 enum ResponseForm {
-    H1(RetainedResponse),
-    Multiplexed(H2Response, Version),
+    H1(Shared<RetainedResponse>),
+    /// The response to a request with this method.
+    Multiplexed(Shared<Head>, Version, MethodKind),
+}
+
+#[cfg(feature = "http")]
+impl AsRef<[u8]> for ResponseForm {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::H1(head) => head.region.bytes(),
+            Self::Multiplexed(head, ..) => head.bytes(),
+        }
+    }
 }
 
 impl ResponseHead {
+    /// The bytes of the head, which keep it alive.
     #[cfg(feature = "http")]
-    pub(crate) fn backing(&self) -> &Lease {
-        match &self.0 {
-            ResponseForm::H1(head) => &head.region,
-            ResponseForm::Multiplexed(head, _) => &head.bytes,
-        }
+    pub(crate) fn backing(&self) -> bytes::Bytes {
+        bytes::Bytes::from_owner(self.0.clone())
     }
 
-    pub(crate) fn h1_form(head: RetainedResponse) -> Self {
-        Self(ResponseForm::H1(head))
+    /// The head of an HTTP/1.1 response. Gives `None` when the allocator refuses its place.
+    pub(crate) fn h1_form(head: RetainedResponse) -> Option<Self> {
+        Some(Self(ResponseForm::H1(Shared::try_new(head).ok()?)))
     }
 
     /// The head of an HTTP/2 or HTTP/3 response.
-    pub(crate) fn multiplexed(head: H2Response, version: Version) -> Self {
-        Self(ResponseForm::Multiplexed(head, version))
+    pub(crate) fn multiplexed(head: Shared<Head>, version: Version) -> Self {
+        Self(ResponseForm::Multiplexed(head, version, MethodKind::Other))
     }
 
-    /// The response to an HTTP/2 request with `method`, which can change the length of the body.
-    pub(crate) fn answering(self, method: MethodKind) -> Self {
+    /// The response to a request with `method`, which can change the length of the body.
+    pub(crate) fn answering(mut self, answered: MethodKind) -> Self {
+        if let ResponseForm::Multiplexed(_, _, method) = &mut self.0 {
+            *method = answered;
+        }
+        self
+    }
+
+    /// The memory of an HTTP/2 or HTTP/3 head, for the next one.
+    pub(crate) fn into_multiplexed(self) -> Option<Shared<Head>> {
         match self.0 {
-            ResponseForm::Multiplexed(head, version) => {
-                Self(ResponseForm::Multiplexed(head.answering(method), version))
-            }
-            form @ ResponseForm::H1(_) => Self(form),
+            ResponseForm::Multiplexed(head, ..) => Some(head),
+            ResponseForm::H1(_) => None,
         }
     }
 
@@ -347,7 +404,7 @@ impl ResponseHead {
     pub fn status(&self) -> Status {
         match &self.0 {
             ResponseForm::H1(head) => head.head().status(),
-            ResponseForm::Multiplexed(head, _) => head.status(),
+            ResponseForm::Multiplexed(head, ..) => head.status(),
         }
     }
 
@@ -355,7 +412,7 @@ impl ResponseHead {
     pub fn fields(&self) -> Fields<'_> {
         match &self.0 {
             ResponseForm::H1(head) => head.head().fields(),
-            ResponseForm::Multiplexed(head, _) => head.fields(),
+            ResponseForm::Multiplexed(head, ..) => head.fields(),
         }
     }
 
@@ -365,7 +422,7 @@ impl ResponseHead {
     pub fn length(&self) -> Option<u64> {
         match &self.0 {
             ResponseForm::H1(head) => head.head().framing().length(),
-            ResponseForm::Multiplexed(head, _) => head.length(),
+            ResponseForm::Multiplexed(head, _, method) => method.length(head.status(), head.length()),
         }
     }
 
@@ -373,7 +430,7 @@ impl ResponseHead {
     pub fn version(&self) -> Version {
         match &self.0 {
             ResponseForm::H1(head) => head.head().version(),
-            ResponseForm::Multiplexed(_, version) => *version,
+            ResponseForm::Multiplexed(_, version, _) => *version,
         }
     }
 
@@ -393,6 +450,49 @@ impl fmt::Debug for ResponseHead {
             .field("status", &self.status())
             .field("length", &self.length())
             .finish_non_exhaustive()
+    }
+}
+
+/// A value in one allocation that its owners read, and that the last of them can write again.
+#[derive(Debug)]
+pub(crate) struct Shared<T>(Arc<T>);
+
+impl<T> Shared<T> {
+    /// The bytes of the allocation: the value and its two counts.
+    pub(crate) const BYTES: usize = size_of::<([AtomicUsize; 2], T)>();
+
+    pub(crate) fn try_new(value: T) -> Result<Self, AllocError> {
+        Arc::try_new(value).map(Self)
+    }
+
+    /// The value for a write, when no other owner has it.
+    #[expect(
+        unsafe_code,
+        reason = "`Arc::get_mut` locks the count of the weak owners, and here none can exist"
+    )]
+    pub(crate) fn alone(&mut self) -> Option<&mut T> {
+        if Arc::strong_count(&self.0) != 1 {
+            return None;
+        }
+        // Ordering: `Acquire` reads the drop of each earlier owner, so its reads come before the write.
+        fence(Ordering::Acquire);
+        // SAFETY: this is the only owner. The `Arc` never leaves this type, so it has no weak owner that makes
+        // another one.
+        Some(unsafe { Arc::get_mut_unchecked(&mut self.0) })
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 

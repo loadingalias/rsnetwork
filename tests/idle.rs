@@ -57,10 +57,11 @@ fn tcp(limits: Limits, input: &[u8]) -> Heap {
     let (admitted, mut busy) = (Heap::now(), 0);
     owned(SERVER_END, || {
         server.receive(input).unwrap();
-        while let Some((stream, _)) = server.request(at(0)).unwrap() {
+        while let Some((stream, head)) = server.request(at(0)).unwrap() {
             assert!(server.respond(stream, &ok(None), at(0)).unwrap());
             server.write(stream, &Lease::from(&b"body"[..]), at(0)).unwrap();
             server.finish(stream, at(0)).unwrap();
+            server.recycle(head);
             server.close(stream);
             busy = busy.max(Heap::now());
         }
@@ -117,8 +118,9 @@ fn http3(requests: usize) -> Heap {
             }
         }
         owned(SERVER_END, || {
-            while let Some((stream, _)) = server.request(&mut pair.server, ms(0)).unwrap() {
+            while let Some((stream, head)) = server.request(&mut pair.server, ms(0)).unwrap() {
                 assert!(server.respond(&mut pair.server, stream, &ok(Some(0)), ms(0)).unwrap());
+                server.recycle(head);
                 server.close(stream);
                 busy = busy.max(Heap::now());
             }

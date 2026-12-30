@@ -158,6 +158,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `prioritize(stream, priority)` | On HTTP/2, gives the response the priority, and the send scheduler orders it by it from the next frame. A later PRIORITY_UPDATE of the client changes it again. On HTTP/1.1, and for a stream whose response ended, it changes nothing. See [multiplexing](multiplexing.md#set-the-priority-of-a-response) |
 | `cancel(stream)` | Ends the exchange: see [cancel](#cancel) |
 | `close(stream)` | Ends the handler of the stream, and frees its place. A response that is not finished is cancelled |
+| `recycle(head)` | Takes the memory of a request head back for the next one. A head that drops frees its memory |
 | `delivery(stream)` | How much of the response the transport accepted: see [delivery](#delivery) |
 | `shutdown(deadline, now)` | Closes the connection: see [close](#close) |
 | `negotiated()` | The [negotiated facts](tls.md#negotiated-facts) after the TLS handshake, including the cipher suite and the client certificate if the client sent one |
@@ -215,7 +216,8 @@ For WebSockets, use the calls that do this for you: [serve sockets](websocket.md
 The HTTP/1.1 head refers to the current request bytes. If the head spans receive regions, the server joins them in one region.
 The server can also save up to 256 bytes of [selected request fields](http1.md#reuse-a-request-parser) for later requests on that connection.
 
-The HTTP/2 heads of a connection share two regions of 8 KiB. A head that finds no room there has a charged region of its own.
+A clone of a head shares its memory. `recycle(head)` gives that memory to the next request, which then allocates none.
+The exchange of a runtime binding does this when it drops.
 Use [field lookup](values.md#find-a-field) to read one or all values by name.
 To send a secret in a field, give the field the [never-indexed mark](values.md#mark-a-secret-field).
 The [instrumentation hook](hook.md) gives the events of each connection and exchange to a consumer, such as a tracing library.

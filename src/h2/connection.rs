@@ -24,7 +24,7 @@ use crate::drive::{
 };
 use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
 use crate::link::{Slots, TWO, heads};
-use crate::message::{RequestHead, ResponseHead, Version};
+use crate::message::{RequestHead, ResponseHead, Shared, Version};
 use crate::priority::Priority;
 
 /// The size of each of the two frame slots. The frames that the connection writes go into a slot one
@@ -109,7 +109,7 @@ pub struct Connection<X = ()> {
     encoder: Encoder,
     /// The limits of the decoder.
     header: hpack::Limits,
-    /// The regions of the received heads.
+    /// The received heads, which come back for the next section.
     heads: Heads,
     turn: TurnLimits,
     frames: Slots,
@@ -698,6 +698,14 @@ impl<X: Default> Connection<X> {
             self.streams.rest();
             self.encoder.rest();
         }
+    }
+
+    /// Takes the head of a message back, so the next one needs no allocation. A head that drops frees its memory.
+    pub fn recycle(&mut self, message: Message) {
+        self.heads.recycle(match message {
+            Message::Request(head) => head.into_multiplexed(),
+            Message::Response(head) => head.into_multiplexed(),
+        });
     }
 
     /// Whether no stream is open, and the connection has memory to give back.
@@ -1725,18 +1733,17 @@ impl<X: Default> Connection<X> {
             (Section::Head, Role::Client) => Some(message::Section::Response),
             _ => None,
         };
-        // The head has one place from its first line to its event.
         let mut head = match section {
-            Some(section) => self.heads.head(section, &self.budget),
+            Some(section) => self.heads.head(section),
             // No event goes up, so the refusal is never read.
             None => Err(Refusal::Malformed),
         };
-        let decoded = match &mut head {
-            Ok(head) => self.decoder.decode(block, &mut head.sink(&self.budget)),
-            Err(_) => self.decoder.decode(block, &mut Discard),
+        let decoded = match head.as_mut().ok().and_then(Shared::alone) {
+            Some(head) => self.decoder.decode(block, &mut self.heads.sink(head)),
+            None => self.decoder.decode(block, &mut Discard),
         };
         let head = match decoded {
-            Ok(()) => head.as_mut().map_err(|refusal| *refusal),
+            Ok(()) => head,
             Err(DecodeError::TooLarge) => Err(Refusal::TooLarge),
             Err(DecodeError::Malformed) => {
                 return Err(Fault::peer(
@@ -1771,12 +1778,14 @@ impl<X: Default> Connection<X> {
         let event = match section {
             Section::Head => {
                 let message = head.and_then(|head| match self.role {
-                    Role::Server => head
-                        .request(self.local.enable_connect_protocol, &mut self.heads)
-                        .map(|head| Message::Request(RequestHead::multiplexed(head, Version::Http2))),
-                    Role::Client => head
-                        .response(&mut self.heads)
-                        .map(|head| Message::Response(ResponseHead::multiplexed(head, Version::Http2))),
+                    Role::Server => self
+                        .heads
+                        .request(&head, self.local.enable_connect_protocol)
+                        .map(|()| Message::Request(RequestHead::multiplexed(head, Version::Http2, false))),
+                    Role::Client => self
+                        .heads
+                        .response(&head)
+                        .map(|()| Message::Response(ResponseHead::multiplexed(head, Version::Http2))),
                 });
                 Event::Headers {
                     stream,
@@ -1785,12 +1794,10 @@ impl<X: Default> Connection<X> {
                 }
             }
             Section::Trailers => {
-                let trailers = head
-                    .and_then(|head| head.trailers(&mut self.heads))
-                    .map(|lines| Trailers {
-                        lines,
-                        marks: crate::message::Marks::Tab,
-                    });
+                let trailers = head.and_then(|head| self.heads.trailers(head)).map(|lines| Trailers {
+                    lines,
+                    marks: crate::message::Marks::Tab,
+                });
                 Event::Trailers { stream, trailers }
             }
             Section::Discard => return Ok(Next::Limit),

@@ -282,9 +282,18 @@ impl Peer {
         assert!(self.inbound.push(received).is_ok(), "the queue has room");
     }
 
+    /// Drives one time. The application reads the head of a message, and gives it back.
     fn drive(&mut self) -> (Option<Seen>, Progress) {
         let (event, turn) = self.connection.drive(&mut self.inbound, &mut self.outbound, self.now);
-        (event.map(seen), turn.progress)
+        let head = match &event {
+            Some(Event::Headers { message: Ok(head), .. }) => Some(head.clone()),
+            _ => None,
+        };
+        let seen = event.map(seen);
+        if let Some(head) = head {
+            self.connection.recycle(head);
+        }
+        (seen, turn.progress)
     }
 
     /// Drives one time, and gives the deadline of the turn.
@@ -685,10 +694,9 @@ fn a_joined_header_block_is_charged_before_its_copy() {
     assert_eq!(server.run(), (vec![Seen::Headers(1, true, lines(&C31_LINES))], WAIT));
 }
 
-/// The heads that an application holds fill the regions that the connection charged. The next head charges the
-/// header list limit, and keeps the charge of the memory that it holds, its region and its lease, until it drops.
-/// So the budget bounds the heads that a peer makes an application hold, and a small head does not hold the charge
-/// of a large one.
+/// The heads that an application holds use the bytes that the connection charged for them. The next head charges the
+/// budget, and each head keeps the charge of exactly its memory until it drops. So the budget bounds the heads that
+/// a peer makes an application hold, and a small head does not hold the charge of a large one.
 #[test]
 fn a_head_keeps_the_charge_of_its_own_bytes_until_it_drops() {
     let mut server = Peer::server();
@@ -708,12 +716,16 @@ fn a_head_keeps_the_charge_of_its_own_bytes_until_it_drops() {
         assert_matches!(event, Some(Event::Headers { message: Ok(_), .. }));
         heads.push(event);
     }
-    let charge = idle - server.budget.available();
-    assert!(charge > 0, "a head that finds no room charges its own");
+    let held = server.budget.available();
+    assert!(
+        held < idle,
+        "a head that the connection did not charge charges the budget"
+    );
     let live = || counting::LIVE.get()[1];
     let before = live();
     drop(heads.pop());
-    assert_eq!(before - live(), charge);
+    assert_eq!(server.budget.available() - held, before - live());
+    drop(heads);
     assert_eq!(server.budget.available(), idle);
 }
 
@@ -753,13 +765,13 @@ fn a_header_block_over_continuation_frames_decodes_as_one_block() {
     assert_eq!(events, [Seen::Headers(1, true, lines(&C31_LINES))]);
 }
 
-/// Frames parse in place: a header block in one HEADERS frame decodes with no allocation, into a region of the
-/// connection, and a DATA payload goes up as a view of the received region, with no copy. The block inserts no
-/// entry, so the dynamic table takes no room.
+/// Frames parse in place: a header block in one HEADERS frame decodes with no allocation, into the head that came
+/// back, and a DATA payload goes up as a view of the received region, with no copy. The block inserts no entry, so
+/// the dynamic table takes no room.
 #[test]
 fn frames_parse_in_place_with_no_copy() {
     let mut server = Peer::server();
-    // The lists of the streams and the regions of the heads take their memory with the first stream.
+    // The lists of the streams and the first head take their memory with the first stream.
     server.receive(&plain_request(1, true));
     drop(server.run());
     let data = frame(0x0, 0x1, 3, b"hello");
@@ -2040,7 +2052,10 @@ fn starts(server: &mut Peer, started: &mut Vec<u32>, reset: &mut Vec<u32>) -> Pr
     for _ in 0..100_000 {
         let (event, turn) = server.connection.drive(&mut server.inbound, &mut server.outbound, NOW);
         match (event, turn.progress) {
-            (Some(Event::Headers { stream, .. }), _) => started.push(stream),
+            (Some(Event::Headers { stream, message, .. }), _) => {
+                started.push(stream);
+                server.connection.recycle(message.unwrap());
+            }
             (Some(Event::Reset { stream, .. } | Event::StreamError { stream, .. }), _) => reset.push(stream),
             (Some(_), _) | (None, Progress::Pending) => {}
             (None, progress) => return progress,
@@ -2063,9 +2078,9 @@ fn starts(server: &mut Peer, started: &mut Vec<u32>, reset: &mut Vec<u32>) -> Pr
 ///   6.9.1).
 ///
 /// The client is within its limit, so the server refuses no stream: its input waits for a free
-/// slot. A stream of the flood allocates nothing of its own: its record and its head have their places in the
-/// lists and the regions, which `new` charged. Its header blocks insert no entry, so the dynamic table takes no
-/// room: the growth of the table has tests of its own.
+/// slot. A stream of the flood allocates nothing of its own: its record has its place in the lists, which `new`
+/// charged, and its head takes the memory of the head before it. Its header blocks insert no entry, so the dynamic
+/// table takes no room: the growth of the table has tests of its own.
 #[test]
 fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     /// The request on a stream, and the frame after it.

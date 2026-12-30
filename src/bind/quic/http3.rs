@@ -425,7 +425,7 @@ impl<S: Socket> Server<S> {
         Ok(request.map(|(stream, head)| Exchange {
             connection: self.connection.clone(),
             stream,
-            head,
+            head: Some(head),
             #[cfg(feature = "http")]
             regions: 0,
         }))
@@ -489,7 +489,8 @@ impl<S: Socket> Serves for Server<S> {
 pub struct Exchange<S: Socket> {
     pub(in crate::bind) connection: Connection<S>,
     pub(in crate::bind) stream: Stream,
-    head: RequestHead,
+    /// The head, which goes back to the connection at the drop.
+    head: Option<RequestHead>,
     /// The regions that the response loop of a mount sent, which pace its yields.
     #[cfg(feature = "http")]
     regions: u32,
@@ -499,7 +500,7 @@ impl<S: Socket> fmt::Debug for Exchange<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Exchange")
             .field("stream", &self.stream)
-            .field("head", &self.head)
+            .field("head", self.head())
             .finish_non_exhaustive()
     }
 }
@@ -507,7 +508,7 @@ impl<S: Socket> fmt::Debug for Exchange<S> {
 impl<S: Socket> Exchange<S> {
     /// The head of the request.
     pub fn head(&self) -> &RequestHead {
-        &self.head
+        self.head.as_ref().expect("an exchange has its head until it drops")
     }
 
     /// Waits until the handshake of the connection completes. Then the request is not the replay
@@ -541,7 +542,7 @@ impl<S: Socket> Exchange<S> {
         let length = Some(data.initialized() as u64);
         let response = Response { status, fields, length };
         self.respond(&response).await?;
-        if length == Some(0) || response.bodiless(MethodKind::of(self.head.method())) {
+        if length == Some(0) || response.bodiless(MethodKind::of(self.head().method())) {
             return Ok(());
         }
         self.write(data).await?;
@@ -656,9 +657,13 @@ async fn next_part<S: Socket>(connection: &Connection<S>, stream: Stream) -> Res
 
 impl<S: Socket> Drop for Exchange<S> {
     fn drop(&mut self) {
-        let stream = self.stream;
+        let (stream, head) = (self.stream, self.head.take());
         let _ended = self.connection.http_now(|core, _, _| {
-            core.server()?.close(stream);
+            let server = core.server()?;
+            if let Some(head) = head {
+                server.recycle(head);
+            }
+            server.close(stream);
             Ok(())
         });
     }

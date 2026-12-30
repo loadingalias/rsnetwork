@@ -36,8 +36,8 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | Wait for capacity | Its place in the order of the budget, which the first poll of a wait allocates | `h1::Server::new`, `h1::Client::new`, and `h2::Connection::new`. Also at the start of a TLS connection, and at the start of a QUIC handshake, until that handshake completes |
 | Join of a head or a trailer section that continues in the next received region | `head_bytes` or `trailer_bytes`, and the one allocation of the lease that owns the join | When the section continues in a later region, until the last view of it drops |
 | HPACK decoder | Its dynamic table and the room of one entry in progress: see [HPACK](hpack.md#limits) | `hpack::Decoder::new(limits, &budget)` |
-| Received heads of an HTTP/2 or HTTP/3 connection | Two pools of one slot of 8 KiB, which the heads share | `h2::Connection::new` and `h3::Connection::new` |
-| Received head that finds no room in these pools | The limit of the header list while its section decodes, then its own bytes and the one allocation of its lease | Its header section, until the application drops the head |
+| Received heads of an HTTP/2 or HTTP/3 connection | 16 KiB, which pays for its first heads | `h2::Connection::new` and `h3::Connection::new` |
+| Received head beyond these bytes | Its room and its one allocation | Its header section, until its last owner drops it. A head that [`recycle`](server.md#message-heads) took back stays until the connection rests |
 | HPACK encoder | Its dynamic table | `hpack::Encoder::new(table_bytes, &budget)` |
 | QPACK decoder | Its dynamic table, the space for one inserted entry, and its list of blocked streams: see [QPACK](qpack.md#limits) | `qpack::Decoder::new(limits, &budget)` |
 | QPACK encoder | Its dynamic table and its list of sections that wait for their acknowledgement | `qpack::Encoder::new(limits, &budget)` |
@@ -46,7 +46,7 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | Join of an HTTP/2 header block that does not decode in place | Its bytes for a block in one frame, or `work` for a block that continues: see [HTTP/2](http2.md#header-blocks) | When the block arrives, until its decode |
 | TLS input region | Nothing when it is a slot of the receive pool of the host. Else a pool of one slot of `input_bytes`: when the host pool has slots smaller than `tls::RECORD_BYTES_MAX`, for a partial record that finds no free slot, and for read-only received bytes | When a receive needs a region, until the last view of its plaintext and the writable rest of the region drop |
 | TLS sealed records | One 24-byte mark for each entry of the plaintext output queue: the record layer seals no more records of data before the transport accepts these | `Tls::client` and `Tls::server` |
-| HTTP/1.1 regions of the server | Two pools of one slot of `head_bytes`, for response heads and trailer sections | `server::Http` when it selects HTTP/1.1 |
+| HTTP/1.1 memory of the server | Two pools of one slot of `head_bytes`, for response heads and trailer sections, and the place of one request head | `server::Http` when it selects HTTP/1.1 |
 | HTTP/1.1 region of the client | A pool of one slot of `head_bytes`, for request heads and trailer sections | `client::Http1` constructors |
 | HTTP/2 stream table of the client and the server | One entry for each of `max_concurrent_streams` | `client::Http2` constructors, and `server::Http` when it selects HTTP/2 |
 | HTTP/2 delivery marks of the server | Two marks for each entry of the plaintext output queue: one mark for each frame that carries DATA or ends a stream, until the transport accepts it | `server::Http` when it selects HTTP/2 |

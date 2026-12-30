@@ -84,7 +84,7 @@ impl Adapter {
         if size > self.limits.head_bytes {
             return Err(ROOM);
         }
-        let backing = Bytes::from_owner(head.backing().clone());
+        let backing = head.backing();
         let mut request = Request::new(body);
         *request.version_mut() = head.version().into();
         *request.method_mut() = method.try_into()?;
@@ -130,7 +130,7 @@ impl Adapter {
         let mut response = Response::new(body);
         *response.status_mut() = head.status().try_into()?;
         *response.version_mut() = head.version().into();
-        let backing = head.fields().next().map(|_| Bytes::from_owner(head.backing().clone()));
+        let backing = head.fields().next().map(|_| head.backing());
         *response.headers_mut() = self.map(head.fields(), 3, backing.as_ref())?;
         Ok(response)
     }

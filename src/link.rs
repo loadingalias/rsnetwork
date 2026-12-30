@@ -226,10 +226,10 @@ pub(crate) fn heads(head_bytes: usize, budget: &Budget) -> Result<Pool, Error> {
     })
 }
 
-/// The regions that a connection writes its heads, chunk-size lines, and frames into, and the regions of the heads
-/// that it receives. The budget pays for all of them until the drop. The first use takes the memory of one half of
-/// them, and a use that finds no free slot there takes that of the other half. [`rest`](Self::rest) gives the
-/// memory back, so a connection with no work holds none.
+/// The regions that a connection writes its heads, chunk-size lines, and frames into. The budget pays for all of
+/// them until the drop. The first use takes the memory of one half of them, and a use that finds no free slot there
+/// takes that of the other half. [`rest`](Self::rest) gives the memory back, so a connection with no work holds
+/// none.
 #[derive(Debug)]
 pub(crate) struct Slots {
     halves: [Option<Pool>; 2],

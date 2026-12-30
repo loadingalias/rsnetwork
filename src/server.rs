@@ -67,9 +67,9 @@ use crate::drive::{
     Received, Turn, TurnLimits, misuse, queued,
 };
 use crate::h1::{self, BodyLimits, ServerEvent};
-use crate::h2::{self, Role};
+use crate::h2::{self, Message, Role};
 use crate::host::{Connection, Engine, Io, Pools, Wait};
-use crate::link::{Link, Slots, TWO, earliest, queues};
+use crate::link::{Link, earliest, queues};
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
@@ -351,8 +351,8 @@ impl Protocol {
             return Ok(Self::H2(connection, H2::new(limits, budget)?));
         }
         let server = h1::Server::new(limits.head, limits.body, limits.turn, outbound, budget)?;
-        let heads = Slots::new(TWO, limits.head.head_bytes, budget)?;
-        Ok(Self::H1(server.head_timeout(limits.head_timeout), H1::new(heads)))
+        let h1 = H1::new(limits.head.head_bytes, budget)?;
+        Ok(Self::H1(server.head_timeout(limits.head_timeout), h1))
     }
 }
 
@@ -784,6 +784,15 @@ impl Http {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_close(stream),
             Protocol::H2(..) => self.h2_close(stream),
+            Protocol::Pending => {}
+        }
+    }
+
+    /// Takes the head of a request back, so the next one needs no allocation. A head that drops frees its memory.
+    pub fn recycle(&mut self, head: RequestHead) {
+        match self.link.engine().0 {
+            Protocol::H1(_, h1) => h1.recycle(head),
+            Protocol::H2(connection, _) => connection.recycle(Message::Request(head)),
             Protocol::Pending => {}
         }
     }

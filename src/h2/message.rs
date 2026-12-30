@@ -9,24 +9,23 @@
 //!
 //! A received head is the [`Sink`] of its decode: it checks each line one time and writes it one
 //! time, the values of its pseudo-header fields and then each field as `name: value` and CR LF, which
-//! [`Fields`] reads. A field that came never indexed has an HTAB in place of the space. The heads of a
-//! connection share two regions, which the connection charged. A head that finds no room there has a
-//! region of its own, which grows in quarter steps, and keeps the size and the charge of its bytes at
-//! the end.
+//! [`Fields`] reads. A field that came never indexed has an HTAB in place of the space. A head stays in one
+//! place from its first line to its last reader, so a move of it moves a pointer. The connection writes the
+//! next head over one that came back.
 
+use core::num::NonZeroU64;
 use core::ops::Range;
 
-use rstypes::buffer::{Backing, Buffer as _, BufferMut as _, Lease, WriteLoan};
-use rstypes::capacity::{Budget, Permit};
+use rstypes::buffer::Lease;
+use rstypes::capacity::{Budget, Credit, Permit};
 
 use crate::drive::{Error, Kind};
 use crate::hpack::huffman::put;
 use crate::hpack::table::quarter;
 use crate::hpack::{Class, FieldLine, Flow, Sink, Text};
-use crate::link::{Slots, TWO};
-use crate::message::{Fields, Marks, charged, lease_charge, lease_size};
+use crate::message::{Fields, Marks, Shared, charged, lease_size};
 use crate::priority::Priority;
-use crate::value::{Authority, Field, Method, MethodKind, Scheme, Status, Target, decimal};
+use crate::value::{Authority, Field, Method, Scheme, Status, Target, decimal};
 
 /// Why a received header section has no head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,115 +48,20 @@ pub(crate) const CHUNK_WAITS: Error = Error::new(
     "the chunk before waits for the output: send the output, and write again",
 );
 
-/// A place in the bytes of a head. Its offsets are `u32`, because a request moves from its decode
-/// to its handler, and each move copies its places.
+/// A place in the bytes of a head: its end in the high half and its start in the low half, and then one more, so
+/// that no place is zero. One store writes it and one load reads it, also as an `Option`.
 #[derive(Clone, Copy, Debug)]
-struct Span {
-    start: u32,
-    end: u32,
-}
+struct Span(NonZeroU64);
 
 impl Span {
-    const EMPTY: Self = Self { start: 0, end: 0 };
-
     fn new(start: usize, end: usize) -> Self {
-        let offset = |at: usize| u32::try_from(at).expect("a head is at most u32::MAX bytes");
-        Self {
-            start: offset(start),
-            end: offset(end),
-        }
+        let offset = |at: usize| u64::from(u32::try_from(at).expect("a head is less than u32::MAX bytes"));
+        Self(NonZeroU64::MIN.saturating_add(offset(end) << 32 | offset(start)))
     }
 
     const fn range(self) -> Range<usize> {
-        self.start as usize..self.end as usize
-    }
-}
-
-/// A received request head: its pseudo-header values and fields, in one charged region.
-#[derive(Clone)]
-pub(crate) struct Request {
-    pub(crate) bytes: Lease,
-    method: Span,
-    /// The `:path`, or the `:authority` of a CONNECT request.
-    target: Span,
-    authority: Option<Span>,
-    scheme: Option<Span>,
-    /// The `:protocol` of an extended CONNECT request (RFC 8441, section 4). It has no byte for
-    /// each other request.
-    protocol: Span,
-    fields: Span,
-    length: Option<u64>,
-    /// A part of the head came as QUIC early data.
-    pub(crate) early: bool,
-}
-
-impl Request {
-    fn part(&self, span: Span) -> &[u8] {
-        &self.bytes.bytes()[span.range()]
-    }
-
-    pub(crate) fn method(&self) -> Method<'_> {
-        Method(self.part(self.method))
-    }
-
-    pub(crate) fn target(&self) -> Target<'_> {
-        Target(self.part(self.target))
-    }
-
-    pub(crate) fn authority(&self) -> Option<Authority<'_>> {
-        self.authority.map(|span| Authority(self.part(span)))
-    }
-
-    pub(crate) fn scheme(&self) -> Option<Scheme<'_>> {
-        self.scheme.map(|span| Scheme(self.part(span)))
-    }
-
-    pub(crate) fn protocol(&self) -> Option<&[u8]> {
-        Some(self.part(self.protocol)).filter(|protocol| !protocol.is_empty())
-    }
-
-    pub(crate) fn fields(&self) -> Fields<'_> {
-        Fields {
-            block: self.part(self.fields),
-            known_remaining: 0,
-            marks: Marks::Tab,
-        }
-    }
-
-    pub(crate) fn length(&self) -> Option<u64> {
-        self.length
-    }
-}
-
-/// A received response head: an interim (1xx) or a final response.
-#[derive(Clone)]
-pub(crate) struct Response {
-    pub(crate) bytes: Lease,
-    status: Status,
-    length: Option<u64>,
-}
-
-impl Response {
-    pub(crate) fn status(&self) -> Status {
-        self.status
-    }
-
-    pub(crate) fn fields(&self) -> Fields<'_> {
-        Fields {
-            block: self.bytes.bytes(),
-            known_remaining: 0,
-            marks: Marks::Tab,
-        }
-    }
-
-    pub(crate) fn length(&self) -> Option<u64> {
-        self.length
-    }
-
-    /// The response to a request with `method`, which can change the length of the body.
-    pub(crate) fn answering(mut self, method: MethodKind) -> Self {
-        self.length = method.length(self.status, self.length);
-        self
+        let place = self.0.get() - 1;
+        (place & 0xffff_ffff) as usize..(place >> 32) as usize
     }
 }
 
@@ -289,146 +193,167 @@ pub(crate) enum Section {
     Trailers,
 }
 
+/// The bytes that a connection charges for its heads from the start, so no shortage of the budget refuses its
+/// first small heads.
+const CHARGED: u64 = 16 * 1024;
 /// The room of a head before the first section of its connection.
 const FIRST: usize = 256;
+/// The most room of a head that stays for the next section.
+const KEPT: usize = 4096;
 
-/// The bytes of one region of [`Heads`], and the bytes that one step makes ready.
-const REGION: usize = 8192;
-const STEP: usize = 1024;
-
-/// The regions that the received heads of one connection share. A head is a view of the bytes that its decode
-/// wrote, so it costs no allocation and no charge of its own. A head that finds no room takes a region of its
-/// own: the handlers that wait for long keep at most the regions of the connection, and their own heads.
+/// The heads that a connection receives. A head that came back takes the next section, so a connection whose
+/// handlers give each head back makes only as many as it has requests at a time.
 pub(crate) struct Heads {
-    slots: Slots,
-    /// The free end of the region in use.
-    rest: Option<Backing>,
+    /// The last head that came back, which links to the one before it.
+    free: Option<Shared<Head>>,
+    credit: Credit,
     /// The largest head.
     max: usize,
-    /// The size of the last head, and of the last trailer section.
-    predicted: [usize; 2],
+    /// The size of the last head.
+    predicted: usize,
 }
 
 impl Heads {
-    /// The regions of the heads of at most `max` bytes, which `budget` pays for.
+    /// The heads of at most `max` bytes, which `budget` pays for.
     pub(crate) fn new(max: usize, budget: &Budget) -> Result<Self, Error> {
+        let mut credit = budget.credit(CHARGED);
+        let charge = budget
+            .reserve(CHARGED)
+            .map_err(|_| Error::new(Kind::Overload, "the budget refused the heads of a connection"))?;
+        credit.join(charge).expect("the charge is of the budget of the credit");
         Ok(Self {
-            slots: Slots::new(TWO, REGION, budget)?,
-            rest: None,
-            max: max.min(u32::MAX as usize),
-            predicted: [0; 2],
+            free: None,
+            credit,
+            max: max.min(i32::MAX as usize),
+            predicted: 0,
         })
     }
 
-    /// Gives the memory of the regions back when the last head in them drops.
+    /// Frees the heads that came back. Their charge stays, up to [`CHARGED`].
     pub(crate) fn rest(&mut self) {
-        self.rest = None;
-        self.slots.rest();
+        while let Some(mut shared) = self.free.take()
+            && let Some(head) = shared.alone()
+        {
+            self.free = head.next.take();
+            let charge = head.charge.split(head.charge.amount());
+            // The charge of a head from another budget goes back there.
+            let _joined = charge.map(|charge| self.credit.join(charge));
+        }
+        // The refund of no unit gives the idle units above the bound back.
+        let _bounded = self.credit.refund(0);
     }
 
-    /// Whether the regions have their memory.
+    /// Whether a head that came back has memory.
     pub(crate) fn holds(&self) -> bool {
-        self.slots.holds()
+        self.free.is_some()
     }
 
-    /// A head of `section`, with room for the size of the last one. Refuses with [`Refusal::Capacity`] when
-    /// `budget` or the allocator cannot pay for a region of its own.
-    pub(crate) fn head(&mut self, section: Section, budget: &Budget) -> Result<Head, Refusal> {
-        let predicted = self.predicted[usize::from(section == Section::Trailers)];
-        let room = quarter(predicted.max(FIRST)).min(self.max);
-        let (region, own) = match self.shared(room) {
-            Some(region) => (region, None),
-            None => own(room, self.max, budget).ok_or(Refusal::Capacity)?,
-        };
-        Ok(Head {
-            region,
-            own,
+    /// Takes `head` back for the next section. One that has another reader, or that is large, goes away.
+    pub(crate) fn recycle(&mut self, head: Option<Shared<Head>>) {
+        if let Some(mut shared) = head
+            && let Some(head) = shared.alone()
+            && head.bytes.len() <= KEPT
+        {
+            head.next = self.free.take();
+            self.free = Some(shared);
+        }
+    }
+
+    /// An empty head for `section`. Refuses with [`Refusal::Capacity`] when the budget or the allocator does.
+    pub(crate) fn head(&mut self, section: Section) -> Result<Shared<Head>, Refusal> {
+        if let Some(mut shared) = self.free.take()
+            && let Some(head) = shared.alone()
+        {
+            self.free = head.next.take();
+            head.clear(section);
+            return Ok(shared);
+        }
+        self.make(section).ok_or(Refusal::Capacity)
+    }
+
+    #[cold]
+    fn make(&mut self, section: Section) -> Option<Shared<Head>> {
+        let (bytes, charge) = self.room(quarter(self.predicted.max(FIRST)).min(self.max))?;
+        let head = Head {
+            next: None,
+            bytes,
+            charge,
             len: 0,
-            max: self.max,
-            class: Class::Unknown,
-            name: Span::EMPTY,
             start: 0,
             facts: Facts::new(section),
             priority: None,
             priorities: false,
             refusal: None,
-        })
+        };
+        Shared::try_new(head).ok()
     }
 
-    /// The free end of the region in use, or the next region, when it has `room` bytes.
-    fn shared(&mut self, room: usize) -> Option<Backing> {
-        let region = match self.rest.take_if(|rest| rest.capacity() >= room) {
-            Some(rest) => rest,
-            None => self.slots.acquire().ok()??,
-        };
-        ready(region, room)
+    /// The room of a head for `len` bytes, and the charge of that room and of the one allocation of the head.
+    fn room(&mut self, len: usize) -> Option<(Vec<u8>, Permit)> {
+        let charge = self.credit.split((Shared::<Head>::BYTES + len) as u64).ok()?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        bytes.resize(len, 0);
+        Some((bytes, charge))
     }
 
-    /// Takes the bytes of `head` as one lease, and keeps the free end of its region. A region of one head keeps the
-    /// charge of its capacity.
-    fn lease(&mut self, head: &mut Head) -> Result<Lease, Refusal> {
-        let region = core::mem::replace(&mut head.region, Backing::from(Vec::new()));
-        self.predicted[usize::from(head.facts.section == Section::Trailers)] = head.len;
-        let Some(mut charge) = head.own.take() else {
-            let (lease, rest) = region.freeze_prefix(head.len).map_err(|_| Refusal::Capacity)?;
-            self.rest = Some(rest);
-            return Ok(lease);
-        };
-        let mut bytes = Vec::try_from(region).map_err(|_| Refusal::Capacity)?;
-        bytes.truncate(head.len);
-        let room = quarter(head.len.max(FIRST));
-        if bytes.capacity() > room {
-            bytes.shrink_to(room);
+    /// The sink of the decode of a section into `head`.
+    pub(crate) fn sink<'a>(&'a mut self, head: &'a mut Head) -> Lines<'a> {
+        Lines {
+            head,
+            heads: self,
+            class: Class::Unknown,
+            name: Span::new(0, 0),
         }
-        let kept = lease_size::<Permit>(bytes.capacity()).min(charge.amount());
-        let charge = charge.split(kept).map_err(|_| Refusal::Capacity)?;
-        charged(bytes, charge).ok_or(Refusal::Capacity)
+    }
+
+    /// Checks the request in `head` (RFC 9113, section 8.3.1). Only a server that enabled extended CONNECT, as
+    /// `extended` says, has the pseudo-header field `:protocol`.
+    pub(crate) fn request(&mut self, head: &Head, extended: bool) -> Result<(), Refusal> {
+        self.ended(head)?;
+        head.facts.request(extended, |span| head.part(span)).map(drop)
+    }
+
+    /// Checks the response in `head`, interim or final (RFC 9113, section 8.3.2).
+    pub(crate) fn response(&mut self, head: &Head) -> Result<(), Refusal> {
+        self.ended(head)?;
+        head.facts.response().map(drop)
+    }
+
+    fn ended(&mut self, head: &Head) -> Result<(), Refusal> {
+        self.predicted = head.len;
+        head.refusal.map_or(Ok(()), Err)
+    }
+
+    /// The trailer section in `head` as a lease of its exact size (RFC 9113, section 8.1).
+    pub(crate) fn trailers(&mut self, head: Shared<Head>) -> Result<Lease, Refusal> {
+        head.refusal.map_or(Ok(()), Err)?;
+        let charge = self.credit.split(lease_size::<Permit>(head.len));
+        let mut lines = Vec::new();
+        lines.try_reserve_exact(head.len).map_err(|_| Refusal::Capacity)?;
+        lines.extend_from_slice(head.bytes());
+        self.recycle(Some(head));
+        let lease = charge.map(|charge| charged(lines, charge));
+        lease.ok().flatten().ok_or(Refusal::Capacity)
     }
 }
 
-/// A region of `room` bytes for one head, with the charge of a head of `max` bytes, so a later growth needs no
-/// charge.
-fn own(room: usize, max: usize, budget: &Budget) -> Option<(Backing, Option<Permit>)> {
-    let charge = lease_charge(max, budget)?;
-    Some((Backing::from(zeros(room)?), Some(charge)))
-}
-
-/// `region` with its first `need` bytes ready, or `None` when it is smaller. A fill takes a step of [`STEP`], so a
-/// connection with one small head writes to one page.
-#[inline]
-fn ready(region: Backing, need: usize) -> Option<Backing> {
-    let ready = region.initialized();
-    if ready >= need {
-        return Some(region);
+impl Drop for Heads {
+    /// Frees one head after the other: the drop of a head would drop the heads that it links to inside it.
+    fn drop(&mut self) {
+        self.rest();
     }
-    let mut region = WriteLoan::new(region);
-    let more = (need.next_multiple_of(STEP) - ready).min(region.capacity());
-    let filled = region.fill_with(|free| free[..more].write_filled(0));
-    (ready + filled >= need).then(|| region.into_inner())
 }
 
-/// `len` zero bytes, or `None` with no memory for them.
-fn zeros(len: usize) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).ok()?;
-    bytes.resize(len, 0);
-    Some(bytes)
-}
-
-/// A received header section, which its decode writes one line at a time into one region: the values of the
-/// pseudo-header fields of a request, and then each field as `name: value` and CR LF. A line that a table kept
-/// needs no check.
+/// A received header section, which its decode writes one line at a time: the values of the pseudo-header fields of
+/// a request, and then each field as `name: value` and CR LF. A line that a table kept needs no check.
 pub(crate) struct Head {
-    /// The region: its first `len` bytes hold the head, and the bytes after them are its room.
-    region: Backing,
-    /// The charge of a region that only this head has.
-    own: Option<Permit>,
+    /// The head that came back before this one.
+    next: Option<Shared<Self>>,
+    /// The lines in the first `len` bytes, and then their room.
+    bytes: Vec<u8>,
     len: usize,
-    /// The largest region.
-    max: usize,
-    /// The class of the name of the line in progress, and the place of that name.
-    class: Class,
-    name: Span,
+    charge: Permit,
     /// Where the fields start, after the pseudo-header fields.
     start: usize,
     facts: Facts<Span>,
@@ -439,18 +364,71 @@ pub(crate) struct Head {
 }
 
 impl Head {
-    /// Whether the section is an interim response (RFC 9110, section 15.2).
-    pub(crate) fn interim(&self) -> bool {
-        self.facts.status.is_some_and(|status| status.code() < 200)
+    fn clear(&mut self, section: Section) {
+        (self.len, self.start, self.facts) = (0, 0, Facts::new(section));
+        (self.priority, self.priorities, self.refusal) = (None, false, None);
     }
 
     fn part(&self, span: Span) -> &[u8] {
-        &self.region.bytes()[span.range()]
+        &self.bytes[span.range()]
     }
 
-    /// The sink of the decode of the section. `budget` pays for a head that outgrows its shared region.
-    pub(crate) fn sink<'a>(&'a mut self, budget: &'a Budget) -> Lines<'a> {
-        Lines { head: self, budget }
+    /// The value of the pseudo-header field `class`.
+    fn pseudo(&self, class: Class) -> Option<&[u8]> {
+        self.facts.pseudos[class as usize - Class::Method as usize].map(|span| self.part(span))
+    }
+
+    /// The decoded lines.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// The method of a checked request.
+    pub(crate) fn method(&self) -> Method<'_> {
+        Method(self.pseudo(Class::Method).unwrap_or_default())
+    }
+
+    /// The `:path`, or the `:authority` of a CONNECT request that has no `:path`.
+    pub(crate) fn target(&self) -> Target<'_> {
+        let path = self.pseudo(Class::Path);
+        Target(path.or_else(|| self.pseudo(Class::Authority)).unwrap_or_default())
+    }
+
+    pub(crate) fn authority(&self) -> Option<Authority<'_>> {
+        let host = || self.facts.host.map(|span| self.part(span));
+        self.pseudo(Class::Authority).or_else(host).map(Authority)
+    }
+
+    pub(crate) fn scheme(&self) -> Option<Scheme<'_>> {
+        self.pseudo(Class::Scheme).map(Scheme)
+    }
+
+    /// The `:protocol` of an extended CONNECT request (RFC 8441, section 4).
+    pub(crate) fn protocol(&self) -> Option<&[u8]> {
+        self.pseudo(Class::Protocol)
+    }
+
+    pub(crate) fn fields(&self) -> Fields<'_> {
+        Fields {
+            block: &self.bytes[self.start..self.len],
+            known_remaining: 0,
+            marks: Marks::Tab,
+        }
+    }
+
+    /// The status of a checked response.
+    pub(crate) fn status(&self) -> Status {
+        self.facts.status.expect("a checked response has its status")
+    }
+
+    /// The `content-length`. A 1xx, 204, or 304 response has the length 0.
+    pub(crate) fn length(&self) -> Option<u64> {
+        self.facts.response().map_or(self.facts.length, |(_, length)| length)
+    }
+
+    /// Whether the section is an interim response (RFC 9110, section 15.2).
+    pub(crate) fn interim(&self) -> bool {
+        self.facts.status.is_some_and(|status| status.code() < 200)
     }
 
     /// The priority that the `priority` fields of a request give (RFC 9218, section 5).
@@ -458,53 +436,8 @@ impl Head {
         match (self.priority, self.priorities) {
             (None, _) => Priority::DEFAULT,
             (Some(span), false) => Priority::of_lines([self.part(span)]),
-            (Some(_), true) => {
-                let fields = Fields {
-                    block: &self.region.bytes()[self.start..self.len],
-                    known_remaining: 0,
-                    marks: Marks::Tab,
-                };
-                Priority::of_lines(fields.named(b"priority").map(|field| field.value()))
-            }
+            (Some(_), true) => Priority::of_lines(self.fields().named(b"priority").map(|field| field.value())),
         }
-    }
-
-    /// Takes the checked request (RFC 9113, section 8.3.1) from a region of `heads`. Only a server that enabled
-    /// extended CONNECT, as `extended` says, has the pseudo-header field `:protocol`.
-    pub(crate) fn request(&mut self, extended: bool, heads: &mut Heads) -> Result<Request, Refusal> {
-        self.refusal.map_or(Ok(()), Err)?;
-        let method = self.facts.request(extended, |span| self.part(span))?;
-        let [_, scheme, authority, path, protocol] = self.facts.pseudos;
-        let authority = authority.or(self.facts.host);
-        let start = if self.facts.fields { self.start } else { self.len };
-        Ok(Request {
-            method,
-            target: path.or(authority).unwrap_or(method),
-            authority,
-            scheme,
-            protocol: protocol.unwrap_or(Span::EMPTY),
-            fields: Span::new(start, self.len),
-            length: self.facts.length,
-            early: false,
-            bytes: heads.lease(self)?,
-        })
-    }
-
-    /// Takes the checked response, interim or final (RFC 9113, section 8.3.2).
-    pub(crate) fn response(&mut self, heads: &mut Heads) -> Result<Response, Refusal> {
-        self.refusal.map_or(Ok(()), Err)?;
-        let (status, length) = self.facts.response()?;
-        Ok(Response {
-            bytes: heads.lease(self)?,
-            status,
-            length,
-        })
-    }
-
-    /// Takes the checked trailer section, as `name: value` and CR LF (RFC 9113, section 8.1).
-    pub(crate) fn trailers(&mut self, heads: &mut Heads) -> Result<Lease, Refusal> {
-        self.refusal.map_or(Ok(()), Err)?;
-        heads.lease(self)
     }
 
     fn refuse(&mut self, refusal: Refusal) -> Flow {
@@ -516,41 +449,35 @@ impl Head {
 /// The lines of a section, which its decode writes into `head`.
 pub(crate) struct Lines<'a> {
     head: &'a mut Head,
-    budget: &'a Budget,
+    heads: &'a mut Heads,
+    /// The class of the name of the line in progress, and the place of that name.
+    class: Class,
+    name: Span,
 }
 
 impl Lines<'_> {
-    /// Whether the region has `more` bytes of room after the head, after a growth when it needs
-    /// one.
+    /// Whether the head has room for `more` bytes, after a growth when it needs one.
     #[inline(always)]
     fn reserve(&mut self, more: usize) -> bool {
         let need = self.head.len + more;
-        need <= self.head.region.initialized() || self.grow(need)
+        need <= self.head.bytes.len() || self.grow(need)
     }
 
-    /// Makes more of the region ready, or moves the head to a larger region of its own, in quarter steps, at most to
-    /// `max`. Out of line: a head that its prediction holds needs none.
+    /// Moves the lines to a larger room, in quarter steps, at most to the largest head. Out of line: a head that
+    /// came back or that its prediction holds needs none.
     #[cold]
     #[inline(never)]
     fn grow(&mut self, need: usize) -> bool {
+        let max = self.heads.max;
+        if need > max {
+            return false;
+        }
+        let Some((mut bytes, charge)) = self.heads.room(quarter(need).min(max)) else {
+            return false;
+        };
         let head = &mut *self.head;
-        if need > head.max {
-            return false;
-        }
-        if need <= head.region.capacity() {
-            let region = core::mem::replace(&mut head.region, Backing::from(Vec::new()));
-            return ready(region, need).map(|region| head.region = region).is_some();
-        }
-        let room = quarter(need).clamp(need, head.max);
-        let region = match head.own.take() {
-            Some(charge) => zeros(room).map(|bytes| (Backing::from(bytes), Some(charge))),
-            None => own(room, head.max, self.budget),
-        };
-        let Some((mut region, charge)) = region else {
-            return false;
-        };
-        region.bytes_mut()[..head.len].copy_from_slice(&head.region.bytes()[..head.len]);
-        (head.region, head.own) = (region, charge);
+        bytes[..head.len].copy_from_slice(head.bytes());
+        (head.bytes, head.charge) = (bytes, charge);
         true
     }
 
@@ -565,9 +492,8 @@ impl Lines<'_> {
                     return None;
                 }
                 let (middle, end) = (start + first.len(), start + first.len() + second.len());
-                let bytes = self.head.region.bytes_mut();
-                put(&mut bytes[start..middle], first);
-                put(&mut bytes[middle..end], second);
+                put(&mut self.head.bytes[start..middle], first);
+                put(&mut self.head.bytes[middle..end], second);
                 end
             }
             Text::Room(len) => start + len,
@@ -583,7 +509,7 @@ impl Lines<'_> {
             return false;
         }
         let head = &mut *self.head;
-        head.region.bytes_mut()[head.len..head.len + 2].copy_from_slice(&pair);
+        head.bytes[head.len..head.len + 2].copy_from_slice(&pair);
         head.len += 2;
         true
     }
@@ -592,14 +518,15 @@ impl Lines<'_> {
     #[inline(always)]
     fn take(&mut self, class: Class, value: Span, never_indexed: bool) -> Flow {
         let head = &mut *self.head;
-        if let Err(refusal) = head.facts.take(class, value, &head.region.bytes()[value.range()]) {
+        if let Err(refusal) = head.facts.take(class, value, &head.bytes[value.range()]) {
             return head.refuse(refusal);
         }
         if class.is_pseudo() {
             if class == Class::Status {
                 // A response keeps only its fields: its status goes into its head as a number.
-                head.len = value.start as usize;
+                head.len = value.range().start;
             }
+            head.start = head.len;
             return Flow::Next;
         }
         if class == Class::Priority {
@@ -607,7 +534,7 @@ impl Lines<'_> {
         }
         if never_indexed {
             // The byte after the colon of a field with the mark is an HTAB, which `Fields` reads.
-            head.region.bytes_mut()[head.name.end as usize + 1] = b'\t';
+            head.bytes[self.name.range().end + 1] = b'\t';
         }
         if self.pair(*b"\r\n") {
             Flow::Next
@@ -619,14 +546,10 @@ impl Lines<'_> {
     /// Keeps the name at `name`, of the class `class`. The name of a pseudo-header field stays out of the head.
     #[inline(always)]
     fn named(&mut self, class: Class, name: Span) -> Flow {
-        let head = &mut *self.head;
-        (head.class, head.name) = (class, name);
+        (self.class, self.name) = (class, name);
         if class.is_pseudo() {
-            head.len = name.start as usize;
+            self.head.len = name.range().start;
             return Flow::Next;
-        }
-        if !head.facts.fields {
-            head.start = name.start as usize;
         }
         if self.pair(*b": ") {
             Flow::Next
@@ -644,7 +567,7 @@ impl Sink for Lines<'_> {
         if !self.reserve(len) {
             return None;
         }
-        Some(&mut self.head.region.bytes_mut()[self.head.len..])
+        Some(&mut self.head.bytes[self.head.len..])
     }
 
     fn name(&mut self, name: Text<'_>) -> Flow {
@@ -667,7 +590,7 @@ impl Sink for Lines<'_> {
         let Some(span) = self.put(value) else {
             return self.head.refuse(Refusal::Capacity);
         };
-        self.take(self.head.class.with(self.head.part(span)), span, never_indexed)
+        self.take(self.class.with(self.head.part(span)), span, never_indexed)
     }
 
     #[inline(always)]

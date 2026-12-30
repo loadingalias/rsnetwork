@@ -712,7 +712,8 @@ impl Http3 {
                 exchange.chunk = true;
             }
             if exchange.left && !h3::waits_for(input.as_ref(), id) && h3.retire(q, id)? {
-                exchanges.remove(index);
+                let head = exchanges.remove(index).and_then(|exchange| exchange.head);
+                h3.heads.recycle(head.and_then(ResponseHead::into_multiplexed));
             } else {
                 index += 1;
             }

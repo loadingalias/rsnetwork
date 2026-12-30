@@ -59,6 +59,8 @@
 )]
 // The proxy configuration and QUIC listener must return an error if allocation fails.
 #![feature(allocator_ext)]
+// The last owner of a head writes it again with no locked operation.
+#![feature(get_mut_unchecked)]
 // A client keeps its TLS state when the version that ALPN selected replaces the handshake engine.
 #![cfg_attr(feature = "tls", feature(type_changing_struct_update))]
 // The automatic client reports a host with no free descriptor as an overload.

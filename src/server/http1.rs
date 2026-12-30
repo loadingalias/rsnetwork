@@ -1,15 +1,16 @@
 //! The exchanges of a server connection on HTTP/1.1: one stream at a time.
 
 use rstypes::buffer::Lease;
+use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
 use super::{Delivery, Http, Protocol, Response};
 use crate::body::{Consumer, Outcome};
-use crate::drive::{Accepted, Error, Kind, Outbound, misuse};
+use crate::drive::{Accepted, Error, Kind, NO_PLACE, Outbound, misuse, places};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
 use crate::hpack::rest_due;
-use crate::link::Slots;
-use crate::message::{RequestHead, Stream};
+use crate::link::{Slots, TWO};
+use crate::message::{RequestHead, Shared, Stream};
 use crate::value::{Field, MethodKind, Status};
 
 /// The place of the server in the exchanges of the connection.
@@ -45,6 +46,9 @@ pub(crate) struct H1 {
     state: State,
     /// A request head that came while the response before it went out.
     pub(super) next: Option<RetainedRequest>,
+    /// The memory of the last request head, for the next one, and its charge.
+    spare: Option<Shared<RetainedRequest>>,
+    _charge: Permit,
     /// The method of the request in flight.
     method: MethodKind,
     /// The application read the request body, so the engine accepts it.
@@ -60,12 +64,17 @@ pub(crate) struct H1 {
 }
 
 impl H1 {
-    pub(super) const fn new(heads: Slots) -> Self {
-        Self {
+    /// Charges `budget` for the slots of `head_bytes` and for the memory of a request head.
+    pub(super) fn new(head_bytes: usize, budget: &Budget) -> Result<Self, Error> {
+        let heads = Slots::new(TWO, head_bytes, budget)?;
+        let charge = places::<[u8; Shared::<RetainedRequest>::BYTES]>(1, budget).ok_or(NO_PLACE)?;
+        Ok(Self {
             heads,
             rest: None,
             state: State::Idle,
             next: None,
+            spare: None,
+            _charge: charge,
             method: MethodKind::Other,
             accepted: false,
             body: Consumer::new(),
@@ -73,7 +82,7 @@ impl H1 {
             count: 0,
             open: false,
             changed: false,
-        }
+        })
     }
 
     /// Gives the memory of the slots back, also those of `engine`, when no exchange was in flight for
@@ -83,11 +92,17 @@ impl H1 {
             None => self.rest = None,
             Some(now) if rest_due(&mut self.rest, now) => {
                 self.heads.rest();
+                self.spare = None;
                 engine.rest();
             }
             Some(_) => {}
         }
         self.rest
+    }
+
+    /// Takes the memory of the last request head back for the next one.
+    pub(super) fn recycle(&mut self, head: RequestHead) {
+        self.spare = head.into_h1();
     }
 
     /// Whether `stream` is the stream of the last exchange.
@@ -206,7 +221,8 @@ impl Http {
         h1.response = None;
         h1.count = h1.count.strict_add(1);
         h1.open = true;
-        let (stream, head) = (Stream(h1.count), RequestHead::h1_form(head));
+        let head = RequestHead::h1_form(head, h1.spare.take()).ok_or(NO_PLACE)?;
+        let stream = Stream(h1.count);
         self.watch.opened(stream);
         self.watch.request_received(stream, &head);
         Ok(Some((stream, head)))

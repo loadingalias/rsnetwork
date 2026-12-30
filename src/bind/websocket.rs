@@ -213,7 +213,9 @@ impl<B: Share<Connection = crate::server::Http>> Duplex for server::Exchange<B> 
     }
 
     fn detach(&mut self, budget: &Budget) {
-        self.head.detach(budget);
+        if let Some(head) = &mut self.head {
+            head.detach(budget);
+        }
     }
 }
 

@@ -6,8 +6,10 @@ use core::num::NonZeroU64;
 use rstypes::buffer::Buffer as _;
 use rstypes::capacity::Budget;
 
-use super::{Head, Heads, Refusal, Request, Section};
+use super::{Head, Heads, Refusal, Section};
 use crate::hpack::{Decoder, Limits};
+use crate::message::{ResponseHead, Shared, Version};
+use crate::priority::Priority;
 use crate::value::MethodKind;
 
 const LIMITS: Limits = Limits {
@@ -37,20 +39,42 @@ fn block(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
     block
 }
 
+/// The request that a connection received before, which has each part that a head keeps.
+const BEFORE: [(&[u8], &[u8]); 9] = [
+    (b":method", b"CONNECT"),
+    (b":scheme", b"http"),
+    (b":authority", b"before.test"),
+    (b":path", b"/before"),
+    (b":protocol", b"before"),
+    (b"host", b"before.test"),
+    (b"content-length", b"9"),
+    (b"priority", b"u=1"),
+    (b"priority", b"i"),
+];
+
+/// Decodes `block` into a head for `section`.
+fn decoded(heads: &mut Heads, decoder: &mut Decoder, section: Section, block: &[u8]) -> Result<Shared<Head>, Refusal> {
+    let mut head = heads.head(section)?;
+    decoder.decode(block, &mut heads.sink(head.alone().unwrap())).unwrap();
+    Ok(head)
+}
+
 /// Decodes `lines` into the head of a `section`, and ends the head with `end`. The lines come as literals, and then
-/// as entries of the dynamic table, which a block names for the second time.
+/// as entries of the dynamic table, which a block names for the second time. Each head takes the memory of
+/// [`BEFORE`].
 fn checked<T>(
     lines: &[(&[u8], &[u8])],
     section: Section,
-    end: impl Fn(&mut Head, &mut Heads) -> Result<T, Refusal>,
+    end: impl Fn(&mut Heads, Shared<Head>) -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
     let budget = budget();
     let mut decoder = Decoder::new(LIMITS, &budget).unwrap();
     let mut heads = Heads::new(LIMITS.list_bytes, &budget).unwrap();
-    let mut decode = |block: &[u8]| {
-        let mut head = heads.head(section, &budget)?;
-        decoder.decode(block, &mut head.sink(&budget)).unwrap();
-        end(&mut head, &mut heads)
+    let mut decode = |lines: &[u8]| {
+        let before = decoded(&mut heads, &mut decoder, Section::Request, &block(&BEFORE))?;
+        heads.recycle(Some(before));
+        let head = decoded(&mut heads, &mut decoder, section, lines)?;
+        end(&mut heads, head)
     };
     let literals = decode(&block(lines));
     // The index of the newest entry is 62 (RFC 7541, section 2.3.3).
@@ -73,8 +97,18 @@ fn checked<T>(
 }
 
 /// Ends the head of a request to a server with no extended CONNECT.
-fn plain(head: &mut Head, heads: &mut Heads) -> Result<Request, Refusal> {
-    head.request(false, heads)
+fn plain(heads: &mut Heads, head: Shared<Head>) -> Result<Shared<Head>, Refusal> {
+    heads.request(&head, false).map(|()| head)
+}
+
+/// Ends the head of a request to a server with extended CONNECT.
+fn extended(heads: &mut Heads, head: Shared<Head>) -> Result<Shared<Head>, Refusal> {
+    heads.request(&head, true).map(|()| head)
+}
+
+fn response(heads: &mut Heads, head: Shared<Head>) -> Result<ResponseHead, Refusal> {
+    heads.response(&head)?;
+    Ok(ResponseHead::multiplexed(head, Version::Http2))
 }
 
 /// The pseudo-header fields of an extended CONNECT request (RFC 8441, section 4).
@@ -176,7 +210,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
         ),
     ];
     for (case, lines) in malformed {
-        let checked = checked(&lines, Section::Request, |head, heads| head.request(true, heads));
+        let checked = checked(&lines, Section::Request, extended);
         assert!(matches!(checked, Err(Refusal::Malformed)), "{case}");
     }
 
@@ -195,6 +229,7 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
     assert_eq!(head.authority().unwrap().as_bytes(), b"server.test");
     assert_eq!(head.scheme().unwrap().as_bytes(), b"https");
     assert_eq!(head.length(), Some(5));
+    assert_eq!(head.priority(), Priority::DEFAULT);
     let fields: Vec<_> = head.fields().map(|field| (field.name(), field.value())).collect();
     assert_eq!(
         fields,
@@ -226,9 +261,9 @@ fn a_request_section_is_malformed_exactly_when_rfc_9113_section_8_says() {
     assert!(connect.scheme().is_none());
     assert!(connect.protocol().is_none());
     // An extended CONNECT request has each of them, and only a server that enabled it takes one.
-    let extended = checked(&EXTENDED, Section::Request, |head, heads| head.request(true, heads)).unwrap();
-    assert_eq!(extended.protocol(), Some(&b"websocket"[..]));
-    assert_eq!(extended.target().as_bytes(), b"/chat");
+    let chat = checked(&EXTENDED, Section::Request, extended).unwrap();
+    assert_eq!(chat.protocol(), Some(&b"websocket"[..]));
+    assert_eq!(chat.target().as_bytes(), b"/chat");
     let refused = checked(&EXTENDED, Section::Request, plain);
     assert!(matches!(refused, Err(Refusal::Malformed)));
     // An asterisk is the target of OPTIONS for the server as a whole.
@@ -252,13 +287,13 @@ fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
         ("an uppercase name", vec![(b":status", b"200"), (b"Server", b"x")]),
     ];
     for (case, lines) in malformed {
-        let checked = checked(&lines, Section::Response, Head::response);
+        let checked = checked(&lines, Section::Response, response);
         assert!(matches!(checked, Err(Refusal::Malformed)), "{case}");
     }
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"103"), (b"link", b"</a>")];
-    assert!(checked(&lines, Section::Response, Head::response).is_ok_and(|head| head.status().code() == 103));
+    assert!(checked(&lines, Section::Response, response).is_ok_and(|head| head.status().code() == 103));
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"200"), (b"content-length", b"7")];
-    let Ok(head) = checked(&lines, Section::Response, Head::response) else {
+    let Ok(head) = checked(&lines, Section::Response, response) else {
         panic!("a final response")
     };
     assert_eq!((head.status().code(), head.length()), (200, Some(7)));
@@ -272,7 +307,7 @@ fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
     }
     // A 204 response has no body, whatever its fields say.
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"204")];
-    let Ok(head) = checked(&lines, Section::Response, Head::response) else {
+    let Ok(head) = checked(&lines, Section::Response, response) else {
         panic!("a final response")
     };
     assert_eq!(head.length(), Some(0));
@@ -282,10 +317,10 @@ fn a_response_section_has_one_three_digit_status_and_http2_has_no_101() {
 fn a_trailer_section_has_no_pseudo_header_and_keeps_its_fields_in_order() {
     let lines: Vec<(&[u8], &[u8])> = vec![(b":status", b"200")];
     assert!(matches!(
-        checked(&lines, Section::Trailers, Head::trailers),
+        checked(&lines, Section::Trailers, Heads::trailers),
         Err(Refusal::Malformed)
     ));
     let lines: Vec<(&[u8], &[u8])> = vec![(b"grpc-status", b"0"), (b"grpc-message", b"ok")];
-    let lease = checked(&lines, Section::Trailers, Head::trailers).unwrap();
+    let lease = checked(&lines, Section::Trailers, Heads::trailers).unwrap();
     assert_eq!(lease.bytes(), b"grpc-status: 0\r\ngrpc-message: ok\r\n");
 }

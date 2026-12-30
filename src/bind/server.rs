@@ -129,19 +129,17 @@ impl<B: Share<Connection = server::Http>> Http<B> {
         if let Some(exchange) = Serves::waiting(self) {
             return Ok(Some(exchange));
         }
-        let mut request = None;
-        // The request goes straight to its place here, so the layers of the call move no head.
         let call = |server: &mut server::Http, now| {
-            request = server.request(now)?;
-            Ok((request.is_some() || server.ended()).then_some(()))
+            let request = server.request(now)?;
+            Ok((request.is_some() || server.ended()).then_some(request))
         };
-        match &mut self.owner {
+        let mut request = match &mut self.owner {
             Some(owner) => {
                 let timer = self.timer.as_mut().map(|(timer, _)| timer.as_mut());
-                self.handle.until_owned(owner, timer, call).await?;
+                self.handle.until_owned(owner, timer, call).await?.flatten()
             }
             None => self.handle.until(Waits::Connection, call).await?,
-        }
+        };
         match &mut request {
             Some((_, head)) if matches!(head.version(), Version::Http2 | Version::Http3) => {}
             // A handler of HTTP/1.1 runs in this task, and the drain waits for the handlers: then
@@ -157,13 +155,17 @@ impl<B: Share<Connection = server::Http>> Http<B> {
                 }
             }
         }
-        Ok(request.map(|(stream, head)| Exchange {
+        Ok(request.map(|request| self.exchange(request)))
+    }
+
+    fn exchange(&self, (stream, head): (Stream, RequestHead)) -> Exchange<B> {
+        Exchange {
             handle: self.handle.clone(),
             stream,
-            head,
+            head: Some(head),
             #[cfg(feature = "http")]
             regions: 0,
-        }))
+        }
     }
 
     /// Gives up the drive of the connection until the next [`request`](Self::request). Call it
@@ -209,20 +211,14 @@ impl<B: Share<Connection = server::Http>> Serves for Http<B> {
 
     fn waiting(&mut self) -> Option<Exchange<B>> {
         let owner = self.owner.as_ref()?;
-        let (stream, head) = B::with(&self.handle.0, |state| {
+        let request = B::with(&self.handle.0, |state| {
             state.owned(owner)?.socket.connection_mut().waiting(&self.pools)
         })?;
-        Some(Exchange {
-            handle: self.handle.clone(),
-            stream,
-            head,
-            #[cfg(feature = "http")]
-            regions: 0,
-        })
+        Some(self.exchange(request))
     }
 
     fn concurrent(exchange: &Exchange<B>) -> bool {
-        matches!(exchange.head.version(), Version::Http2 | Version::Http3)
+        matches!(exchange.head().version(), Version::Http2 | Version::Http3)
     }
 
     fn budget(&self) -> Budget {
@@ -258,7 +254,8 @@ impl<B: Share<Connection = server::Http>> Serves for Http<B> {
 pub struct Exchange<B: Share<Connection = server::Http>> {
     pub(super) handle: Handle<B>,
     pub(super) stream: Stream,
-    pub(super) head: RequestHead,
+    /// The head, which goes back to the connection at the drop.
+    pub(super) head: Option<RequestHead>,
     /// The regions that the response loop of a mount sent, which pace its yields.
     #[cfg(feature = "http")]
     regions: u32,
@@ -268,7 +265,7 @@ impl<B: Share<Connection = server::Http>> fmt::Debug for Exchange<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Exchange")
             .field("stream", &self.stream)
-            .field("head", &self.head)
+            .field("head", self.head())
             .finish_non_exhaustive()
     }
 }
@@ -276,13 +273,13 @@ impl<B: Share<Connection = server::Http>> fmt::Debug for Exchange<B> {
 impl<B: Share<Connection = server::Http>> Exchange<B> {
     /// The head of the request.
     pub fn head(&self) -> &RequestHead {
-        &self.head
+        self.head.as_ref().expect("an exchange has its head until it drops")
     }
 
     /// What a call that sends waits for: on HTTP/1.1 also room in the output, which the
     /// connection gives in turn.
     pub(super) fn sending(&self) -> Waits {
-        match self.head.version() {
+        match self.head().version() {
             Version::Http2 | Version::Http3 => Waits::Stream(self.stream),
             Version::Http10 | Version::Http11 => Waits::Place(Some(self.stream)),
         }
@@ -444,8 +441,13 @@ async fn next_part<B: Share<Connection = server::Http>>(handle: &Handle<B>, stre
 
 impl<B: Share<Connection = server::Http>> Drop for Exchange<B> {
     fn drop(&mut self) {
-        let stream = self.stream;
-        self.handle.change(|server| server.close(stream));
+        let (stream, head) = (self.stream, self.head.take());
+        self.handle.change(|server| {
+            if let Some(head) = head {
+                server.recycle(head);
+            }
+            server.close(stream);
+        });
     }
 }
 

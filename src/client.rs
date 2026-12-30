@@ -54,7 +54,7 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Instant};
 
 use crate::body::{Collect, Consumer, Outcome, Part, Read};
-use crate::drive::{Error, Kind, TurnLimits, misuse, storage};
+use crate::drive::{Error, Kind, NO_PLACE, TurnLimits, misuse, storage};
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
 use crate::host::{Connection, Io, Wait, pass_on};
@@ -679,13 +679,16 @@ impl Http1 {
         let progressed = event.is_some();
         match event {
             None => {}
-            Some(ClientEvent::Informational(head)) => self.hints.push(ResponseHead::h1_form(head), &self.budget),
+            Some(ClientEvent::Informational(head)) => {
+                let head = ResponseHead::h1_form(head).ok_or(NO_PLACE)?;
+                self.hints.push(head, &self.budget);
+            }
             Some(ClientEvent::Response(head)) => {
                 if matches!(self.route, proxy::Route::Forward(_)) && head.head().status().code() == 407 {
                     self.end = Some(proxy::AUTHENTICATION_REQUIRED);
                     return Err(proxy::AUTHENTICATION_REQUIRED);
                 }
-                let head = ResponseHead::h1_form(head);
+                let head = ResponseHead::h1_form(head).ok_or(NO_PLACE)?;
                 self.watch.response_received(self.watch.exchange(), &head);
                 if self.link.engine().0.switches(head.status()) {
                     self.deadline = None;

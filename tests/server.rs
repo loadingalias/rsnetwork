@@ -16,7 +16,7 @@ use rsnetwork::body::{Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::drive::{Blocked, Kind};
 use rsnetwork::host::{Io as _, Wait};
-use rsnetwork::server::{Closed, Delivery, Http, Limits, Response};
+use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Response};
 use rsnetwork::time::Deadline;
 use rsnetwork::value::{Field, Status};
 // The TLS cases draw from the generator of the operating system: the `os-entropy` feature.
@@ -354,6 +354,40 @@ fn a_complete_delivery_needs_each_byte_of_the_response() {
     );
     server.accept_through(bytes.len() as u64).unwrap();
     assert_eq!(server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
+}
+
+/// A server that writes the next head over one that still has a reader gives a handler the request of another one.
+#[test]
+fn a_clone_of_a_head_keeps_its_request_after_the_head_came_back() {
+    let http1 = [
+        &b"GET /first HTTP/1.1\r\nhost: a\r\n\r\n"[..],
+        b"GET /second HTTP/1.1\r\nhost: b\r\n\r\n",
+    ];
+    // The preface with empty SETTINGS, and then GET with an authority and a path that no table keeps.
+    let http2 = [
+        &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\x0d\x01\x05\0\0\0\x01\x82\x86\x01\x01a\x04\x06/first"[..],
+        b"\0\0\x0e\x01\x05\0\0\0\x03\x82\x86\x01\x01b\x04\x07/second",
+    ];
+    for (cleartext, [first, second]) in [(Cleartext::Http1, http1), (Cleartext::Http2, http2)] {
+        let limits = Limits {
+            cleartext,
+            ..SERVER_LIMITS
+        };
+        let mut server = Http::plain(limits, clock(), &budget()).unwrap();
+        give(&mut server, first);
+        let (stream, head) = server.request(at(0)).unwrap().unwrap();
+        assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
+        let reader = head.clone();
+        server.recycle(head);
+        server.close(stream);
+        take(&mut server);
+        give(&mut server, second);
+        let (_, next) = server.request(at(0)).unwrap().unwrap();
+        for (head, target, authority) in [(&reader, &b"/first"[..], &b"a"[..]), (&next, b"/second", b"b")] {
+            assert_eq!(head.target().as_bytes(), target);
+            assert_eq!(head.authority().unwrap().as_bytes(), authority);
+        }
+    }
 }
 
 #[test]

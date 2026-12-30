@@ -844,8 +844,12 @@ impl Http2 {
     /// Removes the exchange at `index`, whose stream ended and gave its credit back.
     fn remove(&mut self, index: usize) {
         if let Some(exchange) = self.exchanges.remove(index) {
+            let (connection, _) = self.link.engine();
             // A stream that ended with the connection holds no slot.
-            let _unheld = self.link.engine().0.close(exchange.id);
+            let _unheld = connection.close(exchange.id);
+            if let Some(head) = exchange.head {
+                connection.recycle(Message::Response(head));
+            }
         }
     }
 

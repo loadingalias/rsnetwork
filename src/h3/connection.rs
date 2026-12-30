@@ -11,7 +11,7 @@ use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
 use crate::drive::{Error as HostError, Kind, grow, place, places, rest};
 use crate::h2::message::{Discard, Heads, Refusal, Section};
 use crate::link::Slots;
-use crate::message::{Marks, RequestHead, ResponseHead, Version, charged, copied, region};
+use crate::message::{Marks, RequestHead, ResponseHead, Shared, Version, charged, copied, region};
 use crate::priority::Priority;
 use crate::qpack;
 use crate::quic::{self, StreamId, frame::Direction, packet::Side};
@@ -411,8 +411,8 @@ pub struct Connection {
     pub(super) budget: Budget,
     pub(super) encoder: qpack::Encoder,
     decoder: qpack::Decoder,
-    /// The regions of the received heads.
-    heads: Heads,
+    /// The received heads, which come back for the next section.
+    pub(crate) heads: Heads,
     pub(super) out: Output,
     /// In the order of the stream identifiers.
     pub(super) requests: VecDeque<Request>,
@@ -1006,15 +1006,15 @@ impl Connection {
             (Phase::Head, Side::Client) => Section::Response,
             _ => Section::Trailers,
         };
-        let mut head = self.heads.head(kind, &self.budget);
+        let mut head = self.heads.head(kind);
         let loan = self.out.loan(DECODER);
-        let decoded = match &mut head {
-            Ok(head) => {
-                let mut sink = head.sink(&self.budget);
+        let decoded = match head.as_mut().ok().and_then(Shared::alone) {
+            Some(head) => {
+                let mut sink = self.heads.sink(head);
                 self.decoder
                     .decode_section(id.get(), section.bytes(), &mut sink, loan, None)
             }
-            Err(_) => self
+            None => self
                 .decoder
                 .decode_section(id.get(), section.bytes(), &mut Discard, loan, None),
         };
@@ -1028,6 +1028,7 @@ impl Connection {
                 };
                 self.blocked_used += size;
                 self.requests[i].blocked = Some(blocked);
+                self.heads.recycle(head.ok());
                 return Ok(None);
             }
             Err(qpack::DecodeError::TooLarge) => return self.refuse(q, i, Code::ExcessiveLoad),
@@ -1040,36 +1041,32 @@ impl Connection {
             q.set_priority(id, send_priority(head.priority()))?;
         }
         let result: Result<Option<Event>, Refusal> = (|| {
-            let head = head.as_mut().map_err(|refusal| *refusal)?;
+            let head = head?;
             if kind == Section::Trailers {
                 r.recv.finish().map_err(|_| Refusal::Malformed)?;
                 r.trailers = Some(Trailers {
-                    lines: head.trailers(&mut self.heads)?,
+                    lines: self.heads.trailers(head)?,
                     marks: Marks::Tab,
                 });
                 r.recv = Phase::Trailers;
                 return Ok(None);
             }
             if self.side == Side::Server {
-                let mut head = head.request(self.limits.enable_connect_protocol, &mut self.heads)?;
-                head.early = r.early;
+                self.heads.request(&head, self.limits.enable_connect_protocol)?;
                 r.method = MethodKind::of(head.method());
                 r.recv = Phase::Body(head.length());
-                Ok(Some(Event::Request(id, RequestHead::multiplexed(head, Version::Http3))))
+                let head = RequestHead::multiplexed(head, Version::Http3, r.early);
+                Ok(Some(Event::Request(id, head)))
             } else {
-                let head = head.response(&mut self.heads)?;
-                if head.status().code() < 200 {
-                    return Ok(Some(Event::Informational(
-                        id,
-                        ResponseHead::multiplexed(head, Version::Http3),
-                    )));
+                self.heads.response(&head)?;
+                let interim = head.interim();
+                let head = ResponseHead::multiplexed(head, Version::Http3);
+                if interim {
+                    return Ok(Some(Event::Informational(id, head)));
                 }
                 let head = head.answering(r.method);
                 r.recv = Phase::Body(head.length());
-                Ok(Some(Event::Response(
-                    id,
-                    ResponseHead::multiplexed(head, Version::Http3),
-                )))
+                Ok(Some(Event::Response(id, head)))
             }
         })();
         match result {

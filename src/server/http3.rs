@@ -480,6 +480,11 @@ impl Http3 {
         }
     }
 
+    /// Takes the head of a request back, as [`Http::recycle`](super::Http::recycle) does.
+    pub fn recycle(&mut self, head: RequestHead) {
+        self.h3.heads.recycle(head.into_multiplexed());
+    }
+
     /// How much of the response of `stream` the peer acknowledged, or `None` before its response,
     /// and for a stream that the server does not know.
     pub fn delivery(&self, stream: Stream) -> Option<Delivery> {
