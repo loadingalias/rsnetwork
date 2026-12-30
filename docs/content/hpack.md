@@ -19,7 +19,7 @@ use core::num::NonZeroU64;
 
 use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 use rsnetwork::capacity::Budget;
-use rsnetwork::hpack::{Decoder, Encoder, FieldLine, Flow, Limits, Sink, Text};
+use rsnetwork::hpack::{Class, Decoder, Encoder, FieldLine, Flow, Limits, Sink, Text};
 
 /// The lines of a block, each name and value copied into one `Vec`.
 #[derive(Default)]
@@ -33,7 +33,7 @@ struct Collect {
 impl Collect {
     fn take(&mut self, text: Text<'_>) -> Vec<u8> {
         match text {
-            Text::Bytes(first, second) => [first, second].concat(),
+            Text::Bytes(bytes) => bytes.to_vec(),
             Text::Room(len) => self.room[..len].to_vec(),
         }
     }
@@ -45,12 +45,12 @@ impl Sink for Collect {
         Some(&mut self.room)
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
         self.name = self.take(name);
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, value: Text<'_>, never_indexed: bool) -> Flow {
         let value = self.take(value);
         self.lines.push((core::mem::take(&mut self.name), value, never_indexed));
         Flow::Next
@@ -117,7 +117,7 @@ HTTP/2 client and server refuse an uppercase name in a received section.
 
 1. Make one decoder for each connection with `Decoder::new(limits, &budget)`.
 2. Implement `Sink` on the place where the lines go, for example the head of a message. The decoder
-   calls `name` and then `value` for each line, in order, and `room` before a Huffman string.
+   calls `name` and then `value` for each line, in order, and `room` before each string that it writes.
 3. Join the payloads of a HEADERS frame and its CONTINUATION frames into one block.
 4. Call `decoder.decode(&block, &mut sink)`.
 5. When the peer acknowledges a new `SETTINGS_HEADER_TABLE_SIZE`, give it to
@@ -128,22 +128,25 @@ HTTP/2 client and server refuse an uppercase name in a received section.
 
 The decoder keeps no decoded line. Each name and value is a `Text`:
 
-- `Text::Bytes(first, second)` is a view of a static table, of the block, or of the dynamic table.
-  The second part is empty, except for an entry that wraps around the end of the table. A view of
+- `Text::Bytes(bytes)` is a view of a static table, of the block, or of the dynamic table. A view of
   the dynamic table is valid only for its call, because a later line of the block can change the
   table: copy what you keep in the call.
-- `Text::Room(len)` is a Huffman string of `len` bytes, which the decoder wrote at the start of the
-  last room of the sink. So a sink that gives the free end of its own buffer as the room gets each
-  string in its place, with no copy.
+- `Text::Room(len)` is a string of `len` bytes, which the decoder wrote at the start of the last room
+  of the sink: a Huffman string, or a string of an entry that wraps around the end of the table. So a
+  sink that gives the free end of its own buffer as the room gets each string in its place, with no copy.
 
-`line` gives a whole line of a table. The default calls `name` and `value`. With `Sink::CLASSES`, the
-table also keeps the `Class` of each line, so a sink of HTTP/2 heads checks such a line only one time.
+Set `Sink::CLASSES` to get the `Class` of each name and each line: what it is to the head of an HTTP/2 or
+HTTP/3 message, or `Class::Malformed`. The dynamic table keeps the class of a line, so a line that comes
+again needs no check. Without it, a class can be `Class::Unknown`.
+
+`line` gives a line whose name and value are both views in one call. The default calls `name` and
+`value`. Implement it when your sink writes a whole line faster than its parts.
 
 `value` gets the `never_indexed` mark when the peer sent the line as a literal that is never
 indexed. A sink that gives `Flow::Stop` takes no more lines, and `room` that gives `None` does the
 same: the decoder still decodes the block to its end, so the table stays in step. HPACK carries any
-bytes, so check the names and the values for HTTP/2 in the sink. The HTTP/2 engine does: its event
-gives the checked head.
+bytes, so refuse the lines of the class `Malformed` for HTTP/2. The HTTP/2 engine does: its event gives
+the checked head.
 
 ## Limits
 

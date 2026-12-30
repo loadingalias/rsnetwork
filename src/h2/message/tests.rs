@@ -1,5 +1,5 @@
-//! The checks of RFC 9113, section 8, on decoded header sections. The blocks are HPACK literals,
-//! so a field name keeps the case that the test gives.
+//! The checks of RFC 9113, section 8, on decoded header sections. The test writes the blocks, so a
+//! field name keeps its case.
 
 use core::num::NonZeroU64;
 
@@ -7,6 +7,8 @@ use rstypes::buffer::Buffer as _;
 use rstypes::capacity::Budget;
 
 use super::{Head, Heads, Refusal, Section};
+use crate::hpack::huffman::{self, Case};
+use crate::hpack::table::STATIC;
 use crate::hpack::{Decoder, Limits};
 use crate::message::{ResponseHead, Shared, Version};
 use crate::priority::Priority;
@@ -25,19 +27,29 @@ fn budget() -> Budget {
 /// The field lines of a section, each a name and a value.
 type Lines = Vec<(&'static [u8], &'static [u8])>;
 
-/// A header block of `lines`, each a literal with no indexing and a new name (RFC 7541, section
-/// 6.2.2).
-fn block(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
+/// A header block of `lines`, each a literal whose first byte starts with the bits `kind` (RFC 7541, section 6.2).
+/// With `coded`, a name of the static table comes as its index, and each other string in the Huffman code.
+fn block(kind: u8, coded: bool, lines: &[(&[u8], &[u8])]) -> Vec<u8> {
+    // The largest index that fits in the prefix of an insertion, or of another literal.
+    let most = if kind == INSERTION { 62 } else { 14 };
     let mut block = Vec::new();
-    for (name, value) in lines {
-        block.push(0);
-        block.push(u8::try_from(name.len()).unwrap());
-        block.extend_from_slice(name);
-        block.push(u8::try_from(value.len()).unwrap());
-        block.extend_from_slice(value);
+    for &(name, value) in lines {
+        let index = (1..=most).find(|&index| coded && STATIC.get(index - 1).is_some_and(|entry| entry.0 == name));
+        block.push(kind | u8::try_from(index.unwrap_or(0)).unwrap());
+        for string in index.is_none().then_some(name).into_iter().chain([value]) {
+            let mut code = [0; 64];
+            let len = huffman::encode(string, Case::Same, &mut code, 64).unwrap();
+            let (mark, string) = if coded { (0x80, &code[..len]) } else { (0, string) };
+            block.push(mark | u8::try_from(string.len()).unwrap());
+            block.extend_from_slice(string);
+        }
     }
     block
 }
+
+/// The first bits of a literal with no indexing, and of one with incremental indexing.
+const LITERAL: u8 = 0;
+const INSERTION: u8 = 0x40;
 
 /// The request that a connection received before, which has each part that a head keeps.
 const BEFORE: [(&[u8], &[u8]); 9] = [
@@ -59,8 +71,9 @@ fn decoded(heads: &mut Heads, decoder: &mut Decoder, section: Section, block: &[
     Ok(head)
 }
 
-/// Decodes `lines` into the head of a `section`, and ends the head with `end`. The lines come as literals, and then
-/// as entries of the dynamic table, which a block names for the second time. Each head takes the memory of
+/// Decodes `lines` into the head of a `section`, and ends the head with `end`. The lines come as literals, as
+/// insertions, and as entries of the dynamic table, many times. The table holds them one time, so its ring wraps in
+/// another line each time. Each form gives the same lines, or the same refusal. Each head takes the memory of
 /// [`BEFORE`].
 fn checked<T>(
     lines: &[(&[u8], &[u8])],
@@ -68,32 +81,41 @@ fn checked<T>(
     end: impl Fn(&mut Heads, Shared<Head>) -> Result<T, Refusal>,
 ) -> Result<T, Refusal> {
     let budget = budget();
-    let mut decoder = Decoder::new(LIMITS, &budget).unwrap();
+    let table_bytes = lines.iter().map(|(name, value)| name.len() + value.len() + 32).sum();
+    let mut decoder = Decoder::new(Limits { table_bytes, ..LIMITS }, &budget).unwrap();
     let mut heads = Heads::new(LIMITS.list_bytes, &budget).unwrap();
     let mut decode = |lines: &[u8]| {
-        let before = decoded(&mut heads, &mut decoder, Section::Request, &block(&BEFORE))?;
+        let before = decoded(
+            &mut heads,
+            &mut decoder,
+            Section::Request,
+            &block(LITERAL, false, &BEFORE),
+        )?;
         heads.recycle(Some(before));
         let head = decoded(&mut heads, &mut decoder, section, lines)?;
-        end(&mut heads, head)
+        Ok((head.bytes().to_vec(), end(&mut heads, head)?))
     };
-    let literals = decode(&block(lines));
     // The index of the newest entry is 62 (RFC 7541, section 2.3.3).
-    let mut inserted = block(lines);
-    let mut at = 0;
-    for (name, value) in lines {
-        inserted[at] = 0x40;
-        at += name.len() + value.len() + 3;
-    }
     let entries: Vec<_> = (0..lines.len())
         .rev()
         .map(|age| 0x80 | u8::try_from(62 + age).unwrap())
         .collect();
-    for block in [&inserted, &entries] {
-        assert_eq!(decode(block).err(), literals.as_ref().err().copied());
+    let mut kept = decode(&block(LITERAL, false, lines));
+    for coded in [false, true].repeat(16) {
+        for form in [
+            block(LITERAL, coded, lines),
+            block(INSERTION, coded, lines),
+            entries.clone(),
+        ] {
+            let next = decode(&form);
+            let bytes = |head: &Result<(Vec<u8>, T), Refusal>| {
+                head.as_ref().map(|head| head.0.clone()).map_err(|&refusal| refusal)
+            };
+            assert_eq!(bytes(&next), bytes(&kept));
+            kept = next;
+        }
     }
-    let kept = decode(&entries);
-    assert_eq!(kept.as_ref().err(), literals.as_ref().err());
-    kept
+    kept.map(|(_, head)| head)
 }
 
 /// Ends the head of a request to a server with no extended CONNECT.

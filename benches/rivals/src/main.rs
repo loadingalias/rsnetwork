@@ -28,7 +28,7 @@ use std::time::Duration;
 #[cfg(feature = "cycles")]
 use criterion::measurement::{Measurement, ValueFormatter};
 use criterion::{Bencher, Criterion, Throughput};
-use rsnetwork::hpack::{self, FieldLine, Flow, Sink, Text};
+use rsnetwork::hpack::{self, Class, FieldLine, Flow, Sink, Text};
 use rsnetwork::qpack;
 use rstypes::buffer::WriteLoan;
 use rstypes::capacity::Budget;
@@ -778,7 +778,7 @@ struct Keep<'f> {
 impl Keep<'_> {
     fn text(&self, text: Text<'_>) -> Vec<u8> {
         match text {
-            Text::Bytes(first, second) => [first, second].concat(),
+            Text::Bytes(bytes) => bytes.to_vec(),
             Text::Room(len) => self.room[..len].to_vec(),
         }
     }
@@ -790,12 +790,12 @@ impl Sink for Keep<'_> {
         Some(&mut self.room)
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
         self.name = self.text(name);
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, value: Text<'_>, _never_indexed: bool) -> Flow {
         let value = self.text(value);
         self.fields.push((self.request, mem::take(&mut self.name), value));
         Flow::Next
@@ -819,12 +819,12 @@ impl Sink for Views {
         (len <= self.room.len()).then_some(&mut self.room[..])
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
         black_box(name);
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, value: Text<'_>, _never_indexed: bool) -> Flow {
         black_box(value);
         Flow::Next
     }

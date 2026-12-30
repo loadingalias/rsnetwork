@@ -27,7 +27,7 @@
 //!
 //! use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 //! use rsnetwork::capacity::Budget;
-//! use rsnetwork::hpack::{Decoder, Encoder, FieldLine, Flow, Limits, Sink, Text};
+//! use rsnetwork::hpack::{Class, Decoder, Encoder, FieldLine, Flow, Limits, Sink, Text};
 //!
 //! /// The lines of a block, each name and value copied into one `Vec`.
 //! #[derive(Default)]
@@ -41,7 +41,7 @@
 //! impl Collect {
 //!     fn take(&mut self, text: Text<'_>) -> Vec<u8> {
 //!         match text {
-//!             Text::Bytes(first, second) => [first, second].concat(),
+//!             Text::Bytes(bytes) => bytes.to_vec(),
 //!             Text::Room(len) => self.room[..len].to_vec(),
 //!         }
 //!     }
@@ -53,12 +53,12 @@
 //!         Some(&mut self.room)
 //!     }
 //!
-//!     fn name(&mut self, name: Text<'_>) -> Flow {
+//!     fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
 //!         self.name = self.take(name);
 //!         Flow::Next
 //!     }
 //!
-//!     fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
+//!     fn value(&mut self, _class: Class, value: Text<'_>, never_indexed: bool) -> Flow {
 //!         let value = self.take(value);
 //!         self.lines.push((core::mem::take(&mut self.name), value, never_indexed));
 //!         Flow::Next

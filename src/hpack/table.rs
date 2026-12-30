@@ -2,9 +2,10 @@
 
 use std::collections::VecDeque;
 
+use super::decoder::{Line, Part};
 use super::huffman::{Case, put};
 use super::index::Static;
-use super::{Class, Sink};
+use super::{Class, FieldLine, Sink};
 
 /// The entries of the static table: index 1 is the first row. The rows are the rows of RFC 7541,
 /// Appendix A, which a script took from the text of the RFC.
@@ -190,12 +191,20 @@ impl Entry {
 
     #[inline(always)]
     const fn class(&self) -> Class {
-        Class::of_number(self.named >> NAME)
+        Class::ALL[(self.named >> NAME) as usize]
     }
 
     /// The bytes of the name and the value.
+    #[inline(always)]
     const fn bytes(&self) -> usize {
         self.name() + self.value as usize
+    }
+
+    /// Checks the line of the entry, `name` and `value`, and keeps its class. Out of line: an entry has one check.
+    #[cold]
+    #[inline(never)]
+    fn check(&mut self, name: &[u8], value: &[u8]) {
+        self.named |= (Class::of_name(name).with(value) as u32) << NAME;
     }
 }
 
@@ -290,30 +299,27 @@ impl Table {
         (self.span(start, name), self.span(value, entry.value as usize))
     }
 
-    /// Entry `index`, as [`get`](Self::get) gives it, with the class of its line when `S` reads it. The first such
-    /// call checks the line, and the entry keeps the class.
+    /// The line of entry `index`, where 0 is the newest, for the sink `S`. When `S` reads the class of a line, the
+    /// first call checks the line, and the entry keeps the class.
     #[inline(always)]
-    pub(crate) fn line<S: Sink>(&mut self, index: usize) -> Option<(Class, Bytes<'_>, Bytes<'_>)> {
-        let entry = *self.entries.get(index)?;
-        let class = match entry.named >> NAME {
-            _ if !S::CLASSES => Class::Unknown,
-            0 => self.check(index, entry),
-            _ => entry.class(),
+    pub(crate) fn line<S: Sink>(&mut self, index: usize) -> Option<Line<'_>> {
+        let entry = self.entries.get_mut(index)?;
+        let start = entry.start as usize;
+        let Some(line) = self.ring.get(start..start + entry.bytes()) else {
+            // The entry wraps at the end of the ring, and keeps no class.
+            let (name, value) = self.get(index)?;
+            return Some(Line::new::<S>(
+                Class::Unknown,
+                Part::Plain(name),
+                Part::Plain(value),
+                false,
+            ));
         };
-        let (name, value) = self.views(entry);
-        Some((class, name, value))
-    }
-
-    /// The check of [`line`](Self::line), out of line. A line that wraps at the end of the ring keeps no class.
-    #[cold]
-    #[inline(never)]
-    fn check(&mut self, index: usize, entry: Entry) -> Class {
-        let (Bytes(name, []), Bytes(value, [])) = self.views(entry) else {
-            return Class::Unknown;
-        };
-        let class = Class::of_name(name).with(value);
-        self.entries[index].named |= (class as u32) << NAME;
-        class
+        let (name, value) = line.split_at(entry.name());
+        if S::CLASSES && entry.class() == Class::Unknown {
+            entry.check(name, value);
+        }
+        Some(Line::View(entry.class(), FieldLine::new(name, value)))
     }
 
     /// Whether entry `index`, where 0 is the newest, has the name `name` and the value `value`. One

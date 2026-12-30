@@ -9,10 +9,10 @@ use rstypes::capacity::{Budget, Permit};
 use super::table::{Dynamic, STATIC};
 use super::{DecodeError, Full, Limits, Stash, StreamError, free, put};
 use crate::drive::{Error, Kind};
-use crate::hpack::decoder::{Out, Part, QPACK, Staged, string};
+use crate::hpack::decoder::{Line, Out, Part, QPACK, Staged, string};
 use crate::hpack::huffman::{Partial, Refused};
 use crate::hpack::table::{Bytes, OVERHEAD, Table};
-use crate::hpack::{Sink, integer};
+use crate::hpack::{Class, Sink, integer};
 
 /// The QPACK decoder of one connection: the one owner of its dynamic table.
 ///
@@ -42,13 +42,6 @@ fn lines(error: crate::hpack::DecodeError) -> DecodeError {
         crate::hpack::DecodeError::TooLarge => DecodeError::TooLarge,
         _ => DecodeError::Malformed,
     }
-}
-
-/// One field line of a section (RFC 9204, section 4.5), as its representation gives it.
-struct Representation<'a> {
-    name: Part<'a>,
-    value: Part<'a>,
-    never_indexed: bool,
 }
 
 /// The reader of the encoder stream: where it is in an instruction that the end of a read cut.
@@ -380,11 +373,9 @@ impl Decoder {
     /// Insert Count and its Base. Gives `None` for a prefix that a conformant encoder cannot
     /// make.
     fn prefix(&self, rest: &mut &[u8]) -> Option<(u64, u64)> {
-        let (encoded, used) = integer::decode(rest, 8)?;
-        *rest = &rest[used..];
+        let encoded = integer::decode(rest, 8)?;
         let negative = rest.first()? & 0x80 != 0;
-        let (delta, used) = integer::decode(rest, 7)?;
-        *rest = &rest[used..];
+        let delta = integer::decode(rest, 7)?;
         // The algorithm of RFC 9204, section 4.5.1.1.
         let required = if encoded == 0 {
             0
@@ -423,16 +414,12 @@ impl Decoder {
         // One more than the largest absolute index of a reference.
         let mut needed = 0;
         while let Some(&byte) = rest.first() {
-            if byte >= 0x80 {
-                // An indexed field line (RFC 9204, section 4.5.2): a view of its entry.
-                let (index, used) = integer::decode(rest, 6).ok_or(DecodeError::Malformed)?;
-                rest = &rest[used..];
+            let line = if byte >= 0x80 {
+                // An indexed field line (RFC 9204, section 4.5.2).
+                let index = integer::decode(&mut rest, 6).ok_or(DecodeError::Malformed)?;
                 if byte & 0x40 != 0 {
-                    let &(name, value, class) = usize::try_from(index)
-                        .ok()
-                        .and_then(|index| QPACK.get(index))
-                        .ok_or(DecodeError::Malformed)?;
-                    out.views(class, Bytes(name, &[]), Bytes(value, &[])).map_err(lines)?;
+                    let row = usize::try_from(index).ok().and_then(|index| QPACK.get(index));
+                    row.ok_or(DecodeError::Malformed)?.line()
                 } else {
                     let absolute = base
                         .checked_sub(index)
@@ -440,16 +427,16 @@ impl Decoder {
                         .filter(|&absolute| absolute < required)
                         .ok_or(DecodeError::Malformed)?;
                     needed = needed.max(absolute + 1);
-                    let (class, name, value) = self.table.line::<S>(absolute).ok_or(DecodeError::Malformed)?;
-                    out.views(class, name, value).map_err(lines)?;
+                    self.table.line::<S>(absolute).ok_or(DecodeError::Malformed)?
                 }
-                continue;
-            }
-            let (line, index) = self.representation(&mut rest, required, base)?;
-            if let Some(index) = index {
-                needed = needed.max(index + 1);
-            }
-            out.literal(line.name, line.value, line.never_indexed).map_err(lines)?;
+            } else {
+                let (line, index) = self.representation::<S>(&mut rest, required, base)?;
+                if let Some(index) = index {
+                    needed = needed.max(index + 1);
+                }
+                line
+            };
+            out.line(line).map_err(lines)?;
         }
         // The Required Insert Count is one more than the largest reference (RFC 9204, section
         // 2.1.2). A larger count is an error too, selected on 2026-11-18 (section 2.2.1 permits
@@ -464,12 +451,12 @@ impl Decoder {
     /// gives the absolute index of its reference to the dynamic table. An indexed field line
     /// takes the path of [`lines`](Self::lines).
     #[inline(always)]
-    fn representation<'r, 'b: 'r>(
+    fn representation<'r, 'b: 'r, S: Sink>(
         &'r self,
         rest: &mut &'b [u8],
         required: u64,
         base: u64,
-    ) -> Result<(Representation<'r>, Option<u64>), DecodeError> {
+    ) -> Result<(Line<'r>, Option<u64>), DecodeError> {
         let byte = rest.first().copied().ok_or(DecodeError::Malformed)?;
         // The prefix of the index, the flag of the static table, and the never-indexed flag.
         let (prefix, table, never_indexed) = match byte {
@@ -478,52 +465,36 @@ impl Decoder {
             0x10.. => (4, 0, false),
             _ => (3, 0, byte & 0x08 != 0),
         };
-        if (0x20..0x40).contains(&byte) {
+        let (named, name, value, reference) = if (0x20..0x40).contains(&byte) {
             // Literal Field Line with Literal Name (RFC 9204, section 4.5.6).
             let name = string(rest, 3).ok_or(DecodeError::Malformed)?;
-            let value = string(rest, 7).ok_or(DecodeError::Malformed)?;
-            return Ok((
-                Representation {
-                    name,
-                    value,
-                    never_indexed,
-                },
-                None,
-            ));
-        }
-        let (index, used) = integer::decode(rest, prefix).ok_or(DecodeError::Malformed)?;
-        *rest = &rest[used..];
-        let (name, value, reference) = if table != 0 {
-            let &(name, value, _) = usize::try_from(index)
-                .ok()
-                .and_then(|index| QPACK.get(index))
-                .ok_or(DecodeError::Malformed)?;
-            (Part::Plain(Bytes(name, &[])), Part::Plain(Bytes(value, &[])), None)
+            (Class::Unknown, name, None, None)
         } else {
-            // A relative index counts down from the Base, and a post-Base index counts up from it.
-            let absolute = if byte >= 0x40 {
-                base.checked_sub(index).and_then(|index| index.checked_sub(1))
+            let index = integer::decode(rest, prefix).ok_or(DecodeError::Malformed)?;
+            if table != 0 {
+                let row = usize::try_from(index).ok().and_then(|index| QPACK.get(index));
+                let row = row.ok_or(DecodeError::Malformed)?;
+                (row.named, Part::Plain(Bytes(row.name, &[])), None, None)
             } else {
-                base.checked_add(index)
+                // A relative index counts down from the Base, and a post-Base index counts up from it.
+                let absolute = if byte >= 0x40 {
+                    base.checked_sub(index).and_then(|index| index.checked_sub(1))
+                } else {
+                    base.checked_add(index)
+                }
+                .filter(|&absolute| absolute < required)
+                .ok_or(DecodeError::Malformed)?;
+                let (name, value) = self.table.get(absolute).ok_or(DecodeError::Malformed)?;
+                // A post-Base indexed line (section 4.5.3) also has the value of the entry.
+                let value = (0x10..0x20).contains(&byte).then_some(Part::Plain(value));
+                (Class::Unknown, Part::Plain(name), value, Some(absolute))
             }
-            .filter(|&absolute| absolute < required)
-            .ok_or(DecodeError::Malformed)?;
-            let (name, value) = self.table.get(absolute).ok_or(DecodeError::Malformed)?;
-            (Part::Plain(name), Part::Plain(value), Some(absolute))
         };
-        let value = if !(0x10..0x40).contains(&byte) {
-            string(rest, 7).ok_or(DecodeError::Malformed)?
-        } else {
-            value
+        let value = match value {
+            Some(value) => value,
+            None => string(rest, 7).ok_or(DecodeError::Malformed)?,
         };
-        Ok((
-            Representation {
-                name,
-                value,
-                never_indexed,
-            },
-            reference,
-        ))
+        Ok((Line::new::<S>(named, name, value, never_indexed), reference))
     }
 
     /// Gives one stream whose field section can now decode, and forgets that it waits. Call it

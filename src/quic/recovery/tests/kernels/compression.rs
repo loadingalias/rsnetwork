@@ -5,7 +5,7 @@ use criterion::{Criterion, Throughput};
 use rstypes::buffer::WriteLoan;
 
 use super::{budget, records};
-use crate::hpack::{self, FieldLine, Flow, Sink, Text, huffman};
+use crate::hpack::{self, Class, FieldLine, Flow, Sink, Text, huffman};
 use crate::qpack;
 
 const REQUESTS: usize = 256;
@@ -43,7 +43,7 @@ struct Collect {
 impl Collect {
     fn text(&self, text: Text<'_>) -> Vec<u8> {
         match text {
-            Text::Bytes(first, second) => [first, second].concat(),
+            Text::Bytes(bytes) => bytes.to_vec(),
             Text::Room(len) => self.room[..len].to_vec(),
         }
     }
@@ -55,12 +55,12 @@ impl Sink for Collect {
         Some(&mut self.room)
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
         self.name = self.text(name);
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, value: Text<'_>, _never_indexed: bool) -> Flow {
         let value = self.text(value);
         self.lines.push((core::mem::take(&mut self.name), value));
         Flow::Next
@@ -78,12 +78,12 @@ impl Sink for Views {
         self.room.get_mut(..len)
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
         black_box(name);
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, value: Text<'_>, _never_indexed: bool) -> Flow {
         black_box(value);
         Flow::Next
     }

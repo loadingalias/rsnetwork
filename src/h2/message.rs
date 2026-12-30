@@ -13,6 +13,7 @@
 //! place from its first line to its last reader, so a move of it moves a pointer. The connection writes the
 //! next head over one that came back.
 
+use core::mem;
 use core::num::NonZeroU64;
 use core::ops::Range;
 
@@ -48,84 +49,112 @@ pub(crate) const CHUNK_WAITS: Error = Error::new(
     "the chunk before waits for the output: send the output, and write again",
 );
 
-/// A place in the bytes of a head: its end in the high half and its start in the low half, and then one more, so
-/// that no place is zero. One store writes it and one load reads it, also as an `Option`.
+/// The place of a value in the bytes of a head: its end in the high half and its start in the low half. One store
+/// writes it and one load reads it, also as an `Option`.
 #[derive(Clone, Copy, Debug)]
 struct Span(NonZeroU64);
 
 impl Span {
-    fn new(start: usize, end: usize) -> Self {
-        let offset = |at: usize| u64::from(u32::try_from(at).expect("a head is less than u32::MAX bytes"));
-        Self(NonZeroU64::MIN.saturating_add(offset(end) << 32 | offset(start)))
+    /// The place from `start` to `end` in a head, which has at most [`MAX`] bytes. An empty place at the start of the
+    /// head is no place: a pseudo-header field has a value, and a field has its name before the value.
+    #[inline(always)]
+    fn new(start: usize, end: usize) -> Option<Self> {
+        NonZeroU64::new((end as u64) << 32 | start as u64).map(Self)
     }
 
+    #[inline(always)]
     const fn range(self) -> Range<usize> {
-        let place = self.0.get() - 1;
+        let place = self.0.get();
         (place & 0xffff_ffff) as usize..(place >> 32) as usize
     }
 }
+
+/// The bit of `class` in a set of classes.
+const fn bit(class: Class) -> u16 {
+    1 << class as u16
+}
+
+/// The fields, which each section can have.
+const FIELDS: u16 = bit(Class::Field) | bit(Class::Te) | bit(Class::Priority) | bit(Class::Length) | bit(Class::Host);
+
+/// The classes that a line can still have after a line of each class. A pseudo-header field and `host` come one time,
+/// and no pseudo-header field comes after a field.
+static AFTER: [u16; Class::ALL.len()] = {
+    let mut after = [0; Class::ALL.len()];
+    let mut at = 0;
+    while at < after.len() {
+        let class = Class::ALL[at];
+        after[at] = match class {
+            Class::Host => FIELDS & !bit(class),
+            _ if class.is_pseudo() => !bit(class),
+            _ => FIELDS,
+        };
+        at += 1;
+    }
+    after
+};
 
 /// The facts of the lines of a section (RFC 9113, section 8): each line comes one time to
 /// [`take`](Self::take), and then the whole section is checked. `V` is a value: its place in a received head, or
 /// the bytes of a line to send.
 pub(crate) struct Facts<V> {
-    section: Section,
-    /// The values of `:method`, `:scheme`, `:authority`, `:path`, and `:protocol`.
-    pseudos: [Option<V>; 5],
+    /// The classes that the next line can have, one bit for each.
+    next: u16,
     status: Option<Status>,
-    host: Option<V>,
+    /// The values of `host`, `:method`, `:scheme`, `:authority`, `:path`, and `:protocol`.
+    values: [Option<V>; 6],
     pub(crate) length: Option<u64>,
-    /// A field came: no pseudo-header field comes after it.
-    fields: bool,
 }
 
 impl<V: Copy> Facts<V> {
     const fn new(section: Section) -> Self {
+        let pseudos = match section {
+            Section::Request => {
+                bit(Class::Method)
+                    | bit(Class::Scheme)
+                    | bit(Class::Authority)
+                    | bit(Class::Path)
+                    | bit(Class::Protocol)
+            }
+            Section::Response => bit(Class::Status),
+            Section::Trailers => 0,
+        };
         Self {
-            section,
-            pseudos: [None; 5],
+            next: pseudos | FIELDS,
             status: None,
-            host: None,
+            values: [None; 6],
             length: None,
-            fields: false,
         }
     }
 
-    /// Takes the line of `class`, whose value is `value`, with the bytes `bytes`.
+    /// Takes the line of `class`, whose value is `value`. `part` gives the bytes of a value. A class that the next line
+    /// cannot have is malformed: one of another section, one that came before, or a pseudo-header field after a field.
     #[inline(always)]
-    fn take(&mut self, class: Class, value: V, bytes: &[u8]) -> Result<(), Refusal> {
-        let repeated = match (class, self.section) {
-            (Class::Field | Class::Te | Class::Priority, _) => false,
-            (Class::Host, _) => self.host.replace(value).is_some(),
-            // Each line has the same length.
-            (Class::Length, _) => {
-                let length = decimal(bytes);
-                self.length
-                    .replace(length.ok_or(Refusal::Malformed)?)
-                    .is_some_and(|earlier| Some(earlier) != length)
+    fn take<'a>(&mut self, class: Class, value: Option<V>, part: impl FnOnce(V) -> &'a [u8]) -> Result<(), Refusal> {
+        if self.next & bit(class) == 0 {
+            return Err(Refusal::Malformed);
+        }
+        self.next &= AFTER[class as usize];
+        if let Some(place) = self.values.get_mut((class as usize).wrapping_sub(Class::Host as usize)) {
+            *place = value;
+        } else if class == Class::Length {
+            // A `content-length` can come again with the same length.
+            let length = value.and_then(|value| decimal(part(value))).ok_or(Refusal::Malformed)?;
+            if *self.length.get_or_insert(length) != length {
+                return Err(Refusal::Malformed);
             }
-            (Class::Status, Section::Response) if !self.fields => self
-                .status
-                .replace(Status::parse(bytes).ok_or(Refusal::Malformed)?)
-                .is_some(),
-            (Class::Method | Class::Scheme | Class::Authority | Class::Path | Class::Protocol, Section::Request)
-                if !self.fields =>
-            {
-                self.pseudos[class as usize - Class::Method as usize]
-                    .replace(value)
-                    .is_some()
-            }
-            _ => true,
-        };
-        self.fields |= !class.is_pseudo();
-        if repeated { Err(Refusal::Malformed) } else { Ok(()) }
+        } else if class == Class::Status {
+            let status = value.and_then(|value| Status::parse(part(value)));
+            self.status = Some(status.ok_or(Refusal::Malformed)?);
+        }
+        Ok(())
     }
 
     /// Checks the lines of a request together (RFC 9113, section 8.3.1), and gives its method. `part` gives the
     /// bytes of a value. Only a request with `extended` can have the pseudo-header field `:protocol` (RFC 8441,
     /// section 4).
     fn request<'a>(&self, extended: bool, part: impl Fn(V) -> &'a [u8]) -> Result<V, Refusal> {
-        let [method, scheme, authority, path, protocol] = self.pseudos;
+        let [host, method, scheme, authority, path, protocol] = self.values;
         let method = method.ok_or(Refusal::Malformed)?;
         // With `:protocol`, a CONNECT request has the pseudo-header fields of the other methods.
         let connect = part(method) == Method::CONNECT.as_bytes();
@@ -141,12 +170,12 @@ impl<V: Copy> Facts<V> {
                 let web = || Scheme(part(scheme)) == Scheme::HTTP || Scheme(part(scheme)) == Scheme::HTTPS;
                 !connect
                     && (part(path) != b"*" || part(method) == Method::OPTIONS.as_bytes())
-                    && (authority.is_some() || self.host.is_some() || !web())
+                    && (authority.is_some() || host.is_some() || !web())
             }
             _ => false,
         };
         // The Host field gives the authority when the request has no `:authority`, and it must not name another one.
-        let agrees = self.host.is_none_or(|host| match authority {
+        let agrees = host.is_none_or(|host| match authority {
             Some(authority) => part(authority).eq_ignore_ascii_case(part(host)),
             None => Authority::new(part(host)).is_ok(),
         });
@@ -174,7 +203,9 @@ impl<'a> Facts<&'a [u8]> {
     pub(crate) fn of(section: Section, lines: impl Iterator<Item = FieldLine<'a>>) -> Result<Self, Refusal> {
         let mut facts = Self::new(section);
         for line in lines {
-            facts.take(Class::of_name(line.name).with(line.value), line.value, line.value)?;
+            facts.take(Class::of_name(line.name).with(line.value), Some(line.value), |value| {
+                value
+            })?;
         }
         Ok(facts)
     }
@@ -200,6 +231,8 @@ const CHARGED: u64 = 16 * 1024;
 const FIRST: usize = 256;
 /// The most room of a head that stays for the next section.
 const KEPT: usize = 4096;
+/// The largest head.
+const MAX: usize = i32::MAX as usize;
 
 /// The heads that a connection receives. A head that came back takes the next section, so a connection whose
 /// handlers give each head back makes only as many as it has requests at a time.
@@ -224,7 +257,7 @@ impl Heads {
         Ok(Self {
             free: None,
             credit,
-            max: max.min(i32::MAX as usize),
+            max: max.min(MAX),
             predicted: 0,
         })
     }
@@ -299,14 +332,25 @@ impl Heads {
         Some((bytes, charge))
     }
 
+    /// Makes room in `head` for `more` bytes, or refuses the head when the memory for them is not available. It moves
+    /// the lines to a larger room, in quarter steps, at most to the largest head. Out of line: a head that came back
+    /// or that its prediction holds needs no growth.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, head: &mut Head, more: usize) -> Flow {
+        let need = head.len.saturating_add(more);
+        let room = (need <= self.max).then(|| self.room(quarter(need).min(self.max)));
+        let Some((mut bytes, charge)) = room.flatten() else {
+            return head.refuse(Refusal::Capacity);
+        };
+        bytes[..head.len].copy_from_slice(head.bytes());
+        (head.bytes, head.charge) = (bytes, charge);
+        Flow::Next
+    }
+
     /// The sink of the decode of a section into `head`.
     pub(crate) fn sink<'a>(&'a mut self, head: &'a mut Head) -> Lines<'a> {
-        Lines {
-            head,
-            heads: self,
-            class: Class::Unknown,
-            name: Span::new(0, 0),
-        }
+        Lines { head, heads: self }
     }
 
     /// Checks the request in `head` (RFC 9113, section 8.3.1). Only a server that enabled extended CONNECT, as
@@ -378,9 +422,9 @@ impl Head {
         &self.bytes[span.range()]
     }
 
-    /// The value of the pseudo-header field `class`.
-    fn pseudo(&self, class: Class) -> Option<&[u8]> {
-        self.facts.pseudos[class as usize - Class::Method as usize].map(|span| self.part(span))
+    /// The value of the pseudo-header field `class` of a request, or of `host`.
+    fn value(&self, class: Class) -> Option<&[u8]> {
+        self.facts.values[class as usize - Class::Host as usize].map(|span| self.part(span))
     }
 
     /// The decoded lines.
@@ -390,27 +434,27 @@ impl Head {
 
     /// The method of a checked request.
     pub(crate) fn method(&self) -> Method<'_> {
-        Method(self.pseudo(Class::Method).unwrap_or_default())
+        Method(self.value(Class::Method).unwrap_or_default())
     }
 
     /// The `:path`, or the `:authority` of a CONNECT request that has no `:path`.
     pub(crate) fn target(&self) -> Target<'_> {
-        let path = self.pseudo(Class::Path);
-        Target(path.or_else(|| self.pseudo(Class::Authority)).unwrap_or_default())
+        let path = self.value(Class::Path);
+        Target(path.or_else(|| self.value(Class::Authority)).unwrap_or_default())
     }
 
     pub(crate) fn authority(&self) -> Option<Authority<'_>> {
-        let host = || self.facts.host.map(|span| self.part(span));
-        self.pseudo(Class::Authority).or_else(host).map(Authority)
+        let host = || self.value(Class::Host);
+        self.value(Class::Authority).or_else(host).map(Authority)
     }
 
     pub(crate) fn scheme(&self) -> Option<Scheme<'_>> {
-        self.pseudo(Class::Scheme).map(Scheme)
+        self.value(Class::Scheme).map(Scheme)
     }
 
     /// The `:protocol` of an extended CONNECT request (RFC 8441, section 4).
     pub(crate) fn protocol(&self) -> Option<&[u8]> {
-        self.pseudo(Class::Protocol)
+        self.value(Class::Protocol)
     }
 
     pub(crate) fn fields(&self) -> Fields<'_> {
@@ -455,113 +499,67 @@ impl Head {
 pub(crate) struct Lines<'a> {
     head: &'a mut Head,
     heads: &'a mut Heads,
-    /// The class of the name of the line in progress, and the place of that name.
-    class: Class,
-    name: Span,
 }
 
 impl Lines<'_> {
-    /// Whether the head has room for `more` bytes, after a growth when it needs one.
+    /// Writes `parts` after the head, and gives their place, or `None` when it refuses the head.
     #[inline(always)]
-    fn reserve(&mut self, more: usize) -> bool {
-        let need = self.head.len + more;
-        need <= self.head.bytes.len() || self.grow(need)
-    }
-
-    /// Moves the lines to a larger room, in quarter steps, at most to the largest head. Out of line: a head that
-    /// came back or that its prediction holds needs none.
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, need: usize) -> bool {
-        let max = self.heads.max;
-        if need > max {
-            return false;
-        }
-        let Some((mut bytes, charge)) = self.heads.room(quarter(need).min(max)) else {
-            return false;
-        };
-        let head = &mut *self.head;
-        bytes[..head.len].copy_from_slice(head.bytes());
-        (head.bytes, head.charge) = (bytes, charge);
-        true
-    }
-
-    /// Writes `text` after the head, and gives its place, or `None` when the memory for it is not
-    /// available. The bytes of a room are already there.
-    #[inline(always)]
-    fn put(&mut self, text: Text<'_>) -> Option<Span> {
-        let start = self.head.len;
-        let end = match text {
-            Text::Bytes(first, second) => {
-                if !self.reserve(first.len() + second.len()) {
-                    return None;
+    fn write<const N: usize>(&mut self, parts: [&[u8]; N]) -> Option<usize> {
+        let len = parts.iter().map(|part| part.len()).sum();
+        loop {
+            let start = self.head.len;
+            if let Some(mut room) = self.head.bytes.get_mut(start..).and_then(|room| room.get_mut(..len)) {
+                for part in parts {
+                    let (to, after) = room.split_at_mut(part.len());
+                    put(to, part);
+                    room = after;
                 }
-                let (middle, end) = (start + first.len(), start + first.len() + second.len());
-                put(&mut self.head.bytes[start..middle], first);
-                put(&mut self.head.bytes[middle..end], second);
-                end
+                self.head.len = start + len;
+                return Some(start);
             }
-            Text::Room(len) => start + len,
-        };
-        self.head.len = end;
-        Some(Span::new(start, end))
-    }
-
-    /// Writes the two bytes `pair` after the head.
-    #[inline(always)]
-    fn pair(&mut self, pair: [u8; 2]) -> bool {
-        if !self.reserve(2) {
-            return false;
+            if self.heads.grow(self.head, len) == Flow::Stop {
+                return None;
+            }
         }
-        let head = &mut *self.head;
-        head.bytes[head.len..head.len + 2].copy_from_slice(&pair);
-        head.len += 2;
-        true
     }
 
-    /// Takes the line of `class`, whose value is at `value`, after its name when it is a field.
+    /// The bytes of `text` that the head does not hold yet: the bytes of a room are already in their place.
     #[inline(always)]
-    fn take(&mut self, class: Class, value: Span, never_indexed: bool) -> Flow {
+    fn text<'t>(&mut self, text: Text<'t>) -> &'t [u8] {
+        match text {
+            Text::Bytes(bytes) => bytes,
+            Text::Room(len) => {
+                self.head.len += len;
+                &[]
+            }
+        }
+    }
+
+    /// Takes the line of `class`, whose value is the `len` bytes at `start`.
+    #[inline(always)]
+    fn take(&mut self, class: Class, start: usize, len: usize) -> Flow {
         let head = &mut *self.head;
-        if let Err(refusal) = head.facts.take(class, value, &head.bytes[value.range()]) {
+        let (bytes, value) = (&head.bytes[..], Span::new(start, start + len));
+        if let Err(refusal) = head.facts.take(class, value, move |value| &bytes[value.range()]) {
             return head.refuse(refusal);
         }
         if class.is_pseudo() {
             if class == Class::Status {
                 // A response keeps only its fields: its status goes into its head as a number.
-                head.len = value.range().start;
+                head.len = start;
             }
             head.start = head.len;
-            return Flow::Next;
+        } else if class == Class::Priority {
+            head.priorities |= mem::replace(&mut head.priority, value).is_some();
         }
-        if class == Class::Priority {
-            head.priorities |= head.priority.replace(value).is_some();
-        }
-        if never_indexed {
-            // The byte after the colon of a field with the mark is an HTAB, which `Fields` reads.
-            head.bytes[self.name.range().end + 1] = b'\t';
-        }
-        if self.pair(*b"\r\n") {
-            Flow::Next
-        } else {
-            self.head.refuse(Refusal::Capacity)
-        }
+        Flow::Next
     }
+}
 
-    /// Keeps the name at `name`, of the class `class`. The name of a pseudo-header field stays out of the head.
-    #[inline(always)]
-    fn named(&mut self, class: Class, name: Span) -> Flow {
-        (self.class, self.name) = (class, name);
-        if class.is_pseudo() {
-            self.head.len = name.range().start;
-            return Flow::Next;
-        }
-        if self.pair(*b": ") {
-            Flow::Next
-        } else {
-            self.head.refuse(Refusal::Capacity)
-        }
-    }
+/// The bytes between the name and the value of a field. The byte after the colon of a field with the mark is an
+/// HTAB, which [`Fields`] reads.
+const fn colon(never_indexed: bool) -> &'static [u8] {
+    if never_indexed { b":\t" } else { b": " }
 }
 
 impl Sink for Lines<'_> {
@@ -569,58 +567,53 @@ impl Sink for Lines<'_> {
 
     #[inline(always)]
     fn room(&mut self, len: usize) -> Option<&mut [u8]> {
-        if !self.reserve(len) {
-            self.head.refuse(Refusal::Capacity);
+        if self.head.bytes.len() - self.head.len < len && self.heads.grow(self.head, len) == Flow::Stop {
             return None;
         }
         Some(&mut self.head.bytes[self.head.len..])
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
-        if self.head.refusal.is_some() {
-            return Flow::Stop;
+    #[inline(always)]
+    fn name(&mut self, class: Class, name: Text<'_>) -> Flow {
+        if class.is_pseudo() {
+            // The name of a pseudo-header field stays out of the head.
+            return Flow::Next;
         }
-        let Some(span) = self.put(name) else {
-            return self.head.refuse(Refusal::Capacity);
-        };
-        match Class::of_name(self.head.part(span)) {
-            Class::Malformed => self.head.refuse(Refusal::Malformed),
-            class => self.named(class, span),
-        }
-    }
-
-    fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
-        if self.head.refusal.is_some() {
-            return Flow::Stop;
-        }
-        let Some(span) = self.put(value) else {
-            return self.head.refuse(Refusal::Capacity);
-        };
-        self.take(self.class.with(self.head.part(span)), span, never_indexed)
+        let name = self.text(name);
+        self.write([name, b": "]).map_or(Flow::Stop, |_| Flow::Next)
     }
 
     #[inline(always)]
-    fn line(&mut self, class: Class, name: Text<'_>, value: Text<'_>) -> Flow {
-        if class == Class::Unknown {
-            return match self.name(name) {
-                Flow::Next => self.value(value, false),
-                Flow::Stop => Flow::Stop,
-            };
+    fn value(&mut self, class: Class, value: Text<'_>, never_indexed: bool) -> Flow {
+        if class == Class::Malformed {
+            // A pseudo-header field, whose name stays out of the head, can have a malformed value.
+            return self.head.refuse(Refusal::Malformed);
         }
-        if self.head.refusal.is_some() {
-            return Flow::Stop;
+        let (start, len) = (self.head.len, value.len());
+        let value = self.text(value);
+        let written = if class.is_pseudo() {
+            self.write([value])
+        } else {
+            self.head.bytes[start - 2..start].copy_from_slice(colon(never_indexed));
+            self.write([value, b"\r\n"])
+        };
+        match written {
+            Some(_) => self.take(class, start, len),
+            None => Flow::Stop,
         }
-        if !class.is_pseudo() {
-            let Some(span) = self.put(name) else {
-                return self.head.refuse(Refusal::Capacity);
-            };
-            if self.named(class, span) == Flow::Stop {
-                return Flow::Stop;
-            }
-        }
-        match self.put(value) {
-            Some(span) => self.take(class, span, false),
-            None => self.head.refuse(Refusal::Capacity),
+    }
+
+    #[inline(always)]
+    fn line(&mut self, class: Class, line: FieldLine<'_>) -> Flow {
+        let start = if class.is_pseudo() {
+            self.write([line.value])
+        } else {
+            self.write([line.name, colon(line.never_indexed), line.value, b"\r\n"])
+                .map(|start| start + line.name.len() + 2)
+        };
+        match start {
+            Some(start) => self.take(class, start, line.value.len()),
+            None => Flow::Stop,
         }
     }
 }
@@ -634,11 +627,11 @@ impl Sink for Discard {
         None
     }
 
-    fn name(&mut self, _name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, _name: Text<'_>) -> Flow {
         Flow::Stop
     }
 
-    fn value(&mut self, _value: Text<'_>, _never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, _value: Text<'_>, _never_indexed: bool) -> Flow {
         Flow::Stop
     }
 }

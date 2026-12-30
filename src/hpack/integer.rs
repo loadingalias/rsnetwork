@@ -1,38 +1,41 @@
 //! The integers of RFC 7541, section 5.1: a value in the low bits of a first byte, the prefix,
 //! and continuation bytes of 7 bits each. QPACK uses the same integers (RFC 9204, section 4.1.1).
 
-/// Decodes the integer at the start of `bytes`, whose first byte has a prefix of `prefix` bits (1
-/// to 8). Gives the value and the number of its bytes.
+/// Takes the integer at the start of `rest`, whose first byte has a prefix of `prefix` bits (1 to 8).
 ///
 /// Gives `None` when the bytes end before the integer, or when the value does not fit in a
 /// `u64`. Thus an integer has at most 10 continuation bytes, also when they add only zeros.
 ///
 /// Most integers of a block fit in their prefix, so that byte is read at each caller.
 #[inline(always)]
-pub(crate) fn decode(bytes: &[u8], prefix: u32) -> Option<(u64, usize)> {
+pub(crate) fn decode(rest: &mut &[u8], prefix: u32) -> Option<u64> {
     let max = (1_u64 << prefix) - 1;
-    let value = u64::from(*bytes.first()?) & max;
+    let value = u64::from(*rest.split_off_first()?) & max;
     if value < max {
-        return Some((value, 1));
+        return Some(value);
     }
-    decode_long(bytes, max)
+    // The call takes and gives the rest by value, so each caller keeps it in registers.
+    let (value, after) = decode_long(rest, max)?;
+    *rest = after;
+    Some(value)
 }
 
-/// Decodes the integer at the start of `bytes`, whose first byte has a full prefix of value `max`.
+/// The integer whose first byte has a full prefix of value `max`, and whose continuation bytes start `rest`, and the
+/// bytes after it.
 #[inline(never)]
-fn decode_long(bytes: &[u8], max: u64) -> Option<(u64, usize)> {
+fn decode_long(mut rest: &[u8], max: u64) -> Option<(u64, &[u8])> {
     let mut value = max;
-    for (position, &byte) in bytes.iter().enumerate().skip(1) {
-        let shift = 7 * u32::try_from(position - 1).ok()?;
-        let bits = u64::from(byte & 0x7f)
-            .checked_shl(shift)
-            .filter(|bits| bits >> shift == u64::from(byte & 0x7f))?;
-        value = value.checked_add(bits)?;
+    let mut shift = 0;
+    loop {
+        let byte = *rest.split_off_first()?;
+        let bits = u64::from(byte & 0x7f);
+        let shifted = bits.checked_shl(shift).filter(|shifted| shifted >> shift == bits)?;
+        value = value.checked_add(shifted)?;
         if byte & 0x80 == 0 {
-            return Some((value, position + 1));
+            return Some((value, rest));
         }
+        shift += 7;
     }
-    None
 }
 
 /// The number of bytes of `value` as an integer with a prefix of `prefix` bits.

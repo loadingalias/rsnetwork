@@ -20,7 +20,7 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Ecn, Endpoint, Error, Inbound, Kind, Outbound, Progress, Received, TurnLimits};
 use rsnetwork::h1::{BodyLimits, Limits};
 use rsnetwork::host::Engine;
-use rsnetwork::hpack::{FieldLine, Flow, Sink, Text};
+use rsnetwork::hpack::{Class, FieldLine, Flow, Sink, Text};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 
 /// Counts the bytes that each thread allocates, and tracks the live allocations of the code under
@@ -479,10 +479,7 @@ impl Collect {
 
     fn take(&mut self, text: Text<'_>) {
         match text {
-            Text::Bytes(first, second) => {
-                self.bytes.extend_from_slice(first);
-                self.bytes.extend_from_slice(second);
-            }
+            Text::Bytes(bytes) => self.bytes.extend_from_slice(bytes),
             Text::Room(len) => self.bytes.extend_from_slice(&self.room[..len]),
         }
     }
@@ -494,13 +491,13 @@ impl Sink for Collect {
         Some(&mut self.room)
     }
 
-    fn name(&mut self, name: Text<'_>) -> Flow {
+    fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
         self.name = self.bytes.len();
         self.take(name);
         Flow::Next
     }
 
-    fn value(&mut self, value: Text<'_>, never_indexed: bool) -> Flow {
+    fn value(&mut self, _class: Class, value: Text<'_>, never_indexed: bool) -> Flow {
         let start = self.bytes.len();
         self.take(value);
         self.lines.push((self.name, start, self.bytes.len(), never_indexed));

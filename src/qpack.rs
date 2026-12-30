@@ -30,7 +30,9 @@
 //!
 //! use rsnetwork::buffer::{Backing, Buffer as _, WriteLoan};
 //! use rsnetwork::capacity::Budget;
-//! use rsnetwork::qpack::{Decoder, Encoder, EncoderLimits, FieldLine, Flow, Limits, Settings, Sink, Text};
+//! use rsnetwork::qpack::{
+//!     Class, Decoder, Encoder, EncoderLimits, FieldLine, Flow, Limits, Settings, Sink, Text,
+//! };
 //!
 //! /// The lines of a section as text, `name: value` and LF for each.
 //! #[derive(Default)]
@@ -42,7 +44,7 @@
 //! impl Lines {
 //!     fn take(&mut self, text: Text<'_>, end: &[u8]) -> Flow {
 //!         match text {
-//!             Text::Bytes(first, second) => self.text.extend([first, second].concat()),
+//!             Text::Bytes(bytes) => self.text.extend_from_slice(bytes),
 //!             Text::Room(len) => self.text.extend_from_slice(&self.room[..len]),
 //!         }
 //!         self.text.extend_from_slice(end);
@@ -56,11 +58,11 @@
 //!         Some(&mut self.room)
 //!     }
 //!
-//!     fn name(&mut self, name: Text<'_>) -> Flow {
+//!     fn name(&mut self, _class: Class, name: Text<'_>) -> Flow {
 //!         self.take(name, b": ")
 //!     }
 //!
-//!     fn value(&mut self, value: Text<'_>, _never_indexed: bool) -> Flow {
+//!     fn value(&mut self, _class: Class, value: Text<'_>, _never_indexed: bool) -> Flow {
 //!         self.take(value, b"\n")
 //!     }
 //! }
@@ -104,7 +106,7 @@ pub use decoder::Decoder;
 pub use encoder::Encoder;
 
 use crate::hpack::integer;
-pub use crate::hpack::{FieldLine, Flow, Sink, Text};
+pub use crate::hpack::{Class, FieldLine, Flow, Sink, Text};
 
 /// The limits of a [`Decoder`], which the caller sets. HTTP/3 sends the first three in its
 /// SETTINGS frame.
@@ -306,7 +308,7 @@ impl Stash {
             };
             if done {
                 self.len = 0;
-                let (value, _) = integer::decode(&self.bytes[..=at], prefix).ok_or(())?;
+                let value = integer::decode(&mut &self.bytes[..=at], prefix).ok_or(())?;
                 return Ok(Some((value, self.bytes[0])));
             }
         }
