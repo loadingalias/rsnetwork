@@ -609,9 +609,9 @@ dependencies = [
 
 [[package]]
 name = "rscodec"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5721e9d9944079f29a1d197db895188b952d089776112d916398ee9943811322"
+checksum = "70d16b46896a853b26a7cac3418a9bbaa9250b582948db7c3b9e18e98d21e6ae"
 dependencies = [
  "rscrypto",
 ]
