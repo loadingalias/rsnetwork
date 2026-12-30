@@ -22,8 +22,8 @@ datagrams of one QUIC connection from your own loop (`rsnetwork_tokio::udp::Udp`
 - A Tokio 1.54 runtime whose I/O driver and timer are on, for example a runtime that
   `Builder::enable_all` or `#[tokio::main]` made. The binding starts no runtime and no thread.
   Call it in a task of that runtime.
-- The nightly toolchain that rsnetwork pins: the binding uses the socket rules of
-  [`host::Tcp`](caller-driven.md#bind-a-tcp-socket), which need the `tcp` feature.
+- The [nightly toolchain and the packages](../../README.md#add-it-to-your-project). The binding uses
+  the socket rules of [`host::Tcp`](caller-driven.md#bind-a-tcp-socket), which need the `tcp` feature.
 - The limits and the budget of each connection, as for the core [client](client.md) and
   [server](server.md). Over TLS, also a configuration, as on the [TLS page](tls.md).
 

@@ -26,6 +26,7 @@ local server and a movable server in one runtime.
 
 ## Prerequisites
 
+- The [nightly toolchain and the packages](../../README.md#add-it-to-your-project).
 - An rsasync runtime: `Runtime::builder().local_workers(n)` for the local mode,
   `movable_workers(n)` for the movable mode, or both. Call the binding in a task of the runtime,
   or in the root of `Runtime::block_on`. The binding starts no runtime and no thread.

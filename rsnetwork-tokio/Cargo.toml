@@ -6,7 +6,7 @@ repository = "https://github.com/loadingalias/rsnetwork"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-include = ["/src", "/README.md"]
+include = ["/src", "/LICENSE", "/README.md"]
 
 # Each optional feature adds public modules, so docs.rs builds all of them.
 [package.metadata.docs.rs]

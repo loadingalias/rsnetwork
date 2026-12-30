@@ -6,7 +6,7 @@ repository = "https://github.com/loadingalias/rsnetwork"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-include = ["/src", "/README.md"]
+include = ["/src", "/LICENSE", "/README.md"]
 
 # Each optional feature adds public modules, so docs.rs builds all of them.
 [package.metadata.docs.rs]
@@ -17,7 +17,7 @@ all-features = true
 # The core, with TLS, and the datagram path of QUIC (`udp`).
 rsnetwork = { path = "..", version = "=0.1.0-alpha.2", features = ["udp"] }
 # The local workers and the movable pool of rsasync, their TCP streams, timers, and blocking service.
-rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["movable"] }
+rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", version = "0.2.0", default-features = false, features = ["movable"] }
 
 [features]
 # The stub resolver with HTTPS records on the sockets of rsasync (`dns`).
