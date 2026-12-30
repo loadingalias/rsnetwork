@@ -685,6 +685,9 @@ dependencies = [
 name = "rssocket"
 version = "0.2.0"
 source = "git+https://github.com/loadingalias/rsasync?branch=main#2d4ee5933048a53ce85c39c610fb16fc0723c993"
+dependencies = [
+ "rstypes",
+]
 
 [[package]]
 name = "rstypes"

@@ -60,6 +60,7 @@ async fn start(
 
 The example permits one TCP connection and one QUIC connection per worker. It limits each received HTTP/3 body to 1 MiB.
 Set `listener.options` for UDP and `listener.max_age` for the [advertisement](server.md#advertise-http3).
+On Linux, `listener.xdp` takes the datagrams with no network stack: see [AF_XDP](xdp.md).
 The default is 24 hours. A handler can supply its own `alt-svc` field.
 
 Use the [movable start call](rsasync.md#serve-all-three-http-versions) with the same listener and handler for the movable pool.

@@ -174,6 +174,7 @@ binding adds these charges:
 | Slots of a server endpoint | 96 bytes for each of `EndpointLimits::connections_max`, to the budget of the listener | `Endpoint::server` |
 | Server connection | Its value, about 10 KB, to the budget of the listener. When it is idle, its engine state is about 18 KB more, in its own budget | When the listener takes the connection, until its end |
 | Output region of the driver | 64 KiB, to the budget of the `Pools` of the endpoint | `Endpoint::server` and `Endpoint::client` |
+| Receive queue with [AF_XDP](xdp.md) | With the default options, 8 MiB of frames, or 16 MiB with an MTU above 1,778, and 0.2 MiB for the ways to the peers, to the budget of the `bind` | `Interface::bind`, until the drop of the `Xdp` |
 | Client connection | Its engine, its slot, and the index of its connection IDs, to its budget | `Endpoint::connect` |
 | State of a connection on an endpoint | Its streams and the calls that wait, to the budget of the connection | When the endpoint takes the connection |
 | Stream of an endpoint | Its state, to the budget of its connection | When either end opens it, until each half drops |

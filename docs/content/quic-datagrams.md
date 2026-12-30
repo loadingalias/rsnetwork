@@ -15,6 +15,9 @@ see [run a protocol over QUIC](quic.md).
 | Tokio | `rsnetwork_tokio::udp::Udp` | on in `rsnetwork-tokio` |
 | rsasync, local workers or movable pool | `rsnetwork_rsasync::quic::Socket<S>` | on in `rsnetwork-rsasync` |
 
+On Linux, each of them can also take its datagrams from the network card with no network stack:
+[serve QUIC and HTTP/3 with AF_XDP](xdp.md).
+
 The QUIC calls of `host::udp`, `transmit` and `Received::packets`, also need the `tls` feature,
 which is on by default. Without it, the socket sends and receives plain datagrams: build each
 `Batch` from its bytes and a `drive::Endpoint`, the source, destination, mark, and segment size of

@@ -70,7 +70,8 @@ impl Server {
         let signal = Arc::new(Signal::new(handle.workers()));
         let stop = signal.clone();
         let prepare = move |index, endpoint| Ok(serve_worker(index, endpoint, handler.clone(), stop.clone()));
-        let (local_addr, workers, tasks) = group::bind(handle, address, options, pools, make, None, prepare).await?;
+        let (local_addr, workers, tasks) =
+            group::bind(handle, address, (options, None), pools, make, None, prepare).await?;
         Ok(Self {
             local_addr,
             workers,

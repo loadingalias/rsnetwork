@@ -8,6 +8,9 @@
 //! - `/<n>k`: n KiB, as views of one static region. It does not read the request body.
 //! - `/charged`: the bytes that the server and its connections hold of their budget.
 //!
+//! With the feature `xdp` on Linux, the server takes the datagrams of the interface that `XDP_INTERFACE`
+//! names past the network stack. Then `<address>` is an address of that interface.
+//!
 //! `client <address> <tls-dir> <path>` sends one GET over HTTP/3. It counts the bytes of the body and
 //! keeps none, and prints `RECEIVED <bytes>`.
 
@@ -118,6 +121,10 @@ fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         quic::Endpoint::new(&quic, Arc::clone(&keys), worker, limits, QUIC, &shared)
     });
     http3.options = udp_options();
+    #[cfg(all(feature = "xdp", target_os = "linux"))]
+    if let Ok(name) = std::env::var("XDP_INTERFACE") {
+        http3.xdp = Some(rsnetwork::host::udp::xdp::Interface::attach(&name, address)?);
+    }
     let accept = Accept {
         placement: Placement::Acceptor,
         connections_max: usize::from(CONNECTIONS).try_into()?,

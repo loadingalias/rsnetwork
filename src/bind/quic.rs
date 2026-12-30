@@ -156,9 +156,13 @@ pub trait Socket: Sized {
     /// The socket can take the region while its receive waits, for example into a receive of the
     /// kernel. It puts the region back before `Ready`: with the bytes of the datagrams after
     /// [`Arrival::Received`], and with no meaning after [`Arrival::Truncated`] or an error. The
-    /// driver gives a region with no byte, and refuses no receive for its lack: a poll with no
-    /// region and no receive that waits can give `InvalidInput`.
+    /// driver gives a region with no byte, unless [`receiving`](Self::receiving) says that the socket
+    /// has one.
     fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut Option<Backing>) -> Poll<io::Result<Arrival>>;
+
+    /// Whether the socket holds the region of a receive that waits, so its next poll needs none. A
+    /// socket that receives in its call holds none.
+    fn receiving(&self) -> bool;
 
     /// Sends the first datagrams of `out`, or makes `cx` wake when the socket can write. Gives
     /// the number of datagrams that went, and passes them, and each datagram that the host
@@ -169,6 +173,10 @@ pub trait Socket: Sized {
     /// [`Outgoing::restore`] before `Ready`. After an error, the driver drops the rest of the
     /// batch: QUIC counts its datagrams as lost.
     fn poll_send(&mut self, cx: &mut Context<'_>, out: &mut Outgoing) -> Poll<io::Result<usize>>;
+
+    /// Gives the host each datagram that [`poll_send`](Self::poll_send) kept, to send those of several
+    /// connections together. The driver calls it at the end of each poll.
+    fn flush(&mut self);
 
     /// Whether `deadline` came: else `cx` wakes at it, through `timer`. Refuses when the runtime
     /// has no timer for it, and the driver then stops with that error.
@@ -516,8 +524,6 @@ impl List {
 struct Port<S: Socket> {
     socket: S,
     out: Outgoing,
-    /// The socket holds a receive region in a receive that waits.
-    receiving: bool,
     _output: Permit,
 }
 
@@ -530,7 +536,6 @@ impl<S: Socket> Port<S> {
         Ok(Self {
             socket,
             out: Outgoing::port()?,
-            receiving: false,
             _output: output,
         })
     }
@@ -1509,7 +1514,14 @@ impl<S: Socket> Driver<S> {
     /// Drop the future to stop the endpoint at once: each connection ends with no close frame.
     pub async fn run(mut self) -> Result<(), Error> {
         let mut timer = pin!(S::Timer::default());
-        let outcome = poll_fn(|cx| self.poll(cx, timer.as_mut())).await;
+        let outcome = poll_fn(|cx| {
+            let polled = self.poll(cx, timer.as_mut());
+            for port in &mut self.ports {
+                port.socket.flush();
+            }
+            polled
+        })
+        .await;
         locked::<S, _>(&self.shared, |state, wakes| state.stop(outcome, wakes));
         outcome
     }
@@ -1540,7 +1552,6 @@ impl<S: Socket> Driver<S> {
                         && let Some(rebound) = state.rebind.take()
                     {
                         ports[0].socket = rebound;
-                        ports[0].receiving = false;
                         ports[0].out.start = ports[0].out.end;
                         moved = true;
                     }
@@ -1672,7 +1683,7 @@ impl<S: Socket> Driver<S> {
         let count = self.ports.len();
         for offset in 0..count {
             let port = (self.next + offset) % count;
-            let receiving = self.ports[port].receiving;
+            let receiving = self.ports[port].socket.receiving();
             // With no region in the pools, only the sockets that hold a region receive.
             if !receiving && self.spare(cx)?.is_pending() {
                 continue;
@@ -1680,13 +1691,10 @@ impl<S: Socket> Driver<S> {
             let mut held = None;
             let slot = if receiving { &mut held } else { &mut self.spare };
             let Poll::Ready(received) = self.ports[port].socket.poll_recv(cx, slot) else {
-                // A socket that took the spare region holds it until its receive ends.
-                self.ports[port].receiving = receiving || slot.is_none();
                 continue;
             };
-            self.ports[port].receiving = false;
+            let region = slot.take();
             self.next = port + 1;
-            let region = if receiving { held } else { self.spare.take() };
             return Poll::Ready(match received {
                 Ok(Arrival::Received(received)) => {
                     let region = region.ok_or(Error::new(

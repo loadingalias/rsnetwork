@@ -32,6 +32,8 @@ http = ["rsnetwork/http"]
 tower = ["http", "rsnetwork/tower"]
 # WebSockets on the exchanges of each client and server (`websocket`).
 websocket = ["rsnetwork/websocket"]
+# Datagrams past the network stack of Linux, for the socket of a QUIC endpoint (`quic::Socket::with_xdp`).
+xdp = ["rsnetwork/xdp"]
 
 [dev-dependencies]
 # The router of the axum example. Its server and runtime features are off.

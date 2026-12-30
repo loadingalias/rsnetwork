@@ -26,6 +26,7 @@ platforms, what each one gives, and the last runs.
 | ECN marks, the local address of a datagram, and path MTU discovery | Yes | Yes | Yes |
 | The TCP connections of a server on several local workers of rsasync | One listener for each worker, and the kernel selects the worker | One listener, which gives each connection to the worker with the fewest | As on macOS |
 | The QUIC connections of a server on several local workers of rsasync | One socket for each worker, and the kernel selects the worker | One worker gets each connection | As on macOS |
+| [QUIC datagrams with no network stack](xdp.md) | Yes, with AF_XDP | No | No |
 | [Host trust](host-trust.md) | No | Yes | Yes |
 
 [The report of a UDP socket](quic-datagrams.md#the-report) counts what its datagram path did.

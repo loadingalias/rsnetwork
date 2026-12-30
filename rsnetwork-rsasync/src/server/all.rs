@@ -23,6 +23,7 @@ use rsnetwork::time::Deadline;
 use super::{Counts, Ending, Event, Signal, Tally, run};
 use crate::local::Accept;
 use crate::movable::spawn_refusal;
+use crate::quic::direct::Interface;
 use crate::quic::{Endpoint, Http3, Settings, Socket, group};
 use crate::tcp::sealed::Stream;
 use crate::{Clock, Tcp, local, movable};
@@ -41,6 +42,16 @@ pub struct Http3Listener<M> {
     pub options: UdpOptions,
     /// How long a client can use the HTTP/3 advertisement. The default is 24 hours.
     pub max_age: Duration,
+    /// The interface whose datagrams the server takes past the network stack of Linux. The local
+    /// worker `i` takes the receive queue `i`, so with fewer queues than workers, the first workers
+    /// get each QUIC connection. The movable pool takes the queue 0. The server must have the address
+    /// of the interface, or its wildcard address. Default: none.
+    #[cfg(all(
+        feature = "xdp",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub xdp: Option<rsnetwork::host::udp::xdp::Interface>,
     settings: Settings,
     pools: Pools,
     make: M,
@@ -63,9 +74,26 @@ impl<M: Fn(u64) -> Result<quic::Endpoint, Error>> Http3Listener<M> {
         Self {
             options: UdpOptions::default(),
             max_age: Duration::from_hours(24),
+            #[cfg(all(
+                feature = "xdp",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            xdp: None,
             settings,
             pools,
             make,
+        }
+    }
+
+    const fn interface(&self) -> Option<&Interface> {
+        cfg_select! {
+            all(
+                feature = "xdp",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ) => self.xdp.as_ref(),
+            _ => None,
         }
     }
 }
@@ -232,7 +260,7 @@ impl local::Server {
         let (address, workers, tasks) = group::bind(
             handle,
             address,
-            http3.options,
+            (http3.options, http3.interface().cloned()),
             http3.pools,
             http3.make,
             Some(http3.settings),
@@ -297,6 +325,7 @@ impl movable::Server {
         let address = listener.local_addr();
         let shared = Shared::new(1);
         let socket = Socket::bind(address, http3.options).await?;
+        let socket = socket.on_queue(http3.interface(), 0, http3.pools.budget())?;
         let endpoint = Endpoint::http3_server(socket, (http3.make)(0)?, http3.settings, http3.pools)?;
         let tally = Tally::<rsasync::movable::TcpStream>::new(connections_max, None).ok_or(NO_ROOM)?;
         let serve = {

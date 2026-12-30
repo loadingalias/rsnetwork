@@ -22,6 +22,10 @@ use rsnetwork_rsasync::quic::Socket;
 use crate::datagram_suite;
 use crate::support::within;
 
+#[cfg(all(feature = "xdp", target_os = "linux"))]
+#[path = "../../../tests/xdp/lan.rs"]
+mod lan;
+
 /// One call of the suite, which the thread of the socket makes.
 enum Call {
     Send(Outgoing),
@@ -70,6 +74,18 @@ impl<S> Drop for Rsasync<S> {
     }
 }
 
+/// A socket of `S` bound to `address` with `options`.
+async fn open<S: Udp>(address: SocketAddr, options: UdpOptions) -> Socket<S> {
+    #[cfg(all(feature = "xdp", target_os = "linux"))]
+    if std::env::var_os("RSNETWORK_XDP").is_some() {
+        let host = lan::enter(address.ip());
+        let socket = Socket::bind((host, 0).into(), options).await.unwrap();
+        let way = lan::way(socket.local_addr());
+        return socket.with_xdp(way).unwrap();
+    }
+    Socket::bind(address, options).await.unwrap()
+}
+
 /// Serves the calls of `calls` on a socket of `S` bound to `address` with `options`.
 async fn serve<S: Udp>(
     address: SocketAddr,
@@ -78,17 +94,24 @@ async fn serve<S: Udp>(
     opened: Sender<(SocketAddr, NonZeroUsize)>,
     done: Sender<(Done, NonZeroUsize, Report)>,
 ) {
-    let mut socket = Socket::<S>::bind(address, options).await.unwrap();
+    let mut socket = open::<S>(address, options).await;
     opened.send((socket.local_addr(), socket.segments())).unwrap();
     // The root waits for each call with no operation of the socket in flight.
     while let Ok(call) = calls.recv() {
         let ended = match call {
             Call::Send(mut out) => {
                 let sent = within(poll_fn(|cx| socket.poll_send(cx, &mut out))).await;
+                socket.flush();
                 Done::Sent(sent, out)
             }
             Call::Recv(mut region) => {
-                let received = within(poll_fn(|cx| socket.poll_recv(cx, &mut region))).await;
+                let received = within(poll_fn(|cx| {
+                    if region.is_none() && !socket.receiving() {
+                        region = Some(Backing::from(Vec::with_capacity(1 << 16)));
+                    }
+                    socket.poll_recv(cx, &mut region)
+                }))
+                .await;
                 Done::Received(received, region)
             }
         };

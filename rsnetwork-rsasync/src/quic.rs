@@ -32,7 +32,14 @@ use rsasync::task::JoinHandle;
 use rsasync::udp::BATCH;
 pub use rsnetwork::bind::quic::http3::Settings;
 use rsnetwork::bind::quic::{self as bind, Outgoing};
+use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Error, Kind};
+#[cfg(all(
+    feature = "xdp",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use rsnetwork::host::udp::xdp::Xdp;
 use rsnetwork::host::udp::{Arrival, BATCH_BYTES_MAX, Plan, Report};
 use rsnetwork::host::{Io, Pools, udp};
 use rsnetwork::quic;
@@ -42,7 +49,18 @@ use crate::Clock;
 use crate::socket::{Armed, expired};
 use crate::udp::{Udp, bind_error};
 
+#[cfg_attr(
+    not(all(
+        feature = "xdp",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )),
+    path = "quic/unsupported.rs"
+)]
+pub(crate) mod direct;
 pub(crate) mod group;
+
+use direct::Direct;
 
 // The kernel spreads the datagrams of a reuse-port group only on Linux.
 #[cfg(target_os = "linux")]
@@ -61,6 +79,12 @@ pub struct Socket<S> {
     sending: Option<Plan>,
     /// The output region that a send holds comes back here when the kernel ends with it.
     home: Arc<Mutex<Option<Vec<u8>>>>,
+    /// The receive of `socket` waits, and holds its region.
+    receiving: bool,
+    /// The way past the network stack.
+    direct: Option<Direct>,
+    /// Whether the next receive looks at the socket first, and not at `direct`.
+    socket_first: bool,
 }
 
 /// `options` with the options of a QUIC socket: the packet metadata, don't-fragment, and on Linux
@@ -122,6 +146,9 @@ impl<S: Udp> Socket<S> {
             datagrams: Datagrams::with_capacity(BATCH),
             sending: None,
             home: Arc::new(Mutex::new(None)),
+            receiving: false,
+            direct: None,
+            socket_first: false,
         }
     }
 
@@ -129,6 +156,68 @@ impl<S: Udp> Socket<S> {
     /// segmented send and a coalesced receive show that the offload ran.
     pub const fn report(&self) -> Report {
         self.path.report()
+    }
+
+    /// Adds the way of `xdp` past the network stack of Linux to the socket. The socket then sends
+    /// each batch that [`Xdp::send`] leaves, and receives each datagram that `xdp` does not get.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when the socket does not have the address of `xdp` ([`Xdp::fits`]), and the
+    /// error of the system when it gives no duplicate of the descriptor.
+    #[cfg(all(
+        feature = "xdp",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn with_xdp(mut self, xdp: Xdp) -> io::Result<Self> {
+        self.direct = Some(Direct::new(xdp, self.path.local_addr())?);
+        Ok(self)
+    }
+
+    /// The way past the network stack, with its counts.
+    #[cfg(all(
+        feature = "xdp",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn xdp(&self) -> Option<&Xdp> {
+        self.direct.as_ref().map(|direct| &direct.xdp)
+    }
+
+    /// Adds the way of the receive queue `queue` of `interface`, if there is one. An interface can have
+    /// fewer queues than a server has workers.
+    pub(crate) fn on_queue(
+        mut self,
+        interface: Option<&direct::Interface>,
+        queue: u32,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        if let Some(interface) = interface {
+            match Direct::bind(interface, queue, budget, self.path.local_addr()) {
+                Ok(direct) => self.direct = Some(direct),
+                Err(error) if queue > 0 && error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(no_queue(&error)),
+            }
+        }
+        Ok(self)
+    }
+
+    /// Polls the receive of the socket. It keeps its region while it waits, and gives it back with
+    /// its datagrams.
+    fn poll_socket(&mut self, cx: &mut Context<'_>, region: &mut Option<Backing>) -> Poll<io::Result<Arrival>> {
+        let polled = self.socket.poll_recv_from(cx, region);
+        self.receiving = polled.is_pending() && (self.receiving || region.is_none());
+        let (received, buffer) = match ready!(polled) {
+            Ok(output) => output,
+            Err(refused) => return refused_start(cx, &refused),
+        };
+        *region = Some(buffer);
+        let received = received?;
+        if self.path.merged(&received) {
+            let _plain = self.socket.set_gro(false);
+        }
+        Poll::Ready(self.path.arrival(&received))
     }
 
     /// Starts the send of the datagrams of `out`, with its region: one segmented datagram, or
@@ -190,22 +279,38 @@ impl<S: Udp> bind::Socket for Socket<S> {
         self.path.segments()
     }
 
-    /// The receive keeps the region while it waits, and gives it back with its datagrams.
     fn poll_recv(&mut self, cx: &mut Context<'_>, region: &mut Option<Backing>) -> Poll<io::Result<Arrival>> {
-        let (received, buffer) = match ready!(self.socket.poll_recv_from(cx, region)) {
-            Ok(output) => output,
-            Err(refused) => return refused_start(cx, &refused),
-        };
-        *region = Some(buffer);
-        let received = received?;
-        if self.path.merged(&received) {
-            let _plain = self.socket.set_gro(false);
+        // Each way is first in its turn, so a full one does not stop the other.
+        self.socket_first = !self.socket_first || self.direct.is_none();
+        if self.socket_first
+            && let Poll::Ready(received) = self.poll_socket(cx, region)
+        {
+            return Poll::Ready(received);
         }
-        Poll::Ready(self.path.arrival(&received))
+        match &mut self.direct {
+            None => Poll::Pending,
+            Some(direct) => match direct.poll_recv(cx, region) {
+                Poll::Pending if !self.socket_first => self.poll_socket(cx, region),
+                polled => polled,
+            },
+        }
+    }
+
+    /// The way past the network stack takes a region of its own while the socket waits.
+    fn receiving(&self) -> bool {
+        self.receiving && self.direct.is_none()
     }
 
     /// The send holds the region until the kernel ends with it.
     fn poll_send(&mut self, cx: &mut Context<'_>, out: &mut Outgoing) -> Poll<io::Result<usize>> {
+        if self.sending.is_none()
+            && let Some(direct) = &mut self.direct
+        {
+            let sent = out.send_with(|batch| Ok(direct.send(batch)))?;
+            if sent > 0 {
+                return Poll::Ready(Ok(sent));
+            }
+        }
         let plan = match self.sending {
             Some(plan) => plan,
             None => self.start(out)?,
@@ -222,6 +327,12 @@ impl<S: Udp> bind::Socket for Socket<S> {
         let (passed, datagrams) = self.path.sent(plan, sent)?;
         out.advance(passed);
         Poll::Ready(Ok(datagrams))
+    }
+
+    fn flush(&mut self) {
+        if let Some(direct) = &mut self.direct {
+            direct.flush();
+        }
     }
 
     fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut Armed>) -> Result<bool, Error> {
@@ -242,13 +353,35 @@ impl<S: Udp> bind::Socket for Socket<S> {
 /// The poll of an operation that the worker refused to start. With no room for it now, the
 /// driver polls again in its next turn. Each other reason ends the operation with an error.
 fn refused_start<T>(cx: &Context<'_>, refused: &Refused<()>) -> Poll<io::Result<T>> {
+    no_room(refused)?;
+    cx.waker().wake_by_ref();
+    Poll::Pending
+}
+
+/// `Ok` for an operation that the worker has no room for now, and an error for each other refusal.
+fn no_room(refused: &Refused<()>) -> io::Result<()> {
     match refused.reason() {
-        Reason::Operations | Reason::Queue | Reason::Budget | Reason::Allocation => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-        reason => Poll::Ready(Err(io::Error::other(refusal_text(reason)))),
+        Reason::Operations | Reason::Queue | Reason::Budget | Reason::Allocation => Ok(()),
+        reason => Err(io::Error::other(refusal_text(reason))),
     }
+}
+
+/// The error of a server whose worker gets no receive queue of the interface.
+fn no_queue(error: &io::Error) -> Error {
+    let (kind, text) = match error.kind() {
+        io::ErrorKind::OutOfMemory => (Kind::Overload, "the budget has no room for the frames of AF_XDP"),
+        io::ErrorKind::InvalidInput => (
+            Kind::Misuse,
+            "the server does not have the address and the port of the interface",
+        ),
+        io::ErrorKind::ResourceBusy => (Kind::Unsupported, "another AF_XDP socket has the receive queue"),
+        io::ErrorKind::PermissionDenied => (Kind::Unsupported, "AF_XDP needs CAP_NET_RAW and CAP_NET_ADMIN"),
+        _ => (
+            Kind::Unsupported,
+            "the system refused AF_XDP, for example for the limit of locked memory",
+        ),
+    };
+    Error::new(kind, text)
 }
 
 /// The text of a refusal that ends a receive or a send.

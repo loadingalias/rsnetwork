@@ -253,7 +253,7 @@ pub(crate) fn merged<S: Socket>() {
 /// socket of its own, bound to the wildcard address of its family. A datagram goes from the socket
 /// of its sender to the socket of its receiver, with its mark. Datagrams that arrive together on
 /// one path go as one segmented send, up to the segment limit of the socket. The receiver must
-/// name the loopback address of each end, so a binding that loses an address fails each cell.
+/// name the address of each end, so a binding that loses an address fails each cell.
 pub(crate) struct Sockets<S> {
     sockets: BTreeMap<SocketAddr, S>,
 }
@@ -267,7 +267,8 @@ impl<S> Default for Sockets<S> {
 }
 
 impl<S: Socket> Sockets<S> {
-    /// The loopback address of the socket of `address`. It opens the socket at its first use.
+    /// The address of the socket of `address`: on loopback, or the one of its host. It opens
+    /// the socket at its first use.
     fn real(&mut self, address: SocketAddr) -> SocketAddr {
         let (any, loopback): (IpAddr, IpAddr) = if address.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED.into(), Ipv4Addr::LOCALHOST.into())
@@ -279,7 +280,13 @@ impl<S: Socket> Sockets<S> {
             .sockets
             .entry(address)
             .or_insert_with(|| S::open((any, 0).into(), Some(SEND_BUFFER)));
-        SocketAddr::new(loopback, socket.local_addr().port())
+        let local = socket.local_addr();
+        let ip = if local.ip().is_unspecified() {
+            loopback
+        } else {
+            local.ip()
+        };
+        SocketAddr::new(ip, local.port())
     }
 
     /// The counts of each socket.

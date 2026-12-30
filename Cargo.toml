@@ -90,6 +90,9 @@ brotli = ["coding", "rscodec/brotli"]
 # Datagrams on a socket of the caller, with the packet metadata of the host (`host::udp`). With
 # `tls`, its QUIC calls too.
 udp = ["dep:rssocket"]
+# Datagrams past the network stack of Linux (`host::udp::xdp`), for a UDP socket whose interface the
+# application controls. Off by default.
+xdp = ["udp", "rssocket/xdp", "rscrypto/internet-checksum"]
 
 [dev-dependencies]
 axum.workspace = true

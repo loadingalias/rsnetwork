@@ -1,5 +1,5 @@
 # The CI gate on each push to main: `cargo xtask check`, then the tests on
-# glibc and on x86_64 musl, then a replay of the fuzz seeds.
+# glibc, over AF_XDP, and on x86_64 musl, then a replay of the fuzz seeds.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
@@ -74,7 +74,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          packages=(build-essential ca-certificates curl musl-dev zstd)
+          packages=(build-essential ca-certificates curl iproute2 musl-dev zstd)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 && exit 0
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
@@ -107,6 +107,11 @@ jobs:
       - name: cargo xtask test
         shell: bash
         run: cargo xtask test
+
+      # The tests that need root. The step before this one built them.
+      - name: tests/xdp/run.sh
+        shell: bash
+        run: tests/xdp/run.sh
 
       - name: cargo xtask test on x86_64 musl
         shell: bash

@@ -27,7 +27,6 @@ use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::io;
-use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
 
 use rsnetwork::bind::quic as bind;
@@ -56,6 +55,8 @@ impl Drop for Task {
 /// socket, and a server has one or more. Clones share the endpoint. It derefs to
 /// [`bind::Endpoint`], whose calls give the handles of the core with no Tokio traits.
 ///
+/// Each call that takes a socket takes a bound [`std::net::UdpSocket`], or a [`Udp`].
+///
 /// When the last clone drops before [`close`](Self::close), the driver task stops at once: each
 /// connection ends with no close frame, and its peer finds out at its idle timeout.
 #[derive(Clone, Debug)]
@@ -73,26 +74,25 @@ impl Deref for Endpoint {
 }
 
 impl Endpoint {
-    /// A client endpoint on `socket`, a bound UDP socket, which receives into the regions of
-    /// `pools`. Its driver runs in a task of the runtime of the caller. [`connect`](Self::connect)
-    /// starts each connection. The endpoint keeps the latest address token of each server name
-    /// for the next connection to it, as [`keep_tokens`](Self::keep_tokens) says.
+    /// A client endpoint on `socket`, which receives into the regions of `pools`. Its driver runs in
+    /// a task of the runtime of the caller. [`connect`](Self::connect) starts each connection. The
+    /// endpoint keeps the latest address token of each server name for the next connection to it,
+    /// as [`keep_tokens`](Self::keep_tokens) says.
     ///
     /// Refuses with the error of the socket when it cannot set its options or register with the
     /// runtime, and with [`Kind::Overload`] when the allocator refuses the output of the driver.
-    pub fn client(socket: UdpSocket, pools: Pools) -> Result<Self, Error> {
-        Self::start(bind::Endpoint::client(Udp::new(socket).map_err(socket_error)?, pools))
+    pub fn client(socket: impl TryInto<Udp>, pools: Pools) -> Result<Self, Error> {
+        Self::start(bind::Endpoint::client(udp(socket)?, pools))
     }
 
-    /// A server endpoint on `socket`, a bound UDP socket, with `listener`, which receives into the
-    /// regions of `pools`. Its driver runs in a task of the runtime of the caller.
-    /// [`accept`](Self::accept) gives each connection.
+    /// A server endpoint on `socket` with `listener`, which receives into the regions of `pools`.
+    /// Its driver runs in a task of the runtime of the caller. [`accept`](Self::accept) gives each
+    /// connection.
     ///
     /// Refuses as [`client`](Self::client) does, and with [`Kind::Overload`] when the budget of
     /// the listener refuses the state of its connections.
-    pub fn server(socket: UdpSocket, listener: quic::Endpoint, pools: Pools) -> Result<Self, Error> {
-        let udp = Udp::new(socket).map_err(socket_error)?;
-        Self::start(bind::Endpoint::server(udp, listener, pools))
+    pub fn server(socket: impl TryInto<Udp>, listener: quic::Endpoint, pools: Pools) -> Result<Self, Error> {
+        Self::start(bind::Endpoint::server(udp(socket)?, listener, pools))
     }
 
     /// A server endpoint on `socket` with `listener` in the group `workers`, as
@@ -101,13 +101,12 @@ impl Endpoint {
     ///
     /// Refuses as [`server`](Self::server) and `server_in` do.
     pub fn server_in(
-        socket: UdpSocket,
+        socket: impl TryInto<Udp>,
         listener: quic::Endpoint,
         workers: &bind::Workers,
         pools: Pools,
     ) -> Result<Self, Error> {
-        let udp = Udp::new(socket).map_err(socket_error)?;
-        Self::start(bind::Endpoint::server_in(udp, listener, workers, pools))
+        Self::start(bind::Endpoint::server_in(udp(socket)?, listener, workers, pools))
     }
 
     /// A server endpoint on `socket` with `listener`, as [`server`](Self::server) gives, whose
@@ -116,13 +115,12 @@ impl Endpoint {
     ///
     /// Refuses as [`server`](Self::server) does.
     pub fn http3_server(
-        socket: UdpSocket,
+        socket: impl TryInto<Udp>,
         listener: quic::Endpoint,
         settings: Settings,
         pools: Pools,
     ) -> Result<Self, Error> {
-        let udp = Udp::new(socket).map_err(socket_error)?;
-        Self::start(bind::Endpoint::http3_server(udp, listener, settings, pools))
+        Self::start(bind::Endpoint::http3_server(udp(socket)?, listener, settings, pools))
     }
 
     fn start(started: Result<(bind::Endpoint<Udp>, bind::Driver<Udp>), Error>) -> Result<Self, Error> {
@@ -178,14 +176,14 @@ impl Endpoint {
         self.inner.connect_http3_early(connection, settings)
     }
 
-    /// Adds `socket`, a bound UDP socket, to a server endpoint, as [`bind::Endpoint::add_socket`]
-    /// does: its driver task receives on it, and sends from it each batch of a path with its
-    /// address. One endpoint then serves IPv4 and IPv6, or the port of a preferred address.
+    /// Adds `socket` to a server endpoint, as [`bind::Endpoint::add_socket`] does: its driver task
+    /// receives on it, and sends from it each batch of a path with its address. One endpoint then
+    /// serves IPv4 and IPv6, or the port of a preferred address.
     ///
     /// Refuses with the error of the socket when it cannot set its options or register with the
     /// runtime, and as `add_socket` does.
-    pub fn add_socket(&self, socket: UdpSocket) -> Result<(), Error> {
-        self.inner.add_socket(Udp::new(socket).map_err(socket_error)?)
+    pub fn add_socket(&self, socket: impl TryInto<Udp>) -> Result<(), Error> {
+        self.inner.add_socket(udp(socket)?)
     }
 
     /// Keeps the latest address token of at most `names_max` server names, as
@@ -195,13 +193,13 @@ impl Endpoint {
         self.inner.keep_tokens(names_max)
     }
 
-    /// Moves a client endpoint to `socket`, a bound UDP socket, as [`bind::Endpoint::rebind`]
-    /// does: each connection validates its new path, and the old socket closes.
+    /// Moves a client endpoint to `socket`, as [`bind::Endpoint::rebind`] does: each connection
+    /// validates its new path, and the old socket closes.
     ///
     /// Refuses with the error of the socket when it cannot set its options or register with the
     /// runtime, and as `rebind` does.
-    pub fn rebind(&self, socket: UdpSocket) -> Result<(), Error> {
-        self.inner.rebind(Udp::new(socket).map_err(socket_error)?)
+    pub fn rebind(&self, socket: impl TryInto<Udp>) -> Result<(), Error> {
+        self.inner.rebind(udp(socket)?)
     }
 
     /// The local address of the socket of the endpoint.
@@ -241,12 +239,14 @@ pub type Http3Request = bind::http3::Sent<Udp>;
 /// One end of an attached channel, with the calls of [`bind::Channel`].
 pub type Channel = bind::Channel<Udp>;
 
-/// The error of a socket that the binding cannot set up.
-fn socket_error(_: io::Error) -> Error {
-    Error::new(
-        Kind::Unsupported,
-        "the UDP socket refused the options of a QUIC endpoint",
-    )
+/// The socket of an endpoint, or the error of one that the binding cannot set up.
+fn udp(socket: impl TryInto<Udp>) -> Result<Udp, Error> {
+    socket.try_into().map_err(|_| {
+        Error::new(
+            Kind::Unsupported,
+            "the UDP socket refused the options of a QUIC endpoint",
+        )
+    })
 }
 
 /// One connection of an endpoint, with the calls of [`bind::Connection`]. Clones share the

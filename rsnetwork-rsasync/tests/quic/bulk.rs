@@ -367,10 +367,18 @@ impl bind::Socket for Counted {
         received
     }
 
+    fn receiving(&self) -> bool {
+        self.socket.receiving()
+    }
+
     fn poll_send(&mut self, cx: &mut Context<'_>, out: &mut Outgoing) -> Poll<io::Result<usize>> {
         let sent = self.socket.poll_send(cx, out);
         self.counts.set(self.socket.report());
         sent
+    }
+
+    fn flush(&mut self) {
+        self.socket.flush();
     }
 
     fn expired(

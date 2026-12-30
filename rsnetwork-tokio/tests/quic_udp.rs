@@ -6,6 +6,9 @@
 mod cells;
 #[path = "../../tests/datagram_suite/mod.rs"]
 mod datagram_suite;
+#[cfg(all(feature = "xdp", target_os = "linux"))]
+#[path = "../../tests/xdp/lan.rs"]
+mod lan;
 #[expect(
     dead_code,
     reason = "the pairs here move their datagrams through `Sockets`, not `Memory`, and build no configuration of their own"
@@ -37,12 +40,26 @@ struct Tokio {
 
 impl Socket for Tokio {
     fn open(address: SocketAddr, send_buffer: Option<u32>) -> Self {
-        let socket = socket2::Socket::from(UdpSocket::bind(address).unwrap());
-        if let Some(bytes) = send_buffer {
-            socket.set_send_buffer_size(bytes as usize).unwrap();
-        }
+        let bind = |address: SocketAddr| {
+            let socket = socket2::Socket::from(UdpSocket::bind(address).unwrap());
+            if let Some(bytes) = send_buffer {
+                socket.set_send_buffer_size(bytes as usize).unwrap();
+            }
+            Udp::new(socket.into()).unwrap()
+        };
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-        let socket = runtime.block_on(async { Udp::new(socket.into()).unwrap() });
+        #[cfg(all(feature = "xdp", target_os = "linux"))]
+        if std::env::var_os("RSNETWORK_XDP").is_some() {
+            let on_its_host = || {
+                let _runtime = runtime.enter();
+                let socket = bind((lan::enter(address.ip()), 0).into());
+                let way = lan::way(socket.local_addr());
+                socket.with_xdp(way).unwrap()
+            };
+            let socket = std::thread::scope(|scope| scope.spawn(on_its_host).join().unwrap());
+            return Self { socket, runtime };
+        }
+        let socket = runtime.block_on(async { bind(address) });
         Self { socket, runtime }
     }
     fn local_addr(&self) -> SocketAddr {
@@ -56,8 +73,11 @@ impl Socket for Tokio {
     }
     fn send(&mut self, out: &mut Outgoing) -> io::Result<usize> {
         let send = poll_fn(|cx| self.socket.poll_send(cx, out));
-        self.runtime
-            .block_on(async { tokio::time::timeout(PATIENCE, send).await? })
+        let sent = self
+            .runtime
+            .block_on(async { tokio::time::timeout(PATIENCE, send).await? });
+        self.socket.flush();
+        sent
     }
     fn recv(&mut self, region: &mut Option<Backing>) -> io::Result<Arrival> {
         let receive = poll_fn(|cx| self.socket.poll_recv(cx, region));

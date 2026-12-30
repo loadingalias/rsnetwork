@@ -20,6 +20,7 @@ use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::quic;
 
+use super::direct::Interface;
 use super::{Endpoint, Settings, Socket, Task};
 use crate::local::Start;
 use crate::movable::spawn_refusal;
@@ -32,11 +33,12 @@ const FORWARD_PLACES: NonZeroUsize = NonZeroUsize::new(16).expect("16 is positiv
 const NO_WORKER: Error = Error::new(Kind::Misuse, "the runtime has no local worker");
 const NO_ROOM: Error = Error::new(Kind::Overload, "the runtime has no room for the sockets of the server");
 
-/// Each worker prepares its accept loop before it reports that it can start.
+/// Each worker prepares its accept loop before it reports that it can start. The socket of the worker
+/// `i` takes the receive queue `i` of the interface in `sockets`.
 pub(crate) async fn bind<M, H, F>(
     handle: &mut Handle,
     address: SocketAddr,
-    options: UdpOptions,
+    sockets: (UdpOptions, Option<Interface>),
     pools: Pools,
     make: M,
     settings: Option<Settings>,
@@ -53,6 +55,7 @@ where
     } else {
         handle.workers().min(1)
     };
+    let (options, interface) = sockets;
     let workers = NonZeroUsize::new(count as usize).ok_or(NO_WORKER)?;
     let workers = bind::Workers::new(workers, FORWARD_PLACES, pools.budget())?;
     let start = Arc::new(Start::new(count));
@@ -63,6 +66,7 @@ where
         move |worker: WorkerId, socket: Result<Socket<UdpSocket>, Error>| {
             let (start, failed) = (start.clone(), failed.clone());
             let made = socket.and_then(|socket| {
+                let socket = socket.on_queue(interface.as_ref(), worker.index(), pools.budget())?;
                 let listener = make(u64::from(worker.index()))?;
                 let (inner, driver) = match settings {
                     Some(http) => bind::Endpoint::http3_server_in(socket, listener, &workers, http, pools.clone())?,

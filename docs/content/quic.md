@@ -70,7 +70,8 @@ async fn serve(socket: UdpSocket, config: &ServerConfig, pools: Pools, budget: &
 
 `accept` refuses with `Kind::Cancelled` after the close of the endpoint, so the loop ends then.
 A server endpoint on a wildcard address, for example `0.0.0.0:4433`, replies from the address at
-which each datagram arrived.
+which each datagram arrived. On Linux, a server of small answers uses less CPU
+[with AF_XDP](xdp.md).
 
 ### Serve on more sockets
 
@@ -576,8 +577,11 @@ a [`bind::Transport`](adapters.md), which carries the attached channels. The soc
 for the time of its operation: a receive takes a region of the pools and gives it back with its
 datagrams, and a send holds the output region, an `Outgoing`, until it ends. So a readiness socket,
 which receives and sends in its call, and a completion socket, whose kernel works on the region
-later, keep one contract with no copy. Without a runtime, drive a `quic::Connection` from your own
-loop:
+later, keep one contract with no copy. `receiving` tells the driver whether the socket holds a region.
+The driver calls `flush` at the end of each poll, so a socket can keep the datagrams of several
+connections and send them together.
+
+Without a runtime, drive a `quic::Connection` from your own loop:
 see [move QUIC datagrams through a UDP socket](quic-datagrams.md). A host that routes the datagrams
 of one coalesced receive to several connections splits the walk with `Datagrams::split`. The walk then
 stops before each datagram that can be of another connection: route that datagram, and give the
