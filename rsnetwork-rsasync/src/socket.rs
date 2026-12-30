@@ -466,7 +466,7 @@ fn arm(deadline: Deadline) -> Result<Timer, Error> {
 /// The error of an operation that the driver refused for `reason`.
 pub(crate) fn refusal(reason: Reason) -> Error {
     match reason {
-        Reason::Operations | Reason::Queue | Reason::Budget | Reason::Allocation => Error::new(
+        Reason::Operations | Reason::Queue | Reason::Resources | Reason::Budget | Reason::Allocation => Error::new(
             Kind::Overload,
             "the worker has no room for the operation of the stream: call again",
         ),

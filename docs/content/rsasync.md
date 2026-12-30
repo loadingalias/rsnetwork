@@ -434,7 +434,7 @@ The calls refuse with the `rsnetwork::drive::Error` of the core call, and with t
 | Kind | Reason | Recovery |
 | --- | --- | --- |
 | `Overload` | `reset streams hold each stream slot: close one of them, and call again` | One task owns the HTTP/2 connection through a `Socket`. Close each stream whose handler ended: see [handler slots](http2.md#handler-slots) |
-| `Overload` | `the worker has no room for the operation of the stream: call again` | Call again after other operations of the worker ended. For a new connection of a client, close other connections, or give the runtime more memory: `Builder::budget` and, on Linux, `Builder::socket_memory` |
+| `Overload` | `the worker has no room for the operation of the stream: call again` | Call again after other operations of the worker ended. For a new connection of a client, close other connections, or give the runtime more memory (`Builder::budget` and, on Linux, `Builder::socket_memory`) or more sockets for each worker (`Config::resources` in `Builder::driver`) |
 | `Overload` | `the worker has no free timer` | Give the runtime more timers |
 | `Partial` | `the transport failed: the connection sends no more bytes` | The output did not go. Make a new connection |
 | `Unsupported` | ``the worker has no receive buffers: build the runtime with `Builder::receive_buffers` `` | Build the runtime with receive buffers |

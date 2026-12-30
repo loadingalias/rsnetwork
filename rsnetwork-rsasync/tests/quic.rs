@@ -24,11 +24,11 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 use quic_api::attached::Tcp;
-use rsasync::driver::TcpOptions;
+use rsasync::driver::{TcpOptions, UdpOptions};
 use rsnetwork::bind::quic::Socket as _;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Lease, WriteLoan};
-use rsnetwork::drive::Error;
+use rsnetwork::drive::{Error, Kind};
 use rsnetwork::quic::{self, Limits};
 use rsnetwork::time::Instant;
 use rsnetwork_rsasync::quic::{Endpoint, Socket};
@@ -125,6 +125,25 @@ impl<S: Mode> quic_api::Binding for Rsasync<S> {
     fn now() -> Instant {
         Clock.now()
     }
+}
+
+/// The driver of a worker owns a limited number of sockets. A bind past it refuses as an overload, because
+/// a socket that closes makes room.
+#[test]
+fn a_bind_on_a_worker_with_no_free_socket_refuses_as_overload() {
+    let driver = rsasync::driver::Config::new().resources(4);
+    let runtime = support::local::builder().driver(driver).build().unwrap();
+    support::local::on(&runtime, async {
+        let mut sockets = Vec::new();
+        let refused = loop {
+            match Socket::<rsasync::local::UdpSocket>::bind(support::LOOPBACK, UdpOptions::default()).await {
+                Ok(socket) => sockets.push(socket),
+                Err(refused) => break refused,
+            }
+        };
+        assert_eq!(refused.kind(), Kind::Overload, "{refused}");
+        drop(sockets);
+    });
 }
 
 /// [NET Supported Targets]: a run of this binding is evidence only for the backend that its workers
