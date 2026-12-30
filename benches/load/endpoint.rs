@@ -123,12 +123,13 @@ fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
         connections_max: usize::from(CONNECTIONS).try_into()?,
     };
     let tcp = pools(&budget, tls::RECORD_BYTES_MAX)?;
-    let charges = budget.clone();
+    // Only `/charged` reads it: a clone for each request costs two locked operations.
+    let charges: &'static Budget = Box::leak(Box::new(budget.clone()));
     let make = move || {
         let limits = (server::Limits::DEFAULT, tls::Limits::DEFAULT);
         server::Http::tls(&config, limits, Clock.domain(), &budget)
     };
-    let handler = move |exchange| answer(exchange, charges.clone());
+    let handler = move |exchange| answer(exchange, charges);
     let mut handle = runtime.handle()?;
     runtime.block_on(async move {
         let server = Server::serve_all(&mut handle, address, accept, tcp, make, http3, handler).await?;
@@ -138,7 +139,7 @@ fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
     })?
 }
 
-async fn answer(mut exchange: AnyExchange<TcpStream>, budget: Budget) -> core::result::Result<(), Error> {
+async fn answer(mut exchange: AnyExchange<TcpStream>, budget: &Budget) -> core::result::Result<(), Error> {
     let path = exchange.head().target().as_bytes();
     if path == b"/charged" {
         let charged = (budget.bound() - budget.available()).to_string();

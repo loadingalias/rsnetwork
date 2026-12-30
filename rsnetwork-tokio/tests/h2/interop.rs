@@ -203,16 +203,14 @@ async fn serve(address: SocketAddr, directory: &Path) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     line(&format!("LISTEN {address}"));
-    let shutdown = Arc::new(Notify::new());
+    // The handlers borrow them: a clone for each request costs two locked operations.
+    let shutdown: &'static Notify = Box::leak(Box::default());
+    let both: &'static Barrier = Box::leak(Box::new(Barrier::new(2)));
     let quic = config.clone();
     let make = move || server::Http::tls(&config, (limits, TLS), Clock.domain(), &budget());
-    let both = Arc::new(Barrier::new(2));
-    let handler = {
-        let shutdown = Arc::clone(&shutdown);
-        move |exchange: Exchange| handle(exchange, Arc::clone(&shutdown), Arc::clone(&both))
-    };
+    let handler = move |exchange: Exchange| handle(exchange, shutdown, both);
     let connections = NonZeroUsize::new(256).expect("not zero");
-    let mut server = Server::serve(listener, connections, pools(&budget())?, make, handler.clone());
+    let mut server = Server::serve(listener, connections, pools(&budget())?, make, handler);
     server.serve_http3(http3(&quic, address)?, Duration::from_secs(60), handler);
     shutdown.notified().await;
     let report = server.close(Clock.deadline(Duration::from_secs(10))).await;
@@ -273,10 +271,14 @@ fn ok(length: Option<u64>) -> Response<'static> {
 
 /// Serves one exchange on its route, and prints the error of a route that failed.
 async fn handle(
-    exchange: Exchange,
-    shutdown: Arc<Notify>,
-    both: Arc<Barrier>,
+    mut exchange: Exchange,
+    shutdown: &'static Notify,
+    both: &'static Barrier,
 ) -> core::result::Result<(), drive::Error> {
+    // The load suite measures this route, so it goes first and copies no path.
+    if exchange.head().target().as_bytes() == b"/1k" {
+        return exchange.respond_with(Status::OK, &[], &Lease::from(&KIB[..])).await;
+    }
     let path = String::from_utf8_lossy(exchange.head().target().as_bytes()).into_owned();
     let result = route(exchange, shutdown, both).await;
     if let Err(error) = &result {
@@ -287,8 +289,8 @@ async fn handle(
 
 async fn route(
     mut exchange: Exchange,
-    shutdown: Arc<Notify>,
-    both: Arc<Barrier>,
+    shutdown: &'static Notify,
+    both: &'static Barrier,
 ) -> core::result::Result<(), drive::Error> {
     // h2load and curl print the group of their own side, so only the routes of the other peers
     // print it here.
@@ -334,7 +336,6 @@ async fn route(
             shutdown.notify_one();
             Ok(())
         }
-        b"/1k" => exchange.respond_with(Status::OK, &[], &Lease::from(&KIB[..])).await,
         b"/urgency/high" | b"/urgency/low" => {
             both.wait().await;
             exchange.respond(&ok(u64::try_from(URGENCY_BYTES).ok())).await?;
