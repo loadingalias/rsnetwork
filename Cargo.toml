@@ -161,7 +161,7 @@ rscrypto = { version = "0.16.1", default-features = false }
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.101"
+rust-version = "1.103"
 
 [workspace.lints.cargo]
 unknown_lints = "deny"

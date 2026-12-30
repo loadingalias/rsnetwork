@@ -1094,10 +1094,6 @@ impl Bits {
 ///    group are its bytes of the string, so one compress (`vpcompressb`) and one store write them
 ///    all.
 #[cfg(target_arch = "x86_64")]
-#[expect(
-    clippy::missing_safety_doc,
-    reason = "each function enables the features of `Features`, and only `Features::encode` calls one from code without them"
-)]
 mod avx512 {
     use core::arch::x86_64::{
         __m512i, _mm_cvtsi128_si64, _mm512_add_epi8, _mm512_add_epi64, _mm512_alignr_epi64, _mm512_and_si512,

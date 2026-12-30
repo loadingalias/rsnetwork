@@ -1,5 +1,5 @@
 [toolchain]
-channel = "nightly-2026-11-02"
+channel = "nightly-2026-12-19"
 profile = "minimal"
 components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"]
 # The two musl targets run the tests on musl, the second Linux C library: CI

@@ -67,8 +67,6 @@
 #![cfg_attr(all(feature = "tls", feature = "udp"), feature(io_error_too_many_open_files))]
 // The HPACK and QPACK encoders zero the free bytes of a block, and then write it in place.
 #![feature(maybe_uninit_fill)]
-// Read unsigned decimal fields from the wire bytes.
-#![feature(int_from_ascii)]
 // HTTP field validation and the AVX-512 Huffman encoder use safe vector loads.
 // Long HTTP values can request the next cache lines before the scan reaches them.
 #![feature(portable_simd, hint_prefetch)]

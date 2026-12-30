@@ -737,8 +737,6 @@ const READ_AHEAD: usize = 8 * 256;
 fn skip_printable(rest: &[u8]) -> &[u8] {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
     if std::is_x86_feature_detected!("avx512bw") {
-        /// # Safety
-        /// The CPU must support AVX-512BW.
         #[target_feature(enable = "avx512bw")]
         fn wide(rest: &[u8]) -> &[u8] {
             printable_blocks(rest)
