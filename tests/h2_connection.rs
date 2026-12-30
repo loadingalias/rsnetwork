@@ -1882,13 +1882,13 @@ fn a_continuation_flood_ends_at_the_block_bound() {
 }
 
 /// A peer that sends PING and SETTINGS frames at line rate and reads nothing (the PING flood and
-/// the SETTINGS flood of CVE-2019-9512 and CVE-2019-9515) gets the answers that the two frame slots
-/// hold, 8 KiB each, and one more, which waits in the connection. Then the connection reads no frame.
-/// `new` charged the slots and the output queue, so the flood charges nothing. It allocates only the
-/// second slot, with five allocations, and its place in the queue. When the peer reads, each frame gets
-/// its answer in its order (RFC 9113, sections 6.5.3 and 6.7).
+/// the SETTINGS flood of CVE-2019-9512 and CVE-2019-9515) gets the answers that the frame slot holds,
+/// 16 KiB, and one more, which waits in the connection. Then the connection reads no frame. `new`
+/// charged the slot and the output queue and took their memory, so the flood charges and allocates
+/// nothing. When the peer reads, each frame gets its answer in its order (RFC 9113, sections 6.5.3 and
+/// 6.7).
 #[test]
-fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_slots() {
+fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_slot() {
     let mut server = Peer::acknowledged(LIMITS);
     let available = server.budget.available();
     let ping = frame(0x6, 0, 0, b"12345678");
@@ -1896,7 +1896,7 @@ fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_slots() {
     let settings = frame(0x4, 0, 0, b"\x00\x04\x00\x00\xff\xff");
     server.receive(&[ping, settings].concat().repeat(10_000));
     let ((events, progress), count) = allocations(|| server.flood());
-    assert!(count <= 6, "{count} allocations");
+    assert_eq!(count, 0, "allocations");
     assert_eq!(progress, Progress::Blocked(Blocked::Output));
     // A PING frame of 17 bytes and a SETTINGS frame of 15 bytes get 26 bytes of answers.
     let held = server.outbound.outstanding().bytes;
@@ -1920,9 +1920,9 @@ fn an_answer_flood_from_a_peer_that_does_not_read_stops_at_the_frame_slots() {
 /// 10,000 frames of one kind. The empty frames are the flood of CVE-2019-9518. A PRIORITY_UPDATE
 /// of an idle stream takes the place of the update before it (RFC 9218, section 7). Each frame counts
 /// toward the frame limit of the turn, 1024. An event ends the turn, and an answer that finds no room
-/// in the two frame slots of 8 KiB ends it too. The flood keeps its state at the charges of `new`: it
-/// charges nothing, and allocates only the second slot, with five allocations, and its place in the output
-/// queue. Each PING and SETTINGS frame gets its answer, and no other frame gets one.
+/// in the frame slot of 16 KiB ends it too. The flood keeps its state at the charges of `new`: it charges
+/// nothing, and allocates only the list of the priorities of idle streams. Each PING and SETTINGS frame
+/// gets its answer, and no other frame gets one.
 #[test]
 fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn() {
     let ping = frame(0x6, 0, 0, b"12345678");
@@ -1931,7 +1931,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
     let pong = frame(0x6, 0x1, 0, b"12345678");
     // Each flood: its frame, the most frames of one turn, and the answer to each frame.
     let floods: [(&str, Vec<u8>, usize, &[u8]); 10] = [
-        ("PING", ping, 2 * 8192 / 17 + 1, &pong),
+        ("PING", ping, 16_384 / 17 + 1, &pong),
         ("SETTINGS", settings, 1, SETTINGS_ACK),
         ("WINDOW_UPDATE on the connection", window_update(0, 1), 1024, b""),
         ("WINDOW_UPDATE on a closed stream", window_update(1, 1), 1024, b""),
@@ -1983,7 +1983,7 @@ fn each_control_flood_keeps_the_charges_of_new_and_the_frame_limit_of_each_turn(
             assert!(read <= most, "{flood}: {read} frames in one turn");
             sent.extend(server.sent());
         }
-        assert!(allocated <= 6, "{flood}: {allocated} allocations");
+        assert!(allocated <= 1, "{flood}: {allocated} allocations");
         assert_eq!(server.drive(), (None, WAIT), "{flood}");
         sent.extend(server.sent());
         assert_eq!(sent, answer.repeat(10_000), "{flood}");
@@ -2171,7 +2171,7 @@ fn a_rapid_reset_flood_starts_no_more_handlers_than_the_stream_limit() {
     }
 }
 
-/// DATA frames leave half of the output queue free, and 1 KiB of each frame slot. So the
+/// DATA frames leave half of the output queue free, and 1 KiB of the frame slot. So the
 /// calls of the application between two drives find room while bodies wait (the design: reserved
 /// progress for essential control). Four responses of 1 MiB, or 97 responses of 1 KiB, wait for a
 /// transport that takes 4 regions before each drive. After each drive, a `release` that gives back a

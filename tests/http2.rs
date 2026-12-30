@@ -1240,7 +1240,7 @@ fn names_output(connection: &impl Io) -> bool {
     )
 }
 
-/// A header section that is longer than a slot of the output takes a region of the budget. When the
+/// A header section that is longer than the frame slot takes a region of the budget. When the
 /// budget cannot pay, the call refuses at once, because no output that goes frees that region. The
 /// refusal changes nothing, so the same call succeeds later.
 #[test]
@@ -1252,7 +1252,7 @@ fn a_long_header_section_refuses_at_once_when_the_budget_cannot_pay() {
     raw.open(&request(&[]), true);
     give(&mut server, raw.output());
     let (stream, _) = server.request(at(0)).unwrap().unwrap();
-    let value = [b'~'; 10_000];
+    let value = [b'~'; 17_000];
     let fields = [Field::new(b"x-long", &value).unwrap()];
     let get = Request {
         fields: &fields,
@@ -1275,9 +1275,50 @@ fn a_long_header_section_refuses_at_once_when_the_budget_cannot_pay() {
     assert!(server.finish_with_trailers(stream, &fields, at(0)).unwrap());
 }
 
-/// The PING frames whose answers fill the output of an HTTP/2 end: 477 answers of 17 bytes leave
-/// less than 96 bytes, the room of a small frame, in each of its two slots of 8 KiB.
-const FULL: usize = 2 * 477;
+/// Over TLS, a seal takes the frames out of a region in place. Then the connection gives back the rest of the
+/// frame slot that a body split, so the next head finds the whole slot. It also gives back the region of a
+/// header section that can be longer than the slot, so the budget has its bytes again.
+///
+/// The wrong implementation that this test catches: a connection that writes its next frames into that
+/// rest, or into that region.
+#[cfg(feature = "os-entropy")]
+#[test]
+fn over_tls_a_connection_keeps_no_part_of_a_region_after_its_frames_went() {
+    let budget = budget();
+    let mut limits = CLIENT_LIMITS;
+    limits.h2.settings.max_header_list_size = 32 * 1024;
+    limits.h2.work = 64 * 1024;
+    let config = client_config(&[b"h2"]);
+    let mut pair = Pair {
+        client: client::Http2::tls(&config, "server.test", (limits, TLS), clock(), &fixtures::budget()).unwrap(),
+        server: Http::tls(&server_config(&[b"h2"]), (SERVER_LIMITS, TLS), clock(), &budget).unwrap(),
+    };
+    let sent = [(); 4].map(|()| pair.send(&get(b"/"), later(), at(0)));
+    let served = [(); 4].map(|()| pair.request(at(0)).0);
+    let available = budget.available();
+    // The first body splits the slot, and the second head goes into the rest. One record takes them.
+    for (n, (field, body)) in [(8_000, 2_000), (0, 0), (15_000, 0), (17_000, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let fields = [Field::new(b"x-long", &[b'a'; 17_000][..field]).unwrap()];
+        let body = Lease::from(vec![b'b'; body]);
+        let went = pair.server.respond_with(served[n], Status::OK, &fields, &body, at(0));
+        assert!(went.unwrap(), "response {n}");
+        if n > 0 {
+            let head = pair.response(sent[n], at(0)).unwrap();
+            assert_eq!(
+                head.fields().get(b"x-long").map(|field| field.value().len()),
+                Some(field)
+            );
+        }
+    }
+    assert_eq!(budget.available(), available);
+}
+
+/// The PING frames whose answers fill the output of an HTTP/2 end: 959 answers of 17 bytes leave
+/// less than 96 bytes, the room of a small frame, in its slot of 16 KiB.
+const FULL: usize = 959;
 
 fn pings(count: usize) -> Vec<u8> {
     [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8].repeat(count)

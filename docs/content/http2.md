@@ -173,7 +173,7 @@ connection with `Kind::Unsupported`.
 When no stream was open for `hpack::REST_DELAY`, 1 second, the connection frees the memory that only
 an open stream needs:
 
-- The stream table, the lists of the send scheduler, the frame pool, and the heads that came back.
+- The stream table, the lists of the send scheduler, the frame slot, and the heads that came back.
 - The bytes of the literal lines that the HPACK encoder keeps while the limit of the peer gives it no
   room, and the room of its table that no entry uses: see [HPACK](hpack.md#limits).
 
@@ -353,16 +353,16 @@ of type `FLOW_CONTROL_ERROR` (RFC 9113, section 6.9.1).
 | Call | Frames | Refusal |
 | --- | --- | --- |
 | `open(&mut outbound, lines, end_stream)` | A client opens the next odd stream with a request, and gets its identifier | A server, no free stream in the table or under the peer's `SETTINGS_MAX_CONCURRENT_STREAMS`, or a GOAWAY that went or came (`Kind::Overload`, or `Kind::Misuse` for a server). Each refusal of `headers` |
-| `headers(&mut outbound, stream, lines, end_stream)` | A header section on an open stream: HEADERS, and CONTINUATION frames when the block is larger than the peer's `SETTINGS_MAX_FRAME_SIZE` | The output queue or the frame pool is full, or the budget cannot pay for the region of a section that can be longer than 8 KiB (`Kind::Overload`). The stream is not open or sent its end, an interim response has `end_stream`, a trailer section has none, or a chunk of the body waits (`Kind::Misuse`) |
-| `data(&mut outbound, stream, data, end_stream)` | None now: the chunk `data` goes to the send slot of the stream, and the drives send it in DATA frames. `end_stream` ends the body with its last byte. An empty `data` with `end_stream` goes out at once as one DATA frame | The stream is not open, sent its end, or sent no header section, a chunk of the stream waits, or `data` is empty with no `end_stream` (`Kind::Misuse`). The output queue or the frame pool is full, for the empty frame (`Kind::Overload`) |
-| `reset(&mut outbound, stream, code)` | RST_STREAM, and the stream closes. Its chunk drops | The output queue or the frame pool is full (`Kind::Overload`). The stream is not open, or a server gives `REFUSED_STREAM` (`Kind::Misuse`) |
+| `headers(&mut outbound, stream, lines, end_stream)` | A header section on an open stream: HEADERS, and CONTINUATION frames when the block is larger than the peer's `SETTINGS_MAX_FRAME_SIZE` | The output queue or the frame slot is full, or the budget cannot pay for the region of a section that can be longer than 16 KiB (`Kind::Overload`). The stream is not open or sent its end, an interim response has `end_stream`, a trailer section has none, or a chunk of the body waits (`Kind::Misuse`) |
+| `data(&mut outbound, stream, data, end_stream)` | None now: the chunk `data` goes to the send slot of the stream, and the drives send it in DATA frames. `end_stream` ends the body with its last byte. An empty `data` with `end_stream` goes out at once as one DATA frame | The stream is not open, sent its end, or sent no header section, a chunk of the stream waits, or `data` is empty with no `end_stream` (`Kind::Misuse`). The output queue or the frame slot is full, for the empty frame (`Kind::Overload`) |
+| `reset(&mut outbound, stream, code)` | RST_STREAM, and the stream closes. Its chunk drops | The output queue or the frame slot is full (`Kind::Overload`). The stream is not open, or a server gives `REFUSED_STREAM` (`Kind::Misuse`) |
 | `close(stream)` | None: the handler of a stream that a reset ended has ended, and its slot is free | No reset holds the slot of the stream: it is open, or it was closed (`Kind::Misuse`) |
 | `recycle(message)` | None: the next head takes the memory of this one, so it needs no allocation | Never |
 | `release(&mut outbound, stream, bytes)` | WINDOW_UPDATE frames when credit is due | The consumer holds fewer bytes (`Kind::Misuse`). The output queue or the pool has no room for the frames (`Kind::Overload`) |
-| `ping(&mut outbound, opaque)` | One PING | The output queue or the frame pool is full (`Kind::Overload`) |
+| `ping(&mut outbound, opaque)` | One PING | The output queue or the frame slot is full (`Kind::Overload`) |
 | `prioritize(stream, priority)` | None: a server gives the response of the stream the priority, and the send scheduler orders it by it from the next frame (see [multiplexing](multiplexing.md#set-the-priority-of-a-response)) | A client, or the stream is not open (`Kind::Misuse`) |
-| `priority_update(&mut outbound, stream, priority)` | A client sends PRIORITY_UPDATE, or nothing to a server whose SETTINGS did not have `SETTINGS_NO_RFC7540_PRIORITIES` 1 | A server, or the stream is not open (`Kind::Misuse`). The output queue or the frame pool is full (`Kind::Overload`) |
-| `shutdown(&mut outbound)` | GOAWAY: see [shutdown](#shutdown-and-drain) | The output queue or the frame pool is full (`Kind::Overload`) |
+| `priority_update(&mut outbound, stream, priority)` | A client sends PRIORITY_UPDATE, or nothing to a server whose SETTINGS did not have `SETTINGS_NO_RFC7540_PRIORITIES` 1 | A server, or the stream is not open (`Kind::Misuse`). The output queue or the frame slot is full (`Kind::Overload`) |
+| `shutdown(&mut outbound)` | GOAWAY: see [shutdown](#shutdown-and-drain) | The output queue or the frame slot is full (`Kind::Overload`) |
 
 A refusal writes and changes nothing, so you can call again later. After the end of the
 connection, each call refuses with `Kind::Misuse`.
@@ -370,16 +370,16 @@ connection, each call refuses with `Kind::Misuse`.
 A server cannot reset a stream with `REFUSED_STREAM`, because each stream that it knows went up to
 it: a client can retry a refused request on a new connection, also a POST (RFC 9113, section 8.7).
 
-The connection writes its frames one after the other into two slots of 8 KiB each. So a batch of
-small responses is one region of the output: one write, and over TLS one record. The frames of a
-header section that can be longer than a slot go into a region of their own, which the budget pays
-for. A DATA frame with at most 1 KiB of your chunk holds a copy of it in the slot. For a longer
-part, the slot holds the frame header, and a view of your chunk goes out after it with no copy.
+The connection writes its frames one after the other into a slot of 16 KiB. So a batch of small
+responses is one region of the output: one write, and over TLS one record. The frames of a header
+section that can be longer than the slot go into a region of their own, which the budget pays for.
+A DATA frame with at most 1 KiB of your chunk holds a copy of it in the slot. For a longer part, the
+slot holds the frame header, and a view of your chunk goes out after it with no copy.
 
 The connection keeps at most one answer that the output queue has no room for: a SETTINGS
 acknowledgement, a PING answer, a RST_STREAM, a WINDOW_UPDATE, or a GOAWAY. While it keeps one, it
 reads no frame, and the turn is `Blocked(Blocked::Output)`. Each send first queues that answer, so
-the frames stay in their order. DATA frames leave half of the output queue and 1 KiB of each slot
+the frames stay in their order. DATA frames leave half of the output queue and 1 KiB of the slot
 free, so the other frames find room: see
 [multiplexing](multiplexing.md#how-the-connection-orders-its-streams).
 
@@ -463,7 +463,7 @@ no event: see [streams](#streams).
 | `encoder_table_bytes` | The dynamic table of the HPACK encoder. The encoder uses at most the smaller of it and the peer's `SETTINGS_HEADER_TABLE_SIZE` |
 | `connection_window` | The DATA bytes of all streams that your consumers admit: the connection receive window, from 65,535 to 2^31 - 1 |
 
-`Connection::new` charges these parts to your budget. The tables, the lists, and the frame pool take
+`Connection::new` charges these parts to your budget. The tables, the lists, and the frame slot take
 their memory when streams need it, and a [rest](#rest) frees it:
 
 - The HPACK decoder and the HPACK encoder.
@@ -473,8 +473,8 @@ their memory when streams need it, and a [rest](#rest) frees it:
   the streams whose `Sent` event waits.
 - Two lists, each with as many 8-byte records: the last closed streams, and the priorities of idle
   streams.
-- Two slots of 8 KiB for frames. Each slot has a pool of its own, which also charges its entry and its
-  shared state: see [admission](limits.md#admission).
+- The frame slot of 16 KiB. Its pool also charges its entry and its shared state: see
+  [admission](limits.md#admission).
 - 16 KiB for the received heads.
 
 `TurnLimits` bounds the work of each drive: `frames` counts each frame header, and `bytes` each

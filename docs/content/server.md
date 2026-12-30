@@ -380,7 +380,7 @@ a 204 or 304 response, ends its stream at the head.
 | A second response to one request | `Misuse` | `the request in flight has its response` |
 | A body longer or shorter than its length, on HTTP/2 | `Misuse` | `the body passes the length of the response`, or `the body is shorter than the length of the response` |
 | A field that HTTP/2 forbids in a response | `Misuse` | ``HTTP/2 has no connection-specific fields, and `te` can only be `trailers` `` |
-| On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 8 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
+| On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 16 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
 | A response call after the client reset the stream | `Partial` | `the stream ended before the end of the response` |
 | A length in a response that [changes the protocol](#change-the-protocol) | `Misuse` | ``a response that changes the protocol has the length `None` `` |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the server`, or `the deadline is not on the clock of the server` |

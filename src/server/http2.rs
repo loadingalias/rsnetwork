@@ -924,7 +924,7 @@ impl Http {
         Ok(())
     }
 
-    /// Whether the frame slots have room for one more small response.
+    /// Whether the frame slot has room for one more small response.
     pub(super) fn h2_room(&mut self) -> bool {
         let (connection, _, outbound) = h2_of(&mut self.link);
         connection.has_room(outbound)

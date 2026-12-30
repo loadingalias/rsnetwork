@@ -66,8 +66,8 @@ The order of the DATA frames of streams whose chunks of 3 frames are all ready, 
   stream 0.
 - The output queue holds only DATA frames that can go now, so no frame waits in it for credit.
 - The scheduler sends after the drive reads frames, so the answers of the drive go first.
-- DATA frames leave half of the entries of the output queue free, and 1 KiB of each slot of the
-  [frame pool](http2.md#send-frames). Thus the header sections, answers, WINDOW_UPDATE frames of
+- DATA frames leave half of the entries of the output queue free, and 1 KiB of the
+  [frame slot](http2.md#send-frames). Thus the header sections, answers, WINDOW_UPDATE frames of
   `release`, and resets of your calls find room between drives.
   When DATA or the credit of the connection waits for room, the turn is
   `Blocked(Blocked::InputOrOutput)`: acknowledge the output, then drive again. Go on receiving while

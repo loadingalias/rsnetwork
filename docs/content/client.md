@@ -363,7 +363,7 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | A request after the connection ended | `Misuse` | `the connection ended: make a new client` |
 | Trailers on HTTP/1.1 after a request with a length | `Misuse` | `only a chunked body has trailers` |
 | A trailer section larger than `head.head_bytes`, on HTTP/1.1. A wait for the output does not help | `Overload` | `the head region has too little free capacity` |
-| On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 8 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
+| On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 16 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the client`, or `the deadline is not on the clock of the client` |
 | The server selected a protocol other than HTTP/1.1 over TLS | `Unsupported` | `the server selected a protocol other than HTTP/1.1` |
 | The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |

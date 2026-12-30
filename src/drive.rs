@@ -330,6 +330,9 @@ pub struct Outbound {
     /// The slot that the small frames of an engine fill, one after the other. Its bytes go after
     /// `regions`. They become a region there when the host takes them, or when another region comes.
     open: Option<WriteLoan<Backing>>,
+    /// The open slot goes back when its bytes went: it is the rest of a slot, or a region for one section.
+    /// Else the next frame starts it again in its place.
+    once: bool,
     /// The body bytes in the open slot.
     open_payload: usize,
     limit: usize,
@@ -380,6 +383,7 @@ impl Outbound {
         Ok(Self {
             regions,
             open: None,
+            once: false,
             open_payload: 0,
             limit: limit.get(),
             _charge: charge,
@@ -478,7 +482,14 @@ impl Outbound {
         };
         self.freeze();
         self.open = Some(slot);
+        self.once = false;
         Ok(true)
+    }
+
+    /// Lets the open slot go back when its bytes went.
+    pub(crate) fn once(&mut self) -> bool {
+        self.once = true;
+        true
     }
 
     /// Adds the bytes that `write` puts into the open slot, after [`fits`](Self::fits) found their
@@ -505,6 +516,7 @@ impl Outbound {
                 payload: core::mem::take(&mut self.open_payload),
             });
             self.open = Some(WriteLoan::new(rest));
+            self.once = true;
         }
     }
 
@@ -623,7 +635,11 @@ impl Outbound {
                     self.accepted.bytes = self.accepted.bytes.strict_add(bytes);
                     let payload = core::mem::take(&mut self.open_payload) as u64;
                     self.accepted.payload = self.accepted.payload.strict_add(payload);
-                    self.open = None;
+                    // A slot that stays costs no locked operation of its pool.
+                    self.open.take_if(|slot| {
+                        clear(slot);
+                        self.once
+                    });
                     return retired;
                 }
                 self.freeze();
@@ -655,6 +671,13 @@ impl Outbound {
         }
         retired
     }
+}
+
+/// Takes the bytes out of `slot`, so the next ones start at its first byte.
+#[expect(unsafe_code, reason = "a loan with no filled byte needs no initialized byte")]
+fn clear(slot: &mut WriteLoan<Backing>) {
+    // SAFETY: a length of zero is in each capacity and covers no byte.
+    unsafe { slot.set_filled(0) };
 }
 
 impl fmt::Debug for Outbound {

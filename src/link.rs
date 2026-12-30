@@ -233,8 +233,8 @@ pub(crate) fn heads(head_bytes: usize, budget: &Budget) -> Result<Pool, Error> {
 #[derive(Debug)]
 pub(crate) struct Slots {
     halves: [Option<Pool>; 2],
-    /// The slots of one half.
-    count: NonZeroU32,
+    /// The slots of each half. One slot has no second half.
+    counts: [u32; 2],
     slot: Layout,
     /// The part of the charge that pays for the halves. The slots in the output keep the memory of a half
     /// that rests, and the next one comes after the last of them drops.
@@ -243,16 +243,14 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    /// Charges `budget` for `count` slots of `bytes` bytes each, and for one more when `count` is odd.
+    /// Charges `budget` for `count` slots of `bytes` bytes each.
     pub(crate) fn new(count: NonZeroU32, bytes: usize, budget: &Budget) -> Result<Self, Error> {
         let slot = Layout::array::<u8>(bytes).map_err(|_| misuse("the output region is too large"))?;
-        let count = count.div_ceil(TWO);
         // A pool takes 16 bytes for each slot, and less than 256 for its state.
         let own = (bytes as u64)
             .saturating_add(16)
             .saturating_mul(count.get().into())
-            .saturating_add(256)
-            .saturating_mul(2);
+            .saturating_add(2 * 256);
         let refused = Error::new(Kind::Overload, "the budget or the memory refused the output regions");
         let charge = budget
             .reserve(own.saturating_add(Budget::ALLOCATION_BYTES))
@@ -260,7 +258,7 @@ impl Slots {
         let own = NonZeroU64::new(own).and_then(|own| Budget::try_new(own).ok());
         Ok(Self {
             halves: [None, None],
-            count,
+            counts: [count.get().div_ceil(2), count.get() / 2],
             slot,
             own: own.ok_or(refused)?,
             _charge: charge,
@@ -270,9 +268,10 @@ impl Slots {
     /// A free slot, or `None` until one comes back. Refuses when the allocator does: then no slot can come
     /// back, so a wait has no end.
     pub(crate) fn acquire(&mut self) -> Result<Option<Backing>, Error> {
-        for half in &mut self.halves {
+        for (half, count) in self.halves.iter_mut().zip(self.counts) {
+            let Some(count) = NonZeroU32::new(count) else { break };
             if half.is_none() {
-                *half = match Pool::new(&self.own, self.count, self.slot) {
+                *half = match Pool::new(&self.own, count, self.slot) {
                     Err(PoolError::Budget(_)) => return Ok(None),
                     made => Some(made?),
                 };

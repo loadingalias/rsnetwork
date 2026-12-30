@@ -1060,13 +1060,13 @@ each_mode! {
         });
     }
 
-    /// Two heads of 5,000 bytes hold the two slots of 8 KiB for the frames of the connection, so a
-    /// third one waits. The kernel takes the two heads, and other bytes of the client arrive, before
-    /// the connection turns again. The third response goes then: a request with a slow handler and a
-    /// frame with no answer do not hold it back.
+    /// Two heads of 7,000 bytes fill the slot of 16 KiB for the frames of the connection, so a third
+    /// one waits. The kernel takes the two heads, and other bytes of the client arrive, before the
+    /// connection turns again. The third response goes then: a request with a slow handler and a frame
+    /// with no answer do not hold it back.
     #[test]
     fn a_response_that_waits_for_a_slot_goes_when_the_slot_and_other_bytes_come_together() {
-        let long = || [Field::new(b"x-long", &[b'~'; 5_000]).unwrap()];
+        let long = || [Field::new(b"x-long", &[b'~'; 7_000]).unwrap()];
         for bytes in [frame(1, 5, 7, C31), frame(8, 0, 0, &1_u32.to_be_bytes())] {
             mode::run(|| async move {
                 let (mut listener, address) = mode::listener().await;
@@ -1104,7 +1104,7 @@ each_mode! {
                             ..ok(Some(0))
                         };
                         let mut respond = pin!(last.respond(&response));
-                        assert!(once(respond.as_mut()).await.is_none(), "two heads hold both slots");
+                        assert!(once(respond.as_mut()).await.is_none(), "two heads fill the slot");
                         waits.raise();
                         respond.await
                     }

@@ -2,7 +2,7 @@
 //! of `stream` acts.
 
 use core::fmt;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 use core::time::Duration;
 use std::collections::VecDeque;
 
@@ -23,13 +23,13 @@ use crate::drive::{
     Work, grow, reserve,
 };
 use crate::hpack::{self, DecodeError, Decoder, Encoder, FieldLine};
-use crate::link::{Slots, TWO, heads};
+use crate::link::{Slots, heads};
 use crate::message::{RequestHead, ResponseHead, Shared, Version};
 use crate::priority::Priority;
 
-/// The size of each of the two frame slots. The frames that the connection writes go into a slot one
-/// after the other, so a batch of them is one region of the output.
-const SLOT: usize = 8 * 1024;
+/// The size of the frame slot. The frames that the connection writes go into it one after the other, so
+/// a batch of them is one region of the output, and over TLS one record.
+const SLOT: usize = 16 * 1024;
 
 /// The room that a call finds before it writes control frames. The preface of a client needs the
 /// most: its 24 bytes, a SETTINGS frame of eight settings, and a WINDOW_UPDATE, 94 bytes.
@@ -51,7 +51,7 @@ const PRIORITY_VALUE_MAX: usize = 64;
 /// while a body waits.
 const DATA_SHARE: usize = 2;
 
-/// The bytes of each slot that DATA frames leave free for the same calls and answers.
+/// The bytes of the slot that DATA frames leave free for the same calls and answers.
 const RESERVED: usize = 1024;
 
 /// The initial `SETTINGS_HEADER_TABLE_SIZE`. The peer's encoder can use it until the peer
@@ -84,9 +84,9 @@ pub const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
 /// The connection keeps at most one answer that the output queue has no room for: a SETTINGS
 /// acknowledgement, a PING answer, a RST_STREAM, a WINDOW_UPDATE, or a GOAWAY. It reads no frame
 /// while it keeps one, so a peer that does not read cannot make it keep more. It writes its frames
-/// one after the other into two slots of 8 KiB. So a batch of small frames is one region of the output.
+/// one after the other into a slot of 16 KiB. So a batch of small frames is one region of the output.
 ///
-/// The budget pays for the slots and for the state of each stream from [`new`](Self::new) on. The
+/// The budget pays for the slot and for the state of each stream from [`new`](Self::new) on. The
 /// connection takes their memory as frames and streams come, and gives it back when no stream was open
 /// for [`hpack::REST_DELAY`].
 ///
@@ -418,7 +418,7 @@ impl Connection {
     /// `limits.connection_window` is above 65,535, a WINDOW_UPDATE on stream 0 follows, which
     /// raises the connection window to it.
     ///
-    /// It charges its HPACK tables, its stream table, and its frame slots to `budget`, which also
+    /// It charges its HPACK tables, its stream table, and its frame slot to `budget`, which also
     /// pays for the join of each header block later. The decoder table holds at least 4096 bytes,
     /// because the peer's encoder can use 4096 until the peer acknowledges the settings. Refuses
     /// with [`Kind::Misuse`](crate::drive::Kind::Misuse) when a limit is past its range or the
@@ -493,7 +493,7 @@ impl<X: Default> Connection<X> {
             heads: Heads::new(header.list_bytes, budget)?,
             header,
             turn,
-            frames: Slots::new(TWO, SLOT, budget)?,
+            frames: Slots::new(NonZeroU32::MIN, SLOT, budget)?,
             budget: budget.clone(),
             capacity: CapacityWait::new(budget)?,
             read: match role {
@@ -681,7 +681,7 @@ impl<X: Default> Connection<X> {
         (event, Turn { progress, deadline })
     }
 
-    /// Gives back the memory of the frame slots, of the lists of the streams, and of the lines that the
+    /// Gives back the memory of the frame slot, of the lists of the streams, and of the lines that the
     /// encoder keeps while its table has no room, when no stream was open for
     /// [`hpack::REST_DELAY`]. The delay starts at the first drive that finds no open stream, and a
     /// stream that opens ends it: a stream of the peer stays open until the response went, and
@@ -811,8 +811,8 @@ impl<X: Default> Connection<X> {
     /// final response. After the final response or the request, a header section is the trailer
     /// section, which ends the stream.
     ///
-    /// The frames go out as one region, with no copy: in a frame slot, or, for a section that can be
-    /// longer than a slot, in a region of its own, which the budget pays for. Refuses, and writes and
+    /// The frames go out as one region, with no copy: in the frame slot, or, for a section that can be
+    /// longer than the slot, in a region of its own, which the budget pays for. Refuses, and writes and
     /// changes nothing, when the output queue has no room, when the budget cannot pay
     /// ([`Kind::Overload`](crate::drive::Kind::Overload)), when the stream is not open or sent its
     /// end, when an interim response has `end_stream`, and when a trailer section does not.
@@ -891,11 +891,12 @@ impl<X: Default> Connection<X> {
         let block_room = needed.saturating_add(heads_len);
         loop {
             let room = block_room + if body.is_empty() { 0 } else { HEAD + body.len() };
-            // A section that can be longer than a slot gets a slot of its own.
-            let long = (room > SLOT).then(|| heads(room, &self.budget));
-            let fits = match long.transpose().map_err(|_| LONG)? {
-                Some(mut long) => outbound.fits(room, || Ok::<_, Error>(long.acquire().ok()))?,
-                None => self.fits(outbound, room),
+            // A section that can be longer than the slot gets a region of its own.
+            let fits = if room > SLOT {
+                let mut own = heads(room, &self.budget).map_err(|_| LONG)?;
+                outbound.fits(room, || Ok::<_, Error>(own.acquire().ok()))? && outbound.once()
+            } else {
+                self.fits(outbound, room)
             };
             if fits {
                 break;
@@ -1930,7 +1931,7 @@ fn put(outbound: &mut Outbound, frame: &Frame<'_>) {
     outbound.fill(0, |out| frame.write(out).expect("the slot has the room of the frame"));
 }
 
-/// The refusal of a full output queue, or while the queue has the bytes of each frame slot.
+/// The refusal of a full output queue, or while the queue has the bytes of the frame slot.
 pub(super) const FULL: Error = Error::new(ErrorKind::Overload, "the output queue is full");
 
 /// The refusal of a header section that needs a region of its own. No output frees that region, so

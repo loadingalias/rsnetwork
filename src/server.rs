@@ -553,7 +553,7 @@ impl Http {
     }
 
     /// Gives the next request of HTTP/2 that a drive took before, with no drive, while the frames of its
-    /// response have room. The frame slots that are full go into a sealed region of `pools`.
+    /// response have room. Over TLS, the frames of a full slot go into a sealed region of `pools`.
     pub(crate) fn waiting(&mut self, pools: &Pools) -> Option<(Stream, RequestHead)> {
         if self.ended() || !matches!(self.link.engine_ref(), Protocol::H2(_, h2) if h2.ready()) {
             return None;
@@ -1278,8 +1278,8 @@ impl Io for Http {
         self.closed = true;
     }
 
-    /// On HTTP/2, the frames that waited for a frame slot go in the same send: a TLS seal gave the slots
-    /// back.
+    /// On HTTP/2, the frames that waited for the frame slot go in the same send: a TLS seal took the
+    /// bytes of the slot.
     fn output(&mut self, pool: &mut Pool) -> Option<Output> {
         let output = self.link.output(pool);
         if output.is_none() && matches!(self.link.engine_ref(), Protocol::H2(..)) {
