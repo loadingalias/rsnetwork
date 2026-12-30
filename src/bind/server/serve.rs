@@ -16,8 +16,9 @@ use crate::drive::Error;
 use crate::server::Closed;
 use crate::time::Deadline;
 
-/// The first polls that a connection makes before it lets the other tasks of its thread run.
-const FIRST_POLLS_MAX: u32 = 32;
+/// The first polls that a connection makes before it lets the other tasks of its thread run: the
+/// operations that Tokio gives a task.
+const FIRST_POLLS_MAX: u32 = 128;
 
 /// A server connection that [`serve`] serves: an [`Http`](super::Http), or a
 /// [`Server`](crate::bind::quic::http3::Server) of HTTP/3.
@@ -256,7 +257,19 @@ where
     let budget = connection.budget();
     let (mut failed, mut polls) = (false, 0);
     loop {
-        let exchange = match connection.request().await {
+        let request = {
+            let mut request = pin!(connection.request());
+            poll_fn(|cx| {
+                let request = request.as_mut().poll(cx);
+                // The other tasks run while the connection waits.
+                if request.is_pending() {
+                    polls = 0;
+                }
+                request
+            })
+            .await
+        };
+        let exchange = match request {
             Ok(Some(exchange)) => exchange,
             Ok(None) => break,
             Err(_) => {

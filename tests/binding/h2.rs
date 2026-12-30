@@ -4,6 +4,7 @@
 use core::future::{join, pending, poll_fn};
 use core::net::SocketAddr;
 use core::pin::pin;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use core::task::Poll;
 use core::time::Duration;
 use std::io::{Read as _, Write as _};
@@ -114,7 +115,8 @@ impl<F> Task<F> for NoTask {
 }
 
 /// Serves `client`, which sends 200 requests in one write, on the server that `bind` makes with the default
-/// limits. Each handler sends its response of 1 KiB in its first poll, so none of them costs a task.
+/// limits. Each handler sends its response of 1 KiB in its first poll, so none of them costs a task. No poll
+/// of the connection runs more than 128 of them, so the other tasks of its thread run too.
 pub(super) async fn answer_a_batch<B: Share<Connection = server::Http>>(
     mut client: TcpStream,
     bind: impl FnOnce(server::Http) -> Http<B>,
@@ -138,9 +140,22 @@ pub(super) async fn answer_a_batch<B: Share<Connection = server::Http>>(
         ..server::Limits::DEFAULT
     };
     let mut server = bind(server::Http::plain(limits, Clock.domain(), &budget()).unwrap());
-    let handler =
-        async |mut exchange: Exchange<B>| exchange.respond_with(Status::OK, &[], &Lease::from(&BODY[..])).await;
-    let served = serve::<B, NoTask, _, _, _>(&mut server, handler, pin!(pending())).await;
+    let handled = AtomicUsize::new(0);
+    let handler = async |mut exchange: Exchange<B>| {
+        handled.fetch_add(1, Relaxed);
+        exchange.respond_with(Status::OK, &[], &Lease::from(&BODY[..])).await
+    };
+    let expiry = pin!(pending());
+    let served = {
+        let mut serving = pin!(serve::<B, NoTask, _, _, _>(&mut server, handler, expiry));
+        poll_fn(|cx| {
+            let served = serving.as_mut().poll(cx);
+            let handled = handled.swap(0, Relaxed);
+            assert!(handled <= 128, "{handled} handlers in one poll");
+            served
+        })
+        .await
+    };
     assert_eq!(served, Some(true));
     drop(server);
     let reply = reading.join().unwrap();

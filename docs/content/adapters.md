@@ -185,7 +185,8 @@ loop did not take yet costs the other handles no turn. A wake of each handle at 
 work for each stream at each turn. A wake of only the driver stalls the others.
 
 `bind::server::serve` is the request loop of the Tokio and the rsasync server. It polls each HTTP/2 handler one
-time, and starts a task for each handler that waits. The loop moves the bytes of all streams, so one
+time, and starts a task for each handler that waits. After 128 of these polls with no wait of the connection, it
+lets the other tasks of its thread run. The loop moves the bytes of all streams, so one
 write can send the output of several streams. A handler that needs room waits for the loop. It does no socket I/O.
 
 Call `own_io` if you write such a loop with `request`: it takes the next request immediately.
