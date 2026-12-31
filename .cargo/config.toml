@@ -9,9 +9,6 @@ nextest-run = ["nextest", "run"]
 [target.wasm32-wasip1]
 runner = "wasmtime"
 
-# The Linux tests of the rsasync binding run on `aarch64-unknown-linux-musl`:
-# `cargo xtask test -p rsnetwork-rsasync --target aarch64-unknown-linux-musl`. On a
-# host that is not Linux, the runner runs each test binary in the Docker VM.
+# `rust-lld` links this target on each host, also on a Mac, whose linker makes no Linux binary.
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-runner = ".cargo/linux-runner.sh"

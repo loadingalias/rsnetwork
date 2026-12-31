@@ -155,8 +155,7 @@ const RSASYNC_CLOSURE: &[&str] = &["rsasync", "rsnetwork-rsasync", "rssocket"];
 /// [`LINUX_TARGET`].
 const LINUX_PACKAGES: &[&str] = &["rsnetwork", "rsnetwork-rsasync", "rsnetwork-tokio"];
 
-/// The Linux target of `check` on another host. `rust-toolchain.toml` installs it. A Linux test run
-/// on the Mac uses it in the Docker VM (`.cargo/linux-runner.sh`).
+/// The Linux target of `check` on another host. `rust-toolchain.toml` installs it.
 const LINUX_TARGET: &str = "aarch64-unknown-linux-musl";
 
 /// The C compiler and the archiver of [`LINUX_TARGET`] in the lint and the rustdoc of `check` on
