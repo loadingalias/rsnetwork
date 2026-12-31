@@ -33,9 +33,9 @@ use rscrypto::RapidSeededState;
 use rstypes::capacity::{Budget, Credit, Permit};
 use rustls::CommonState;
 use rustls::client::{ClientSessionKey, ClientSessionStore, Tls12Session, Tls13Session};
+use rustls::crypto::Identity;
 use rustls::crypto::kx::NamedGroup;
-use rustls::crypto::{Identity, VerifiedIdentity};
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, DnsName};
 use rustls::server::{ServerSessionKey, StoresServerSessions};
 
 use crate::drive::{Blocked, CapacityWait, Error, Kind, storage};
@@ -99,6 +99,15 @@ const SERVER_AUTH_STATE: u64 = 8 * 1024;
 /// The working memory of a call that sends the own chain, for each certificate and each byte.
 const OWN: u64 = 128;
 const OWN_BYTE: u64 = 2;
+/// The identity of a server name besides its chain and its key: its place, its name, and the parts that
+/// rustls shares.
+const NAME: u64 = 1024;
+/// The bytes of a compact key of the provider, for each byte of its public key. RSA needs the most.
+const NAME_KEY: u64 = 12;
+/// The working memory of a signature with a compact RSA or ML-DSA key, which has a public key of more
+/// than [`SMALL_KEY`] bytes. The provider prepares such a key for each signature.
+const NAME_SIGNATURE: u64 = 96 * 1024;
+const SMALL_KEY: usize = 256;
 /// The bytes that one call writes besides the own chain: a ServerHello with its ML-KEM
 /// ciphertext, a ClientHello, a Finished, session tickets, and alerts, with their records.
 const FLIGHT: usize = 4 * 1024;
@@ -207,6 +216,15 @@ impl Own {
         }
     }
 
+    /// This part with a signature of the compact key whose public key has `public` bytes.
+    pub(crate) fn plus_signature(self, public: usize) -> Self {
+        let signature = if public > SMALL_KEY { NAME_SIGNATURE } else { 0 };
+        Self {
+            work: self.work + signature,
+            ..self
+        }
+    }
+
     /// The working memory of a call that reads `visible` bytes, with the factor `read`.
     pub(crate) fn work(&self, read: u64, visible: usize) -> u64 {
         (CALL + self.work).saturating_add(read.saturating_mul(visible as u64))
@@ -223,8 +241,8 @@ impl Own {
     }
 }
 
-/// The part of the own chain of a configuration. A rotation of the identity of a server only
-/// raises it, so a call charges enough also when the identity changes while it runs.
+/// The part of the own chains of a configuration. A new identity of a server only raises it, so a
+/// call charges enough also when an identity changes while it runs.
 #[derive(Debug, Default)]
 pub(crate) struct Owns {
     work: AtomicU64,
@@ -254,20 +272,27 @@ impl Owns {
     }
 }
 
+/// The charge of the identity of a server name: `chain`, and a compact key whose public key has
+/// `public` bytes.
+pub(crate) fn name_bytes(chain: &Identity<'_>, public: usize) -> u64 {
+    NAME + chain_bytes(Some(chain)) + NAME_KEY * public as u64
+}
+
 /// The bytes that a connection keeps as the evidence of its handshake: the end-entity certificate of
-/// the peer, and the name of the application protocol.
-pub(crate) fn evidence_bytes(common: &CommonState) -> u64 {
+/// the peer, the name of the application protocol, and on a server the name that the client asked for.
+pub(crate) fn evidence_bytes(common: &CommonState, server_name: Option<&DnsName<'_>>) -> u64 {
     let certificate = match common.peer_identity().map(|identity| identity.identity()) {
         Some(Identity::X509(chain)) => chain.end_entity.len(),
         _ => 0,
     };
-    (certificate + common.alpn_protocol().map_or(0, |name| name.as_ref().len())) as u64
+    let protocol = common.alpn_protocol().map_or(0, |name| name.as_ref().len());
+    (certificate + protocol + server_name.map_or(0, |name| name.as_ref().len())) as u64
 }
 
 /// The bytes that one copy of the chain of `identity` holds: each certificate, and the list of
 /// the intermediate certificates.
-pub(crate) fn chain_bytes(identity: Option<&VerifiedIdentity<'_>>) -> u64 {
-    let bytes = match identity.map(|identity| identity.identity()) {
+pub(crate) fn chain_bytes(identity: Option<&Identity<'_>>) -> u64 {
+    let bytes = match identity {
         Some(Identity::X509(chain)) => {
             chain.end_entity.len()
                 + chain.intermediates.iter().map(|der| der.len()).sum::<usize>()

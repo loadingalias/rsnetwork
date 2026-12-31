@@ -22,6 +22,12 @@ pub(crate) const CLIENT: (&[u8], &[u8]) = (
     include_bytes!("../tls/client.der"),
     include_bytes!("../tls/client.key.der"),
 );
+pub(crate) const ROTATED: (&[u8], &[u8]) = (
+    include_bytes!("../tls/rotated.der"),
+    include_bytes!("../tls/rotated.key.der"),
+);
+/// A leaf for `server.test` with an RSA-4096 key, which is its own root.
+pub(crate) const RSA: (&[u8], &[u8]) = (include_bytes!("../tls/rsa.der"), include_bytes!("../tls/rsa.key.der"));
 // An ML-DSA-65 root and intermediate, and a leaf for `server.test` with each parameter set.
 pub(crate) const MLDSA_CA: &[u8] = include_bytes!("../tls/mldsa-ca.der");
 pub(crate) const MLDSA_INTERMEDIATE: &[u8] = include_bytes!("../tls/mldsa-intermediate.der");

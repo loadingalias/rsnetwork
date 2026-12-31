@@ -147,11 +147,11 @@ the process.
 | `ServerOptions` field | Meaning |
 | --- | --- |
 | `profile` | The [key exchange](pq-profiles.md) and [cipher suites](#choose-cipher-suites) to accept. Default: `Profile::default()` |
-| `identity` | The certificate chain and key of the server |
+| `identity` | The certificate chain and key of the server, for each client that asks for no [server name with its own identity](#serve-many-server-names) |
 | `client_roots` | `None`, the default: the server asks for no client certificate. `Some(roots)`: each client must show a chain to one of these roots (mTLS) |
 | `protocols` | The ALPN names that the server accepts, the most preferred first |
 | `resumption` | `Resumption::Off`, the default, or `Resumption::Process(n)` |
-| `budget` | The budget that the stored sessions are charged to |
+| `budget` | The budget that the stored sessions and the identities of the server names are charged to |
 | `clock` | The wall clock that checks each client certificate and session. Default: `DefaultTimeProvider` |
 | `entropy` | `Entropy::System`, the default (the `os-entropy` feature), or `Entropy::Seeded(generator)` |
 | `diagnostics` | The key log, the capture, and the qlog of each connection. Default: none |
@@ -385,6 +385,7 @@ pool has each slot back, and the budget has each other byte back.
 | `group` | `Group::X25519_MLKEM768`, `Group::X25519`, or `Group::SECP256R1` (P-256) |
 | `classical_selection` | [Why this end negotiated a classical group](pq-profiles.md#read-the-result), or `None` for hybrid key exchange |
 | `protocol` | The ALPN name that the server selected, or `None` |
+| `server_name` | On a server, the name that the client asked for, in lowercase, or `None` when it asked for none. A client gives `None` |
 | `handshake` | Without a HelloRetryRequest, `Handshake::Full` or `Handshake::Resumed`. With one, `Handshake::Retried` or `Handshake::ResumedWithRetry`. |
 | `peer` | `Some(Peer { certificate, authentication, trust })`: the DER of the end-entity certificate of the peer that your trust profile verified, and its key algorithm, `Authentication::EcdsaP256`, `EcdsaP384`, `Ed25519`, `Rsa`, `MlDsa44`, `MlDsa65`, or `MlDsa87`. `trust` is `Verifier::System(source)` for the anchors of the system, `Verifier::Roots` for the roots of the configuration, and `Verifier::Host(service)` for [host trust](host-trust.md). `None` for a client with no certificate |
 | `ech_accepted` | `true` when the server accepted the [Encrypted Client Hello](ech.md) of the client |
@@ -460,6 +461,45 @@ connection that has started keeps its identity. When the new identity is not val
 when its key does not match its certificate, `rotate` refuses with `Kind::Misuse` and keeps the old
 identity.
 
+## Serve many server names
+
+One configuration can have an identity for each server name. Each TCP listener and QUIC endpoint of
+the configuration shows them. Change them while the server runs: a change of one name does not change
+another name or an open connection.
+
+```rust
+use rsnetwork::drive::Error;
+use rsnetwork::tls::{Identity, ServerConfig, ServerOptions};
+
+fn two_names(options: ServerOptions<'_>, second: Identity) -> Result<ServerConfig, Error> {
+    // The identity of `options` serves only this name.
+    let config = ServerConfig::for_name("a.example.com", options)?;
+    config.insert_name("b.example.com", second)?;
+    Ok(config)
+}
+```
+
+| Call | Result for each later handshake |
+| --- | --- |
+| `ServerConfig::new(options)` | The identity of `options` is the default. A client gets it when it asks for a name with no identity of its own, or for no name |
+| `ServerConfig::for_name(name, options)` | The identity of `options` serves only `name`, and the server has no default. A client that asks for another name, or for none, gets the alert `unrecognized_name` |
+| `insert_name(name, identity)` | Adds the identity of `name`, or replaces it |
+| `remove_name(name)` | Removes the identity of `name`. The sessions of this name do not resume without it |
+| `rotate(identity)` | Replaces the default. On a server with no default, it refuses with `Kind::Misuse` |
+
+- **Exact names.** A name is one DNS name, and the case of its letters has no effect. A wildcard is not
+  a name: insert a wildcard certificate one time for each name that it serves. A client that connects
+  to an IP address asks for no name.
+- **Limit.** The `budget` of the configuration pays for [each identity](limits.md#admission), and so it
+  limits their number. When it cannot pay, `insert_name` refuses with `Kind::Overload` and keeps the
+  identity that the name had. A replacement needs room for both identities until it completes.
+- **Speed.** A server name keeps a small form of its key. So a signature with an ML-DSA key takes
+  longer than with the default identity.
+- **Requests for another host.** An HTTP/2 or HTTP/3 client can send requests for each host of the
+  certificate on one connection. Compare the authority of a request with
+  [`server_name`](#negotiated-facts). Answer 421 (Misdirected Request) when the connection does not
+  serve that host.
+
 ## Errors
 
 A failed handshake or record ends the connection with an [error](errors.md). The connection first
@@ -473,6 +513,7 @@ layer. Send the rest of the output before the release.
 | The chain reaches no anchor of the configuration | `Trust` | `the peer certificate chain reaches no trusted root` |
 | A server that asks for a client certificate got none | `Trust` | `the peer showed no certificate` |
 | The peer refused the certificate of this end | `Trust` | `the peer refused the certificate of this end` |
+| The server has no [identity](#serve-many-server-names) for the name that the client asked for. The client gets the alert `unrecognized_name` | `Unsupported` | On the server, `the server has no identity for the name that the client asked for`. On the client, `the peer has no identity for the server name` |
 | The peer and this end have no group, suite, or ALPN name in common | `Unsupported` | `the peer has no TLS parameters in common with this end`, or `the peer found no TLS parameters in common` |
 | The transport ended before the handshake completed | `Partial` | `the transport ended before the TLS handshake completed` |
 | The transport reset before the handshake completed | `Partial` | `the transport reset before the TLS handshake completed` |

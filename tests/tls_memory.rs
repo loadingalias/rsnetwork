@@ -20,8 +20,8 @@ use rsnetwork::h1::{Client, ClientEvent, Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
-    CertificateDer, ClientConfig, ClientOptions, Handshake, HostTrust, Identity, Limits, Resumption, ServerConfig,
-    ServerOptions, Tls, Trust,
+    self, CertificateDer, ClientConfig, ClientOptions, Handshake, HostTrust, Identity, KeyExchangeProfile, Limits,
+    Resumption, ServerConfig, ServerOptions, Tls, Trust,
 };
 use rsnetwork::value::{Authority, Method, Status, Target};
 use rustls::crypto::{self, CryptoProvider, TicketProducer};
@@ -42,7 +42,9 @@ mod fixtures;
 #[path = "fixtures/host_trust.rs"]
 mod host;
 use ech::ech_list;
-use fixtures::tls::{At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA65, MLDSA87, SERVER, TLS, VALID, certificate};
+use fixtures::tls::{
+    At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, RSA, SERVER, TLS, VALID, certificate,
+};
 use fixtures::{ENDPOINT, HEAD, TURN, clock, own_regions, queues};
 
 const BODY: &[u8] = b"hello over tls";
@@ -81,6 +83,10 @@ struct Profile {
     server: ((&'static [u8], &'static [u8]), &'static [u8]),
     /// The certificates after the leaf of the server.
     server_chain: Vec<CertificateDer<'static>>,
+    /// Whether the identity of the server is the one of its name, or the default one.
+    named: bool,
+    /// What the client offers. The charge of a server call grows with the bytes of the ClientHello.
+    key_exchange: KeyExchangeProfile,
     /// The trust service of the host in place of the root, or `None`.
     host: Option<HostTrust>,
     /// The certificates after the leaf of the client, for mTLS, or `None`.
@@ -101,6 +107,8 @@ impl Profile {
             name,
             server: (SERVER, CA),
             server_chain: Vec::new(),
+            named: false,
+            key_exchange: KeyExchangeProfile::Default,
             host: None,
             client_chain: None,
             resumption: Resumption::Off,
@@ -117,6 +125,10 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     let (client_budget, server_budget) = (budget(CLIENT_END, 1 << 24), budget(SERVER_END, 1 << 24));
     let roots = [certificate(profile.server.1)];
     let client = ClientConfig::new(ClientOptions {
+        profile: tls::Profile {
+            key_exchange: profile.key_exchange,
+            cipher_suites: None,
+        },
         identity: profile.client_chain.clone().map(|chain| identity(CLIENT, chain)),
         resumption: profile.resumption,
         clock: Arc::new(At(VALID)),
@@ -128,7 +140,7 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
     })
     .unwrap();
     let client_roots = profile.client_chain.as_ref().map(|_| [certificate(CA)]);
-    let server = ServerConfig::new(ServerOptions {
+    let options = ServerOptions {
         client_roots: client_roots.as_ref().map(|roots| &roots[..]),
         resumption: profile.resumption,
         clock: Arc::new(At(VALID)),
@@ -137,9 +149,13 @@ fn configs(profile: &Profile) -> (ClientConfig, ServerConfig, Budget, Budget) {
             &[b"http/1.1"],
             &server_budget,
         )
-    })
-    .unwrap();
-    (client, server, client_budget, server_budget)
+    };
+    let server = if profile.named {
+        ServerConfig::for_name("server.test", options)
+    } else {
+        ServerConfig::new(options)
+    };
+    (client, server.unwrap(), client_budget, server_budget)
 }
 
 /// A client and a server connection, each owned by its end, and the transport between them.
@@ -425,6 +441,21 @@ fn the_heap_of_each_end_stays_within_its_charges_in_each_profile() {
             client_chain: Some(Vec::new()),
             ..Profile::new("mTLS with an ML-DSA-87 server")
         },
+        // The provider prepares the key of a server name for each signature. A small ClientHello
+        // leaves the least room for it.
+        Profile {
+            server: (RSA, RSA.0),
+            named: true,
+            key_exchange: KeyExchangeProfile::Classical,
+            ..Profile::new("a server name with an RSA key")
+        },
+        Profile {
+            server: (MLDSA87, MLDSA_CA),
+            server_chain: vec![certificate(MLDSA_INTERMEDIATE)],
+            named: true,
+            key_exchange: KeyExchangeProfile::Classical,
+            ..Profile::new("a server name with an ML-DSA-87 key")
+        },
     ];
     for profile in &profiles {
         let (excess, handshakes) = run(profile);
@@ -444,6 +475,20 @@ fn the_heap_of_each_end_stays_within_its_charges_in_each_profile() {
             assert_eq!(handshake, Some(expected), "{}: connection {connection}", profile.name);
         }
     }
+}
+
+#[test]
+fn the_identity_of_a_server_name_takes_at_most_its_charge() {
+    let (_, server, _, budget) = configs(&Profile::new("names"));
+    let free = budget.available();
+    for leaf in [SERVER, RSA, MLDSA44, MLDSA65, MLDSA87] {
+        let live = counting::LIVE.get()[SERVER_END];
+        owned(SERVER_END, || server.insert_name("a.test", identity(leaf, tiny(1)))).unwrap();
+        let (held, charged) = (counting::LIVE.get()[SERVER_END] - live, free - budget.available());
+        assert!(held <= charged, "{held} bytes for a charge of {charged}");
+        assert!(server.remove_name("a.test"));
+    }
+    assert_eq!(budget.available(), free);
 }
 
 /// Tickets of rustls with this many bytes of padding.

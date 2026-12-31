@@ -112,7 +112,7 @@ impl Connection {
             return None;
         };
         let chain = match &self.tls {
-            Tls::ClientDone(connection) => memory::chain_bytes(connection.peer_identity()),
+            Tls::ClientDone(connection) => memory::chain_bytes(connection.peer_identity().map(|peer| peer.identity())),
             _ => 0,
         };
         store.charge(visible, chain)
@@ -278,16 +278,18 @@ impl Connection {
             _ => return Ok(()),
         };
         let parameters = parameters(encoded, sender)?;
-        let (refused, ech_accepted) = match &self.tls {
+        let (refused, ech_accepted, server_name) = match &self.tls {
             Tls::ClientDone(connection) => (
                 !connection.side().is_early_data_accepted(),
                 connection.side().ech_status() == EchStatus::Accepted,
+                None,
             ),
-            _ => (false, false),
+            Tls::ServerDone(connection) => (false, false, connection.side().server_name()),
+            _ => (false, false, None),
         };
-        let peer = memory::chain_bytes(common.peer_identity());
-        let evidence = memory::evidence_bytes(common);
-        let facts = Facts::of(common, ech_accepted, &self.report)?.ok_or(Error::new(
+        let peer = memory::chain_bytes(common.peer_identity().map(|peer| peer.identity()));
+        let evidence = memory::evidence_bytes(common, server_name);
+        let facts = Facts::of(common, server_name, ech_accepted, &self.report)?.ok_or(Error::new(
             Kind::Unsupported,
             "rustls did not give the facts of the QUIC handshake",
         ))?;

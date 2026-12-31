@@ -2568,8 +2568,7 @@ impl Failure {
     /// A failure of rustls on a connection with `report` and `budget`: its alert goes in the
     /// CRYPTO_ERROR range (RFC 9001, section 4.8).
     fn tls(error: &rustls::Error, report: &tls::Report, budget: &Budget) -> Self {
-        let code = AlertDescription::try_from(error)
-            .map_or(ErrorCode::INTERNAL_ERROR.0, |alert| CRYPTO_ERROR + u64::from(alert.0));
+        let code = tls::alert(error).map_or(ErrorCode::INTERNAL_ERROR.0, |alert| CRYPTO_ERROR + u64::from(alert.0));
         Self {
             error: report.refused(error, budget),
             code: (code, 0x06),

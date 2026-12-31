@@ -34,7 +34,8 @@ mod fixtures;
 #[path = "fixtures/suites.rs"]
 mod suites;
 use fixtures::tls::{
-    At, CA, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, SERVER, VALID, certificate, issued,
+    At, CA, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, ROTATED, SERVER, VALID, certificate,
+    identity, issued,
 };
 use fixtures::{at, budget};
 
@@ -539,6 +540,39 @@ fn a_trust_failure_closes_with_its_tls_alert_and_the_peer_reads_it() {
         (server.kind(), server.reason()),
         (Kind::Trust, "the peer refused the certificate of this end")
     );
+}
+
+#[test]
+fn each_server_name_shows_its_own_identity_and_a_name_with_none_gets_the_alert_unrecognized_name() {
+    let budget = budget();
+    let options = ServerOptions {
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(identity(SERVER), &[ALPN], &budget)
+    };
+    let server = ServerConfig::for_name("server.test", options).unwrap();
+    server.insert_name("rotated.test", identity(ROTATED)).unwrap();
+    let client = client_config(CA, Resumption::Off);
+    let connect = |name| {
+        let limits = Limits::DEFAULT;
+        let mut pair = Pair::new(&client, server.clone(), (limits, limits));
+        let path = path(CLIENT_PORT, SERVER_PORT);
+        pair.client = Connection::client(&client, name, path, limits, &budget, at(0)).unwrap();
+        pair.run(at(0), Order::Sent);
+        pair
+    };
+    for (name, leaf) in [("server.test", SERVER), ("rotated.test", ROTATED)] {
+        let mut pair = connect(name);
+        let shown = pair.client.negotiated().and_then(|facts| facts.peer);
+        assert_eq!(shown.map(|peer| peer.certificate), Some(leaf.0));
+        let asked = pair.server().negotiated().and_then(|facts| facts.server_name);
+        assert_eq!(asked, Some(name));
+    }
+    // CRYPTO_ERROR with the alert 112 (RFC 9001, section 4.8), for a CRYPTO frame.
+    let close = PeerClose::Transport {
+        code: ErrorCode(0x100 + 112),
+        frame_type: 6,
+    };
+    assert_eq!(connect("other.test").client.peer_close(), Some(close));
 }
 
 #[test]

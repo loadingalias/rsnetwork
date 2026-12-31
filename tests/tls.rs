@@ -10,7 +10,7 @@ use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::assert_matches;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rscrypto::aead::Nonce96;
 use rscrypto::aead::expert::AeadWithNonce as _;
@@ -18,9 +18,15 @@ use rscrypto::{Aes128Gcm, Aes128GcmKey};
 use rscrypto_rustls::cipher_suite::{
     TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
 };
+use rustls::client::{ClientHandshake, ClientSessionKey, ClientSessionStore, Tls12Session, Tls13Session};
 use rustls::crypto::cipher::OutboundPlain;
+use rustls::crypto::kx::NamedGroup;
 use rustls::crypto::{CryptoProvider, Identity as Chain};
-use rustls::{ConnectionTrafficSecrets, ExtractedSecrets, ServerSide, Tcp, Tls13CipherSuite, VecInput};
+use rustls::pki_types::ServerName;
+use rustls::{
+    ConnectionTrafficSecrets, ExtractedSecrets, HandshakeKind, RootCertStore, ServerSide, Tcp, Tls13CipherSuite,
+    VecInput,
+};
 
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, Pool, WriteLoan};
 use rsnetwork::capacity::Budget;
@@ -43,12 +49,10 @@ mod host_trust;
 #[path = "fixtures/suites.rs"]
 mod suites;
 use fixtures::tls::{
-    At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, SERVER, TLS, VALID, certificate,
-    identity, issued,
+    At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, ROTATED, SERVER, TLS, VALID,
+    certificate, identity, issued,
 };
 use fixtures::{ENDPOINT, HEAD, TURN, clock, own_regions, queues};
-
-const ROTATED: (&[u8], &[u8]) = (include_bytes!("tls/rotated.der"), include_bytes!("tls/rotated.key.der"));
 
 /// 2037-01-01, after the validity of each test certificate.
 const EXPIRED: u64 = 2_114_380_800;
@@ -74,6 +78,21 @@ fn profile_server(
         clock: Arc::new(At(VALID)),
         ..ServerOptions::new(identity(SERVER), &[b"http/1.1"], &budget())
     })
+}
+
+/// A server whose identities `server.test` and `rotated.test` are its only ones.
+fn named_server(resumption: Resumption, budget: &Budget) -> ServerConfig {
+    let server = ServerConfig::for_name(
+        "server.test",
+        ServerOptions {
+            resumption,
+            clock: Arc::new(At(VALID)),
+            ..ServerOptions::new(identity(SERVER), &[b"http/1.1"], budget)
+        },
+    )
+    .unwrap();
+    server.insert_name("Rotated.Test.", identity(ROTATED)).unwrap();
+    server
 }
 
 fn client_config(root: &[u8], identity: Option<Identity>, now: u64, resumption: Resumption) -> ClientConfig {
@@ -640,6 +659,167 @@ fn a_rotated_identity_serves_each_later_handshake_and_a_mismatched_key_keeps_the
 }
 
 #[test]
+fn each_server_name_shows_its_own_identity_and_its_change_leaves_the_others_and_each_open_connection() {
+    let server = named_server(Resumption::Off, &budget());
+    let roots = [certificate(CA), certificate(MLDSA_CA)];
+    let client = client_trust(Trust::Roots(&roots), None, VALID, Resumption::Off);
+    // The certificate that the client got for `name`, or the errors of the client and of the server.
+    let shown = |name: &str| {
+        let mut pair = Pair::new(&client, name, &server);
+        pair.run();
+        let errors = [pair.client_error(), pair.server_error()].map(|error| error.map(|e| (e.kind(), e.reason())));
+        match pair.client.parts().0.negotiated() {
+            None => Err(errors),
+            Some(facts) => {
+                assert_eq!(pair.server.parts().0.negotiated().unwrap().server_name, Some(name));
+                Ok(facts.peer.unwrap().certificate.to_vec())
+            }
+        }
+    };
+    let refused = Err([
+        Some((Kind::Unsupported, "the peer has no identity for the server name")),
+        Some((
+            Kind::Unsupported,
+            "the server has no identity for the name that the client asked for",
+        )),
+    ]);
+    let mut open = Pair::new(&client, "server.test", &server);
+    open.run();
+    assert_eq!(shown("server.test"), Ok(SERVER.0.to_vec()));
+    assert_eq!(shown("rotated.test"), Ok(ROTATED.0.to_vec()));
+
+    // The host selected no default identity, and a rotation does not select one.
+    assert_eq!(server.rotate(identity(SERVER)).unwrap_err().kind(), Kind::Misuse);
+    // The last client connects to an IP address, so it asks for no name.
+    for unknown in ["other.test", "sub.server.test", "127.0.0.1"] {
+        assert_eq!(shown(unknown), refused, "{unknown}");
+    }
+
+    let replacement = issued(MLDSA44, &[MLDSA_INTERMEDIATE]);
+    server.insert_name("server.test", replacement).unwrap();
+    assert_eq!(shown("server.test"), Ok(MLDSA44.0.to_vec()));
+    assert_eq!(shown("rotated.test"), Ok(ROTATED.0.to_vec()));
+
+    assert!(server.remove_name("SERVER.test"));
+    assert!(!server.remove_name("server.test"));
+    assert_eq!(shown("server.test"), refused);
+    assert_eq!(shown("rotated.test"), Ok(ROTATED.0.to_vec()));
+
+    open.request(&[]);
+    open.run();
+    assert_eq!((open.client_error(), &open.body[..]), (None, BODY));
+}
+
+#[test]
+fn a_name_with_no_identity_gets_the_default_identity_that_the_host_selected() {
+    let server = server_config(None, Resumption::Off);
+    let client = client_config(CA, None, VALID, Resumption::Off);
+    server.insert_name("rotated.test", identity(ROTATED)).unwrap();
+    for name in ["server.test", "rotated.test"] {
+        let mut pair = Pair::new(&client, name, &server);
+        pair.run();
+        assert_eq!(pair.client_error(), None, "{name}");
+    }
+}
+
+#[test]
+fn the_budget_limits_the_server_names_and_a_replaced_or_removed_name_gives_its_charge_back() {
+    let budget = budget();
+    let server = named_server(Resumption::Off, &budget);
+    let two = budget.bound() - budget.available();
+    // The rest pays for two identities.
+    let _held = budget.reserve(budget.available() - two).unwrap();
+    for _ in 0..3 {
+        server.insert_name("server.test", identity(SERVER)).unwrap();
+    }
+    let refusal = |name| {
+        server
+            .insert_name(name, identity(SERVER))
+            .map_err(|error| (error.kind(), error.reason()))
+    };
+    assert_eq!(["a.test", "b.test"].map(refusal), [Ok(()); 2]);
+    let overload = (Kind::Overload, "the budget refused the identity of a server name");
+    assert_eq!(refusal("c.test"), Err(overload));
+    assert!(server.remove_name("a.test"));
+    assert_eq!(refusal("c.test"), Ok(()));
+}
+
+/// The tickets of a rustls client, which offers its newest one to each server name.
+#[derive(Debug, Default)]
+struct Tickets(Mutex<Vec<Tls13Session>>);
+
+impl ClientSessionStore for Tickets {
+    fn set_kx_hint(&self, _: ClientSessionKey<'static>, _: NamedGroup) {}
+
+    fn kx_hint(&self, _: &ClientSessionKey<'_>) -> Option<NamedGroup> {
+        None
+    }
+
+    fn set_tls12_session(&self, _: ClientSessionKey<'static>, _: Tls12Session) {}
+
+    fn tls12_session(&self, _: &ClientSessionKey<'_>) -> Option<Tls12Session> {
+        None
+    }
+
+    fn remove_tls12_session(&self, _: &ClientSessionKey<'static>) {}
+
+    fn insert_tls13_ticket(&self, _: ClientSessionKey<'static>, ticket: Tls13Session) {
+        self.0.lock().unwrap().push(ticket);
+    }
+
+    fn take_tls13_ticket(&self, _: &ClientSessionKey<'static>) -> Option<Tls13Session> {
+        self.0.lock().unwrap().pop()
+    }
+}
+
+/// The handshake of an unmodified rustls client with `server` for `name`. The client reads the tickets.
+fn rustls_client(config: &Arc<rustls::ClientConfig>, name: &str, server: &ServerConfig) -> Option<HandshakeKind> {
+    let mut server = Pair::new(&client_config(CA, None, VALID, Resumption::Off), name, server).server;
+    let (mut input, mut output) = (VecInput::default(), Vec::new());
+    let name = ServerName::try_from(name.to_owned()).unwrap();
+    let mut state = ClientHandshake::NeedsInput(config.connect(name).start_handshake(&mut output).unwrap());
+    for _ in 0..16 {
+        give(&mut server, &core::mem::take(&mut output), Receive::Lent);
+        drive(&mut server, answer);
+        let mut received = VecDeque::new();
+        take(&mut server, &mut received, 1);
+        for part in received {
+            input.read(&mut &part[..]).unwrap();
+        }
+        state = match state {
+            ClientHandshake::NeedsInput(needs) => needs.process(&mut input, &mut output).unwrap(),
+            ClientHandshake::VerifyServerIdentity(check) => check.with_config(&mut output).unwrap(),
+            ClientHandshake::Complete(mut connection) => {
+                assert!(connection.read_tls(&mut input, &mut output).next_payload().is_none());
+                ClientHandshake::Complete(connection)
+            }
+            _ => panic!("the client has an unknown state"),
+        };
+    }
+    let ClientHandshake::Complete(connection) = state else {
+        panic!("the handshake did not complete");
+    };
+    connection.handshake_kind()
+}
+
+#[test]
+fn a_session_of_one_server_name_does_not_resume_for_another() {
+    let server = named_server(SESSIONS, &budget());
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate(CA)).unwrap();
+    let provider = Arc::new(rscrypto_rustls::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_details(provider, Arc::new(At(VALID)))
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+        .unwrap();
+    config.resumption = rustls::client::Resumption::store(Arc::new(Tickets::default()));
+    let config = Arc::new(config);
+    let kinds = ["server.test", "server.test", "rotated.test"].map(|name| rustls_client(&config, name, &server));
+    let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
+    assert_eq!(kinds, [full, resumed, full]);
+}
+
+#[test]
 fn a_second_connection_of_the_same_process_resumes_its_session() {
     let (client, server) = (client_config(CA, None, VALID, SESSIONS), server_config(None, SESSIONS));
     assert_eq!((client.resumption(), server.resumption()), (SESSIONS, SESSIONS));
@@ -903,7 +1083,6 @@ fn neither_end_accepts_an_empty_cipher_suite_list_or_a_repeated_suite() {
 #[test]
 fn the_client_hello_advertises_only_the_groups_and_cipher_suites_of_its_profile_in_order() {
     use rustls::crypto::CipherSuite as Id;
-    use rustls::crypto::kx::NamedGroup;
     use rustls::server::ServerHandshake;
     let default = [
         Id::TLS13_AES_256_GCM_SHA384,

@@ -5,8 +5,7 @@
 # files. The tests set their own wall clock, so their result does not depend on the date of a run.
 # The example `rsnetwork-tokio/examples/multiplexed.rs` uses the clock of the system: make the
 # certificates again before 2036-01-01. Run it again only to change a certificate, and commit each
-# file that it writes. `generate.sh mldsa` makes only the ML-DSA files, and `generate.sh host` only
-# the `host` files.
+# file that it writes. `generate.sh` with `mldsa`, `rsa`, or `host` makes only those files.
 set -eu
 cd "$(dirname "$0")"
 scratch=$(mktemp -d)
@@ -57,6 +56,14 @@ mldsa() {
 	rm mldsa-ca.key.der mldsa-intermediate.key.der
 }
 
+# A leaf for `server.test` with an RSA-4096 key, which signs itself, so it is also its root.
+rsa() {
+	openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -outform DER -out rsa.key.der
+	openssl req -x509 -new -key rsa.key.der -keyform DER -subj "/CN=server.test" $validity \
+		-addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature \
+		-addext extendedKeyUsage=serverAuth -addext subjectAltName=DNS:server.test -outform DER -out rsa.der
+}
+
 # A chain for the trust service of the host: `host-ca` signs `host-intermediate`, which signs two
 # leaves for `server.test`. Each leaf gives an address on loopback for the certificate of its
 # issuer. `host-subject` has its name only in its subject. macOS refuses a leaf that is valid for
@@ -76,7 +83,7 @@ host() {
 }
 
 case "${1:-}" in
-mldsa | host)
+mldsa | rsa | host)
 	"$1"
 	exit
 	;;
@@ -89,4 +96,5 @@ leaf client DNS:client.test clientAuth
 # The tests need no key of a root.
 rm ca.key.der other-ca.key.der
 mldsa
+rsa
 host

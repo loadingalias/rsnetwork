@@ -59,7 +59,8 @@ to its alignment, a 16-byte entry for each slot, and the shared state of the poo
 | Join of a TLS handshake message after the handshake that arrives in two or more records | Its bytes, at most `input_bytes` | When the message continues in a later record, until the message is complete |
 | TLS handshake | The state of rustls that the configuration fixes, and a bound of what rustls keeps of the messages of the peer: see [TLS handshakes](#tls-handshakes) | `Tls::client` and `Tls::server`, until the handshake completes |
 | Call of rustls during a TLS handshake | Its working memory: see [TLS handshakes](#tls-handshakes) | Before the call, until it returns |
-| TLS connection after the handshake | The key schedule of rustls, a copy of the end-entity certificate of the peer, and on a client one copy of the chain of the server | When the handshake completes, until the connection drops |
+| TLS connection after the handshake | The key schedule of rustls, a copy of the end-entity certificate of the peer, on a server the name that the client asked for, and on a client one copy of the chain of the server | When the handshake completes, until the connection drops |
+| Identity of a [server name](tls.md#serve-many-server-names) | 1 KiB, its certificate chain, and 12 times the bytes of its public key, to the `budget` of the configuration. A P-256 key with a chain of 2 KiB costs about 4 KiB | `ServerConfig::for_name` and `insert_name`, until you replace or remove the name |
 | TLS session store | One place for each session of `Resumption::Process(n)`, charged to the `budget` of the configuration | `ClientConfig::new` and `ServerConfig::new` |
 | Stored TLS session | Its bytes, with the chain of the peer, to the `budget` of the configuration | When the store keeps it, until a handshake takes it or the store evicts it |
 | TLS session that a handshake takes | The session and its copies in the handshake, to the budget of the connection | When the handshake takes it, until the handshake completes |
@@ -113,7 +114,7 @@ release that rsnetwork pins, and a test checks them at each allocation:
 | Charge | Bound |
 | --- | --- |
 | State of a handshake | About 20 KiB for a client, with more for each ALPN name, and 4 KiB for a server. A server that asks for a client certificate adds 8 KiB and twice the bytes of its roots |
-| Working memory of one call | 16 KiB, a part for the own chain, and a factor times the bytes that rustls can read in the call: 56 for a client and 24 for a server |
+| Working memory of one call | 16 KiB, a part for the own chain, and a factor times the bytes that rustls can read in the call: 56 for a client and 24 for a server. A server with an RSA or ML-DSA key for a server name adds 96 KiB for its signature |
 | Messages of the peer that rustls keeps between calls | 17 times the most bytes that one call read, on a client and on a server that asks for a client certificate |
 | Transcript for client authentication | Twice the bytes that this end sends, on a client with an identity and on a server that asks for one |
 
@@ -121,6 +122,10 @@ Only a connection in a call holds the working memory of the call, so it counts o
 thread that runs a call, not once for each connection. rustls can read a whole handshake message in
 one call, up to `input_bytes`. Thus one call of a client can charge 56 times `input_bytes` while it
 runs, about 1.8 MiB for 32 KiB. Give the budget room for it, or a handshake waits for capacity.
+
+No budget pays for the default identity of a server. An RSA key there also keeps a working memory for
+each signature that runs at the same time: about 49 KB for RSA-2048, at most one for each CPU and 64
+in total.
 
 A client factor of 56 comes from a list that rustls decodes in EncryptedExtensions also when the
 client did not ask for it. The other lists of a client have a factor of 24 or less.

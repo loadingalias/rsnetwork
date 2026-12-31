@@ -65,7 +65,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
 use core::{fmt, iter};
 use std::borrow::Cow;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use host_trust::{Pending, Signatures, Verdict, verified};
 use memory::{ClientStore, Cost, Held, Own, Owns, ServerStore};
@@ -78,11 +79,11 @@ use rustls::client::danger::ServerVerifier;
 use rustls::client::{ClientHandshake, ClientSessionStore, EchStatus, verify_server_name};
 use rustls::crypto::kx::SupportedKxGroup;
 use rustls::crypto::{Credentials, Identity as Chain, SelectedCredential, SingleCredential};
-use rustls::crypto::{CryptoProvider, TicketProducer, TicketerFactory};
+use rustls::crypto::{CryptoProvider, KeyProvider, TicketProducer, TicketerFactory};
 use rustls::enums::ApplicationProtocol;
 use rustls::error::{AlertDescription, CertificateError, InvalidMessage, PeerMisbehaved};
 use rustls::kernel::KernelConnection;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{DnsName, ServerName};
 use rustls::server::{
     ClientHello, NoServerSessionStorage, ParsedCertificate, PreferServerOrder, ServerCredentialResolver,
     StoresServerSessions, Tls13Tickets, WebPkiClientVerifier,
@@ -212,7 +213,8 @@ impl<'a> ClientOptions<'a> {
 pub struct ServerOptions<'a> {
     /// The key exchange and cipher suites to accept.
     pub profile: Profile<'a>,
-    /// The identity of the server.
+    /// The identity of the server, for each client that asks for no name with an identity of its own
+    /// ([`ServerConfig::insert_name`]).
     pub identity: Identity,
     /// The roots that the chain of each client must reach, or `None` when the server asks for no
     /// client certificate. With roots, each client must show a chain to one of them (mTLS).
@@ -222,8 +224,8 @@ pub struct ServerOptions<'a> {
     pub protocols: &'a [&'a [u8]],
     /// Where sessions can resume.
     pub resumption: Resumption,
-    /// The budget that each stored session is charged to. A session that it cannot pay for is not
-    /// kept, and the client then gets no ticket for it.
+    /// The budget that each stored session and the identity of each server name are charged to. A
+    /// session that it cannot pay for is not kept, and the client then gets no ticket for it.
     pub budget: &'a Budget,
     /// The wall clock that checks the validity of each client certificate and session.
     pub clock: Arc<dyn TimeProvider>,
@@ -357,6 +359,17 @@ impl Randomness {
                 }
             }
         })
+    }
+
+    /// The loader of the key of a server name. The provider prepares such a key for each signature, so
+    /// a server of many names keeps little memory for each one.
+    fn name_keys(&self) -> &'static dyn KeyProvider {
+        use rscrypto_rustls::sign::Provider;
+        match &self.entropy {
+            Entropy::Seeded(_) => &const { Provider::scoped().compact() },
+            #[cfg(all(feature = "os-entropy", not(all(target_family = "wasm", target_os = "unknown"))))]
+            Entropy::System => &const { Provider::new(rscrypto_rustls::random::SECURE_RANDOM).compact() },
+        }
     }
 
     /// The stream of the next owner that `label` names, or `None` for the system.
@@ -521,11 +534,13 @@ impl fmt::Debug for ClientConfig {
 }
 
 /// The configuration of TLS servers. Each connection that [`Tls::server`] makes shares it, its
-/// identity, and its sessions for resumption.
+/// identities, and its sessions for resumption.
 #[derive(Clone)]
 pub struct ServerConfig {
     pub(crate) config: Arc<rustls::ServerConfig>,
-    identity: Arc<Rotation>,
+    identities: Arc<Identities>,
+    /// What pays for the identity of each server name.
+    budget: Budget,
     resumption: Resumption,
     pub(crate) entropy: Arc<Randomness>,
     pub(crate) report: Report,
@@ -542,19 +557,30 @@ impl ServerConfig {
     /// Prepares a TLS and QUIC server. Invalid identity, client roots, cipher suites or protocol names give [`Kind::Misuse`].
     /// Insufficient memory or session budget gives [`Kind::Overload`].
     pub fn new(options: ServerOptions<'_>) -> Result<Self, Error> {
+        let (config, identity) = Self::unnamed(options)?;
+        config.set_default(identity)?;
+        Ok(config)
+    }
+
+    /// Prepares a server as [`new`](Self::new) does, but its identity serves only the server name
+    /// `name`. So the server has no default identity: a client that asks for a name with no identity, or
+    /// for none, gets the alert `unrecognized_name`.
+    pub fn for_name(name: &str, options: ServerOptions<'_>) -> Result<Self, Error> {
+        let (config, identity) = Self::unnamed(options)?;
+        config.insert_name(name, identity)?;
+        Ok(config)
+    }
+
+    /// The configuration of `options` with no identity, and the identity of `options`.
+    fn unnamed(options: ServerOptions<'_>) -> Result<(Self, Identity), Error> {
         let entropy = Randomness::new(options.entropy);
         let provider = Arc::new(entropy.provider(options.profile)?);
         let hints = Own::new(options.client_roots.unwrap_or_default());
-        let own = Own::new(&options.identity.chain).plus(hints);
         let session_storage: Arc<dyn StoresServerSessions> = match options.resumption {
             Resumption::Off => Arc::new(NoServerSessionStorage {}),
             Resumption::Process(sessions) => Arc::new(ServerStore::new(options.budget, sessions.get())?),
         };
-        let identity = Arc::new(Rotation(RwLock::new(credential(
-            options.identity,
-            &provider,
-            &entropy,
-        )?)));
+        let identities = Arc::new(Identities::default());
         let builder = rustls::ServerConfig::builder_with_details(Arc::clone(&provider), options.clock);
         let builder = match options.client_roots {
             None => builder.with_no_client_auth(),
@@ -565,7 +591,7 @@ impl ServerConfig {
             )),
         };
         let mut config = builder
-            .with_server_credential_resolver(Arc::clone(&identity) as Arc<dyn ServerCredentialResolver>)
+            .with_server_credential_resolver(Arc::clone(&identities) as Arc<dyn ServerCredentialResolver>)
             .map_err(|error| configuration(&error))?;
         // The order of the server decides: X25519MLKEM768 whenever the client offers it, with a
         // HelloRetryRequest when the client sent no key share for it.
@@ -580,9 +606,10 @@ impl ServerConfig {
         if options.resumption == Resumption::Off {
             config.send_tls13_tickets = Tls13Tickets { default: 0, max: 0 };
         }
-        Ok(Self {
+        let config = Self {
             config: Arc::new(config),
-            identity,
+            identities,
+            budget: options.budget.clone(),
             resumption: options.resumption,
             entropy: Arc::new(entropy),
             report: Report {
@@ -594,22 +621,67 @@ impl ServerConfig {
                 ech: None,
             },
             cost: Cost::server(options.client_roots),
-            own: Arc::new(Owns::new(own)),
+            own: Arc::new(Owns::new(hints)),
             hints,
             diagnostics,
-        })
+        };
+        Ok((config, options.identity))
     }
 
-    /// Replaces the identity that each later handshake shows. A connection that has started keeps
-    /// the identity that it showed. Refuses with [`Kind::Misuse`], and keeps the identity, when
-    /// the new one is not valid.
+    /// Replaces the default identity, which each later handshake shows when the client asks for no
+    /// name with an identity of its own. A connection that has started keeps the identity that it
+    /// showed. Refuses with [`Kind::Misuse`], and keeps the identity, when the new one is not valid,
+    /// and on a server with no default identity ([`for_name`](Self::for_name)).
     pub fn rotate(&self, identity: Identity) -> Result<(), Error> {
+        if self.identities.read().default.is_none() {
+            return Err(Error::new(
+                Kind::Misuse,
+                "the server has no default identity to replace",
+            ));
+        }
+        self.set_default(identity)
+    }
+
+    fn set_default(&self, identity: Identity) -> Result<(), Error> {
         let own = Own::new(&identity.chain).plus(self.hints);
-        let credential = credential(identity, self.config.provider(), &self.entropy)?;
+        let credential = credential(identity, self.config.provider().key_provider, &self.entropy)?;
         // The charge covers the new chain before a handshake can show it.
         self.own.raise(own);
-        *self.identity.0.write().unwrap_or_else(PoisonError::into_inner) = credential;
+        // The old identity drops after the lock.
+        let _replaced = self.identities.write().default.replace(Arc::new(credential.into()));
         Ok(())
+    }
+
+    /// Adds the identity that each later handshake for the server name `name` shows, or replaces it. The
+    /// other names and the open connections do not change. `name` is one DNS name: the server matches it
+    /// exactly, with no regard to case, and a wildcard is not a name.
+    ///
+    /// The budget of the configuration pays for each identity until you replace or remove it, and so it
+    /// limits their number: when it cannot pay, the call refuses with [`Kind::Overload`]. An identity or a
+    /// name that is not valid refuses with [`Kind::Misuse`]. A refusal keeps the identity that the name had.
+    pub fn insert_name(&self, name: &str, identity: Identity) -> Result<(), Error> {
+        if DnsName::try_from(name).is_err() {
+            return Err(Error::new(Kind::Misuse, "the server name is not a DNS name"));
+        }
+        let own = Own::new(&identity.chain).plus(self.hints);
+        let credential = credential(identity, self.entropy.name_keys(), &self.entropy)?;
+        let public = credential.key.public_key().map_or(0, |key| key.len());
+        let charge = (self.budget)
+            .reserve(memory::name_bytes(&credential.identity, public))
+            .map_err(|_| Error::new(Kind::Overload, "the budget refused the identity of a server name"))?;
+        self.own.raise(own.plus_signature(public));
+        let named = (Arc::new(credential.into()), charge);
+        // The old identity drops after the lock.
+        let _replaced = self.identities.write().names.insert(exact(name), named);
+        Ok(())
+    }
+
+    /// Removes the identity of the server name `name`, and gives whether it had one. A later handshake for
+    /// this name shows the default identity, or refuses when the server has none, also when it resumes a
+    /// session. An open connection goes on.
+    pub fn remove_name(&self, name: &str) -> bool {
+        let removed = self.identities.write().names.remove(&exact(name));
+        removed.is_some()
     }
 
     /// Where the sessions of this configuration can resume.
@@ -637,19 +709,66 @@ impl fmt::Debug for ServerConfig {
     }
 }
 
-/// The identity that each new handshake of a server shows. [`ServerConfig::rotate`] replaces it.
-struct Rotation(RwLock<Arc<SingleCredential>>);
+/// The identities of a server. rustls asks for one at each ClientHello, before it resumes a session.
+#[derive(Default)]
+struct Identities(RwLock<Shown>);
 
-impl ServerCredentialResolver for Rotation {
-    fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
-        let current = Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner));
-        current.resolve(hello)
+#[derive(Default)]
+struct Shown {
+    /// The identity of a handshake whose name has none, or `None` when that handshake refuses.
+    default: Option<Arc<SingleCredential>>,
+    /// The identity of each server name, with its charge. The key has the form of [`exact`].
+    names: BTreeMap<String, (Arc<SingleCredential>, Permit)>,
+}
+
+impl Identities {
+    fn read(&self) -> RwLockReadGuard<'_, Shown> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Shown> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl fmt::Debug for Rotation {
+impl ServerCredentialResolver for Identities {
+    fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls::Error> {
+        // rustls gives the name in lowercase.
+        let name = hello.server_name().map(|name| name.as_ref().trim_suffix('.'));
+        let credential = {
+            let shown = self.read();
+            let named = name.and_then(|name| shown.names.get(name));
+            named
+                .map(|(credential, _)| credential)
+                .or(shown.default.as_ref())
+                .cloned()
+        };
+        credential.ok_or(NO_IDENTITY)?.resolve(hello)
+    }
+}
+
+impl fmt::Debug for Identities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Rotation")
+        f.write_str("Identities")
+    }
+}
+
+/// `name` in lowercase, with no final dot.
+fn exact(name: &str) -> String {
+    name.trim_suffix('.').to_ascii_lowercase()
+}
+
+/// The error of a ClientHello for which the server has no identity. rustls has none for its alert,
+/// `unrecognized_name`, and gives this one nowhere else: each transport sends the alert.
+const NO_IDENTITY: rustls::Error = rustls::Error::UnsupportedNameType;
+/// This alert as a record. A ClientHello comes before the keys, so nothing protects it.
+const UNRECOGNIZED_NAME: [u8; 7] = [21, 3, 3, 0, 2, FATAL, AlertDescription::UnrecognizedName.0];
+
+/// The alert for `error`, if it has one.
+pub(crate) fn alert(error: &rustls::Error) -> Option<AlertDescription> {
+    match error {
+        &NO_IDENTITY => Some(AlertDescription::UnrecognizedName),
+        error => AlertDescription::try_from(error).ok(),
     }
 }
 
@@ -686,17 +805,13 @@ fn chain(chain: Vec<CertificateDer<'static>>) -> Result<Arc<Chain<'static>>, Err
         .map_err(|_| Error::new(Kind::Misuse, "the certificate chain is empty"))
 }
 
-/// The credential of a server identity, after a check that the key matches the certificate.
-fn credential(
-    identity: Identity,
-    provider: &CryptoProvider,
-    entropy: &Randomness,
-) -> Result<Arc<SingleCredential>, Error> {
+/// The credential of a server identity, whose key `keys` loads, after a check that the key matches the
+/// certificate.
+fn credential(identity: Identity, keys: &dyn KeyProvider, entropy: &Randomness) -> Result<Credentials, Error> {
     let chain = chain(identity.chain)?;
     scoped(entropy.stream(KEY).as_ref(), || {
-        Credentials::from_der(chain, identity.key, provider)
+        Credentials::new(chain, keys.load_private_key(identity.key)?)
     })
-    .map(|credentials| Arc::new(SingleCredential::from(credentials)))
     .map_err(|error| configuration(&error))
 }
 
@@ -817,6 +932,10 @@ pub struct Negotiated<'a> {
     pub classical_selection: Option<ClassicalSelection>,
     /// The application protocol that ALPN selected, or `None`.
     pub protocol: Option<&'a [u8]>,
+    /// On a server, the name that the client asked for (SNI), in lowercase, or `None` when it asked for
+    /// none. A client gives `None`. A request on this connection can name another host: answer 421
+    /// (Misdirected Request) when the connection does not serve that host.
+    pub server_name: Option<&'a str>,
     /// How the handshake ran.
     pub handshake: Handshake,
     /// How the peer authenticated, or `None` when it did not: a client with no certificate.
@@ -987,6 +1106,14 @@ impl Session {
     /// completed.
     fn ech_accepted(&self) -> bool {
         matches!(self, Self::Client(ClientHandshake::Complete(connection)) if connection.side().ech_status() == EchStatus::Accepted)
+    }
+
+    /// The name that the client of a server asked for.
+    fn server_name(&self) -> Option<&DnsName<'static>> {
+        match self {
+            Self::Client(_) => None,
+            Self::Server(connection) => connection.side().server_name(),
+        }
     }
 
     /// Reads the records that `input` shows, and writes the handshake output into `output`. A
@@ -1357,6 +1484,7 @@ pub(crate) struct Facts {
     group: Group,
     classical_selection: Option<ClassicalSelection>,
     protocol: Option<ApplicationProtocol<'static>>,
+    server_name: Option<DnsName<'static>>,
     handshake: Handshake,
     peer: Option<Evidence>,
     trust: Profiled,
@@ -1378,6 +1506,7 @@ impl Facts {
             group: self.group,
             classical_selection: self.classical_selection,
             protocol: self.protocol.as_ref().map(AsRef::as_ref),
+            server_name: self.server_name.as_ref().map(AsRef::as_ref),
             handshake: self.handshake,
             peer: self.peer.as_ref().map(|evidence| Peer {
                 certificate: &evidence.certificate,
@@ -1394,7 +1523,12 @@ impl Facts {
 
     /// The facts of a completed handshake, or `None` when rustls lacks one of them. Refuses with
     /// [`Kind::Overload`] when the memory for the certificate of the peer is not available.
-    pub(crate) fn of(common: &CommonState, ech_accepted: bool, report: &Report) -> Result<Option<Self>, Error> {
+    pub(crate) fn of(
+        common: &CommonState,
+        server_name: Option<&DnsName<'static>>,
+        ech_accepted: bool,
+        report: &Report,
+    ) -> Result<Option<Self>, Error> {
         let peer = match common.peer_identity().map(|identity| identity.identity()) {
             Some(Chain::X509(chain)) => {
                 let der = chain.end_entity.as_ref();
@@ -1439,6 +1573,7 @@ impl Facts {
             group,
             classical_selection,
             protocol: common.alpn_protocol().cloned(),
+            server_name: server_name.cloned(),
             handshake: match kind {
                 HandshakeKind::Full => Handshake::Full,
                 HandshakeKind::FullWithHelloRetryRequest => Handshake::Retried,
@@ -2100,7 +2235,7 @@ impl<E: Engine> Tls<E> {
 
     /// The error of `fault`. When the fault names an alert and the record layer has its keys,
     /// this end seals the alert first, so that it goes out before the end. During the handshake,
-    /// rustls wrote its own alert before it refused.
+    /// the alert went before the refusal.
     fn fail(&mut self, fault: Fault) -> Error {
         // The connection ends with the error also when its alert cannot go.
         if let (Some(alert), Phase::Records(records)) = (fault.alert, &mut self.phase)
@@ -2279,6 +2414,9 @@ impl<E: Engine> Tls<E> {
             let read = memory::handshake(&mut self.held, charge, || {
                 scoped(stream, || session.read(&mut view, bytes, verdict))
             });
+            if matches!(read, Err(NO_IDENTITY)) {
+                bytes.extend_from_slice(&UNRECOGNIZED_NAME);
+            }
             self.pending = None;
             self.written.settle(OUTPUT_REFUSED)?;
             self.held.after(visible, &own);
@@ -2287,10 +2425,10 @@ impl<E: Engine> Tls<E> {
                 self.phase = Phase::Handshake(session);
                 continue;
             };
-            let peer = memory::chain_bytes(connection.peer_identity());
-            let evidence = memory::evidence_bytes(connection);
+            let peer = memory::chain_bytes(connection.peer_identity().map(|peer| peer.identity()));
+            let evidence = memory::evidence_bytes(connection, session.server_name());
             self.held.finished(peer, evidence, &own);
-            let facts = Facts::of(connection, session.ech_accepted(), &self.report)?;
+            let facts = Facts::of(connection, session.server_name(), session.ech_accepted(), &self.report)?;
             return self.hand_off(session, facts, (peer, evidence)).map(|()| false);
         }
     }
@@ -2889,6 +3027,9 @@ pub(crate) fn refused(error: &rustls::Error) -> Error {
             | AlertDescription::CertificateRequired => {
                 Error::new(Kind::Trust, "the peer refused the certificate of this end")
             }
+            AlertDescription::UnrecognizedName => {
+                Error::new(Kind::Unsupported, "the peer has no identity for the server name")
+            }
             AlertDescription::HandshakeFailure
             | AlertDescription::ProtocolVersion
             | AlertDescription::InsufficientSecurity
@@ -2897,6 +3038,10 @@ pub(crate) fn refused(error: &rustls::Error) -> Error {
             }
             _ => Error::new(Kind::Malformed, "the peer ended the TLS connection with an alert"),
         },
+        &NO_IDENTITY => Error::new(
+            Kind::Unsupported,
+            "the server has no identity for the name that the client asked for",
+        ),
         rustls::Error::PeerIncompatible(_) | rustls::Error::NoApplicationProtocol => Error::new(
             Kind::Unsupported,
             "the peer has no TLS parameters in common with this end",
