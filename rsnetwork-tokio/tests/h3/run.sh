@@ -61,7 +61,7 @@ check_version() {
 	local version=$1 alt="h3=\":$PORT\"; ma=60" result
 	shift
 	[ "$version" = 3 ] && alt=
-	if ! result=$("$@" "${peer[@]}" -sS -o /dev/null -w '%{response_code} %{http_version} %{size_download}|%header{alt-svc}' "$(URL /1k)") ||
+	if ! result=$("$@" "${peer[@]}" -sS -o /dev/null -w '%{response_code} %{http_version} %{size_download}|%header{alt-svc}' "$(URL /1024)") ||
 		[ "$result" != "200 $version 1024|$alt" ]; then
 		echo "CELL curl selection FAIL expected HTTP/$version, got $result"
 		exit 1
@@ -73,7 +73,7 @@ check_version 2 "$CURL" -q --alt-svc "$OUT/alt"
 check_version 3 "$CURL" -q --alt-svc "$OUT/alt"
 if [ "$(uname -s)" = Darwin ]; then
 	blocked=(sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote udp "*:*"))' "$CURL" -q)
-	if "${blocked[@]}" "${peer[@]}" --http3-only -s -o /dev/null "$(URL /1k)"; then
+	if "${blocked[@]}" "${peer[@]}" --http3-only -s -o /dev/null "$(URL /1024)"; then
 		echo "CELL curl fallback FAIL UDP is available"
 		exit 1
 	fi

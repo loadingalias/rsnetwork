@@ -1,9 +1,9 @@
 // The h2o rival of the load suite: libh2o with picotls and the AEAD of OpenSSL, as h2o has it for TCP.
-// `rsnetwork-rival-h2o <address:port> <tls-dir>` serves 1024 bytes to each request over HTTP/1.1 and
-// HTTP/2 with TLS 1.3, with the certificate of `server.test` in `<tls-dir>` (`server.der` and
-// `server.key.der`). It has one event loop for each CPU that the process can use. The main thread
-// accepts, and gives the connections to the loops in turn, so each loop has its share of a few long
-// connections.
+// `rsnetwork-rival-h2o <address:port> <tls-dir>` serves n bytes to `GET /<n>`, and the request body to a
+// POST. It serves HTTP/1.1 and HTTP/2 over TLS 1.3, with the certificate of `server.test` in
+// `<tls-dir>` (`server.der` and `server.key.der`), and cleartext on the port that is 100 higher. It has
+// one event loop for each CPU that the process can use. A thread for each port accepts, and gives the
+// connections to the loops in turn, so each loop has its share of a few long connections.
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <sched.h>
@@ -17,24 +17,33 @@
 
 struct worker {
     h2o_context_t context;
-    h2o_accept_ctx_t accept;
+    h2o_accept_ctx_t accept[2]; // for TLS, and for cleartext
     h2o_multithread_receiver_t inbox;
 };
 
 struct arrival {
     h2o_multithread_message_t message;
-    int fd;
+    int fd, cleartext;
 };
 
-static char body[1024];
+struct port {
+    struct sockaddr_in address;
+    int cleartext;
+};
+
+static struct worker *workers;
+static int count;
+static char body[1 << 20];
 
 static int respond(h2o_handler_t *self, h2o_req_t *request)
 {
     static h2o_generator_t generator;
-    h2o_iovec_t bytes = h2o_iovec_init(body, sizeof(body));
+    h2o_iovec_t bytes = request->entity;
+    if (bytes.base == NULL)
+        bytes = h2o_iovec_init(body, h2o_strtosize(request->path.base + 1, request->path.len - 1));
     request->res.status = 200;
     request->res.reason = "OK";
-    request->res.content_length = sizeof(body);
+    request->res.content_length = bytes.len;
     h2o_start_response(request, &generator);
     h2o_send(request, &bytes, 1, H2O_SEND_STATE_FINAL);
     return 0;
@@ -55,7 +64,7 @@ static void on_arrivals(h2o_multithread_receiver_t *inbox, h2o_linklist_t *messa
     while (!h2o_linklist_is_empty(messages)) {
         struct arrival *arrival = H2O_STRUCT_FROM_MEMBER(struct arrival, message.link, messages->next);
         h2o_linklist_unlink(&arrival->message.link);
-        h2o_accept(&worker->accept, h2o_evloop_socket_create(worker->context.loop, arrival->fd, 0));
+        h2o_accept(&worker->accept[arrival->cleartext], h2o_evloop_socket_create(worker->context.loop, arrival->fd, 0));
         free(arrival);
     }
 }
@@ -71,6 +80,21 @@ static void check(int passed, const char *step)
     if (!passed) {
         perror(step);
         exit(1);
+    }
+}
+
+static void *accept_on(void *port)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0), on = 1, cleartext = ((struct port *)port)->cleartext;
+    check(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0, "reuse");
+    check(bind(listener, port, sizeof(struct sockaddr_in)) == 0, "bind");
+    check(listen(listener, SOMAXCONN) == 0, "listen");
+    for (unsigned turn = 0;; ++turn) {
+        struct arrival *arrival = calloc(1, sizeof(*arrival));
+        arrival->fd = accept(listener, NULL, NULL);
+        arrival->cleartext = cleartext;
+        check(arrival->fd >= 0, "accept");
+        h2o_multithread_send_message(&workers[turn % count].inbox, &arrival->message);
     }
 }
 
@@ -91,8 +115,11 @@ int main(int argc, char **argv)
         return 1;
     }
     *colon = 0;
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(atoi(colon + 1))};
-    check(inet_pton(AF_INET, argv[1], &address.sin_addr) == 1, "address");
+    static struct port ports[2];
+    for (int i = 0; i != 2; ++i) {
+        ports[i] = (struct port){{.sin_family = AF_INET, .sin_port = htons(atoi(colon + 1) + 100 * i)}, i};
+        check(inet_pton(AF_INET, argv[1], &ports[i].address.sin_addr) == 1, "address");
+    }
     signal(SIGPIPE, SIG_IGN);
     memset(body, 'k', sizeof(body));
 
@@ -126,27 +153,21 @@ int main(int argc, char **argv)
 
     cpu_set_t cpus;
     check(sched_getaffinity(0, sizeof(cpus), &cpus) == 0, "affinity");
-    int count = CPU_COUNT(&cpus);
-    struct worker *workers = calloc(count, sizeof(*workers));
+    count = CPU_COUNT(&cpus);
+    workers = calloc(count, sizeof(*workers));
     for (int i = 0; i != count; ++i) {
         struct worker *worker = &workers[i];
         h2o_context_init(&worker->context, h2o_evloop_create(), &config);
-        worker->accept = (h2o_accept_ctx_t){.ctx = &worker->context, .hosts = config.hosts, .ssl_ctx = ssl};
+        worker->accept[0] = (h2o_accept_ctx_t){.ctx = &worker->context, .hosts = config.hosts, .ssl_ctx = ssl};
+        worker->accept[1] = (h2o_accept_ctx_t){.ctx = &worker->context, .hosts = config.hosts};
         h2o_multithread_register_receiver(worker->context.queue, &worker->inbox, on_arrivals);
         pthread_t thread;
         check(pthread_create(&thread, NULL, run, worker) == 0, "thread");
     }
 
-    int listener = socket(AF_INET, SOCK_STREAM, 0), on = 1;
-    check(setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) == 0, "reuse");
-    check(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0, "bind");
-    check(listen(listener, SOMAXCONN) == 0, "listen");
-    printf("LISTEN %s:%d\n", argv[1], ntohs(address.sin_port));
+    pthread_t cleartext;
+    check(pthread_create(&cleartext, NULL, accept_on, &ports[1]) == 0, "thread");
+    printf("LISTEN %s:%s\n", argv[1], colon + 1);
     fflush(stdout);
-    for (unsigned turn = 0;; ++turn) {
-        struct arrival *arrival = calloc(1, sizeof(*arrival));
-        arrival->fd = accept(listener, NULL, NULL);
-        check(arrival->fd >= 0, "accept");
-        h2o_multithread_send_message(&workers[turn % count].inbox, &arrival->message);
-    }
+    accept_on(&ports[0]);
 }

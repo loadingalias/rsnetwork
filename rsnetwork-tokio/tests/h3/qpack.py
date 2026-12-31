@@ -70,7 +70,7 @@ class Peer(QuicConnectionProtocol):
             self.changed.clear()
             await self.changed.wait()
 
-    def request(self, path=b"/1k", *, finish=True):
+    def request(self, path=b"/1024", *, finish=True):
         stream = self._quic.get_next_available_stream_id()
         self.http.send_headers(stream, [
             (b":method", b"GET"), (b":scheme", b"https"),

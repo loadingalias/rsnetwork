@@ -36,7 +36,8 @@ local server and a movable server in one runtime.
   runtime pays for further ones, so a handler that waits stops no other connection. For TLS, give
   buffers of at least `tls::RECORD_BYTES_MAX` (16 645) bytes: then the connection opens each record
   in place in one or two buffers. With smaller buffers, a record that spans more buffers is copied
-  into a region of the connection, and `Copies::partial` counts the copy.
+  into a region of the connection, and `Copies::partial` counts the copy. The default of rsasync,
+  4096 bytes, takes 1.5 times the CPU for an HTTP/1.1 download over TLS.
 - A `host::Pools` for the output regions of TLS, and of a batch of HTTP/2 responses over TCP. Each call
   takes the pool of the worker that runs it. No other plain connection uses a slot of it. See
   [receive regions](tokio.md#receive-regions): the same type serves each binding.

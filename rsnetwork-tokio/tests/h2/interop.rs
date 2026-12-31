@@ -17,7 +17,7 @@
 //!   exchanges in flight end, and `REPORT accepted=<n> failed=<n> aborted=<n>`.
 //! - `/urgency/<name>`: 16 MiB, after two of these requests arrived, so both bodies wait together
 //!   and only their priorities (RFC 9218) order them (N212, N409).
-//! - `/1k`: 1024 bytes, a view of one static region. It discards a request body.
+//! - `/1024`: 1024 bytes, a view of one static region. It discards a request body.
 //! - `/browser` and `/goaway`: the pages of the browser cells. `POST /report` prints `BROWSER <body>`.
 //! - `/socket`, with the feature `websocket`: a WebSocket that sends each message back (N610).
 //!   `SOCKET <version>`.
@@ -104,7 +104,7 @@ const TLS: tls::Limits = tls::Limits {
 };
 /// The body of each `/urgency` response.
 const URGENCY_BYTES: usize = 16 << 20;
-/// The body of each `/1k` response.
+/// The body of each `/1024` response.
 static KIB: [u8; 1024] = [b'k'; 1024];
 /// The sessions that the server keeps: the 0-RTT case of h3spec needs them. Each handler can run two
 /// times with no harm.
@@ -276,7 +276,7 @@ async fn handle(
     both: &'static Barrier,
 ) -> core::result::Result<(), drive::Error> {
     // The load suite measures this route, so it goes first and copies no path.
-    if exchange.head().target().as_bytes() == b"/1k" {
+    if exchange.head().target().as_bytes() == b"/1024" {
         return exchange.respond_with(Status::OK, &[], &Lease::from(&KIB[..])).await;
     }
     let path = String::from_utf8_lossy(exchange.head().target().as_bytes()).into_owned();
