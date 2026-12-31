@@ -53,7 +53,7 @@ use rstypes::buffer::{Buffer as _, BufferMut, Lease, Pool, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Instant};
 
-use crate::body::{Collect, Consumer, Outcome, Part, Read};
+use crate::body::{Collect, Consumer, Part, Read};
 use crate::drive::{Error, Kind, NO_PLACE, TurnLimits, misuse, storage};
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
 use crate::h2;
@@ -391,6 +391,7 @@ impl Http1 {
         self.head = None;
         self.hints = Hints::default();
         self.body = Consumer::new();
+        self.body.watch(self.watch.ends(self.watch.exchange()));
         self.pump(now)?;
         Ok(true)
     }
@@ -546,7 +547,6 @@ impl Http1 {
         match self.state {
             State::Head | State::Body => {
                 self.watch.reset(self.watch.exchange());
-                self.watch.ended(self.watch.exchange(), &Outcome::Cancelled);
                 self.link.engine().0.cancel_response();
                 self.state = State::Draining;
             }
@@ -561,9 +561,7 @@ impl Http1 {
     /// connection sends `close_notify`. Send the rest of the output, and then
     /// [`release`](Self::release) the client.
     pub fn close(&mut self, now: Instant) -> Result<(), Error> {
-        if matches!(self.state, State::Head | State::Body) {
-            self.watch.ended(self.watch.exchange(), &Outcome::Cancelled);
-        }
+        self.body.cancel();
         self.watch.closed();
         self.link.engine().0.close();
         self.state = State::Idle;
@@ -641,6 +639,7 @@ impl Http1 {
         let error = Error::new(Kind::Deadline, reason);
         self.end = Some(error);
         // The exchange cannot complete, so the connection ends.
+        self.body.cancel();
         self.link.engine().0.close();
         self.link_drive(now)?;
         Err(error)
@@ -708,7 +707,6 @@ impl Http1 {
             // The end of a body that the application cancelled changes nothing: the drain goes on.
             Some(ClientEvent::End(_)) if self.state == State::Draining => {}
             Some(ClientEvent::End(outcome)) => {
-                self.watch.ended(self.watch.exchange(), &outcome);
                 self.body.end(outcome);
                 self.state = State::Arrived;
             }
@@ -803,7 +801,7 @@ impl Io for Http1 {
         self.link.end_input();
     }
 
-    /// A body in flight ends [`Outcome::Reset`], and the client ends.
+    /// A body in flight ends [`Outcome::Reset`](crate::body::Outcome::Reset), and the client ends.
     fn reset(&mut self) {
         self.link.reset();
     }

@@ -16,10 +16,11 @@ first byte.
 
 The charge pays for each limit in full until the connection drops, but the memory follows the use. A
 connection takes the memory of its tables, queues, and output regions when an exchange needs it. A
-server connection gives the memory of its tables and output regions back when no exchange was open
-for `hpack::REST_DELAY`, 1 second. So an idle server connection takes much less memory than its
-charge, and a larger limit does not change that. A QUIC connection of either end gives the memory of
-its tables back when nothing waited for an acknowledgement for this time.
+server connection, and a client connection of HTTP/2 or HTTP/3, gives the memory of its tables and
+output regions back when no exchange was open for `hpack::REST_DELAY`, 1 second. So an idle
+connection takes much less memory than its charge, and a larger limit does not change that. A QUIC
+connection of either end gives the memory of its tables back when nothing waited for an
+acknowledgement for this time.
 
 The budget pays for the one allocation of each lease of a charged buffer, but the system allocator
 can still refuse it. Then the bytes of that buffer are gone: a head or a received body part ends
@@ -255,7 +256,7 @@ of a message. Over HTTP/3, a server does not send a field section over the limit
 | `qpack::Limits`, `qpack::EncoderLimits` | The dynamic tables, the blocked streams, the decoded lines of one HTTP/3 field section, the sections that wait for an acknowledgement, and the work of one read of the encoder stream | [QPACK](qpack.md#limits) |
 | `h3::Limits` | Concurrent requests, encoded field sections, bytes retained on blocked streams, critical-stream storage, and QPACK state | [HTTP/3](http3.md#limits-and-shutdown) |
 | `quic::Settings` of a binding, and the `body_bytes` of `server::Http3::new` and `client::Http3::new` | The `h3::Limits` of each HTTP/3 connection of an endpoint, and the most bytes of one received body | [HTTP/3](http3.md#prerequisites) |
-| `hpack::REST_DELAY` | The time with no open exchange after which a server connection frees its tables and output regions, and the HTTP/2 and HTTP/3 engines free what their encoder does not need. Also the time with nothing in flight after which a QUIC connection frees its tables: 1 second | [Admission](#admission), [HPACK](hpack.md#limits), [QPACK](qpack.md#limits) |
+| `hpack::REST_DELAY` | The time with no open exchange after which a server connection, or a client connection of HTTP/2 or HTTP/3, frees its tables and output regions, and the HTTP/2 and HTTP/3 engines free what their encoder does not need. Also the time with nothing in flight after which a QUIC connection frees its tables: 1 second | [Admission](#admission), [HPACK](hpack.md#limits), [QPACK](qpack.md#limits) |
 | `h2::Limits` | The settings that an HTTP/2 endpoint sends, the largest header block, the encoder table, and the connection receive window | [HTTP/2](http2.md#limits) |
 | `server::Limits`, `server::Linger` | The limits of an HTTP/1.1 server connection, its head timeout, and its linger after the last output | [Serve requests](server.md) |
 | `tls::Limits` | The capacity of each TLS input region, which also bounds the largest handshake message, the records under one key, and the work of one drive | [TLS](tls.md#limits) |

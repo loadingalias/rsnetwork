@@ -717,10 +717,10 @@ fn a_slow_body_meets_its_deadline_on_its_stream_and_the_connection_goes_on() {
         pair.client.read_into(slow, at(999), &mut region).unwrap(),
         Read::Bytes(4)
     );
+    pair.transport(at(999));
     // The deadline covers each byte of the body: the stream ends, with its partial progress.
     assert_matches!(pair.client.read_into(slow, at(1_000), &mut region), Err(error) if error.kind() == Kind::Deadline);
     assert_eq!(pair.client.delivered(slow), 4);
-    pair.client.cancel(slow);
     // The server learns the end of the stream, and the other stream completes.
     pair.answer(second, b"ok", at(1_000));
     pair.transport(at(1_000));
@@ -803,7 +803,7 @@ fn over_tls_a_server_that_selects_http_1_1_ends_an_http2_client() {
 
 #[cfg(feature = "os-entropy")]
 #[test]
-fn a_close_after_the_exchange_sends_goaway_and_releases_both_ends() {
+fn a_close_resets_the_request_in_flight_sends_goaway_and_releases_both_ends() {
     let mut pair = Pair::tls();
     let a = pair.send(&get(b"/"), later(), at(0));
     let (stream, _) = pair.request(at(0));
@@ -811,13 +811,18 @@ fn a_close_after_the_exchange_sends_goaway_and_releases_both_ends() {
     pair.response(a, at(0)).unwrap();
     assert_matches!(pair.collect(a, at(0)), (body, Collect::Complete(None)) if body == b"done");
     pair.server.close(stream);
+    pair.send(&get(b"/slow"), later(), at(0));
+    let (slow, _) = pair.request(at(0));
     pair.client.close(at(0)).unwrap();
     for _ in 0..4 {
         assert!(pair.server.request(at(0)).unwrap().is_none());
         pair.transport(at(0));
     }
     assert_eq!(pair.client.release(), Some(Ok(())));
+    assert_matches!(pair.server.respond(slow, &ok(Some(0)), at(0)), Err(error) if error.kind() == Kind::Partial);
+    pair.server.close(slow);
     // The GOAWAY of the client ends the server with no error, and the server lingers.
+    assert!(pair.server.request(at(0)).unwrap().is_none());
     assert_matches!(pair.server.wait(), Wait::Linger { .. });
     pair.server.end_input();
     assert_eq!(pair.server.release().map(|closed| closed.result), Some(Ok(())));
@@ -924,7 +929,7 @@ fn a_connection_with_no_stream_for_the_head_timeout_closes_with_goaway() {
 
 /// The client has one place for a stream. An exchange that ended keeps its place until its caller
 /// reads the end. Thus a new request never removes a response, the end of a body, or an error that
-/// nobody read.
+/// nobody read, and it never ends an upload that goes on after its response.
 #[test]
 fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_end() {
     let mut limits = CLIENT_LIMITS;
@@ -934,15 +939,28 @@ fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_e
         ..Pair::plain()
     };
     let full = |pair: &mut Pair| pair.client.send(&get(b"/"), later(), at(0)).unwrap().is_none();
-    // A response with no body.
-    let empty = pair.send(&get(b"/"), later(), at(0));
-    let (stream, _) = pair.request(at(0));
-    pair.answer(stream, b"", at(0));
-    pair.transport(at(0));
-    assert!(full(&mut pair), "the response waits for its caller");
-    assert_eq!(pair.response(empty, at(0)).unwrap().status().code(), 200);
-    assert!(full(&mut pair), "the end waits for its caller");
-    assert_matches!(pair.collect(empty, at(0)), (_, Collect::Complete(None)));
+    // A response with no body, before the end of the upload.
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/")
+    };
+    for trailers in [false, true] {
+        let upload = pair.send(&post, later(), at(0));
+        let (stream, _) = pair.request(at(0));
+        pair.answer(stream, b"", at(0));
+        pair.transport(at(0));
+        assert!(full(&mut pair), "the response waits for its caller");
+        assert_eq!(pair.response(upload, at(0)).unwrap().status().code(), 200);
+        assert_matches!(pair.collect(upload, at(0)), (_, Collect::Complete(None)));
+        assert!(full(&mut pair), "the upload goes on");
+        if trailers {
+            let trailers = [Field::new(b"x-end", b"1").unwrap()];
+            assert!(pair.client.finish_with_trailers(upload, &trailers, at(0)).unwrap());
+        } else {
+            pair.client.finish(upload, at(0)).unwrap();
+        }
+    }
     // The last bytes of a body, and then its end.
     let body = pair.send(&get(b"/"), later(), at(0));
     let (stream, _) = pair.request(at(0));
@@ -1027,10 +1045,11 @@ fn each_hook_event_of_http2_comes_once_at_its_code_point_and_shows_no_field_valu
     let (first, _) = pair.request(at(0));
     pair.answer(first, b"one", at(0));
     pair.response(a, at(0)).unwrap();
+    // The body of `a` arrived before `b` starts, and its end comes after the read.
+    let b = pair.send(&get(b"/b"), later(), at(0));
     assert_matches!(pair.collect(a, at(0)), (_, Collect::Complete(None)));
     // The first chunk of the response of `b` is one byte larger than the window of its stream,
     // so the next write waits until the client reads.
-    let b = pair.send(&get(b"/b"), later(), at(0));
     let (second, _) = pair.request(at(0));
     let chunk = vec![7; 4 * FRAME];
     assert!(
@@ -1056,9 +1075,23 @@ fn each_hook_event_of_http2_comes_once_at_its_code_point_and_shows_no_field_valu
         pair.client.collect(b, at(0), &mut region).unwrap(),
         Collect::Complete(None)
     );
-    // The client cancels `c` before its response, and closes.
-    let c = pair.send(&get(b"/c"), later(), at(0));
+    // Each end cancels `c` with a byte that it did not read, and the client closes.
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/c")
+    };
+    let c = pair.send(&post, later(), at(0));
+    pair.client.write(c, &last, at(0)).unwrap();
+    let (third, _) = pair.request(at(0));
+    assert!(pair.server.respond(third, &ok(None), at(0)).unwrap());
+    pair.server.write(third, &last, at(0)).unwrap();
+    pair.response(c, at(0)).unwrap();
+    pair.transport(at(0));
     pair.client.cancel(c);
+    pair.server.cancel(third);
+    pair.server.close(third);
+    pair.transport(at(0));
     pair.client.close(at(0)).unwrap();
 
     let all = events::all();
@@ -1109,13 +1142,14 @@ fn each_hook_event_of_http2_comes_once_at_its_code_point_and_shows_no_field_valu
             opened(client, a),
             head(client, a, request(Direction::Sent, None, 1)),
             head(client, a, response(Direction::Received, 1)),
-            ended(client, a, End::Complete),
             opened(client, b),
             head(client, b, request(Direction::Sent, get, 0)),
+            ended(client, a, End::Complete),
             head(client, b, response(Direction::Received, 1)),
             ended(client, b, End::Complete),
             opened(client, c),
-            head(client, c, request(Direction::Sent, get, 0)),
+            head(client, c, request(Direction::Sent, Some(Method::POST), 0)),
+            head(client, c, response(Direction::Received, 0)),
             Event::Reset {
                 connection: client,
                 stream: c,
@@ -1148,6 +1182,14 @@ fn each_hook_event_of_http2_comes_once_at_its_code_point_and_shows_no_field_valu
                 connection: server,
                 stream: second,
             },
+            opened(server, third),
+            head(server, third, request(Direction::Received, Some(Method::POST), 0)),
+            head(server, third, response(Direction::Sent, 0)),
+            Event::Reset {
+                connection: server,
+                stream: third,
+            },
+            ended(server, third, End::Cancelled),
         ]
     );
     for event in all {
@@ -1923,6 +1965,77 @@ fn a_reset_ends_a_client_whose_answers_wait_for_room() {
     client.drive(at(0)).unwrap();
     assert!(client.release().is_some());
     client.response(stream, at(0)).unwrap_err();
+}
+
+/// A host calls only the streams that `changed` gives. The wrong implementations that this test catches: a client
+/// that does not give one kind of change, so its caller waits with no end, and one that gives the end of the
+/// connection again at each drive.
+#[test]
+fn a_host_that_calls_only_the_changed_streams_of_an_http2_client_misses_no_change() {
+    let mut raw = Raw::new(Role::Server);
+    let mut client = client::Http2::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/")
+    };
+    let op = |deadline| client::Operation::new(deadline, NonZeroUsize::MIN);
+    let mut open = |request: &Request<'_>, op| client.send(request, &op, at(0)).unwrap().unwrap();
+    let answered = open(&post, op(later()));
+    let late = open(&get(b"/"), op(Deadline::at(at(1_000))));
+    let idle = op(later()).with_body_idle(Duration::from_millis(500)).unwrap();
+    let idle = open(&get(b"/"), idle);
+    let [reset, waiting, above] = [(); 3].map(|()| open(&get(b"/"), op(later())));
+    // What the client gives after a drive at `now`, which takes `bytes` of the server.
+    let changed = |client: &mut client::Http2, bytes: Vec<u8>, now| {
+        if !bytes.is_empty() {
+            give(client, bytes);
+        }
+        client.drive(now).unwrap();
+        let mut streams = Vec::new();
+        client.changed(|stream| streams.push(stream));
+        streams
+    };
+    changed(&mut client, Vec::new(), at(0));
+    // The chunk passes the window of its stream, so the client waits for the server to take it.
+    client
+        .write(answered, &Lease::from(vec![0; 4 * FRAME + 1]), at(0))
+        .unwrap();
+    raw.input(take(&mut client));
+    raw.connection.release(&mut raw.outbound, 1, 1 << 14).unwrap();
+    assert_eq!(changed(&mut client, raw.output(), at(0)), [answered]);
+    for (stream, status) in [(answered, b"103"), (answered, b"200"), (idle, b"200")] {
+        let line = FieldLine::new(b":status", status);
+        let id = u32::try_from(stream.id()).unwrap();
+        raw.connection
+            .headers(&mut raw.outbound, id, [line].into_iter(), false)
+            .unwrap();
+        assert_eq!(changed(&mut client, raw.output(), at(0)), [stream]);
+    }
+    for (part, end) in [(&b"part"[..], false), (b"", true)] {
+        raw.connection
+            .data(&mut raw.outbound, 1, Lease::from(part), end)
+            .unwrap();
+        raw.input(Vec::new());
+        assert_eq!(changed(&mut client, raw.output(), at(0)), [answered]);
+    }
+    raw.connection
+        .reset(&mut raw.outbound, u32::try_from(reset.id()).unwrap(), ErrorCode::CANCEL)
+        .unwrap();
+    assert_eq!(changed(&mut client, raw.output(), at(0)), [reset]);
+    for (stream, now) in [(idle, 500), (late, 1_000)] {
+        let next = Deadline::at(at(now));
+        assert_matches!(client.wait(), Wait::Until { deadline: Some(deadline), .. } if deadline == next);
+        assert_eq!(changed(&mut client, Vec::new(), at(now)), [stream]);
+    }
+    let mut goaway = vec![0, 0, 8, 0x7, 0, 0, 0, 0, 0];
+    goaway.extend(u32::try_from(waiting.id()).unwrap().to_be_bytes());
+    goaway.extend(ErrorCode::NO_ERROR.0.to_be_bytes());
+    assert_eq!(changed(&mut client, goaway, at(1_000)), [above]);
+    client.end_input();
+    // The upload of the first request is still open.
+    assert_eq!(changed(&mut client, Vec::new(), at(1_000)), [answered, waiting]);
+    assert_eq!(changed(&mut client, Vec::new(), at(1_000)), []);
 }
 
 #[test]

@@ -93,10 +93,6 @@ macro_rules! each_end {
                 }
             }
         }
-
-        fn find(&self, stream: Stream) -> Option<usize> {
-            crate::drive::place(&self.exchanges, stream.0, 4, |exchange| exchange.id.get()).ok()
-        }
     };
 }
 #[cfg(feature = "tls")]

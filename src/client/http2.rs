@@ -1,16 +1,12 @@
 //! The HTTP/2 client: many requests at a time on one connection.
 
-use std::collections::VecDeque;
-
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
-use rstypes::capacity::{Budget, Permit};
+use rstypes::capacity::Budget;
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Hints, Informational, Limits, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{
-    CapacityWait, Error, Inbound, Kind, NO_PLACE, NOT_OPEN, Outbound, Turn, grow, misuse, place, places, queued,
-};
+use crate::drive::{CapacityWait, Error, Inbound, Kind, NOT_OPEN, Outbound, Turn, misuse, queued};
 use crate::h1;
 use crate::h2::flow::{Outflow, section};
 use crate::h2::frame::ErrorCode;
@@ -22,6 +18,7 @@ use crate::hpack::FieldLine;
 use crate::link::{Link, earliest, queues};
 use crate::message::{ResponseHead, Stream, Version};
 use crate::priority::Priority;
+use crate::table::{Entry, Listed, Table};
 #[cfg(feature = "tls")]
 use crate::tls::{self, ClientConfig, Negotiated, Tls};
 use crate::value::{Field, Method, MethodKind, Scheme};
@@ -53,11 +50,6 @@ impl Engine for H2 {
     }
 }
 
-/// The index of the exchange of `stream`.
-fn find(exchanges: &VecDeque<Exchange>, stream: u64) -> Option<usize> {
-    place(exchanges, stream, 2, |exchange| exchange.id.into()).ok()
-}
-
 /// One exchange of the connection.
 #[derive(Debug)]
 struct Exchange {
@@ -83,8 +75,19 @@ struct Exchange {
     ended: bool,
     /// The application left the stream.
     left: bool,
-    /// The exchange changed since the last [`Http2::changed`].
-    changed: bool,
+    listed: Listed,
+}
+
+impl Entry for Exchange {
+    const STEP: u64 = 2;
+
+    fn stream(&self) -> Stream {
+        Stream(self.id.into())
+    }
+
+    fn listed(&mut self) -> &mut Listed {
+        &mut self.listed
+    }
 }
 
 impl Exchange {
@@ -104,16 +107,38 @@ impl Exchange {
         self.inflow.end(outcome);
     }
 
+    /// Ends the exchange, whose stream ended in the engine.
+    fn closed(&mut self, error: Error, outcome: Outcome) {
+        self.ended = true;
+        self.reset = None;
+        self.end(error, outcome);
+    }
+
+    /// Ends the exchange because of a part of its response. `large` is the error of a part above its limit, and
+    /// `unpaid` the reason when the budget cannot pay for it.
+    fn breach(&mut self, refusal: Refusal, large: Error, unpaid: &'static str) {
+        let (code, error, outcome) = match refusal {
+            Refusal::Malformed => (ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed),
+            Refusal::TooLarge => (ErrorCode::CANCEL, large, Outcome::Malformed),
+            Refusal::Capacity => (
+                ErrorCode::CANCEL,
+                Error::new(Kind::Overload, unpaid),
+                Outcome::Cancelled,
+            ),
+        };
+        self.refuse(code, error, outcome);
+    }
+
     /// Ends the exchange with [`Kind::Deadline`] when `now` reached its deadline, and its stream
-    /// resets.
-    fn lapse(&mut self, now: Instant) -> Result<(), Error> {
+    /// resets. Gives whether it did.
+    fn lapse(&mut self, now: Instant) -> bool {
         let progress = (self.head.is_some(), self.inflow.ended());
-        if let Some(error) = self.deadline.lapsed(self.timer(), now, progress)? {
+        let lapsed = self.deadline.lapsed(self.timer(), now, progress);
+        if let Some(error) = lapsed {
             self.refuse(ErrorCode::CANCEL, error, Outcome::Cancelled);
             self.error = Some(error);
-            self.changed = true;
         }
-        Ok(())
+        lapsed.is_some()
     }
 
     /// Whether a protocol replaced HTTP on the stream. It has its own limits of time and length.
@@ -125,7 +150,7 @@ impl Exchange {
 
     /// After an early response, only the absolute lifetime applies to the unfinished upload.
     fn timer(&self) -> Option<Deadline> {
-        if self.error.is_some() || self.switched() {
+        if self.error.is_some() || self.left || self.switched() {
             None
         } else if !self.inflow.ended() {
             Some(self.deadline.next())
@@ -165,10 +190,9 @@ pub struct Http2 {
     clock: ClockDomain,
     limits: Limits,
     scheme: Scheme<'static>,
-    exchanges: VecDeque<Exchange>,
-    /// The most exchanges. The charge pays for the place of each one.
-    limit: usize,
-    _charge: Permit,
+    exchanges: Table<Exchange>,
+    /// No exchange has an earlier deadline.
+    due: Option<Deadline>,
     /// The failure that ended the client before its connection did.
     end: Option<Error>,
     /// The application closed the client.
@@ -240,7 +264,7 @@ impl Http2 {
         scheme: Scheme<'static>,
     ) -> Result<Self, Error> {
         let limit = usize::try_from(limits.h2.settings.max_concurrent_streams).unwrap_or(usize::MAX);
-        let charge = places::<Exchange>(limit, budget).ok_or(NO_PLACE)?;
+        let exchanges = Table::new(limit, budget)?;
         Ok(Self {
             link: link(),
             #[cfg(feature = "tls")]
@@ -249,9 +273,8 @@ impl Http2 {
             clock,
             limits,
             scheme,
-            exchanges: VecDeque::new(),
-            limit,
-            _charge: charge,
+            exchanges,
+            due: None,
             end: None,
             closing: false,
             output_full: false,
@@ -342,8 +365,7 @@ impl Http2 {
         }
         message::sendable(fields)?;
         self.settle()?;
-        let count = self.exchanges.len() + 1;
-        if !grow(&mut self.exchanges, count, self.limit) && !self.evict()? {
+        if !self.exchanges.room() && !self.evict()? {
             return Ok(None);
         }
         let mut digits = [0; 20];
@@ -366,7 +388,7 @@ impl Http2 {
             return Ok(None);
         };
         let stream = Stream(u64::from(id));
-        self.exchanges.push_back(Exchange {
+        let mut exchange = Exchange {
             id,
             waits: Waits::new(),
             deadline,
@@ -381,11 +403,11 @@ impl Http2 {
             reset: None,
             ended: false,
             left: false,
-            changed: false,
-        });
-        if let Some(exchange) = self.exchanges.back_mut() {
-            exchange.inflow.watch(self.watch.ends(stream));
-        }
+            listed: Listed::default(),
+        };
+        exchange.inflow.consumer().watch(self.watch.ends(stream));
+        self.due = earliest(self.due, exchange.timer());
+        self.exchanges.insert(exchange);
         self.watch.opened(stream);
         self.watch.request_sent(stream, method, fields);
         self.pump(now)?;
@@ -440,7 +462,7 @@ impl Http2 {
             return Err(SHORT);
         }
         self.exchanges[index].out.finished = true;
-        self.end_body(index)?;
+        self.exchanges.mark(index);
         self.pump(now).map(drop)
     }
 
@@ -470,18 +492,9 @@ impl Http2 {
         if !exchange.out.trailers(self.link.engine(), exchange.id, trailers)? {
             return Ok(false);
         }
+        self.exchanges.mark(index);
         self.pump(now)?;
         Ok(true)
-    }
-
-    /// Queues the frame that ends the stream at `index`, after the application finished its body
-    /// and its last chunk went. Gives whether the output queue had no room.
-    fn end_body(&mut self, index: usize) -> Result<bool, Error> {
-        let exchange = &mut self.exchanges[index];
-        if exchange.ended || exchange.reset.is_some() {
-            return Ok(false);
-        }
-        exchange.out.end(self.link.engine(), exchange.id)
     }
 
     /// Gives the response head of `stream`, or `None` when it has not arrived: wait as
@@ -587,7 +600,8 @@ impl Http2 {
     /// After a deadline, this is the part that arrived. Gives 0 for a stream that the client does
     /// not know.
     pub fn delivered(&mut self, stream: Stream) -> u64 {
-        self.find(stream)
+        self.exchanges
+            .find(stream)
             .map_or(0, |index| self.exchanges[index].inflow.consumer().delivered())
     }
 
@@ -618,7 +632,9 @@ impl Http2 {
     /// Leaves `stream`: the client forgets it. When its exchange did not end, the stream resets
     /// with `CANCEL`, and the connection goes on. A second cancel changes nothing.
     pub fn cancel(&mut self, stream: Stream) {
-        let Some(index) = self.find(stream) else { return };
+        let Some(index) = self.exchanges.find(stream) else {
+            return;
+        };
         let exchange = &mut self.exchanges[index];
         if core::mem::replace(&mut exchange.left, true) {
             return;
@@ -631,6 +647,7 @@ impl Http2 {
                 Outcome::Cancelled,
             );
         }
+        self.exchanges.mark(index);
     }
 
     /// Closes the connection at `now`: each exchange in flight ends with it, the client sends
@@ -642,14 +659,15 @@ impl Http2 {
         }
         self.closing = true;
         self.watch.closed();
-        for exchange in &mut self.exchanges {
+        self.exchanges.update(|exchange| {
             exchange.left = true;
             exchange.refuse(
                 ErrorCode::CANCEL,
                 Error::new(Kind::Cancelled, "the application closed the client"),
                 Outcome::Cancelled,
             );
-        }
+            true
+        });
         if matches!(self.link.wait(), Wait::Ended(_)) {
             return Ok(());
         }
@@ -674,12 +692,8 @@ impl Http2 {
     /// failure arrived, a part or the end of its body, the output took its last chunk, its
     /// deadline came, or the connection ended. A binding that shares the connection among
     /// handles wakes the handle of each stream that it gives, and no other.
-    pub fn changed(&mut self, mut each: impl FnMut(Stream)) {
-        for exchange in &mut self.exchanges {
-            if core::mem::take(&mut exchange.changed) {
-                each(Stream(u64::from(exchange.id)));
-            }
-        }
+    pub fn changed(&mut self, each: impl FnMut(Stream)) {
+        self.exchanges.changed(each);
     }
 
     /// What the TLS handshake negotiated, or `None` before it completed and over TCP.
@@ -694,10 +708,6 @@ impl Http2 {
     #[cfg(feature = "tls")]
     pub fn export(&self, label: &[u8], context: &[u8], output: &mut [u8]) -> Result<(), tls::ExportError> {
         self.link.export(label, context, output)
-    }
-
-    fn find(&self, stream: Stream) -> Option<usize> {
-        find(&self.exchanges, stream.0)
     }
 
     /// Refuses a call after the end of the client, and a time on another clock.
@@ -715,18 +725,21 @@ impl Http2 {
     /// with [`Kind::Deadline`], and its stream resets.
     fn expire(&mut self, stream: Stream, now: Instant) -> Result<usize, Error> {
         let index = self
+            .exchanges
             .find(stream)
             .filter(|&index| !self.exchanges[index].left)
             .ok_or(NOT_OPEN)?;
-        let exchange = &mut self.exchanges[index];
-        exchange.lapse(now)?;
-        if let Some(error) = exchange.error
-            && error.kind() == Kind::Deadline
-        {
-            exchange.told = true;
-            return Err(error);
+        if self.exchanges[index].lapse(now) {
+            self.exchanges.touch(index);
         }
-        Ok(index)
+        let exchange = &mut self.exchanges[index];
+        match exchange.error {
+            Some(error) if error.kind() == Kind::Deadline => {
+                exchange.told = true;
+                Err(error)
+            }
+            _ => Ok(index),
+        }
     }
 
     /// The request of `stream`, open for its body.
@@ -771,86 +784,83 @@ impl Http2 {
             exchange.told = exchange.error.is_some();
             return Err(exchange.error.unwrap_or(misuse("read the response head first")));
         }
-        self.exchanges[index].inflow.feed();
+        exchange.inflow.feed();
         // Each drive can remove an exchange that the application left, so the place of this
         // exchange can change.
         while self.exchanges[index].inflow.waits() && self.pump(now)? {
-            index = self.find(stream).ok_or(NOT_OPEN)?;
-            self.exchanges[index].inflow.feed();
+            index = self.exchanges.find(stream).ok_or(NOT_OPEN)?;
         }
-        self.find(stream).ok_or(NOT_OPEN)
+        let index = self.exchanges.find(stream).ok_or(NOT_OPEN)?;
+        // The caller now reads a part: its credit goes back before the next drive.
+        self.exchanges.mark(index);
+        Ok(index)
     }
 
-    /// The work of the streams before each drive: the credit of the bytes that the application
-    /// read, the resets of the client, and the end of each stream that the application left. A
-    /// call that finds no room in the output queue waits for the next drive.
+    /// The work of the streams before each drive, as [`visit`](Self::visit) does it. A stream that finds no room
+    /// in the output queue waits for the next drive, with each stream after it. After the end of the connection,
+    /// no frame goes, and each stream that the application left only gives its place back.
     fn settle(&mut self) -> Result<(), Error> {
         self.output_full = false;
-        if matches!(self.link.wait(), Wait::Ended(_)) {
-            self.exchanges.retain(|exchange| !exchange.left);
-            return Ok(());
-        }
-        // Each return before the end of the loop found no room.
-        self.output_full = true;
-        let mut index = 0;
-        while index < self.exchanges.len() {
-            if self.end_body(index)? {
-                return Ok(());
-            }
-            let (connection, outbound) = self.link.engine();
-            let exchange = &mut self.exchanges[index];
-            let id = exchange.id;
-            if let Some(code) = exchange.reset {
-                if let Some(at) = connection.streams.open(id)
-                    && queued(connection.reset_at(outbound, at, code))?.is_none()
-                {
-                    return Ok(());
+        let ended = matches!(self.link.wait(), Wait::Ended(_));
+        while let Some(index) = self.exchanges.next_marked() {
+            if ended {
+                if self.exchanges[index].left {
+                    self.exchanges.remove(index);
                 }
-                exchange.reset = None;
-            }
-            exchange.ended |= connection.streams.open(id).is_none();
-            let done = exchange.left && exchange.ended;
-            if !exchange.inflow.credit((connection, outbound), id, done)? {
-                return Ok(());
-            }
-            if done {
-                self.remove(index);
-            } else {
-                index += 1;
+            } else if !self.visit(index)? {
+                self.exchanges.retry(index);
+                self.output_full = true;
+                break;
             }
         }
-        self.output_full = false;
+        if self.exchanges.is_empty() {
+            self.due = None;
+        }
         Ok(())
     }
 
-    /// Frees the place of the oldest stream whose exchange ended and whose end the application
-    /// read, for a new request. Gives whether it freed one.
-    fn evict(&mut self) -> Result<bool, Error> {
-        let Some(index) = self
-            .exchanges
-            .iter_mut()
-            .position(|exchange| exchange.ended && (exchange.told || exchange.inflow.consumer().given()))
-        else {
-            return Ok(false);
-        };
+    /// The work of the exchange at `index`: the end of its request body, its reset, and the credit of the bytes
+    /// that the application read. The exchange goes when it ended and the application left it. Gives `false` when
+    /// the output queue has no room.
+    fn visit(&mut self, index: usize) -> Result<bool, Error> {
+        let (connection, outbound) = self.link.engine();
         let exchange = &mut self.exchanges[index];
-        if !exchange.inflow.credit(self.link.engine(), exchange.id, true)? {
+        let id = exchange.id;
+        if !exchange.ended && exchange.reset.is_none() && exchange.out.end((connection, outbound), id)? {
             return Ok(false);
         }
-        self.remove(index);
-        Ok(true)
-    }
-
-    /// Removes the exchange at `index`, whose stream ended and gave its credit back.
-    fn remove(&mut self, index: usize) {
-        if let Some(exchange) = self.exchanges.remove(index) {
-            let (connection, _) = self.link.engine();
-            // A stream that ended with the connection holds no slot.
-            let _unheld = connection.close(exchange.id);
+        if let Some(code) = exchange.reset {
+            if let Some(at) = connection.streams.open(id)
+                && queued(connection.reset_at(outbound, at, code))?.is_none()
+            {
+                return Ok(false);
+            }
+            exchange.reset = None;
+        }
+        exchange.ended |= connection.streams.open(id).is_none();
+        let done = exchange.left && exchange.ended;
+        if !exchange.inflow.credit((connection, outbound), id, done)? {
+            return Ok(false);
+        }
+        if done && let Some(exchange) = self.exchanges.remove(index) {
+            // A stream that ended with no reset holds no slot.
+            let _unheld = connection.close(id);
             if let Some(head) = exchange.head {
                 connection.recycle(Message::Response(head));
             }
         }
+        Ok(true)
+    }
+
+    /// Frees the place of each exchange that ended and whose end the application read, for a new
+    /// request. Gives whether it freed one.
+    fn evict(&mut self) -> Result<bool, Error> {
+        self.exchanges.update(|exchange| {
+            exchange.left |= exchange.ended && (exchange.told || exchange.inflow.consumer().given());
+            exchange.left
+        });
+        self.settle()?;
+        Ok(self.exchanges.room())
     }
 
     /// Drives the connection one time at `now`. Over TLS, a server that selected a protocol other
@@ -872,7 +882,7 @@ impl Http2 {
 
     /// A write of `stream` waits for the chunk before.
     fn blocked(&mut self, stream: Stream) {
-        if let Some(index) = self.find(stream) {
+        if let Some(index) = self.exchanges.find(stream) {
             self.exchanges[index].waits.refused(&self.watch, stream);
         }
     }
@@ -882,45 +892,66 @@ impl Http2 {
     /// Each exchange whose deadline came ends first, so its reset goes out also when the
     /// application does not call it.
     fn pump(&mut self, now: Instant) -> Result<bool, Error> {
-        for exchange in self.exchanges.iter_mut().filter(|exchange| !exchange.left) {
-            exchange.lapse(now)?;
+        if self.due.is_some_and(|due| due.is_reached(now) == Ok(true)) {
+            self.due = None;
+            self.exchanges.update(|exchange| {
+                let lapsed = exchange.lapse(now);
+                self.due = earliest(self.due, exchange.timer());
+                lapsed
+            });
         }
         self.settle()?;
         let Some(event) = self.turn(now)? else {
             if let Wait::Ended(end) = self.link.wait() {
                 self.ended(end);
             }
+            if self.exchanges.is_empty() && self.link.engine_ref().at_rest() {
+                self.exchanges.rest();
+            }
             return Ok(self.link.wait() == Wait::Now);
         };
+        let stream = match event {
+            Event::Headers { stream, .. }
+            | Event::Trailers { stream, .. }
+            | Event::Data { stream, .. }
+            | Event::Reset { stream, .. }
+            | Event::StreamError { stream, .. }
+            | Event::Sent { stream } => Stream(stream.into()),
+            Event::GoAway { last_stream, .. } => {
+                self.goaway = true;
+                self.exchanges.update(|exchange| {
+                    let above = exchange.id > last_stream;
+                    if above {
+                        exchange.closed(super::UNPROCESSED_AFTER_GOAWAY, Outcome::Reset(None));
+                    }
+                    above
+                });
+                return Ok(true);
+            }
+            Event::Settings(_) | Event::PingAck(_) => return Ok(true),
+        };
+        let Some(index) = self.exchanges.find(stream) else {
+            return Ok(true);
+        };
+        self.exchanges.touch(index);
+        let exchange = &mut self.exchanges[index];
         let budget = &self.budget;
         let body_bytes = self.limits.body.body_bytes;
-        let at = |exchanges: &mut VecDeque<Exchange>, stream: u32| {
-            let index = find(exchanges, stream.into())?;
-            exchanges[index].changed = true;
-            Some(index)
-        };
         match event {
             Event::Headers {
-                stream,
-                end_stream,
-                message,
+                end_stream, message, ..
             } => {
-                let Some(index) = at(&mut self.exchanges, stream) else {
-                    return Ok(true);
-                };
-                let exchange = &mut self.exchanges[index];
                 let head = message.and_then(|message| match message {
                     Message::Response(head) => Ok(head.answering(exchange.method)),
                     Message::Request(_) => Err(Refusal::Malformed),
                 });
                 match head {
-                    // The client discards an interim response.
                     Ok(response) if response.status().code() < 200 => exchange.hints.push(response, budget),
                     Ok(response) if response.length().is_some_and(|length| length > body_bytes) => {
                         exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed);
                     }
                     Ok(response) => {
-                        self.watch.response_received(Stream(u64::from(stream)), &response);
+                        self.watch.response_received(stream, &response);
                         let declared = response.length();
                         exchange.declared = declared;
                         exchange.head = Some(response);
@@ -933,98 +964,41 @@ impl Http2 {
                             }
                         }
                     }
-                    Err(Refusal::Malformed) => {
-                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
-                    }
-                    Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, HEAD_TOO_LARGE, Outcome::Malformed),
-                    Err(Refusal::Capacity) => exchange.refuse(
-                        ErrorCode::CANCEL,
-                        Error::new(Kind::Overload, "the budget refused the response head"),
-                        Outcome::Cancelled,
-                    ),
+                    Err(refusal) => exchange.breach(refusal, HEAD_TOO_LARGE, "the budget refused the response head"),
                 }
             }
-            Event::Trailers { stream, trailers } => {
-                if let Some(index) = at(&mut self.exchanges, stream) {
-                    let exchange = &mut self.exchanges[index];
-                    match exchange.inflow.trailers(trailers, exchange.declared) {
-                        Ok(()) => {}
-                        Err(Refusal::Malformed) => {
-                            exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed);
-                        }
-                        Err(Refusal::TooLarge) => {
-                            exchange.refuse(ErrorCode::CANCEL, HEAD_TOO_LARGE, Outcome::Malformed);
-                        }
-                        Err(Refusal::Capacity) => exchange.refuse(
-                            ErrorCode::CANCEL,
-                            Error::new(Kind::Overload, "the budget refused the trailer section"),
-                            Outcome::Cancelled,
-                        ),
-                    }
+            Event::Trailers { trailers, .. } => {
+                if let Err(refusal) = exchange.inflow.trailers(trailers, exchange.declared) {
+                    exchange.breach(refusal, HEAD_TOO_LARGE, "the budget refused the trailer section");
                 }
             }
-            Event::Data {
-                stream,
-                data,
-                end_stream,
-            } => {
-                let Some(index) = at(&mut self.exchanges, stream) else {
-                    return Ok(true);
-                };
-                let exchange = &mut self.exchanges[index];
-                if exchange.reset.is_some() || exchange.inflow.ended() || exchange.left {
-                    exchange.inflow.discard(data);
-                    return Ok(true);
-                }
+            Event::Data { data, .. } if exchange.reset.is_some() || exchange.inflow.ended() || exchange.left => {
+                exchange.inflow.discard(data);
+            }
+            Event::Data { data, end_stream, .. } => {
                 if data.initialized() != 0 {
                     exchange.deadline.progress(now);
                 }
                 let limit = if exchange.switched() { u64::MAX } else { body_bytes };
-                match exchange
+                if let Err(refusal) = exchange
                     .inflow
                     .receive(data, end_stream, exchange.declared, limit, budget)
                 {
-                    Ok(()) => {}
-                    Err(Refusal::Malformed) => {
-                        exchange.refuse(ErrorCode::PROTOCOL_ERROR, MALFORMED, Outcome::Malformed)
-                    }
-                    Err(Refusal::TooLarge) => exchange.refuse(ErrorCode::CANCEL, TOO_LARGE, Outcome::Malformed),
-                    Err(Refusal::Capacity) => exchange.refuse(
-                        ErrorCode::CANCEL,
-                        Error::new(Kind::Overload, "the budget refused a part of the body"),
-                        Outcome::Cancelled,
-                    ),
+                    exchange.breach(refusal, TOO_LARGE, "the budget refused a part of the body");
                 }
             }
-            Event::Reset { stream, code } | Event::StreamError { stream, code } => {
-                if let Some(index) = at(&mut self.exchanges, stream) {
-                    let exchange = &mut self.exchanges[index];
-                    exchange.ended = true;
-                    exchange.reset = None;
-                    let error = if code == ErrorCode::REFUSED_STREAM {
-                        super::UNPROCESSED
-                    } else {
-                        Error::new(Kind::Uncertain, "the server reset the stream before the response")
-                    };
-                    exchange.end(error, Outcome::Reset(Some(u64::from(code.0))));
-                }
+            Event::Reset { code, .. } | Event::StreamError { code, .. } => {
+                let error = if code == ErrorCode::REFUSED_STREAM {
+                    super::UNPROCESSED
+                } else {
+                    Error::new(Kind::Uncertain, "the server reset the stream before the response")
+                };
+                exchange.closed(error, Outcome::Reset(Some(u64::from(code.0))));
             }
-            Event::Sent { stream } => {
-                if let Some(index) = at(&mut self.exchanges, stream) {
-                    self.exchanges[index].out.sent();
-                }
-            }
-            Event::GoAway { last_stream, .. } => {
-                self.goaway = true;
-                for exchange in self.exchanges.iter_mut().filter(|exchange| exchange.id > last_stream) {
-                    exchange.changed = true;
-                    exchange.ended = true;
-                    exchange.reset = None;
-                    exchange.end(super::UNPROCESSED_AFTER_GOAWAY, Outcome::Reset(None));
-                }
-            }
-            Event::Settings(_) | Event::PingAck(_) => {}
+            Event::Sent { .. } => exchange.out.sent(),
+            Event::GoAway { .. } | Event::Settings(_) | Event::PingAck(_) => {}
         }
+        self.due = earliest(self.due, exchange.timer());
         Ok(true)
     }
 
@@ -1039,21 +1013,20 @@ impl Http2 {
     /// The connection ended with `end`: each exchange in flight ends with it.
     fn ended(&mut self, end: Result<(), Error>) {
         let reset = self.link.is_reset();
-        for exchange in &mut self.exchanges {
-            let error = match end {
-                Err(error) => error,
-                Ok(()) => Error::new(Kind::Partial, "the connection ended before the response"),
-            };
+        let error = match end {
+            Err(error) => error,
+            Ok(()) => Error::new(Kind::Partial, "the connection ended before the response"),
+        };
+        self.exchanges.update(|exchange| {
+            let open = !(exchange.ended && exchange.inflow.ended());
             let outcome = if reset {
                 Outcome::Reset(None)
             } else {
                 Outcome::Truncated
             };
-            exchange.changed = true;
-            exchange.ended = true;
-            exchange.reset = None;
-            exchange.end(error, outcome);
-        }
+            exchange.closed(error, outcome);
+            open
+        });
     }
 }
 
@@ -1071,18 +1044,12 @@ impl Io for Http2 {
         if let Some(error) = self.end {
             return Wait::Ended(Err(error));
         }
-        let deadline = self
-            .exchanges
-            .iter()
-            .filter(|exchange| !exchange.left)
-            .map(Exchange::timer)
-            .fold(None, earliest);
         match self.link.wait() {
             // The transport took the output that the work of a stream waited for.
             Wait::Until { .. } if self.output_full && self.link.outstanding().is_empty() => Wait::Now,
             Wait::Until { blocked, deadline: own } => Wait::Until {
                 blocked: if self.output_full { blocked.or_output() } else { blocked },
-                deadline: earliest(own, deadline),
+                deadline: earliest(own, self.due),
             },
             wait => wait,
         }

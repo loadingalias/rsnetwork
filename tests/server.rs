@@ -236,6 +236,34 @@ fn each_hook_event_of_http1_over_tls_comes_once_at_its_code_point() {
     );
 }
 
+/// NET Instrumentation Hook: each exchange gives one end, so a count of the exchanges in flight goes back to zero. The
+/// wrong implementations that this test catches: a server that drains an unread body with no end, and a client whose
+/// deadline gives no end.
+#[cfg(all(feature = "hook", feature = "os-entropy"))]
+#[test]
+fn an_exchange_that_ends_before_its_body_gives_one_end_to_the_hook() {
+    use rsnetwork::hook::{End, Event};
+    events::record();
+    // The handler answers before it reads the body.
+    let mut server = plain();
+    give(&mut server, b"POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 3\r\n\r\n");
+    let (stream, _) = server.request(at(0)).unwrap().expect("a request");
+    assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
+    server.close(stream);
+    give(&mut server, b"one");
+    assert!(server.request(at(0)).unwrap().is_none());
+    // The deadline comes before the response.
+    let mut client = client::Http1::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
+    assert!(client.send(&get(b"/"), Deadline::at(at(1)), at(0)).unwrap());
+    assert_eq!(client.response(at(1)).unwrap_err().kind(), Kind::Deadline);
+    let all = events::all();
+    let ends = all.iter().filter_map(|event| match *event {
+        Event::Ended { end, .. } => Some(end),
+        _ => None,
+    });
+    assert_eq!(ends.collect::<Vec<_>>(), [End::Cancelled; 2]);
+}
+
 #[test]
 fn a_reset_after_the_handler_finished_gives_a_partial_delivery_apart_from_the_finish() {
     // Over TCP the count is exact: the transport accepts the head and 20,000 bytes of the body.

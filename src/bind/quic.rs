@@ -882,8 +882,7 @@ impl<S: Socket> Conn<S> {
     fn stop(&mut self, id: StreamId, code: u64, connection: &mut quic::Connection) -> Result<(), Error> {
         connection.stop(id, code)?;
         if let Some(inflow) = self.stream(id).and_then(|stream| stream.inflow.as_mut()) {
-            inflow.drop_rest();
-            inflow.end(Outcome::Cancelled);
+            inflow.cancel();
         }
         self.dirty = true;
         Ok(())

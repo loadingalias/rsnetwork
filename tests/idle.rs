@@ -1,9 +1,8 @@
-//! The memory of an idle server connection. A connection charges each of its tables and regions at its
+//! The memory of an idle connection. A connection charges each of its tables and regions at its
 //! admission. It takes their memory when an exchange needs it, and gives it back 1 s after the last
 //! exchange. So an idle connection takes the same memory for each of its limits.
 #![cfg(feature = "os-entropy")]
 
-#[expect(dead_code, reason = "only the server has an owner")]
 mod charges;
 #[expect(dead_code, reason = "the test reads the live heap, and counts no allocation")]
 mod counting;
@@ -19,10 +18,11 @@ use core::slice::from_mut;
 use core::time::Duration;
 use std::assert_matches;
 
-use charges::{EXCESS, SERVER_END, budget, owned};
-use fixtures::{HEAD, SERVER_LIMITS, at, clock, ok, received, take};
+use charges::{CLIENT_END, EXCESS, SERVER_END, budget, owned};
+use fixtures::{CLIENT_LIMITS, HEAD, SERVER_LIMITS, at, clock, get, give, later, ok, received, take};
 use quic_path::{Link, Pair, Setup, driven_at, give_at, ms, region, run_together, sent_at};
 use rsnetwork::buffer::Lease;
+use rsnetwork::client;
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::quic::Event;
 use rsnetwork::quic::frame::Direction;
@@ -261,5 +261,116 @@ fn an_idle_server_connection_takes_no_memory_for_its_limits() {
             large.busy > 16 << 10 && large.idle < 8 << 10,
             "{protocol}: {small:?}, {large:?}"
         );
+    }
+}
+
+/// The heap that `client` holds.
+fn held<T>(client: T) -> u64 {
+    let before = counting::LIVE.get()[CLIENT_END];
+    drop(client);
+    before - counting::LIVE.get()[CLIENT_END]
+}
+
+/// An HTTP/2 client after 12 bursts of 100 requests, and its rest. Its host never calls `changed`.
+fn http2_client() -> u64 {
+    let (mut near, mut far) = (CLIENT_LIMITS, SERVER_LIMITS);
+    far.cleartext = Cleartext::Http2;
+    near.h2.settings.max_concurrent_streams = 100;
+    far.h2.settings.max_concurrent_streams = 100;
+    let mut server = Http::plain(far, clock(), &budget(SERVER_END, 1 << 24)).unwrap();
+    let budget = budget(CLIENT_END, 1 << 24);
+    let mut client = owned(CLIENT_END, || client::Http2::plain(near, clock(), &budget).unwrap());
+    for _ in 0..12 {
+        let send = |_| owned(CLIENT_END, || client.send(&get(b"/"), later(), at(0)).unwrap().unwrap());
+        let streams = [(); 100].map(send);
+        loop {
+            give(&mut server, take(&mut client));
+            while let Some((stream, _)) = server.request(at(0)).unwrap() {
+                assert!(server.respond(stream, &ok(Some(0)), at(0)).unwrap());
+                server.close(stream);
+            }
+            let answers = take(&mut server);
+            if answers.is_empty() {
+                break;
+            }
+            owned(CLIENT_END, || {
+                give(&mut client, answers);
+                client.drive(at(0)).unwrap();
+            });
+        }
+        owned(CLIENT_END, || {
+            for stream in streams {
+                assert!(client.response(stream, at(0)).unwrap().is_some());
+                client.cancel(stream);
+            }
+            client.drive(at(0)).unwrap();
+        });
+    }
+    owned(CLIENT_END, || client.drive(at(1000)).unwrap());
+    held(client)
+}
+
+/// An HTTP/3 client after 100 requests at once, and its rest. Its caller leaves each stream before the server
+/// acknowledged the end of the request.
+fn http3_client() -> u64 {
+    let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+    let (q, server, budget) = (&mut pair.client, &mut pair.server, budget(CLIENT_END, 1 << 24));
+    let limits = h3::Limits::default();
+    let mut client = owned(CLIENT_END, || {
+        client::Http3::new(q, limits, 0, ms(0).domain(), &budget).unwrap()
+    });
+    let send = |_| {
+        owned(CLIENT_END, || {
+            client.send(q, &get(b"/"), later(), ms(0)).unwrap().unwrap()
+        })
+    };
+    let streams = [(); 100].map(send);
+    // The last ACK of the server waits for 20 ms.
+    for now in [0, 20, 40].map(ms) {
+        loop {
+            let up = sent_at(q, now);
+            driven_at(server, now);
+            let requests: Vec<_> = up.iter().flat_map(|datagram| give_at(server, datagram, now)).collect();
+            for event in requests {
+                if let Event::Stream { stream, end: true, .. } = event {
+                    // A HEADERS frame with the status 200, from the static table of QPACK.
+                    server
+                        .send(stream, Lease::from(&b"\x01\x03\0\0\xd9"[..]), true)
+                        .unwrap();
+                }
+            }
+            let down = sent_at(server, now);
+            owned(CLIENT_END, || {
+                driven_at(q, now);
+                for datagram in &down {
+                    for event in give_at(q, datagram, now) {
+                        client.event(q, event, now).unwrap();
+                    }
+                }
+                client.drive(q, now).unwrap();
+            });
+            if up.is_empty() && down.is_empty() {
+                break;
+            }
+        }
+        if now == ms(0) {
+            owned(CLIENT_END, || {
+                for stream in streams {
+                    assert!(client.response(q, stream, now).unwrap().is_some());
+                    client.cancel(stream);
+                }
+            });
+        }
+    }
+    owned(CLIENT_END, || client.drive(q, ms(1040)).unwrap());
+    held(client)
+}
+
+/// A client of each multiplexed protocol, 1 s after its last request. The places of 100 requests take more than
+/// 50 KiB, so a client whose table does not rest passes 8 KiB. So does one that keeps the stream of each request.
+#[test]
+fn an_idle_client_connection_keeps_no_memory_of_a_burst_of_requests() {
+    for (protocol, idle) in [("HTTP/2", http2_client()), ("HTTP/3", http3_client())] {
+        assert!(idle < 8 << 10, "{protocol}: {idle} B");
     }
 }

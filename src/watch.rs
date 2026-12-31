@@ -171,51 +171,43 @@ mod on {
             });
         }
 
-        pub(crate) fn ended(&self, stream: Stream, outcome: &Outcome) {
-            ended(self.connection, stream, outcome);
-        }
-
-        /// The end of the received body of `stream`, which its `Inflow` gives.
+        /// The end of the received body of `stream`, which its consumer gives.
         pub(crate) fn ends(&self, stream: Stream) -> Ends {
             Ends(Some((self.connection, stream)))
         }
     }
 
-    fn ended(connection: ConnectionId, stream: Stream, outcome: &Outcome) {
-        let end = match outcome {
-            Outcome::Complete(_) => End::Complete,
-            Outcome::Truncated => End::Truncated,
-            Outcome::Reset(code) => End::Reset(*code),
-            Outcome::Cancelled => End::Cancelled,
-            Outcome::Malformed => End::Malformed,
-        };
-        emit(Event::Ended {
-            connection,
-            stream,
-            end,
-        });
-    }
-
-    /// The exchange of a received body of a multiplexed connection, or `None` for a QUIC stream
-    /// of no exchange.
-    #[derive(Clone, Copy, Debug, Default)]
+    /// The exchange of a received body until the hook has its end, or `None` for a body of no exchange.
+    #[derive(Debug, Default)]
     pub(crate) struct Ends(Option<(ConnectionId, Stream)>);
 
-    impl Ends {
-        /// The body ended with `outcome`.
-        pub(crate) fn ended(&self, outcome: &Outcome) {
-            if let Some((connection, stream)) = self.0 {
-                ended(connection, stream, outcome);
-            }
+    impl Drop for Ends {
+        /// The exchange goes before its reader got the end.
+        fn drop(&mut self) {
+            self.ended(&Outcome::Cancelled);
         }
+    }
 
-        /// Watches the body with `ends` from now: its end comes now, when the reader of the body
-        /// has its `outcome`, or later.
-        pub(crate) fn arm(&mut self, ends: Self, outcome: Option<&Outcome>) {
-            match outcome {
-                Some(outcome) => ends.ended(outcome),
-                None => *self = ends,
-            }
+    impl Ends {
+        pub(crate) const NONE: Self = Self(None);
+
+        /// The body ended with `outcome`. The hook gets the first end only.
+        pub(crate) fn ended(&mut self, outcome: &Outcome) {
+            let Some((connection, stream)) = self.0.take() else {
+                return;
+            };
+            let end = match outcome {
+                Outcome::Complete(_) => End::Complete,
+                Outcome::Truncated => End::Truncated,
+                Outcome::Reset(code) => End::Reset(*code),
+                Outcome::Cancelled => End::Cancelled,
+                Outcome::Malformed => End::Malformed,
+            };
+            emit(Event::Ended {
+                connection,
+                stream,
+                end,
+            });
         }
     }
 
@@ -331,24 +323,20 @@ mod off {
         pub(crate) fn reset(&self, _stream: Stream) {}
 
         #[inline(always)]
-        pub(crate) fn ended(&self, _stream: Stream, _outcome: &Outcome) {}
-
-        #[inline(always)]
         pub(crate) const fn ends(&self, _stream: Stream) -> Ends {
             Ends
         }
     }
 
     /// The exchange of a received body in a build with no hook: nothing.
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Debug, Default)]
     pub(crate) struct Ends;
 
     impl Ends {
-        #[inline(always)]
-        pub(crate) fn ended(&self, _outcome: &Outcome) {}
+        pub(crate) const NONE: Self = Self;
 
         #[inline(always)]
-        pub(crate) fn arm(&mut self, _ends: Self, _outcome: Option<&Outcome>) {}
+        pub(crate) fn ended(&mut self, _outcome: &Outcome) {}
     }
 
     /// The wait state of a stream in a build with no hook: nothing.

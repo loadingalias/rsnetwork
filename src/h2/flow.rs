@@ -170,11 +170,10 @@ impl Inflow {
         id: u32,
         done: bool,
     ) -> Result<bool, Error> {
-        let credit = if done {
-            self.drop_rest()
-        } else {
-            self.take_credit(u64::MAX)
-        };
+        if done {
+            self.cancel();
+        }
+        let credit = self.take_credit(u64::MAX);
         // A stream window of HTTP/2 is at most 2^31 - 1 bytes.
         let bytes = u32::try_from(credit).unwrap_or(u32::MAX);
         if bytes > 0

@@ -568,9 +568,9 @@ impl Http {
             self.watch.opened(id);
             self.watch.request_received(id, &head);
             // The end of the request body goes to the hook after its head.
-            let ends = self.watch.ends(id);
+            let mut ends = self.watch.ends(id);
             match &mut stream.app.inflow {
-                Some(inflow) => inflow.watch(ends),
+                Some(inflow) => inflow.consumer().watch(ends),
                 None => ends.ended(&EMPTY),
             }
             return Some((id, head));

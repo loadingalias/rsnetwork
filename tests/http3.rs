@@ -15,6 +15,8 @@ mod quic_path;
 /// The datagrams of each pair move in memory.
 type Net = quic_path::Memory;
 
+use core::num::NonZeroUsize;
+use core::time::Duration;
 use std::assert_matches;
 
 use quic_path::{Pair, Setup, budget, driven_at, give_at, ms, sent_at, squeeze};
@@ -339,7 +341,36 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
     let (stream, _) = duo.request(ms(0));
     duo.answer(stream, b"one", ms(0));
     duo.response(a, ms(0)).unwrap();
-    assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"one");
+    // The client reads the last byte, and does not ask for the end.
+    assert_matches!(duo.client.next(&mut duo.cq, a, ms(0)), Ok(Some(Part::Data(data))) if data.bytes() == b"one");
+    // Each end cancels `b` with a byte that it did not read.
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/b")
+    };
+    let b = duo.send(&post, later(), ms(0));
+    let byte = Lease::from(&b"!"[..]);
+    duo.client.write(&mut duo.cq, b, &byte, ms(0)).unwrap();
+    let (second, _) = duo.request(ms(0));
+    assert!(duo.server.respond(&mut duo.sq, second, &ok(None), ms(0)).unwrap());
+    duo.server.write(&mut duo.sq, second, &byte, ms(0)).unwrap();
+    duo.response(b, ms(0)).unwrap();
+    // The second cancel of each end changes nothing.
+    duo.client.cancel(b);
+    duo.client.cancel(b);
+    duo.server.cancel(second);
+    duo.server.close(second);
+    // Each end leaves `c` with a whole body that it did not read.
+    let c = duo.send(&post, later(), ms(0));
+    duo.client.write(&mut duo.cq, c, &byte, ms(0)).unwrap();
+    duo.client.finish(&mut duo.cq, c, ms(0)).unwrap();
+    let (third, _) = duo.request(ms(0));
+    duo.answer(third, b"!", ms(0));
+    duo.server.close(third);
+    duo.response(c, ms(0)).unwrap();
+    duo.client.cancel(c);
+    duo.transport(ms(0));
     duo.client.close(&mut duo.cq, ms(0)).unwrap();
     duo.transport(ms(0));
     // The server acknowledged the GOAWAY, and the client closed QUIC.
@@ -364,9 +395,9 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
         stream,
         head,
     };
-    let request = |direction| Head::Request {
+    let request = |direction, method| Head::Request {
         direction,
-        method: Some(Method::GET),
+        method: Some(method),
         fields: 0,
     };
     let response = |direction, fields| Head::Response {
@@ -383,6 +414,7 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
             },
         ]
     };
+    let opened = |connection, stream| Event::Opened { connection, stream };
     let ended = |connection, stream, end| Event::Ended {
         connection,
         stream,
@@ -391,25 +423,43 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
     // The client receives the `content-length` field, which the length of the server gives.
     let mut expected = ready(client).to_vec();
     expected.extend([
-        Event::Opened {
-            connection: client,
-            stream: a,
-        },
-        head(client, a, request(Direction::Sent)),
+        opened(client, a),
+        head(client, a, request(Direction::Sent, Method::GET)),
         head(client, a, response(Direction::Received, 1)),
         ended(client, a, End::Complete),
+        opened(client, b),
+        head(client, b, request(Direction::Sent, Method::POST)),
+        head(client, b, response(Direction::Received, 0)),
+        Event::Reset {
+            connection: client,
+            stream: b,
+        },
+        ended(client, b, End::Cancelled),
+        opened(client, c),
+        head(client, c, request(Direction::Sent, Method::POST)),
+        head(client, c, response(Direction::Received, 1)),
+        ended(client, c, End::Complete),
         Event::Closed { connection: client },
     ]);
     assert_eq!(events::of(client), expected);
     let mut expected = ready(server).to_vec();
     expected.extend([
-        Event::Opened {
-            connection: server,
-            stream,
-        },
-        head(server, stream, request(Direction::Received)),
+        opened(server, stream),
+        head(server, stream, request(Direction::Received, Method::GET)),
         ended(server, stream, End::Complete),
         head(server, stream, response(Direction::Sent, 0)),
+        opened(server, second),
+        head(server, second, request(Direction::Received, Method::POST)),
+        head(server, second, response(Direction::Sent, 0)),
+        Event::Reset {
+            connection: server,
+            stream: second,
+        },
+        ended(server, second, End::Cancelled),
+        opened(server, third),
+        head(server, third, request(Direction::Received, Method::POST)),
+        head(server, third, response(Direction::Sent, 0)),
+        ended(server, third, End::Complete),
         Event::Closed { connection: server },
     ]);
     assert_eq!(events::of(server), expected);
@@ -583,13 +633,13 @@ fn a_slow_body_meets_its_deadline_on_its_stream_and_the_connection_goes_on() {
         duo.client.read_into(&mut duo.cq, slow, ms(999), &mut region).unwrap(),
         Read::Bytes(4)
     );
+    duo.transport(ms(999));
     // The deadline covers each byte of the body: the stream ends, with its partial progress.
     assert_matches!(
         duo.client.read_into(&mut duo.cq, slow, ms(1_000), &mut region),
         Err(error) if error.kind() == Kind::Deadline
     );
     assert_eq!(duo.client.delivered(slow), 4);
-    duo.client.cancel(slow);
     // The server learns the end of the stream, and the other stream completes.
     duo.answer(second, b"ok", ms(1_000));
     duo.transport(ms(1_000));
@@ -699,6 +749,142 @@ fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_e
     assert!(full(&mut duo, now), "the error waits for its caller");
     assert_eq!(duo.response(reset, now).unwrap_err().kind(), Kind::Uncertain);
     assert!(!full(&mut duo, now), "each caller read its end");
+}
+
+/// RFC 9114, section 5.2: a server does not process the requests from the identifier in its GOAWAY, and it can
+/// leave their streams open. The client resets them, so its close does not wait for that server.
+#[test]
+fn a_close_after_a_goaway_does_not_wait_for_the_requests_that_the_server_left_open() {
+    let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+    let limits = h3::Limits::default();
+    let mut client = client::Http3::new(&mut pair.client, limits, BODY_BYTES, ms(0).domain(), &budget()).unwrap();
+    let (mut cq, mut sq) = (pair.client, pair.server);
+    let transport = |cq: &mut quic::Connection, sq: &mut quic::Connection, client: &mut client::Http3, now| {
+        let at_client = |q: &mut quic::Connection, event| match event {
+            Some(event) => client.event(q, event, now).unwrap(),
+            None => client.drive(q, now).unwrap(),
+        };
+        carry((cq, sq), now, at_client, |_, _| {});
+    };
+    transport(&mut cq, &mut sq, &mut client, ms(0));
+    let stream = client.send(&mut cq, &get(b"/"), later(), ms(0)).unwrap().unwrap();
+    // Empty SETTINGS, and a GOAWAY with the first stream of the client.
+    let control = sq.open(Direction::Unidirectional).unwrap().unwrap();
+    sq.send(control, Lease::from(&b"\0\x04\0\x07\x01\0"[..]), false)
+        .unwrap();
+    client.changed(drop);
+    transport(&mut cq, &mut sq, &mut client, ms(0));
+    let mut changed = Vec::new();
+    client.changed(|stream| changed.push(stream));
+    assert_eq!(changed, [stream], "the caller waits for the response");
+    let refused = client.response(&mut cq, stream, ms(0)).unwrap_err();
+    assert_eq!(refused, client::UNPROCESSED_AFTER_GOAWAY);
+    client.close(&mut cq, ms(0)).unwrap();
+    for now in [0, 20, 40].map(ms) {
+        transport(&mut cq, &mut sq, &mut client, now);
+    }
+    assert_eq!(client.release(), Some(Ok(())));
+}
+
+/// An upload can end after its response. The wrong implementation that this test catches: a client that misses the
+/// acknowledgement of that end, so its close waits for the idle timeout.
+#[test]
+fn a_close_waits_only_for_the_acknowledgement_of_the_last_request() {
+    let mut duo = Duo::new();
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/")
+    };
+    let upload = duo.send(&post, later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    duo.answer(stream, b"", ms(0));
+    duo.response(upload, ms(0)).unwrap();
+    duo.client.finish(&mut duo.cq, upload, ms(0)).unwrap();
+    duo.client.close(&mut duo.cq, ms(0)).unwrap();
+    for at in [0, 20, 40].map(ms) {
+        duo.transport(at);
+    }
+    assert_eq!(duo.client.release(), Some(Ok(())));
+}
+
+/// A host calls only the streams that `changed` gives. The wrong implementation that this test catches: an end that
+/// does not give one kind of change, so its caller waits with no end.
+#[test]
+fn a_host_that_calls_only_the_changed_streams_of_http3_misses_no_change() {
+    let changed = |duo: &mut Duo, now| {
+        duo.transport(now);
+        let mut streams = Vec::new();
+        duo.client.changed(|stream| streams.push(stream));
+        streams
+    };
+    let post = Request {
+        method: Method::POST,
+        length: None,
+        ..get(b"/")
+    };
+    let mut duo = Duo::narrow();
+    let answered = duo.send(&post, later(), ms(0));
+    let late = duo.send(&get(b"/"), Deadline::at(ms(1_000)), ms(0));
+    let [reset, waiting] = [(); 2].map(|()| duo.send(&get(b"/"), later(), ms(0)));
+    let op = client::Operation::new(later(), NonZeroUsize::MIN);
+    let op = op.with_body_idle(Duration::from_millis(500)).unwrap();
+    let idle = duo.client.send(&mut duo.cq, &get(b"/"), &op, ms(0)).unwrap().unwrap();
+    let [first, _, third, _, fifth] = [(); 5].map(|()| duo.request(ms(0)).0);
+    changed(&mut duo, ms(0));
+    assert_eq!(duo.client.deadline(), Some(Deadline::at(ms(1_000))));
+    // The chunk passes the window of its stream, so QUIC takes its end after the server read.
+    let chunk = Lease::from(vec![0; WINDOW + 1]);
+    duo.client.write(&mut duo.cq, answered, &chunk, ms(0)).unwrap();
+    assert_eq!(changed(&mut duo, ms(0)), []);
+    while let Some(Part::Data(_)) = duo.server.next(&mut duo.sq, first, ms(0)).unwrap() {}
+    assert_eq!(changed(&mut duo, ms(0)), [answered]);
+    assert!(duo.server.respond(&mut duo.sq, first, &ok(None), ms(0)).unwrap());
+    assert_eq!(changed(&mut duo, ms(0)), [answered]);
+    let part = Lease::from(&b"part"[..]);
+    duo.server.write(&mut duo.sq, first, &part, ms(0)).unwrap();
+    assert_eq!(changed(&mut duo, ms(0)), [answered]);
+    duo.server.finish(&mut duo.sq, first, ms(0)).unwrap();
+    assert_eq!(changed(&mut duo, ms(0)), [answered]);
+    duo.server.cancel(third);
+    assert_eq!(changed(&mut duo, ms(0)), [reset]);
+    assert!(duo.server.respond(&mut duo.sq, fifth, &ok(None), ms(0)).unwrap());
+    assert_eq!(changed(&mut duo, ms(0)), [idle]);
+    for (stream, now) in [(idle, 500), (late, 1_000)] {
+        // The QPACK feedback goes 20 ms after the turn before, and then only the deadlines are left.
+        assert_eq!(changed(&mut duo, ms(now - 480)), []);
+        assert_eq!(duo.client.deadline(), Some(Deadline::at(ms(now))));
+        assert_eq!(changed(&mut duo, ms(now)), [stream]);
+    }
+    let deadline = Deadline::at(ms(1_100));
+    duo.server.shutdown(&mut duo.sq, deadline, ms(1_000)).unwrap();
+    changed(&mut duo, ms(1_000));
+    assert!(changed(&mut duo, ms(1_100)).contains(&waiting));
+
+    // On a full budget, one long head takes nearly the whole reserve, so long trailers wait for its acknowledgement.
+    let (mut duo, [budget, _]) = Duo::unstarted(h3::Limits::default(), quic::Limits::DEFAULT);
+    let upload = duo.send(&post, later(), ms(0));
+    changed(&mut duo, ms(0));
+    let _full = squeeze(&budget, 0);
+    let long = [Field::new(b"x-long", &[b'x'; 3900]).unwrap()];
+    let head = Request {
+        fields: &long,
+        ..get(b"/")
+    };
+    duo.client.send(&mut duo.cq, &head, later(), ms(0)).unwrap().unwrap();
+    let ended = duo.client.finish_with_trailers(&mut duo.cq, upload, &long, ms(0));
+    assert_eq!(ended, Ok(false));
+    changed(&mut duo, ms(20));
+    assert!(changed(&mut duo, ms(40)).contains(&upload));
+
+    // The client closes QUIC while the server has a request.
+    let (stream, _) = duo.request(ms(40));
+    duo.server.changed(drop);
+    duo.cq.close(Code::NoError as u64, ms(40)).unwrap();
+    duo.transport(ms(40));
+    let mut ended = Vec::new();
+    duo.server.changed(|stream| ended.push(stream));
+    assert!(ended.contains(&stream));
 }
 
 /// RFC 9114, section 4.1.1: a client can reset a request at any time. The server here holds the
@@ -920,7 +1106,11 @@ fn each_early_hint_comes_in_order_before_the_final_head() {
                 end,
             )
             .unwrap();
+        client.changed(drop);
         transport((&mut cq, &mut sq), &mut client, &mut server, &mut requests);
+        let mut changed = Vec::new();
+        client.changed(|stream| changed.push(stream));
+        assert_eq!(changed, [stream], "the caller waits for this head");
     }
     for link in [&b"</a.css>"[..], b"</b.js>"] {
         assert_matches!(
@@ -1039,7 +1229,8 @@ fn a_full_budget_ends_no_connection_and_loses_no_response_of_the_server() {
         duo.serve(Vec::new(), 500..2000);
         for stream in sent {
             if let Some(head) = queued(duo.client.response(&mut duo.cq, stream, ms(2000))).unwrap() {
-                assert!(head.is_some(), "{stream:?} waits with {free} units");
+                let head = head.unwrap_or_else(|| panic!("{stream:?} waits with {free} units"));
+                assert_eq!(head.fields().count(), 2, "the length and the field of the handler");
                 assert_matches!(duo.collect(stream, ms(2000)), (body, Collect::Complete(None)) if body.len() == SMALL);
             }
         }

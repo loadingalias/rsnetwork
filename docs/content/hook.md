@@ -68,10 +68,10 @@ These rules hold for each connection:
 
 - `Established` and `Selected` come at most once, before `Closed`. A connection whose handshake
   fails gives only `Closed`. `Closed` comes once.
-- `Ended` comes at most once for each exchange, when the end of its body reaches the reader: after
-  the last byte that the application reads. A cancel gives `Reset`, and then `Ended` with
-  `End::Cancelled` when the body did not end before. An exchange that the application leaves
-  unread, with no cancel, gives no `Ended`.
+- `Ended` comes once for each exchange: after the last byte that the application reads, or when the
+  application leaves the exchange. Thus `Opened` minus `Ended` is the count of the exchanges in
+  flight. A cancel gives `Reset`, and then `Ended` with `End::Cancelled` when the body did not end
+  before. `Ended` can come after `Closed`, because the application can still read what arrived.
 - A client can open an exchange before its connection is established: over TLS, a request waits
   for the end of the handshake. An exchange in [early data](http3.md#send-a-request-as-early-data)
   starts before `Established` at both ends.

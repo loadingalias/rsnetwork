@@ -98,10 +98,13 @@ pub struct Consumer {
     /// The part whose bytes wait for a read.
     waiting: Option<Lease>,
     outcome: Option<Outcome>,
+    /// The [`Inflow`] has parts that come before the outcome.
+    more: bool,
     /// A read gave the outcome.
     given: bool,
     /// The body bytes that the consumer copied or gave so far.
     delivered: u64,
+    ends: Ends,
 }
 
 /// What [`Consumer::read_into`] did.
@@ -156,8 +159,10 @@ impl Consumer {
         Self {
             waiting: None,
             outcome: None,
+            more: false,
             given: false,
             delivered: 0,
+            ends: Ends::NONE,
         }
     }
 
@@ -177,6 +182,20 @@ impl Consumer {
     /// nothing.
     pub fn end(&mut self, outcome: Outcome) {
         self.outcome.get_or_insert(outcome);
+        self.tell();
+    }
+
+    /// Ends the body because its reader left: the bytes that wait drop.
+    pub(crate) fn cancel(&mut self) {
+        self.waiting = None;
+        self.end(Outcome::Cancelled);
+    }
+
+    /// Gives the end of the body to the hook through `ends`: now, when no byte waits before it, or
+    /// after the last byte that the application reads.
+    pub(crate) fn watch(&mut self, ends: Ends) {
+        self.ends = ends;
+        self.tell();
     }
 
     /// Copies the waiting bytes into the free capacity of `region`, as many as fit.
@@ -197,13 +216,10 @@ impl Consumer {
                 self.waiting = None;
             }
             self.delivered += copied as u64;
+            self.tell();
             return Read::Bytes(copied);
         }
-        self.given = self.outcome.is_some();
-        match &self.outcome {
-            Some(outcome) => Read::Done(outcome.clone()),
-            None => Read::Wait,
-        }
+        self.finish().map_or(Read::Wait, Read::Done)
     }
 
     /// Collects the waiting bytes into `region`, and the outcome after them. The free capacity of
@@ -247,12 +263,30 @@ impl Consumer {
             waiting.narrow(..max)?;
         }
         self.delivered += waiting.initialized() as u64;
+        self.tell();
         Some(waiting)
     }
 
     /// The terminal outcome of the body, after its last waiting byte, or `None` before it.
     pub fn outcome(&self) -> Option<&Outcome> {
-        self.waiting.is_none().then_some(self.outcome.as_ref()).flatten()
+        self.outcome.as_ref().filter(|_| self.waiting.is_none() && !self.more)
+    }
+
+    /// Gives the outcome to the hook, when no byte waits before it.
+    fn tell(&mut self) {
+        if self.waiting.is_none()
+            && !self.more
+            && let Some(outcome) = &self.outcome
+        {
+            self.ends.ended(outcome);
+        }
+    }
+
+    /// Gives the outcome to the application.
+    fn finish(&mut self) -> Option<Outcome> {
+        let outcome = self.outcome().cloned();
+        self.given = outcome.is_some();
+        outcome
     }
 
     /// Takes the waiting bytes as [`take`](Self::take) does, or gives the outcome after them, or
@@ -265,10 +299,7 @@ impl Consumer {
     pub(crate) fn next_at_most(&mut self, max: usize) -> Option<Part> {
         match self.take_at_most(max) {
             Some(data) => Some(Part::Data(data)),
-            None => {
-                self.given = self.outcome.is_some();
-                self.outcome().cloned().map(Part::End)
-            }
+            None => self.finish().map(Part::End),
         }
     }
 
@@ -340,7 +371,7 @@ impl fmt::Debug for Body {
 /// after them is copied into one charged buffer of the stream. Thus a peer that sends many small
 /// parts makes the stream hold no more than its receive window, and a slow reader keeps at most
 /// this many received regions of its connection.
-const VIEWS: usize = 4;
+const VIEWS: u8 = 4;
 
 /// The received body of one stream of a multiplexed connection, HTTP/2 or QUIC: views of the
 /// received regions in their order, then the bytes that the views had no place for, and the
@@ -351,30 +382,21 @@ const VIEWS: usize = 4;
 #[derive(Debug, Default)]
 pub(crate) struct Inflow {
     consumer: Consumer,
-    views: [Option<Lease>; VIEWS],
+    views: [Option<Lease>; VIEWS as usize],
     /// The first view, in the ring of `views`, and the number of views.
-    first: usize,
-    count: usize,
+    first: u8,
+    count: u8,
     /// The bytes after the views, and the charge of their capacity.
     spill: Option<(Vec<u8>, Permit)>,
-    /// The outcome that comes after the bytes that wait.
-    outcome: Option<Outcome>,
     /// The bytes that the peer sent.
     received: u64,
     /// The bytes that the stream discarded, with no read: their credit goes back at once.
     discarded: u64,
     /// The bytes whose credit went back to the peer.
     credited: u64,
-    ends: Ends,
 }
 
 impl Inflow {
-    /// Gives the end of the body to the hook through `ends`: now, when the consumer has it, or
-    /// when it comes.
-    pub(crate) fn watch(&mut self, ends: Ends) {
-        self.ends.arm(ends, self.consumer.outcome());
-    }
-
     /// Takes `data`, the next bytes of the body. Refuses with [`Kind::Overload`] when the budget
     /// cannot pay for the copy of a part that has no view: reset the stream.
     pub(crate) fn data(&mut self, data: Lease, budget: &Budget) -> Result<(), Error> {
@@ -383,7 +405,7 @@ impl Inflow {
             return Ok(());
         }
         if self.spill.is_none() && self.count < VIEWS {
-            self.views[(self.first + self.count) % VIEWS] = Some(data);
+            self.views[usize::from((self.first + self.count) % VIEWS)] = Some(data);
             self.count += 1;
         } else {
             let (mut bytes, charge) = match self.spill.take() {
@@ -419,60 +441,57 @@ impl Inflow {
 
     /// Whether no part and no end wait for a read.
     pub(crate) fn waits(&self) -> bool {
-        self.consumer.wants_data() && self.count == 0 && self.spill.is_none() && self.outcome.is_none()
+        self.consumer.wants_data() && !self.consumer.more
     }
 
     /// Takes the end of the body. The first end stays.
     pub(crate) fn end(&mut self, outcome: Outcome) {
-        self.outcome.get_or_insert(outcome);
+        self.consumer.end(outcome);
+        self.feed();
+    }
+
+    /// Ends the body because its reader left. The bytes that wait drop, and the next [`take_credit`](Self::take_credit)
+    /// gives their credit.
+    pub(crate) fn cancel(&mut self) {
+        self.views = Default::default();
+        self.count = 0;
+        self.spill = None;
+        self.discarded = self.received.saturating_sub(self.consumer.delivered());
+        self.consumer.cancel();
         self.feed();
     }
 
     /// Whether the end of the body came, also if bytes still wait for a read.
-    pub(crate) fn ended(&self) -> bool {
-        self.outcome.is_some() || self.consumer.outcome().is_some()
+    pub(crate) const fn ended(&self) -> bool {
+        self.consumer.outcome.is_some()
     }
 
-    /// The consumer, for the reads of the application. Call [`feed`](Self::feed) after each read.
+    /// The consumer, for the reads of the application. Call [`feed`](Self::feed) before the next read.
     pub(crate) fn consumer(&mut self) -> &mut Consumer {
         &mut self.consumer
     }
 
-    /// Gives the consumer the next part when it takes one, and the outcome after the last part.
+    /// Gives the consumer the next part when none waits there.
     pub(crate) fn feed(&mut self) {
-        if !self.consumer.wants_data() {
-            return;
-        }
-        let part = if self.count > 0 {
-            let view = self.views[self.first].take();
+        let consumer = &mut self.consumer;
+        if consumer.waiting.is_some() {
+            // The part before it waits for a read.
+        } else if self.count > 0 {
+            consumer.waiting = self.views[usize::from(self.first)].take();
             self.first = (self.first + 1) % VIEWS;
             self.count -= 1;
-            view
-        } else {
-            self.spill.take().and_then(|(bytes, charge)| {
-                let len = bytes.len() as u64;
-                let part = crate::message::charged(bytes, charge);
-                if part.is_none() {
-                    // The allocator refused the lease, so these bytes are gone: the body ends, and
-                    // their credit goes back to the peer.
-                    self.discarded = self.discarded.saturating_add(len);
-                    self.outcome = Some(Outcome::Cancelled);
-                }
-                part
-            })
-        };
-        match part {
-            Some(part) => {
-                let taken = self.consumer.data(part);
-                assert!(taken.is_ok(), "the consumer wants data");
-            }
-            None => {
-                if let Some(outcome) = self.outcome.take() {
-                    self.ends.ended(&outcome);
-                    self.consumer.end(outcome);
-                }
+        } else if let Some((bytes, charge)) = self.spill.take() {
+            let len = bytes.len() as u64;
+            consumer.waiting = crate::message::charged(bytes, charge);
+            if consumer.waiting.is_none() {
+                // The allocator refused the lease, so these bytes are gone: the body ends, and
+                // their credit goes back to the peer.
+                self.discarded = self.discarded.saturating_add(len);
+                consumer.outcome = Some(Outcome::Cancelled);
             }
         }
+        consumer.more = self.count > 0 || self.spill.is_some();
+        consumer.tell();
     }
 
     /// The bytes that the peer sent.
@@ -492,18 +511,6 @@ impl Inflow {
     /// Gives back the credit `bytes` that the peer did not get, for the next call.
     pub(crate) fn untake_credit(&mut self, bytes: u64) {
         self.credited = self.credited.saturating_sub(bytes);
-    }
-
-    /// Drops the bytes that wait, because the stream ends, and gives the credit of each byte that
-    /// the peer did not get back.
-    pub(crate) fn drop_rest(&mut self) -> u64 {
-        self.views = Default::default();
-        self.count = 0;
-        self.spill = None;
-        self.consumer = Consumer::new();
-        let due = self.received.saturating_sub(self.credited);
-        self.credited = self.received;
-        due
     }
 }
 

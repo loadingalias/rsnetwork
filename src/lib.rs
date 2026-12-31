@@ -104,6 +104,7 @@ pub mod qpack;
 pub mod quic;
 pub mod server;
 mod structured;
+mod table;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod value;

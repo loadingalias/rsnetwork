@@ -64,15 +64,9 @@ impl ResponseDeadline {
 
     /// The error of an exchange whose deadline `timer` came at `now`, from whether the response
     /// head came and whether the response ended.
-    pub(super) fn lapsed(
-        self,
-        timer: Option<Deadline>,
-        now: Instant,
-        (head, ended): (bool, bool),
-    ) -> Result<Option<Error>, Error> {
-        let reached = timer.map_or(Ok(false), |deadline| deadline.is_reached(now));
-        if !reached.map_err(|_| misuse("the time is not on the clock of the client"))? {
-            return Ok(None);
+    pub(super) fn lapsed(self, timer: Option<Deadline>, now: Instant, (head, ended): (bool, bool)) -> Option<Error> {
+        if timer?.is_reached(now) != Ok(true) {
+            return None;
         }
         let reason = if !head {
             "the deadline came before the response head"
@@ -81,7 +75,7 @@ impl ResponseDeadline {
         } else {
             self.body_expiry()
         };
-        Ok(Some(Error::new(Kind::Deadline, reason)))
+        Some(Error::new(Kind::Deadline, reason))
     }
 
     pub(super) fn progress(&mut self, now: Instant) {

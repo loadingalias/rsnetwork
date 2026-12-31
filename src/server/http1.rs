@@ -5,7 +5,7 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
 use super::{Delivery, Http, Protocol, Response};
-use crate::body::{Consumer, Outcome};
+use crate::body::Consumer;
 use crate::drive::{Accepted, Error, Kind, NO_PLACE, Outbound, misuse, places};
 use crate::h1::{self, Framing, RetainedRequest, ServerEvent};
 use crate::hpack::rest_due;
@@ -226,6 +226,8 @@ impl Http {
         let stream = Stream(h1.count);
         self.watch.opened(stream);
         self.watch.request_received(stream, &head);
+        let ends = self.watch.ends(stream);
+        self.h1().body.watch(ends);
         Ok(Some((stream, head)))
     }
 
@@ -381,17 +383,9 @@ impl Http {
         h1_of(&mut self.link).0.cancel();
         self.fail(error);
         self.watch.reset(stream);
-        self.h1_cancelled();
-        self.h1().state = State::Delivering;
-    }
-
-    /// Ends the request body that did not end with `Outcome::Cancelled`.
-    fn h1_cancelled(&mut self) {
-        let stream = Stream(self.h1().count);
-        if self.h1().body.outcome().is_none() {
-            self.watch.ended(stream, &Outcome::Cancelled);
-            self.h1().body.end(Outcome::Cancelled);
-        }
+        let h1 = self.h1();
+        h1.body.cancel();
+        h1.state = State::Delivering;
     }
 
     pub(super) fn h1_close(&mut self, stream: Stream) {
@@ -399,7 +393,9 @@ impl Http {
             return;
         }
         self.h1_cancel(stream);
-        self.h1().open = false;
+        let h1 = self.h1();
+        h1.body.cancel();
+        h1.open = false;
     }
 
     pub(super) fn h1_shutdown(&mut self, now: Instant) -> Result<(), Error> {
@@ -442,11 +438,7 @@ impl Http {
                 let taken = self.h1().body.data(data);
                 assert!(taken.is_ok(), "the server drives the body only when it takes a part");
             }
-            ServerEvent::End(outcome) => {
-                let stream = Stream(self.h1().count);
-                self.watch.ended(stream, &outcome);
-                self.h1().body.end(outcome);
-            }
+            ServerEvent::End(outcome) => self.h1().body.end(outcome),
         }
     }
 
@@ -456,9 +448,7 @@ impl Http {
         let h1 = self.h1();
         h1.changed = true;
         h1.fail(error, sent);
-        if h1.state == State::Exchange {
-            self.h1_cancelled();
-        }
+        h1.body.cancel();
         h1_of(&mut self.link).0.cancel();
     }
 }
