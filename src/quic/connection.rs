@@ -261,10 +261,6 @@ const EARLY_KEYS: u64 = memory::RECORD_KEY + memory::HEADER_KEY;
 /// The events of one rustls call that the engine keeps room for: a flight of the server, its key
 /// changes, and its session tickets.
 const EVENTS: usize = 16;
-/// The addresses of the peer that a stateless reset can come from, each with the connection ID
-/// that this end sent to it. They are the active path, the path that the connection left, and one
-/// path that the peer probes.
-pub(super) const RESET_ROUTES: usize = 3;
 /// The bytes of the datagram of a close that has a closing period: one 1-RTT packet. It has the
 /// longest connection ID and packet number, a CONNECTION_CLOSE frame of the transport with an
 /// empty reason, and the tag.
@@ -863,10 +859,6 @@ pub struct Connection {
     issuer: Option<Issuer>,
     random: &'static dyn rustls::crypto::SecureRandom,
     reset_mask: rscrypto::SecretBytes<32>,
-    /// The address and the connection ID of the peer of the newest datagrams of this end, the
-    /// newest first. A stateless reset from one of these addresses is valid with the token of its
-    /// connection ID (RFC 9000, section 10.3.1).
-    used: [Option<(SocketAddr, ConnectionId)>; RESET_ROUTES],
     /// The peer source ID in Initial and Handshake packets. Rotation only affects the data path.
     initial_peer: Option<ConnectionId>,
     facts: Option<Facts>,
@@ -1419,7 +1411,6 @@ impl Connection {
             issuer: None,
             random,
             reset_mask,
-            used: [None; RESET_ROUTES],
             initial_local: local_cid,
             initial_peer: None,
             facts: None,
@@ -2013,39 +2004,14 @@ impl Connection {
         }))
     }
 
-    /// Records a datagram to the address `peer` with the connection ID `dcid` of the peer, as the
-    /// newest pair. A pair of a retired connection ID leaves, and then the oldest pair.
-    fn sent_to(&mut self, peer: SocketAddr, dcid: ConnectionId) {
-        let newest = Some((peer, dcid));
-        if self.used[0] == newest {
-            return;
-        }
-        let mut used = [None; RESET_ROUTES];
-        used[0] = newest;
-        let older = self
-            .used
-            .into_iter()
-            .flatten()
-            .filter(|old| Some(*old) != newest && self.ids.peer(old.1).is_some());
-        for (slot, old) in used[1..].iter_mut().zip(older) {
-            *slot = Some(old);
-        }
-        self.used = used;
-    }
-
-    /// Each stateless reset that is valid for this connection. It has an address of the peer that
-    /// this end sent to, and the token of the connection ID that this end used there. A retired
-    /// connection ID has no token (RFC 9000, section 10.3.1).
-    pub(super) fn resets(&self) -> [Option<(SocketAddr, [u8; 16])>; RESET_ROUTES] {
-        self.used.map(|used| {
-            let (peer, id) = used?;
-            Some((peer, self.ids.peer(id)?.reset?))
-        })
-    }
-
     fn matches_reset(&self, tail: &[u8; 16], from: SocketAddr) -> bool {
         let key = self.reset_mask.as_bytes();
-        let mut tokens = self.resets().into_iter().flatten().filter(|(peer, _)| *peer == from);
+        let mut tokens = self
+            .ids
+            .resets()
+            .into_iter()
+            .flatten()
+            .filter(|(peer, _)| *peer == from);
         tokens.any(|(_, expected)| endpoint::reset_matches(key, &expected, tail))
     }
 

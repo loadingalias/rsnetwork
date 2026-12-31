@@ -38,6 +38,8 @@ use fixtures::{get, later, ok};
 const BODY_BYTES: u64 = 1 << 20;
 /// A response that one congestion window does not hold.
 const LARGE: usize = 256 << 10;
+/// The receive window of a stream, and the send limit of a connection, of [`Duo::narrow`].
+const WINDOW: usize = 64 << 10;
 
 /// An HTTP/3 client and server of the core, and their QUIC connections.
 struct Duo {
@@ -54,14 +56,32 @@ impl Duo {
 
     /// A pair whose client has the limits `limits`.
     fn of(limits: h3::Limits) -> Self {
-        let (mut duo, _) = Self::unstarted(limits);
+        let (mut duo, _) = Self::unstarted(limits, quic::Limits::DEFAULT);
+        duo.transport(ms(0));
+        duo
+    }
+
+    /// A pair whose QUIC connections hold at most [`WINDOW`] bytes of a stream to receive, and of
+    /// all streams to send.
+    fn narrow() -> Self {
+        let transport = quic::Limits {
+            stream_bytes_max: WINDOW as u64,
+            send_bytes_max: WINDOW as u64,
+            ..quic::Limits::DEFAULT
+        };
+        let (mut duo, _) = Self::unstarted(h3::Limits::default(), transport);
         duo.transport(ms(0));
         duo
     }
 
     /// A pair before its first frame, and the budgets of the client and of the server.
-    fn unstarted(limits: h3::Limits) -> (Self, [Budget; 2]) {
-        let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+    fn unstarted(limits: h3::Limits, transport: quic::Limits) -> (Self, [Budget; 2]) {
+        let setup = Setup {
+            client: transport,
+            server: transport,
+            ..Setup::default()
+        };
+        let mut pair = Pair::build(setup, usize::MAX, b"h3");
         let clock = ms(0).domain();
         let budgets = [pair.client_budget, pair.server_budget];
         let [ours, theirs] = &budgets;
@@ -198,9 +218,9 @@ impl Duo {
         assert_matches!(self.collect(sent, now), (body, Collect::Complete(None)) if body == b"done");
     }
 
-    /// Answers the requests of `due` and each new one in the milliseconds `during`. It tries a
-    /// response that waits again only when its stream changed, as a host does.
-    fn serve(&mut self, mut due: Vec<Stream>, during: core::ops::Range<u64>) {
+    /// Answers the requests of `due` and each new one in the milliseconds `during`. It tries a head or
+    /// a body that waits again only when its stream changed, as a host does.
+    fn serve(&mut self, due: Vec<Stream>, during: core::ops::Range<u64>) {
         // One head takes nearly the whole reserve of a connection on a full budget.
         let large = [b'x'; 3900];
         let fields = [Field::new(b"x-large", &large).unwrap()];
@@ -208,23 +228,27 @@ impl Duo {
             fields: &fields,
             ..ok(Some(4))
         };
+        let body = Lease::from(&b"done"[..]);
+        // Each stream, and whether its head went.
+        let mut due: Vec<_> = due.into_iter().map(|stream| (stream, false)).collect();
         let mut waiting = Vec::new();
         for at in during.step_by(20).map(ms) {
             while let Some((stream, _)) = self.server.request(&mut self.sq, at).unwrap() {
-                due.push(stream);
+                due.push((stream, false));
             }
-            for stream in due.drain(..) {
-                if !self.server.respond(&mut self.sq, stream, &response, at).unwrap() {
-                    waiting.push(stream);
-                    continue;
+            for (stream, mut head) in due.drain(..) {
+                head = head || self.server.respond(&mut self.sq, stream, &response, at).unwrap();
+                let written = head.then(|| queued(self.server.write(&mut self.sq, stream, &body, at)));
+                match written.unwrap_or(Ok(None)) {
+                    Ok(Some(())) => self.server.finish(&mut self.sq, stream, at).unwrap(),
+                    Ok(None) => waiting.push((stream, head)),
+                    // The client had no room for the response, and stopped it.
+                    Err(error) => assert_eq!(error.kind(), Kind::Partial),
                 }
-                let body = Lease::from(&b"done"[..]);
-                self.server.write(&mut self.sq, stream, &body, at).unwrap();
-                self.server.finish(&mut self.sq, stream, at).unwrap();
             }
             self.transport(at);
             self.server
-                .changed(|stream| due.extend(waiting.extract_if(.., |waits| *waits == stream)));
+                .changed(|stream| due.extend(waiting.extract_if(.., |waits| waits.0 == stream)));
         }
         assert!(due.is_empty() && waiting.is_empty(), "{waiting:?} wait for a change");
     }
@@ -970,7 +994,7 @@ fn a_full_budget_ends_no_connection_and_loses_no_response_of_the_server() {
     let priorities: [&'static [Field<'static>]; 8] = ["u=0", "u=1", "u=2", "u=3", "u=4", "u=5", "u=6", "u=7"]
         .map(|value| &*vec![Field::new(b"priority", value.as_bytes()).unwrap()].leak());
     for free in (0..8192).step_by(128) {
-        let (mut duo, budgets) = Duo::unstarted(h3::Limits::default());
+        let (mut duo, budgets) = Duo::unstarted(h3::Limits::default(), quic::Limits::DEFAULT);
         let full = budgets.each_ref().map(|budget| squeeze(budget, free));
         duo.transport(ms(0));
         let mut sent = Vec::new();
@@ -996,6 +1020,73 @@ fn a_full_budget_ends_no_connection_and_loses_no_response_of_the_server() {
             assert_matches!(duo.collect(stream, ms(2500)), (body, Collect::Complete(None)) if body == b"done");
         }
     }
+}
+
+/// The handler of a request can end before the client acknowledged the response. The place of the
+/// stream then comes back with that acknowledgement, so a connection has no last request.
+#[test]
+fn a_stream_that_its_handler_closed_leaves_with_the_acknowledgement_of_its_end() {
+    let mut duo = Duo::new();
+    duo.send(&get(b"/"), later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    duo.answer(stream, b"done", ms(0));
+    duo.server.close(stream);
+    assert_matches!(duo.server.delivery(stream), Some(Delivery::Sending { .. }));
+    for at in [0, 100].map(ms) {
+        duo.transport(at);
+    }
+    assert_matches!(duo.server.delivery(stream), None);
+}
+
+/// A handler can work on one part of a body for a long time. Its client goes on: the credit of that part
+/// goes back with the next drive, not with the next read.
+#[test]
+fn the_credit_of_a_part_goes_back_before_the_next_read() {
+    let mut duo = Duo::narrow();
+    let post = Request {
+        method: Method::POST,
+        length: Some(LARGE as u64),
+        ..get(b"/")
+    };
+    let sent = duo.send(&post, later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    let body = Lease::from(vec![b'x'; LARGE]);
+    duo.client.write(&mut duo.cq, sent, &body, ms(0)).unwrap();
+    duo.transport(ms(0));
+    assert_matches!(duo.server.next(&mut duo.sq, stream, ms(0)), Ok(Some(Part::Data(_))));
+    duo.server.changed(|_| {});
+    duo.transport(ms(0));
+    let mut more = false;
+    duo.server.changed(|other| more |= other == stream);
+    assert!(more, "the client waits for the next read of the server");
+}
+
+/// One response fills the send limit of QUIC, so the head of the next one waits, and its body is refused.
+/// When QUIC takes that head, the host learns in the same turn that the body has room, not after the
+/// round trip of the head.
+#[test]
+fn a_frame_that_quic_took_changes_its_stream_before_the_client_has_it() {
+    let mut duo = Duo::narrow();
+    let sent = [b"/a", b"/b"].map(|target| duo.send(&get(target), later(), ms(0)));
+    let [first, second] = sent.map(|_| duo.request(ms(0)).0);
+    duo.queue(&[first], ms(0));
+    let body = Lease::from(&b"done"[..]);
+    let respond = duo.server.respond(&mut duo.sq, second, &ok(Some(4)), ms(0));
+    assert_matches!(respond, Ok(true));
+    assert_matches!(queued(duo.server.write(&mut duo.sq, second, &body, ms(0))), Ok(None));
+    duo.server.changed(|_| {});
+    let mut room = false;
+    while !room {
+        duo.flight(ms(0));
+        assert_eq!(duo.heads(&sent[1..], ms(0)), [false]);
+        for datagram in sent_at(&mut duo.cq, ms(0)) {
+            for event in give_at(&mut duo.sq, &datagram, ms(0)) {
+                duo.server.event(&mut duo.sq, event, ms(0)).unwrap();
+            }
+        }
+        duo.server.changed(|stream| room |= stream == second);
+    }
+    duo.server.write(&mut duo.sq, second, &body, ms(0)).unwrap();
 }
 
 /// The next exchange that `mount` gives, with the transport between the tries.

@@ -812,8 +812,11 @@ impl Connection {
                 }
                 None
             }
+            quic::Event::Sent { stream } => {
+                self.out.sent(stream);
+                None
+            }
             quic::Event::Closed(_)
-            | quic::Event::Sent { .. }
             | quic::Event::Openable(_)
             | quic::Event::SideProbe(_)
             | quic::Event::Unreliable(_)

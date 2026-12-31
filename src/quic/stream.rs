@@ -21,6 +21,8 @@
 
 use core::fmt;
 use core::ops::Range;
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering::Relaxed;
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, Lease};
@@ -535,6 +537,10 @@ pub(super) struct Streams {
     free: u32,
     /// The identifier and the entry of each stream in use, sorted.
     index: VecDeque<(u64, u32)>,
+    /// The place in `index` that the last search for each direction found. The calls on one stream come
+    /// together, and HTTP/3 reads the credit of one unidirectional stream at each turn. A search has
+    /// `&self`, and a connection is `Sync`, so the places are atomic.
+    last: [AtomicUsize; 2],
     /// The places of `slots` and `index` that only a stream of this end takes.
     reserved: usize,
     remote: [Remote; 2],
@@ -627,6 +633,7 @@ impl Streams {
             slots: Vec::new(),
             free: NONE,
             index: VecDeque::new(),
+            last: [const { AtomicUsize::new(0) }; 2],
             reserved: 0,
             remote: [remote(config.streams[0]), remote(config.streams[1])],
             local: [local; 2],
@@ -737,8 +744,21 @@ impl Streams {
 
     /// The entry of stream `id`.
     fn find(&self, id: StreamId) -> Option<u32> {
-        let at = self.index.binary_search_by_key(&id.0, |&(id, _)| id).ok()?;
-        self.index.get(at).map(|&(_, slot)| slot)
+        self.at(id).ok().map(|at| self.index[at].1)
+    }
+
+    /// The place of stream `id` in the index, or the place where it goes.
+    fn at(&self, id: StreamId) -> Result<usize, usize> {
+        let last = &self.last[id.direction() as usize];
+        let at = last.load(Relaxed);
+        if self.index.get(at).is_some_and(|&(other, _)| other == id.0) {
+            return Ok(at);
+        }
+        let found = self.index.binary_search_by_key(&id.0, |&(id, _)| id);
+        if let Ok(at) = found {
+            last.store(at, Relaxed);
+        }
+        found
     }
 
     /// The entry of the open stream `id` of the application.
@@ -812,7 +832,7 @@ impl Streams {
             self.slots.push(stream);
             u32::try_from(self.slots.len() - 1).map_err(|_| Refused::Bound)?
         };
-        let at = self.index.partition_point(|&(other, _)| other < id.0);
+        let (Ok(at) | Err(at)) = self.at(id);
         self.index.insert(at, (id.0, slot));
         Ok(slot)
     }
@@ -1075,7 +1095,7 @@ impl Streams {
         if let Some(recv) = &mut self.slots[slot].recv {
             self.reassembly.clear(&mut recv.reorder);
         }
-        if let Ok(at) = self.index.binary_search_by_key(&id.0, |&(id, _)| id) {
+        if let Ok(at) = self.at(id) {
             self.index.remove(at);
         }
         let stream = &mut self.slots[slot];

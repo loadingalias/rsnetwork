@@ -780,7 +780,7 @@ pub(crate) fn grow<T>(list: &mut impl List<T>, count: usize, limit: usize) -> bo
 
 /// The place of stream `id` in `list`, which is in the order of the identifiers, or the place where it
 /// goes. The oldest stream often ends first. Two identifiers differ by at least `step`, so the distance to
-/// the first one gives the place of a stream with no gap before it. A new stream goes to the end. Only the
+/// the last one gives the place of a stream with no gap after it. A new stream goes to the end. Only the
 /// others need the search.
 #[inline]
 pub(crate) fn place<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) -> u64) -> Result<usize, usize> {
@@ -792,13 +792,12 @@ pub(crate) fn place<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) 
 
 #[inline(never)]
 fn search<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) -> u64) -> Result<usize, usize> {
-    let Some(ahead) = id.checked_sub(list.front().map_or(id, &key)) else {
-        return Err(0);
+    let Some(behind) = list.back().and_then(|last| key(last).checked_sub(id)) else {
+        return Err(list.len());
     };
-    let at = usize::try_from(ahead / step).unwrap_or(usize::MAX);
-    match list.get(at) {
-        Some(item) if key(item) == id => Ok(at),
-        None if list.back().is_none_or(|last| key(last) < id) => Err(list.len()),
+    let behind = usize::try_from(behind / step).unwrap_or(usize::MAX);
+    match list.len().checked_sub(1).and_then(|last| last.checked_sub(behind)) {
+        Some(at) if key(&list[at]) == id => Ok(at),
         _ => list.binary_search_by_key(&id, key),
     }
 }

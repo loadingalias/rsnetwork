@@ -36,6 +36,8 @@ struct Critical {
     /// The bytes that wait for [`Connection::flush`].
     bytes: WriteLoan<Vec<u8>>,
     waiting: bool,
+    /// The bytes before are not in a packet yet: the next ones wait, and go in one region. The bytes of
+    /// the encoder wait only until QUIC has those before, because the field sections need them.
     busy: bool,
     staged: u64,
     acknowledged: u64,
@@ -83,6 +85,8 @@ pub(super) struct Output {
     _reserve: Permit,
     /// The units of a frame that found no room, until the reserve has them.
     starved: Option<u64>,
+    /// The request whose frame left the queue in the last turn, for [`Connection::went`].
+    went: Option<StreamId>,
 }
 impl Output {
     pub(super) fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
@@ -108,6 +112,7 @@ impl Output {
             _reserve: charge.map_err(|_| ROOM)?,
             reserve: Budget::try_new(units).map_err(|_| ROOM)?,
             starved: None,
+            went: None,
         })
     }
     /// A frame of `bytes` bytes found no room. Gives `false` when the reserve can hold it: then
@@ -160,6 +165,12 @@ impl Output {
     pub(super) fn ack(&mut self, id: StreamId, offset: u64) {
         if let Some(k) = self.critical(id) {
             self.critical[k].acknowledged = offset;
+        }
+    }
+    /// The bytes of stream `id` are in a packet: the next ones of a critical stream can go.
+    pub(super) fn sent(&mut self, id: StreamId) {
+        if let Some(k) = self.critical(id) {
+            self.critical[k].busy = false;
         }
     }
     pub(super) fn wake(&mut self) {
@@ -505,6 +516,12 @@ impl Connection {
         starved.take_if(|units| reserve.available() >= *units).is_some()
     }
 
+    /// The request whose frame QUIC took in the last turn, or dropped with its stream: its next frame
+    /// has room.
+    pub(crate) fn went(&mut self) -> Option<StreamId> {
+        self.out.went.take()
+    }
+
     /// Queues one DATA frame of any length. Its payload keeps its original backing until QUIC
     /// releases it. QUIC takes the frame in parts as its send limit has room.
     pub fn data(&mut self, id: StreamId, data: &Lease, end: bool) -> Result<(), Error> {
@@ -683,6 +700,7 @@ impl Connection {
             && self.requests[i].settled
         {
             self.requests[i].queued = false;
+            self.out.went = Some(w.id);
             return Ok(());
         }
         let (storage, flow) = match critical {
@@ -709,12 +727,12 @@ impl Connection {
         q.send(w.id, data, all && w.fin)?;
         if critical == Some(ENCODER) {
             self.out.encoder_pending -= n as u64;
+            self.out.critical[ENCODER].busy = !all;
         }
         if all {
-            if let Some(k) = critical {
-                self.out.critical[k].busy = false;
-            } else if let Some(i) = request {
+            if let Some(i) = request {
                 self.requests[i].queued = false;
+                self.out.went = Some(w.id);
             }
         } else {
             if n == len {

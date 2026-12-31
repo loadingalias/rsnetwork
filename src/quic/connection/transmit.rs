@@ -527,7 +527,7 @@ impl Connection {
         }
         let Output { builder, records, .. } = output;
         let len = self.seal(Level::Data, builder, (number, dcid), now)?;
-        self.sent_to(peer, dcid);
+        self.ids.sent_to(peer, dcid);
         if record.is_none() {
             return Ok(Some(len));
         }
@@ -807,7 +807,7 @@ impl Connection {
         }
         let in_flight = eliciting || builder.room() < before_pad;
         let len = self.seal(level, builder, (number, dcid), now)?;
-        self.sent_to(self.paths.active.addresses.peer, dcid);
+        self.ids.sent_to(self.paths.active.addresses.peer, dcid);
         self.spaces[level as usize].history.ect_sent += u64::from(mark == Ecn::Ect0);
         // A bare ACK has a record of no bytes too: a later ACK of its space that covers it shows
         // that the path delivered between the packets around it, so a loss run across it breaks

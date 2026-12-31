@@ -1438,6 +1438,38 @@ fn a_stateless_reset_routes_from_each_address_that_the_connection_sent_to_with_i
     }
 }
 
+/// RFC 9000, section 10.3.1: the token of a connection ID that this end retired ends no connection.
+#[test]
+fn a_stateless_reset_with_the_token_of_a_retired_connection_id_is_not_valid() {
+    let (mut endpoint, handle, mut rogue) = listened(None);
+    let mut give = |datagram: &[u8], on: Path| {
+        endpoint
+            .with_connection(handle, |server| {
+                give_on(server, on, datagram);
+                answers_to(server, on)
+            })
+            .unwrap()
+    };
+    give(&rogue.data(&[issue(1, 0, 0x6b), issue(2, 0, 0x7c)]), path(4301));
+    // The client moves two times, and answers the challenge of each new path after one more datagram
+    // of the server there. So the server retires the connection ID of each path that it left.
+    for moved in [path(4400), path(4500)] {
+        for datagram in give(&rogue.data(&[Frame::Ping, Frame::Padding { len: 1200 }]), moved) {
+            rogue.receive(&datagram);
+        }
+        let data = rogue.challenges.pop().unwrap();
+        for frame in [Frame::Ping, Frame::PathResponse { data }] {
+            assert!(!give(&rogue.data(&[frame]), moved).is_empty());
+        }
+    }
+    for (from, token, valid) in [(path(4400), 0x6b, false), (path(4500), 0x7c, true)] {
+        let mut reset = [0x41; 43];
+        reset[27..].fill(token);
+        let route = endpoint.route(from, &reset, &mut [0; 1200], now()).unwrap();
+        assert_eq!(route == Route::Reset(handle), valid, "{token:x}");
+    }
+}
+
 #[test]
 fn the_first_datagram_from_a_preferred_address_asks_its_path_and_the_server_moves_after_a_packet_that_is_no_probe() {
     let preferred = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8443);

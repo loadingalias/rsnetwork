@@ -79,8 +79,10 @@ struct Exchange {
     closed: bool,
     /// The client stopped the response before it began.
     stopped: bool,
-    /// The stream changed since the last [`Http3::changed`].
+    /// The stream changed since the last [`Http3::changed`]: it is in [`Http3::changes`].
     changed: bool,
+    /// The stream can have work before the next drive: it is in [`Http3::work`].
+    marked: bool,
 }
 
 impl Exchange {
@@ -100,7 +102,8 @@ impl Exchange {
             cancel: None,
             closed: false,
             stopped: false,
-            changed: true,
+            changed: false,
+            marked: false,
         }
     }
 
@@ -113,7 +116,6 @@ impl Exchange {
         {
             out.error.get_or_insert(error);
         }
-        self.changed = true;
     }
 }
 
@@ -144,7 +146,14 @@ impl Exchange {
 pub struct Http3 {
     h3: h3::Connection,
     exchanges: VecDeque<Exchange>,
-    /// The most exchanges. The charge pays for the place of each one.
+    /// The streams whose request waits for [`request`](Self::request), the oldest first.
+    fresh: VecDeque<Stream>,
+    /// The streams that can have work before the next drive. Work comes from a call or an event of a
+    /// stream, or when its frame went. So a drive visits these, and not each stream that waits.
+    work: VecDeque<Stream>,
+    /// The streams that changed since the last [`changed`](Self::changed).
+    changes: VecDeque<Stream>,
+    /// The most exchanges. The charge pays for the place of each one in each list.
     limit: usize,
     _charge: Permit,
     /// The QUIC event that the engine did not take yet.
@@ -178,8 +187,11 @@ impl Http3 {
         Ok(Self {
             h3,
             exchanges: VecDeque::new(),
+            fresh: VecDeque::new(),
+            work: VecDeque::new(),
+            changes: VecDeque::new(),
             limit: limits.requests,
-            _charge: places::<Exchange>(limits.requests, budget).ok_or(NO_PLACE)?,
+            _charge: places::<(Exchange, [Stream; 3])>(limits.requests, budget).ok_or(NO_PLACE)?,
             input: None,
             clock,
             budget: budget.clone(),
@@ -205,7 +217,7 @@ impl Http3 {
             let exchange = &mut self.exchanges[index];
             exchange.acknowledged = offset;
             exchange.complete |= end;
-            exchange.changed = true;
+            self.touch(index);
         }
         match event {
             quic::Event::Closed(result) => self.end(result),
@@ -231,18 +243,18 @@ impl Http3 {
     pub fn request(&mut self, q: &mut quic::Connection, now: Instant) -> Result<Option<(Stream, RequestHead)>, Error> {
         self.check(now)?;
         self.pump(q, now)?;
-        for exchange in &mut self.exchanges {
-            if let Stage::Fresh(_) = exchange.stage
-                && let Stage::Fresh(head) = mem::replace(&mut exchange.stage, Stage::Given)
-            {
-                let stream = Stream(exchange.id.get());
-                self.watch.opened(stream);
-                self.watch.request_received(stream, &head);
-                exchange.inflow.watch(self.watch.ends(stream));
-                return Ok(Some((stream, head)));
-            }
-        }
-        Ok(None)
+        let Some(stream) = self.fresh.pop_front() else {
+            return Ok(None);
+        };
+        let index = self.find(stream).ok_or(NOT_OPEN)?;
+        let exchange = &mut self.exchanges[index];
+        let Stage::Fresh(head) = mem::replace(&mut exchange.stage, Stage::Given) else {
+            return Err(NOT_OPEN);
+        };
+        self.watch.opened(stream);
+        self.watch.request_received(stream, &head);
+        exchange.inflow.watch(self.watch.ends(stream));
+        Ok(Some((stream, head)))
     }
 
     each_end!("Refuses with [`Kind::Misuse`] when the stream is not open.");
@@ -257,6 +269,7 @@ impl Http3 {
         if exchange.expect == Expect::Waits {
             exchange.expect = Expect::Owed;
         }
+        self.mark(index);
         self.pump(q, now)
     }
 
@@ -393,6 +406,7 @@ impl Http3 {
         if let Some(out) = &mut self.exchanges[index].out {
             out.finished = true;
         }
+        self.mark(index);
         self.pump(q, now)
     }
 
@@ -445,6 +459,7 @@ impl Http3 {
         }
         exchange.cancel = Some(Code::RequestCancelled);
         exchange.end(Outcome::Cancelled, CANCELLED);
+        self.touch(index);
     }
 
     /// A write of `stream` waits for the frame before.
@@ -477,6 +492,7 @@ impl Http3 {
             if exchange.out.is_none_or(|out| !out.finished) {
                 self.cancel(stream);
             }
+            self.mark(index);
         }
     }
 
@@ -520,12 +536,8 @@ impl Http3 {
         }
         self.shutdown = earliest(self.shutdown, Some(deadline));
         self.goaway = true;
-        for exchange in &mut self.exchanges {
-            if matches!(exchange.stage, Stage::Fresh(_)) {
-                exchange.stage = Stage::Refused;
-                exchange.cancel = Some(Code::RequestRejected);
-                exchange.end(Outcome::Cancelled, CANCELLED);
-            }
+        while let Some(stream) = self.fresh.pop_front() {
+            self.reject(stream);
         }
         self.pump(q, now)
     }
@@ -534,9 +546,10 @@ impl Http3 {
     /// of its body, room for its next frame, an acknowledgement, or its end. The end of the
     /// connection changes each stream.
     pub fn changed(&mut self, mut each: impl FnMut(Stream)) {
-        for exchange in &mut self.exchanges {
-            if mem::take(&mut exchange.changed) {
-                each(Stream(exchange.id.get()));
+        while let Some(stream) = self.changes.pop_front() {
+            if let Some(index) = self.find(stream) {
+                self.exchanges[index].changed = false;
+                each(stream);
             }
         }
     }
@@ -616,10 +629,46 @@ impl Http3 {
             exchange.expect = Expect::Owed;
         }
         exchange.inflow.feed();
+        self.mark(index);
         if !self.ended {
             self.pump(q, now)?;
         }
-        self.given(stream)
+        let index = self.given(stream)?;
+        // The caller now reads a part: its credit goes back before the next drive.
+        self.mark(index);
+        Ok(index)
+    }
+
+    /// Records that the exchange at `index` can have work before the next drive.
+    fn mark(&mut self, index: usize) {
+        let exchange = &mut self.exchanges[index];
+        if !mem::replace(&mut exchange.marked, true) {
+            self.work.push_back(Stream(exchange.id.get()));
+        }
+    }
+
+    /// Records that the exchange at `index` changed, for [`changed`](Self::changed) and for the next drive.
+    fn touch(&mut self, index: usize) {
+        self.mark(index);
+        let exchange = &mut self.exchanges[index];
+        if !mem::replace(&mut exchange.changed, true) {
+            self.changes.push_back(Stream(exchange.id.get()));
+        }
+    }
+
+    fn touch_all(&mut self) {
+        (0..self.exchanges.len()).for_each(|index| self.touch(index));
+    }
+
+    /// Rejects the request of `stream`, which the application did not see.
+    fn reject(&mut self, stream: Stream) {
+        if let Some(index) = self.find(stream) {
+            let exchange = &mut self.exchanges[index];
+            exchange.stage = Stage::Refused;
+            exchange.cancel = Some(Code::RequestRejected);
+            exchange.end(Outcome::Cancelled, CANCELLED);
+            self.touch(index);
+        }
     }
 
     /// Drives the engine until it waits: the work of the streams first, then each event.
@@ -640,13 +689,22 @@ impl Http3 {
             if q.negotiated().is_some() {
                 self.watch.ready(Version::Http3);
             }
+            if let Some(id) = self.h3.went()
+                && let Some(index) = self.find(Stream(id.get()))
+            {
+                self.exchanges[index].chunk = false;
+                self.touch(index);
+            }
             match step {
                 Step::Wait => {
                     if self.h3.regained() {
-                        self.exchanges.iter_mut().for_each(|exchange| exchange.changed = true);
+                        self.touch_all();
                     }
                     if self.h3.at_rest() {
                         rest(&mut self.exchanges);
+                        rest(&mut self.fresh);
+                        rest(&mut self.work);
+                        rest(&mut self.changes);
                     }
                     if self.shutdown.is_some() && self.h3.drained() {
                         self.close_quic(q, now);
@@ -680,6 +738,7 @@ impl Http3 {
         for exchange in &mut self.exchanges {
             exchange.end(Outcome::Cancelled, error);
         }
+        self.touch_all();
         self.close_quic(q, now);
     }
 
@@ -697,18 +756,20 @@ impl Http3 {
         if self.goaway && self.h3.goaway().is_ok() {
             self.goaway = false;
         }
-        let mut index = 0;
-        while index < self.exchanges.len() {
+        for _ in 0..self.work.len() {
+            let Some(index) = self.work.pop_front().and_then(|stream| self.find(stream)) else {
+                continue;
+            };
             let Self {
-                h3, exchanges, input, ..
+                h3,
+                exchanges,
+                changes,
+                input,
+                ..
             } = self;
             let exchange = &mut exchanges[index];
             let id = exchange.id;
-            let queued = h3.sent(id).is_some_and(|(_, queued)| queued);
-            if exchange.chunk && !queued {
-                exchange.chunk = false;
-                exchange.changed = true;
-            }
+            exchange.marked = false;
             if let Some(code) = exchange.cancel.take() {
                 h3.abort(q, id, code)?;
             }
@@ -746,10 +807,10 @@ impl Http3 {
                     h3.stop_reading(q, id)?;
                 }
             }
-            if done && !h3::waits_for(input.as_ref(), id) && h3.retire(q, id)? {
-                exchanges.remove(index);
-            } else {
-                index += 1;
+            if done && h3::waits_for(input.as_ref(), id) {
+                self.mark(index);
+            } else if done && h3.retire(q, id)? && exchanges.remove(index).is_some_and(|exchange| exchange.changed) {
+                changes.retain(|other| other.0 != id.get());
             }
         }
         Ok(())
@@ -758,16 +819,24 @@ impl Http3 {
     /// Adds `exchange` in the order of the identifiers, and gives its index. Refuses when the allocator
     /// has no space for it.
     fn push(&mut self, exchange: Exchange) -> Result<usize, Error> {
-        let count = self.exchanges.len() + 1;
+        let (count, limit) = (self.exchanges.len() + 1, self.limit);
         assert!(
-            count <= self.limit,
+            count <= limit,
             "the engine carries at most as many requests as the table holds"
         );
-        if !grow(&mut self.exchanges, count, self.limit) {
+        if !(grow(&mut self.exchanges, count, limit)
+            && grow(&mut self.fresh, count, limit)
+            && grow(&mut self.work, count, limit)
+            && grow(&mut self.changes, count, limit))
+        {
             return Err(NO_PLACE);
+        }
+        if matches!(exchange.stage, Stage::Fresh(_)) {
+            self.fresh.push_back(Stream(exchange.id.get()));
         }
         let (Ok(index) | Err(index)) = place(&self.exchanges, exchange.id.get(), 4, |exchange| exchange.id.get());
         self.exchanges.insert(index, exchange);
+        self.touch(index);
         Ok(index)
     }
 
@@ -802,14 +871,15 @@ impl Http3 {
             // A stream that the engine refused before its head still needs its retire.
             None => self.push(Exchange::new(id, Stage::Refused, self.body_bytes))?,
         };
+        self.touch(index);
         let exchange = &mut self.exchanges[index];
-        exchange.changed = true;
         match part {
             // The application did not take the request, so the server did no work for it: the
             // request is rejected (RFC 9114, section 4.1.1).
             None if matches!(exchange.stage, Stage::Fresh(_)) => {
-                exchange.stage = Stage::Refused;
-                exchange.cancel = Some(Code::RequestRejected);
+                let stream = Stream(id.get());
+                self.fresh.retain(|&other| other != stream);
+                self.reject(stream);
             }
             None => {
                 // The client reads no `100`.
@@ -874,5 +944,6 @@ impl Http3 {
                 error,
             );
         }
+        self.touch_all();
     }
 }

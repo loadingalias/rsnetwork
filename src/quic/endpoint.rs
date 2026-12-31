@@ -19,7 +19,7 @@ use rstypes::time::Instant;
 use rustls::crypto::SecureRandom;
 use table::Table;
 
-use super::connection::RESET_ROUTES;
+use super::cid::{RESET_ROUTES, Resets};
 use super::packet::ProtectionVersion::V1;
 use super::packet::{self, Header, Kind as PacketKind};
 use super::{Connection, ConnectionId, Limits, Path};
@@ -148,7 +148,7 @@ struct Registered {
     /// The routes of a stateless reset that this connection has in the table. Each one is an
     /// address of the peer that the connection sent to, with the token of the connection ID that
     /// it used there.
-    resets: [Option<(SocketAddr, [u8; 16])>; RESET_ROUTES],
+    resets: Resets,
     _storage: Permit,
 }
 
@@ -515,8 +515,8 @@ impl Endpoint {
             self.routes.remove(&initial, h.slot);
             self.handshakes -= 1;
         }
-        let (resets, held) = (entry.connection.resets(), entry.resets);
-        if resets != held {
+        if let Some(resets) = entry.connection.ids.changed_resets() {
+            let held = entry.resets;
             for (peer, token) in held.into_iter().flatten().filter(|old| !resets.contains(&Some(*old))) {
                 self.routes.remove(&Key::Reset(peer, token), h.slot);
                 self.resets -= 1;

@@ -1,5 +1,7 @@
 //! The active connection IDs in each direction and the control frames that keep them in sync.
 
+use core::net::SocketAddr;
+
 use super::endpoint::Token;
 use super::frame::Frame;
 use super::recovery::{Output, Record};
@@ -12,6 +14,12 @@ pub const CONNECTION_IDS_MAX: u8 = 8;
 const PLACES: usize = CONNECTION_IDS_MAX as usize;
 /// The smallest limit of active IDs, which each end allows (RFC 9000, section 18.2).
 const LIMIT_MIN: usize = 2;
+/// The addresses of the peer that a stateless reset can come from, each with the connection ID
+/// that this end sent to it. They are the active path, the path that the connection left, and one
+/// path that the peer probes.
+pub(super) const RESET_ROUTES: usize = 3;
+/// The stateless resets that are valid for a connection: an address and a token of the peer.
+pub(super) type Resets = [Option<(SocketAddr, [u8; 16])>; RESET_ROUTES];
 
 #[derive(Clone, Copy)]
 pub(super) struct Id {
@@ -39,6 +47,13 @@ pub(super) struct Ids {
     changed: bool,
     /// The IDs of the peer. The first `keep` places hold them.
     remote: [Option<Id>; PLACES],
+    /// The address and the connection ID of the peer of the newest datagrams of this end, the
+    /// newest first. A stateless reset from one of these addresses is valid with the token of its
+    /// connection ID (RFC 9000, section 10.3.1).
+    used: [Option<(SocketAddr, ConnectionId)>; RESET_ROUTES],
+    /// Whether the resets changed after the endpoint took them: with a datagram to a new pair, or a
+    /// retired ID. A new ID has no datagram yet, and a client gives no token with its first one.
+    moved: bool,
     /// The IDs of the peer that this end keeps: its own limit.
     keep: usize,
     /// The IDs that this end issues: the smaller of its own limit and the limit of the peer, or
@@ -67,6 +82,8 @@ impl Ids {
             local: [None; PLACES],
             changed: true,
             remote: [None; PLACES],
+            used: [None; RESET_ROUTES],
+            moved: false,
             keep: usize::from(keep),
             issue: LIMIT_MIN,
             prior: 0,
@@ -100,6 +117,41 @@ impl Ids {
     /// Whether `id` is a live ID of this end. Each packet asks, so this reads the IDs in place.
     pub(super) fn issues(&self, id: ConnectionId) -> bool {
         self.local.iter().flatten().any(|local| local.id.id == id)
+    }
+
+    /// Records a datagram to the address `peer` with the connection ID `dcid` of the peer, as the
+    /// newest pair. A pair of a retired connection ID leaves, and then the oldest pair.
+    pub(super) fn sent_to(&mut self, peer: SocketAddr, dcid: ConnectionId) {
+        let newest = Some((peer, dcid));
+        if self.used[0] == newest {
+            return;
+        }
+        let mut used = [None; RESET_ROUTES];
+        used[0] = newest;
+        let older = self
+            .used
+            .into_iter()
+            .flatten()
+            .filter(|old| Some(*old) != newest && self.peer(old.1).is_some());
+        for (slot, old) in used[1..].iter_mut().zip(older) {
+            *slot = Some(old);
+        }
+        (self.used, self.moved) = (used, true);
+    }
+
+    /// Each stateless reset that is valid for this connection. It has an address of the peer that
+    /// this end sent to, and the token of the connection ID that this end used there. A retired
+    /// connection ID has no token (RFC 9000, section 10.3.1).
+    pub(super) fn resets(&self) -> Resets {
+        self.used.map(|used| {
+            let (peer, id) = used?;
+            Some((peer, self.peer(id)?.reset?))
+        })
+    }
+
+    /// The valid resets when they can differ from those of the last call. Each step of a connection asks.
+    pub(super) fn changed_resets(&mut self) -> Option<Resets> {
+        core::mem::take(&mut self.moved).then(|| self.resets())
     }
 
     pub(super) fn first_peer(&mut self, id: ConnectionId, reset: Option<[u8; 16]>) {
@@ -214,6 +266,7 @@ impl Ids {
             .find(|p| p.is_some_and(|p| p.sequence == sequence))
         {
             *slot = None;
+            self.moved = true;
         }
         Ok(())
     }
