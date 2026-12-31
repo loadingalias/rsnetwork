@@ -25,6 +25,9 @@ use crate::drive::{Ecn, Error, Kind, TurnLimits, Work};
 pub(super) const NO_ROOM: Error = Error::new(Kind::Overload, "the budget refused QUIC recovery state");
 const PATHS_SPENT: Error = Error::new(Kind::Overload, "the QUIC connection used each of its path tags");
 const GRANULARITY: Duration = Duration::from_millis(1);
+/// The time that the ACK of a 1-RTT packet waits for a packet that carries it (RFC 9000, section 13.2.1): the
+/// 25 ms that this end declares, less the time by which a timer of the host can be late.
+pub(crate) const ACK_WAIT: Duration = Duration::from_millis(20);
 /// The round-trip time before the first sample. It gives a first probe timeout of 300 ms, as in
 /// Chrome and Firefox. The 333 ms that RFC 9002 recommends (section 6.2.2) give 1 s: after some
 /// losses in a row, a server forgets the handshake in the silence between two probes.
@@ -381,7 +384,13 @@ pub(super) struct Received {
     largest_at: Option<Instant>,
     window: u64,
     charge: Charge,
+    /// An ACK goes in the next datagram, alone if nothing else goes.
     pub(super) due: bool,
+    /// The ACK of one packet goes in the next packet, and is due at this time at the latest.
+    pub(super) waits: Option<Instant>,
+    /// A packet came late, after a gap, or with a mark of congestion, and no ACK said so yet: the next one
+    /// does not wait.
+    urgent: bool,
     ecn: EcnCounts,
 }
 
@@ -395,6 +404,8 @@ impl Received {
             window,
             charge: Charge::new(budget),
             due: false,
+            waits: None,
+            urgent: false,
             ecn: EcnCounts::default(),
         }
     }
@@ -409,9 +420,11 @@ impl Received {
             && (number >= self.newest.start || number < self.floor || older(number).is_some_and(|r| r.start <= number))
     }
 
-    /// Commits a packet only after the engine accepts all its frames.
-    pub(super) fn accept(&mut self, number: u64, now: Instant, eliciting: bool, mark: Ecn) {
+    /// Commits a packet only after the engine accepts all its frames. `wait` is the time that the ACK which
+    /// it elicits can wait, and `None` when it elicits none.
+    pub(super) fn accept(&mut self, number: u64, now: Instant, wait: Option<Duration>, mark: Ecn) {
         let end = number + 1;
+        self.urgent |= number != self.newest.end || mark == Ecn::Ce;
         if end > self.newest.end {
             self.largest_at = Some(now);
             if number == self.newest.end {
@@ -448,7 +461,14 @@ impl Received {
             Ecn::Ce => self.ecn.ce += 1,
             Ecn::NotEct => {}
         }
-        self.due |= eliciting;
+        if let Some(wait) = wait
+            && !self.due
+        {
+            // The second packet in a row gets the ACK of both at once (RFC 9000, section 13.2.2).
+            let alone = self.waits.is_none() && !self.urgent && !wait.is_zero();
+            self.waits = now.checked_add(wait).ok().filter(|_| alone);
+            self.due = self.waits.is_none();
+        }
     }
 
     /// Keeps `range` as the older range `at`. When the budget has no room for one more, the oldest
@@ -475,9 +495,10 @@ impl Received {
         self.charge.rest(&mut self.older);
     }
 
-    /// Writes the newest ranges that fit. The delay uses the default exponent of three.
-    pub(super) fn write(&mut self, builder: &mut Builder<'_>, now: Instant) -> Result<(), Error> {
-        if !self.due {
+    /// Writes the newest ranges that fit beside the `kept` bytes of the next frame. The delay uses the
+    /// default exponent of three.
+    pub(super) fn write(&mut self, builder: &mut Builder<'_>, now: Instant, kept: usize) -> Result<(), Error> {
+        if !self.due && self.waits.is_none() {
             return Ok(());
         }
         let at = self.largest_at.expect("an ACK has a received packet");
@@ -485,7 +506,12 @@ impl Received {
         let delay = u64::try_from(elapsed.as_micros() / 8)
             .unwrap_or(VARINT_MAX)
             .min(VARINT_MAX);
-        self.due = !builder.write_ack(|out| self.encode(out, delay));
+        self.due = !builder.write_ack(|out| {
+            let room = out.len().checked_sub(kept)?;
+            self.encode(&mut out[..room], delay)
+        });
+        self.urgent = self.due;
+        self.waits = None;
         Ok(())
     }
 

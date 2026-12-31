@@ -38,6 +38,8 @@ use fixtures::{get, later, ok};
 const BODY_BYTES: u64 = 1 << 20;
 /// A response that one congestion window does not hold.
 const LARGE: usize = 256 << 10;
+/// A response that goes as a copy after its head.
+const SMALL: usize = 1000;
 /// The receive window of a stream, and the send limit of a connection, of [`Duo::narrow`].
 const WINDOW: usize = 64 << 10;
 
@@ -112,18 +114,31 @@ impl Duo {
     }
 
     /// One flight at `now`: the datagrams that the congestion window of the server lets go reach
-    /// the client.
-    fn flight(&mut self, now: Instant) {
+    /// the client. Gives their number.
+    fn flight(&mut self, now: Instant) -> usize {
         for event in driven_at(&mut self.sq, now) {
             self.server.event(&mut self.sq, event, now).unwrap();
         }
         self.server.drive(&mut self.sq, now).unwrap();
-        for datagram in sent_at(&mut self.sq, now) {
-            for event in give_at(&mut self.cq, &datagram, now) {
+        let datagrams = sent_at(&mut self.sq, now);
+        for datagram in &datagrams {
+            for event in give_at(&mut self.cq, datagram, now) {
                 self.client.event(&mut self.cq, event, now).unwrap();
             }
         }
         self.client.drive(&mut self.cq, now).unwrap();
+        datagrams.len()
+    }
+
+    /// The datagrams of the client at `now` reach the server, with no drive. Gives their number.
+    fn request_flight(&mut self, now: Instant) -> usize {
+        let datagrams = sent_at(&mut self.cq, now);
+        for datagram in &datagrams {
+            for event in give_at(&mut self.sq, datagram, now) {
+                self.server.event(&mut self.sq, event, now).unwrap();
+            }
+        }
+        datagrams.len()
     }
 
     /// Queues a response of 256 KiB to each request, in the order of `streams`, with no packet
@@ -218,17 +233,18 @@ impl Duo {
         assert_matches!(self.collect(sent, now), (body, Collect::Complete(None)) if body == b"done");
     }
 
-    /// Answers the requests of `due` and each new one in the milliseconds `during`. It tries a head or
-    /// a body that waits again only when its stream changed, as a host does.
+    /// Answers the requests of `due` and each new one in the milliseconds `during`, each second one in one
+    /// call. It tries a response, a head, or a body that waits again only when its stream changed, as a host
+    /// does.
     fn serve(&mut self, due: Vec<Stream>, during: core::ops::Range<u64>) {
         // One head takes nearly the whole reserve of a connection on a full budget.
         let large = [b'x'; 3900];
         let fields = [Field::new(b"x-large", &large).unwrap()];
         let response = Response {
             fields: &fields,
-            ..ok(Some(4))
+            ..ok(Some(SMALL as u64))
         };
-        let body = Lease::from(&b"done"[..]);
+        let body = Lease::from(vec![b'x'; SMALL]);
         // Each stream, and whether its head went.
         let mut due: Vec<_> = due.into_iter().map(|stream| (stream, false)).collect();
         let mut waiting = Vec::new();
@@ -237,10 +253,17 @@ impl Duo {
                 due.push((stream, false));
             }
             for (stream, mut head) in due.drain(..) {
-                head = head || self.server.respond(&mut self.sq, stream, &response, at).unwrap();
-                let written = head.then(|| queued(self.server.write(&mut self.sq, stream, &body, at)));
+                let (server, q) = (&mut self.server, &mut self.sq);
+                if stream.id() % 8 == 0 {
+                    if !server.respond_with(q, stream, Status::OK, &fields, &body, at).unwrap() {
+                        waiting.push((stream, false));
+                    }
+                    continue;
+                }
+                head = head || server.respond(q, stream, &response, at).unwrap();
+                let written = head.then(|| queued(server.write(q, stream, &body, at)));
                 match written.unwrap_or(Ok(None)) {
-                    Ok(Some(())) => self.server.finish(&mut self.sq, stream, at).unwrap(),
+                    Ok(Some(())) => server.finish(q, stream, at).unwrap(),
                     Ok(None) => waiting.push((stream, head)),
                     // The client had no room for the response, and stopped it.
                     Err(error) => assert_eq!(error.kind(), Kind::Partial),
@@ -319,6 +342,8 @@ fn each_hook_event_of_http3_comes_once_at_its_code_point() {
     assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"one");
     duo.client.close(&mut duo.cq, ms(0)).unwrap();
     duo.transport(ms(0));
+    // The server acknowledged the GOAWAY, and the client closed QUIC.
+    duo.transport(ms(20));
 
     let all = events::all();
     let first = |wanted| {
@@ -433,28 +458,34 @@ fn a_complete_delivery_needs_the_acknowledgement_of_each_byte_and_a_stop_after_t
         })
     );
     duo.transport(ms(0));
-    assert_eq!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
     assert_eq!(duo.response(a, ms(0)).unwrap().status(), Status::OK);
     assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"hello");
+    // The client has the whole response, and its acknowledgement waits.
+    assert_matches!(
+        duo.server.delivery(stream),
+        Some(Delivery::Sending { finished: true, .. })
+    );
+    duo.transport(ms(20));
+    assert_eq!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 5 }));
     duo.server.close(stream);
 
     // The handler finishes a large body, and the client cancels after its first part.
-    let b = duo.send(&get(b"/b"), later(), ms(10));
-    let (stream, _) = duo.request(ms(10));
+    let b = duo.send(&get(b"/b"), later(), ms(30));
+    let (stream, _) = duo.request(ms(30));
     let part = Lease::from(vec![b'x'; 1 << 14]);
     assert!(
         duo.server
-            .respond(&mut duo.sq, stream, &ok(Some(3 << 14)), ms(10))
+            .respond(&mut duo.sq, stream, &ok(Some(3 << 14)), ms(30))
             .unwrap()
     );
-    duo.server.write(&mut duo.sq, stream, &part, ms(10)).unwrap();
-    duo.transport(ms(10));
-    duo.response(b, ms(10)).unwrap();
+    duo.server.write(&mut duo.sq, stream, &part, ms(30)).unwrap();
+    duo.transport(ms(30));
+    duo.response(b, ms(30)).unwrap();
     duo.client.cancel(b);
-    duo.transport(ms(20));
+    duo.transport(ms(40));
     for _ in 0..2 {
         assert_matches!(
-            duo.server.write(&mut duo.sq, stream, &part, ms(20)),
+            duo.server.write(&mut duo.sq, stream, &part, ms(40)),
             Err(error) if error.kind() == Kind::Partial
         );
     }
@@ -626,8 +657,8 @@ fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_e
         requests: 1,
         ..h3::Limits::default()
     });
-    let full = |duo: &mut Duo| {
-        let sent = duo.client.send(&mut duo.cq, &get(b"/"), later(), ms(0));
+    let full = |duo: &mut Duo, now| {
+        let sent = duo.client.send(&mut duo.cq, &get(b"/"), later(), now);
         sent.unwrap().is_none()
     };
     // A response with no body, before the end of the upload.
@@ -640,33 +671,34 @@ fn a_new_request_takes_the_place_of_an_exchange_only_after_its_caller_read_the_e
     let (stream, _) = duo.request(ms(0));
     duo.answer(stream, b"", ms(0));
     duo.transport(ms(0));
-    assert!(full(&mut duo), "the response waits for its caller");
+    assert!(full(&mut duo, ms(0)), "the response waits for its caller");
     assert_eq!(duo.response(upload, ms(0)).unwrap().status().code(), 200);
     assert_matches!(duo.collect(upload, ms(0)), (_, Collect::Complete(None)));
-    assert!(full(&mut duo), "the upload goes on");
+    assert!(full(&mut duo, ms(0)), "the upload goes on");
     duo.client.finish(&mut duo.cq, upload, ms(0)).unwrap();
     duo.transport(ms(0));
-    // The last bytes of a body, and then its end.
-    let body = duo.send(&get(b"/"), later(), ms(0));
-    let (stream, _) = duo.request(ms(0));
-    duo.answer(stream, b"body", ms(0));
-    duo.transport(ms(0));
-    duo.response(body, ms(0)).unwrap();
-    assert_matches!(duo.client.next(&mut duo.cq, body, ms(0)), Ok(Some(Part::Data(data))) if data.bytes() == b"body");
-    assert!(full(&mut duo), "the end waits for its caller");
+    // The acknowledgement of the upload, the last bytes of a body, and then its end.
+    let now = ms(20);
+    let body = duo.send(&get(b"/"), later(), now);
+    let (stream, _) = duo.request(now);
+    duo.answer(stream, b"body", now);
+    duo.transport(now);
+    duo.response(body, now).unwrap();
+    assert_matches!(duo.client.next(&mut duo.cq, body, now), Ok(Some(Part::Data(data))) if data.bytes() == b"body");
+    assert!(full(&mut duo, now), "the end waits for its caller");
     assert_matches!(
-        duo.client.next(&mut duo.cq, body, ms(0)),
+        duo.client.next(&mut duo.cq, body, now),
         Ok(Some(Part::End(Outcome::Complete(None))))
     );
     // The server ends the stream with no response.
-    let reset = duo.send(&get(b"/"), later(), ms(0));
-    let (stream, _) = duo.request(ms(0));
+    let reset = duo.send(&get(b"/"), later(), now);
+    let (stream, _) = duo.request(now);
     duo.server.cancel(stream);
     duo.server.close(stream);
-    duo.transport(ms(0));
-    assert!(full(&mut duo), "the error waits for its caller");
-    assert_eq!(duo.response(reset, ms(0)).unwrap_err().kind(), Kind::Uncertain);
-    assert!(!full(&mut duo), "each caller read its end");
+    duo.transport(now);
+    assert!(full(&mut duo, now), "the error waits for its caller");
+    assert_eq!(duo.response(reset, now).unwrap_err().kind(), Kind::Uncertain);
+    assert!(!full(&mut duo, now), "each caller read its end");
 }
 
 /// RFC 9114, section 4.1.1: a client can reset a request at any time. The server here holds the
@@ -1008,7 +1040,7 @@ fn a_full_budget_ends_no_connection_and_loses_no_response_of_the_server() {
         for stream in sent {
             if let Some(head) = queued(duo.client.response(&mut duo.cq, stream, ms(2000))).unwrap() {
                 assert!(head.is_some(), "{stream:?} waits with {free} units");
-                assert_matches!(duo.collect(stream, ms(2000)), (body, Collect::Complete(None)) if body == b"done");
+                assert_matches!(duo.collect(stream, ms(2000)), (body, Collect::Complete(None)) if body.len() == SMALL);
             }
         }
         let sent = priorities.map(|fields| duo.send(&prioritized(b"/", fields), later(), ms(2000)));
@@ -1017,7 +1049,7 @@ fn a_full_budget_ends_no_connection_and_loses_no_response_of_the_server() {
         duo.serve(requests.to_vec(), 2000..2500);
         for stream in sent {
             duo.response(stream, ms(2500)).unwrap();
-            assert_matches!(duo.collect(stream, ms(2500)), (body, Collect::Complete(None)) if body == b"done");
+            assert_matches!(duo.collect(stream, ms(2500)), (body, Collect::Complete(None)) if body.len() == SMALL);
         }
     }
 }
@@ -1079,14 +1111,70 @@ fn a_frame_that_quic_took_changes_its_stream_before_the_client_has_it() {
     while !room {
         duo.flight(ms(0));
         assert_eq!(duo.heads(&sent[1..], ms(0)), [false]);
-        for datagram in sent_at(&mut duo.cq, ms(0)) {
-            for event in give_at(&mut duo.sq, &datagram, ms(0)) {
-                duo.server.event(&mut duo.sq, event, ms(0)).unwrap();
-            }
-        }
+        duo.request_flight(ms(0));
         duo.server.changed(|stream| room |= stream == second);
     }
     duo.server.write(&mut duo.sq, second, &body, ms(0)).unwrap();
+}
+
+/// An exchange with [`Http3::respond_with`] takes one datagram in each direction. The acknowledgement of the
+/// request, the head, the body, and the end go together, and the QPACK feedback of each end goes with its next
+/// message. The wrong implementations that this test catches: an acknowledgement or feedback that goes at once.
+#[test]
+fn a_response_of_one_call_shares_one_datagram_with_the_acknowledgement_of_its_request() {
+    let mut duo = Duo::new();
+    // The first exchanges bring the settings and the lines of the dynamic tables. After each, the feedback
+    // waits for 20 ms, and so does the acknowledgement of its packet.
+    for at in [0, 40] {
+        duo.exchange(b"/", ms(at));
+        duo.transport(ms(at + 20));
+        duo.transport(ms(at + 40));
+    }
+    // No body, one that goes as a copy beside its head, and one that goes as a view of its region.
+    for (at, len) in [(80, 0), (85, 10), (90, 1100)] {
+        let (at, body) = (ms(at), vec![b'x'; len]);
+        let sent = duo.send(&get(b"/"), later(), at);
+        assert_eq!(duo.request_flight(at), 1);
+        let (stream, _) = duo.server.request(&mut duo.sq, at).unwrap().unwrap();
+        assert!(
+            sent_at(&mut duo.sq, at).is_empty(),
+            "nothing goes for the request alone"
+        );
+        let whole = Lease::from(body.clone());
+        assert!(
+            duo.server
+                .respond_with(&mut duo.sq, stream, Status::OK, &[], &whole, at)
+                .unwrap()
+        );
+        assert_eq!(duo.flight(at), 1);
+        assert_eq!(duo.cq.recovery().bytes_in_flight, 0, "the request is acknowledged");
+        assert_eq!(
+            duo.client.response(&mut duo.cq, sent, at).unwrap().unwrap().status(),
+            Status::OK
+        );
+        assert_matches!(duo.collect(sent, at), (got, Collect::Complete(None)) if got == body);
+        assert!(
+            sent_at(&mut duo.cq, at).is_empty(),
+            "the next request takes the feedback"
+        );
+    }
+}
+
+/// The wrong implementation that this test catches: one call that waits until QUIC has room for the whole body.
+#[test]
+fn a_response_of_one_call_with_no_room_for_its_body_sends_its_head_and_goes_on() {
+    let mut duo = Duo::narrow();
+    let sent = duo.send(&get(b"/"), later(), ms(0));
+    let (stream, _) = duo.request(ms(0));
+    let body = Lease::from(vec![b'x'; LARGE]);
+    assert!(
+        duo.server
+            .respond_with(&mut duo.sq, stream, Status::OK, &[], &body, ms(0))
+            .unwrap()
+    );
+    duo.flight(ms(0));
+    assert_eq!(duo.heads(&[sent], ms(0)), [true]);
+    assert_matches!(duo.collect(sent, ms(0)), (got, Collect::Complete(None)) if got.len() == LARGE);
 }
 
 /// The next exchange that `mount` gives, with the transport between the tries.

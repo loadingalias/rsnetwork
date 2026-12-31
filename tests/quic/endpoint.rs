@@ -400,12 +400,14 @@ fn full_handshake_admission_still_routes_an_established_connection_and_releases_
     let ack = endpoint
         .with_connection(admitted.handle, |c| {
             Pair::give(c, ping, at(0));
-            Pair::send(c, at(0))
+            // The ACK of one packet waits for 20 ms.
+            c.drive(at(20));
+            Pair::send(c, at(20))
         })
         .unwrap();
     assert!(!ack.is_empty());
     for packet in ack {
-        Pair::give(&mut established, packet, at(0));
+        Pair::give(&mut established, packet, at(20));
     }
     assert_eq!(established.recovery().bytes_in_flight, 0);
     assert!(endpoint.remove(pending[0]));
@@ -580,7 +582,7 @@ fn a_stateless_reset_stops_the_copies_of_the_close_of_a_closing_end() {
     let ping = Pair::send(&mut client, at(0)).remove(0);
     let late = endpoint
         .with_connection(h, |c| {
-            Pair::give(c, ping.clone(), at(0));
+            c.ping();
             Pair::send(c, at(0))
         })
         .unwrap();
@@ -887,6 +889,7 @@ fn a_client_moves_to_a_new_local_address_with_new_connection_ids_and_the_listene
     let home = path(CLIENT_PORT, SERVER_PORT);
     // The connection ID of each direction on the first path.
     client.ping();
+    endpoint.with_connection(handle, Connection::ping).unwrap();
     let (up, down) = shuttle(&mut endpoint, handle, &mut client);
     let (old_up, old_down) = (up[0].1, down[0].1);
     assert!(up.iter().all(|sent| *sent == (home, old_up)));
@@ -1016,6 +1019,8 @@ fn a_split_walk_gives_each_datagram_of_one_region_to_the_connection_that_it_rout
         connection.ping();
         Pair::send(connection, at(0)).remove(0)
     };
+    // The last ACK of each handshake goes with the first PING, so that the next ones have one size.
+    let _longer = [ping(&mut first), ping(&mut second)];
     let mut datagrams = [ping(&mut first), ping(&mut first), ping(&mut second)];
     // Each datagram of a coalesced region has the size of the first, but for the last.
     datagrams.sort_by_key(|datagram| core::cmp::Reverse(datagram.len()));

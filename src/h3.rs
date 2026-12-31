@@ -34,7 +34,7 @@ mod send;
 #[cfg(feature = "tls")]
 pub use connection::{Code, Connection, Error, Event, Limits, Settings, Step};
 #[cfg(feature = "tls")]
-pub(crate) use connection::{TURNS_MAX, waits_for};
+pub(crate) use connection::{TURNS_MAX, empty, waits_for};
 
 /// The calls that the client and the server of HTTP/3 share. `$refuses` says when a read refuses.
 #[cfg(feature = "tls")]

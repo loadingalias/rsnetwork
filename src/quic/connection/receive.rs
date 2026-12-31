@@ -172,20 +172,13 @@ impl Connection {
         (event, turn)
     }
 
-    /// Gives the next event: the end of the connection, then the events of the streams that wait,
-    /// and then the events of the frames of the packet that the engine reads. Else runs the
-    /// handshake.
+    /// Gives the next event: the events of the streams that wait, and then those of the frames of the
+    /// packet that the engine reads. The end of the connection comes after the events of the frames
+    /// before it. Else runs the handshake.
     fn next_event(&mut self, work: &mut Work, now: Instant) -> Option<Event> {
         self.wait = None;
         for _ in 0..2 {
-            if let Some(ending) = &mut self.ending
-                && self.outcome.is_none()
-                && core::mem::take(&mut ending.notify)
-            {
-                self.more = true;
-                return Some(Event::Closed(ending.outcome));
-            }
-            if self.outcome.is_some() || self.ending.is_some() {
+            if self.outcome.is_some() || self.ending.is_some_and(|ending| !ending.notify) {
                 return None;
             }
             if let Some(flow) = self.sides.notify_probe.take() {
@@ -195,6 +188,12 @@ impl Connection {
             let event = match self.streams.event(work, &self.limits.turn) {
                 None if let Some((reading, view)) = self.reading.take() => {
                     self.frames(work, reading, Payload::View(view))
+                }
+                None if !self.streams.tells()
+                    && let Some(ending) = &mut self.ending =>
+                {
+                    ending.notify = false;
+                    Ok(Some(Event::Closed(ending.outcome)))
                 }
                 event => Ok(event),
             };
@@ -284,6 +283,7 @@ impl Connection {
             probe.map(|probe| probe.until),
             previous,
             early,
+            self.spaces[Level::Data as usize].ranges.waits,
             self.recovery_timer().map(|(at, _)| at),
             self.paths.active.pacing_wait,
         ]
@@ -395,6 +395,10 @@ impl Connection {
         }
         if !self.confirmed && reached(self.handshake_deadline, now)? {
             return Err(HANDSHAKE_LATE);
+        }
+        let ranges = &mut self.spaces[Level::Data as usize].ranges;
+        if reached(ranges.waits, now)? {
+            (ranges.due, ranges.waits) = (true, None);
         }
         if let Some(keys) = &mut self.one_rtt
             && reached(keys.previous.as_ref().map(|(_, until)| *until), now)?
@@ -1013,7 +1017,10 @@ impl Connection {
                     self.refused = self.refused.saturating_add(1);
                 } else if !reading.accepted && !self.spaces[level as usize].discarded {
                     let ranges = &mut self.spaces[level as usize].ranges;
-                    ranges.accept(reading.number, reading.received_at, reading.eliciting, reading.ecn);
+                    // The handshake waits for no ACK (RFC 9000, section 13.2.1).
+                    let wait = if handshake_level { Duration::ZERO } else { ACK_WAIT };
+                    let wait = reading.eliciting.then_some(wait);
+                    ranges.accept(reading.number, reading.received_at, wait, reading.ecn);
                     // The peer moved: its newest packet that is not a probe came on another path.
                     // A probe with a higher number can arrive before it (RFC 9000, section 9.3).
                     if level == Level::Data

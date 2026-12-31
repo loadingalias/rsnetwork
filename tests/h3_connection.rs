@@ -118,9 +118,15 @@ impl Network {
         n.pump().unwrap();
         n
     }
+    /// Moves the datagrams until both ends are quiet, and again when each ACK that waited is due.
     fn pump(&mut self) -> Result<(), h3::Error> {
-        self.ticks += 30;
-        let at = ms(self.ticks);
+        for wait in [5, 25] {
+            self.ticks += wait;
+            self.settle(ms(self.ticks))?;
+        }
+        Ok(())
+    }
+    fn settle(&mut self, at: Instant) -> Result<(), h3::Error> {
         for _ in 0..512 {
             for p in [&mut self.client, &mut self.server] {
                 let events = driven_at(&mut p.quic, at);
@@ -970,6 +976,7 @@ fn limited_network() -> Network {
                     visits: 2,
                     ..quic::Limits::DEFAULT.turn
                 },
+                streams_bidi_max: 100,
                 ..quic::Limits::DEFAULT
             },
             ..Setup::default()

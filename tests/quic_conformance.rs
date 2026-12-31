@@ -237,7 +237,7 @@ fn a_full_budget_slows_a_connection_and_ends_it_at_no_point_of_its_life() {
             down: link.clone(),
             ..Setup::default()
         };
-        let mut pair = Pair::start(&configs, setup, usize::MAX);
+        let mut pair = Pair::start(&configs, setup, usize::MAX, now());
         // The handshake waits for one second, and then for no other owner.
         let taken = [&pair.client_budget, &pair.server_budget].map(|budget| squeeze(budget, free));
         let at = run_together(slice::from_mut(&mut pair), now(), ms(1000));

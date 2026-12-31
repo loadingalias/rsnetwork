@@ -724,6 +724,11 @@ impl Connection {
         let mut output = Output::new(builder, &self.budget);
         let room = output.room();
         let mut eliciting = false;
+        // A close also tells the peer what arrived, because no later packet does.
+        let kept = if close.is_some() { CLOSE_FRAME_MAX } else { 0 };
+        self.spaces[level as usize]
+            .ranges
+            .write(&mut output.builder, now, kept)?;
         if let Some(close) = close {
             if output.builder.frame(&close.frame(level)).is_err() {
                 return Ok(None);
@@ -731,7 +736,6 @@ impl Connection {
         } else {
             let pings = level == Level::Data && self.pings();
             let space = &mut self.spaces[level as usize];
-            space.ranges.write(&mut output.builder, now)?;
             let after_ack = output.room();
             if admitted {
                 if level == Level::Data {

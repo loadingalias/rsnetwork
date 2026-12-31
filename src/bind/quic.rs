@@ -464,6 +464,9 @@ struct Conn<S: Socket> {
     /// The connection has work for the driver: a datagram, a call, a deadline that came, or more
     /// events. It is then in the list of its socket: [`State::with`] puts it there.
     dirty: bool,
+    /// The poll of the driver in which a datagram woke a task of the connection, which had no work. The
+    /// connection sends in the next poll, so the answer of the task goes in the packet of the ACK.
+    woke: u64,
     /// The handshake waits for the verdict of the host trust service, or for capacity.
     waits: bool,
     /// The connection is in [`State::waiting`].
@@ -690,6 +693,7 @@ impl<S: Socket> Conn<S> {
             deadline: None,
             local: connection.path().local,
             dirty: false,
+            woke: 0,
             waits: false,
             waiting: false,
             holders: 0,
@@ -1230,7 +1234,7 @@ impl<S: Socket> State<S> {
             ..
         }: Arrived,
         reply: &mut [u8; REPLY_BYTES],
-        now: Instant,
+        (poll, now): (u64, Instant),
         wakes: &mut Wakes,
     ) -> Option<(usize, Path)> {
         let cid_bytes = self.cid_bytes?;
@@ -1289,6 +1293,7 @@ impl<S: Socket> State<S> {
             let Some(key) = key else {
                 continue;
             };
+            let (worked, woken) = (self.conn(key).is_some_and(|conn| conn.dirty), wakes.count());
             // Each call takes an event that waits, or bytes of the region.
             for _ in 0..EVENTS_PER_STEP + received.len {
                 let step = self.step(key, |connection| connection.receive(&mut walk, path, now), now, wakes);
@@ -1296,7 +1301,12 @@ impl<S: Socket> State<S> {
                     break;
                 }
             }
-            self.with(key, |conn, _| conn.dirty = true);
+            self.with(key, |conn, _| {
+                conn.dirty = true;
+                if !worked && wakes.count() > woken {
+                    conn.woke = poll;
+                }
+            });
         }
         answer
     }
@@ -1363,7 +1373,7 @@ impl<S: Socket> State<S> {
         port: usize,
         segments: NonZeroUsize,
         out: &mut Outgoing,
-        now: Instant,
+        (poll, now): (u64, Instant),
         wakes: &mut Wakes,
     ) -> bool {
         for _ in 0..self.ready[port].len {
@@ -1374,12 +1384,12 @@ impl<S: Socket> State<S> {
                 continue;
             };
             conn.dirty = false;
-            let (local, terminal) = (conn.local, conn.terminal);
+            let (local, terminal, woke) = (conn.local, conn.terminal, conn.woke);
             if terminal {
                 continue;
             }
-            // Its path can be of another socket since it got its work.
-            if self.port(local) != port {
+            // Its tasks run first, or its path can be of another socket since it got its work.
+            if woke == poll || self.port(local) != port {
                 self.list(index);
                 continue;
             }
@@ -1483,6 +1493,8 @@ pub struct Driver<S: Socket> {
     reply: [u8; REPLY_BYTES],
     /// The socket that receives first in the next turn.
     next: usize,
+    /// The number of this poll, for [`Conn::woke`].
+    polls: u64,
 }
 
 impl<S: Socket> core::fmt::Debug for Driver<S> {
@@ -1527,6 +1539,7 @@ impl<S: Socket> Driver<S> {
     }
 
     fn poll(&mut self, cx: &mut Context<'_>, mut timer: Pin<&mut S::Timer>) -> Poll<Result<(), Error>> {
+        self.polls += 1;
         for _ in 0..super::TURNS_PER_POLL {
             let now = S::now();
             let mut moved = false;
@@ -1543,8 +1556,8 @@ impl<S: Socket> Driver<S> {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending => None,
             };
-            let (shared, ports, reply) = (&self.shared, &mut self.ports, &mut self.reply);
-            let (deadline, answer, done) = waking(|wakes| {
+            let (shared, ports, reply, turn) = (&self.shared, &mut self.ports, &mut self.reply, (self.polls, now));
+            let (deadline, answer, waits, done) = waking(|wakes| {
                 S::with(shared, |state| {
                     // A send that holds the region of the old socket ends first, so the region
                     // stays with the endpoint.
@@ -1568,7 +1581,7 @@ impl<S: Socket> Driver<S> {
                         } else {
                             arrived.port
                         };
-                        Some((port, state.arrive(arrived, reply, now, wakes)?))
+                        Some((port, state.arrive(arrived, reply, turn, wakes)?))
                     });
                     state.driver = Some(cx.waker().clone());
                     state.expire(now);
@@ -1576,7 +1589,7 @@ impl<S: Socket> Driver<S> {
                         let Port { socket, out, .. } = &mut ports[port];
                         // A region that a send holds is empty, so no batch waits in it, and none
                         // goes into it.
-                        if !out.is_empty() || !state.transmit(port, socket.segments(), out, now, wakes) {
+                        if !out.is_empty() || !state.transmit(port, socket.segments(), out, turn, wakes) {
                             continue;
                         }
                         moved = true;
@@ -1597,9 +1610,9 @@ impl<S: Socket> Driver<S> {
                     // While a batch waits for a socket, the connections of that socket wait with
                     // their work.
                     let mut lists = ports.iter().zip(&state.ready);
-                    moved |= lists.any(|(port, ready)| port.out.is_empty() && ready.len > 0);
+                    let waits = lists.any(|(port, ready)| port.out.is_empty() && ready.len > 0);
                     let done = state.closing.is_some() && state.open == 0;
-                    (state.timers.first().map(|&(at, _)| at), answer, done)
+                    (state.timers.first().map(|&(at, _)| at), answer, waits, done)
                 })
             });
             if let Some((port, (len, path))) = answer {
@@ -1611,6 +1624,10 @@ impl<S: Socket> Driver<S> {
             if moved {
                 ready!(S::proceed(cx));
                 continue;
+            }
+            // The connections with work wait for the tasks that this poll woke.
+            if waits {
+                break;
             }
             // The timer of a runtime can take 1 ms for a deadline that is now.
             if let Some(at) = deadline
@@ -1862,6 +1879,7 @@ impl<S: Socket> Endpoint<S> {
             group,
             reply: [0; REPLY_BYTES],
             next: 0,
+            polls: 0,
         };
         Ok((Self { shared }, driver))
     }

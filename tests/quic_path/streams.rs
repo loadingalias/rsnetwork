@@ -296,9 +296,10 @@ fn the_peer_gets_the_credit_for_a_new_stream_only_after_the_application_closes_o
         pair.client.close_stream(open).map_err(|error| error.kind()),
         Err(Kind::Misuse)
     );
-    // The server is done with one stream: the client can open one more, and not two.
+    // The server is done with one stream: the client can open one more, and not two. The acknowledgement
+    // of the resets of the server waits for 20 ms.
     pair.server.close_stream(streams[0]).unwrap();
-    pair.run(|_| true);
+    pair.run_at(ms(20), |_| true);
     assert_matches!(
         pair.at_client.other[..],
         [.., Event::Openable(Direction::Bidirectional)]
@@ -311,7 +312,8 @@ fn the_peer_gets_the_credit_for_a_new_stream_only_after_the_application_closes_o
         pair.server.release(streams[0], 0).map_err(|error| error.kind()),
         Err(Kind::Misuse)
     );
-    transfer(&mut pair, &mut [(next, 0)], 1000, |_| true);
+    feed(&mut pair.client, next, 0, 1000, 1000);
+    pair.run_at(ms(20), |_| true);
     assert!(pair.at_server.complete(next, 1000));
 }
 
@@ -452,9 +454,10 @@ fn a_stream_takes_its_regions_up_to_its_bound_and_refuses_what_its_state_forbids
     );
     // The regions are in a packet: the stream takes the next one, and then its end with no byte.
     pair.run(|_| true);
+    pair.run_at(ms(20), |_| true);
     assert_matches!(pair.at_client.other[..], [Event::Sent { stream: sent }, Event::Acknowledged { stream: acked, offset: 40, end: false }] if sent == stream && acked == stream);
     pair.client.send(stream, region(40, 10), false).unwrap();
-    pair.run(|_| true);
+    pair.run_at(ms(20), |_| true);
     pair.client.send(stream, region(50, 0), true).unwrap();
     assert_matches!(
         pair.client
@@ -462,7 +465,7 @@ fn a_stream_takes_its_regions_up_to_its_bound_and_refuses_what_its_state_forbids
             .map_err(|error| error.kind()),
         Err(Kind::Misuse)
     );
-    pair.run(|_| true);
+    pair.run_at(ms(20), |_| true);
     assert!(pair.at_server.complete(stream, 50));
     // A stream of the client that only sends has no data to stop, and the server cannot send on it.
     assert_matches!(
@@ -789,18 +792,22 @@ fn an_ack_covering_a_ping_and_a_later_bare_ack_samples_the_later_send_time() {
     let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);
     pair.client.ping();
     let ping = sent_at(&mut pair.client, ms(10));
-    pair.server.ping();
-    for packet in sent_at(&mut pair.server, ms(12)) {
-        give_at(&mut pair.client, &packet, ms(13));
+    // The second packet of the server gets its ACK at once.
+    for _ in 0..2 {
+        pair.server.ping();
+        for packet in sent_at(&mut pair.server, ms(12)) {
+            give_at(&mut pair.client, &packet, ms(13));
+        }
     }
     let bare = sent_at(&mut pair.client, ms(15));
     assert_eq!((ping.len(), bare.len()), (1, 1));
     give_at(&mut pair.server, &ping[0], ms(16));
     give_at(&mut pair.server, &bare[0], ms(20));
-    for ack in sent_at(&mut pair.server, ms(22)) {
-        give_at(&mut pair.client, &ack, ms(25));
+    driven_at(&mut pair.server, ms(36));
+    for ack in sent_at(&mut pair.server, ms(36)) {
+        give_at(&mut pair.client, &ack, ms(39));
     }
-    assert_eq!(pair.client.recovery().latest_rtt, Some(Duration::from_millis(10)));
+    assert_eq!(pair.client.recovery().latest_rtt, Some(Duration::from_millis(24)));
     assert_eq!(pair.client.recovery().bytes_in_flight, 0);
 }
 
@@ -967,8 +974,8 @@ fn a_valid_ce_mark_reduces_cubic_once_and_a_cleared_mark_disables_ecn() {
     let mut out = [0; 1200];
     for (sent, observed, window, state) in [
         (10, Ecn::Ect0, 12_000, EcnState::Capable),
-        (20, Ecn::Ce, 8400, EcnState::Capable),
-        (30, Ecn::NotEct, 8400, EcnState::Failed),
+        (40, Ecn::Ce, 8400, EcnState::Capable),
+        (50, Ecn::NotEct, 8400, EcnState::Failed),
     ] {
         pair.client.ping();
         let packet = pair
@@ -978,9 +985,12 @@ fn a_valid_ce_mark_reduces_cubic_once_and_a_cleared_mark_disables_ecn() {
             .unwrap();
         assert_eq!(packet.ecn, Ecn::Ect0);
         give_marked(&mut pair.server, &out[..packet.len], ms(sent + 1), observed);
-        for ack in sent_at(&mut pair.server, ms(sent + 1)) {
-            give_at(&mut pair.client, &ack, ms(sent + 2));
-            give_at(&mut pair.client, &ack, ms(sent + 3));
+        // The ACK of a mark of congestion does not wait (RFC 9000, section 13.2.1).
+        let at = sent + if observed == Ecn::Ce { 1 } else { 21 };
+        driven_at(&mut pair.server, ms(at));
+        for ack in sent_at(&mut pair.server, ms(at)) {
+            give_at(&mut pair.client, &ack, ms(at + 1));
+            give_at(&mut pair.client, &ack, ms(at + 2));
         }
         let path = pair.client.recovery();
         assert_eq!((path.ecn, path.congestion_window), (state, window));
@@ -989,7 +999,7 @@ fn a_valid_ce_mark_reduces_cubic_once_and_a_cleared_mark_disables_ecn() {
     pair.client.ping();
     assert_eq!(
         pair.client
-            .transmit_ecn(&mut out, NonZeroUsize::MIN, ms(40))
+            .transmit_ecn(&mut out, NonZeroUsize::MIN, ms(80))
             .unwrap()
             .unwrap()
             .ecn,
@@ -1010,10 +1020,12 @@ fn after_a_silence_the_initial_window_leaves_together_and_then_each_datagram_at_
     pair.client.ping();
     let ping = sent_at(&mut pair.client, ms(10));
     give_at(&mut pair.server, &ping[0], ms(410));
-    for ack in sent_at(&mut pair.server, ms(410)) {
-        give_at(&mut pair.client, &ack, ms(810));
+    driven_at(&mut pair.server, ms(430));
+    for ack in sent_at(&mut pair.server, ms(430)) {
+        give_at(&mut pair.client, &ack, ms(830));
     }
-    // The 800 ms sample after a zero-tick handshake gives a 100 ms smoothed RTT.
+    // The 800 ms sample after a zero-tick handshake gives a 100 ms smoothed RTT. The wait of the ACK does
+    // not count.
     assert_eq!(pair.client.recovery().smoothed_rtt, Some(Duration::from_millis(100)));
     let stream = pair.open(Direction::Unidirectional);
     pair.client.send(stream, region(0, 48_000), true).unwrap();
@@ -1117,8 +1129,9 @@ fn a_batch_holds_one_millisecond_of_the_pacing_rate_and_the_next_waits_for_its_d
     pair.client.ping();
     let ping = sent_at(&mut pair.client, ms(10));
     give_at(&mut pair.server, &ping[0], ms(26));
-    for ack in sent_at(&mut pair.server, ms(26)) {
-        give_at(&mut pair.client, &ack, ms(42));
+    driven_at(&mut pair.server, ms(46));
+    for ack in sent_at(&mut pair.server, ms(46)) {
+        give_at(&mut pair.client, &ack, ms(62));
     }
     // The 32 ms sample after a zero-tick handshake gives a 4 ms smoothed RTT.
     assert_eq!(pair.client.recovery().smoothed_rtt, Some(Duration::from_millis(4)));
@@ -1157,8 +1170,9 @@ fn a_large_window_fills_a_batch_to_the_segment_limit_of_the_host() {
     pair.server.ping();
     let ping = sent_at(&mut pair.server, us(10_000));
     give_at(&mut pair.client, &ping[0], us(10_400));
-    for ack in sent_at(&mut pair.client, us(10_400)) {
-        give_at(&mut pair.server, &ack, us(10_800));
+    driven_at(&mut pair.client, us(30_400));
+    for ack in sent_at(&mut pair.client, us(30_400)) {
+        give_at(&mut pair.server, &ack, us(30_800));
     }
     // 1 ms at this rate is more than 64 datagrams, and more than the initial window.
     assert_eq!(pair.server.recovery().smoothed_rtt, Some(Duration::from_micros(100)));
@@ -1167,7 +1181,7 @@ fn a_large_window_fills_a_batch_to_the_segment_limit_of_the_host() {
     let mut out = vec![0; 64 * 1200];
     for segments in [64, 8] {
         let segments = NonZeroUsize::new(segments).unwrap();
-        let batch = pair.server.transmit(&mut out, segments, us(11_000)).unwrap().unwrap();
+        let batch = pair.server.transmit(&mut out, segments, us(31_000)).unwrap().unwrap();
         assert_eq!((batch.len, batch.segment_bytes), (segments.get() * 1200, 1200));
     }
 }
@@ -1185,7 +1199,7 @@ fn behind_faulty_drivers(up: bool, down: bool) -> (Pair, Instant) {
         down: link(down),
         ..Setup::default()
     };
-    let mut pair = Pair::start(&configs(None), setup, usize::MAX);
+    let mut pair = Pair::start(&configs(None), setup, usize::MAX, now());
     let at = pair.run_until(now(), |pair| pair.client.is_confirmed());
     (pair, at)
 }
@@ -1257,26 +1271,32 @@ fn persistent_congestion_spans_side_flows_and_only_a_delivered_parent_packet_bre
                 pair.client.ping();
                 let ping = sent_at(&mut pair.client, ms(40));
                 give_at(&mut pair.server, &ping[0], ms(40));
-                for ack in sent_at(&mut pair.server, ms(40)) {
-                    give_at(&mut pair.client, &ack, ms(40));
+                driven_at(&mut pair.server, ms(60));
+                for ack in sent_at(&mut pair.server, ms(60)) {
+                    give_at(&mut pair.client, &ack, ms(60));
                 }
             }
-            // Before the probe timeout of the first side datagram, so the client sends only its ACK.
+            // The second PING gets its ACK at once: before the probe timeout of the first side datagram, so
+            // the client sends only its ACK.
             Between::LostAck | Between::AcknowledgedAck => {
-                pair.server.ping();
-                for ping in sent_at(&mut pair.server, ms(10)) {
-                    give_at(&mut pair.client, &ping, ms(10));
+                for _ in 0..2 {
+                    pair.server.ping();
+                    for ping in sent_at(&mut pair.server, ms(10)) {
+                        give_at(&mut pair.client, &ping, ms(10));
+                    }
                 }
                 bare = sent_at(&mut pair.client, ms(10));
-                assert_eq!(bare.len(), 1, "the client acknowledges the PING");
+                assert_eq!(bare.len(), 1, "the client acknowledges the PINGs");
             }
         }
         pair.client.admit_side(second, 1200, ms(100)).unwrap().unwrap();
         if between == Between::AcknowledgedAck {
             give_at(&mut pair.server, &bare[0], ms(10));
-            pair.client.ping();
-            for ping in sent_at(&mut pair.client, ms(100)) {
-                give_at(&mut pair.server, &ping, ms(100));
+            for _ in 0..2 {
+                pair.client.ping();
+                for ping in sent_at(&mut pair.client, ms(100)) {
+                    give_at(&mut pair.server, &ping, ms(100));
+                }
             }
             for ack in sent_at(&mut pair.server, ms(100)) {
                 give_at(&mut pair.client, &ack, ms(100));
@@ -1360,6 +1380,8 @@ fn a_full_side_window_uses_a_parent_probe_and_reordered_feedback_keeps_validated
     assert_eq!(pair.client.recovery().bytes_in_flight, flight);
     assert_eq!(pair.client.recovery().packets_lost, 0);
     give_at(&mut pair.server, &probe[0], at);
+    let at = ms(47);
+    driven_at(&mut pair.server, at);
     for ack in sent_at(&mut pair.server, at) {
         give_at(&mut pair.client, &ack, at);
     }
@@ -1856,4 +1878,66 @@ fn the_search_starts_on_an_idle_path_whose_limit_is_above_the_window() {
     // Each probe has at most two datagrams of the size before it, which each window holds. Thus
     // the search reaches the limit, and loses no probe.
     assert_eq!((pair.largest, pair.dropped.len()), (13_000, 0));
+}
+
+/// RFC 9000, section 13.2. The ACK of one packet goes with the next packet of this end, or alone after 20 ms of
+/// the 25 ms that it declares. The ACK of a second packet, and one that shows a gap, do not wait. The wrong
+/// implementations that this test catches: each ACK goes at once, an ACK has no deadline, and only the time
+/// lets an ACK go.
+#[test]
+fn the_ack_of_one_packet_waits_for_data_and_the_ack_of_a_second_packet_or_of_a_gap_does_not() {
+    let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);
+    let ping = |pair: &mut Pair, at| {
+        pair.client.ping();
+        sent_at(&mut pair.client, at).remove(0)
+    };
+    // Nothing else goes: the ACK leaves at its deadline.
+    let packet = ping(&mut pair, ms(0));
+    give_at(&mut pair.server, &packet, ms(0));
+    assert!(sent_at(&mut pair.server, ms(0)).is_empty());
+    assert_eq!(pair.server.drive(ms(0)).1.deadline.unwrap().instant(), ms(20));
+    driven_at(&mut pair.server, ms(20));
+    assert_eq!(sent_at(&mut pair.server, ms(20)).len(), 1);
+    // The next packet of the server takes the ACK, and nothing goes at its deadline.
+    let packet = ping(&mut pair, ms(30));
+    give_at(&mut pair.server, &packet, ms(30));
+    let stream = pair.server.open(Direction::Unidirectional).unwrap().unwrap();
+    pair.server.send(stream, region(0, 10), false).unwrap();
+    let data = sent_at(&mut pair.server, ms(30));
+    assert_eq!(data.len(), 1);
+    give_at(&mut pair.client, &data[0], ms(30));
+    assert_eq!(pair.client.recovery().bytes_in_flight, 0, "the data came with the ACK");
+    driven_at(&mut pair.server, ms(50));
+    assert!(sent_at(&mut pair.server, ms(50)).is_empty());
+    // Two packets, and then a packet after a lost one.
+    for lost in [false, true] {
+        let packets = [ping(&mut pair, ms(50)), ping(&mut pair, ms(50))];
+        for packet in &packets[usize::from(lost)..] {
+            assert!(sent_at(&mut pair.server, ms(50)).is_empty());
+            give_at(&mut pair.server, packet, ms(50));
+        }
+        assert_eq!(sent_at(&mut pair.server, ms(50)).len(), 1);
+    }
+}
+
+/// No packet after a close tells the peer that its last data arrived. The wrong implementations that this test
+/// catches: a CONNECTION_CLOSE frame that goes with no ACK, and an end that forgets the ACK when it reads the
+/// close in the same packet.
+#[test]
+fn the_packet_of_a_close_acknowledges_the_data_that_arrived() {
+    let mut pair = Pair::new(Limits::DEFAULT, Limits::DEFAULT);
+    let stream = pair.open(Direction::Unidirectional);
+    pair.client.send(stream, region(0, 100), true).unwrap();
+    for datagram in sent_at(&mut pair.client, ms(0)) {
+        give_at(&mut pair.server, &datagram, ms(0));
+    }
+    pair.server.close(7, ms(0)).unwrap();
+    let close = sent_at(&mut pair.server, ms(0));
+    assert_eq!(close.len(), 1);
+    assert_matches!(
+        give_at(&mut pair.client, &close[0], ms(0))[..],
+        [Event::Sent { .. }, Event::Acknowledged { stream: whole, offset: 100, end: true }, Event::Closed(Ok(()))]
+            if whole == stream
+    );
+    assert_eq!(pair.client.peer_close(), Some(PeerClose::Application(7)));
 }

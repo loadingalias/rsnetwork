@@ -405,7 +405,10 @@ impl Http3 {
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
-        if !self.h3.try_lines(exchange.id, || message::lines(trailers), true)? {
+        if !self
+            .h3
+            .try_lines(exchange.id, || message::lines(trailers), Some(&h3::empty()))?
+        {
             self.blocked(stream);
             return Ok(false);
         }

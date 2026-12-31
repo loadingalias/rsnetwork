@@ -85,6 +85,7 @@ pub use endpoint::{
     ENDPOINT_WORKERS_MAX, Endpoint, EndpointKeys, EndpointLimits, Handle, REDEEMED_BYTES_DEFAULT, Route,
 };
 pub use path::Path;
+pub(crate) use recovery::ACK_WAIT;
 pub use recovery::{EcnState, RecoveryStats, Segmentation};
 pub use side::{SideDatagram, SideFlow};
 pub use stream::{Event, Priority, STREAM_REGIONS_MAX, StreamId};

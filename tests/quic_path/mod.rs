@@ -66,8 +66,9 @@ pub(crate) fn squeeze(budget: &Budget, free: u64) -> Permit {
     budget.reserve(budget.available().saturating_sub(free)).unwrap()
 }
 
+/// The time 0 of a test. The handshake of [`Pair::with`] ran 20 ms before, so no ACK of it waits now.
 pub(crate) fn now() -> Instant {
-    Instant::new(ClockDomain::new(1, Suspend::Pauses), 0)
+    Instant::new(ClockDomain::new(1, Suspend::Pauses), 20_000_000)
 }
 
 pub(crate) fn ms(value: u64) -> Instant {
@@ -562,7 +563,9 @@ impl Pair {
             down: Link::default(),
             ..setup
         };
-        let mut pair = Self::start(&configs, ideal, path_bytes);
+        let before = Instant::new(now().domain(), 0);
+        let mut pair = Self::start(&configs, ideal, path_bytes, before);
+        pair.run_at(before, |_| true);
         pair.run(|_| true);
         assert!(pair.client.is_confirmed() && pair.server.is_confirmed());
         (pair.up, pair.down) = (up, down);
@@ -570,11 +573,12 @@ impl Pair {
     }
 
     /// A client and a server before their handshake, with the first datagrams of the client on the
-    /// path of `setup`.
+    /// path of `setup` at `at`.
     pub(crate) fn start(
         (client_config, server_config): &(ClientConfig, ServerConfig),
         setup: Setup,
         path_bytes: usize,
+        at: Instant,
     ) -> Self {
         let route = Path {
             local: client_address(4301),
@@ -582,11 +586,11 @@ impl Pair {
         };
         let (client_budget, server_budget) = (budget(), budget());
         let mut client =
-            Connection::client(client_config, "server.test", route, setup.client, &client_budget, now()).unwrap();
-        let first = sent(&mut client);
+            Connection::client(client_config, "server.test", route, setup.client, &client_budget, at).unwrap();
+        let first = sent_at(&mut client, at);
         let header = Header::parse(V1, &first[0], 0).unwrap();
         let back = from_server(client_address(4301));
-        let server = Connection::server(server_config, &header, back, setup.server, &server_budget, now()).unwrap();
+        let server = Connection::server(server_config, &header, back, setup.server, &server_budget, at).unwrap();
         let mut pair = Self {
             client,
             server,
@@ -608,7 +612,7 @@ impl Pair {
             transcript: setup.seed.map(|_| Vec::new()),
         };
         for datagram in first {
-            pair.enter(End::Client, route, datagram, Ecn::NotEct, now());
+            pair.enter(End::Client, route, datagram, Ecn::NotEct, at);
         }
         pair
     }

@@ -96,7 +96,10 @@ pub(crate) mod kept;
 pub(crate) mod table;
 
 use core::fmt;
+use core::time::Duration;
 pub(crate) use huffman::Case;
+
+use crate::time::{Deadline, Instant};
 
 pub use class::Class;
 pub use decoder::{Decoder, Flow, Sink, Text};
@@ -107,19 +110,25 @@ pub(crate) use encoder::Response;
 /// rest: they free their tables and output regions, and the lines that [`Encoder::rest`] and
 /// [`qpack::Encoder::rest`](crate::qpack::Encoder::rest) free. A connection that takes requests more
 /// often keeps this memory, and an idle connection holds none of it.
-pub const REST_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
+pub const REST_DELAY: Duration = Duration::from_secs(1);
 
 /// Whether the delay of `rest` passed at `now`: then the encoder rests, and the delay ends. The
 /// first call starts the delay.
-pub(crate) fn rest_due(rest: &mut Option<crate::time::Deadline>, now: crate::time::Instant) -> bool {
-    match rest.map(|rest| rest.is_reached(now)) {
+pub(crate) fn rest_due(rest: &mut Option<Deadline>, now: Instant) -> bool {
+    waited(rest, REST_DELAY, now)
+}
+
+/// Whether `delay` passed at `now` since the first call with this `end`. Then the delay ends, and the next
+/// call starts it again.
+pub(crate) fn waited(end: &mut Option<Deadline>, delay: Duration, now: Instant) -> bool {
+    match end.map(|end| end.is_reached(now)) {
         None => {
-            *rest = now.checked_add(REST_DELAY).ok().map(crate::time::Deadline::at);
+            *end = now.checked_add(delay).ok().map(Deadline::at);
             false
         }
         Some(Ok(false)) => false,
         Some(_) => {
-            *rest = None;
+            *end = None;
             true
         }
     }

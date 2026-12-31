@@ -59,7 +59,8 @@ use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, Preferred
 use super::path::{Path, Probe, Validation, Wait};
 use super::reassembly::{Charge, Refused, free};
 use super::recovery::{
-    self, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats, Segmentation, Sent,
+    self, ACK_WAIT, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats,
+    Segmentation, Sent,
 };
 use super::stream::{self, Event, Fresh, Priority, Segment, Stop, StreamId, Streams};
 use super::{CongestionControl, ConnectionId, ErrorCode, VARINT_MAX};
@@ -171,8 +172,8 @@ pub enum ServerAddress {
 impl Limits {
     /// An idle timeout of 30 s, a handshake timeout of 10 s, datagrams of 1,200 bytes with no search,
     /// connection IDs of 8 bytes, 4 of them in each direction, the key limit of the suite, and 1 MiB and 4,096 frames for each
-    /// call. A window of 4 MiB for the connection and of 1 MiB for each stream, 100 streams of the
-    /// peer in each direction, 6 MiB for data out of order, which the windows never reach, and no
+    /// call. A window of 4 MiB for the connection and of 1 MiB for each stream, 200 bidirectional and
+    /// 100 unidirectional streams of the peer, 7 MiB for data out of order, which the windows never reach, and no
     /// unreliable datagrams. The path uses CUBIC. Side-flow admission is off. Send regions share 4 MiB. Duplicate detection covers 100,000 packets/s for 100 ms.
     /// A client moves to the preferred address of its server.
     pub const DEFAULT: Self = Self {
@@ -187,9 +188,9 @@ impl Limits {
         key_packets_max: u64::MAX,
         data_bytes_max: 4 << 20,
         stream_bytes_max: 1 << 20,
-        streams_bidi_max: 100,
+        streams_bidi_max: 200,
         streams_uni_max: 100,
-        reassembly_bytes_max: 6 << 20,
+        reassembly_bytes_max: 7 << 20,
         send_bytes_max: 4 << 20,
         packets_per_second: 100_000,
         reordering_time: Duration::from_millis(100),
@@ -262,9 +263,10 @@ const EARLY_KEYS: u64 = memory::RECORD_KEY + memory::HEADER_KEY;
 /// changes, and its session tickets.
 const EVENTS: usize = 16;
 /// The bytes of the datagram of a close that has a closing period: one 1-RTT packet. It has the
-/// longest connection ID and packet number, a CONNECTION_CLOSE frame of the transport with an
-/// empty reason, and the tag.
-const CLOSE_BYTES_MAX: usize = 1 + ConnectionId::MAX + 4 + (1 + 8 + 8 + 1) + packet::TAG;
+/// longest connection ID and packet number, a CONNECTION_CLOSE frame, and the tag.
+const CLOSE_BYTES_MAX: usize = 1 + ConnectionId::MAX + 4 + CLOSE_FRAME_MAX + packet::TAG;
+/// The bytes of a CONNECTION_CLOSE frame of the transport with an empty reason.
+const CLOSE_FRAME_MAX: usize = 1 + 8 + 8 + 1;
 
 /// The packet number spaces, and the levels of their keys (RFC 9000, section 12.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -666,7 +668,8 @@ struct Ending {
     /// connection then ends when its frame is out, so its handshake slot is free at once.
     until: Option<Instant>,
     /// The protected datagram of the frame, and its bytes, after it went out. Each copy is this
-    /// datagram, so no key seals the frame again (RFC 9000, section 10.2.1).
+    /// datagram, so no key seals the frame again (RFC 9000, section 10.2.1). A first datagram that also
+    /// has an ACK can be too long for this place: the second one then stays here.
     sealed: Option<([u8; CLOSE_BYTES_MAX], usize)>,
 }
 

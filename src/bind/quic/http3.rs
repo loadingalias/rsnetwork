@@ -13,7 +13,7 @@ use core::task::{Context, Poll, Waker};
 #[cfg(feature = "http")]
 use std::sync::Arc;
 
-use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
+use rstypes::buffer::{BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
@@ -36,7 +36,7 @@ use crate::message::{RequestHead, ResponseHead, Stream};
 use crate::priority::Priority;
 use crate::server::{self, Closed, Delivery, Response};
 use crate::tls::{ExportError, Negotiated};
-use crate::value::{Field, MethodKind, Status};
+use crate::value::{Field, Status};
 use crate::{qpack, quic};
 
 const NOT_HTTP: Error = Error::new(Kind::Misuse, "the QUIC connection carries no HTTP/3");
@@ -76,6 +76,9 @@ impl Settings {
         body_bytes: u64::MAX,
     };
 }
+
+// A client can have as many requests open as the server takes.
+const _: () = assert!(Settings::SERVER.limits.requests as u64 <= quic::Limits::DEFAULT.streams_bidi_max);
 
 /// The server or the client of the core of one connection.
 #[derive(Debug)]
@@ -422,13 +425,17 @@ impl<S: Socket> Server<S> {
             Err(_) if self.release().is_some() => None,
             Err(error) => return Err(error),
         };
-        Ok(request.map(|(stream, head)| Exchange {
+        Ok(request.map(|request| self.exchange(request)))
+    }
+
+    fn exchange(&self, (stream, head): (Stream, RequestHead)) -> Exchange<S> {
+        Exchange {
             connection: self.connection.clone(),
             stream,
             head: Some(head),
             #[cfg(feature = "http")]
             regions: 0,
-        }))
+        }
     }
 
     /// Closes the connection with `deadline`, as [`server::Http3::shutdown`] does.
@@ -454,6 +461,11 @@ impl<S: Socket> Serves for Server<S> {
 
     async fn request(&mut self) -> Result<Option<Exchange<S>>, Error> {
         Self::request(self).await
+    }
+
+    fn waiting(&mut self) -> Option<Exchange<S>> {
+        let request = self.connection.look(|core| core.server().ok()?.waiting())??;
+        Some(self.exchange(request))
     }
 
     fn budget(&self) -> Budget {
@@ -539,14 +551,14 @@ impl<S: Socket> Exchange<S> {
     /// Sends a whole response, as [`respond_with`](StreamExchange::respond_with) of the other
     /// versions does.
     pub async fn respond_with(&mut self, status: Status, fields: &[Field<'_>], data: &Lease) -> Result<(), Error> {
-        let length = Some(data.initialized() as u64);
-        let response = Response { status, fields, length };
-        self.respond(&response).await?;
-        if length == Some(0) || response.bodiless(MethodKind::of(self.head().method())) {
-            return Ok(());
-        }
-        self.write(data).await?;
-        self.finish().await
+        let stream = self.stream;
+        let respond = |core: &mut Core, transport: &mut quic::Connection, now| {
+            Ok(core
+                .server()?
+                .respond_with(transport, stream, status, fields, data, now)?
+                .then_some(()))
+        };
+        self.connection.http(Some(stream), respond).await
     }
 
     /// Sends a streaming head, as [`server::Http3::respond_streaming`] does.

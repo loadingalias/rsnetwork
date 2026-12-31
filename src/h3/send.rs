@@ -11,11 +11,13 @@ use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator};
 use crate::drive::{grow, places};
 use crate::h2::message::{Facts, Section};
+use crate::hpack::waited;
 use crate::link::Slots;
 use crate::message::{LEASE_REFUSED, charged, lease_charge, lease_size, region};
 use crate::priority::Priority;
 use crate::qpack::FieldLine;
-use crate::quic::{self, StreamId, frame::Direction, packet::Side};
+use crate::quic::{self, ACK_WAIT, StreamId, frame::Direction, packet::Side};
+use crate::time::{Deadline, Instant};
 use crate::value::MethodKind;
 use crate::varint;
 
@@ -29,12 +31,15 @@ pub(super) const URGENCIES: usize = 9;
 const PREFIX_ROOM: usize = HEADER + 22;
 /// The room of the header of a frame: its type and its length, two variable-length integers.
 pub(super) const HEADER: usize = 16;
+/// A body of at most this many bytes goes as a copy after its field section, in one region and one STREAM frame.
+const COPIED: usize = 1024;
 pub(super) const REQUEST_PRIORITY: quic::Priority = send_priority(Priority::DEFAULT);
 
 struct Critical {
     id: Option<StreamId>,
     /// The bytes that wait for [`Connection::flush`].
     bytes: WriteLoan<Vec<u8>>,
+    /// The bytes wait for room, or for [`Output::feedback`].
     waiting: bool,
     /// The bytes before are not in a packet yet: the next ones wait, and go in one region. The bytes of
     /// the encoder wait only until QUIC has those before, because the field sections need them.
@@ -87,6 +92,9 @@ pub(super) struct Output {
     starved: Option<u64>,
     /// The request whose frame left the queue in the last turn, for [`Connection::went`].
     went: Option<StreamId>,
+    /// The time at which the bytes of the decoder stream go alone. A packet of these bytes makes the peer
+    /// send an ACK, so they go with the next frame of a request, or with the ACK that waited as long.
+    pub(super) feedback: Option<Deadline>,
 }
 impl Output {
     pub(super) fn new(limits: Limits, budget: &Budget) -> Result<Self, Error> {
@@ -113,6 +121,7 @@ impl Output {
             reserve: Budget::try_new(units).map_err(|_| ROOM)?,
             starved: None,
             went: None,
+            feedback: None,
         })
     }
     /// A frame of `bytes` bytes found no room. Gives `false` when the reserve can hold it: then
@@ -385,17 +394,17 @@ impl Connection {
         lines: impl Fn() -> I,
         end: bool,
     ) -> Result<(), Error> {
-        Ok(self.try_lines(id, lines, end)?.ok_or(ROOM)?)
+        Ok(self.try_lines(id, lines, end.then_some(&empty()))?.ok_or(ROOM)?)
     }
 
     /// Queues the field section of `lines` on request `id`, or gives `false` while the budget is
     /// full and the frames before it use the reserve: [`regained`](Self::regained) tells when to
-    /// call again.
+    /// call again. `rest` ends the message: it is the whole body after the section, or empty.
     pub(crate) fn try_lines<'a, I: Iterator<Item = FieldLine<'a>>>(
         &mut self,
         id: StreamId,
         lines: impl Fn() -> I,
-        end: bool,
+        rest: Option<&Lease>,
     ) -> Result<bool, Error> {
         self.live()?;
         let i = self.index(id)?;
@@ -443,13 +452,24 @@ impl Connection {
             }
             _ => return Err(bad()),
         };
-        if end {
-            next.finish().map_err(|_| bad())?;
+        let body = rest.map_or(&[][..], Lease::bytes);
+        if rest.is_some() {
+            let last = if body.is_empty() {
+                Ok(next)
+            } else {
+                next.data(body.len() as u64)
+            };
+            last.and_then(Phase::finish).map_err(|_| bad())?;
         }
         let needed = self.encoder.needed(lines());
-        let cap = PREFIX_ROOM.checked_add(needed).ok_or(ROOM)?;
-        let own = || region(cap, &self.out.reserve);
-        let Some((mut bytes, charge)) = region(cap, &self.budget).or_else(own) else {
+        let cap = needed.checked_add(PREFIX_ROOM + HEADER).ok_or(ROOM)?;
+        let mut copied = if body.len() <= COPIED { body } else { &[] };
+        let found = region(cap.saturating_add(copied.len()), &self.budget).or_else(|| {
+            // The reserve pays for the section only, so the body goes from its own region.
+            copied = &[];
+            region(cap, &self.out.reserve)
+        });
+        let Some((mut bytes, charge)) = found else {
             return self.out.starve(cap);
         };
         bytes.resize(PREFIX_ROOM, 0);
@@ -466,15 +486,7 @@ impl Connection {
         self.out.encoder_pending += added as u64;
         let mut bytes = section.into_inner();
         let field_bytes = bytes.len() - PREFIX_ROOM + prefix.bytes().len();
-        self.log_frame(
-            true,
-            id,
-            &H3Frame {
-                type_id: Kind::HEADERS.id(),
-                len: Some(field_bytes as u64),
-                fields: H3Fields::None,
-            },
-        );
+        self.log_queued(id, Kind::HEADERS, field_bytes);
         let mut header = [0; HEADER];
         let n = Header {
             kind: Kind::HEADERS,
@@ -486,6 +498,17 @@ impl Connection {
         let start = prefix_at - n;
         bytes[start..prefix_at].copy_from_slice(&header[..n]);
         bytes[prefix_at..PREFIX_ROOM].copy_from_slice(prefix.bytes());
+        if !body.is_empty() {
+            let n = Header {
+                kind: Kind::DATA,
+                len: body.len() as u64,
+            }
+            .write(&mut header)
+            .expect("the length of a region fits");
+            bytes.extend_from_slice(&header[..n]);
+            bytes.extend_from_slice(copied);
+            self.log_queued(id, Kind::DATA, body.len());
+        }
         let Some(lease) = charged(bytes, charge) else {
             // The encoder already wrote its instructions for this section, which now never comes.
             self.closing = Some(Code::Internal);
@@ -494,19 +517,29 @@ impl Connection {
         let first = lease
             .view(start..)
             .expect("the encoded header and fields share a region");
-        let len = first.initialized() as u64;
+        let len = first.initialized() + body.len() - copied.len();
         self.out.push(Write {
             id,
             first,
-            second: None,
-            fin: end,
+            second: rest.filter(|_| copied.len() < body.len()).cloned(),
+            fin: rest.is_some(),
         });
         let r = &mut self.requests[i];
-        r.written += len;
+        r.written += len as u64;
         r.queued = true;
         r.method = method;
-        r.send = if end { Phase::End } else { next };
+        r.send = if rest.is_some() { Phase::End } else { next };
         Ok(true)
+    }
+
+    /// Logs a frame of `kind` with `len` bytes that this end queued on request `id`.
+    fn log_queued(&self, id: StreamId, kind: Kind, len: usize) {
+        let frame = H3Frame {
+            type_id: kind.id(),
+            len: Some(len as u64),
+            fields: H3Fields::None,
+        };
+        self.log_frame(true, id, &frame);
     }
 
     /// Whether a frame found no room before and there is room for it now, so each request can send
@@ -552,15 +585,7 @@ impl Connection {
             self.out.starve(n)?;
             return Err(ROOM.into());
         };
-        self.log_frame(
-            true,
-            id,
-            &H3Frame {
-                type_id: Kind::DATA.id(),
-                len: Some(len as u64),
-                fields: H3Fields::None,
-            },
-        );
+        self.log_queued(id, Kind::DATA, len);
         self.out.push(Write {
             id,
             first,
@@ -649,17 +674,26 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn flush(&mut self, q: &mut quic::Connection) -> Result<(), Error> {
+    pub(super) fn flush(&mut self, q: &mut quic::Connection, now: Instant) -> Result<(), Error> {
         for k in [CONTROL, DECODER, ENCODER] {
             let Output {
                 critical,
+                writes,
                 headers,
                 reserve,
+                feedback,
                 ..
             } = &mut self.out;
             let c = &mut critical[k];
             if c.busy || c.bytes.filled().is_empty() {
                 continue;
+            }
+            if k == DECODER {
+                c.waiting = writes.is_empty() && !waited(feedback, ACK_WAIT, now);
+                if c.waiting {
+                    continue;
+                }
+                *feedback = None;
             }
             let id = c.id.expect("the critical streams started");
             let Some(first) = copy(c.bytes.filled(), headers, [&self.budget, reserve]) else {

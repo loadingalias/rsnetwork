@@ -10,7 +10,7 @@ use crate::capacity::{Budget, Permit};
 use crate::diagnostic::qlog::{H3Fields, H3Frame, Initiator, Trace};
 use crate::drive::{Error as HostError, Kind, grow, place, places, rest};
 use crate::h2::message::{Discard, Heads, Refusal, Section};
-use crate::link::Slots;
+use crate::link::{Slots, earliest};
 use crate::message::{Marks, RequestHead, ResponseHead, Shared, Version, charged, copied, region};
 use crate::priority::Priority;
 use crate::qpack;
@@ -634,7 +634,7 @@ impl Connection {
         self.live()?;
         self.clock = Some(now);
         self.rest(now);
-        match self.turn(q, input) {
+        match self.turn(q, input, now) {
             Ok(step) => Ok(step),
             Err(error) => {
                 let code = match error {
@@ -655,10 +655,10 @@ impl Connection {
         self.peer.map(|settings| settings.enable_connect_protocol)
     }
 
-    /// The time of the next work of the engine that no event of QUIC starts: its rest. Drive with no
-    /// input when it is reached, also if nothing arrives.
+    /// The time of the next work of the engine that no event of QUIC starts: its rest, or bytes of the QPACK
+    /// decoder stream that no other frame took. Drive with no input when it is reached, also if nothing arrives.
     pub fn deadline(&self) -> Option<Deadline> {
-        self.rest
+        earliest(self.rest, self.out.feedback)
     }
 
     /// Gives back the memory of the requests, of the output, and of the lines that the encoder keeps
@@ -684,7 +684,7 @@ impl Connection {
         self.requests.is_empty() && !self.out.holds()
     }
 
-    fn turn(&mut self, q: &mut quic::Connection, input: &mut Option<quic::Event>) -> Result<Step, Error> {
+    fn turn(&mut self, q: &mut quic::Connection, input: &mut Option<quic::Event>, now: Instant) -> Result<Step, Error> {
         if let Some(quic::Event::Closed(result)) = input {
             let result = *result;
             input.take();
@@ -706,7 +706,7 @@ impl Connection {
             }
             self.start(q)?;
         }
-        self.flush(q)?;
+        self.flush(q, now)?;
         self.refresh_credit(q)?;
         if self.encoder.feedback_pending() {
             self.encoder
@@ -1547,7 +1547,7 @@ fn limit(q: &quic::Connection, direction: Direction) -> usize {
     usize::try_from(streams).unwrap_or(usize::MAX)
 }
 
-pub(super) fn empty() -> Lease {
+pub(crate) fn empty() -> Lease {
     Lease::from(&[][..])
 }
 

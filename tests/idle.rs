@@ -104,7 +104,9 @@ fn http3(requests: usize) -> (Heap, u64) {
     let control = pair.open(Direction::Unidirectional);
     pair.client.send(control, Lease::from(&b"\0\x04\0"[..]), false).unwrap();
     for start in [0, 2000] {
-        let (now, rest) = (ms(start), ms(start + 1000));
+        // The last ACK of the client waits for 20 ms, and so does the ACK of the credit for new streams.
+        let [mut now, end, quiet, rest] = [0, 20, 40, 1040].map(|time| ms(start + time));
+        let mut waits = [end, quiet].into_iter();
         for _ in 0..requests {
             let stream = pair.open(Direction::Bidirectional);
             let get = Lease::from(&b"\x01\x08\0\0\xd1\xd7\xc1\x50\x01a"[..]);
@@ -112,10 +114,12 @@ fn http3(requests: usize) -> (Heap, u64) {
         }
         let mut answers = 0;
         loop {
+            driven_at(&mut pair.client, now);
             let up = sent_at(&mut pair.client, now);
             let down = owned(SERVER_END, || sent_at(&mut pair.server, now));
             if up.is_empty() && down.is_empty() {
-                break;
+                let Some(next) = waits.next() else { break };
+                now = next;
             }
             for datagram in down {
                 let events = give_at(&mut pair.client, &datagram, now);
@@ -140,7 +144,7 @@ fn http3(requests: usize) -> (Heap, u64) {
         }
         assert_eq!(answers, requests);
         let charged = pair.server_budget.available();
-        assert_eq!(server.deadline().map(|rest| rest.instant()), Some(rest));
+        assert_eq!(server.deadline().map(|rest| rest.instant()), Some(ms(start + 1020)));
         owned(SERVER_END, || {
             assert!(driven_at(&mut pair.server, now).is_empty());
             server.drive(&mut pair.server, rest).unwrap();

@@ -178,7 +178,8 @@ datagram. Wait in your poller, and call again. For a send, call again with the s
 
 Each turn of your loop has this order:
 
-1. Give each receive to `connection.receive`.
+1. Give each receive to `connection.receive`, and answer its events. The acknowledgement of the data
+   then goes in the packet of your answer. With no answer, it goes after at most 20 ms.
 2. Send until `transmit` gives `None`.
 3. Call `connection.drive(now)` until it gives no event and no `Progress::Pending`. After a call of
    your application that writes, go back to step 2.

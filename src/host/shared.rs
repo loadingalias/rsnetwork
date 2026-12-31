@@ -616,6 +616,11 @@ impl Wakes {
             .get_or_insert_with(|| WAKES.try_with(Cell::take).unwrap_or_default());
         list.push(waker);
     }
+
+    /// The number of the handles.
+    pub fn count(&self) -> usize {
+        self.0.as_ref().map_or(0, Vec::len)
+    }
 }
 
 impl Extend<Waker> for Wakes {

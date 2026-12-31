@@ -19,7 +19,7 @@ use crate::link::earliest;
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
 use crate::quic::{self, StreamId};
-use crate::value::{Field, MethodKind};
+use crate::value::{Field, MethodKind, Status};
 use crate::watch::{Waits, Watch};
 
 const SHORT: Error = misuse("the body is shorter than the length of the response");
@@ -242,19 +242,24 @@ impl Http3 {
     /// [`event`](Self::event) does.
     pub fn request(&mut self, q: &mut quic::Connection, now: Instant) -> Result<Option<(Stream, RequestHead)>, Error> {
         self.check(now)?;
-        self.pump(q, now)?;
-        let Some(stream) = self.fresh.pop_front() else {
-            return Ok(None);
-        };
-        let index = self.find(stream).ok_or(NOT_OPEN)?;
+        if self.fresh.is_empty() {
+            self.pump(q, now)?;
+        }
+        Ok(self.waiting())
+    }
+
+    /// Gives the next request that a drive took before, with no drive.
+    pub(crate) fn waiting(&mut self) -> Option<(Stream, RequestHead)> {
+        let stream = self.fresh.pop_front()?;
+        let index = self.find(stream)?;
         let exchange = &mut self.exchanges[index];
         let Stage::Fresh(head) = mem::replace(&mut exchange.stage, Stage::Given) else {
-            return Err(NOT_OPEN);
+            return None;
         };
         self.watch.opened(stream);
         self.watch.request_received(stream, &head);
         exchange.inflow.watch(self.watch.ends(stream));
-        Ok(Some((stream, head)))
+        Some((stream, head))
     }
 
     each_end!("Refuses with [`Kind::Misuse`] when the stream is not open.");
@@ -285,7 +290,24 @@ impl Http3 {
         response: &Response<'_>,
         now: Instant,
     ) -> Result<bool, Error> {
-        self.respond_head(q, stream, response, BodyEnd::Length, now)
+        self.respond_head(q, stream, response, (BodyEnd::Length, None), now)
+    }
+
+    /// Sends a whole response in one step, as [`Http::respond_with`](super::Http::respond_with) does: the
+    /// head, the body, and the end go in one packet when they fit. Gives `false` and refuses as
+    /// [`respond`](Self::respond) does. A body that finds no room in QUIC goes later, after its head.
+    pub fn respond_with(
+        &mut self,
+        q: &mut quic::Connection,
+        stream: Stream,
+        status: Status,
+        fields: &[Field<'_>],
+        data: &Lease,
+        now: Instant,
+    ) -> Result<bool, Error> {
+        let length = Some(data.initialized() as u64);
+        let response = Response { status, fields, length };
+        self.respond_head(q, stream, &response, (BodyEnd::Length, Some(data)), now)
     }
 
     /// Sends the head as [`respond`](Self::respond) does. A zero-length body stays open for
@@ -297,7 +319,7 @@ impl Http3 {
         response: &Response<'_>,
         now: Instant,
     ) -> Result<bool, Error> {
-        self.respond_head(q, stream, response, BodyEnd::Finish, now)
+        self.respond_head(q, stream, response, (BodyEnd::Finish, None), now)
     }
 
     fn respond_head(
@@ -305,7 +327,7 @@ impl Http3 {
         q: &mut quic::Connection,
         stream: Stream,
         response: &Response<'_>,
-        end: BodyEnd,
+        (end, body): (BodyEnd, Option<&Lease>),
         now: Instant,
     ) -> Result<bool, Error> {
         self.writable(now)?;
@@ -336,11 +358,14 @@ impl Http3 {
                 .chain(message::lines(fields))
                 .chain(length_line)
         };
-        let end = bodiless || (length == Some(0) && end == BodyEnd::Length);
-        if !self.h3.try_lines(exchange.id, lines, end)? {
+        let none = h3::empty();
+        let ends = bodiless || (length == Some(0) && end == BodyEnd::Length);
+        let rest = if ends { Some(&none) } else { body };
+        if !self.h3.try_lines(exchange.id, lines, rest)? {
             return Ok(false);
         }
-        let (start, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
+        let written = rest.map_or(0, |rest| rest.initialized() as u64);
+        let (sent, _) = self.h3.sent(exchange.id).ok_or(NOT_OPEN)?;
         exchange.expect = Expect::None;
         if switches {
             exchange.body_bytes = u64::MAX;
@@ -348,10 +373,10 @@ impl Http3 {
         exchange.chunk = true;
         exchange.out = Some(Out {
             length: if bodiless { Some(0) } else { length },
-            written: 0,
-            finished: end,
-            ended: end,
-            start,
+            written,
+            finished: rest.is_some(),
+            ended: rest.is_some(),
+            start: sent - written,
             framing: 0,
             error: None,
         });
@@ -431,7 +456,10 @@ impl Http3 {
             return Ok(false);
         };
         let exchange = &mut self.exchanges[index];
-        if !self.h3.try_lines(exchange.id, || message::lines(trailers), true)? {
+        if !self
+            .h3
+            .try_lines(exchange.id, || message::lines(trailers), Some(&h3::empty()))?
+        {
             self.blocked(stream);
             return Ok(false);
         }
@@ -779,7 +807,7 @@ impl Http3 {
             }
             if exchange.expect == Expect::Owed
                 && !exchange.chunk
-                && h3.try_lines(id, || core::iter::once(FieldLine::new(b":status", b"100")), false)?
+                && h3.try_lines(id, || core::iter::once(FieldLine::new(b":status", b"100")), None)?
             {
                 exchange.expect = Expect::None;
                 exchange.chunk = true;

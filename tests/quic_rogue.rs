@@ -1458,6 +1458,8 @@ fn a_stateless_reset_with_the_token_of_a_retired_connection_id_is_not_valid() {
             rogue.receive(&datagram);
         }
         let data = rogue.challenges.pop().unwrap();
+        // The second PING gets its ACK at once.
+        give(&rogue.data(&[Frame::Ping]), moved);
         for frame in [Frame::Ping, Frame::PathResponse { data }] {
             assert!(!give(&rogue.data(&[frame]), moved).is_empty());
         }
@@ -1563,9 +1565,12 @@ fn a_path_whose_connection_id_the_peer_retires_takes_one_that_no_path_uses() {
     let answers = answers_to(&mut server, home);
     assert_eq!(destinations(&answers), [id(0x7c)]);
 
-    // The client returns to the first path. The server sends there with the new ID.
-    let datagram = rogue.data(&[Frame::Ping]);
-    assert!(give_on(&mut server, home, &datagram).is_empty());
+    // The client returns to the first path. The server sends there with the new ID: the ACK of the second
+    // packet.
+    for _ in 0..2 {
+        let datagram = rogue.data(&[Frame::Ping]);
+        assert!(give_on(&mut server, home, &datagram).is_empty());
+    }
     assert_eq!(server.path(), home);
     let sent = answers_to(&mut server, home);
     assert!(!sent.is_empty() && destinations(&sent).iter().all(|used| *used == id(0x7c)));

@@ -8,7 +8,9 @@
 mod support;
 
 use core::future::join;
+use core::net::SocketAddr;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::assert_matches;
 use std::net::UdpSocket;
@@ -23,7 +25,7 @@ use rsnetwork::message::Version;
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
 use rsnetwork::server::Delivery;
 use rsnetwork::tls;
-use rsnetwork::value::{Status, Target};
+use rsnetwork::value::{Field, Status, Target};
 use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::quic::{Endpoint, Http3, Http3Client, Settings};
 use rsnetwork_tokio::server::{Exchange, Server};
@@ -43,11 +45,11 @@ fn endpoint() -> Endpoint {
     Endpoint::http3_server(UdpSocket::bind("127.0.0.1:0").unwrap(), listener, SETTINGS, pools()).unwrap()
 }
 
-/// A client endpoint on loopback, and its HTTP/3 connection to `server`.
-async fn connect(server: &Endpoint) -> (Endpoint, Http3Client) {
+/// A client endpoint on loopback, and its HTTP/3 connection to the server at `address`.
+async fn connect(address: SocketAddr) -> (Endpoint, Http3Client) {
     let client = Endpoint::client(UdpSocket::bind("127.0.0.1:0").unwrap(), pools()).unwrap();
     let config = support::client_with(&[b"h3"], tls::KeyExchangeProfile::Default);
-    let path = client.path(server.local_addr()).unwrap();
+    let path = client.path(address).unwrap();
     let core = quic::Connection::client(&config, "server.test", path, Limits::DEFAULT, &budget(), Clock.now()).unwrap();
     let connection = tokio::time::timeout(PATIENCE, client.connect_http3(core, SETTINGS))
         .await
@@ -59,7 +61,7 @@ async fn connect(server: &Endpoint) -> (Endpoint, Http3Client) {
 /// The server endpoint, a client endpoint, and one connection between them at each end.
 async fn ends() -> (Endpoint, Endpoint, Http3Client, Http3) {
     let server = endpoint();
-    let ((client, connection), accepted) = join!(connect(&server), server.accept_http3()).await;
+    let ((client, connection), accepted) = join!(connect(server.local_addr()), server.accept_http3()).await;
     (server, client, connection, accepted.unwrap())
 }
 
@@ -123,6 +125,67 @@ fn a_finished_response_completes_at_the_acknowledgement_and_a_cancel_of_the_clie
         drop((whole, accepted, connection));
         let (client, server) = join!(client.close(0), server.close(0)).await;
         assert_eq!((client, server), (Ok(()), Ok(())));
+    });
+}
+
+/// The head of each request takes two packets, and the second one gets its acknowledgement at once. The wrong
+/// implementation that this test catches: a driver that sends before the handler that the request woke. Each
+/// exchange then takes two datagrams of the server.
+#[test]
+fn a_whole_response_goes_in_one_datagram_with_the_acknowledgement_of_its_request() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = endpoint();
+        let at_server = server.local_addr();
+        // A path between the ends that counts the datagrams of the server.
+        let path = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = path.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        tokio::spawn(async move {
+            let (mut at_client, mut datagram) = (at_server, [0; 1500]);
+            loop {
+                let (len, from) = path.recv_from(&mut datagram).await.unwrap();
+                let to = if from == at_server {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    at_client
+                } else {
+                    at_client = from;
+                    at_server
+                };
+                path.send_to(&datagram[..len], to).await.unwrap();
+            }
+        });
+        let ((_client, connection), accepted) = join!(connect(address), server.accept_http3()).await;
+        let mut accepted = accepted.unwrap();
+        tokio::spawn(async move {
+            while let Some(mut exchange) = accepted.request().await.unwrap() {
+                let body = Lease::from(&b"hello"[..]);
+                exchange.respond_with(Status::OK, &[], &body).await.unwrap();
+            }
+        });
+        let large = [b'x'; 1500];
+        let fields = [Field::new(b"x-large", &large).unwrap().never_indexed()];
+        let mut least = usize::MAX;
+        for _ in 0..20 {
+            let before = count.load(Ordering::Relaxed);
+            let request = Request {
+                fields: &fields,
+                ..get(b"/")
+            };
+            let mut sent = connection.send(&request, Clock.deadline(PATIENCE)).await.unwrap();
+            sent.response().await.unwrap();
+            let mut region = WriteLoan::new(Vec::with_capacity(64));
+            assert_matches!(sent.collect(&mut region).await.unwrap(), Collect::Complete(None));
+            least = least.min(count.load(Ordering::Relaxed) - before);
+        }
+        assert_eq!(
+            least, 1,
+            "the timers of a loaded host can add a datagram to some exchanges"
+        );
     });
 }
 
@@ -223,7 +286,7 @@ fn a_server_serves_each_version_with_one_handler_and_advertises_http3_only_while
         assert_matches!(exchange.collect(&mut region).await.unwrap(), Collect::Complete(None));
         assert_eq!(region.filled(), b"h2");
         // The same handler serves HTTP/3 on the endpoint.
-        let (client, connection) = connect(&endpoint).await;
+        let (client, connection) = connect(endpoint.local_addr()).await;
         let mut sent = connection.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(advertised(&sent.response().await.unwrap()), None);
         let mut region = WriteLoan::new(Vec::with_capacity(64));
@@ -316,7 +379,7 @@ mod mounts {
             server.serve_http3(endpoint.clone(), Duration::from_secs(60), move |exchange| {
                 exchange.mount(&adapter, &handler)
             });
-            let (client, connection) = connect(&endpoint).await;
+            let (client, connection) = connect(endpoint.local_addr()).await;
             let post = Request {
                 method: rsnetwork::value::Method::POST,
                 length: None,
@@ -373,7 +436,7 @@ mod mounts {
             server.serve_http3(endpoint.clone(), Duration::from_secs(60), move |exchange| {
                 exchange.mount_tower(&adapter, &app, TowerReader::new)
             });
-            let (client, connection) = connect(&endpoint).await;
+            let (client, connection) = connect(endpoint.local_addr()).await;
             let post = Request {
                 method: rsnetwork::value::Method::POST,
                 length: Some(4),
