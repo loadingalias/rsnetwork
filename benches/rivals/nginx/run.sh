@@ -31,7 +31,8 @@ http {
 	server {
 		listen ${1%:*}:$((${1##*:} + 100)) backlog=16384;
 		listen $1 ssl backlog=16384;
-		listen $1 quic rcvbuf=8m sndbuf=8m;
+		# Without reuseport, a worker drops the datagrams of the connections of the others.
+		listen $1 quic reuseport rcvbuf=8m sndbuf=8m;
 		http2 on;
 		quic_gso on;
 		# With the default of 64k, a file of 200 KiB costs 11 to 21% more CPU. A size above 256k saves no more.
