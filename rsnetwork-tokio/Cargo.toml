@@ -1,6 +1,6 @@
 [package]
 name = "rsnetwork-tokio"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 description = "HTTP/1.1, HTTP/2, HTTP/3, QUIC and TLS on the Tokio runtime of your application."
 repository = "https://github.com/loadingalias/rsnetwork"
 edition.workspace = true
@@ -14,7 +14,7 @@ all-features = true
 
 [dependencies]
 # The core, with TLS, the TCP socket rules, and the system resolver.
-rsnetwork = { path = "..", version = "=0.1.0-alpha.2", features = ["tcp", "os-resolver", "udp"] }
+rsnetwork = { path = "..", version = "0.1.0", features = ["tcp", "os-resolver", "udp"] }
 # The Tokio runtime of the application: its tasks and blocking pool (`rt`), its sockets (`net`),
 # the close signal of a server (`sync`), and its timer (`time`). It starts no runtime.
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }

@@ -20,13 +20,13 @@ The protocol core does no I/O. You supply the runtime or drive the connection yo
    channel = "nightly-2026-12-19"
    ```
 
-2. Add the packages. Each alpha can change the API, so take the exact versions:
+2. Add the packages. Each minor version before 1.0 can change the API:
 
    | Your application uses | Command |
    | --- | --- |
-   | Tokio | `cargo add rsnetwork@=0.1.0-alpha.2 rsnetwork-tokio@=0.1.0-alpha.2` |
-   | rsasync | `cargo add rsnetwork@=0.1.0-alpha.2 rsnetwork-rsasync@=0.1.0-alpha.2 rsasync@0.2.0` |
-   | Its own event loop | `cargo add rsnetwork@=0.1.0-alpha.2` |
+   | Tokio | `cargo add rsnetwork rsnetwork-tokio` |
+   | rsasync | `cargo add rsnetwork rsnetwork-rsasync rsasync@0.2` |
+   | Its own event loop | `cargo add rsnetwork` |
 
 ## Use it
 

@@ -324,7 +324,7 @@ checksum = "448cf28a919a9d518d7cf80bf47600d55a99031429f8c34930059a9ac26d8338"
 
 [[package]]
 name = "rsnetwork"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rscodec",
  "rscrypto",

@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "rsnetwork"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "rsnetwork-rsasync"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "axum",
  "rsasync",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "rsnetwork-tokio"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "axum",
  "futures-io",
