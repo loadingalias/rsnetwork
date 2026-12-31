@@ -420,12 +420,13 @@ the same server after a restart, runs a full handshake. `ClientConfig::resumptio
 `ServerConfig::resumption()` report the scope. `Resumption::Off` runs a full handshake for each
 connection, and the server then sends no session ticket.
 
-Each stored session is charged to the `budget` of its configuration. When the store is full, the
-oldest session goes. A session that the budget cannot pay for is not kept: a server then sends no
-ticket for it, and a client drops the ticket. Each connection works as before, and the next one
-runs a full handshake. When a handshake takes a session, its charge moves to the budget of the
-connection. When that budget cannot pay for it, the handshake is full. A client also drops a
-ticket above 16 KiB.
+Each stored session is charged to the `budget` of its configuration. The store has sets of about 16
+sessions. In a full set, a new session replaces the oldest one, so a store of any size takes the same
+time. The tickets of one server share one set of a client. A session that the budget cannot pay for is
+not kept: a server then sends no ticket for it, and a client drops the ticket. Each connection works as
+before, and the next one runs a full handshake. When a handshake takes a session, its charge moves to
+the budget of the connection. When that budget cannot pay for it, the handshake is full. A client also
+drops a ticket above 16 KiB.
 
 ## Replay a run
 

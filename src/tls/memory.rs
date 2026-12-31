@@ -19,12 +19,17 @@
 //! Each bound holds for the decoders of rustls 0.24.0-dev.3 with the provider of rscrypto. The test
 //! `tests/tls_memory.rs` checks each one at each allocation, so a new rustls needs that test again.
 
+#[cfg(test)]
+mod tests;
+
 use core::cell::RefCell;
 use core::fmt;
+use core::hash::{BuildHasher as _, Hash};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use rscrypto::RapidSeededState;
 use rstypes::capacity::{Budget, Credit, Permit};
 use rustls::CommonState;
 use rustls::client::{ClientSessionKey, ClientSessionStore, Tls12Session, Tls13Session};
@@ -33,8 +38,7 @@ use rustls::crypto::{Identity, VerifiedIdentity};
 use rustls::pki_types::CertificateDer;
 use rustls::server::{ServerSessionKey, StoresServerSessions};
 
-use crate::drive::{Blocked, CapacityWait, Error, Kind};
-use crate::host::try_copy;
+use crate::drive::{Blocked, CapacityWait, Error, Kind, storage};
 
 /// The bytes that one call of a client can decode for each byte that it reads. rustls decodes the
 /// ECH retry configurations of EncryptedExtensions also when the client offered no ECH: 112 bytes
@@ -504,17 +508,83 @@ impl Ticket {
     }
 }
 
-/// The sessions of a client configuration: at most `count` tickets, the newest last, each with
-/// the charge that the core computed when it gave the ticket to rustls.
+/// The places of each set of a store. A small store has one set, of fewer than two times as many.
+const SET: usize = 16;
+
+/// At most a fixed number of sessions, each with its key. A key can have several.
+///
+/// As in the cache of a processor, the hash of a key selects a set of places, and a new session
+/// replaces the oldest one of its set. So a call costs the same in a store of any size, and the
+/// tickets of one server leave those of the other sets in place.
+struct Store<K, T> {
+    places: Vec<Option<Entry<K, T>>>,
+    /// The places of one set.
+    set: usize,
+    /// The number of the next session: a newer one has a higher number.
+    next: u64,
+    _charge: Permit,
+}
+
+struct Entry<K, T> {
+    number: u64,
+    key: K,
+    session: T,
+}
+
+impl<K: Hash + Eq, T> Store<K, T> {
+    /// A store of at most `count` sessions, whose places it charges to `budget`.
+    fn new(count: usize, budget: &Budget) -> Result<Self, Error> {
+        let sets = (count / SET).max(1);
+        let set = count / sets;
+        let (mut places, charge) = storage(sets * set, budget).ok_or(Error::new(
+            Kind::Overload,
+            "the budget or the memory refused the TLS session store",
+        ))?;
+        places.resize_with(sets * set, || None);
+        Ok(Self {
+            places,
+            set,
+            next: 0,
+            _charge: charge,
+        })
+    }
+
+    /// The places of the set of `key`. The hash needs no secret: each key selects one set, so keys that
+    /// a peer chose cost no more than others.
+    fn set(&mut self, key: &K) -> impl Iterator<Item = &mut Option<Entry<K, T>>> {
+        let sets = (self.places.len() / self.set) as u64;
+        let at = usize::try_from(RapidSeededState::new(0).hash_one(key) % sets).unwrap_or(usize::MAX);
+        self.places.chunks_mut(self.set).nth(at).into_iter().flatten()
+    }
+
+    fn insert(&mut self, key: K, session: T) {
+        let number = self.next;
+        self.next += 1;
+        // A free place has no number, so it comes before each session.
+        let oldest = self
+            .set(&key)
+            .min_by_key(|place| place.as_ref().map(|entry| entry.number));
+        if let Some(place) = oldest {
+            *place = Some(Entry { number, key, session });
+        }
+    }
+
+    /// The place of the newest session of `key`.
+    fn newest(&mut self, key: &K) -> Option<&mut Option<Entry<K, T>>> {
+        self.set(key)
+            .filter(|place| place.as_ref().is_some_and(|entry| entry.key == *key))
+            .max_by_key(|place| place.as_ref().map(|entry| entry.number))
+    }
+}
+
+/// The sessions of a client configuration, each with the charge that the core computed when it gave
+/// the ticket to rustls.
 pub(crate) struct ClientStore {
     budget: Budget,
-    tickets: Mutex<Vec<Stored>>,
-    /// The charge of the places of the list.
-    _places: Permit,
+    tickets: Mutex<Store<ClientSessionKey<'static>, Stored>>,
 }
 
 struct Stored {
-    key: ClientSessionKey<'static>,
     value: Tls13Session,
     charge: Permit,
     chain: u64,
@@ -534,22 +604,12 @@ impl fmt::Debug for ServerStore {
     }
 }
 
-/// A list of `count` places, with its charge to `budget`.
-fn places<T>(budget: &Budget, count: usize) -> Result<(Vec<T>, Permit), Error> {
-    crate::drive::storage(count, budget).ok_or(Error::new(
-        Kind::Overload,
-        "the budget or the memory refused the TLS session store",
-    ))
-}
-
 impl ClientStore {
-    /// A store of `count` tickets, which charges each ticket to `budget`.
+    /// A store of at most `count` tickets, which charges each ticket to `budget`.
     pub(crate) fn new(budget: &Budget, count: usize) -> Result<Self, Error> {
-        let (tickets, places) = places(budget, count)?;
         Ok(Self {
             budget: budget.clone(),
-            tickets: Mutex::new(tickets),
-            _places: places,
+            tickets: Mutex::new(Store::new(count, budget)?),
         })
     }
 
@@ -592,23 +652,21 @@ impl ClientSessionStore for ClientStore {
             return;
         };
         let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        if tickets.len() == tickets.capacity() {
-            // The oldest ticket and its charge go.
-            drop(tickets.remove(0));
-        }
-        tickets.push(Stored {
+        tickets.insert(
             key,
-            value,
-            charge,
-            chain,
-            message,
-        });
+            Stored {
+                value,
+                charge,
+                chain,
+                message,
+            },
+        );
     }
 
     fn take_tls13_ticket(&self, key: &ClientSessionKey<'static>) -> Option<Tls13Session> {
         let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = tickets.iter().rposition(|stored| stored.key == *key)?;
-        let stored = tickets.get(at)?;
+        let place = tickets.newest(key)?;
+        let stored = &place.as_ref()?.session;
         // The connection keeps the ticket and two copies of its chain for the resumed handshake.
         let work = stored.charge.amount() + 2 * stored.chain + TICKET_STATE * stored.message;
         let output = TICKET_OUTPUT * stored.message;
@@ -631,21 +689,18 @@ impl ClientSessionStore for ClientStore {
             _ => None,
         });
         paid?;
-        Some(tickets.remove(at).value)
+        Some(place.take()?.session.value)
     }
 }
 
-/// The sessions of a server configuration: at most `count` encoded sessions, the newest last,
-/// each charged to the budget of the configuration.
+/// The encoded sessions of a server configuration, each charged to its budget. rustls draws each key
+/// at random, so no two sessions have the same one.
 pub(crate) struct ServerStore {
     budget: Budget,
-    sessions: Mutex<Vec<Session>>,
-    /// The charge of the places of the list.
-    _places: Permit,
+    sessions: Mutex<Store<[u8; 32], Session>>,
 }
 
 struct Session {
-    key: Vec<u8>,
     value: Vec<u8>,
     /// The limits of the QUIC server that made the session, when it could accept early data.
     promised: Option<Promised>,
@@ -653,13 +708,11 @@ struct Session {
 }
 
 impl ServerStore {
-    /// A store of `count` sessions, which charges each session to `budget`.
+    /// A store of at most `count` sessions, which charges each session to `budget`.
     pub(crate) fn new(budget: &Budget, count: usize) -> Result<Self, Error> {
-        let (sessions, places) = places(budget, count)?;
         Ok(Self {
             budget: budget.clone(),
-            sessions: Mutex::new(sessions),
-            _places: places,
+            sessions: Mutex::new(Store::new(count, budget)?),
         })
     }
 }
@@ -667,11 +720,10 @@ impl ServerStore {
 impl StoresServerSessions for ServerStore {
     fn put(&self, key: ServerSessionKey<'_>, value: Vec<u8>) -> bool {
         // A session that the budget cannot pay for drops, and rustls then sends no ticket.
-        let key = key.as_ref();
-        let Ok(charge) = self.budget.reserve(SESSION + (key.len() + value.capacity()) as u64) else {
-            return false;
-        };
-        let Ok(owned) = try_copy(key) else {
+        let (Ok(key), Ok(charge)) = (
+            key.as_ref().try_into(),
+            self.budget.reserve(SESSION + value.capacity() as u64),
+        ) else {
             return false;
         };
         let promised = RUNNING.with_borrow(|call| match call {
@@ -679,16 +731,14 @@ impl StoresServerSessions for ServerStore {
             _ => None,
         });
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|session| session.key != owned);
-        if sessions.len() == sessions.capacity() {
-            drop(sessions.remove(0));
-        }
-        sessions.push(Session {
-            key: owned,
-            value,
-            promised,
-            _charge: charge,
-        });
+        sessions.insert(
+            key,
+            Session {
+                value,
+                promised,
+                _charge: charge,
+            },
+        );
         true
     }
 
@@ -699,8 +749,8 @@ impl StoresServerSessions for ServerStore {
 
     fn take(&self, key: ServerSessionKey<'_>) -> Option<Vec<u8>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = sessions.iter().position(|session| session.key == key.as_ref())?;
-        let session = sessions.get(at)?;
+        let place = sessions.newest(&key.as_ref().try_into().ok()?)?;
+        let session = &place.as_ref()?.session;
         // The connection keeps the decoded session and its copies for later tickets until the
         // hand-off: the factor of the decoders bounds them.
         let work = (SESSION + session.value.capacity() as u64)
@@ -726,7 +776,7 @@ impl StoresServerSessions for ServerStore {
             _ => None,
         });
         paid?;
-        Some(sessions.remove(at).value)
+        Some(place.take()?.session.value)
     }
 
     fn can_cache(&self) -> bool {
