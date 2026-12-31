@@ -869,6 +869,29 @@ fn a_request_written_before_the_tls_handshake_goes_when_its_calls_go_on() {
     }
 }
 
+/// A server can end the connection with a complete response (RFC 9112, section 9.6). The wrong
+/// implementation that this test catches: a client that takes the end of the connection only in a
+/// drive, and gives `false` with no drive, so its host calls again until the deadline.
+#[test]
+fn a_response_that_closes_the_connection_refuses_the_next_request() {
+    let mut client = Http1::plain(CLIENT_LIMITS, clock(), &budget()).unwrap();
+    let deadline = Deadline::at(at(1_000));
+    assert!(client.send(&get(b"/"), deadline, at(0)).unwrap());
+    while let Some(output) = client.output(&mut own_regions()) {
+        client.ack(output.id, output.region.initialized()).unwrap();
+    }
+    let response = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 4\r\n\r\ndone";
+    give_client(&mut client, response.to_vec()).unwrap();
+    assert_eq!(client.response(at(1)).unwrap().unwrap().status().code(), 200);
+    let mut region = WriteLoan::new(Vec::with_capacity(64));
+    assert_matches!(client.collect(at(1), &mut region).unwrap(), Collect::Complete(None));
+    let error = client.send(&get(b"/"), deadline, at(2)).unwrap_err();
+    assert_eq!(
+        (error.kind(), error.reason()),
+        (Kind::Misuse, "the connection ended: make a new client")
+    );
+}
+
 /// The wrong implementation that this test catches: a client that keeps only the last
 /// informational head.
 #[test]

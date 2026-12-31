@@ -350,11 +350,8 @@ impl Http1 {
         if !self.opened(now)? {
             return Ok(false);
         }
-        while self.state == State::Draining && !self.link.engine().0.ready() {
-            if !self.pump(now)? {
-                break;
-            }
-        }
+        // The end of a drain comes with a drive, and so does the end of the connection.
+        while !self.link.engine().0.ready() && self.pump(now)? {}
         let (engine, _) = self.link.engine();
         if !engine.ready() {
             if let Wait::Ended(_) = self.link.wait() {
