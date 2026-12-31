@@ -807,6 +807,7 @@ pub enum Handshake {
 /// The key exchange and the authentication are two guarantees, and each has its own field: a
 /// post-quantum `group` does not make the authentication post-quantum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Negotiated<'a> {
     /// The cipher suite that both ends selected for this connection.
     pub cipher_suite: CipherSuite,
