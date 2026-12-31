@@ -15,15 +15,19 @@ mod quic_path;
 /// The datagrams of each pair move in memory.
 type Net = quic_path::Memory;
 
+use core::slice::from_mut;
+use core::time::Duration;
 use std::assert_matches;
 
 use charges::{EXCESS, SERVER_END, budget, owned};
 use fixtures::{HEAD, SERVER_LIMITS, at, clock, ok, received, take};
-use quic_path::{Pair, Setup, give_at, ms, sent_at};
+use quic_path::{Link, Pair, Setup, driven_at, give_at, ms, region, run_together, sent_at};
 use rsnetwork::buffer::Lease;
 use rsnetwork::host::{Io as _, Wait};
+use rsnetwork::quic::Event;
 use rsnetwork::quic::frame::Direction;
 use rsnetwork::server::{Cleartext, Http, Http3, Limits};
+use rsnetwork::time::Instant;
 use rsnetwork::{h1, h3, qpack};
 
 /// The heap of a server: at its admission, at most during its exchanges, and 1 s after them.
@@ -76,9 +80,10 @@ fn tcp(limits: Limits, input: &[u8]) -> Heap {
     Heap::of(admitted, busy, server)
 }
 
-/// Runs an HTTP/3 server that gets `requests` requests at once, its limit.
-fn http3(requests: usize) -> Heap {
-    let mut pair = Pair::build(Setup::default(), usize::MAX, b"h3");
+/// Runs an HTTP/3 server that gets `requests` requests at once, its limit, and again after its rest. The
+/// second burst takes the charge of the first. Gives also what the QUIC connection holds after the rest.
+fn http3(requests: usize) -> (Heap, u64) {
+    let mut pair = owned(SERVER_END, || Pair::build(Setup::default(), usize::MAX, b"h3"));
     let default = h3::Limits::default();
     // The list of the blocked streams has a limit of its own.
     let decoder = qpack::Limits {
@@ -90,52 +95,137 @@ fn http3(requests: usize) -> Heap {
         decoder,
         ..default
     };
-    let budget = budget(SERVER_END, 1 << 24);
+    let (budget, before) = (budget(SERVER_END, 1 << 24), Heap::now());
     let mut server = owned(SERVER_END, || {
         Http3::new(&mut pair.server, limits, 0, ms(0).domain(), &budget).unwrap()
     });
-    let (admitted, mut busy) = (Heap::now(), 0);
+    let (admitted, mut busy, mut free) = (Heap::now() - before, 0, None);
     // The control stream of the client with empty SETTINGS, and GET https://a/ on each stream.
     let control = pair.open(Direction::Unidirectional);
     pair.client.send(control, Lease::from(&b"\0\x04\0"[..]), false).unwrap();
-    for _ in 0..requests {
-        let stream = pair.open(Direction::Bidirectional);
-        let get = Lease::from(&b"\x01\x08\0\0\xd1\xd7\xc1\x50\x01a"[..]);
-        pair.client.send(stream, get, true).unwrap();
-    }
-    loop {
-        let up = sent_at(&mut pair.client, ms(0));
-        let down = sent_at(&mut pair.server, ms(0));
-        if up.is_empty() && down.is_empty() {
-            break;
+    for start in [0, 2000] {
+        let (now, rest) = (ms(start), ms(start + 1000));
+        for _ in 0..requests {
+            let stream = pair.open(Direction::Bidirectional);
+            let get = Lease::from(&b"\x01\x08\0\0\xd1\xd7\xc1\x50\x01a"[..]);
+            pair.client.send(stream, get, true).unwrap();
         }
-        for datagram in down {
-            give_at(&mut pair.client, &datagram, ms(0));
-        }
-        for datagram in up {
-            for event in give_at(&mut pair.server, &datagram, ms(0)) {
-                owned(SERVER_END, || server.event(&mut pair.server, event, ms(0)).unwrap());
+        let mut answers = 0;
+        loop {
+            let up = sent_at(&mut pair.client, now);
+            let down = owned(SERVER_END, || sent_at(&mut pair.server, now));
+            if up.is_empty() && down.is_empty() {
+                break;
             }
+            for datagram in down {
+                let events = give_at(&mut pair.client, &datagram, now);
+                answers += events
+                    .iter()
+                    .filter(|e| matches!(e, Event::Stream { end: true, .. }))
+                    .count();
+            }
+            for datagram in up {
+                for event in owned(SERVER_END, || give_at(&mut pair.server, &datagram, now)) {
+                    owned(SERVER_END, || server.event(&mut pair.server, event, now).unwrap());
+                }
+            }
+            owned(SERVER_END, || {
+                while let Some((stream, head)) = server.request(&mut pair.server, now).unwrap() {
+                    assert!(server.respond(&mut pair.server, stream, &ok(Some(0)), now).unwrap());
+                    server.recycle(head);
+                    server.close(stream);
+                    busy = busy.max(Heap::now() - before);
+                }
+            });
         }
+        assert_eq!(answers, requests);
+        let charged = pair.server_budget.available();
+        assert_eq!(server.deadline().map(|rest| rest.instant()), Some(rest));
         owned(SERVER_END, || {
-            while let Some((stream, head)) = server.request(&mut pair.server, ms(0)).unwrap() {
-                assert!(server.respond(&mut pair.server, stream, &ok(Some(0)), ms(0)).unwrap());
-                server.recycle(head);
-                server.close(stream);
-                busy = busy.max(Heap::now());
-            }
+            assert!(driven_at(&mut pair.server, now).is_empty());
+            server.drive(&mut pair.server, rest).unwrap();
+            assert!(driven_at(&mut pair.server, rest).is_empty());
         });
+        assert_eq!(pair.server_budget.available(), charged, "a rest changes no charge");
+        assert_eq!(
+            *free.get_or_insert(charged),
+            charged,
+            "the second burst takes the charge of the first"
+        );
     }
-    assert_eq!(server.deadline().map(|rest| rest.instant()), Some(ms(1000)));
-    owned(SERVER_END, || server.drive(&mut pair.server, ms(1000)).unwrap());
-    Heap::of(admitted, busy, server)
+    (Heap::of(admitted, busy, server), Heap::of(0, 0, pair.server).idle)
+}
+
+/// Runs a QUIC connection whose server sends `bytes` bytes on each of two streams, with a rest after each.
+/// The client first reads nothing for longer than the delay of a rest. Then the path drops half of the
+/// datagrams for one round trip, and all of them for longer than that delay. Gives the charge and the heap
+/// of the server, and those of the client.
+fn quic(bytes: usize) -> [(u64, u64); 2] {
+    let link = Link {
+        delay: Duration::from_millis(10),
+        ..Link::default()
+    };
+    owned(SERVER_END, || {
+        let mut pair = Pair::with(Setup {
+            up: link.clone(),
+            down: link,
+            ..Setup::default()
+        });
+        let later = |at: Instant, ms| at.checked_add(Duration::from_millis(ms)).unwrap();
+        let charged = |pair: &Pair| [&pair.server_budget, &pair.client_budget].map(|b| b.bound() - b.available());
+        let mut at = ms(0);
+        for _ in 0..2 {
+            let stream = pair.server.open(Direction::Unidirectional).unwrap().unwrap();
+            pair.server.send(stream, region(0, bytes), true).unwrap();
+            let (reads, mut next) = (later(at, 1500), at);
+            while next.as_nanos() < reads.as_nanos() {
+                pair.run_at(next, |_| false);
+                next = pair.next(next).unwrap();
+            }
+            at = reads;
+            let unread = pair.at_client.bytes(stream) as u64;
+            pair.client.release(stream, unread).unwrap();
+            for (loss, time) in [(0, 20), (500, 20), (1000, 1500), (0, 0)] {
+                pair.down.loss_per_mille = loss;
+                run_together(from_mut(&mut pair), at, later(at, time));
+                at = later(at, time);
+            }
+            at = pair.run_until(at, |pair| pair.at_client.complete(stream, bytes));
+            // The last acknowledgements arrive. The next steps are only at the deadlines of the turns.
+            let quiet = later(at, 500);
+            run_together(from_mut(&mut pair), at, quiet);
+            let before = charged(&pair);
+            at = later(quiet, 1500);
+            run_together(from_mut(&mut pair), quiet, at);
+            assert_eq!(charged(&pair), before, "a rest changes no charge");
+        }
+        let [server_charge, client_charge] = charged(&pair);
+        let Pair { client, server, .. } = pair;
+        let all = Heap::now();
+        drop(server);
+        let after = Heap::now();
+        drop(client);
+        [(server_charge, all - after), (client_charge, after - Heap::now())]
+    })
+}
+
+/// Both ends of a QUIC connection after a large and after a small burst of data, 2 s after its end. The
+/// tables of each end take more than 64 KiB in the large one: the packets in flight of the server, and the
+/// data out of order of the client. A table that does not rest passes 4 KiB, the bound of the free table
+/// space of a quiet connection.
+#[test]
+fn a_quiet_quic_connection_keeps_no_memory_of_a_burst_of_data() {
+    for (small, large) in quic(1 << 10).into_iter().zip(quic(1 << 21)) {
+        assert!(large.0 > small.0 + (64 << 10), "charge: {small:?}, {large:?}");
+        assert!(large.1 <= small.1 + (4 << 10), "heap: {small:?}, {large:?}");
+    }
 }
 
 /// A server of each protocol with a small and with a large limit. Both take the same memory at their
 /// admission. After as many exchanges at once as the large limit allows, the server holds at most
 /// 8 KiB: over HTTP/2, the dynamic table of the client can have 4 KiB. A table or a region that is
 /// allocated whole at the admission takes more with the large limit, and one that does not rest
-/// passes 8 KiB.
+/// passes 8 KiB. Under HTTP/3, the QUIC connection holds at most what it holds after one exchange.
 #[test]
 fn an_idle_server_connection_takes_no_memory_for_its_limits() {
     let http1 = |head_bytes| {
@@ -155,10 +245,12 @@ fn an_idle_server_connection_takes_no_memory_for_its_limits() {
         }
         tcp(limits, &input)
     };
+    let ((one, small), (all, large)) = (http3(1), http3(100));
+    assert!(large <= small, "QUIC: {small}, {large}");
     for (protocol, small, large) in [
         ("HTTP/1.1", http1(1 << 10), http1(1 << 14)),
         ("HTTP/2", http2(1), http2(100)),
-        ("HTTP/3", http3(1), http3(100)),
+        ("HTTP/3", one, all),
     ] {
         assert_eq!(small.admitted, large.admitted, "{protocol}: {small:?}, {large:?}");
         assert!(

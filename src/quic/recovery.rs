@@ -16,7 +16,7 @@ use super::connection::DATAGRAM_MIN;
 use super::frame::{Ack, EcnCounts, Frame};
 use super::packet::{BuildError, Builder};
 use super::path::{Mtu, Path, Probe, Validation};
-use super::reassembly::grow;
+use super::reassembly::{Charge, free, grow};
 use super::stream::StreamId;
 use super::{ConnectionId, VARINT_MAX, Writer, varint_len};
 use crate::diagnostic::qlog::Metrics;
@@ -380,7 +380,7 @@ pub(super) struct Received {
     floor: u64,
     largest_at: Option<Instant>,
     window: u64,
-    credit: Credit,
+    charge: Charge,
     pub(super) due: bool,
     ecn: EcnCounts,
 }
@@ -393,7 +393,7 @@ impl Received {
             floor: 0,
             largest_at: None,
             window,
-            credit: budget.credit(0),
+            charge: Charge::new(budget),
             due: false,
             ecn: EcnCounts::default(),
         }
@@ -455,7 +455,7 @@ impl Received {
     /// range leaves, and each number below its end counts as received (RFC 9000, section 13.2.3).
     fn keep(&mut self, at: usize, range: Range<u64>) {
         let older = &mut self.older;
-        if grow(older, 1, &mut self.credit).is_ok() {
+        if self.charge.grow(older, 1).is_ok() {
             older.insert(at, range);
         } else if at == 0 {
             self.floor = range.end;
@@ -463,6 +463,16 @@ impl Received {
             self.floor = older.pop_front().expect("a range is before the new one").end;
             older.insert(at - 1, range);
         }
+    }
+
+    /// The bytes that hold no range.
+    pub(super) fn spare(&self) -> usize {
+        free(&self.older)
+    }
+
+    /// Gives these bytes back.
+    pub(super) fn rest(&mut self) {
+        self.charge.rest(&mut self.older);
     }
 
     /// Writes the newest ranges that fit. The delay uses the default exponent of three.
@@ -743,12 +753,11 @@ impl Slots {
     }
 
     /// Adds the next block, or gives `false` when the budget has no room for it.
-    fn grow(&mut self, credit: &mut Credit) -> bool {
+    fn grow(&mut self, charge: &mut Charge) -> bool {
         let blocks = &mut self.blocks;
         let (count, mut block) = (Self::FIRST << blocks.len(), Vec::new());
-        let grown = blocks.len() < Self::BLOCKS_MAX
-            && grow(blocks, 1, credit).is_ok()
-            && grow(&mut block, count, credit).is_ok();
+        let grown =
+            blocks.len() < Self::BLOCKS_MAX && charge.grow(blocks, 1).is_ok() && charge.grow(&mut block, count).is_ok();
         if grown {
             blocks.push(block);
         }
@@ -834,14 +843,14 @@ struct Store {
     live: usize,
     last: u32,
     tail: Gap,
-    credit: Credit,
+    charge: Charge,
 }
 
 impl Store {
     /// A store with its first block, so a connection can send on each budget that admitted it.
     fn new(budget: &Budget) -> Result<Self, Error> {
-        let (mut slots, mut credit) = (Slots::default(), budget.credit(0));
-        if !slots.grow(&mut credit) {
+        let (mut slots, mut charge) = (Slots::default(), Charge::new(budget));
+        if !slots.grow(&mut charge) {
             return Err(NO_ROOM);
         }
         Ok(Self {
@@ -850,14 +859,27 @@ impl Store {
             live: 0,
             last: NONE,
             tail: Gap::default(),
-            credit,
+            charge,
         })
     }
 
     /// Whether the store has a slot for one more packet, and `spare` slots after it. It grows when it
     /// has too few and the budget has room.
     fn place(&mut self, spare: usize) -> bool {
-        self.live + spare < self.slots.capacity() || self.slots.grow(&mut self.credit)
+        self.live + spare < self.slots.capacity() || self.slots.grow(&mut self.charge)
+    }
+
+    /// Gives each block but the first one back, when no slot holds a packet.
+    fn rest(&mut self) {
+        if self.live > 0 {
+            return;
+        }
+        for mut block in self.slots.blocks.drain(1..) {
+            block.clear();
+            self.charge.rest(&mut block);
+        }
+        self.slots.blocks[0].clear();
+        (self.slots.len, self.free) = (0, NONE);
     }
 
     /// Slot `at`, when it holds live bare ACKs of the path `path`. A loss run goes past them
@@ -934,6 +956,16 @@ impl Paths {
     /// [`History::insert`] needs it.
     pub(super) fn place(&mut self, spare: usize) -> bool {
         self.store.place(spare)
+    }
+
+    /// The bytes of the slots that hold no packet.
+    pub(super) fn spare(&self) -> usize {
+        (self.store.slots.capacity() - self.store.live) * size_of::<Slot>()
+    }
+
+    /// Gives the memory of the slots back when none holds a packet.
+    pub(super) fn rest(&mut self) {
+        self.store.rest();
     }
 
     /// Makes `next` the active path, and gives the path before it. No packet that went out

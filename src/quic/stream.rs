@@ -24,12 +24,12 @@ use core::ops::Range;
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, Lease};
-use rstypes::capacity::{Budget, Credit};
+use rstypes::capacity::Budget;
 
 use super::frame::{Direction, Frame, STREAMS_MAX};
 use super::packet::Side;
 use super::params::Parameters;
-use super::reassembly::{Reassembly, Refused, Reorder, grow};
+use super::reassembly::{Charge, Reassembly, Refused, Reorder, free};
 use super::recovery::{DataRange, Output, Record};
 use super::{ErrorCode, VARINT_MAX, varint_len};
 use crate::drive::{Error, Kind, TurnLimits, Work};
@@ -569,7 +569,7 @@ pub(super) struct Streams {
     peer_unreliable: Option<u64>,
     reassembly: Reassembly,
     /// The charge of each table of the layer.
-    credit: Credit,
+    charge: Charge,
 }
 
 const NOT_OPEN: Error = Error::new(Kind::Misuse, "the QUIC stream is not open");
@@ -648,7 +648,7 @@ impl Streams {
             unreliable_dropped: 0,
             peer_unreliable: None,
             reassembly: Reassembly::new(config.reassembly_bytes, budget),
-            credit: budget.credit(0),
+            charge: Charge::new(budget),
         }
     }
 
@@ -764,9 +764,9 @@ impl Streams {
         let both = id.direction() == Direction::Bidirectional;
         // A stream of the peer leaves the reserved places free.
         let places = 1 + if local { 0 } else { self.reserved };
-        grow(&mut self.index, places, &mut self.credit)?;
+        self.charge.grow(&mut self.index, places)?;
         if self.free == NONE {
-            grow(&mut self.slots, places, &mut self.credit)?;
+            self.charge.grow(&mut self.slots, places)?;
         }
         let recv = (both || !local).then(|| Recv {
             window: Window::new(self.config.stream_bytes),
@@ -848,7 +848,7 @@ impl Streams {
             return Ok(None);
         }
         // The stream opens, and it can leave one more range of streams that have no frame yet.
-        grow(unused, 1, &mut self.credit)?;
+        self.charge.grow(unused, 1)?;
         let slot = self.create(id)?;
         let remote = &mut self.remote[direction];
         match passed {
@@ -945,7 +945,7 @@ impl Streams {
         match self.levels.binary_search_by_key(&urgency, |level| level.urgency) {
             Ok(at) => Ok(at),
             Err(at) => {
-                grow(&mut self.levels, 1, &mut self.credit)?;
+                self.charge.grow(&mut self.levels, 1)?;
                 self.levels.insert(
                     at,
                     Level {
@@ -1442,20 +1442,50 @@ impl Streams {
     /// Makes room for the next `streams` unidirectional streams of this end, for `urgencies`
     /// urgencies, and for the first regions, so none of them needs the budget when it comes.
     pub(super) fn reserve(&mut self, streams: usize, urgencies: usize) -> Result<(), Error> {
-        let credit = &mut self.credit;
-        grow(&mut self.index, streams, credit)
-            .and_then(|_| grow(&mut self.slots, streams, credit))
-            .and_then(|_| grow(&mut self.levels, urgencies, credit))
-            .and_then(|_| grow(&mut self.regions, 1, credit))
+        let charge = &mut self.charge;
+        charge
+            .grow(&mut self.index, streams)
+            .and_then(|_| charge.grow(&mut self.slots, streams))
+            .and_then(|_| charge.grow(&mut self.levels, urgencies))
+            .and_then(|_| charge.grow(&mut self.regions, 1))
             .map_err(|_| NO_ROOM)?;
         self.reserved = streams;
         Ok(())
     }
 
+    /// The bytes of the tables that hold nothing. It is 0 while a region or a list of streams waits,
+    /// because then a link names an entry.
+    pub(super) fn spare(&self) -> usize {
+        if self.retained_bytes > 0 || self.fifo != [[NONE; 2]; 2] {
+            return 0;
+        }
+        (self.slots.capacity() - self.index.len()) * size_of::<Stream>()
+            + self.regions.capacity() * size_of::<Region>()
+            + free(&self.unreliable)
+    }
+
+    /// Gives these bytes back. Each stream moves to its place in the order of the identifiers.
+    pub(super) fn rest(&mut self) {
+        if self.spare() == 0 {
+            return;
+        }
+        self.slots.retain(|stream| stream.live);
+        self.slots.sort_unstable_by_key(|stream| stream.id);
+        for (at, (_, slot)) in self.index.iter_mut().enumerate() {
+            *slot = link_of(at);
+        }
+        self.regions.clear();
+        (self.free, self.region_free) = (NONE, NONE);
+        self.charge.rest(&mut self.slots);
+        self.charge.rest(&mut self.index);
+        self.charge.rest(&mut self.regions);
+        self.charge.rest(&mut self.unreliable);
+    }
+
     /// Makes room for one more region.
     fn region_room(&mut self) -> Result<(), Refused> {
         if self.region_free == NONE {
-            grow(&mut self.regions, 1, &mut self.credit)?;
+            self.charge.grow(&mut self.regions, 1)?;
         }
         Ok(())
     }
@@ -1765,7 +1795,7 @@ impl Streams {
         if self.unreliable_bytes + len as u64 > bound {
             return Err(Error::new(Kind::Overload, "the queue of unreliable datagrams is full"));
         }
-        grow(&mut self.unreliable, 1, &mut self.credit).map_err(|_| NO_ROOM)?;
+        self.charge.grow(&mut self.unreliable, 1).map_err(|_| NO_ROOM)?;
         self.unreliable_bytes += len as u64;
         self.unreliable.push_back(data);
         Ok(())

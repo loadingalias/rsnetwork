@@ -42,7 +42,7 @@ use rstypes::time::{Deadline, Instant};
 
 use super::Transport;
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{Blocked, Endpoint as Addresses, Error, Kind, Progress, Turn};
+use crate::drive::{Blocked, Endpoint as Addresses, Error, Kind, Progress, Turn, rest};
 use crate::host::shared::{Wakes, waking};
 use crate::host::udp::{Arrival, BATCH_BYTES_MAX, Batch, Received};
 use crate::host::{Io, Pools, SlotWait};
@@ -2971,6 +2971,10 @@ impl<S: Socket> State<S> {
             && let Ok(at) = conn.at(id)
         {
             conn.streams.remove(at);
+            // The table gives the memory of a burst of streams back.
+            if conn.streams.len() < conn.streams.capacity() / 8 {
+                rest(&mut conn.streams);
+            }
         }
         self.let_go(key, wakes);
     }

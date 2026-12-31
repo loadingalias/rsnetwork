@@ -57,7 +57,7 @@ use super::packet::ProtectionVersion::V1;
 use super::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, OpenError, Outgoing, Side};
 use super::params::{ACK_DELAY_EXPONENT_DEFAULT, Migration, Parameters, PreferredAddress, Sender};
 use super::path::{Path, Probe, Validation, Wait};
-use super::reassembly::{Refused, grow};
+use super::reassembly::{Charge, Refused, free};
 use super::recovery::{
     self, DataRange, History, Output, PROBES, PathState, Paths, Received, Record, RecoveryStats, Segmentation, Sent,
 };
@@ -253,6 +253,9 @@ const KEYS_BYTES: u64 = 2 * memory::RECORD_KEY + 2 * memory::HEADER_KEY;
 const LEVEL_KEYS: [u64; 3] = [KEYS_BYTES, KEYS_BYTES, 3 * KEYS_BYTES];
 /// The first growth of the queue of lost ranges.
 const RETRY_BYTES: u64 = 4 * size_of::<DataRange>() as u64;
+/// The free table space that a quiet connection keeps. So a connection with few streams and few
+/// packets in flight neither rests nor takes the memory again.
+const REST_BYTES: usize = 4096;
 /// The 0-RTT keys of one end: one packet key and one header key.
 const EARLY_KEYS: u64 = memory::RECORD_KEY + memory::HEADER_KEY;
 /// The events of one rustls call that the engine keeps room for: a flight of the server, its key
@@ -345,7 +348,7 @@ struct Space {
     discarded: bool,
     /// The charge of the keys of the level, which the connection takes before rustls starts, and
     /// of the lost ranges in `retry`. It has the units of the first ranges from the start.
-    credit: Credit,
+    charge: Charge,
 }
 
 impl Space {
@@ -363,11 +366,11 @@ impl Space {
             probe: 0,
             hurried: false,
             discarded: false,
-            credit: budget.credit(RETRY_BYTES),
+            charge: Charge::new(budget),
         }
     }
 
-    /// Installs `keys`. Their charge is in `credit` from the start of the connection.
+    /// Installs `keys`. Their charge is in `charge` from the start of the connection.
     fn install(&mut self, keys: rustls::quic::Keys) {
         self.keys = Some(keys);
         self.sealed = 0;
@@ -910,6 +913,8 @@ pub struct Connection {
     worked: bool,
     /// The time of the last run of the timers in a receive.
     timed: Option<Instant>,
+    /// The time of the rest: the tables give their free memory back when nothing goes out before it.
+    rest: Option<Deadline>,
     /// The CRYPTO data on which the last rustls call made no progress: its level, its bytes in
     /// order, and whether the call before it made none either. It stays across turns, so rustls
     /// runs again only for more data, another level, or another state.
@@ -1367,9 +1372,9 @@ impl Connection {
             .map_err(|_| OUTPUT_REFUSED)?;
         let mut spaces: [Space; 3] = core::array::from_fn(|_| Space::new(budget, window));
         for (space, keys) in spaces.iter_mut().zip(LEVEL_KEYS) {
-            space.credit.charge(keys + RETRY_BYTES).map_err(|_| KEYS_REFUSED)?;
-            let idle = space.credit.refund(RETRY_BYTES);
-            assert!(idle.is_ok(), "a credit refunds what it charged");
+            let charge = &mut space.charge;
+            charge.credit.charge(keys).map_err(|_| KEYS_REFUSED)?;
+            charge.prepay(RETRY_BYTES).map_err(|_| KEYS_REFUSED)?;
         }
         let idle = limits.idle_timeout;
         if let Some(timeout) = idle {
@@ -1443,6 +1448,7 @@ impl Connection {
             more: false,
             worked: false,
             timed: None,
+            rest: None,
             stall: None,
             message: 0,
             streams: Streams::new(

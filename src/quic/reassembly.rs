@@ -18,9 +18,9 @@ use core::ops::Range;
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Backing, Lease, Pool};
-use rstypes::capacity::{Budget, Credit};
+use rstypes::capacity::{Budget, Credit, Exhausted};
 
-use crate::drive::List;
+use crate::drive::{List, rest};
 
 /// The bytes of one page. A page holds the data of about three full packets, so a stream with one
 /// small piece out of order keeps little memory, and a filled page goes up in one event.
@@ -50,6 +50,11 @@ pub(super) enum Refused {
 /// Makes room in `table` for `count` more entries. A table with too little memory gets at least as
 /// much again, and `credit` pays for it first. Gives the bytes that it charged.
 pub(super) fn grow<T>(table: &mut impl List<T>, count: usize, credit: &mut Credit) -> Result<u64, Refused> {
+    grow_with(table, count, credit, &mut 0)
+}
+
+/// [`grow`], with `spare` bytes that `credit` charged before: the table takes them first.
+fn grow_with<T>(table: &mut impl List<T>, count: usize, credit: &mut Credit, spare: &mut u64) -> Result<u64, Refused> {
     let (len, capacity) = table.size();
     let free = capacity - len;
     if count <= free {
@@ -57,13 +62,58 @@ pub(super) fn grow<T>(table: &mut impl List<T>, count: usize, credit: &mut Credi
     }
     let more = capacity.max(4).max(count - free);
     let bytes = (more * size_of::<T>()) as u64;
-    credit.charge(bytes).map_err(|_| Refused::Budget)?;
+    let paid = bytes.min(*spare);
+    credit.charge(bytes - paid).map_err(|_| Refused::Budget)?;
     if !table.take(free + more) {
-        let refunded = credit.refund(bytes);
+        let refunded = credit.refund(bytes - paid);
         assert!(refunded.is_ok(), "a credit refunds what it charged");
         return Err(Refused::Budget);
     }
-    Ok(bytes)
+    *spare -= paid;
+    Ok(bytes - paid)
+}
+
+/// The bytes of the free space of `table`.
+pub(super) fn free<T>(table: &impl List<T>) -> usize {
+    let (len, capacity) = table.size();
+    (capacity - len) * size_of::<T>()
+}
+
+/// The charge of tables that rest: they give their memory back, and keep its charge. So a table
+/// that had a size before never waits for the budget to get it again.
+#[derive(Debug)]
+pub(super) struct Charge {
+    pub(super) credit: Credit,
+    /// The charged bytes that no table holds.
+    spare: u64,
+}
+
+impl Charge {
+    pub(super) fn new(budget: &Budget) -> Self {
+        Self {
+            credit: budget.credit(0),
+            spare: 0,
+        }
+    }
+
+    /// Charges `bytes` for the next growth.
+    pub(super) fn prepay(&mut self, bytes: u64) -> Result<(), Exhausted> {
+        self.credit.charge(bytes)?;
+        self.spare += bytes;
+        Ok(())
+    }
+
+    /// [`grow`], from the charge of the memory that went back first.
+    pub(super) fn grow<T>(&mut self, table: &mut impl List<T>, count: usize) -> Result<u64, Refused> {
+        grow_with(table, count, &mut self.credit, &mut self.spare)
+    }
+
+    /// Gives the free memory of `table` back.
+    pub(super) fn rest<T>(&mut self, table: &mut impl List<T>) {
+        let before = free(table);
+        rest(table);
+        self.spare += (before - free(table)) as u64;
+    }
 }
 
 /// The offset of `offset` inside its page.
@@ -176,7 +226,7 @@ mod room {
 #[derive(Debug, Default)]
 pub(super) struct Reorder {
     pages: VecDeque<(u64, u32)>,
-    /// The bytes of `pages` that the store charged.
+    /// The bytes that the store charged for `pages`: its largest size.
     charged: u64,
 }
 
@@ -196,7 +246,7 @@ pub(super) struct Reassembly {
     bound: u32,
     budget: Budget,
     /// The charge of `pools`, of `pages`, and of the page list of each stream.
-    credit: Credit,
+    charge: Charge,
 }
 
 impl Reassembly {
@@ -210,7 +260,7 @@ impl Reassembly {
             slots: 0,
             bound: u32::try_from(bytes_max / PAGE_OFFSET).unwrap_or(NONE - 1).min(NONE - 1),
             budget: budget.clone(),
-            credit: budget.credit(0),
+            charge: Charge::new(budget),
         }
     }
 
@@ -247,7 +297,8 @@ impl Reassembly {
             Ok(at) => return Ok(pages[at].1 as usize),
             Err(at) => at,
         };
-        reorder.charged += grow(pages, 1, &mut self.credit)?;
+        let mut spare = reorder.charged - (pages.len() * size_of::<(u64, u32)>() + free(pages)) as u64;
+        reorder.charged += grow_with(pages, 1, &mut self.charge.credit, &mut spare)?;
         let index = self.page()?;
         reorder.pages.insert(at, (number, index));
         Ok(index as usize)
@@ -270,7 +321,7 @@ impl Reassembly {
             *free = page;
             index
         } else {
-            grow(&mut self.pages, 1, &mut self.credit)?;
+            self.charge.grow(&mut self.pages, 1)?;
             self.pages.push(page);
             u32::try_from(self.pages.len() - 1).map_err(|_| Refused::Bound)?
         };
@@ -286,7 +337,7 @@ impl Reassembly {
                 return Ok(backing);
             }
         }
-        grow(&mut self.pools, 1, &mut self.credit)?;
+        self.charge.grow(&mut self.pools, 1)?;
         let layout = Layout::new::<[u8; PAGE]>();
         // A budget with little room gives a smaller pool.
         let mut slots = self.slots.clamp(POOL_PAGES_MIN, self.bound.max(POOL_PAGES_MIN));
@@ -304,7 +355,7 @@ impl Reassembly {
     }
 
     /// Frees the page of entry `index`. Its slot returns to its pool after the last view of it
-    /// drops. The pools go when no page holds data.
+    /// drops. The pools and the entries go when no page holds data.
     fn release(&mut self, index: u32) {
         if let Some(page) = self.pages.get_mut(index as usize) {
             page.backing = None;
@@ -314,7 +365,20 @@ impl Reassembly {
         }
         if self.used == 0 {
             self.pools.clear();
-            self.slots = 0;
+            self.pages.clear();
+            (self.slots, self.free) = (0, NONE);
+            self.charge.rest(&mut self.pools);
+            self.charge.rest(&mut self.pages);
+        }
+    }
+
+    /// Frees the first page of `reorder`, and the memory of its list after the last one.
+    fn pop(&mut self, reorder: &mut Reorder) {
+        if let Some((_, index)) = reorder.pages.pop_front() {
+            self.release(index);
+        }
+        if reorder.pages.is_empty() {
+            rest(&mut reorder.pages);
         }
     }
 
@@ -322,11 +386,8 @@ impl Reassembly {
     /// here, and gives the entry of the page of `next` when the stream has it.
     fn front(&mut self, reorder: &mut Reorder, next: u64) -> Option<u32> {
         let number = next / PAGE_OFFSET;
-        while let Some(&(page, index)) = reorder.pages.front()
-            && page < number
-        {
-            reorder.pages.pop_front();
-            self.release(index);
+        while reorder.pages.front().is_some_and(|&(page, _)| page < number) {
+            self.pop(reorder);
         }
         let (_, index) = reorder.pages.front().copied().filter(|&(page, _)| page == number)?;
         let page = self.pages.get_mut(index as usize)?;
@@ -359,8 +420,7 @@ impl Reassembly {
         }
         let lease = page.freeze(end - start)?;
         if end == PAGE {
-            reorder.pages.pop_front();
-            self.release(index);
+            self.pop(reorder);
         }
         Some(lease)
     }
@@ -370,7 +430,7 @@ impl Reassembly {
         for (_, index) in core::mem::take(&mut reorder.pages) {
             self.release(index);
         }
-        let refunded = self.credit.refund(core::mem::take(&mut reorder.charged));
+        let refunded = self.charge.credit.refund(core::mem::take(&mut reorder.charged));
         assert!(refunded.is_ok(), "a credit refunds what it charged");
     }
 }

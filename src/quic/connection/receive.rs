@@ -2,6 +2,7 @@
 //! and the frames that arrive, the timers, and the recovery of the packets that left.
 
 use super::*;
+use crate::hpack::rest_due;
 
 impl Connection {
     /// Opens the packets of `datagrams`, the received region, which arrived on `path`. Runs the
@@ -161,7 +162,7 @@ impl Connection {
             Progress::Pending | Progress::Terminal(_) => {}
             Progress::Blocked(_) if core::mem::take(&mut self.worked) => turn.deadline = Some(Deadline::at(now)),
             Progress::Blocked(_) => match self.deadline() {
-                Ok(at) => turn.deadline = at.map(Deadline::at),
+                Ok(at) => turn.deadline = earlier(at, self.rest(now)).map(Deadline::at),
                 Err(error) => {
                     self.outcome = Some(Err(error));
                     turn = self.turn();
@@ -227,6 +228,31 @@ impl Connection {
             progress,
             deadline: None,
         }
+    }
+
+    /// Gives the free memory of the tables back when nothing waited for an ACK for
+    /// [`REST_DELAY`](crate::hpack::REST_DELAY), and gives the time of that rest while they have more
+    /// than [`REST_BYTES`].
+    fn rest(&mut self, now: Instant) -> Option<Instant> {
+        let spaces = self.spaces.iter();
+        let waits = spaces.clone().any(|space| space.history.pto_start().is_some());
+        let spare = || {
+            let spaces = spaces.map(|space| space.ranges.spare() + free(&space.retry));
+            self.paths.spare() + self.streams.spare() + spaces.sum::<usize>()
+        };
+        if waits || spare() <= REST_BYTES {
+            self.rest = None;
+        } else if rest_due(&mut self.rest, now) {
+            for space in &mut self.spaces {
+                // Bare ACKs leave. A packet with a frame that can go out again stays.
+                space.history.discard(&mut self.paths, |_| false);
+                space.charge.rest(&mut space.retry);
+                space.ranges.rest();
+            }
+            self.paths.rest();
+            self.streams.rest();
+        }
+        self.rest.map(Deadline::instant)
     }
 
     /// The earliest timer of the connection.
@@ -457,7 +483,7 @@ impl Connection {
     /// `false`, and changes nothing, when the budget has no room for a lost range.
     fn sent(&mut self, level: Level) -> (&mut History, &mut Paths, Option<&Trace>, impl FnMut(Record) -> bool) {
         let space = &mut self.spaces[level as usize];
-        let (retry, credit) = (&mut space.retry, &mut space.credit);
+        let (retry, charge) = (&mut space.retry, &mut space.charge);
         let again = |record| {
             match record {
                 record @ (Record::IssueId(_) | Record::RetireId(_) | Record::NewToken) => self.ids.lost(record),
@@ -467,7 +493,7 @@ impl Connection {
                 Record::Limit(_) | Record::Control(_, _) => self.streams.lost_control(record),
                 Record::Channel(channel, frame) => self.channels.lost(channel, frame),
                 Record::Range(range) => {
-                    if grow(retry, 1, credit).is_err() {
+                    if charge.grow(retry, 1).is_err() {
                         return false;
                     }
                     retry.push_back(range);

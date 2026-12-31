@@ -737,7 +737,7 @@ pub(crate) fn places<T>(n: usize, budget: &Budget) -> Option<Permit> {
 }
 
 /// A list of `T` whose space [`grow`] takes.
-pub(crate) trait List<T>: Default {
+pub(crate) trait List<T>: Default + Extend<T> + IntoIterator<Item = T> {
     /// The count of its items, and of the items that it has space for.
     fn size(&self) -> (usize, usize);
     /// Takes the space for `more` items after its items. Gives `false` when the allocator refuses.
@@ -803,10 +803,12 @@ fn search<T>(list: &VecDeque<T>, id: u64, step: u64, key: impl Fn(&T) -> u64) ->
     }
 }
 
-/// Gives the space of `list` back when it is empty: the next [`grow`] takes it again.
+/// Gives the free space of `list` back: the next [`grow`] takes it again.
 pub(crate) fn rest<T, L: List<T>>(list: &mut L) {
-    if list.size().0 == 0 {
-        *list = L::default();
+    let ((len, space), mut fitted) = (list.size(), L::default());
+    if len < space && fitted.take(len) {
+        fitted.extend(core::mem::take(list));
+        *list = fitted;
     }
 }
 
