@@ -157,7 +157,7 @@ members = [".", "rsnetwork-rsasync", "rsnetwork-tokio", "xtask"]
 axum = { version = "0.8.9", default-features = false }
 # The codecs and the cryptography of the family. Each package selects its leaf features.
 rscodec = { version = "0.4.0", default-features = false }
-rscrypto = { version = "0.16.1", default-features = false }
+rscrypto = { version = "0.16.2", default-features = false }
 
 # `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
 # refuses an older toolchain with one message. A crate that turns on an unstable feature also needs

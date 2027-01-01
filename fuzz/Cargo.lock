@@ -92,9 +92,9 @@ dependencies = [
 
 [[package]]
 name = "rscrypto"
-version = "0.16.1"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "448cf28a919a9d518d7cf80bf47600d55a99031429f8c34930059a9ac26d8338"
+checksum = "dd351814d92864f6a33faf5ae09d70d87508599d67f785bfbc3ac70c01e3b212"
 
 [[package]]
 name = "rscrypto-rustls"
