@@ -16,7 +16,7 @@
 //!   configuration. When rustls takes a session, the store charge ends, and the store charges the
 //!   session and its later copies to the connection, or gives no session.
 //!
-//! Each bound holds for the decoders of rustls 0.24.0-dev.3 with the provider of rscrypto. The test
+//! Each bound holds for the decoders of rustls 0.24.0-dev.4 with the provider of rscrypto. The test
 //! `tests/tls_memory.rs` checks each one at each allocation, so a new rustls needs that test again.
 
 #[cfg(test)]
@@ -281,7 +281,7 @@ pub(crate) fn name_bytes(chain: &Identity<'_>, public: usize) -> u64 {
 /// The bytes that a connection keeps as the evidence of its handshake: the end-entity certificate of
 /// the peer, the name of the application protocol, and on a server the name that the client asked for.
 pub(crate) fn evidence_bytes(common: &CommonState, server_name: Option<&DnsName<'_>>) -> u64 {
-    let certificate = match common.peer_identity().map(|identity| identity.identity()) {
+    let certificate = match common.peer_identity().map(|peer| &peer.identity) {
         Some(Identity::X509(chain)) => chain.end_entity.len(),
         _ => 0,
     };

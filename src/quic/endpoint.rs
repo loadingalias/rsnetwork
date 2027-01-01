@@ -197,7 +197,7 @@ impl Endpoint {
     /// Creates a listener. The endpoint budget pays for routing, connection objects, and temporary address proofs.
     /// Listener-issued connection IDs have 17 bytes. Share the keys between workers of this service.
     /// Refuses with [`Kind::Misuse`] while another live endpoint of `keys` has `worker`, as
-    /// [`EndpointKeys`] says.
+    /// [`EndpointKeys`] says. The same error applies if `config` lacks AES-128-GCM or an ALPN name.
     pub fn new(
         config: &tls::ServerConfig,
         keys: Arc<EndpointKeys>,
@@ -213,7 +213,11 @@ impl Endpoint {
             return Err(Error::new(Kind::Misuse, "invalid QUIC handshake admission limits"));
         }
         connection_limits.cid_bytes = keys::CID_BYTES;
-        super::connection::check(&connection_limits, &config.config.alpn_protocols)?;
+        super::connection::check(
+            &connection_limits,
+            &config.config.alpn_protocols,
+            config.config.check_quic(),
+        )?;
         let claim = keys.claim(worker)?;
         let stream = config.entropy.stream(b"quic-end");
         let rng = config.config.provider().secure_random;

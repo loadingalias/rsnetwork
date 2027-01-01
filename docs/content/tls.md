@@ -9,7 +9,7 @@ from rscrypto: the handshake through the `rscrypto-rustls` provider, and each re
 [host trust](host-trust.md) verifies a certificate chain outside rscrypto. On an Arm64 processor with
 data-independent timing (DIT), each record and each QUIC packet seals and opens with DIT on.
 
-TLS uses rustls `0.24.0-dev.3`, a development release of rustls, until rustls 0.24.0 is released.
+TLS uses `rscrypto-rustls 0.5.0` with `rustls 0.24.0-dev.4`. Use the same rustls version if you depend on it directly.
 
 ## Prerequisites
 
@@ -178,6 +178,9 @@ suites in the order of the `rscrypto-rustls` provider. The default server select
 | 3 | `CHACHA20_POLY1305_SHA256` | `TLS_CHACHA20_POLY1305_SHA256` |
 
 Supply a list to allow only those suites. Put the preferred suite first.
+For QUIC, include `AES_128_GCM_SHA256` on both ends. Rustls requires it for Initial packets.
+Without it, the QUIC connection or listener returns `Kind::Misuse` at setup.
+TLS over TCP can use any nonempty subset.
 An explicit server list takes priority over client order, even if the list contains all three suites.
 This client requires AES-128-GCM and keeps the caller's key exchange.
 

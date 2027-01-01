@@ -1529,7 +1529,7 @@ impl Facts {
         ech_accepted: bool,
         report: &Report,
     ) -> Result<Option<Self>, Error> {
-        let peer = match common.peer_identity().map(|identity| identity.identity()) {
+        let peer = match common.peer_identity().map(|peer| &peer.identity) {
             Some(Chain::X509(chain)) => {
                 let der = chain.end_entity.as_ref();
                 let authentication = peer::authentication(der).ok_or(Error::new(
@@ -2425,7 +2425,7 @@ impl<E: Engine> Tls<E> {
                 self.phase = Phase::Handshake(session);
                 continue;
             };
-            let peer = memory::chain_bytes(connection.peer_identity().map(|peer| peer.identity()));
+            let peer = memory::chain_bytes(connection.peer_identity().map(|peer| &peer.identity));
             let evidence = memory::evidence_bytes(connection, session.server_name());
             self.held.finished(peer, evidence, &own);
             let facts = Facts::of(connection, session.server_name(), session.ech_accepted(), &self.report)?;

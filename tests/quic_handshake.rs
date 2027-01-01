@@ -261,27 +261,36 @@ fn terminal(progress: Progress) -> Option<Result<(), Error>> {
 #[test]
 fn quic_negotiates_only_a_shared_cipher_suite_in_policy_order() {
     for (client, server, expected) in suites::cases() {
+        use rsnetwork::quic::{Endpoint, EndpointKeys, EndpointLimits, REDEEMED_BYTES_DEFAULT};
+        use rsnetwork::tls::CipherSuite;
+
+        let config = server_profile(SERVER, &[], Resumption::Off, server);
+        if server
+            .cipher_suites
+            .is_some_and(|s| !s.contains(&CipherSuite::AES_128_GCM_SHA256))
+        {
+            let keys = Arc::new(EndpointKeys::generate(&config, 2, REDEEMED_BYTES_DEFAULT).unwrap());
+            let listener = Endpoint::new(&config, keys, 0, EndpointLimits::default(), Limits::DEFAULT, &budget());
+            assert_eq!(listener.unwrap_err().kind(), Kind::Misuse);
+            let client = client_profile(CA, Resumption::Off, server);
+            let connect = Connection::client(
+                &client,
+                "server.test",
+                path(CLIENT_PORT, SERVER_PORT),
+                Limits::DEFAULT,
+                &budget(),
+                at(0),
+            );
+            assert_eq!(connect.unwrap_err().kind(), Kind::Misuse);
+            continue;
+        }
         let mut pair = Pair::new(
             &client_profile(CA, Resumption::Off, client),
-            server_profile(SERVER, &[], Resumption::Off, server),
+            config,
             (Limits::DEFAULT, Limits::DEFAULT),
         );
         pair.run(at(0), Order::Sent);
-        if expected.is_none() {
-            assert_eq!(
-                terminal(pair.client_outcome(at(0))).unwrap().unwrap_err().kind(),
-                Kind::Unsupported
-            );
-            assert_eq!(
-                terminal(pair.server().drive(at(0)).1.progress)
-                    .unwrap()
-                    .unwrap_err()
-                    .kind(),
-                Kind::Unsupported
-            );
-        } else {
-            assert!(pair.client.is_confirmed() && pair.server().is_confirmed());
-        }
+        assert!(pair.client.is_confirmed() && pair.server().is_confirmed());
         assert_eq!(pair.client.negotiated().map(|facts| facts.cipher_suite), expected);
         assert_eq!(pair.server().negotiated().map(|facts| facts.cipher_suite), expected);
     }

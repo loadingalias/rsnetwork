@@ -1063,8 +1063,16 @@ fn receive_window(limits: &Limits) -> Result<u64, Error> {
         ))
 }
 
-/// Checks the limits that the caller set.
-pub(super) fn check(limits: &Limits, protocols: &[rustls::enums::ApplicationProtocol<'_>]) -> Result<(), Error> {
+/// Check the TLS policy and limits once, before a connection or listener allocates state.
+pub(super) fn check(
+    limits: &Limits,
+    protocols: &[rustls::enums::ApplicationProtocol<'_>],
+    initial: Result<rustls::quic::Suite, rustls::Error>,
+) -> Result<(), Error> {
+    initial.map_err(|_| Error::new(Kind::Misuse, "QUIC requires TLS_AES_128_GCM_SHA256 for Initial packets"))?;
+    if protocols.is_empty() {
+        return Err(Error::new(Kind::Misuse, "QUIC requires an ALPN name"));
+    }
     if protocols.iter().any(|name| name.as_ref() == b"h3") {
         crate::h3::check_transport(limits)?;
     }
@@ -1132,7 +1140,7 @@ impl Connection {
     /// Makes the client end of a connection to the server `name`, a DNS name or an IP address, on
     /// `path`. The first Initial packet waits for [`transmit`](Self::transmit).
     ///
-    /// Refuses with [`Kind::Misuse`] when `name` is not valid, `config` offers no ALPN name
+    /// Refuses with [`Kind::Misuse`] when `name` is invalid, `config` lacks AES-128-GCM or an ALPN name
     /// (RFC 9001, section 8.1), or `limits` cannot work, and with [`Kind::Overload`] when
     /// `budget` cannot pay.
     pub fn client(
@@ -1143,10 +1151,7 @@ impl Connection {
         budget: &Budget,
         now: Instant,
     ) -> Result<Self, Error> {
-        check(&limits, &config.config.alpn_protocols)?;
-        if config.config.alpn_protocols.is_empty() {
-            return Err(Error::new(Kind::Misuse, "a QUIC client offers no ALPN name"));
-        }
+        check(&limits, &config.quic.alpn_protocols, config.quic.check_quic())?;
         let input_name = name;
         let name = ServerName::try_from(input_name)
             .map_err(|_| Error::new(Kind::Misuse, "the server name is not a DNS name or an IP address"))?;
@@ -1232,7 +1237,7 @@ impl Connection {
     /// one externally routed connection, which refuses early data.
     ///
     /// Refuses with [`Kind::Misuse`] when `initial` is not the header of an Initial packet,
-    /// `config` accepts no ALPN name, or `limits` cannot work, and with [`Kind::Overload`] when
+    /// `config` lacks AES-128-GCM or an ALPN name, or `limits` cannot work, and with [`Kind::Overload`] when
     /// `budget` cannot pay.
     pub fn server(
         config: &tls::ServerConfig,
@@ -1242,6 +1247,7 @@ impl Connection {
         budget: &Budget,
         now: Instant,
     ) -> Result<Self, Error> {
+        check(&limits, &config.config.alpn_protocols, config.config.check_quic())?;
         Self::server_admitted(config, initial, None, path, limits, budget, now)
     }
 
@@ -1254,7 +1260,6 @@ impl Connection {
         budget: &Budget,
         now: Instant,
     ) -> Result<Self, Error> {
-        check(&limits, &config.config.alpn_protocols)?;
         let Header::Protected {
             kind: PacketKind::Initial,
             dcid,
@@ -1267,9 +1272,6 @@ impl Connection {
                 "the first packet of a QUIC client is not an Initial packet",
             ));
         };
-        if config.config.alpn_protocols.is_empty() {
-            return Err(Error::new(Kind::Misuse, "a QUIC server accepts no ALPN name"));
-        }
         let stream = config.entropy.stream(QUIC);
         let random = config.config.provider().secure_random;
         let local_cid = tls::scoped(stream.as_ref(), || match &admission {

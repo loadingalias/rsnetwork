@@ -330,7 +330,8 @@ pub(crate) fn verified<T: Transport>(
         return Err(CertificateError::BadEncoding.into());
     };
     verify_server_name(&ParsedCertificate::try_from(&chain.end_entity)?, presented.server_name)?;
-    Ok(VerifiedIdentity::assertion(presented.identity.clone()))
+    // The host service returns a verdict without the expiry of the verified path.
+    Ok(VerifiedIdentity::assertion(presented.identity.clone(), None))
 }
 
 /// The signatures that a client with host trust offers to verify: the classical ones that each

@@ -40,7 +40,8 @@ use rustls::crypto::{self, CryptoProvider};
 use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::ServerName;
 use rustls::quic::{
-    ClientHandshake, DirectionalKeys, KeyChange, PacketKeySet, Quic, QuicEvent, Secrets, ServerHandshake, Version,
+    ClientHandshake, DirectionalKeys, KeyChange, PacketKeySet, Quic, QuicEvent, Secrets, ServerHandshake, Space,
+    Version,
 };
 use rustls::{ClientSide, RootCertStore, TlsInputBuffer as _, VecInput};
 
@@ -321,16 +322,19 @@ impl Rogue {
     /// at the latest, so it waits for input after two calls in a row with no progress.
     fn advance(&mut self) {
         if let Some(connection) = &mut self.done {
-            connection.read_hs(&mut self.input[DATA]).unwrap();
+            connection
+                .read_hs(&mut self.input[DATA], Space::ApplicationData)
+                .unwrap();
             return;
         }
         let mut stalled = false;
         for _ in 0..64 {
             let before = (self.read, self.input[self.read].slice_mut().len());
+            let space = [Space::Initial, Space::Handshake, Space::ApplicationData][self.read];
             let (input, events) = (&mut self.input[self.read], &mut self.events);
             let (next, reads) = match self.tls.take() {
                 Some(Tls::Client(ClientHandshake::NeedsInput(needs))) => {
-                    (needs.process(input, events).map(Tls::Client), true)
+                    (needs.process(input, events, space).map(Tls::Client), true)
                 }
                 Some(Tls::Client(ClientHandshake::VerifyServerIdentity(verify))) => {
                     (verify.with_config(events).map(Tls::Client), false)
@@ -340,7 +344,7 @@ impl Rogue {
                     return;
                 }
                 Some(Tls::Server(ServerHandshake::NeedsInput(needs), config, parameters)) => {
-                    let next = needs.process(input, events);
+                    let next = needs.process(input, events, space);
                     (next.map(|next| Tls::Server(next, config, parameters)), true)
                 }
                 Some(Tls::Server(ServerHandshake::Accepted(accepted), config, parameters)) => {

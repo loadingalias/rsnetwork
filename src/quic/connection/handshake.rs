@@ -50,7 +50,7 @@ impl Connection {
                 End::Server { config, parameters, .. } => Some((&*config, parameters)),
                 End::Client { .. } => None,
             };
-            let step = Self::step(tls, input, verdict, config, &mut self.events);
+            let step = Self::step(tls, input, level, verdict, config, &mut self.events);
             let (held, output, stream) = (&mut self.held, &mut self.output, self.stream.as_ref());
             // A read that can give a session ticket runs with the charge of the ticket; each other
             // call with the charges of the handshake. One call context runs at a time.
@@ -112,7 +112,7 @@ impl Connection {
             return None;
         };
         let chain = match &self.tls {
-            Tls::ClientDone(connection) => memory::chain_bytes(connection.peer_identity().map(|peer| peer.identity())),
+            Tls::ClientDone(connection) => memory::chain_bytes(connection.peer_identity().map(|peer| &peer.identity)),
             _ => 0,
         };
         store.charge(visible, chain)
@@ -123,12 +123,18 @@ impl Connection {
     fn step<'a>(
         tls: Tls,
         input: &'a mut crypto::Receive,
+        level: Level,
         verdict: Option<Verdict>,
         config: Option<(&'a Arc<rustls::ServerConfig>, &'a mut Option<Vec<u8>>)>,
         events: &'a mut Vec<QuicEvent>,
     ) -> impl FnOnce() -> Result<Tls, rustls::Error> + 'a {
+        let space = match level {
+            Level::Initial => rustls::quic::Space::Initial,
+            Level::Handshake => rustls::quic::Space::Handshake,
+            Level::Data => rustls::quic::Space::ApplicationData,
+        };
         move || match tls {
-            Tls::Client(ClientHandshake::NeedsInput(needs)) => needs.process(input, events).map(Tls::Client),
+            Tls::Client(ClientHandshake::NeedsInput(needs)) => needs.process(input, events, space).map(Tls::Client),
             Tls::Client(ClientHandshake::VerifyServerIdentity(verify)) => match verdict {
                 Some(verdict) => {
                     let verified = verified(&verify, verdict);
@@ -137,7 +143,7 @@ impl Connection {
                 None => verify.with_config(events),
             }
             .map(Tls::Client),
-            Tls::Server(ServerHandshake::NeedsInput(needs)) => needs.process(input, events).map(Tls::Server),
+            Tls::Server(ServerHandshake::NeedsInput(needs)) => needs.process(input, events, space).map(Tls::Server),
             Tls::Server(ServerHandshake::Accepted(accepted)) => {
                 let (config, parameters) = config.expect("a server has its configuration");
                 let parameters = parameters.take().unwrap_or_default();
@@ -147,12 +153,12 @@ impl Connection {
             }
             Tls::Server(ServerHandshake::VerifyClientIdentity(verify)) => verify.with_config(events).map(Tls::Server),
             Tls::ClientDone(mut connection) => {
-                let read = connection.read_hs(input);
+                let read = connection.read_hs(input, space);
                 events.extend(connection.events());
                 read.map(|()| Tls::ClientDone(connection))
             }
             Tls::ServerDone(mut connection) => {
-                let read = connection.read_hs(input);
+                let read = connection.read_hs(input, space);
                 events.extend(connection.events());
                 read.map(|()| Tls::ServerDone(connection))
             }
@@ -287,7 +293,7 @@ impl Connection {
             Tls::ServerDone(connection) => (false, false, connection.side().server_name()),
             _ => (false, false, None),
         };
-        let peer = memory::chain_bytes(common.peer_identity().map(|peer| peer.identity()));
+        let peer = memory::chain_bytes(common.peer_identity().map(|peer| &peer.identity));
         let evidence = memory::evidence_bytes(common, server_name);
         let facts = Facts::of(common, server_name, ech_accepted, &self.report)?.ok_or(Error::new(
             Kind::Unsupported,

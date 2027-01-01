@@ -17,6 +17,7 @@ pub struct Profile<'a> {
     pub key_exchange: KeyExchangeProfile,
     /// The permitted suites, most preferred first. An explicit server list takes priority over client order.
     /// With `None`, a client offers the provider list in order and a server accepts it in client order.
+    /// QUIC requires [`CipherSuite::AES_128_GCM_SHA256`] for Initial packets. TCP permits any subset.
     /// An empty list or a repeated suite gives [`Kind::Misuse`] at configuration time.
     pub cipher_suites: Option<&'a [CipherSuite]>,
 }
