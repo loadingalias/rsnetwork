@@ -13,7 +13,7 @@ use super::*;
 #[path = "../fixtures/host_trust.rs"]
 mod host;
 use fixtures::at;
-use host::{INTERMEDIATE, SERVER, SERVICE, held};
+use host::{INTERMEDIATE, SERVER, SERVICE, held, immediate};
 
 /// A leaf that has `server.test` only as the common name of its subject.
 const SUBJECT: (&[u8], &[u8]) = (
@@ -96,6 +96,29 @@ fn the_service_of_the_host_refuses_a_missing_issuer_a_wrong_name_and_an_expired_
         pair.run();
         assert_eq!(pair.client_error(), Some(Error::new(Kind::Trust, reason)));
     }
+}
+
+#[test]
+#[cfg_attr(target_os = "windows", ignore = "the test root must be in the local ROOT store")]
+fn a_session_ends_with_the_certificate_that_the_service_accepted() {
+    /// 2028-01-01, the last second of `SERVER`.
+    const END: u64 = 1_830_297_600;
+    let clock = Moving::new(END - 1);
+    let client = ClientConfig::new(ClientOptions {
+        resumption: SESSIONS,
+        clock: clock.clone(),
+        ..ClientOptions::new(Trust::Host(&immediate()), &[b"http/1.1"], &budget())
+    });
+    let server = ServerConfig::new(ServerOptions {
+        resumption: SESSIONS,
+        clock: Arc::new(At(VALID)),
+        ..ServerOptions::new(issued(SERVER, &[INTERMEDIATE]), &[b"http/1.1"], &budget())
+    });
+    let pair = connect_after(END, &clock, &client.unwrap(), &server.unwrap());
+    assert_eq!(
+        pair.client_error(),
+        Some(Error::new(Kind::Trust, "the peer certificate expired"))
+    );
 }
 
 /// The leaf `SERVER` names `/fast` as the address of its issuer, and `SUBJECT` names `/slow`. An

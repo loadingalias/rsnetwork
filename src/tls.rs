@@ -145,7 +145,8 @@ pub enum Resumption {
     Off,
     /// Only in this process, which keeps at most this many sessions, each charged to the budget of
     /// the configuration. The ticket keys are local to the process, so another instance, or this
-    /// one after a restart, runs a full handshake.
+    /// one after a restart, runs a full handshake. No session outlives the certificate that
+    /// authenticated its peer.
     Process(NonZeroUsize),
 }
 

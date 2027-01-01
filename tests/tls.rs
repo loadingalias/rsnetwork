@@ -49,8 +49,8 @@ mod host_trust;
 #[path = "fixtures/suites.rs"]
 mod suites;
 use fixtures::tls::{
-    At, CA, CLIENT, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, ROTATED, SERVER, TLS, VALID,
-    certificate, identity, issued,
+    At, CA, CLIENT, END, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, Moving, OTHER_CA, ROTATED, SERVER,
+    TLS, VALID, certificate, identity, issued,
 };
 use fixtures::{ENDPOINT, HEAD, TURN, clock, own_regions, queues};
 
@@ -832,6 +832,47 @@ fn a_second_connection_of_the_same_process_resumes_its_session() {
         kinds.push(pair.client.parts().0.negotiated().unwrap().handshake);
     }
     assert_eq!(kinds, [Handshake::Full, Handshake::Resumed]);
+}
+
+/// Connects one time before `end` and resumes that session. Then it moves `clock` after `end`, and gives
+/// the next connection.
+fn connect_after(end: u64, clock: &Moving, client: &ClientConfig, server: &ServerConfig) -> Pair {
+    let connect = || {
+        let mut pair = Pair::new(client, "server.test", server);
+        pair.run();
+        pair
+    };
+    for handshake in [Handshake::Full, Handshake::Resumed] {
+        let evidence = connect().client.parts().0.negotiated().map(|facts| facts.handshake);
+        assert_eq!(evidence, Some(handshake));
+    }
+    clock.set(end + 1);
+    connect()
+}
+
+#[test]
+fn a_session_ends_with_the_certificate_that_authenticated_its_peer() {
+    let roots = [certificate(CA)];
+    for late in [0, 1] {
+        let clocks = [Moving::new(END - 1), Moving::new(END - 1)];
+        let client = ClientConfig::new(ClientOptions {
+            identity: Some(identity(CLIENT)),
+            resumption: SESSIONS,
+            clock: clocks[0].clone(),
+            ..ClientOptions::new(Trust::Roots(&roots), &[b"http/1.1"], &budget())
+        });
+        let server = ServerConfig::new(ServerOptions {
+            client_roots: Some(&roots),
+            resumption: SESSIONS,
+            clock: clocks[1].clone(),
+            ..ServerOptions::new(identity(SERVER), &[b"http/1.1"], &budget())
+        });
+        let pair = connect_after(END, &clocks[late], &client.unwrap(), &server.unwrap());
+        assert_eq!(
+            [pair.client_error(), pair.server_error()][late],
+            Some(Error::new(Kind::Trust, "the peer certificate expired"))
+        );
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! The TLS of the root tests: the certificates of `tests/tls`, the wall clock, the limits, and the
 //! configurations.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -47,6 +48,9 @@ pub(crate) const MLDSA87: (&[u8], &[u8]) = (
 /// 2027-01-01, inside the validity of each test certificate.
 pub(crate) const VALID: u64 = 1_798_761_600;
 
+/// 2036-01-01, the last second of each test certificate, except those for the trust service of the host.
+pub(crate) const END: u64 = 2_082_758_400;
+
 pub(crate) const TLS: Limits = Limits {
     input_bytes: 32 * 1024,
     key_records_max: u64::MAX,
@@ -66,6 +70,26 @@ pub(crate) struct At(pub(crate) u64);
 impl TimeProvider for At {
     fn current_time(&self) -> Option<UnixTime> {
         Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
+    }
+}
+
+/// A wall clock that a test moves.
+#[derive(Debug)]
+pub(crate) struct Moving(AtomicU64);
+
+impl Moving {
+    pub(crate) fn new(time: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(time)))
+    }
+
+    pub(crate) fn set(&self, time: u64) {
+        self.0.store(time, Ordering::Relaxed);
+    }
+}
+
+impl TimeProvider for Moving {
+    fn current_time(&self) -> Option<UnixTime> {
+        At(self.0.load(Ordering::Relaxed)).current_time()
     }
 }
 

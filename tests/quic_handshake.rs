@@ -34,8 +34,8 @@ mod fixtures;
 #[path = "fixtures/suites.rs"]
 mod suites;
 use fixtures::tls::{
-    At, CA, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, OTHER_CA, ROTATED, SERVER, VALID, certificate,
-    identity, issued,
+    At, CA, CLIENT, END, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA44, MLDSA65, MLDSA87, Moving, OTHER_CA, ROTATED, SERVER,
+    VALID, certificate, identity, issued,
 };
 use fixtures::{at, budget};
 
@@ -789,6 +789,42 @@ fn each_of_two_connections_that_start_together_resumes_a_session_of_the_first_on
     for mut pair in [start(), start()] {
         pair.run(at(0), Order::Sent);
         assert_eq!(pair.client.negotiated().unwrap().handshake, Handshake::Resumed);
+    }
+}
+
+#[test]
+fn a_session_ends_with_the_certificate_that_authenticated_its_peer() {
+    let roots = [certificate(CA)];
+    for late in [0, 1] {
+        let clocks = [Moving::new(END - 1), Moving::new(END - 1)];
+        let client = ClientConfig::new(ClientOptions {
+            identity: Some(identity(CLIENT)),
+            resumption: SESSIONS,
+            clock: clocks[0].clone(),
+            ..ClientOptions::new(Trust::Roots(&roots), &[ALPN], &budget())
+        });
+        let server = ServerConfig::new(ServerOptions {
+            client_roots: Some(&roots),
+            resumption: SESSIONS,
+            clock: clocks[1].clone(),
+            ..ServerOptions::new(identity(SERVER), &[ALPN], &budget())
+        });
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let connect = || {
+            let mut pair = Pair::new(&client, server.clone(), (Limits::DEFAULT, Limits::DEFAULT));
+            pair.run(at(0), Order::Sent);
+            pair
+        };
+        for handshake in [Handshake::Full, Handshake::Resumed] {
+            assert_eq!(connect().client.negotiated().unwrap().handshake, handshake);
+        }
+        clocks[late].set(END + 1);
+        let mut pair = connect();
+        let end = [pair.client.drive(at(0)), pair.server().drive(at(0))][late].1.progress;
+        assert_eq!(
+            terminal(end),
+            Some(Err(Error::new(Kind::Trust, "the peer certificate expired")))
+        );
     }
 }
 

@@ -84,8 +84,8 @@ operating system returns.
 ## Know the limits
 
 - The subject alternative names of the certificate must contain the name of the server.
-- The host returns a trust decision without the expiry date of the verified path.
-  A resumed session keeps that decision while its ticket is valid.
+- A resumed session keeps the decision of its first connection, until the certificate of the server
+  ends. The service tells no end of an intermediate certificate.
 - Windows checks the revocation of the server certificate only. A status that it cannot get refuses
   no chain.
 - Both services report a certificate that is not valid yet as expired.

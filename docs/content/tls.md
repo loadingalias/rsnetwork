@@ -424,6 +424,9 @@ the same server after a restart, runs a full handshake. `ClientConfig::resumptio
 `ServerConfig::resumption()` report the scope. `Resumption::Off` runs a full handshake for each
 connection, and the server then sends no session ticket.
 
+A session ends at the latest with the certificates that authenticated the peer. The next connection
+then runs a full handshake, which checks the certificate of that time.
+
 Each stored session is charged to the `budget` of its configuration. The store has sets of about 16
 sessions. In a full set, a new session replaces the oldest one, so a store of any size takes the same
 time. The tickets of one server share one set of a client. A session that the budget cannot pay for is

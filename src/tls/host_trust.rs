@@ -20,6 +20,7 @@ use rustls::pki_types::UnixTime;
 use rustls::server::ParsedCertificate;
 use rustls::{ClientSide, Transport, VerifyPeerIdentity};
 
+use super::peer;
 use crate::drive::{Error, Kind};
 use crate::host::try_copy;
 use crate::time::{Deadline, Instant};
@@ -330,8 +331,10 @@ pub(crate) fn verified<T: Transport>(
         return Err(CertificateError::BadEncoding.into());
     };
     verify_server_name(&ParsedCertificate::try_from(&chain.end_entity)?, presented.server_name)?;
-    // The host service returns a verdict without the expiry of the verified path.
-    Ok(VerifiedIdentity::assertion(presented.identity.clone(), None))
+    // The service gives no end of its verdict. So a session of this connection ends with the
+    // certificate of the server, and at once when this end cannot read its date.
+    let end = peer::not_after(&chain.end_entity).unwrap_or(presented.now);
+    Ok(VerifiedIdentity::assertion(presented.identity.clone(), Some(end)))
 }
 
 /// The signatures that a client with host trust offers to verify: the classical ones that each
