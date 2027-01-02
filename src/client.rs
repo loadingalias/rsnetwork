@@ -54,9 +54,9 @@ use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Instant};
 
 use crate::body::{Collect, Consumer, Part, Read};
-use crate::drive::{Error, Kind, NO_PLACE, TurnLimits, misuse, storage};
+use crate::drive::{Error, Kind, NO_PLACE, TRANSPORT_FAILED, TurnLimits, misuse, storage};
 use crate::h1::{self, BodyLimits, ClientEvent, Framing};
-use crate::h2;
+use crate::h2::{self, message::CHUNK_WAITS};
 use crate::host::{Connection, Io, Wait, pass_on};
 use crate::link::{Link, earliest, heads, queues};
 use crate::message::{ResponseHead, Version};
@@ -154,6 +154,18 @@ pub const UNPROCESSED_AFTER_GOAWAY: Error = Error::new(
     Kind::Overload,
     "the server did not process the request: send it again on a new connection",
 );
+
+/// The failure of a request whose connection ended with `end` before the response head. After a close, a cut, or a
+/// timeout of the connection, the server may have processed the request. Each other failure tells its own cause.
+fn unanswered(end: Result<(), Error>) -> Error {
+    match end {
+        Ok(()) => Error::new(Kind::Uncertain, "the connection ended before the response"),
+        Err(error) if matches!(error.kind(), Kind::Partial | Kind::Deadline) => {
+            Error::new(Kind::Uncertain, error.reason())
+        }
+        Err(error) => error,
+    }
+}
 
 /// The most informational (1xx) heads that one exchange keeps until `informational` takes them.
 /// The client counts each later one, and drops it.
@@ -403,12 +415,12 @@ impl Http1 {
 
     /// Queues `data` as the next bytes of the request body, with no copy. Refuses as
     /// [`h1::Client::send`] does: with [`Kind::Overload`] when the output queue is full, so send
-    /// the output first. Refuses with [`Kind::Partial`] after the transport failed, or with
-    /// [`UNPROCESSED_AFTER_GOAWAY`] when it took no byte of the request, and so do
+    /// the output first. After the request failed, refuses with its failure, as [`response`](Self::response) does,
+    /// and after the transport failed with [`Kind::Partial`] when the response head arrived. So do
     /// [`finish`](Self::finish) and [`finish_with_trailers`](Self::finish_with_trailers).
     pub fn write(&mut self, data: &Lease, now: Instant) -> Result<(), Error> {
         self.live(now)?;
-        self.writable()?;
+        self.writable(now)?;
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
         let sent = engine.send(outbound, data);
@@ -421,7 +433,7 @@ impl Http1 {
     /// Ends the request body. Refuses as [`h1::Client::finish`] does.
     pub fn finish(&mut self, now: Instant) -> Result<(), Error> {
         self.live(now)?;
-        self.writable()?;
+        self.writable(now)?;
         self.expire(now)?;
         let (engine, outbound) = self.link.engine();
         let finished = engine.finish(outbound);
@@ -439,7 +451,7 @@ impl Http1 {
     pub fn finish_with_trailers(&mut self, trailers: &[Field<'_>], now: Instant) -> Result<bool, Error> {
         proxy::check(trailers)?;
         self.live(now)?;
-        self.writable()?;
+        self.writable(now)?;
         self.expire(now)?;
         let region = self
             .link
@@ -465,7 +477,7 @@ impl Http1 {
     /// not count. Refuses with [`Kind::Misuse`] when no request is in flight, with
     /// [`Kind::Deadline`] at the deadline, and with the error of the connection when it ended
     /// first: for example with [`Kind::Uncertain`] when it closed before the head, or with
-    /// [`UNPROCESSED_AFTER_GOAWAY`] when it also took no byte of the request.
+    /// [`UNPROCESSED_AFTER_GOAWAY`] when it also took no byte of the request. Then no byte of it goes later.
     pub fn response(&mut self, now: Instant) -> Result<Option<ResponseHead>, Error> {
         self.live(now)?;
         if self.state == State::Idle || self.state == State::Draining {
@@ -474,7 +486,7 @@ impl Http1 {
         while self.head.is_none() {
             self.expire(now)?;
             if !self.pump(now)? {
-                return self.waiting().map(|()| None);
+                return self.failed().map(|()| None);
             }
         }
         Ok(self.head.clone())
@@ -500,7 +512,7 @@ impl Http1 {
             }
             self.expire(now)?;
             if !self.pump(now)? {
-                return self.waiting().map(|()| None);
+                return self.failed().map(|()| None);
             }
         }
     }
@@ -570,12 +582,25 @@ impl Http1 {
     pub(crate) fn reuse(&mut self) -> bool {
         self.link.engine().0.cancel_upload();
         self.cancel();
-        !self.link.engine_ref().ended()
+        self.link.engine_ref().end().is_none()
     }
 
-    /// Whether the connection ended, and the transport took no byte of the last request.
+    /// Whether the connection ended, and the transport took no byte of the last request and holds none.
     pub(crate) fn unsent(&self) -> bool {
-        (self.link.is_reset() || matches!(self.link.wait(), Wait::Ended(_))) && self.link.accepted().bytes <= self.start
+        let held = self.link.outstanding();
+        (self.link.is_reset() || self.engine_end().is_some())
+            && self.link.accepted().bytes <= self.start
+            && held.submitted.is_none()
+            && held.admitted_regions == 0
+    }
+
+    /// The end of the engine. The link gives it only when the last output found room: over TLS, when the
+    /// transport takes the `close_notify`.
+    fn engine_end(&self) -> Option<Result<(), Error>> {
+        match self.link.wait() {
+            Wait::Ended(end) => Some(end),
+            _ => self.link.engine_ref().end(),
+        }
     }
 
     /// Ends the connection at `now`: the exchange in flight ends with it, and over TLS the
@@ -623,13 +648,29 @@ impl Http1 {
         Ok(())
     }
 
-    /// Refuses a call that queues output after the transport failed: its bytes cannot go.
-    fn writable(&self) -> Result<(), Error> {
-        match self.link.is_reset() {
-            false => Ok(()),
-            true if self.unsent() => Err(UNPROCESSED_AFTER_GOAWAY),
-            true => Err(crate::drive::TRANSPORT_FAILED),
+    /// Refuses a call that queues output after the request or the transport failed: its bytes cannot go. The end of
+    /// the client can need one more drive.
+    fn writable(&mut self, now: Instant) -> Result<(), Error> {
+        self.failed()?;
+        if !self.link.is_reset() {
+            return Ok(());
         }
+        Err(self.response(now)?.map_or(CHUNK_WAITS, |_| TRANSPORT_FAILED))
+    }
+
+    /// Refuses with the failure of the request in flight when its connection ended before the response head.
+    pub(crate) fn failed(&mut self) -> Result<(), Error> {
+        let Some(end) = self.engine_end().filter(|_| self.state == State::Head) else {
+            return Ok(());
+        };
+        let error = unanswered(end);
+        if error.kind() != Kind::Uncertain || !self.unsent() {
+            return Err(error);
+        }
+        // The request goes again on another connection, so no byte of it can go on this one.
+        self.link.reset();
+        self.end = Some(UNPROCESSED_AFTER_GOAWAY);
+        Err(UNPROCESSED_AFTER_GOAWAY)
     }
 
     /// Refuses with [`Kind::Deadline`] when `now` is at the deadline of the exchange. The client
@@ -679,7 +720,7 @@ impl Http1 {
         }
         while self.body.wants_data() {
             if !self.pump(now)? {
-                return self.waiting();
+                return self.engine_end().unwrap_or(Ok(()));
             }
         }
         Ok(())
@@ -776,19 +817,6 @@ impl Http1 {
             Err(_) => {}
         }
     }
-
-    /// No event came: the call waits, or the error of a connection that ended before the
-    /// exchange did.
-    fn waiting(&self) -> Result<(), Error> {
-        match self.link.wait() {
-            Wait::Ended(Err(error)) if error.kind() == Kind::Uncertain && self.unsent() => {
-                Err(UNPROCESSED_AFTER_GOAWAY)
-            }
-            Wait::Ended(Err(error)) => Err(error),
-            Wait::Ended(Ok(())) => Err(Error::new(Kind::Partial, "the connection ended before the response")),
-            _ => Ok(()),
-        }
-    }
 }
 
 impl Io for Http1 {
@@ -832,12 +860,8 @@ impl Io for Http1 {
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted
-    /// each output. Gives `None` before that.
+    /// each output or failed. Gives `None` before that.
     fn release(&self) -> Option<Result<(), Error>> {
-        match self.end {
-            Some(error) if self.outstanding().is_empty() => Some(Err(error)),
-            Some(_) => None,
-            None => self.link.release(),
-        }
+        self.link.release(self.end)
     }
 }

@@ -370,7 +370,8 @@ impl Http3 {
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. QUIC takes a
     /// region larger than its send limit in parts. Refuses with [`Kind::Overload`] while the frame
     /// before waits for QUIC or the budget is full, so drive first, and with [`Kind::Misuse`] when
-    /// `data` passes the length of the request.
+    /// `data` passes the length of the request. After a failure, each call of a request body refuses as
+    /// [`Http2::write`](super::Http2::write) does.
     pub fn write(&mut self, q: &mut quic::Connection, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         let len = data.initialized() as u64;
         let out = self.body(stream, now)?.1;
@@ -630,16 +631,24 @@ impl Http3 {
 
     /// The request of `stream`, open for its body.
     fn body(&mut self, stream: Stream, now: Instant) -> Result<(usize, Out), Error> {
-        self.live(now)?;
+        self.check(now)?;
         let index = self.expire(stream, now)?;
         let exchange = &self.exchanges[index];
         if exchange.out.finished {
             return Err(misuse("the request is finished"));
         }
-        if exchange.out.ended || exchange.cancel {
-            return Err(exchange.error.unwrap_or(PARTIAL));
+        match exchange.error {
+            Some(error) => Err(error),
+            None if exchange.out.ended || exchange.cancel || self.end.is_some() => Err(PARTIAL),
+            None => Ok((index, exchange.out)),
         }
-        Ok((index, exchange.out))
+    }
+
+    /// Refuses with the failure of the request of `stream` before its response head.
+    #[cfg(feature = "udp")]
+    pub(crate) fn failed(&self, stream: Stream) -> Result<(), Error> {
+        let index = self.exchanges.find(stream);
+        index.and_then(|index| self.exchanges[index].error).map_or(Ok(()), Err)
     }
 
     /// The exchange of `stream` when the engine has room for its next frame, after one drive.
@@ -872,10 +881,7 @@ impl Http3 {
         }
         self.end = Some(end);
         self.watch.closed();
-        let error = match end {
-            Err(error) => error,
-            Ok(()) => Error::new(Kind::Partial, "the connection ended before the response"),
-        };
+        let error = super::unanswered(end);
         self.exchanges.update(|exchange| {
             let outcome = if end.is_err() {
                 Outcome::Reset(None)

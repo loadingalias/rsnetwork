@@ -5,6 +5,7 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
 use core::time::Duration;
+use std::assert_matches;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ use rsnetwork::quic::frame::Frame;
 use rsnetwork::quic::packet::ProtectionVersion::V1;
 use rsnetwork::quic::packet::{self, Builder, Datagrams, Header, Kind as PacketKind, Outgoing, Side};
 use rsnetwork::quic::params::{Migration, ParameterError, Parameters, PreferredAddress, Sender};
-use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCode, Limits, Path, PeerClose};
+use rsnetwork::quic::{CRYPTO_BUFFER_BYTES_MAX, Connection, ConnectionId, ErrorCode, Event, Limits, Path, PeerClose};
 use rsnetwork::time::Instant;
 use rsnetwork::tls::{
     Authentication, ClassicalSelection, ClientConfig, ClientOptions, ExportError, Group, Handshake, KeyExchangeProfile,
@@ -617,8 +618,11 @@ fn an_idle_connection_reaches_its_idle_deadline_with_no_peer_traffic() {
     assert!(pair.client.is_confirmed());
     for connection in [&mut pair.client, pair.server.as_mut().unwrap()] {
         assert_eq!(terminal(connection.drive(at(4_999)).1.progress), None);
-        let idle = terminal(connection.drive(at(5_000)).1.progress).expect("the idle deadline ended the end");
+        let (event, turn) = connection.drive(at(5_000));
+        assert_matches!(event, Some(Event::Closed(Err(error))) if error.kind() == Kind::Deadline);
+        let idle = terminal(turn.progress).expect("the idle deadline ended the end");
         assert_eq!(idle.unwrap_err().kind(), Kind::Deadline);
+        assert!(connection.drive(at(5_000)).0.is_none(), "the event comes one time");
     }
 }
 

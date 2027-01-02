@@ -20,9 +20,9 @@
 //!   no answer ends after three probe timeouts, and the connection returns to its last validated
 //!   path. A client moves with [`Connection::migrate`]. Above 1,200 bytes,
 //!   [`Limits::datagram_bytes_max`] starts a search for the datagram size of each path.
-//! - **Close.** [`Connection::close`] ends the connection with a code of the application. Each end
-//!   gives [`Event::Closed`] when the connection ends, and its terminal outcome after the closing
-//!   or draining period of three probe timeouts.
+//! - **Close.** [`Connection::close`] ends the connection with a code of the application. An end that
+//!   did not call it gives [`Event::Closed`] when the connection ends. The terminal outcome comes
+//!   after the closing or draining period of three probe timeouts.
 //! - **Streams.** After the handshake, each end opens streams, gives them regions to send, and
 //!   takes an [`Event`] for each call of [`Connection::receive`] and [`Connection::drive`]. Stream
 //!   data in order goes up as views of the received regions, one view for the packets of a stream in

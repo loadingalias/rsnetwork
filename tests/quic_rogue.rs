@@ -1118,8 +1118,8 @@ fn crypto_data_past_the_buffer_bound_of_its_level_closes_with_crypto_buffer_exce
         offset: CRYPTO_BUFFER_BYTES_MAX as u64,
         data: b"x",
     };
-    let datagram = rogue.packet(1, &[past]);
-    assert!(give(&mut server, &datagram).is_empty());
+    let events = give(&mut server, &rogue.packet(1, &[past]));
+    assert_matches!(&events[..], [Event::Closed(Err(error))] if error.kind() == Kind::Overload);
     for datagram in sent(&mut server) {
         rogue.receive(&datagram);
     }

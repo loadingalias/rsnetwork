@@ -407,7 +407,11 @@ fn the_end_of_the_connection_wakes_each_handle() {
     assert_eq!(poll(&mut shared, &mut b, response(second)), Polled::Waits);
     assert_eq!(poll(&mut shared, &mut watch, drive), Polled::Waits);
     shared.transport_mut().fails = true;
-    let _failed = poll(&mut shared, &mut a, response(first));
+    let failed = (0..TURNS).find_map(|_| match once(&mut shared, &mut a, &mut response(first)) {
+        Step::Ready(head) => head.err(),
+        _ => None,
+    });
+    assert_eq!(failed.map(|error| error.kind()), Some(Kind::Uncertain));
     assert_eq!((b.wakes(), watch.wakes()), (1, 1));
 }
 

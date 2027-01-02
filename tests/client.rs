@@ -14,7 +14,7 @@ use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::client::{
     Http1, INFORMATIONAL_MAX, Informational, Limits, Operation, Request, UNPROCESSED_AFTER_GOAWAY,
 };
-use rsnetwork::drive::{Blocked, Kind, Received};
+use rsnetwork::drive::{Blocked, Kind, Output, Received};
 use rsnetwork::h1::{Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
 use rsnetwork::message::ResponseHead;
@@ -338,12 +338,25 @@ fn a_post_after_a_reset_reports_uncertain_completion_and_goes_again_only_with_th
     }
 }
 
-/// The transport fails at the second request of a connection. Only a request of which it took no
-/// byte can go again with no mark (N534).
+/// What the transport did with an output of the client.
+type Take = fn(&mut Http1, &Output);
+
+/// The connection ends at its second request. The request can go again with no mark only when the
+/// transport took no byte of it and holds none (N534). Each call of the request tells it, and then no
+/// byte of it can go on the old connection (N536).
 #[test]
-fn a_reset_tells_whether_a_byte_of_the_request_went() {
+fn the_end_of_a_connection_tells_whether_a_byte_of_the_request_went() {
+    // The transport saw no output, still sends it, gave it to its driver, or accepted it.
+    let takes: [Option<Take>; 4] = [
+        None,
+        Some(|_, _| {}),
+        Some(|client, output| {
+            client.admit(output.id).unwrap();
+        }),
+        Some(|client, output| client.ack(output.id, output.region.initialized()).unwrap()),
+    ];
     for &transport in TRANSPORTS {
-        for went in [false, true] {
+        for (take, reset) in takes.into_iter().flat_map(|take| [(take, false), (take, true)]) {
             let mut pair = Pair::new(transport, vec![Reply::whole(b"ok")]);
             send(&mut pair, &get(b"/"), Deadline::at(at(1_000)), at(0)).unwrap();
             head(&mut pair, at(0));
@@ -353,19 +366,48 @@ fn a_reset_tells_whether_a_byte_of_the_request_went() {
                 ..get(b"/")
             };
             send(&mut pair, &post, Deadline::at(at(1_000)), at(0)).unwrap();
-            if went {
+            if let Some(take) = take {
                 let output = pair.client.output(&mut own_regions()).unwrap();
-                pair.client.ack(output.id, output.region.initialized()).unwrap();
+                take(&mut pair.client, &output);
             }
-            pair.client.reset();
-            let write = pair.client.write(&Lease::from(&b"order"[..]), at(0)).unwrap_err();
-            let response = (0..4).find_map(|_| pair.client.response(at(0)).err()).unwrap();
-            if went {
-                assert_eq!([write.kind(), response.kind()], [Kind::Partial, Kind::Uncertain]);
+            if reset {
+                pair.client.reset();
             } else {
-                assert_eq!([write, response], [UNPROCESSED_AFTER_GOAWAY; 2], "{transport:?}");
+                pair.client.end_input();
+                pair.client.advance(at(0)).unwrap();
+            }
+            let failures = [
+                pair.client.write(&Lease::from(&b"order"[..]), at(0)).unwrap_err(),
+                pair.client.finish(at(0)).unwrap_err(),
+                pair.client.response(at(0)).unwrap_err(),
+            ];
+            if take.is_some() {
+                let kinds = failures.map(|error| error.kind());
+                assert_eq!(kinds, [Kind::Uncertain; 3], "{transport:?}");
+            } else {
+                assert_eq!(failures, [UNPROCESSED_AFTER_GOAWAY; 3], "{transport:?}");
+                assert!(pair.client.output(&mut own_regions()).is_none(), "{transport:?}");
+                let released = Some(Err(UNPROCESSED_AFTER_GOAWAY));
+                assert_eq!(pair.client.release(), released, "{transport:?}");
             }
         }
+    }
+}
+
+/// After the transport failed, output that waits can never go. So the client releases, also when its
+/// deadline ended it before.
+#[test]
+fn a_reset_releases_a_client_that_its_deadline_ended_with_output_that_waits() {
+    for &transport in TRANSPORTS {
+        let mut pair = Pair::new(transport, vec![Reply::whole(b"ok")]);
+        send(&mut pair, &get(b"/"), Deadline::at(at(1_000)), at(0)).unwrap();
+        head(&mut pair, at(0));
+        send(&mut pair, &get(b"/"), Deadline::at(at(1_000)), at(0)).unwrap();
+        let error = pair.client.response(at(1_000)).unwrap_err();
+        assert_eq!(error.kind(), Kind::Deadline, "{transport:?}");
+        assert_eq!(pair.client.release(), None, "{transport:?}");
+        pair.client.reset();
+        assert_eq!(pair.client.release(), Some(Err(error)), "{transport:?}");
     }
 }
 

@@ -308,10 +308,7 @@ impl<B: Spawn> Duplex for Exchange<B> {
         &self,
         mut call: impl FnMut(&mut dyn Carrier, Instant) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
-        self.handle
-            .until(Waits::Stream(self.stream), |client, now| {
-                call(&mut (client.carried(), self.stream), now)
-            })
+        self.on_stream(|client, stream, now| call(&mut (client, stream), now))
             .await
     }
 

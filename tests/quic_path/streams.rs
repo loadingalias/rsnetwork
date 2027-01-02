@@ -1800,7 +1800,9 @@ fn a_close_sends_its_code_at_once_then_at_a_bounded_rate_and_each_end_releases_a
         let turn = end.drive(ms(77)).1;
         assert_eq!(turn.progress, Progress::Blocked(rsnetwork::drive::Blocked::Input));
         assert_eq!(turn.deadline.map(|deadline| deadline.instant()), Some(ms(78)));
-        assert_eq!(end.drive(ms(78)).1.progress, Progress::Terminal(Ok(())));
+        let (event, turn) = end.drive(ms(78));
+        assert_eq!(turn.progress, Progress::Terminal(Ok(())));
+        assert!(event.is_none(), "the event of the close comes one time");
     }
 }
 

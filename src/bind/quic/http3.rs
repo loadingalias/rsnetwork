@@ -111,6 +111,14 @@ impl Core {
         }
     }
 
+    /// Refuses with the failure of a request of the client on `stream` before its response head.
+    fn failed(&self, stream: Stream) -> Result<(), Error> {
+        match self {
+            Self::Server(_) => Ok(()),
+            Self::Client(client) => client.failed(stream),
+        }
+    }
+
     fn ended(&self) -> bool {
         match self {
             Self::Server(server) => server.release().is_some(),
@@ -246,7 +254,8 @@ impl<S: Socket> Connection<S> {
     /// it gives `None`, the call waits for a change of `stream`, or of the connection with no
     /// stream. Then the driver moves the output of the call.
     ///
-    /// After the QUIC connection left, `call` gets none, and a call that would wait gets the error of the end.
+    /// A call that would wait on a request that failed gets its failure. After the QUIC connection left, `call` gets
+    /// none, and each other call that would wait gets the error of the end.
     pub(in crate::bind) fn poll_http<T>(
         &self,
         cx: &Context<'_>,
@@ -261,6 +270,9 @@ impl<S: Socket> Connection<S> {
                 conn.dirty |= transport.is_some();
                 let result = call(&mut layer.core, transport, S::now());
                 layer.wake(wakes);
+                if let (Ok(None), Some(stream)) = (&result, stream) {
+                    layer.core.failed(stream)?;
+                }
                 match result {
                     Ok(Some(value)) => Poll::Ready(Ok(value)),
                     Ok(None) => {
@@ -944,8 +956,10 @@ impl<S: Socket> Sent<S> {
     /// Ends the request body.
     pub async fn finish(&mut self) -> Result<(), Error> {
         let stream = self.stream;
-        self.connection
-            .http_now(|core, transport, now| core.client()?.finish(transport, stream, now))
+        let finish = |core: &mut Core, transport: &mut quic::Connection, now| {
+            core.client()?.finish(transport, stream, now).map(Some)
+        };
+        self.connection.http(Some(stream), finish).await
     }
 
     /// Ends the request body with `trailers`. It waits while the frame before waits for QUIC.

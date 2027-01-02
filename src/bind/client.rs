@@ -157,16 +157,26 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Queues `data` as the next bytes of the request body, with no copy. It waits while the
     /// output queue is full.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        let written = super::until(&mut *self.transport, |client, now| {
-            queued(client.carried().write(data, now))
-        });
-        written.await?.ok_or(ENDED)
+        self.upload(|client, now| client.write(data, now)).await
     }
 
     /// Ends the request body. It waits while the output queue is full.
     pub async fn finish(&mut self) -> Result<(), Error> {
-        let finished = super::until(&mut *self.transport, |client, now| queued(client.carried().finish(now)));
-        finished.await?.ok_or(ENDED)
+        self.upload(client::Http1::finish).await
+    }
+
+    /// Calls `call` while the output queue is full. A request that failed has no room to wait for: the call gives
+    /// its failure, which can be [`Kind::Overload`] too.
+    async fn upload(
+        &mut self,
+        mut call: impl FnMut(&mut client::Http1, Instant) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let sent = super::until(&mut *self.transport, |client, now| {
+            let client = client.carried();
+            let sent = queued(call(client, now))?;
+            sent.map_or_else(|| client.failed().map(|()| None), |()| Ok(Some(())))
+        });
+        sent.await?.ok_or(ENDED)
     }
 
     /// Ends the chunked request body with `trailers`, as [`finish`](Self::finish) does. Refuses
@@ -558,24 +568,33 @@ impl<B: Spawn> fmt::Debug for Exchange<B> {
 }
 
 impl<B: Spawn> Exchange<B> {
+    /// Calls `call` for the stream until it gives a value. A request that failed has no change to wait for: a
+    /// call that waits gives its failure, which can be [`Kind::Overload`] too.
+    pub(super) fn on_stream<T>(
+        &self,
+        mut call: impl FnMut(&mut client::Http2, Stream, Instant) -> Result<Option<T>, Error>,
+    ) -> impl Future<Output = Result<T, Error>> {
+        let stream = self.stream;
+        self.handle.until(Waits::Stream(stream), move |client, now| {
+            let client = client.carried();
+            let value = call(client, stream, now)?;
+            if value.is_none() {
+                client.failed(stream)?;
+            }
+            Ok(value)
+        })
+    }
+
     /// Queues `data` as the next bytes of the request body, with no copy. It waits while the chunk
     /// before waits for the output.
     pub async fn write(&mut self, data: &Lease) -> Result<(), Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| {
-                queued(client.carried().write(stream, data, now))
-            })
+        self.on_stream(|client, stream, now| queued(client.write(stream, data, now)))
             .await
     }
 
     /// Ends the request body.
     pub async fn finish(&mut self) -> Result<(), Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| {
-                queued(client.carried().finish(stream, now))
-            })
+        self.on_stream(|client, stream, now| queued(client.finish(stream, now)))
             .await
     }
 
@@ -597,47 +616,32 @@ impl<B: Spawn> Exchange<B> {
     /// [`client::Http2::informational`] does. Gives `None` after the final head and each
     /// informational head before it.
     pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| {
-                let client = client.carried();
-                Ok(match client.informational(stream, now)? {
-                    Some(next) => Some(Some(next)),
-                    None => client.response(stream, now)?.map(|_| None),
-                })
+        self.on_stream(|client, stream, now| {
+            Ok(match client.informational(stream, now)? {
+                Some(next) => Some(Some(next)),
+                None => client.response(stream, now)?.map(|_| None),
             })
-            .await
+        })
+        .await
     }
 
     /// Gives the response head when it arrives. Refuses as [`client::Http2::response`] does, for
     /// example with [`Kind::Deadline`] at the deadline.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| {
-                client.carried().response(stream, now)
-            })
-            .await
+        self.on_stream(client::Http2::response).await
     }
 
     /// Gives the next part of the response body as a view of its received region, with no copy,
     /// or its end with its outcome. Only `Outcome::Complete` makes the body complete.
     pub async fn next(&mut self) -> Result<Part, Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| client.carried().next(stream, now))
-            .await
+        self.on_stream(client::Http2::next).await
     }
 
     /// Copies the next bytes of the response body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| {
-                Ok(client.carried().read_into(stream, now, region)?.ended())
-            })
+        self.on_stream(|client, stream, now| Ok(client.read_into(stream, now, region)?.ended()))
             .await
     }
 
@@ -645,11 +649,7 @@ impl<B: Spawn> Exchange<B> {
     /// the body ends or no longer fits, so it never gives [`Collect::More`]. Only
     /// [`Collect::Complete`] holds a complete body.
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
-        let stream = self.stream;
-        self.handle
-            .until(Waits::Stream(stream), |client, now| {
-                Ok(client.carried().collect(stream, now, region)?.ended())
-            })
+        self.on_stream(|client, stream, now| Ok(client.collect(stream, now, region)?.ended()))
             .await
     }
 

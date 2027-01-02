@@ -173,8 +173,13 @@ impl<E: Engine> Link<E> {
         each!(self, connection => connection.capacity_wait())
     }
 
-    pub(crate) fn release(&self) -> Option<Result<(), Error>> {
-        each!(self, connection => connection.release())
+    /// The end of a client when it can drop: its own end `end`, or else that of the connection. It waits for the
+    /// output, but not after a reset.
+    pub(crate) fn release(&self, end: Option<Error>) -> Option<Result<(), Error>> {
+        match end {
+            Some(error) => (self.is_reset() || self.outstanding().is_empty()).then_some(Err(error)),
+            None => each!(self, connection => connection.release()),
+        }
     }
 
     /// The bytes that the transport took until now, the records over TLS, or `None` when it has no more to take.

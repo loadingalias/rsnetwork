@@ -685,8 +685,11 @@ impl<E: Engine> Io for Connection<E> {
         leave_order(self);
     }
 
-    /// When no region waits, a TLS engine seals the next one.
+    /// When no region waits, a TLS engine seals the next one. Gives `None` after a [`reset`](Io::reset).
     fn output(&mut self, pool: &mut Pool) -> Option<Output> {
+        if self.reset {
+            return None;
+        }
         let waiting = self.outbound.submit();
         if waiting.is_some() {
             return waiting;

@@ -355,6 +355,10 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 
 ## Errors
 
+Each call of a request that failed before its response head gives that failure, also `write` and
+`finish`. After the head, a `write` that cannot go gives `Kind::Partial`, and you can still read the
+response.
+
 | Cause | `Kind` | Reason |
 | --- | --- | --- |
 | The deadline came before the head, or before the end of the body | `Deadline` | See [the deadline](#the-deadline) |
@@ -366,7 +370,7 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | On HTTP/2, the budget cannot pay for the region of a head or a trailer section that can be longer than 16 KiB. A wait for the output does not help | `Overload` | `the budget cannot pay for the region of a long header section` |
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the client`, or `the deadline is not on the clock of the client` |
 | The server selected a protocol other than HTTP/1.1 over TLS | `Unsupported` | `the server selected a protocol other than HTTP/1.1` |
-| The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |
+| The connection ended before the response head: a close, a reset, or a timeout of the connection | `Uncertain` | The cause, for example `the connection closed before the response`. The server may have processed the request |
 | HTTP/2: the server reset the stream before the response head | `Uncertain` | `the server reset the stream before the response` |
 | The response head is over a limit, or the budget has no room for it | `Overload` | `the response head is larger than the list limit` or `the budget refused the response head` on HTTP/2, and `a limit or the budget refused the response head` on HTTP/3 |
 | HTTP/2: the server did not process the request. HTTP/1.1: the connection closed before a byte of the request went | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY and on HTTP/1.1. These are the constants `client::UNPROCESSED` and `client::UNPROCESSED_AFTER_GOAWAY`: [send a request again](redirects.md#send-a-request-again) |

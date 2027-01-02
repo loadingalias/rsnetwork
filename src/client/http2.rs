@@ -6,7 +6,7 @@ use rstypes::time::{ClockDomain, Deadline, Instant};
 
 use super::{Hints, Informational, Limits, NO_PROTOCOL, NO_TUNNEL, Request, ResponseDeadline};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
-use crate::drive::{CapacityWait, Error, Inbound, Kind, NOT_OPEN, Outbound, Turn, misuse, queued};
+use crate::drive::{CapacityWait, Error, Inbound, Kind, NOT_OPEN, Outbound, TRANSPORT_FAILED, Turn, misuse, queued};
 use crate::h1;
 use crate::h2::flow::{Outflow, section};
 use crate::h2::frame::ErrorCode;
@@ -425,8 +425,10 @@ impl Http2 {
 
     /// Queues `data` as the next bytes of the request body of `stream`, with no copy. Refuses
     /// with [`Kind::Overload`] while the chunk before waits for the output, so send the output
-    /// first, and with [`Kind::Misuse`] when `data` passes the length of the request. Each call of
-    /// a request body refuses with [`Kind::Partial`] after the transport failed.
+    /// first, and with [`Kind::Misuse`] when `data` passes the length of the request.
+    ///
+    /// After the stream or the transport failed, each call of a request body refuses with the failure of the
+    /// request, as [`response`](Self::response) does, or with [`Kind::Partial`] when the response head arrived.
     pub fn write(&mut self, stream: Stream, data: &Lease, now: Instant) -> Result<(), Error> {
         self.write_after(stream, Prefix::default(), data, false, now)
     }
@@ -524,7 +526,7 @@ impl Http2 {
                 return Err(error);
             }
             if !self.pump(now)? {
-                return Ok(None);
+                return self.failed(stream).map(|()| None);
             }
         }
     }
@@ -548,7 +550,7 @@ impl Http2 {
                 return Err(error);
             }
             if !self.pump(now)? {
-                return Ok(None);
+                return self.failed(stream).map(|()| None);
             }
         }
     }
@@ -756,7 +758,7 @@ impl Http2 {
         self.live(now)?;
         // The bytes of a request body cannot go after the transport failed.
         if self.link.is_reset() {
-            return Err(crate::drive::TRANSPORT_FAILED);
+            return Err(self.response(stream, now)?.map_or(CHUNK_WAITS, |_| TRANSPORT_FAILED));
         }
         let index = self.expire(stream, now)?;
         let exchange = &self.exchanges[index];
@@ -770,6 +772,12 @@ impl Http2 {
             )));
         }
         Ok((index, exchange.out))
+    }
+
+    /// Refuses with the failure of the request of `stream` before its response head.
+    pub(crate) fn failed(&self, stream: Stream) -> Result<(), Error> {
+        let index = self.exchanges.find(stream);
+        index.and_then(|index| self.exchanges[index].error).map_or(Ok(()), Err)
     }
 
     /// Waits for the `Event::Sent` of the chunk before, with one drive. Gives `None` while it
@@ -1022,10 +1030,7 @@ impl Http2 {
     /// The connection ended with `end`: each exchange in flight ends with it.
     fn ended(&mut self, end: Result<(), Error>) {
         let reset = self.link.is_reset();
-        let error = match end {
-            Err(error) => error,
-            Ok(()) => Error::new(Kind::Partial, "the connection ended before the response"),
-        };
+        let error = super::unanswered(end);
         self.exchanges.update(|exchange| {
             let open = !(exchange.ended && exchange.inflow.ended());
             let outcome = if reset {
@@ -1076,12 +1081,8 @@ impl Io for Http2 {
     }
 
     /// Gives the end of the client when it can drop: after its end, when the transport accepted
-    /// each output. Gives `None` before that.
+    /// each output or failed. Gives `None` before that.
     fn release(&self) -> Option<Result<(), Error>> {
-        match self.end {
-            Some(error) if self.outstanding().is_empty() => Some(Err(error)),
-            Some(_) => None,
-            None => self.link.release(),
-        }
+        self.link.release(self.end)
     }
 }

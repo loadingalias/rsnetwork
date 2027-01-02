@@ -73,10 +73,10 @@ A connection must stay driven until its terminal release: the engine ended, and 
 accepted each output. `connection.release()` gives the result of the connection then, and `None`
 before it. Then drop the connection and close the socket.
 
-After `connection.reset()`, the output that waits can never go, so `release()` does not wait for
-it, and `outstanding()` reports it. Before the end, `outstanding()` of a TLS connection also counts
-the plaintext that waits for its seal, and the records that wait for a place in the queue, in
-`unqueued_bytes`.
+After `connection.reset()`, the output that waits can never go: `output()` gives none, `release()`
+does not wait for it, and `outstanding()` reports it. Before the end, `outstanding()` of a TLS
+connection also counts the plaintext that waits for its seal, and the records that wait for a place
+in the queue, in `unqueued_bytes`.
 
 To drop a connection before release, call `connection.abandon()`. Its report is the `outstanding()` of the connection: the pending regions and bytes, the current offer ID, and `unqueued_bytes`.
 The totals include regions that an ordered driver owns. The report gives their counts in `admitted_regions` and `admitted_bytes`.

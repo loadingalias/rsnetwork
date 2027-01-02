@@ -178,8 +178,12 @@ impl Connection {
     fn next_event(&mut self, work: &mut Work, now: Instant) -> Option<Event> {
         self.wait = None;
         for _ in 0..2 {
-            if self.outcome.is_some() || self.ending.is_some_and(|ending| !ending.notify) {
+            if self.told {
                 return None;
+            }
+            if let Some(outcome) = self.outcome {
+                self.told = true;
+                return Some(Event::Closed(outcome));
             }
             if let Some(flow) = self.sides.notify_probe.take() {
                 self.more = true;
@@ -190,9 +194,9 @@ impl Connection {
                     self.frames(work, reading, Payload::View(view))
                 }
                 None if !self.streams.tells()
-                    && let Some(ending) = &mut self.ending =>
+                    && let Some(ending) = &self.ending =>
                 {
-                    ending.notify = false;
+                    self.told = true;
                     Ok(Some(Event::Closed(ending.outcome)))
                 }
                 event => Ok(event),

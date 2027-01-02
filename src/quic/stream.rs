@@ -114,12 +114,11 @@ impl Default for Priority {
 /// An event of a connection or of its streams.
 #[derive(Clone)]
 pub enum Event {
-    /// The connection ended for the application, with this outcome: the peer closed it or reset it,
-    /// or this end closed it for an error. Each later call of the application refuses. The host
-    /// drives the connection until its terminal outcome, which follows three probe timeouts later
-    /// (RFC 9000, section 10.2). A connection that ends before its handshake is confirmed, at a
-    /// deadline, or by [`Connection::close`](super::Connection::close) gives only its terminal
-    /// outcome.
+    /// The connection ended for the application, with this outcome: the peer closed it or reset it, this end
+    /// closed it for an error, or a deadline came. Each later call of the application refuses. A connection gives
+    /// this event one time, and never after its own [`Connection::close`](super::Connection::close). The host
+    /// drives the connection until its terminal outcome, which follows a close three probe timeouts later
+    /// (RFC 9000, section 10.2).
     Closed(Result<(), Error>),
     /// This side flow needs fresh acknowledgement state. The next parent packet probes the path.
     /// Only authenticated side feedback acknowledges its data.

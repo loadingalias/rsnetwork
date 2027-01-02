@@ -664,6 +664,41 @@ fn a_drain_past_its_deadline_reports_the_deadline_apart_from_the_result() {
     );
 }
 
+/// The server may have processed a request whose connection ended before the response head (N536).
+#[test]
+fn each_call_of_a_request_whose_connection_ends_before_its_head_gives_uncertain() {
+    // The server closes at the deadline of its drain, or the connection meets its idle timeout.
+    for drain in [true, false] {
+        let mut duo = Duo::new();
+        let post = Request {
+            method: Method::POST,
+            length: Some(10),
+            ..get(b"/order")
+        };
+        let stream = duo.send(&post, later(), ms(0));
+        duo.request(ms(0));
+        let end = ms(if drain { 100 } else { 30_000 });
+        if drain {
+            duo.server.shutdown(&mut duo.sq, Deadline::at(end), ms(0)).unwrap();
+            duo.transport(end);
+        }
+        let (client, q) = (&mut duo.client, &mut duo.cq);
+        for event in driven_at(q, end) {
+            client.event(q, event, end).unwrap();
+        }
+        let failures = [
+            client.write(q, stream, &Lease::from(&b"order"[..]), end).unwrap_err(),
+            client.finish(q, stream, end).unwrap_err(),
+            client.response(q, stream, end).unwrap_err(),
+        ];
+        assert_eq!(
+            failures.map(|error| error.kind()),
+            [Kind::Uncertain; 3],
+            "drain: {drain}"
+        );
+    }
+}
+
 /// The wrong implementation that this test catches: a client that stops the deadline at the
 /// response head, so a slow body never ends.
 #[test]

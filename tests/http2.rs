@@ -911,16 +911,17 @@ fn each_call_after_a_failure_gives_its_cause_also_before_the_last_output_goes() 
         let (data, now) = (Lease::from(&b"data"[..]), at(10_001));
         assert!(pair.server.request(now).unwrap().is_none());
         pair.client.drive(now).unwrap();
-        for call in [
+        let calls = [
             pair.server.write(answered, &data, now),
             pair.server.respond(open, &ok(None), now).map(drop),
             pair.server
                 .request(now)
                 .map(drop)
                 .and_then(|()| pair.client.write(sent, &data, now)),
-        ] {
-            assert_matches!(call, Err(error) if error.kind() == Kind::Deadline);
-        }
+        ];
+        // The server may have processed the request.
+        let kinds = [Kind::Deadline, Kind::Deadline, Kind::Uncertain];
+        assert_eq!(calls.map(|call| call.unwrap_err().kind()), kinds);
     }
 }
 
@@ -987,6 +988,40 @@ fn a_close_resets_the_request_in_flight_sends_goaway_and_releases_both_ends() {
     assert_matches!(pair.server.wait(), Wait::Linger { .. });
     pair.server.end_input();
     assert_eq!(pair.server.release().map(|closed| closed.result), Some(Ok(())));
+}
+
+/// The server may have processed a request whose connection ended before the response head (N536).
+#[test]
+fn each_call_of_a_request_whose_connection_ends_before_its_head_gives_uncertain() {
+    for reset in [false, true] {
+        for mut pair in Pair::each() {
+            let post = Request {
+                method: Method::POST,
+                length: Some(10),
+                ..get(b"/order")
+            };
+            let stream = pair.send(&post, later(), at(0));
+            pair.request(at(0));
+            if reset {
+                pair.client.reset();
+            } else {
+                pair.client.end_input();
+                pair.client.drive(at(0)).unwrap();
+            }
+            let failures = [
+                pair.client
+                    .write(stream, &Lease::from(&b"order"[..]), at(0))
+                    .unwrap_err(),
+                pair.client.finish(stream, at(0)).unwrap_err(),
+                pair.client.response(stream, at(0)).unwrap_err(),
+            ];
+            assert_eq!(
+                failures.map(|error| error.kind()),
+                [Kind::Uncertain; 3],
+                "reset: {reset}"
+            );
+        }
+    }
 }
 
 #[test]

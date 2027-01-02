@@ -23,8 +23,8 @@ use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::Request;
 use rsnetwork::client::select::Versions;
-use rsnetwork::drive::{Inbound, Kind, Outbound};
-use rsnetwork::h1::{self, Framing, ServerEvent};
+use rsnetwork::drive::{Error, Inbound, Kind, Outbound};
+use rsnetwork::h1::{self, Framing, ParseError, ServerEvent};
 use rsnetwork::host::{Connection, Io as _};
 use rsnetwork::message::Version;
 use rsnetwork::tls::Tls;
@@ -312,6 +312,49 @@ fn a_close_after_the_exchange_sends_close_notify_and_releases_the_client() {
         assert_eq!(serving.await.unwrap().result, Ok(()));
         // The last record of the client before the end of its stream is an alert: close_notify.
         assert_eq!(proxy.last_records().0, Some(ALERT_RECORD));
+    });
+}
+
+/// The server answers an upload with a head over the limit of the client, and reads no body. The wrong
+/// implementation that this test catches: a write that waits for room after this failure, because a full queue also
+/// gives [`Kind::Overload`].
+#[test]
+fn each_call_of_an_upload_gives_the_failure_of_its_response_head() {
+    on_each_runtime(|| async {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let value = "a".repeat(support::HEAD.head_bytes);
+            write!(socket, "HTTP/1.1 200 OK\r\nlong: {value}\r\n\r\n").unwrap();
+            socket
+        });
+        let mut client = support::client(Transport::Plain, address).await;
+        let upload = Request {
+            method: Method::POST,
+            length: None,
+            ..get(b"/order")
+        };
+        client.send(&upload, Clock.deadline(PATIENCE)).await.unwrap();
+        let _unread = server.join().unwrap();
+        let chunk = Lease::from(vec![0; 64 * 1024]);
+        let write = async {
+            loop {
+                if let Err(error) = client.write(&chunk).await {
+                    break error;
+                }
+            }
+        };
+        let write = tokio::time::timeout(PATIENCE, write).await.unwrap();
+        let finish = client.finish().await.unwrap_err();
+        let response = client.response().await.unwrap_err();
+        assert_eq!([write, finish, response], [Error::from(ParseError::HeadTooLarge); 3]);
     });
 }
 

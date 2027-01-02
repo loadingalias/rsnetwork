@@ -23,8 +23,8 @@
 //! its [`Transmission`] names. A server follows a peer that moves to a new address, and validates
 //! that address before it sends more than three times the bytes that came from it. A client moves
 //! with [`Connection::migrate`]. [`Connection::close`] ends the connection with a code of the
-//! application. An end that closes, or that reads the close of its peer, gives [`Event::Closed`]
-//! at once and its terminal outcome three probe timeouts later (RFC 9000, section 10.2).
+//! application. An end that closes for an error, or that reads the close of its peer, gives
+//! [`Event::Closed`] at once and its terminal outcome three probe timeouts later (RFC 9000, section 10.2).
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -662,8 +662,6 @@ struct Ending {
     /// The datagrams of the peer since the end. A copy of the frame answers datagram 1, 2, 4, 8,
     /// and so on, so a peer that lost the frame gets it again at a bounded rate.
     heard: u64,
-    /// The application did not take [`Event::Closed`].
-    notify: bool,
     /// The end of the closing or draining period. `None` before the handshake is confirmed: the
     /// connection then ends when its frame is out, so its handshake slot is free at once.
     until: Option<Instant>,
@@ -895,6 +893,8 @@ pub struct Connection {
     ending: Option<Ending>,
     peer_close: Option<PeerClose>,
     outcome: Option<Result<(), Error>>,
+    /// The application took [`Event::Closed`], or closed the connection.
+    told: bool,
     /// The packets of the peer that failed authentication, across each key.
     failures: u64,
     /// What the next rustls call waits for: capacity, or the verdict on the server.
@@ -1438,6 +1438,7 @@ impl Connection {
             ending: None,
             peer_close: None,
             outcome: None,
+            told: false,
             failures: 0,
             wait: None,
             pending: None,
@@ -1909,9 +1910,7 @@ impl Connection {
         }
         let close = Close { code, frame_type: None };
         self.end_with(Ok(()), Some(close), now);
-        if let Some(ending) = &mut self.ending {
-            ending.notify = false;
-        }
+        self.told = true;
         Ok(())
     }
 
@@ -1954,7 +1953,6 @@ impl Connection {
             close,
             send: close.is_some(),
             heard: 0,
-            notify: until.is_some(),
             until,
             sealed: None,
         });

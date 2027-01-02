@@ -394,8 +394,8 @@ For a TLS stream or an HTTP/1.1 connection, the following rules apply.
 - A TLS write during the handshake drives it to completion. The request deadline also applies to the handshake in `client::Http1::send`.
 - The connection tracks the bytes that the kernel accepts without a system call. Over TLS, it counts only
   [complete records](tls-stream.md#write-progress). The peer can still have unread data.
-- A write after a transport failure returns `Kind::Partial`. A TLS close can also return `Kind::Partial`
-  if a reset interrupts the send.
+- A write after a transport failure returns `Kind::Partial`, or the [failure of the request](client.md#errors)
+  when its response head did not arrive. A TLS close can also return `Kind::Partial` if a reset interrupts the send.
 
 ## Close
 
