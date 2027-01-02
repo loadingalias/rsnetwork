@@ -2,13 +2,13 @@
 //! to a new local address.
 
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::assert_matches;
 use std::sync::Arc;
 
 use super::{
-    CA, CLIENT_PORT, Chain, Leaf, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA65, Pair, SERVER, SERVER_PORT, at, budget,
-    client_config, path, server_config,
+    ALPN, At, CA, CLIENT, CLIENT_PORT, Chain, Leaf, MLDSA_CA, MLDSA_INTERMEDIATE, MLDSA65, Pair, SERVER, SERVER_PORT,
+    SESSIONS, VALID, at, budget, certificate, client_config, identity, issued, path, server_config,
 };
 use rsnetwork::buffer::Backing;
 use rsnetwork::drive::{Kind, Progress};
@@ -21,7 +21,7 @@ use rsnetwork::quic::{
     REDEEMED_BYTES_DEFAULT, Route, ServerAddress,
 };
 use rsnetwork::time::Instant;
-use rsnetwork::tls::{ClientConfig, Resumption, ServerConfig};
+use rsnetwork::tls::{ClientConfig, ClientOptions, Resumption, ServerConfig, ServerOptions, Trust};
 
 /// The path of the listener for a client at the port `port` of the loopback address.
 pub(super) fn address(port: u16) -> Path {
@@ -1050,4 +1050,53 @@ fn a_split_walk_gives_each_datagram_of_one_region_to_the_connection_that_it_rout
     let after = [received(&mut endpoint, a), received(&mut endpoint, b)];
     assert_eq!(after, [before[0] + 2, before[1] + 1]);
     assert_eq!(routes, 2, "the datagrams of one connection in a row take one route");
+}
+
+/// The wrong implementation that this test catches: a smallest budget that does not count the certificate chain.
+#[test]
+fn a_handshake_completes_with_the_smallest_connection_budget_that_an_endpoint_takes() {
+    // The names of these protocols make a ClientHello of nearly two datagrams.
+    let names = [[b'a'; 230], [b'b'; 230], [b'c'; 230], [b'd'; 230]];
+    let protocols = [ALPN, &names[0], &names[1], &names[2], &names[3]];
+    let clients = [certificate(CA)];
+    for (root, leaf, chain, mutual) in [
+        (CA, SERVER, &[][..], false),
+        (CA, SERVER, &[], true),
+        (MLDSA_CA, MLDSA65, &[MLDSA_INTERMEDIATE], false),
+    ] {
+        let server = ServerConfig::new(ServerOptions {
+            client_roots: mutual.then_some(&clients),
+            resumption: SESSIONS,
+            clock: Arc::new(At(VALID)),
+            ..ServerOptions::new(issued(leaf, chain), &[ALPN], &budget())
+        })
+        .unwrap();
+        let config = ClientConfig::new(ClientOptions {
+            identity: mutual.then(|| identity(CLIENT)),
+            clock: Arc::new(At(VALID)),
+            ..ClientOptions::new(Trust::Roots(&[certificate(root)]), &protocols, &budget())
+        })
+        .unwrap();
+        let keys = Arc::new(EndpointKeys::generate(&server, 2, REDEEMED_BYTES_DEFAULT).unwrap());
+        let start = |bytes| {
+            let limits = EndpointLimits {
+                connection_bytes_max: NonZeroU64::new(bytes).unwrap(),
+                early_bytes_max: 1 << 14,
+                ..EndpointLimits::default()
+            };
+            Endpoint::new(&server, keys.clone(), 37, limits, Limits::DEFAULT, &budget())
+        };
+        let (mut refused, mut taken) = (1, 1 << 20);
+        while refused + 1 < taken {
+            let middle = u64::midpoint(refused, taken);
+            match start(middle) {
+                Ok(_) => taken = middle,
+                Err(error) => {
+                    assert_eq!(error.kind(), Kind::Misuse);
+                    refused = middle;
+                }
+            }
+        }
+        handshake(&mut start(taken).unwrap(), &mut client(&config), address(CLIENT_PORT));
+    }
 }

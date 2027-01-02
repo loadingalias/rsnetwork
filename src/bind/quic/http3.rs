@@ -381,7 +381,7 @@ impl<S: Socket> Endpoint<S> {
     /// connections carry HTTP/3 with `settings`: [`accept_http3`](Self::accept_http3) gives each
     /// one. Offer the ALPN name `h3` in the TLS configuration of `listener`.
     ///
-    /// Refuses as [`server`](Self::server) does.
+    /// Refuses as [`server`](Self::server) does, also for `settings` that no connection can use.
     pub fn http3_server(
         socket: S,
         listener: quic::Endpoint,

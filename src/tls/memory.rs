@@ -143,7 +143,7 @@ pub(crate) struct Cost {
     pub(crate) read: u64,
     /// The factor of the chain of the peer that rustls keeps between calls, or 0 when the peer
     /// sends no chain.
-    kept: u64,
+    pub(crate) kept: u64,
     /// Whether rustls keeps a copy of each handshake message for client authentication: a
     /// client with an identity, and a server that asks for one.
     transcript: bool,

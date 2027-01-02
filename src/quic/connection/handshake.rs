@@ -36,8 +36,7 @@ impl Connection {
             let own = self.own.get();
             // A call in a state that holds a message works on that message too.
             let bytes = if ready { visible.max(self.message) } else { visible };
-            let call = own.work(self.cost.read, bytes);
-            self.wait = self.held.admit(call, &mut self.output, output(&own))?;
+            self.wait = self.admit(&own, bytes)?;
             if self.wait.is_some() {
                 return Ok(());
             }
@@ -97,6 +96,31 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// Charges the next rustls call, which works on `bytes`, or gives what it waits for.
+    fn admit(&mut self, own: &Own, bytes: usize) -> Result<Option<Blocked>, Error> {
+        self.held
+            .admit(own.work(self.cost.read, bytes), &mut self.output, output(own))
+    }
+
+    /// Charges the calls of a handshake on a server connection with no client, or refuses with [`Kind::Overload`].
+    /// The client sends a ClientHello of [`FLIGHT_BYTES`], and as many bytes again when the server asks for its
+    /// chain. The answer to the ClientHello can still wait for its acknowledgement then.
+    pub(in crate::quic) fn charge_handshake(&mut self) -> Result<(), Error> {
+        const SMALL: Error = Error::new(Kind::Overload, "the budget is smaller than one step of a TLS handshake");
+        let hello = self.spaces[Level::Initial as usize]
+            .receive
+            .insert(0, &[0; FLIGHT_BYTES]);
+        hello.map_err(|_| SMALL)?;
+        let own = self.own.get();
+        for bytes in [FLIGHT_BYTES, if self.cost.kept == 0 { 0 } else { FLIGHT_BYTES }] {
+            if self.admit(&own, bytes)?.is_some() {
+                return Err(SMALL);
+            }
+            self.held.after(bytes, &own);
+        }
+        Ok(())
     }
 
     /// The charge of a session ticket that a client can read in `visible` bytes of the data

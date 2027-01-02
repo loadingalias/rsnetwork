@@ -5,7 +5,7 @@ mod table;
 
 use core::alloc::Layout;
 use core::fmt;
-use core::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use keys::Claim;
 pub use keys::{ENDPOINT_WORKERS_MAX, EndpointKeys, REDEEMED_BYTES_DEFAULT};
 pub(super) use keys::{Proof, Token};
 use rstypes::capacity::{Budget, Permit};
-use rstypes::time::Instant;
+use rstypes::time::{ClockDomain, Instant, Suspend};
 use rustls::crypto::SecureRandom;
 use table::Table;
 
@@ -41,6 +41,7 @@ pub struct EndpointLimits {
     /// Require an address proof at this many concurrent handshakes. Zero always requires proof.
     pub retry_at: u16,
     /// Bytes that each connection may use. New handshakes cannot take these from an established connection.
+    /// [`Endpoint::new`] refuses a value with which no handshake completes.
     pub connection_bytes_max: NonZeroU64,
     /// The bytes of 0-RTT packets that each connection takes. Zero, the default, refuses early
     /// data: each byte of a client then waits for the handshake.
@@ -197,7 +198,8 @@ impl Endpoint {
     /// Creates a listener. The endpoint budget pays for routing, connection objects, and temporary address proofs.
     /// Listener-issued connection IDs have 17 bytes. Share the keys between workers of this service.
     /// Refuses with [`Kind::Misuse`] while another live endpoint of `keys` has `worker`, as
-    /// [`EndpointKeys`] says. The same error applies if `config` lacks AES-128-GCM or an ALPN name.
+    /// [`EndpointKeys`] says. The same error applies if `config` lacks AES-128-GCM or an ALPN name, and if
+    /// [`EndpointLimits::connection_bytes_max`] cannot pay for a handshake with the certificate chain of `config`.
     pub fn new(
         config: &tls::ServerConfig,
         keys: Arc<EndpointKeys>,
@@ -234,7 +236,7 @@ impl Endpoint {
             free: u16::try_from(i + 1).ok().filter(|&n| n < limits.connections_max),
             entry: None,
         })?;
-        Ok(Self {
+        let endpoint = Self {
             config: if limits.early_bytes_max == 0 {
                 config.clone()
             } else {
@@ -254,6 +256,54 @@ impl Endpoint {
             preferred: [None; 2],
             _slots: storage,
             _claim: claim,
+        };
+        endpoint.check_budget(|_| Ok(()))?;
+        Ok(endpoint)
+    }
+
+    /// Refuses limits with which no connection completes its handshake. It makes one connection with no client, and
+    /// `state` on it, and charges its budget for the calls of a handshake. So the check has each charge of a
+    /// connection, and no list of them.
+    pub(crate) fn check_budget<T>(&self, state: impl FnOnce(&mut Connection) -> Result<T, Error>) -> Result<(), Error> {
+        const V4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        const V6: SocketAddr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+        let id = ConnectionId::new(&[0; ConnectionId::MAX]).expect("an ID has at most 20 bytes");
+        let budget = Budget::try_new(self.limits.connection_bytes_max).map_err(|_| NO_ROOM)?;
+        // The transport parameters are the longest after a Retry and with two preferred addresses.
+        let admission = Admission {
+            issuer: Issuer {
+                worker: self.worker,
+                peer: V4,
+                keys: Arc::clone(&self.keys),
+            },
+            proof: Some(Proof::Retry {
+                original: id,
+                retry: id,
+            }),
+            preferred: [Some(V4), Some(V6)],
+            early_bytes_max: self.limits.early_bytes_max,
+        };
+        let path = Path { local: V4, peer: V4 };
+        let now = Instant::new(ClockDomain::new(0, Suspend::Pauses), 0);
+        Connection::server_admitted(
+            &self.config,
+            (id, id),
+            Some(admission),
+            path,
+            self.connection_limits,
+            &budget,
+            now,
+        )
+        .and_then(|mut connection| {
+            let _state = state(&mut connection)?;
+            connection.charge_handshake()
+        })
+        .map_err(|error| match error.kind() {
+            Kind::Overload => Error::new(
+                Kind::Misuse,
+                "`connection_bytes_max` cannot pay for the handshake of a connection",
+            ),
+            _ => error,
         })
     }
 
@@ -462,15 +512,16 @@ impl Endpoint {
             preferred: self.preferred,
             early_bytes_max: self.limits.early_bytes_max,
         };
-        let connection = Connection::server_admitted(
+        let mut connection = Connection::server_admitted(
             &self.config,
-            &header,
+            (scid, dcid),
             Some(admission),
             path,
             self.connection_limits,
             &budget,
             now,
         )?;
+        connection.diagnose(&self.config.diagnostics, now);
         let initial = Key::Initial(path, dcid);
         let entry = Box::try_new(Registered {
             ids: connection.local_ids(),

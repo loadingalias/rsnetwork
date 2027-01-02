@@ -669,6 +669,18 @@ impl Stream {
 }
 
 impl<S: Socket> Conn<S> {
+    /// The state of the server connection `connection`, with an HTTP/3 layer when `http` has its settings.
+    fn server(
+        connection: &mut quic::Connection,
+        http: Option<(http3::Settings, Option<Duration>)>,
+    ) -> Result<Self, Error> {
+        let mut conn = Self::new(connection)?;
+        if let Some(http) = http {
+            conn.http = Some(http3::Layer::server(connection, http, S::now().domain())?);
+        }
+        Ok(conn)
+    }
+
     fn new(connection: &quic::Connection) -> Result<Self, Error> {
         let budget = connection.budget().clone();
         let limits = connection.local_limits();
@@ -1319,13 +1331,7 @@ impl<S: Socket> State<S> {
         };
         let http = self.http;
         let conn = listener
-            .with_connection(handle, |connection| {
-                let mut conn = Conn::new(connection)?;
-                if let Some(http) = http {
-                    conn.http = Some(http3::Layer::server(connection, http, S::now().domain())?);
-                }
-                Ok::<_, Error>(conn)
-            })
+            .with_connection(handle, |connection| Conn::server(connection, http))
             .and_then(Result::ok)
             .filter(|_| self.closing.is_none());
         let key = conn.and_then(|conn| self.insert(Place::Server(handle), conn).ok());
@@ -1808,7 +1814,9 @@ impl<S: Socket> Endpoint<S> {
     /// state that the endpoint keeps for each connection.
     /// [`add_socket`](Self::add_socket) gives the endpoint more sockets.
     ///
-    /// Refuses with [`Kind::Overload`] when the budget of the listener or the allocator refuses.
+    /// Refuses with [`Kind::Overload`] when the budget of the listener or the allocator refuses, and with
+    /// [`Kind::Misuse`] when [`connection_bytes_max`](quic::EndpointLimits::connection_bytes_max) cannot pay for
+    /// the state of this endpoint and the handshake of a connection.
     pub fn server(socket: S, listener: quic::Endpoint, pools: Pools) -> Result<(Self, Driver<S>), Error> {
         let listener = Box::try_new(listener).map_err(|_| NO_ROOM)?;
         Self::start(socket, End::Server(listener), pools, None, None)
@@ -1866,8 +1874,12 @@ impl<S: Socket> Endpoint<S> {
         let mut ports = Vec::new();
         ports.try_reserve_exact(SOCKETS_MAX).map_err(|_| NO_ROOM)?;
         ports.push(first);
+        let http = http.map(|settings| (settings, Some(OUTPUT_TIMEOUT)));
+        if let End::Server(listener) = &end {
+            listener.check_budget(|connection| Conn::<S>::server(connection, http))?;
+        }
         let mut state = State::new(end, local, budget)?;
-        state.http = http.map(|settings| (settings, Some(OUTPUT_TIMEOUT)));
+        state.http = http;
         state.group.clone_from(&group);
         let shared = S::share(state);
         let driver = Driver {

@@ -262,6 +262,9 @@ const EARLY_KEYS: u64 = memory::RECORD_KEY + memory::HEADER_KEY;
 /// The events of one rustls call that the engine keeps room for: a flight of the server, its key
 /// changes, and its session tickets.
 const EVENTS: usize = 16;
+/// The bytes of each flight of a client for which an endpoint checks its budget: a ClientHello with a post-quantum
+/// key share needs two datagrams.
+const FLIGHT_BYTES: usize = 2 * DATAGRAM_MIN;
 /// The bytes of the datagram of a close that has a closing period: one 1-RTT packet. It has the
 /// longest connection ID and packet number, a CONNECTION_CLOSE frame, and the tag.
 const CLOSE_BYTES_MAX: usize = 1 + ConnectionId::MAX + 4 + CLOSE_FRAME_MAX + packet::TAG;
@@ -1248,18 +1251,6 @@ impl Connection {
         now: Instant,
     ) -> Result<Self, Error> {
         check(&limits, &config.config.alpn_protocols, config.config.check_quic())?;
-        Self::server_admitted(config, initial, None, path, limits, budget, now)
-    }
-
-    pub(super) fn server_admitted(
-        config: &tls::ServerConfig,
-        initial: &Header,
-        admission: Option<Admission>,
-        path: Path,
-        limits: Limits,
-        budget: &Budget,
-        now: Instant,
-    ) -> Result<Self, Error> {
         let Header::Protected {
             kind: PacketKind::Initial,
             dcid,
@@ -1272,6 +1263,22 @@ impl Connection {
                 "the first packet of a QUIC client is not an Initial packet",
             ));
         };
+        let mut connection = Self::server_admitted(config, (scid, dcid), None, path, limits, budget, now)?;
+        connection.diagnose(&config.diagnostics, now);
+        Ok(connection)
+    }
+
+    /// The server connection of the client whose first Initial packet has the source ID `scid` and the destination
+    /// ID `dcid`, with no diagnostics yet.
+    pub(super) fn server_admitted(
+        config: &tls::ServerConfig,
+        (scid, dcid): (ConnectionId, ConnectionId),
+        admission: Option<Admission>,
+        path: Path,
+        limits: Limits,
+        budget: &Budget,
+        now: Instant,
+    ) -> Result<Self, Error> {
         let stream = config.entropy.stream(QUIC);
         let random = config.config.provider().secure_random;
         let local_cid = tls::scoped(stream.as_ref(), || match &admission {
@@ -1339,7 +1346,6 @@ impl Connection {
         if let End::Server { parameters: slot, .. } = &mut connection.end {
             *slot = Some(parameters);
         }
-        connection.diagnose(&config.diagnostics, now);
         Ok(connection)
     }
 
@@ -1470,7 +1476,7 @@ impl Connection {
 
     /// Starts the diagnostics of `sinks`: the capture of each datagram, and the qlog trace, which
     /// starts with the addresses and the transport parameters of this end.
-    fn diagnose(&mut self, sinks: &Sinks, now: Instant) {
+    pub(super) fn diagnose(&mut self, sinks: &Sinks, now: Instant) {
         self.capture.clone_from(&sinks.capture);
         if let Some(sink) = &sinks.qlog {
             let trace = Trace::new(sink.clone(), self.original_cid);

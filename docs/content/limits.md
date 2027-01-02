@@ -173,8 +173,12 @@ deadline for it, and end the connection when it passes.
 ## QUIC
 
 A QUIC connection charges its engine state to its own budget: on a server, the budget that the
-listener makes for each connection, `EndpointLimits::connection_bytes_max`. The endpoint of a
-binding adds these charges:
+listener makes for each connection, `EndpointLimits::connection_bytes_max`. A server endpoint
+refuses a value with which no handshake completes, with `Kind::Misuse`. With the default limits and
+one P-256 certificate, the smallest value is about 135 KiB for QUIC, and 400 KiB for HTTP/3. A
+client certificate or an ML-DSA-65 chain adds about 60 KiB, and the data of the streams needs more.
+
+The endpoint of a binding adds these charges:
 
 | Part | Charge | When |
 | --- | --- | --- |

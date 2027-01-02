@@ -11,7 +11,7 @@ mod support;
 
 use core::future::join;
 use core::net::SocketAddr;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::assert_matches;
@@ -40,11 +40,19 @@ const SETTINGS: Settings = Settings {
 
 /// An HTTP/3 server endpoint on loopback.
 fn endpoint() -> Endpoint {
+    endpoint_with(16 << 20, SETTINGS).unwrap()
+}
+
+/// As [`endpoint`], with a budget of `bytes` for each connection, and `settings`.
+fn endpoint_with(bytes: u64, settings: Settings) -> Result<Endpoint, Error> {
     let config = support::server_with(&[b"h3"], tls::KeyExchangeProfile::Default);
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
-    let limits = EndpointLimits::default();
-    let listener = quic::Endpoint::new(&config, keys, 0, limits, Limits::DEFAULT, &budget()).unwrap();
-    Endpoint::http3_server(UdpSocket::bind("127.0.0.1:0").unwrap(), listener, SETTINGS, pools()).unwrap()
+    let limits = EndpointLimits {
+        connection_bytes_max: NonZeroU64::new(bytes).unwrap(),
+        ..EndpointLimits::default()
+    };
+    let listener = quic::Endpoint::new(&config, keys, 0, limits, Limits::DEFAULT, &budget())?;
+    Endpoint::http3_server(UdpSocket::bind("127.0.0.1:0").unwrap(), listener, settings, pools())
 }
 
 /// A client endpoint on loopback, and its HTTP/3 connection to the server at `address`.
@@ -228,6 +236,33 @@ fn a_stalled_body_meets_its_deadline_and_another_request_of_the_connection_goes_
         drop((slow, quick, held, connection));
         let (client, server) = join!(client.close(0), server.close(0)).await;
         assert_eq!((client, server), (Ok(()), Ok(())));
+    });
+}
+
+/// The wrong implementation that this test catches: a check of the connection budget without the state of HTTP/3.
+#[test]
+fn an_endpoint_starts_only_with_a_connection_budget_and_settings_that_a_client_can_use() {
+    on_each_runtime(|| async {
+        let limits = h3::Limits {
+            requests: 0,
+            ..h3::Limits::DEFAULT
+        };
+        let refusal = endpoint_with(16 << 20, Settings { limits, ..SETTINGS });
+        assert_eq!(refusal.unwrap_err().kind(), Kind::Misuse);
+        let (mut refused, mut taken) = (1, 1 << 20);
+        while refused + 1 < taken {
+            let middle = u64::midpoint(refused, taken);
+            match endpoint_with(middle, SETTINGS) {
+                Ok(_) => taken = middle,
+                Err(error) => {
+                    assert_eq!(error.kind(), Kind::Misuse);
+                    refused = middle;
+                }
+            }
+        }
+        let server = endpoint_with(taken, SETTINGS).unwrap();
+        let (_client, accepted) = join!(connect(server.local_addr()), server.accept_http3()).await;
+        accepted.unwrap();
     });
 }
 
