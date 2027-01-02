@@ -326,7 +326,7 @@ impl Repo {
     }
 
     /// Checks formatting, lints, and rustdoc. It changes no file. The lints also run on all
-    /// targets of `rsnetwork` in its default, TLS-only, and protocol-only builds, so `cargo test`
+    /// targets of `rsnetwork` in its default, TLS-only, protocol-only, and fuzz builds, so `cargo test`
     /// compiles in each, on the default build of each binding, on `rsnetwork` and its tests for
     /// [`WASI_TARGET`], on the library for [`WASM_TARGET`], and on the bindings for
     /// [`WINDOWS_TARGET`]. On a host other than Linux, the lints and rustdoc also run on
@@ -350,6 +350,8 @@ impl Repo {
                 &["--no-default-features", "--features", "tls"],
             ),
             ("default", &[]),
+            // The features of the fuzz workspace, which builds the core with no binding.
+            ("fuzz", &["--no-default-features", "--features", "tls,dns,websocket"]),
         ] {
             step(
                 &format!("clippy {build}"),

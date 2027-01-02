@@ -2366,7 +2366,7 @@ impl Connection {
     }
 
     /// The budget that the connection charges.
-    #[cfg(any(feature = "websocket", feature = "udp"))]
+    #[cfg(feature = "udp")]
     pub(crate) const fn budget(&self) -> &Budget {
         &self.budget
     }
