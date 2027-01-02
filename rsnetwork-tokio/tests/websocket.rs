@@ -14,6 +14,7 @@ use core::fmt::Debug;
 use core::future::join;
 use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroUsize};
+use core::pin::pin;
 use core::time::Duration;
 use std::io::ErrorKind;
 use std::net::UdpSocket;
@@ -25,7 +26,7 @@ use rsnetwork::client::select::Versions;
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::message::Version::{Http2 as H2, Http3 as H3, Http11 as H1};
 use rsnetwork::quic::{self, EndpointKeys, EndpointLimits, Limits, REDEEMED_BYTES_DEFAULT};
-use rsnetwork::server::Cleartext;
+use rsnetwork::server::{Cleartext, Delivery};
 use rsnetwork::value::{Authority, Target};
 use rsnetwork::websocket::{self, Accept, Code, Message, Request};
 use rsnetwork::{client, server, tls};
@@ -149,6 +150,36 @@ fn a_message_that_came_while_no_call_waited_is_no_silence() {
 #[test]
 fn a_silent_peer_ends_the_socket_and_each_send_that_waits() {
     on_each_version!(silent, &AWAY);
+}
+
+/// The wrong implementation that this test catches: a socket over HTTP/3 that refuses each call after its
+/// connection left, so a slow reader loses messages that arrived, and the code of the peer.
+#[test]
+fn a_late_reader_gets_each_message_and_the_close_that_arrived_before_the_connection_left() {
+    on_each_runtime(|| async {
+        let endpoint = http3_server(Settings::SERVER);
+        let connecting = http3_client(endpoint.local_addr(), Settings::CLIENT);
+        let ((own, client), server) = join!(connecting, endpoint.accept_http3()).await;
+        let mut server = server.unwrap();
+        let (client, server) = open!(client, server, &ACCEPT);
+        server.send_text("last").await.unwrap();
+        let mut closing = pin!(server.close(Code::NORMAL, "bye"));
+        assert!(support::once(closing.as_mut()).await.is_none());
+        // The client has both frames, with 6 and 7 bytes, when it acknowledged them.
+        let arrived = async {
+            while !matches!(
+                server.exchange().delivery(),
+                Some(Delivery::Sending { accepted: 13.., .. })
+            ) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, arrived).await.unwrap();
+        own.close(0).await.unwrap();
+        assert_eq!(client.next().await.unwrap().unwrap().as_text(), Some("last"));
+        assert!(client.next().await.unwrap().is_none());
+        assert_eq!(client.closed().unwrap().code, Code::NORMAL);
+    });
 }
 
 async fn echo(exchange: Exchange) -> Result<(), Error> {

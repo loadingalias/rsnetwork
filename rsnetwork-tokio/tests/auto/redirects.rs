@@ -18,6 +18,7 @@ use rsnetwork::message::Version;
 use rsnetwork::quic;
 use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
 use rsnetwork_tokio::Clock;
+use rsnetwork_tokio::client::Client;
 use rsnetwork_tokio::server::{Exchange, Server};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
@@ -195,8 +196,9 @@ macro_rules! goes_away {
 }
 
 /// Sends `/held` and then `/next` with a client of `version` to `port` on loopback. `waiting` tells that
-/// `/next` waits for the stream of `/held`. Each request gets its whole answer.
-async fn waits_through_a_goaway(version: Version, port: u16, waiting: oneshot::Sender<()>) {
+/// `/next` waits for the stream of `/held`. Each request gets its whole answer. Gives the closed client: the
+/// close frames of its QUIC endpoint go out only while it lives.
+async fn waits_through_a_goaway(version: Version, port: u16, waiting: oneshot::Sender<()>) -> Client {
     let client = client(Versions::only(version), version == Version::Http3, LONG, PATIENCE);
     let authority = format!("server.test:{port}");
     let request = |target| Request {
@@ -208,13 +210,15 @@ async fn waits_through_a_goaway(version: Version, port: u16, waiting: oneshot::S
     let (mut of_held, mut of_next) = (operation(), operation());
     let mut held = client.send(follow(Scheme::HTTPS, &held), &mut of_held).await.unwrap();
     held.response().await.unwrap();
-    let mut sent = pin!(client.send(follow(Scheme::HTTPS, &next), &mut of_next));
-    assert!(
-        support::once(sent.as_mut()).await.is_none(),
-        "{version:?}: the request waits for a stream"
-    );
-    waiting.send(()).unwrap();
-    let mut sent = sent.await.unwrap_or_else(|error| panic!("{version:?}: {error}"));
+    let mut sent = {
+        let mut sent = pin!(client.send(follow(Scheme::HTTPS, &next), &mut of_next));
+        assert!(
+            support::once(sent.as_mut()).await.is_none(),
+            "{version:?}: the request waits for a stream"
+        );
+        waiting.send(()).unwrap();
+        sent.await.unwrap_or_else(|error| panic!("{version:?}: {error}"))
+    };
     for sent in [&mut sent, &mut held] {
         sent.response().await.unwrap();
         let mut region = WriteLoan::new(Vec::with_capacity(16));
@@ -225,6 +229,7 @@ async fn waits_through_a_goaway(version: Version, port: u16, waiting: oneshot::S
     }
     drop((sent, held));
     client.close(Clock.deadline(PATIENCE)).await.unwrap();
+    client
 }
 
 #[test]
@@ -244,7 +249,7 @@ fn a_request_that_waits_for_a_stream_goes_on_another_connection_after_a_goaway()
                 waits
             );
         };
-        tokio::join!(serving, waits_through_a_goaway(Version::Http2, address.port(), waiting));
+        let ((), _client) = tokio::join!(serving, waits_through_a_goaway(Version::Http2, address.port(), waiting));
 
         let limits = quic::Limits {
             streams_bidi_max: 1,
@@ -260,7 +265,7 @@ fn a_request_that_waits_for_a_stream_goes_on_another_connection_after_a_goaway()
             );
         };
         let port = endpoint.local_addr().port();
-        tokio::join!(serving, waits_through_a_goaway(Version::Http3, port, waiting));
+        let ((), _client) = tokio::join!(serving, waits_through_a_goaway(Version::Http3, port, waiting));
     });
 }
 

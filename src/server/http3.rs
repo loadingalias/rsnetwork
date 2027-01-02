@@ -225,6 +225,11 @@ impl Http3 {
         })
     }
 
+    #[cfg(feature = "websocket")]
+    pub(crate) const fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
     /// Takes `event`, an event of the QUIC connection, and drives the streams with it at `now`. Give
     /// the events in the order of QUIC, each at once or after the other events of its datagram.
     /// Refuses with the error that ended the connection, and with [`Kind::Misuse`] when the time is
@@ -665,9 +670,14 @@ impl Http3 {
         Ok((!self.exchanges[index].chunk).then_some(index))
     }
 
-    /// Drives the body of `stream` for a read: it accepts the body, and gives the next part to its
-    /// consumer.
-    fn fill(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<usize, Error> {
+    /// The body of `stream`, for a read: it accepts the body, and gives the next part to its consumer. With `q`,
+    /// it drives first.
+    pub(crate) fn fill(
+        &mut self,
+        q: Option<&mut quic::Connection>,
+        stream: Stream,
+        now: Instant,
+    ) -> Result<&mut Inflow, Error> {
         self.check(now)?;
         let index = self.given(stream)?;
         let exchange = &mut self.exchanges[index];
@@ -676,13 +686,13 @@ impl Http3 {
         }
         exchange.inflow.feed();
         self.exchanges.mark(index);
-        if !self.ended {
+        if let Some(q) = q {
             self.pump(q, now)?;
         }
         let index = self.given(stream)?;
         // The caller now reads a part: its credit goes back before the next drive.
         self.exchanges.mark(index);
-        Ok(index)
+        Ok(&mut self.exchanges[index].inflow)
     }
 
     /// Rejects the request of `stream`, which the application did not see.

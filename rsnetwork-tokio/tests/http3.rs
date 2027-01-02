@@ -240,6 +240,27 @@ fn a_response_whose_client_gives_no_credit_ends_at_the_output_timeout() {
     });
 }
 
+/// The wrong implementation that this test catches: a read that refuses after its connection left, so a
+/// client that reads late loses a response that arrived whole.
+#[test]
+fn a_late_read_gives_the_whole_response_that_arrived_before_the_connection_left() {
+    on_each_runtime(|| async {
+        let (_server, client, connection, mut accepted) = ends().await;
+        let mut sent = connection.send(&get(b"/"), Clock.deadline(PATIENCE)).await.unwrap();
+        let mut exchange = accepted.request().await.unwrap().unwrap();
+        let body = Lease::from(&b"whole"[..]);
+        exchange.respond_with(Status::OK, &[], &body).await.unwrap();
+        drop(exchange);
+        // This close waits until the client acknowledged the response.
+        accepted.close().await.unwrap();
+        client.close(0).await.unwrap();
+        assert_eq!(sent.response().await.unwrap().status(), Status::OK);
+        let mut region = WriteLoan::new(Vec::with_capacity(16));
+        assert_matches!(sent.collect(&mut region).await.unwrap(), Collect::Complete(None));
+        assert_eq!(region.filled(), b"whole");
+    });
+}
+
 /// The handler of each version: it answers with the version of the request, after it read the
 /// request body.
 async fn answer(mut exchange: Exchange) -> Result<(), Error> {

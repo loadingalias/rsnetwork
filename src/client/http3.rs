@@ -187,6 +187,11 @@ impl Http3 {
         })
     }
 
+    #[cfg(feature = "websocket")]
+    pub(crate) const fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
     /// Takes `event`, an event of the QUIC connection, and drives the exchanges with it at `now`.
     /// Give the events in the order of QUIC, each at once or after the other events of its datagram.
     /// Refuses with the error that ended the client, and with [`Kind::Misuse`] when the time is not
@@ -449,8 +454,12 @@ impl Http3 {
         stream: Stream,
         now: Instant,
     ) -> Result<Option<ResponseHead>, Error> {
-        self.live(now)?;
-        self.pump(q, now)?;
+        self.drive(q, now)?;
+        self.head(stream, now)
+    }
+
+    /// Gives the response head of `stream` that arrived, as [`response`](Self::response) does with no drive.
+    pub(crate) fn head(&mut self, stream: Stream, now: Instant) -> Result<Option<ResponseHead>, Error> {
         let index = self.expire(stream, now)?;
         let exchange = &mut self.exchanges[index];
         match (&exchange.head, exchange.error) {
@@ -472,8 +481,13 @@ impl Http3 {
         stream: Stream,
         now: Instant,
     ) -> Result<Option<Informational>, Error> {
-        self.live(now)?;
-        self.pump(q, now)?;
+        self.drive(q, now)?;
+        self.hint(stream, now)
+    }
+
+    /// Gives the next informational head of `stream` that arrived, as [`informational`](Self::informational)
+    /// does with no drive.
+    pub(crate) fn hint(&mut self, stream: Stream, now: Instant) -> Result<Option<Informational>, Error> {
         let index = self.expire(stream, now)?;
         let exchange = &mut self.exchanges[index];
         match (exchange.hints.next(), exchange.error) {
@@ -638,8 +652,13 @@ impl Http3 {
         Ok((!self.exchanges[index].chunk).then_some(index))
     }
 
-    /// Drives the body of `stream` for a read: it gives the next part to its consumer.
-    fn fill(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<usize, Error> {
+    /// The body of `stream`, for a read: it gives the next part to its consumer. With `q`, it drives first.
+    pub(crate) fn fill(
+        &mut self,
+        q: Option<&mut quic::Connection>,
+        stream: Stream,
+        now: Instant,
+    ) -> Result<&mut Inflow, Error> {
         self.check(now)?;
         let index = self.expire(stream, now)?;
         let exchange = &mut self.exchanges[index];
@@ -648,13 +667,13 @@ impl Http3 {
             return Err(exchange.error.unwrap_or(misuse("read the response head first")));
         }
         exchange.inflow.feed();
-        if self.end.is_none() {
+        if let Some(q) = q {
             self.pump(q, now)?;
         }
         let index = self.expire(stream, now)?;
         // The caller now reads a part: its credit goes back before the next drive.
         self.exchanges.mark(index);
-        Ok(index)
+        Ok(&mut self.exchanges[index].inflow)
     }
 
     /// Frees the place of each exchange that ended and whose end the application read, for a new

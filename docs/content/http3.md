@@ -222,7 +222,8 @@ async fn get(
 head and each byte of the body: at the deadline, a call fails with `Kind::Deadline`, and only the
 stream of the request resets, with `H3_REQUEST_CANCELLED`. A request that drops before its end
 resets its stream in the same way, and the connection goes on. `close` sends GOAWAY, waits for the
-streams to drain, and closes QUIC with `H3_NO_ERROR`.
+streams to drain, and closes QUIC with `H3_NO_ERROR`. A response that arrived before the end of its
+connection stays readable.
 
 ## Send a request as early data
 

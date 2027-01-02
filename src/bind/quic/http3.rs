@@ -23,7 +23,7 @@ use crate::bind::Share;
 #[cfg(feature = "http")]
 use crate::bind::server::Incoming as StreamIncoming;
 use crate::bind::server::{Exchange as StreamExchange, Serves};
-use crate::body::{Collect, Part, Read};
+use crate::body::{Collect, Inflow, Part, Read};
 use crate::client::{self, Informational, Request, ResponseDeadline};
 use crate::drive::{Error, Kind, queued};
 use crate::h3;
@@ -100,6 +100,14 @@ impl Core {
         match self {
             Self::Client(client) => Ok(client),
             Self::Server(_) => Err(NOT_HTTP),
+        }
+    }
+
+    /// The body of `stream`, for a read of what arrived. The next drive gives its credit back.
+    fn body(&mut self, stream: Stream, now: Instant) -> Result<&mut Inflow, Error> {
+        match self {
+            Self::Server(server) => server.fill(None, stream, now),
+            Self::Client(client) => client.fill(None, stream, now),
         }
     }
 
@@ -237,20 +245,22 @@ impl<S: Socket> Connection<S> {
     /// Polls `call` with the core of the HTTP/3 layer, its QUIC connection, and the time now. When
     /// it gives `None`, the call waits for a change of `stream`, or of the connection with no
     /// stream. Then the driver moves the output of the call.
-    fn poll_http<T>(
+    ///
+    /// After the QUIC connection left, `call` gets none, and a call that would wait gets the error of the end.
+    pub(in crate::bind) fn poll_http<T>(
         &self,
         cx: &Context<'_>,
         stream: Option<Stream>,
-        call: impl FnOnce(&mut Core, &mut quic::Connection, Instant) -> Result<Option<T>, Error>,
+        call: impl FnOnce(&mut Core, Option<&mut quic::Connection>, Instant) -> Result<Option<T>, Error>,
     ) -> Poll<Result<T, Error>> {
         self.locked(|state, wakes| {
-            state.poll(self.key, wakes, |conn, transport, wakes| {
+            state.poll_arrived(self.key, wakes, |conn, transport, wakes| {
                 let Some(layer) = conn.http.as_deref_mut() else {
                     return Poll::Ready(Err(NOT_HTTP));
                 };
+                conn.dirty |= transport.is_some();
                 let result = call(&mut layer.core, transport, S::now());
                 layer.wake(wakes);
-                conn.dirty = true;
                 match result {
                     Ok(Some(value)) => Poll::Ready(Ok(value)),
                     Ok(None) => {
@@ -263,13 +273,63 @@ impl<S: Socket> Connection<S> {
         })
     }
 
-    /// Calls `call` until it gives a value, as [`poll_http`](Self::poll_http) says.
+    /// Calls `call` until it gives a value, as [`poll_http`](Self::poll_http) says. It needs the QUIC connection.
     pub(in crate::bind) async fn http<T>(
         &self,
         stream: Option<Stream>,
         mut call: impl FnMut(&mut Core, &mut quic::Connection, Instant) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
+        let mut call = |core: &mut Core, transport: Option<&mut quic::Connection>, now| {
+            transport.map_or(Ok(None), |transport| call(core, transport, now))
+        };
         poll_fn(|cx| self.poll_http(cx, stream, &mut call)).await
+    }
+
+    /// Calls `read` until what arrived gives a value, also after the QUIC connection left.
+    async fn arrived<T>(
+        &self,
+        stream: Option<Stream>,
+        mut read: impl FnMut(&mut Core, Instant) -> Result<Option<T>, Error>,
+    ) -> Result<T, Error> {
+        poll_fn(|cx| self.poll_http(cx, stream, |core, _, now| read(core, now))).await
+    }
+
+    /// Gives the next part of the body of `stream`, or its end.
+    fn next_part(&self, stream: Stream) -> impl Future<Output = Result<Part, Error>> {
+        self.arrived(Some(stream), move |core, now| {
+            Ok(core.body(stream, now)?.consumer().next())
+        })
+    }
+
+    /// Copies the next bytes of the body of `stream` into `region`, or gives its outcome.
+    fn read_into<T: BufferMut>(
+        &self,
+        stream: Stream,
+        region: &mut WriteLoan<T>,
+    ) -> impl Future<Output = Result<Read, Error>> {
+        self.arrived(Some(stream), move |core, now| {
+            Ok(core.body(stream, now)?.consumer().read_into(region).ended())
+        })
+    }
+
+    /// Collects the body of `stream` into `region`.
+    fn collect<T: BufferMut>(
+        &self,
+        stream: Stream,
+        region: &mut WriteLoan<T>,
+    ) -> impl Future<Output = Result<Collect, Error>> {
+        self.arrived(Some(stream), move |core, now| {
+            loop {
+                let body = core.body(stream, now)?;
+                if body.waits() {
+                    return Ok(None);
+                }
+                let collect = body.consumer().collect(region).ended();
+                if collect.is_some() {
+                    return Ok(collect);
+                }
+            }
+        })
     }
 
     /// Runs `call`, which does not wait, with the core of the HTTP/3 layer.
@@ -493,16 +553,8 @@ impl<S: Socket> Serves for Server<S> {
         let never = Deadline::at(Instant::new(S::now().domain(), u64::MAX));
         // A connection that ended refuses the shutdown, and gives its end.
         let _ended = self.shutdown(never);
-        let released = self.connection.http(None, |core, transport, now| {
-            let server = core.server()?;
-            // A failure ends the server, and its release gives it.
-            let _failed = server.drive(transport, now);
-            Ok(server.release())
-        });
-        match released.await {
-            Ok(closed) => Ok(closed),
-            Err(error) => self.release().ok_or(error),
-        }
+        let released = self.connection.arrived(None, |core, _| Ok(core.server()?.release()));
+        released.await
     }
 }
 
@@ -620,28 +672,20 @@ impl<S: Socket> Exchange<S> {
     /// Gives the next part of the request body as a view of its received region, or its end with
     /// its outcome.
     pub async fn next(&mut self) -> Result<Part, Error> {
-        next_part(&self.connection, self.stream).await
+        self.connection.next_part(self.stream).await
     }
 
     /// Copies the next bytes of the request body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
-        let stream = self.stream;
-        let read = |core: &mut Core, transport: &mut quic::Connection, now| {
-            Ok(core.server()?.read_into(transport, stream, now, region)?.ended())
-        };
-        self.connection.http(Some(stream), read).await
+        self.connection.read_into(self.stream, region).await
     }
 
     /// Collects the request body into `region`, whose free capacity bounds it. It waits until the
     /// body ends or no longer fits, so it never gives [`Collect::More`].
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
-        let stream = self.stream;
-        let collect = |core: &mut Core, transport: &mut quic::Connection, now| {
-            Ok(core.server()?.collect(transport, stream, now, region)?.ended())
-        };
-        self.connection.http(Some(stream), collect).await
+        self.connection.collect(self.stream, region).await
     }
 
     /// Cancels the exchange, as [`server::Http3::cancel`] does: the client sees an incomplete
@@ -672,12 +716,6 @@ impl<S: Socket> Exchange<S> {
             .look(|core| core.server().ok()?.delivery(stream))
             .flatten()
     }
-}
-
-/// The next part of the request body on `stream` of `connection`.
-async fn next_part<S: Socket>(connection: &Connection<S>, stream: Stream) -> Result<Part, Error> {
-    let next = |core: &mut Core, transport: &mut quic::Connection, now| core.server()?.next(transport, stream, now);
-    connection.http(Some(stream), next).await
 }
 
 impl<S: Socket> Drop for Exchange<S> {
@@ -718,8 +756,8 @@ impl<S: Socket> Incoming<S> {
     /// body of a Tower service.
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<Part, Error>> {
         let stream = self.stream;
-        self.connection.poll_http(cx, Some(stream), |core, transport, now| {
-            core.server()?.next(transport, stream, now)
+        self.connection.poll_http(cx, Some(stream), |core, _, now| {
+            Ok(core.body(stream, now)?.consumer().next())
         })
     }
 }
@@ -727,7 +765,7 @@ impl<S: Socket> Incoming<S> {
 #[cfg(feature = "http")]
 impl<S: Socket> http::Body for Incoming<S> {
     async fn next(&mut self) -> Result<Part, Error> {
-        next_part(&self.connection, self.stream).await
+        self.connection.next_part(self.stream).await
     }
 }
 
@@ -871,15 +909,8 @@ impl<S: Socket> Client<S> {
     pub async fn close(self) -> Result<(), Error> {
         self.connection
             .http_now(|core, transport, now| core.client()?.close(transport, now))?;
-        let ended = self.connection.http(None, |core, _, _| Ok(core.client()?.release()));
-        match ended.await {
-            Ok(end) => end,
-            Err(error) => self
-                .connection
-                .look(|core| core.client().ok()?.release())
-                .flatten()
-                .unwrap_or(Err(error)),
-        }
+        let released = self.connection.arrived(None, |core, _| Ok(core.client()?.release()));
+        released.await?
     }
 }
 
@@ -934,14 +965,14 @@ impl<S: Socket> Sent<S> {
     /// informational head before it.
     pub async fn informational(&mut self) -> Result<Option<Informational>, Error> {
         let stream = self.stream;
-        let next = |core: &mut Core, transport: &mut quic::Connection, now| {
+        let next = self.connection.arrived(Some(stream), |core, now| {
             let client = core.client()?;
-            Ok(match client.informational(transport, stream, now)? {
+            Ok(match client.hint(stream, now)? {
                 Some(next) => Some(Some(next)),
-                None => client.response(transport, stream, now)?.map(|_| None),
+                None => client.head(stream, now)?.map(|_| None),
             })
-        };
-        self.connection.http(Some(stream), next).await
+        });
+        next.await
     }
 
     /// Asks the server to send the response with `priority`, as [`client::Http3::prioritize`]
@@ -961,38 +992,29 @@ impl<S: Socket> Sent<S> {
     /// Waits for the response head, as [`client::Http3::response`] says.
     pub async fn response(&mut self) -> Result<ResponseHead, Error> {
         let stream = self.stream;
-        let response =
-            |core: &mut Core, transport: &mut quic::Connection, now| core.client()?.response(transport, stream, now);
-        self.connection.http(Some(stream), response).await
+        let head = self
+            .connection
+            .arrived(Some(stream), |core, now| core.client()?.head(stream, now));
+        head.await
     }
 
     /// Gives the next part of the response body as a view of its received region, or its end with
     /// its outcome.
     pub async fn next(&mut self) -> Result<Part, Error> {
-        let stream = self.stream;
-        let next = |core: &mut Core, transport: &mut quic::Connection, now| core.client()?.next(transport, stream, now);
-        self.connection.http(Some(stream), next).await
+        self.connection.next_part(self.stream).await
     }
 
     /// Copies the next bytes of the response body into the free capacity of `region`, or gives
     /// its outcome after its last byte. It waits until a byte arrives, so it never gives
     /// [`Read::Wait`].
     pub async fn read_into<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Read, Error> {
-        let stream = self.stream;
-        let read = |core: &mut Core, transport: &mut quic::Connection, now| {
-            Ok(core.client()?.read_into(transport, stream, now, region)?.ended())
-        };
-        self.connection.http(Some(stream), read).await
+        self.connection.read_into(self.stream, region).await
     }
 
     /// Collects the response body into `region`, whose free capacity bounds it. It waits until the
     /// body ends or no longer fits, so it never gives [`Collect::More`].
     pub async fn collect<T: BufferMut>(&mut self, region: &mut WriteLoan<T>) -> Result<Collect, Error> {
-        let stream = self.stream;
-        let collect = |core: &mut Core, transport: &mut quic::Connection, now| {
-            Ok(core.client()?.collect(transport, stream, now, region)?.ended())
-        };
-        self.connection.http(Some(stream), collect).await
+        self.connection.collect(self.stream, region).await
     }
 
     /// The bytes of the response body that the client gave so far.

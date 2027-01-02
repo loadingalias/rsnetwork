@@ -27,8 +27,8 @@ pub trait Duplex {
     /// The timer of one call.
     type Timer: Default;
 
-    /// Calls `call` with the stream of the exchange and the time now until it gives a value. Refuses
-    /// after the connection ended.
+    /// Calls `call` with the stream of the exchange and the time now until it gives a value. After the end of
+    /// the connection, it refuses when `call` gives none.
     fn until<T>(
         &self,
         call: impl FnMut(&mut dyn Carrier, Instant) -> Result<Option<T>, Error>,
@@ -357,6 +357,37 @@ impl<B: Spawn> Http2<B> {
 #[cfg(all(feature = "tls", feature = "udp"))]
 mod multiplexed {
     use super::*;
+    use crate::body::{Inflow, Part};
+    use crate::drive::Kind;
+    use crate::websocket::sealed::Sealed;
+
+    const LEFT: Error = Error::new(Kind::Cancelled, "the QUIC connection left");
+
+    /// A stream whose QUIC connection left, with the budget of its messages: it gives what arrived, and takes
+    /// no output.
+    type Left<'a> = (&'a mut Inflow, Budget);
+
+    impl Sealed for Left<'_> {}
+    impl Carrier for Left<'_> {
+        fn budget(&self) -> &Budget {
+            &self.1
+        }
+
+        fn next(&mut self, _now: Instant) -> Result<Option<Part>, Error> {
+            self.0.feed();
+            Ok(self.0.consumer().next())
+        }
+
+        fn write(&mut self, _data: &Lease, _now: Instant) -> Result<(), Error> {
+            Err(LEFT)
+        }
+
+        fn finish(&mut self, _now: Instant) -> Result<(), Error> {
+            Err(LEFT)
+        }
+
+        fn cancel(&mut self) {}
+    }
 
     accept!([S: quic::Socket] http3::Exchange<S>);
     accept!([B: Share<Connection = crate::server::Http>, S: quic::Socket] http3::Any<B, S>);
@@ -371,10 +402,18 @@ mod multiplexed {
                     &self,
                     mut call: impl FnMut(&mut dyn Carrier, Instant) -> Result<Option<T>, Error>,
                 ) -> Result<T, Error> {
-                    let called = self.connection.http(Some(self.stream), |core, transport, now| {
-                        call(&mut (core.$core()?, transport, self.stream), now)
-                    });
-                    called.await
+                    let stream = self.stream;
+                    let mut call = |core: &mut http3::Core, transport: Option<&mut crate::quic::Connection>, now| {
+                        let core = core.$core()?;
+                        let Some(transport) = transport else {
+                            let budget = core.budget().clone();
+                            let called = call(&mut (core.fill(None, stream, now)?, budget), now);
+                            // A call that needs the output gets the error of the end.
+                            return called.or_else(|error| if error == LEFT { Ok(None) } else { Err(error) });
+                        };
+                        call(&mut (core, transport, stream), now)
+                    };
+                    poll_fn(|cx| self.connection.poll_http(cx, Some(stream), &mut call)).await
                 }
 
                 fn expired(cx: &mut Context<'_>, deadline: Deadline, timer: Pin<&mut S::Timer>) -> Result<bool, Error> {
@@ -422,8 +461,7 @@ mod multiplexed {
     impl<S: quic::Socket> http3::Client<S> {
         /// Opens a WebSocket on a new stream with `request`, with `deadline` for the answer of the
         /// server, as [`Opening::send_http3`] does. It also waits for the SETTINGS of the server, and
-        /// refuses with [`Kind::Unsupported`](crate::drive::Kind::Unsupported) when they do not
-        /// allow it.
+        /// refuses with [`Kind::Unsupported`] when they do not allow it.
         pub async fn websocket(
             &self,
             request: Request<'_>,

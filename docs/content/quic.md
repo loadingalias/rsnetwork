@@ -331,9 +331,10 @@ See [send sealed bytes on an attached channel](attached-channels.md).
 
 ## Close a connection
 
-`Connection::close(code)` ends the connection with a code of your protocol. Each stream ends,
-each later call refuses, and the close frame goes out. `Connection::closed` waits for the end, and
-gives its outcome. `peer_close` tells how the peer closed it:
+`Connection::close(code)` ends the connection with a code of your protocol. Each stream ends, and
+the close frame goes out. After the end of a connection, you can still read each stream and datagram
+that arrived before it, and the other calls refuse. `Connection::closed` waits for the end, and gives
+its outcome. `peer_close` tells how the peer closed it:
 
 | End | `closed()` | `peer_close()` |
 | --- | --- | --- |

@@ -890,12 +890,12 @@ impl<S: Socket> Conn<S> {
     }
 
     /// Gives the credit of the bytes that the application read on stream `at` back to the peer.
-    fn credit(&mut self, at: usize, connection: &mut quic::Connection) {
+    fn credit(&mut self, at: usize, connection: Option<&mut quic::Connection>) {
         let stream = &mut self.streams[at];
         if let Some(inflow) = &mut stream.inflow {
             inflow.feed();
             let credit = inflow.take_credit(u64::MAX);
-            if credit > 0 && connection.release(stream.id, credit).is_ok() {
+            if credit > 0 && connection.is_some_and(|connection| connection.release(stream.id, credit).is_ok()) {
                 self.dirty = true;
             }
         }
@@ -2282,6 +2282,26 @@ impl<S: Socket> State<S> {
         self.call(key, wakes, |conn, connection, wakes| Ok(f(conn, connection, wakes)))
             .unwrap_or_else(|error| Poll::Ready(Err(error)))
     }
+
+    /// Polls `f`, a read of what arrived, as [`poll`](Self::poll) does, also after the core connection left: `f`
+    /// then gets none. After the end of the connection, a read that has to wait gets its error.
+    fn poll_arrived<R>(
+        &mut self,
+        key: Key,
+        wakes: &mut Wakes,
+        f: impl FnOnce(&mut Conn<S>, Option<&mut quic::Connection>, &mut Wakes) -> Poll<Result<R, Error>>,
+    ) -> Poll<Result<R, Error>> {
+        let read = match self.conn(key).filter(|conn| conn.terminal) {
+            Some(conn) => f(conn, None, wakes),
+            None => self.poll(key, wakes, |conn, connection, wakes| f(conn, Some(connection), wakes)),
+        };
+        if read.is_pending()
+            && let Some(end) = self.conn(key).and_then(|conn| conn.end)
+        {
+            return Poll::Ready(Err(ended(end)));
+        }
+        read
+    }
 }
 
 impl<S: Socket> Connection<S> {
@@ -2464,17 +2484,14 @@ impl<S: Socket> Connection<S> {
     /// Waits for the next unreliable datagram of the peer. The connection keeps at most 64 of
     /// them, and at most [`quic::Limits::unreliable_bytes_max`] bytes: the oldest one drops first.
     ///
-    /// Refuses with the error of a connection that ended.
+    /// Refuses with the error of a connection that ended, after the datagrams that arrived before.
     pub async fn read_datagram(&self) -> Result<Lease, Error> {
         poll_fn(|cx| {
             self.locked(|state, wakes| {
-                state.poll(self.key, wakes, |conn, _, _| {
+                state.poll_arrived(self.key, wakes, |conn, _, _| {
                     if let Some((data, _)) = conn.datagrams.pop_front() {
                         conn.datagram_bytes -= data.initialized();
                         return Poll::Ready(Ok(data));
-                    }
-                    if let Some(end) = conn.end {
-                        return Poll::Ready(Err(ended(end)));
                     }
                     conn.reading.add(cx.waker());
                     Poll::Pending
@@ -2485,8 +2502,8 @@ impl<S: Socket> Connection<S> {
     }
 
     /// Closes the connection with the code `code` of the application, as
-    /// [`quic::Connection::close`] does. Each stream of the connection ends, and each call of
-    /// the connection refuses.
+    /// [`quic::Connection::close`] does. Each stream of the connection ends. A read still gives what
+    /// arrived before, and each other call of the connection refuses.
     pub fn close(&self, code: u64) -> Result<(), Error> {
         let now = S::now();
         self.call(|conn, connection| {
@@ -2918,7 +2935,7 @@ fn poll_read<S: Socket, R>(
     mut read: impl FnMut(&mut Inflow) -> Option<R>,
 ) -> Poll<Result<R, Error>> {
     locked::<S, _>(shared, |state, wakes| {
-        state.poll(key, wakes, |conn, connection, _| {
+        state.poll_arrived(key, wakes, |conn, mut connection, _| {
             let Ok(at) = conn.at(id) else {
                 return Poll::Ready(Err(Error::new(Kind::Misuse, "the QUIC stream ended")));
             };
@@ -2928,7 +2945,7 @@ fn poll_read<S: Socket, R>(
                     return Poll::Ready(Err(Error::new(Kind::Misuse, "the QUIC stream only sends")));
                 };
                 let value = read(inflow);
-                conn.credit(at, connection);
+                conn.credit(at, connection.as_deref_mut());
                 if let Some(value) = value {
                     return Poll::Ready(Ok(value));
                 }

@@ -58,16 +58,14 @@ macro_rules! each_end {
             now: Instant,
             region: &mut WriteLoan<B>,
         ) -> Result<Read, Error> {
-            let index = self.fill(q, stream, now)?;
-            Ok(self.exchanges[index].inflow.consumer().read_into(region))
+            Ok(self.fill(Some(q), stream, now)?.consumer().read_into(region))
         }
 
         /// Gives the next part of the received body of `stream` as a view of its received region,
         /// or its end with its outcome, or `None` when no byte arrived. Refuses as
         /// [`read_into`](Self::read_into) does.
         pub fn next(&mut self, q: &mut quic::Connection, stream: Stream, now: Instant) -> Result<Option<Part>, Error> {
-            let index = self.fill(q, stream, now)?;
-            Ok(self.exchanges[index].inflow.consumer().next())
+            Ok(self.fill(Some(q), stream, now)?.consumer().next())
         }
 
         /// Collects the received body of `stream` into `region`, whose free capacity bounds it.
@@ -82,8 +80,7 @@ macro_rules! each_end {
             region: &mut WriteLoan<B>,
         ) -> Result<Collect, Error> {
             loop {
-                let index = self.fill(q, stream, now)?;
-                let inflow = &mut self.exchanges[index].inflow;
+                let inflow = self.fill(Some(&mut *q), stream, now)?;
                 if inflow.waits() {
                     return Ok(Collect::More);
                 }

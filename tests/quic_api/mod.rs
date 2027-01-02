@@ -438,6 +438,49 @@ pub(crate) async fn a_close_with_a_code_reaches_the_peer_and_each_later_call_ref
     ends.close().await;
 }
 
+/// The wrong implementation that this case catches: a read that refuses after its connection left, so a slow
+/// reader loses bytes that arrived.
+pub(crate) async fn a_read_after_the_connection_left_gives_each_byte_that_arrived<B: Binding>() {
+    let limits = Limits {
+        unreliable_bytes_max: Some(64 * 1024),
+        ..Limits::DEFAULT
+    };
+    let ends = ends::<B>(limits, limits).await;
+    let mut whole = ends.at_client.open_uni().await.unwrap();
+    whole.write(&Lease::from(b"whole".to_vec())).await.unwrap();
+    whole.finish().await.unwrap();
+    let mut cut = ends.at_client.open_uni().await.unwrap();
+    cut.write(&Lease::from(b"cut".to_vec())).await.unwrap();
+    ends.at_client
+        .send_datagram(&Lease::from(b"datagram".to_vec()))
+        .unwrap();
+    // After the reply, each packet of these bytes is out, and its acknowledgement shows that it arrived.
+    echo::<B>(&ends.at_client, &ends.at_server, b"ping", 1).await;
+    B::within(async {
+        while ends.at_client.recovery().unwrap().bytes_in_flight > 0 {
+            B::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let closed = join!(B::close(&ends.client), B::close(&ends.server)).await;
+    assert_eq!(closed, (Ok(()), Ok(())));
+
+    let mut recv = ends.at_server.accept_uni().await.unwrap();
+    let (received, collected) = collect::<B>(&mut recv, 64).await;
+    assert!(
+        matches!(collected, Collect::Complete(None)) && received == b"whole",
+        "{collected:?}"
+    );
+    let mut recv = ends.at_server.accept_uni().await.unwrap();
+    let (received, collected) = collect::<B>(&mut recv, 64).await;
+    assert!(
+        matches!(collected, Collect::Interrupted(Outcome::Reset(None))) && received == b"cut",
+        "{collected:?}"
+    );
+    assert_eq!(ends.at_server.read_datagram().await.unwrap().as_ref(), b"datagram");
+    ends.at_server.read_datagram().await.unwrap_err();
+}
+
 pub(crate) async fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_of_the_server<
     B: Binding,
 >() {
@@ -713,6 +756,10 @@ macro_rules! cases {
         #[test]
         fn a_close_with_a_code_reaches_the_peer_and_each_later_call_refuses() {
             $run(quic_api::a_close_with_a_code_reaches_the_peer_and_each_later_call_refuses::<$binding>);
+        }
+        #[test]
+        fn a_read_after_the_connection_left_gives_each_byte_that_arrived() {
+            $run(quic_api::a_read_after_the_connection_left_gives_each_byte_that_arrived::<$binding>);
         }
         #[test]
         fn the_negotiated_evidence_names_the_group_the_protocol_and_the_authentication_of_the_server() {

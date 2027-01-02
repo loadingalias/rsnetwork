@@ -596,8 +596,9 @@ fn a_complete_delivery_needs_the_acknowledgement_of_each_byte_and_a_stop_after_t
     );
 }
 
-/// The wrong implementation that this test catches: a server that resets its accepted streams at
-/// the GOAWAY, so the response in flight never completes.
+/// The wrong implementations that this test catches: a server that resets its accepted streams at
+/// the GOAWAY, so the response in flight never completes, and a client that refuses the head of a
+/// response that arrived whole before the connection ended.
 #[test]
 fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
     let mut duo = Duo::new();
@@ -624,11 +625,9 @@ fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
     );
     // The first request drains: its response completes after the GOAWAY.
     duo.answer(stream, b"drained", ms(0));
-    assert_eq!(duo.response(a, ms(0)).unwrap().status(), Status::OK);
-    assert_matches!(duo.collect(a, ms(0)), (body, Collect::Complete(None)) if body == b"drained");
+    duo.transport(ms(0));
     assert_eq!(duo.server.delivery(stream), Some(Delivery::Complete { accepted: 7 }));
     duo.server.close(stream);
-    duo.client.cancel(a);
     // With no stream left, the server closes QUIC, and the connection ends after its closing
     // period.
     duo.transport(ms(10));
@@ -640,6 +639,9 @@ fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
             cleanup: None
         })
     );
+    assert_eq!(duo.client.release(), Some(Ok(())));
+    assert_eq!(duo.response(a, ms(10_000)).unwrap().status(), Status::OK);
+    assert_matches!(duo.collect(a, ms(10_000)), (body, Collect::Complete(None)) if body == b"drained");
 }
 
 #[test]

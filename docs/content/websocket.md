@@ -161,6 +161,8 @@ and `body_bytes` do not apply.
 
 ## The end of a socket
 
+`next` first gives each message that arrived before the end.
+
 | `next` gives | Cause | Code to the peer |
 | --- | --- | --- |
 | `None` | The closing handshake is complete. `closed()` gives the code and the reason of the peer | The code of the peer, or yours |

@@ -784,7 +784,7 @@ pub(crate) fn encode(opcode: u8, payload: &[u8], key: Option<[u8; 4]>, budget: &
     charged(frame, charge).ok_or(LEASE_REFUSED)
 }
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
 }
 use sealed::Sealed;
@@ -828,14 +828,14 @@ impl Carrier for client::Http1 {
     }
 }
 
-/// Implements [`Carrier`] for a stream of `$core`, with its QUIC transport on HTTP/3. `$owner` is
-/// the place in the tuple of the one that has the budget, and `$finish` the call that ends a stream.
+/// Implements [`Carrier`] for a stream of `$core`, with its QUIC transport on HTTP/3. `$finish` is the
+/// call that ends a stream.
 macro_rules! carrier {
-    ($owner:tt, $core:ty, $finish:ident $(, $quic:ident: $transport:ty)?) => {
+    ($core:ty, $finish:ident $(, $quic:ident: $transport:ty)?) => {
         impl Sealed for (&mut $core, $(&mut $transport,)? Stream) {}
         impl Carrier for (&mut $core, $(&mut $transport,)? Stream) {
             fn budget(&self) -> &Budget {
-                self.$owner.budget()
+                self.0.budget()
             }
 
             fn next(&mut self, now: Instant) -> Result<Option<Part>, Error> {
@@ -860,9 +860,9 @@ macro_rules! carrier {
         }
     };
 }
-carrier!(0, server::Http, finish_socket);
-carrier!(0, client::Http2, finish);
+carrier!(server::Http, finish_socket);
+carrier!(client::Http2, finish);
 #[cfg(feature = "tls")]
-carrier!(1, server::Http3, finish, quic: quic::Connection);
+carrier!(server::Http3, finish, quic: quic::Connection);
 #[cfg(feature = "tls")]
-carrier!(1, client::Http3, finish, quic: quic::Connection);
+carrier!(client::Http3, finish, quic: quic::Connection);
