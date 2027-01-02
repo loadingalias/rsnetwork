@@ -435,8 +435,8 @@ impl<D: Dialer> Inner<D> {
     /// Ends the exchange of `id`: `conn` goes back to its place, or leaves the pool when it ended.
     fn give_back(&mut self, id: Id, mut conn: Option<Conn<D>>, now: Instant) {
         let ended = match (&mut conn, self.pool.get(id)) {
-            // The check leaves a receive on the idle connection, which sees its end. A socket kept
-            // its connection.
+            // The check leaves the rest of the exchange, and a receive on the idle connection, which
+            // sees its end. A socket kept its connection.
             (Some(Conn::Http1(client)), _) => !client.as_mut().is_some_and(Http1::alive),
             (_, Some(Conn::Http2(client))) => client.ended(),
             (_, Some(Conn::Http3(client))) => client.ended(),
@@ -566,13 +566,13 @@ impl<D: Dialer> Client<D> {
     /// lookup, race, response head, and byte of the body, and each lookup, connection attempt,
     /// redirect, and new attempt spends one of its work units.
     ///
-    /// A connection of the pool that takes the request comes first, with no handshake. Else the
-    /// request waits for the race of another request of its origin, or for a stream of an
-    /// HTTP/2 or HTTP/3 connection of its origin, or races a new connection, as the selection
-    /// page says. The egress policy of `follow` sees the addresses of each new connection, and the
-    /// address of a pooled one. Gives the request in flight: send its body with [`Sent::write`],
-    /// and read the response with its other calls. [`Sent::report`] says which connection it took,
-    /// and why.
+    /// A connection of the pool that takes the request comes first, with no handshake. When it ends
+    /// before a byte of the request went, the request takes another one. Else the request waits for
+    /// the race of another request of its origin, or for a stream of an HTTP/2 or HTTP/3 connection
+    /// of its origin, or races a new connection, as the selection page says. The egress policy of
+    /// `follow` sees the addresses of each new connection, and the address of a pooled one. Gives
+    /// the request in flight: send its body with [`Sent::write`], and read the response with its
+    /// other calls. [`Sent::report`] says which connection it took, and why.
     ///
     /// The request follows the rules of `follow`: [`Sent::response`] follows each redirect, and
     /// a failure before the response head sends the request again when
@@ -702,7 +702,18 @@ impl<D: Dialer> Client<D> {
             let leg = match leg {
                 Ok(leg) => leg,
                 Err((conn, error)) => {
+                    let unsent = match &conn {
+                        Some(Conn::Http1(client)) => client.as_ref().is_some_and(Http1::unsent),
+                        Some(Conn::Http2(client)) => client.ended(),
+                        Some(Conn::Http3(client)) => client.ended(),
+                        None => false,
+                    };
                     self.with(|inner| inner.give_back(id, conn, D::Tcp::now()));
+                    // The pooled connection ended before a byte of the request went, so the request
+                    // takes another one.
+                    if unsent && matches!(report.selected, Selected::Pooled(_)) {
+                        continue;
+                    }
                     if let Some(versions) = &mut socket
                         && versions.has(Protocol::Http11)
                         && error == client::NO_PROTOCOL
@@ -1288,7 +1299,7 @@ enum Ended {
 /// One request of a [`Client`] in flight, across its redirects and its attempts: the calls of the
 /// clients of each version. When it drops, its connection goes back to the pool: an HTTP/1.1 body
 /// that it left unread drains before the next request, and an HTTP/2 or HTTP/3 stream that did not
-/// end resets.
+/// end resets. An HTTP/1.1 connection closes when its response has no head yet, or its upload no end.
 pub struct Sent<'a, D: Dialer> {
     leased: Leased<D>,
     report: Report,

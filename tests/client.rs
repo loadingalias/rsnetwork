@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use rsnetwork::body::{Collect, Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
-use rsnetwork::client::{Http1, INFORMATIONAL_MAX, Informational, Limits, Operation, Request};
+use rsnetwork::client::{
+    Http1, INFORMATIONAL_MAX, Informational, Limits, Operation, Request, UNPROCESSED_AFTER_GOAWAY,
+};
 use rsnetwork::drive::{Blocked, Kind, Received};
 use rsnetwork::h1::{Framing, Server, ServerEvent};
 use rsnetwork::host::{Connection, Engine, Io as _, Wait};
@@ -333,6 +335,37 @@ fn a_post_after_a_reset_reports_uncertain_completion_and_goes_again_only_with_th
         let mut operation = Operation::new(Deadline::at(at(1_000)), NonZeroUsize::new(2).unwrap());
         let expected = if again { Ok(()) } else { Err(error) };
         assert_eq!(follow.again(error, &mut operation, at(1)), expected, "{marks:?}");
+    }
+}
+
+/// The transport fails at the second request of a connection. Only a request of which it took no
+/// byte can go again with no mark (N534).
+#[test]
+fn a_reset_tells_whether_a_byte_of_the_request_went() {
+    for &transport in TRANSPORTS {
+        for went in [false, true] {
+            let mut pair = Pair::new(transport, vec![Reply::whole(b"ok")]);
+            send(&mut pair, &get(b"/"), Deadline::at(at(1_000)), at(0)).unwrap();
+            head(&mut pair, at(0));
+            let post = Request {
+                method: Method::POST,
+                length: Some(5),
+                ..get(b"/")
+            };
+            send(&mut pair, &post, Deadline::at(at(1_000)), at(0)).unwrap();
+            if went {
+                let output = pair.client.output(&mut own_regions()).unwrap();
+                pair.client.ack(output.id, output.region.initialized()).unwrap();
+            }
+            pair.client.reset();
+            let write = pair.client.write(&Lease::from(&b"order"[..]), at(0)).unwrap_err();
+            let response = (0..4).find_map(|_| pair.client.response(at(0)).err()).unwrap();
+            if went {
+                assert_eq!([write.kind(), response.kind()], [Kind::Partial, Kind::Uncertain]);
+            } else {
+                assert_eq!([write, response], [UNPROCESSED_AFTER_GOAWAY; 2], "{transport:?}");
+            }
+        }
     }
 }
 

@@ -32,8 +32,10 @@ connection, the protocol, and the reason of each case.
 4. For each request, make a [`Follow`](redirects.md) with its rules and marks, and call
    `send(follow, &mut operation)`. It gives a `Sent` with the calls of each client: `write`,
    `finish`, `response`, `next`, `read_into`, `collect`, and the others. `response` follows each
-   redirect, and a failure before the head sends the request again when the rules allow it.
-   `report()` gives the report of the selection of the last attempt.
+   redirect, and a failure before the head sends the request again when the rules allow it. When a
+   pooled connection ends, or its server sends GOAWAY, before a byte of the request went, the
+   request takes another connection, with each mark and each body. `report()` gives the report of
+   the selection of the last attempt.
 5. Call `close(drain)` at the end. At `drain`, it closes the HTTP/2 and HTTP/3 connections that still
    carry a request. A request on HTTP/1.1 goes on until its own deadline.
 

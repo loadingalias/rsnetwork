@@ -2,6 +2,7 @@
 
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
+use core::pin::pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
@@ -14,13 +15,16 @@ use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::client::select::{Reason, Versions};
 use rsnetwork::drive::Kind;
 use rsnetwork::message::Version;
+use rsnetwork::quic;
 use rsnetwork::value::{Authority, Field, Method, Scheme, Status, Target};
 use rsnetwork_tokio::Clock;
 use rsnetwork_tokio::server::{Exchange, Server};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::oneshot;
 
 use super::{
-    LONG, PATIENCE, accepted, budget, client, fetch, follow, get, on_each_runtime, pools, send_under, serve, support,
+    LONG, PATIENCE, accepted, budget, client, fetch, follow, get, limited, on_each_runtime, pools, send_under, serve,
+    support,
 };
 
 /// A server over TLS on loopback whose handler records whether each request has `authorization`,
@@ -158,6 +162,105 @@ fn a_request_whose_stream_the_server_refused_goes_again_on_its_own() {
         first.await.unwrap().unwrap();
         tokio::time::timeout(PATIENCE, serving).await.unwrap().unwrap();
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
+    });
+}
+
+/// Serves `/held` on `$first`, a connection that takes one stream. After `$waits` it sends its GOAWAY, and
+/// then `$second` serves `/next` before the answer of `/held` ends.
+macro_rules! goes_away {
+    ($first:expr, $second:expr, $waits:expr) => {{
+        let mut first = $first;
+        let mut held = first.request().await.unwrap().unwrap();
+        // The head comes after the SETTINGS, so the client knows the limit.
+        held.respond(&support::ok(Some(2))).await.unwrap();
+        $waits.await.unwrap();
+        first.shutdown(Clock.deadline(PATIENCE)).unwrap();
+        let drain = async {
+            assert!(first.request().await.unwrap().is_none());
+            first.close().await.unwrap();
+        };
+        let answer = async {
+            let mut second = $second;
+            let mut next = second.request().await.unwrap().unwrap();
+            assert_eq!(next.head().target().as_bytes(), b"/next");
+            let ok = Lease::from(&b"ok"[..]);
+            next.respond_with(Status::OK, &[], &ok).await.unwrap();
+            held.write(&ok).await.unwrap();
+            held.finish().await.unwrap();
+            drop((held, next));
+            second.close().await.unwrap();
+        };
+        tokio::join!(drain, answer);
+    }};
+}
+
+/// Sends `/held` and then `/next` with a client of `version` to `port` on loopback. `waiting` tells that
+/// `/next` waits for the stream of `/held`. Each request gets its whole answer.
+async fn waits_through_a_goaway(version: Version, port: u16, waiting: oneshot::Sender<()>) {
+    let client = client(Versions::only(version), version == Version::Http3, LONG, PATIENCE);
+    let authority = format!("server.test:{port}");
+    let request = |target| Request {
+        authority: Authority::new(authority.as_bytes()).unwrap(),
+        ..support::get(target)
+    };
+    let operation = || Operation::new(Clock.deadline(PATIENCE), NonZeroUsize::new(1).unwrap());
+    let (held, next) = (request(b"/held"), request(b"/next"));
+    let (mut of_held, mut of_next) = (operation(), operation());
+    let mut held = client.send(follow(Scheme::HTTPS, &held), &mut of_held).await.unwrap();
+    held.response().await.unwrap();
+    let mut sent = pin!(client.send(follow(Scheme::HTTPS, &next), &mut of_next));
+    assert!(
+        support::once(sent.as_mut()).await.is_none(),
+        "{version:?}: the request waits for a stream"
+    );
+    waiting.send(()).unwrap();
+    let mut sent = sent.await.unwrap_or_else(|error| panic!("{version:?}: {error}"));
+    for sent in [&mut sent, &mut held] {
+        sent.response().await.unwrap();
+        let mut region = WriteLoan::new(Vec::with_capacity(16));
+        assert!(matches!(
+            sent.collect(&mut region).await.unwrap(),
+            Collect::Complete(None)
+        ));
+    }
+    drop((sent, held));
+    client.close(Clock.deadline(PATIENCE)).await.unwrap();
+}
+
+#[test]
+fn a_request_that_waits_for_a_stream_goes_on_another_connection_after_a_goaway() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let (waiting, waits) = oneshot::channel();
+        let serving = async {
+            let mut limits = support::server_limits();
+            limits.h2.settings.max_concurrent_streams = 1;
+            let limits = (limits, support::TLS);
+            let server = rsnetwork::server::Http::tls(&support::server_config(), limits, Clock.domain(), &budget());
+            let (stream, _) = listener.accept().await.unwrap();
+            goes_away!(
+                rsnetwork_tokio::server::Http::new(server.unwrap(), stream, pools()).unwrap(),
+                support::h2_server(support::Transport::Tls, &listener).await,
+                waits
+            );
+        };
+        tokio::join!(serving, waits_through_a_goaway(Version::Http2, address.port(), waiting));
+
+        let limits = quic::Limits {
+            streams_bidi_max: 1,
+            ..quic::Limits::DEFAULT
+        };
+        let endpoint = limited(support::SERVER, limits);
+        let (waiting, waits) = oneshot::channel();
+        let serving = async {
+            goes_away!(
+                endpoint.accept_http3().await.unwrap(),
+                endpoint.accept_http3().await.unwrap(),
+                waits
+            );
+        };
+        let port = endpoint.local_addr().port();
+        tokio::join!(serving, waits_through_a_goaway(Version::Http3, port, waiting));
     });
 }
 

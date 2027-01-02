@@ -804,9 +804,15 @@ impl<S: Socket> Client<S> {
         self.connection.poll_established(cx)
     }
 
-    /// Whether the connection ended, or its peer closes it.
+    /// Whether the connection takes no new request.
     pub(crate) fn ended(&self) -> bool {
-        self.connection.ended()
+        self.connection.locked(|state, _| {
+            state.conn(self.connection.key).is_none_or(|conn| {
+                let core = conn.http.as_deref_mut().map(|layer| layer.core.client());
+                let takes = matches!(core, Some(Ok(client)) if client.takes());
+                !takes || conn.end.is_some() || conn.peer_close.is_some()
+            })
+        })
     }
 
     /// Sends `request` on a new stream, with `deadline` for its exchange, as

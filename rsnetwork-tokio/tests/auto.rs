@@ -19,6 +19,8 @@ mod proxy;
 mod records;
 #[path = "auto/redirects.rs"]
 mod redirects;
+#[path = "../../tests/binding/reuse.rs"]
+mod reuse;
 #[path = "auto/socks.rs"]
 mod socks;
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
@@ -73,21 +75,18 @@ fn pools() -> Pools {
 
 /// An HTTP/3 server endpoint on loopback with the certificate and the key of `leaf`.
 fn endpoint(leaf: (&[u8], &[u8])) -> Endpoint {
+    limited(leaf, quic::Limits::DEFAULT)
+}
+
+/// An [`endpoint`] whose connections have `limits`.
+fn limited(leaf: (&[u8], &[u8]), limits: quic::Limits) -> Endpoint {
     let config = ServerConfig::new(ServerOptions {
         clock: Arc::new(At(VALID)),
         ..ServerOptions::new(identity(leaf), &[b"h3"], &budget())
     })
     .unwrap();
     let keys = Arc::new(EndpointKeys::generate(&config, 1, REDEEMED_BYTES_DEFAULT).unwrap());
-    let listener = quic::Endpoint::new(
-        &config,
-        keys,
-        0,
-        EndpointLimits::default(),
-        quic::Limits::DEFAULT,
-        &budget(),
-    )
-    .unwrap();
+    let listener = quic::Endpoint::new(&config, keys, 0, EndpointLimits::default(), limits, &budget()).unwrap();
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     Endpoint::http3_server(socket, listener, SETTINGS, pools()).unwrap()
 }
@@ -593,6 +592,14 @@ fn a_connection_that_the_peer_closed_while_idle_serves_no_request() {
         );
         client.close(Clock.deadline(PATIENCE)).await.unwrap();
         assert_eq!(accepted(origin).await.accepted, 2);
+    });
+}
+
+#[test]
+fn the_next_request_goes_one_time_after_each_early_end_of_an_exchange() {
+    on_each_runtime(|| async {
+        let client = client(Versions::TCP, false, LONG, PATIENCE);
+        reuse::the_next_request_goes_one_time_after_each_early_end(client).await;
     });
 }
 

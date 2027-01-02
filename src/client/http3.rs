@@ -271,6 +271,12 @@ impl Http3 {
         self.send_on(h3::Connection::open_early, q, (request, &[]), deadline.into(), now)
     }
 
+    /// Whether the connection takes a new request: it did not close, the server sent no GOAWAY,
+    /// and it did not end.
+    pub(crate) fn takes(&self) -> bool {
+        self.end.is_none() && !self.closing && !self.goaway
+    }
+
     /// Sends `request` on the stream that `open` gives.
     fn send_on(
         &mut self,
@@ -302,7 +308,7 @@ impl Http3 {
         // The input that waits can hold a GOAWAY, which ends the reuse of the connection.
         self.pump(q, now)?;
         self.live(now)?;
-        if self.closing || self.goaway {
+        if !self.takes() {
             return Err(misuse("the connection takes no more requests: make a new client"));
         }
         if method == Method::CONNECT {

@@ -293,7 +293,8 @@ fn forward(mut from: TcpStream, mut to: TcpStream, last: Last, resets: Option<&R
 
 /// Reads from `socket` until its end, and gives each byte.
 pub(crate) fn read_to_end(socket: &mut TcpStream) -> Vec<u8> {
-    socket.set_read_timeout(Some(PATIENCE)).unwrap();
+    // macOS refuses the option after a reset of the peer, and then the read ends at once.
+    let _reset = socket.set_read_timeout(Some(PATIENCE));
     let mut bytes = Vec::new();
     match socket.read_to_end(&mut bytes) {
         Ok(_) => bytes,

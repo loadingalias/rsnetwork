@@ -268,11 +268,14 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
 /// The checks of the automatic client (`bind::auto`) on a connection that waits in its pool.
 #[cfg(all(feature = "tls", feature = "udp"))]
 impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
-    /// Whether the connection takes a request now: two turns with no wait read what the peer
-    /// sent, so a connection that the peer closed while it waited ends. Between them, the
-    /// transport polls its input with no waker: a transport that completes its receives keeps
-    /// that receive, so call this also when the connection goes idle.
+    /// Leaves the exchange in flight, and gives whether the connection takes a request now: two
+    /// turns with no wait read what the peer sent, so a connection that the peer closed while it
+    /// waited ends. Between them, the transport polls its input with no waker: a transport that
+    /// completes its receives keeps that receive, so call this also when the connection goes idle.
     pub(crate) fn alive(&mut self) -> bool {
+        if !self.transport.connection_mut().carried().reuse() {
+            return false;
+        }
         let (mut state, mut timer) = (B::Call::default(), pin!(B::Timer::default()));
         let mut look = |connection: &mut B::Connection, now| connection.advance(now).map(|()| None::<()>);
         let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
@@ -298,6 +301,11 @@ impl<B: Transport<Connection: Carry<client::Http1>>> Http1<B> {
     /// Whether the connection ended.
     pub(crate) fn ended(&self) -> bool {
         matches!(self.transport.connection().wait(), crate::host::Wait::Ended(_))
+    }
+
+    /// Whether the connection ended, and the transport took no byte of the last request.
+    pub(crate) fn unsent(&self) -> bool {
+        self.transport.connection().carried_ref().unsent()
     }
 }
 

@@ -150,7 +150,7 @@ of the attempt gave the error, so two attempts of one request never run at one t
 | Failure | Goes again when |
 | --- | --- |
 | `client::UNPROCESSED`: the server reset the stream with `REFUSED_STREAM` or `H3_REQUEST_REJECTED` | The body can go again |
-| `client::UNPROCESSED_AFTER_GOAWAY`: a GOAWAY named a stream below the request | The body can go again. Use a new connection |
+| `client::UNPROCESSED_AFTER_GOAWAY`: a GOAWAY named a stream below the request, or an HTTP/1.1 connection closed before a byte of the request went | The body can go again. Use a new connection |
 | `Kind::Uncertain`: the connection ended, or the stream reset, before the response head | `Replay::Safe` or `Replay::Early`, and the body can go again |
 | Each other failure | Never |
 

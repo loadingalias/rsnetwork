@@ -6,6 +6,8 @@
 
 #[path = "../../tests/binding/early.rs"]
 mod early;
+#[path = "../../tests/binding/reuse.rs"]
+mod reuse;
 #[expect(dead_code, reason = "these cases use the runtimes, TLS fixtures and limits")]
 #[macro_use]
 mod support;
@@ -397,6 +399,17 @@ each_mode! {
             assert_eq!(get(&client, port, b"/").await, Ok((Version::Http11, Reason::Only, false)));
             client.close(Clock.deadline(PATIENCE)).await.unwrap();
             assert_eq!(server.close(Clock.deadline(PATIENCE)).await.accepted, 2);
+        }));
+        assert!(!runtime.shutdown().expired());
+    }
+
+    #[test]
+    fn the_next_request_goes_one_time_after_each_early_end_of_an_exchange() {
+        let runtime = mode::builder().build().unwrap();
+        let blocking = blocking(&runtime);
+        mode::on(&runtime, within(async move {
+            let client = client::<mode::Udp>(blocking, Versions::TCP, false, LONG, PATIENCE).await;
+            reuse::the_next_request_goes_one_time_after_each_early_end(client).await;
         }));
         assert!(!runtime.shutdown().expired());
     }

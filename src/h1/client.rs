@@ -304,6 +304,11 @@ impl Client {
         self.end.is_none() && self.write == Write::Idle && matches!(self.read, ReadState::Idle)
     }
 
+    /// Whether the connection is at its end, also before the turn that gives it.
+    pub(crate) fn ended(&self) -> bool {
+        self.end.is_some()
+    }
+
     /// Ends the connection: the engine takes no more requests, and an exchange in flight ends
     /// with it, so its response stays incomplete. The next turn is terminal, and a TLS connection
     /// then sends `close_notify`.

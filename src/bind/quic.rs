@@ -2293,15 +2293,6 @@ impl<S: Socket> Connection<S> {
         self.locked(|state, wakes| state.call(self.key, wakes, |conn, connection, _| f(conn, connection)))
     }
 
-    /// Whether the connection ended, or its peer closes it.
-    pub(crate) fn ended(&self) -> bool {
-        self.locked(|state, _| {
-            state
-                .conn(self.key)
-                .is_none_or(|conn| conn.end.is_some() || conn.peer_close.is_some())
-        })
-    }
-
     /// Gives the time at which the handshake completed, or the end of the connection before it.
     pub(crate) fn poll_established(&self, cx: &Context<'_>) -> Poll<Result<Instant, Error>> {
         self.locked(|state, _| {

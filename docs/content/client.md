@@ -189,8 +189,8 @@ The connection carries the next request only when HTTP/1.1 lets it persist: afte
 with no `Connection: close` and no body that the close delimits. A body that you leave unread, with
 `cancel()` or with the next `send`, drains: the connection discards the rest, up to
 `drain_bytes`, and then sends the next request. When the rest is longer, or ends only with the
-close, the connection closes, and the next `send` refuses. A connection with bytes of an old
-response never carries a request.
+close, the connection closes, and the next `send` refuses. An upload that you did not end also
+closes it. A connection with bytes of an old response never carries a request.
 
 A 101 to a request with an `upgrade` field, and a 2xx to CONNECT, change the protocol of an HTTP/1.1
 connection. The body in each direction is then the raw bytes of the new protocol, with no deadline
@@ -369,7 +369,7 @@ rule ends its stream with `Kind::Malformed`, and a body whose DATA does not matc
 | The connection closed before the response head | `Uncertain` | `the connection closed before the response`: the server may have processed the request |
 | HTTP/2: the server reset the stream before the response head | `Uncertain` | `the server reset the stream before the response` |
 | The response head is over a limit, or the budget has no room for it | `Overload` | `the response head is larger than the list limit` or `the budget refused the response head` on HTTP/2, and `a limit or the budget refused the response head` on HTTP/3 |
-| HTTP/2: the server did not process the request | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY. These are the constants `client::UNPROCESSED` and `client::UNPROCESSED_AFTER_GOAWAY`: [send a request again](redirects.md#send-a-request-again) |
+| HTTP/2: the server did not process the request. HTTP/1.1: the connection closed before a byte of the request went | `Overload` | `the server did not process the request: send it again`, or `... send it again on a new connection` after a GOAWAY and on HTTP/1.1. These are the constants `client::UNPROCESSED` and `client::UNPROCESSED_AFTER_GOAWAY`: [send a request again](redirects.md#send-a-request-again) |
 | HTTP/2: a request after the close, after a GOAWAY, or after the end | `Misuse` | `the connection takes no more requests: make a new client` |
 | HTTP/2: a malformed response section | `Malformed` | `the server sent a malformed response` |
 | HTTP/2: the server did not select `h2` over TLS | `Unsupported` | `the server did not select HTTP/2` |
