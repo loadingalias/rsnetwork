@@ -424,8 +424,10 @@ the same server after a restart, runs a full handshake. `ClientConfig::resumptio
 `ServerConfig::resumption()` report the scope. `Resumption::Off` runs a full handshake for each
 connection, and the server then sends no session ticket.
 
-A session ends at the latest with the certificates that authenticated the peer. The next connection
-then runs a full handshake, which checks the certificate of that time.
+Use rsnetwork 0.1.1 or later for resumption. In 0.1.0, a session can outlive the certificate of
+the peer. From 0.1.1, the next connection after expiry runs a full handshake and checks the
+current certificate. With [host trust](host-trust.md#know-the-limits), only the server certificate
+sets this limit.
 
 Each stored session is charged to the `budget` of its configuration. The store has sets of about 16
 sessions. In a full set, a new session replaces the oldest one, so a store of any size takes the same

@@ -1,8 +1,10 @@
 [package]
 name = "rsnetwork"
-version = "0.1.0"
+version = "0.1.1"
 description = "Sans-I/O HTTP/1.1, HTTP/2, HTTP/3, and QUIC for clients and servers, with optional runtime bindings."
 repository = "https://github.com/loadingalias/rsnetwork"
+keywords = ["http", "http2", "http3", "quic", "sans-io"]
+categories = ["network-programming", "web-programming::http-client", "web-programming::http-server"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

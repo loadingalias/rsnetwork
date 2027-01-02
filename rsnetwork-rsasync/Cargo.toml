@@ -1,8 +1,10 @@
 [package]
 name = "rsnetwork-rsasync"
-version = "0.1.0"
+version = "0.1.1"
 description = "HTTP/1.1, HTTP/2, HTTP/3, QUIC and TLS on the local workers and the movable pool of rsasync."
 repository = "https://github.com/loadingalias/rsnetwork"
+keywords = ["http", "http2", "http3", "quic", "rsasync"]
+categories = ["network-programming", "web-programming::http-client", "web-programming::http-server", "asynchronous"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -15,7 +17,7 @@ all-features = true
 # The binding serves where the workers of rsasync run. It is empty on each other target.
 [dependencies]
 # The core, with TLS, and the datagram path of QUIC (`udp`).
-rsnetwork = { path = "..", version = "0.1.0", features = ["udp"] }
+rsnetwork = { path = "..", version = "0.1.1", features = ["udp"] }
 # The local workers and the movable pool of rsasync, their TCP streams, timers, and blocking service.
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", version = "0.2.0", default-features = false, features = ["movable"] }
 
