@@ -286,7 +286,16 @@ impl Http2 {
     /// Whether the connection takes a new request: it did not close, the server sent no GOAWAY,
     /// and it did not end.
     pub(crate) fn takes(&self) -> bool {
-        self.end.is_none() && !self.closing && !self.goaway && !matches!(self.link.wait(), Wait::Ended(_))
+        self.end.is_none() && !self.closing && !self.goaway && self.engine_end().is_none()
+    }
+
+    /// The end of the engine. The link gives it only when the last output found room: over TLS, when the
+    /// transport takes the `close_notify`.
+    fn engine_end(&self) -> Option<Result<(), Error>> {
+        match self.link.wait() {
+            Wait::Ended(end) => Some(end),
+            _ => self.link.engine_ref().end(),
+        }
     }
 
     /// Sends `request` on a new stream, with `deadline` for its exchange, at `now`, and gives the
@@ -668,7 +677,7 @@ impl Http2 {
             );
             true
         });
-        if matches!(self.link.wait(), Wait::Ended(_)) {
+        if self.engine_end().is_some() {
             return Ok(());
         }
         self.settle()?;
@@ -801,7 +810,7 @@ impl Http2 {
     /// no frame goes, and each stream that the application left only gives its place back.
     fn settle(&mut self) -> Result<(), Error> {
         self.output_full = false;
-        let ended = matches!(self.link.wait(), Wait::Ended(_));
+        let ended = self.engine_end().is_some();
         while let Some(index) = self.exchanges.next_marked() {
             if ended {
                 if self.exchanges[index].left {
@@ -902,7 +911,7 @@ impl Http2 {
         }
         self.settle()?;
         let Some(event) = self.turn(now)? else {
-            if let Wait::Ended(end) = self.link.wait() {
+            if let Some(end) = self.engine_end() {
                 self.ended(end);
             }
             if self.exchanges.is_empty() && self.link.engine_ref().at_rest() {

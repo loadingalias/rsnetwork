@@ -859,6 +859,28 @@ fn http_conversion_keeps_wire_targets_repeated_values_and_received_backing() {
 }
 
 #[test]
+fn a_response_call_after_a_malformed_request_body_gives_the_failure_of_the_connection() {
+    for answered in [false, true] {
+        let mut server = plain();
+        give(
+            &mut server,
+            b"POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nno size\r\n",
+        );
+        let (stream, _) = server.request(at(0)).unwrap().expect("the head arrived");
+        if answered {
+            assert!(server.respond(stream, &ok(None), at(0)).unwrap());
+        }
+        assert_matches!(server.next(stream, at(0)).unwrap(), Some(Part::End(Outcome::Malformed)));
+        let call = if answered {
+            server.write(stream, &Lease::from(&b"data"[..]), at(0))
+        } else {
+            server.respond(stream, &ok(None), at(0)).map(drop)
+        };
+        assert_matches!(call, Err(error) if error.kind() == Kind::Malformed);
+    }
+}
+
+#[test]
 fn a_reset_inside_the_request_body_ends_it_reset_not_truncated() {
     let mut server = plain();
     give(

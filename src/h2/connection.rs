@@ -1207,6 +1207,11 @@ impl<X: Default> Connection<X> {
         Ok(())
     }
 
+    /// The end of the connection. A drive gives it only when the last output found room.
+    pub(crate) const fn end(&self) -> Option<Result<(), Error>> {
+        self.end
+    }
+
     /// Refuses a write after the end of the connection, and sends the answer that waits first, so
     /// that the order of the frames stays.
     fn writable(&mut self, outbound: &mut Outbound) -> Result<(), Error> {

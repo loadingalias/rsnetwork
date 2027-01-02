@@ -193,6 +193,13 @@ impl Http {
         Ok(())
     }
 
+    /// Refuses a response call on `stream` as [`h1_current`](Self::h1_current) does, and after the connection
+    /// failed, with the cause.
+    fn h1_live(&mut self, stream: Stream) -> Result<(), Error> {
+        self.h1_current(stream)?;
+        self.result()
+    }
+
     /// Gives the next request head, when the handler closed the stream before it and the
     /// transport accepted its response.
     pub(super) fn h1_next(&mut self, now: Instant) -> Result<Option<(Stream, RequestHead)>, Error> {
@@ -236,7 +243,7 @@ impl Http {
     pub(super) fn h1_accept(&mut self, stream: Stream) -> Result<(), Error> {
         self.h1_current(stream)
             .map_err(|_| misuse("no request body of the stream waits"))?;
-        if !self.h1().accepted && !self.closed {
+        if !self.h1().accepted && !self.closed && self.engine_end().is_none() {
             let (engine, outbound) = h1_of(&mut self.link);
             engine.accept_body(outbound)?;
             self.h1().accepted = true;
@@ -251,7 +258,7 @@ impl Http {
         body: Option<&Lease>,
         now: Instant,
     ) -> Result<bool, Error> {
-        self.h1_current(stream)?;
+        self.h1_live(stream)?;
         if self.h1().response.is_some() {
             return Err(misuse("the request in flight has its response"));
         }
@@ -357,7 +364,7 @@ impl Http {
 
     /// Refuses a write of the body when no response is open.
     fn h1_responding(&mut self, stream: Stream) -> Result<(), Error> {
-        self.h1_current(stream)?;
+        self.h1_live(stream)?;
         if self.h1().response.is_none() {
             return Err(misuse("respond first"));
         }

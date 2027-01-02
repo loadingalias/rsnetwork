@@ -1041,8 +1041,8 @@ impl Http {
             Protocol::Pending => {}
         }
         let event = self.link.drive(now)?;
-        let wait = self.link.wait();
-        if let Wait::Ended(Err(error)) = wait {
+        let end = self.engine_end();
+        if let Some(Err(error)) = end {
             self.fail(error);
         }
         let selected = matches!(self.link.engine_ref(), Protocol::Pending) && self.select(now)?;
@@ -1052,14 +1052,25 @@ impl Http {
             return Ok(true);
         }
         if let Protocol::H2(_, h2) = self.link.engine_ref() {
-            if matches!(wait, Wait::Ended(_)) {
+            if end.is_some() {
                 self.h2_engine_ended();
             } else if h2.has_work() {
                 self.h2_before_drive(now)?;
             }
         }
         self.settle(now);
-        Ok(selected || wait == Wait::Now)
+        Ok(selected || self.link.wait() == Wait::Now)
+    }
+
+    /// The end of the engine. The link gives it only when the last output found room: over TLS, when the
+    /// transport takes the `close_notify`.
+    fn engine_end(&self) -> Option<Result<(), Error>> {
+        match (self.link.wait(), self.link.engine_ref()) {
+            (Wait::Ended(end), _) => Some(end),
+            (_, Protocol::H1(server, _)) => server.end(),
+            (_, Protocol::H2(connection, _)) => connection.end(),
+            (_, Protocol::Pending) => None,
+        }
     }
 
     /// Applies the deadlines of the TLS handshake, the shutdown, the linger, and the output.

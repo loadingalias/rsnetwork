@@ -549,11 +549,6 @@ pub(super) fn reset_bodies(streams: &mut Streams) {
 }
 
 impl Http {
-    /// Whether the engine ended, so it takes no more calls.
-    fn h2_engine_live(&self) -> bool {
-        !matches!(self.link.wait(), crate::host::Wait::Ended(_))
-    }
-
     /// Gives the first request that waits. After a shutdown, each request that waits is refused
     /// with `REFUSED_STREAM`, so the client can send it again.
     pub(super) fn h2_next(&mut self) -> Option<(Stream, RequestHead)> {
@@ -625,7 +620,7 @@ impl Http {
     /// and the GOAWAY of a shutdown. A call that finds no room in the output queue waits for the
     /// next drive.
     pub(super) fn h2_before_drive(&mut self, now: Instant) -> Result<(), Error> {
-        if !self.h2_engine_live() {
+        if self.engine_end().is_some() {
             return Ok(());
         }
         // A settle marks no stream, so the list only gets shorter here.
@@ -795,10 +790,10 @@ impl Http {
         let stream = &connection.streams[at];
         match stream.app.out {
             Some(Out { error: Some(error), .. }) => Err(error),
-            None if !stream.is_open() => Err(Error::new(
+            None if !stream.is_open() => Err(self.failure.unwrap_or(Error::new(
                 Kind::Partial,
                 "the stream ended before the end of the response",
-            )),
+            ))),
             _ => Ok(at),
         }
     }
@@ -1074,7 +1069,7 @@ impl Http {
     }
 
     pub(super) fn h2_close(&mut self, stream: Stream) {
-        let live = self.h2_engine_live();
+        let ended = self.engine_end().is_some();
         let (connection, h2, _) = h2_of(&mut self.link);
         let Ok(at) = given(&connection.streams, stream) else {
             return;
@@ -1082,7 +1077,7 @@ impl Http {
         let stream = &mut connection.streams[at];
         stream.app.closed = true;
         // A stream that ended and has no body has nothing to settle.
-        if !live || !stream.is_open() && stream.app.inflow.is_none() {
+        if ended || !stream.is_open() && stream.app.inflow.is_none() {
             h2.remove(connection, at);
         } else if !matches!(self.h2_settle(at), Ok(Settled::Removed)) {
             // The next drive goes on, and reports an error.

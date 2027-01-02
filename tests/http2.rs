@@ -877,6 +877,8 @@ fn a_client_that_takes_no_byte_of_http2_for_the_output_timeout_loses_its_connect
     for mut pair in Pair::each() {
         pair.send(&get(b"/"), later(), at(0));
         let (stream, _) = pair.request(at(0));
+        // Over TLS, the client acknowledges the SETTINGS in the second turn.
+        pair.turn(at(0));
         pair.turn(at(0));
         pair.answer(stream, &[b'x'; LARGE], at(0));
         assert!(pair.server.request(at(100_000)).unwrap().is_none());
@@ -888,6 +890,37 @@ fn a_client_that_takes_no_byte_of_http2_for_the_output_timeout_loses_its_connect
             pair.server.delivery(stream),
             Some(Delivery::Partial { finished: true, error, .. }) if error.kind() == Kind::Deadline
         );
+    }
+}
+
+/// Over TLS, the connection ends only when its `close_notify` goes. Until then, each call gives the cause of
+/// the failure, and not a misuse of its caller.
+#[test]
+fn each_call_after_a_failure_gives_its_cause_also_before_the_last_output_goes() {
+    for mut pair in Pair::each() {
+        let upload = Request {
+            method: Method::POST,
+            length: None,
+            ..get(b"/")
+        };
+        let sent = pair.send(&upload, later(), at(0));
+        pair.send(&upload, later(), at(0));
+        let [(answered, _), (open, _)] = [(); 2].map(|()| pair.request(at(0)));
+        assert!(pair.server.respond(answered, &ok(None), at(0)).unwrap());
+        // No byte moves from here, so no end gets the acknowledgement of its SETTINGS within 10 seconds.
+        let (data, now) = (Lease::from(&b"data"[..]), at(10_001));
+        assert!(pair.server.request(now).unwrap().is_none());
+        pair.client.drive(now).unwrap();
+        for call in [
+            pair.server.write(answered, &data, now),
+            pair.server.respond(open, &ok(None), now).map(drop),
+            pair.server
+                .request(now)
+                .map(drop)
+                .and_then(|()| pair.client.write(sent, &data, now)),
+        ] {
+            assert_matches!(call, Err(error) if error.kind() == Kind::Deadline);
+        }
     }
 }
 

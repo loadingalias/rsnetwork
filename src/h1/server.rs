@@ -755,6 +755,11 @@ impl Server {
         self.end = Some(Err(Error::new(Kind::Cancelled, "the response was cancelled")));
     }
 
+    /// The end of the connection. A drive gives it only when the last output found room.
+    pub(crate) const fn end(&self) -> Option<Result<(), Error>> {
+        self.end
+    }
+
     /// Refuses a write after the end of the connection. After a refusal, a later response head
     /// would follow the error response, and a pipelined client would read it as the response to
     /// its next request.
