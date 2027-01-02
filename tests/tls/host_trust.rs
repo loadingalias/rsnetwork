@@ -9,7 +9,6 @@ use rsnetwork::tls::{CertificateRevocationListDer, HostTrust, Verifier};
 
 use super::*;
 
-#[expect(dead_code, reason = "each test file uses some of the fixtures")]
 #[path = "../fixtures/host_trust.rs"]
 mod host;
 use fixtures::at;
