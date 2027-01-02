@@ -2154,6 +2154,21 @@ impl<S: Socket> Endpoint<S> {
         Ok(())
     }
 
+    /// Closes the endpoint of the automatic client, including connections that left its pool.
+    pub(super) async fn finish(&self) -> Result<(), Error> {
+        self.close(0)?;
+        poll_fn(|cx| {
+            S::with(&self.shared, |state| {
+                if let Some(outcome) = state.stopped {
+                    return Poll::Ready(outcome);
+                }
+                state.stopping.add(cx.waker());
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     /// The local address of the first socket of the endpoint: the one of
     /// [`client`](Self::client) or [`server`](Self::server).
     pub fn local_addr(&self) -> SocketAddr {

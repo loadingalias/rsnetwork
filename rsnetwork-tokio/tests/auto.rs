@@ -347,6 +347,33 @@ async fn accepted(origin: Origin) -> Report {
 const IDLE: Duration = Duration::from_millis(100);
 const LONG: Duration = Duration::from_secs(60);
 
+/// A GOAWAY takes the connection out of the pool. Closing only the pool leaves the server
+/// waiting for an acknowledgement of its last response until its shutdown deadline.
+#[test]
+fn closing_the_client_after_goaway_lets_the_server_finish() {
+    on_each_runtime(|| async {
+        let server = endpoint(SERVER);
+        let port = server.local_addr().port();
+        let request = tokio::spawn(async move {
+            let client = client(Versions::only(Version::Http3), true, LONG, PATIENCE);
+            get(&client, port, b"/").await.unwrap();
+            client.close(Clock.deadline(PATIENCE)).await.unwrap();
+        });
+        let mut connection = server.accept_http3().await.unwrap();
+        let mut exchange = connection.request().await.unwrap().unwrap();
+        connection.shutdown(Clock.deadline(PATIENCE)).unwrap();
+        exchange
+            .respond_with(Status::OK, &[], &Lease::from(&b"ok"[..]))
+            .await
+            .unwrap();
+        drop(exchange);
+        request.await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), connection.close()).await;
+        ended.expect("the client closed its QUIC endpoint").unwrap();
+        server.close(0).await.unwrap();
+    });
+}
+
 #[test]
 fn a_warm_connection_serves_with_no_handshake_and_a_new_one_takes_http3_after_alt_svc() {
     on_each_runtime(|| async {

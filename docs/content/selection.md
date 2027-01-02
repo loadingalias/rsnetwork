@@ -22,6 +22,7 @@ On Tokio, use `rsnetwork_tokio::client::Client`. On rsasync, use
 connection, the protocol, and the reason of each case.
 
 1. Make a `Dialer` with a `Blocking` for the lookups and, for HTTP/3, a client QUIC endpoint.
+   Give each client its own endpoint. Clones of the same client share it.
    With the `dns` feature, add a [stub resolver](dns.md) with `Dialer::with_resolver(resolver)`:
    then the HTTPS records of a name can give HTTP/3 on its first connection.
 2. Make a `bind::auto::Config` with `Config::new(tls, budget)`: the TLS configuration with `h3` as
@@ -36,8 +37,9 @@ connection, the protocol, and the reason of each case.
    pooled connection ends, or its server sends GOAWAY, before a byte of the request went, the
    request takes another connection, with each mark and each body. `report()` gives the report of
    the selection of the last attempt.
-5. Call `close(drain)` at the end. At `drain`, it closes the HTTP/2 and HTTP/3 connections that still
-   carry a request. A request on HTTP/1.1 goes on until its own deadline.
+5. Call `close(drain)` at the end. At `drain`, the client closes the remaining HTTP/2 and HTTP/3
+   connections in the pool. It then closes its QUIC endpoint and waits for the driver to stop.
+   This also closes connections that left the pool after GOAWAY. An HTTP/1.1 request keeps its own deadline.
 
 ```rust,ignore
 use rsnetwork::bind::auto::Config;

@@ -1159,10 +1159,11 @@ impl<D: Dialer> Client<D> {
         })
     }
 
-    /// Closes the client: no new request goes, and each connection closes after its last exchange.
-    /// At `drain`, each HTTP/2 and HTTP/3 connection that still carries one closes. A request or a
-    /// WebSocket on HTTP/1.1 owns its connection, and goes on until its own end. Gives the first
-    /// failure of a close.
+    /// Stops new requests and closes each pooled connection after its last exchange.
+    /// At `drain`, the client closes the remaining HTTP/2 and HTTP/3 connections.
+    /// It then closes the QUIC endpoint of its dialer and waits for the driver to stop.
+    /// An HTTP/1.1 request or WebSocket keeps its connection until it ends.
+    /// Gives the first failure of a close.
     pub async fn close(&self, drain: crate::time::Deadline) -> Result<(), Error> {
         self.with(|inner| {
             inner.closed = true;
@@ -1191,7 +1192,7 @@ impl<D: Dialer> Client<D> {
                 }
             })
             .await;
-            let Some(conn) = due else { return result };
+            let Some(conn) = due else { break };
             let closed = match conn {
                 Conn::Http1(Some(client)) => client.close().await,
                 Conn::Http1(None) => Ok(()),
@@ -1200,6 +1201,10 @@ impl<D: Dialer> Client<D> {
             };
             result = result.and(closed);
         }
+        if let Some(endpoint) = self.dialer.endpoint() {
+            result = result.and(endpoint.finish().await);
+        }
+        result
     }
 }
 
