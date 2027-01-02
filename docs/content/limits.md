@@ -155,6 +155,7 @@ received region again, as for each turn that gives `Progress::Pending`.
 | --- | --- | --- |
 | A head that arrives slowly or never completes | At most one join, charged to the budget, and the queued regions | `head_bytes`: at the limit, the head refuses with 431, and the connection ends |
 | A slow request or response body | No state of its own: the body bytes are views of the received regions, and a consumer holds one waiting part | The `Inbound` limit: when the queue is full, `push` gives the region back, so stop receiving |
+| A client that takes no byte of its response | The regions of the response that wait, and the state of its stream | The [output timeout](server.md#output-timeout) of the server, 60 seconds: then the stream or the connection ends |
 | An unread body after a response | The drain of the rest | `drain_bytes`: above it, the connection closes |
 | A slow consumer of an HTTP/2 stream | No state of its own: the data bytes are views of the received regions | The receive window of the stream and of the connection: the peer gets more credit only for bytes that the consumer releases. The other streams go on when `connection_window` follows the rule of [isolate a slow consumer](multiplexing.md#isolate-a-slow-consumer) |
 | An HTTP/2 peer whose consumer of a stream is slow | The chunk of that stream, a view of your region, in its send slot | The send window of the stream: the stream waits, and the other streams go on. See [multiplexing](multiplexing.md) |
@@ -232,6 +233,7 @@ one limit, write it and take the rest of the default: `client::Limits { queue, .
 | --- | --- | --- |
 | `client::Limits::DEFAULT` | A head of 64 KiB and 100 fields. HTTP/2: 100 streams, a window of 2 MiB for each stream and 5 MiB for the connection, 16 KiB frames, and an HPACK table of 4,096 bytes | The client of hyper 1.13, with one head limit in each version |
 | `server::Limits::DEFAULT` | A head of 16 KiB and 100 fields. HTTP/2: 200 streams, and a window of 1 MiB for each stream and for the connection. A head timeout of 30 seconds, a linger of 30 seconds and 256 KiB, and HTTP/1.1 over TCP | The server of hyper 1.13, and the `lingering_time` of nginx |
+| `server::OUTPUT_TIMEOUT` | 60 seconds | The `send_timeout` of nginx |
 | `quic::Settings::CLIENT`, `quic::Settings::SERVER` of a binding | `h3::Limits::DEFAULT` with the head of the client (64 KiB), or with 200 requests and the head of the server (16 KiB), and no body limit | The same head limit as HTTP/1.1 and HTTP/2 |
 | `h1::BodyLimits::DEFAULT` | No body limit, a drain of 256 KiB, chunk extensions and trailers of 16 KiB, and 100 trailer fields | Go `net/http` reads 256 KiB of an unread body. hyper 1.13 bounds extensions and trailers to 16 KiB |
 | `tls::Limits::DEFAULT` | Input regions of 5 records (83,225 bytes), and the key limit of the suite | The largest handshake message that rustls joins: 4 + 0xffff bytes |
@@ -259,6 +261,7 @@ of a message. Over HTTP/3, a server does not send a field section over the limit
 | `hpack::REST_DELAY` | The time with no open exchange after which a server connection, or a client connection of HTTP/2 or HTTP/3, frees its tables and output regions, and the HTTP/2 and HTTP/3 engines free what their encoder does not need. Also the time with nothing in flight after which a QUIC connection frees its tables: 1 second | [Admission](#admission), [HPACK](hpack.md#limits), [QPACK](qpack.md#limits) |
 | `h2::Limits` | The settings that an HTTP/2 endpoint sends, the largest header block, the encoder table, and the connection receive window | [HTTP/2](http2.md#limits) |
 | `server::Limits`, `server::Linger` | The limits of an HTTP/1.1 server connection, its head timeout, and its linger after the last output | [Serve requests](server.md) |
+| `server::Http::output_timeout`, `server::Http3::output_timeout` | The time in which a client takes no byte of an output that waits for it | [Output timeout](server.md#output-timeout) |
 | `tls::Limits` | The capacity of each TLS input region, which also bounds the largest handshake message, the records under one key, and the work of one drive | [TLS](tls.md#limits) |
 | `quic::Limits` | The timeouts, the datagram size, the connection IDs, the receive windows, the streams of the peer, the data out of order, the send bytes, the unreliable datagrams, and the work of one call of a QUIC connection | [QUIC](quic.md), and the rustdoc of each field |
 | `coding::Limits` | The decoded bytes of one coded body, its ratio to the coded bytes, and the gzip members | [Content coding](content-coding.md#limits) |

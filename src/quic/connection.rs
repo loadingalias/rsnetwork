@@ -2388,6 +2388,10 @@ impl Connection {
         self.streams.stream_credit(id)
     }
 
+    pub(crate) fn starved(&self, id: StreamId, reserve: u64) -> Option<(u64, u64)> {
+        self.streams.starved(id, reserve)
+    }
+
     pub(crate) fn send_room(
         &mut self,
         id: StreamId,

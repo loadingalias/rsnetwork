@@ -54,6 +54,7 @@ use crate::quic::{
     self, AddressToken, ConnectionId, Event, Path, PeerClose, Priority, RecoveryStats, Route, STREAM_REGIONS_MAX,
     StreamId, Traffic,
 };
+use crate::server::OUTPUT_TIMEOUT;
 use crate::tls::{ExportError, Negotiated};
 
 mod attached;
@@ -599,8 +600,8 @@ pub struct State<S: Socket> {
     rebind: Option<S>,
     /// The endpoint closes each connection with this code of the application.
     closing: Option<u64>,
-    /// A server endpoint gives each connection the HTTP/3 layer of these settings.
-    http: Option<http3::Settings>,
+    /// A server endpoint gives each connection the HTTP/3 layer of these settings, with this output timeout.
+    http: Option<(http3::Settings, Option<Duration>)>,
     /// The driver ended, with this outcome, and the calls that wait for it.
     stopped: Option<Result<(), Error>>,
     stopping: Wakers,
@@ -1320,8 +1321,8 @@ impl<S: Socket> State<S> {
         let conn = listener
             .with_connection(handle, |connection| {
                 let mut conn = Conn::new(connection)?;
-                if let Some(settings) = http {
-                    conn.http = Some(http3::Layer::server(connection, settings, S::now().domain())?);
+                if let Some(http) = http {
+                    conn.http = Some(http3::Layer::server(connection, http, S::now().domain())?);
                 }
                 Ok::<_, Error>(conn)
             })
@@ -1866,7 +1867,7 @@ impl<S: Socket> Endpoint<S> {
         ports.try_reserve_exact(SOCKETS_MAX).map_err(|_| NO_ROOM)?;
         ports.push(first);
         let mut state = State::new(end, local, budget)?;
-        state.http = http;
+        state.http = http.map(|settings| (settings, Some(OUTPUT_TIMEOUT)));
         state.group.clone_from(&group);
         let shared = S::share(state);
         let driver = Driver {

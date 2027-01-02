@@ -1,5 +1,6 @@
-//! The loopback HTTP/2 peer for both runtime bindings, the batch of small responses, and the cases of a
-//! server that waits for its budget, on HTTP/1.1, on HTTP/2 and in a TLS handshake, or for a stream slot.
+//! The loopback HTTP/2 peer for both runtime bindings, the batch of small responses, the client that reads
+//! slowly or not at all, and the cases of a server that waits for its budget, on HTTP/1.1, on HTTP/2 and in a
+//! TLS handshake, or for a stream slot.
 
 use core::future::{join, pending, poll_fn};
 use core::net::SocketAddr;
@@ -245,6 +246,86 @@ pub(super) async fn starve<B: Share<Connection = server::Http>>(
     // The connection sends the rest of the response, and ends when the client closes.
     drop(server.request().await);
     peer.join().unwrap();
+}
+
+/// The output timeout of the cases with a slow client.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A server of `cleartext` with [`OUTPUT_TIMEOUT`], charged to `memory`.
+fn with_output_timeout(cleartext: Cleartext, memory: &Budget) -> server::Http {
+    let limits = server::Limits {
+        cleartext,
+        ..server_limits()
+    };
+    let mut server = server::Http::plain(limits, Clock.domain(), memory).unwrap();
+    server.output_timeout(Some(OUTPUT_TIMEOUT));
+    server
+}
+
+/// Serves a response with no end to `client`, which reads nothing, on the server that `bind` makes. The write that
+/// waits ends with [`Kind::Deadline`]: on HTTP/1.1 with the connection, and on HTTP/2 with its stream. Then the
+/// budget of the server has each unit again.
+pub(super) async fn end_a_stalled_response<B: Share<Connection = server::Http>>(
+    cleartext: Cleartext,
+    mut client: TcpStream,
+    bind: impl FnOnce(server::Http) -> Http<B>,
+) {
+    let memory = budget();
+    let mut server = bind(with_output_timeout(cleartext, &memory));
+    let request = match cleartext {
+        Cleartext::Http1 => b"GET / HTTP/1.1\r\nHost: server.test\r\n\r\n".to_vec(),
+        Cleartext::Http2 => [preface(), frame(0x1, 0x5, 1, C31)].concat(),
+    };
+    client.write_all(&request).unwrap();
+    let mut exchange = server.request().await.unwrap().expect("a request");
+    let handler = async {
+        exchange.respond(&ok(None)).await.unwrap();
+        let part = Lease::from(vec![b'x'; 1 << 16]);
+        let error = loop {
+            if let Err(error) = exchange.write(&part).await {
+                break error;
+            }
+        };
+        // An HTTP/2 connection goes on until its client leaves.
+        drop((exchange, client));
+        error
+    };
+    let (_, error) = join!(server.request(), handler).await;
+    assert_eq!(error.kind(), Kind::Deadline, "{cleartext:?}: {error}");
+    drop(server);
+    assert_eq!(memory.available(), memory.bound(), "{cleartext:?}");
+}
+
+/// Serves 16 MiB in one region to `client`, which reads a part of it 14 times in each [`OUTPUT_TIMEOUT`], on the
+/// server that `bind` makes. The client gets each byte, after more than two times that timeout.
+pub(super) async fn answer_a_slow_client<B: Share<Connection = server::Http>>(
+    mut client: TcpStream,
+    bind: impl FnOnce(server::Http) -> Http<B>,
+) {
+    const PARTS: usize = 32;
+    const LARGE: usize = 1 << 24;
+    let reading = thread::spawn(move || {
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: server.test\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut reply = vec![0; LARGE];
+        for part in reply.chunks_mut(LARGE / PARTS) {
+            thread::sleep(OUTPUT_TIMEOUT / 14);
+            client.read_exact(part).unwrap();
+        }
+        client.read_to_end(&mut reply).unwrap();
+        reply
+    });
+    let mut server = bind(with_output_timeout(Cleartext::Http1, &budget()));
+    let mut exchange = server.request().await.unwrap().expect("a request");
+    exchange.respond(&ok(Some(LARGE as u64))).await.unwrap();
+    exchange.write(&Lease::from(vec![b'x'; LARGE])).await.unwrap();
+    exchange.finish().await.unwrap();
+    drop(exchange);
+    assert_eq!(server.close().await.unwrap().result, Ok(()));
+    let reply = reading.join().unwrap();
+    let body = reply.windows(4).position(|end| end == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(reply.len() - body, LARGE);
 }
 
 /// Completes the TLS handshake of `client`, and one exchange, with the server that `bind` makes, while

@@ -54,7 +54,8 @@ fn server(config: &ServerConfig) -> Result<Http, Box<dyn std::error::Error>> {
 `Limits::DEFAULT` gives the [default limits](limits.md#default-limits) of a server: a head timeout
 of 30 seconds for the TLS handshake and for each request head, and a [linger](#linger) of at most
 30 seconds and 256 KiB. To change one limit, write it and take the rest of the default:
-`Limits { cleartext: Cleartext::Http2, ..Limits::DEFAULT }`.
+`Limits { cleartext: Cleartext::Http2, ..Limits::DEFAULT }`. A client that stops reading meets the
+[output timeout](#output-timeout), 60 seconds.
 
 `Http::plain(limits, clock, &budget)` makes a server over TCP, of the version of
 `limits.cleartext`. `Cleartext::Http2` takes HTTP/2 with prior knowledge (RFC 9113, section 3.3):
@@ -157,6 +158,7 @@ Each request has its own `Stream`. The stream keeps its place from its request u
 | `finish_with_trailers(stream, &fields, now)` | Ends the body with a trailer section. `false` while the output has no room, or, on HTTP/2, while the chunk before waits for it: send the output, and call again. On HTTP/1.1, a section larger than `head.head_bytes` refuses at once with `Kind::Overload`, and only a body of unknown length, in chunks, has trailers. On HTTP/2, a body of `respond` that ended at its declared length has none |
 | `prioritize(stream, priority)` | On HTTP/2, gives the response the priority, and the send scheduler orders it by it from the next frame. A later PRIORITY_UPDATE of the client changes it again. On HTTP/1.1, and for a stream whose response ended, it changes nothing. See [multiplexing](multiplexing.md#set-the-priority-of-a-response) |
 | `cancel(stream)` | Ends the exchange: see [cancel](#cancel) |
+| `output_timeout(Some(time))` | Sets the time after which an output that the client does not take ends: see [output timeout](#output-timeout) |
 | `close(stream)` | Ends the handler of the stream, and frees its place. A response that is not finished is cancelled |
 | `recycle(head)` | Takes the memory of a request head back for the next one. A head that drops frees its memory |
 | `delivery(stream)` | How much of the response the transport accepted: see [delivery](#delivery) |
@@ -192,8 +194,9 @@ echo, call `accept` first, and then respond.
 
 A 101 to an HTTP/1.1 upgrade request, and a 2xx to CONNECT, change the protocol of the connection or
 the stream. Give the response the length `None`. Then `next` gives the raw bytes of the client,
-`write` sends yours, and `finish` ends them. No deadline and no body limit applies. On HTTP/1.1, first
-read the request body to its end, and `finish` ends both directions.
+`write` sends yours, and `finish` ends them. No body limit applies, and no deadline other than the
+[output timeout](#output-timeout). On HTTP/1.1, first read the request body to its end, and `finish`
+ends both directions.
 
 For WebSockets, use the calls that do this for you: [serve sockets](websocket.md#serve-sockets).
 
@@ -267,6 +270,23 @@ one.
   other streams. The client reads the body as `Outcome::Reset`.
 - **HTTP/1.1.** Only the close of the connection can end a response before its end. So the
   connection closes after the bytes that it queued, and it ends with `Kind::Cancelled`.
+
+## Output timeout
+
+A client that stops reading holds its connection and the bytes of its response. So an output of
+which the client takes no byte for 60 seconds ends with `Kind::Deadline`, and its memory comes back:
+
+- **The transport takes no byte.** The connection ends, with each exchange in flight.
+- **An HTTP/2 stream has no credit.** The stream resets with `CANCEL`, and the connection goes on. A
+  stream that waits only for the other streams does not end.
+
+Each byte that the client takes starts the time again, so a slow client gets its whole response. The
+end comes between one and two times the time after the last byte.
+
+`server.output_timeout(Some(time))` changes the time of a connection, and `None` turns it off. On a
+binding, call it on the `Http` that you make for each connection. Give a longer time to a client that
+stops for a minute, for example a stream whose consumer pauses. The default is that of `send_timeout`
+in nginx.
 
 ## Close
 
@@ -386,6 +406,7 @@ a 204 or 304 response, ends its stream at the head.
 | A time or a deadline on another clock | `Misuse` | `the time is not on the clock of the server`, or `the deadline is not on the clock of the server` |
 | The TLS handshake did not complete before the head timeout | `Deadline` | `the TLS handshake did not complete before its deadline` |
 | The client selected another protocol over TLS | `Unsupported` | `ALPN selected a protocol other than HTTP/1.1 and HTTP/2` |
+| The client took no byte of an output for the [output timeout](#output-timeout) | `Deadline` | `the client took no byte of the output within the output timeout` |
 | The shutdown deadline came first | `Deadline`, in `cleanup` | `the shutdown deadline came before the connection closed` |
 | The transport failed | `Partial` | `the transport failed before the connection closed` |
 | Your handler cancelled the response | `Cancelled` | `the application cancelled the response` |

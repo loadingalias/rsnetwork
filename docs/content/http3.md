@@ -59,9 +59,10 @@ async fn start(
 ```
 
 The example permits one TCP connection and one QUIC connection per worker. It limits each received HTTP/3 body to 1 MiB.
-Set `listener.options` for UDP and `listener.max_age` for the [advertisement](server.md#advertise-http3).
+Set `listener.options` for UDP, and `listener.output_timeout` for the [output timeout](server.md#output-timeout).
+`listener.max_age` is the time of the [advertisement](server.md#advertise-http3), 24 hours by default.
+A handler can supply its own `alt-svc` field.
 On Linux, `listener.xdp` takes the datagrams with no network stack: see [AF_XDP](xdp.md).
-The default is 24 hours. A handler can supply its own `alt-svc` field.
 
 Use the [movable start call](rsasync.md#serve-all-three-http-versions) with the same listener and handler for the movable pool.
 A GET on any version returns status 200 and the five bytes `hello`.
@@ -151,6 +152,8 @@ fn add_http3(
 Give the same handler to `Server::serve`. On HTTP/3, a handler that waits gets a task of its own,
 as on HTTP/2. `server.close(deadline)` drains the connections of both transports, joins each task,
 and closes the endpoint. Its `Report` counts the connections of both.
+`endpoint.output_timeout(Some(time))?` sets the [output timeout](server.md#output-timeout) of each
+connection that starts after it.
 
 From the call of `serve_http3`, each HTTP/1.1 and HTTP/2 response carries
 `alt-svc: h3=":443"; ma=86400`: the UDP port of the endpoint and the `max_age` of the call, in
@@ -285,6 +288,7 @@ The differences from HTTP/1.1 and HTTP/2:
 | --- | --- |
 | Delivery | `Delivery::Complete` means that the peer acknowledged each body byte and the end of the stream. `accepted` counts the body bytes in the acknowledged prefix of the stream. While frames are in flight, it can be low by their frame headers, at most 9 bytes each. A client that stops the response makes the delivery `Partial` with `Kind::Partial` |
 | Cancel | `cancel` resets the stream with `H3_REQUEST_CANCELLED`, and the connection goes on |
+| Output timeout | A response that gets no credit resets with `H3_REQUEST_CANCELLED`, and the connection goes on. The idle timeout of QUIC ends the connection of a client that is silent |
 | Stop by the client | A client can stop the response at any time. Before `request` gives the request, the server rejects it with `H3_REQUEST_REJECTED`, and the application does not see it. After that, each call of the response refuses with `Kind::Partial`, and a `100` that the request waits for does not go out. The connection goes on |
 | Request body limit | A request whose length passes `body_bytes` resets with `H3_EXCESSIVE_LOAD`, and the application does not see it. A body that passes it later ends `Outcome::Malformed`, and its stream resets |
 | Shutdown | `shutdown` sends GOAWAY. A request that the application did not see resets with `H3_REQUEST_REJECTED`, and the client can send it again. After the drain, the server closes QUIC with `H3_NO_ERROR` |

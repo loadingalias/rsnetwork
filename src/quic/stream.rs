@@ -1527,6 +1527,17 @@ impl Streams {
         Ok(send.max.saturating_sub(send.offset + send.queued))
     }
 
+    /// The bytes of stream `id` in packets, and the limit of the peer that its next byte waits for: of the
+    /// stream, or of the connection, whose last `reserve` bytes are for other streams. `None` while a byte
+    /// of this end can still go in a packet.
+    pub(super) fn starved(&self, id: StreamId, reserve: u64) -> Option<(u64, u64)> {
+        let send = self.slots[self.open_slot(id).ok()?].send.as_ref()?;
+        if send.offset == send.max {
+            return Some((send.offset, send.max));
+        }
+        (self.send_queued == 0 && self.connection_credit() <= reserve).then_some((send.offset, self.send_max))
+    }
+
     /// The available send bytes after a reservation for other streams: none while the budget has no
     /// room for one more region. An ended direction gives `None`.
     pub(super) fn send_room(

@@ -39,7 +39,7 @@ mod fixtures;
 #[cfg(feature = "os-entropy")]
 use fixtures::tls::{TLS, client_config, server_config};
 use fixtures::{
-    BODY, CLIENT_LIMITS, ENDPOINT, H2, QUEUE, TURN, at, budget, clock, get, give, later, ok, own_regions, take,
+    BODY, CLIENT_LIMITS, ENDPOINT, H2, QUEUE, TURN, at, budget, clock, end_of, get, give, later, ok, own_regions, take,
 };
 
 /// A server of HTTP/2 with prior knowledge.
@@ -50,6 +50,8 @@ const SERVER_LIMITS: Limits = Limits {
 
 /// The size of a DATA frame of the send scheduler: 16,384 bytes.
 const FRAME: usize = 1 << 14;
+/// A response that needs the credit of the client 16 times.
+const LARGE: usize = 1 << 20;
 
 /// An HTTP/2 client and server of the core, and the transport between them.
 struct Pair {
@@ -85,6 +87,22 @@ impl Pair {
         give(&mut self.server, bytes);
         let bytes = take(&mut self.server);
         give(&mut self.client, bytes);
+    }
+
+    /// A pair over TCP, and one over TLS.
+    fn each() -> Vec<Self> {
+        vec![
+            Self::plain(),
+            #[cfg(feature = "os-entropy")]
+            Self::tls(),
+        ]
+    }
+
+    /// The bytes of the client reach the server, and the answer of the server reaches the client.
+    fn turn(&mut self, now: Instant) {
+        self.transport(now);
+        assert!(self.server.request(now).unwrap().is_none());
+        self.transport(now);
     }
 
     /// Sends `request` at `now`, with the transport between the tries.
@@ -141,13 +159,40 @@ impl Pair {
         panic!("the body did not end after 64 calls");
     }
 
-    /// Sends a whole response of `body` to `stream`.
-    fn answer(&mut self, stream: Stream, body: &[u8], now: Instant) {
+    /// The client reads the body of `stream` from the time `ms`: one time in each 30 seconds, it takes what arrived.
+    /// Gives the time of the end. At each of these times, `check` examines the server.
+    fn read_slowly(&mut self, stream: Stream, mut ms: u64, check: impl Fn(&Http, u64)) -> u64 {
+        let mut region = WriteLoan::new(Vec::with_capacity(LARGE));
+        for _ in 0..64 {
+            let collected = self.client.collect(stream, at(ms), &mut region).unwrap();
+            if !matches!(collected, Collect::More) {
+                assert_matches!(
+                    collected,
+                    Collect::Complete(None),
+                    "after {} bytes",
+                    region.filled().len()
+                );
+                assert_eq!(region.filled().len(), LARGE);
+                return ms;
+            }
+            // The credit of the client goes to the server, and then the bytes that it permits come.
+            self.turn(at(ms));
+            check(&self.server, ms);
+            ms += 30_000;
+        }
+        panic!("the body did not end after 64 parts");
+    }
+
+    /// Sends a whole response of `body` to `stream`. Gives the owner of its bytes.
+    fn answer(&mut self, stream: Stream, body: &[u8], now: Instant) -> Arc<[u8]> {
+        let owner: Arc<[u8]> = body.into();
         assert!(self.server.respond(stream, &ok(Some(body.len() as u64)), now).unwrap());
         if !body.is_empty() {
-            self.server.write(stream, &Lease::from(body.to_vec()), now).unwrap();
+            let body = Lease::from_owner(Arc::clone(&owner), body.len()).unwrap();
+            self.server.write(stream, &body, now).unwrap();
             self.server.finish(stream, now).unwrap();
         }
+        owner
     }
 }
 
@@ -234,11 +279,7 @@ fn http_conversion_mounts_a_caller_driven_http2_handler_over_cleartext_and_tls()
 
 #[test]
 fn one_server_turn_wakes_each_stream_of_the_receive_and_keeps_the_requests_in_order() {
-    for mut pair in [
-        Pair::plain(),
-        #[cfg(feature = "os-entropy")]
-        Pair::tls(),
-    ] {
+    for mut pair in Pair::each() {
         for _ in 0..8 {
             pair.transport(at(0));
             assert!(pair.server.request(at(0)).unwrap().is_none());
@@ -426,11 +467,7 @@ fn a_complete_delivery_needs_each_byte_and_a_reset_after_the_finish_makes_it_par
 /// the GOAWAY, so the response in flight never completes.
 #[test]
 fn a_goaway_drains_the_accepted_streams_and_refuses_new_ones() {
-    for mut pair in [
-        Pair::plain(),
-        #[cfg(feature = "os-entropy")]
-        Pair::tls(),
-    ] {
+    for mut pair in Pair::each() {
         let a = pair.send(&get(b"/a"), later(), at(0));
         let b = pair.send(&get(b"/b"), later(), at(0));
         // The server takes the first request. The second one arrives, and the application does
@@ -761,6 +798,97 @@ fn a_deadline_resets_its_stream_at_the_next_drive_also_with_no_call_of_its_own()
         Err(error) if error.kind() == Kind::Partial
     );
     assert!(pair.client.response(quick, at(1_000)).unwrap().is_none());
+}
+
+/// A client that does not read one of its responses gives that stream no credit. The stream ends, and its body comes
+/// back. The connection goes on, and a slow client gets its whole response after eight times the output timeout.
+#[test]
+fn a_stream_with_no_credit_for_the_output_timeout_resets_and_the_others_go_on() {
+    let mut pair = Pair::plain();
+    let deadline = Deadline::at(at(3_600_000));
+    let [unread, read] = [&b"/unread"[..], b"/read"].map(|target| pair.send(&get(target), deadline, at(0)));
+    let [stalled, slow] = [pair.request(at(0)).0, pair.request(at(0)).0];
+    let [body, _] = [stalled, slow].map(|stream| pair.answer(stream, &[b'x'; LARGE], at(0)));
+    pair.response(read, at(0)).unwrap();
+    pair.response(unread, at(0)).unwrap();
+    pair.read_slowly(read, 0, |server, ms| match (ms, server.delivery(stalled)) {
+        (..60_000, delivery) => assert_matches!(delivery, Some(Delivery::Sending { .. })),
+        (120_000.., delivery) => {
+            assert_matches!(
+                delivery,
+                Some(Delivery::Partial { finished: true, error, .. }) if error.kind() == Kind::Deadline
+            );
+            assert_eq!(Arc::strong_count(&body), 1, "the server holds the body");
+        }
+        _ => {}
+    });
+    let cancel = u64::from(ErrorCode::CANCEL.0);
+    assert_matches!(
+        pair.collect(unread, at(3_000_000)).1,
+        Collect::Interrupted(Outcome::Reset(Some(code))) if code == cancel
+    );
+}
+
+/// The wrong implementation that this test catches: a limit on the time without credit. A response that waits behind
+/// a more urgent one (RFC 9218) then ends, although the client takes each byte that it gets.
+#[test]
+fn a_stream_that_waits_for_its_turn_does_not_end_at_the_output_timeout() {
+    // The streams of this client share less credit than one of them can use.
+    let h2 = h2::Limits {
+        settings: h2::Settings {
+            initial_window_size: 1 << 20,
+            ..H2.settings
+        },
+        connection_window: 65_535,
+        ..H2
+    };
+    let limits = client::Limits { h2, ..CLIENT_LIMITS };
+    let mut pair = Pair {
+        client: client::Http2::plain(limits, clock(), &budget()).unwrap(),
+        ..Pair::plain()
+    };
+    let deadline = Deadline::at(at(3_600_000));
+    let [urgent, late] = [&b"u=0"[..], b"u=7"].map(|value| {
+        let fields = [Field::new(b"priority", value).unwrap()];
+        pair.send(
+            &Request {
+                fields: &fields,
+                ..get(b"/")
+            },
+            deadline,
+            at(0),
+        )
+    });
+    for stream in [pair.request(at(0)).0, pair.request(at(0)).0] {
+        pair.answer(stream, &[b'x'; LARGE], at(0));
+    }
+    pair.response(urgent, at(0)).unwrap();
+    pair.response(late, at(0)).unwrap();
+    let ms = pair.read_slowly(urgent, 0, |_, _| {});
+    assert!(ms > 2 * 60_000);
+    pair.read_slowly(late, ms, |_, _| {});
+}
+
+/// A handler can answer long after the last drive of its connection, and its calls give the time of that drive. The
+/// output timeout starts at the next drive, and not at that time. The connection ends after one to two times the
+/// timeout.
+#[test]
+fn a_client_that_takes_no_byte_of_http2_for_the_output_timeout_loses_its_connection() {
+    for mut pair in Pair::each() {
+        pair.send(&get(b"/"), later(), at(0));
+        let (stream, _) = pair.request(at(0));
+        pair.turn(at(0));
+        pair.answer(stream, &[b'x'; LARGE], at(0));
+        assert!(pair.server.request(at(100_000)).unwrap().is_none());
+        assert_matches!(pair.server.delivery(stream), Some(Delivery::Sending { .. }));
+        let end = end_of(&mut pair.server, at(100_000)).as_nanos() / 1_000_000;
+        assert!((160_000..=220_000).contains(&end), "{end} ms");
+        assert_matches!(pair.server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Deadline);
+        assert_matches!(
+            pair.server.delivery(stream),
+            Some(Delivery::Partial { finished: true, error, .. }) if error.kind() == Kind::Deadline
+        );
+    }
 }
 
 #[cfg(feature = "os-entropy")]

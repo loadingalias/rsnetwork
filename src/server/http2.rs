@@ -13,7 +13,7 @@ use rstypes::buffer::{Backing, Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{Deadline, Instant};
 
-use super::{BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response};
+use super::{BodyEnd, Delivery, Expect, Http, Limits, Protocol, Response, STALLED};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NO_PLACE, NOT_OPEN, Outbound, grow, misuse, places, queued, rest};
 use crate::h2::flow::{Outflow, section};
@@ -22,7 +22,7 @@ use crate::h2::message::{self, CHUNK_WAITS, Refusal};
 use crate::h2::stream::{self, Prefix};
 use crate::h2::{Connection, Event, Message};
 use crate::hpack::{self, FieldLine};
-use crate::link::Link;
+use crate::link::{Link, after};
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 use crate::value::{Field, MethodKind, Status};
@@ -115,6 +115,8 @@ pub(crate) struct Exchange {
     method: MethodKind,
     expect: Expect,
     out: Option<Out>,
+    /// What [`Streams::starved`] gave at the last look, with the body bytes that the transport had accepted.
+    starved: Option<(i64, u64)>,
     /// The code of a reset of the server, which goes when the output queue has room.
     reset: Option<ErrorCode>,
     /// The handler closed the stream.
@@ -136,6 +138,7 @@ impl Default for Exchange {
             method: MethodKind::Other,
             expect: Expect::None,
             out: None,
+            starved: None,
             reset: None,
             closed: false,
             changed: false,
@@ -211,6 +214,8 @@ pub(crate) struct H2 {
     budget: Budget,
     /// The deadline of the connection while it has no stream.
     pub(super) idle: Option<Deadline>,
+    /// The time of the next [`Http::h2_look`], from the first chunk that waits.
+    pub(super) look: Option<Deadline>,
     /// The time of the drive that gave the requests and their body parts.
     pub(super) now: Option<Instant>,
     timeout: Option<Duration>,
@@ -237,6 +242,7 @@ impl H2 {
             _charge: charge,
             budget: budget.clone(),
             idle: None,
+            look: None,
             now: None,
             timeout: limits.head_timeout,
             output_full: false,
@@ -473,9 +479,8 @@ impl H2 {
             self.idle = None;
             return;
         }
-        let Some(timeout) = self.timeout else { return };
         match self.idle {
-            None => self.idle = now.checked_add(timeout).ok().map(Deadline::at),
+            None => self.idle = after(now, self.timeout),
             Some(deadline) if deadline.is_reached(now) == Ok(true) => {
                 self.idle = None;
                 self.goaway = true;
@@ -788,13 +793,14 @@ impl Http {
         };
         let at = given(&connection.streams, stream)?;
         let stream = &connection.streams[at];
-        if !stream.is_open() && stream.app.out.is_none_or(|out| !(out.flow.finished || out.flow.ended)) {
-            return Err(Error::new(
+        match stream.app.out {
+            Some(Out { error: Some(error), .. }) => Err(error),
+            None if !stream.is_open() => Err(Error::new(
                 Kind::Partial,
                 "the stream ended before the end of the response",
-            ));
+            )),
+            _ => Ok(at),
         }
-        Ok(at)
     }
 
     pub(super) fn h2_respond(
@@ -861,7 +867,7 @@ impl Http {
             error: None,
         });
         if chunk {
-            self.h2_send_now();
+            self.h2_send_chunk(at);
         }
         // The head is in the output queue: the output or the next drive moves it.
         Ok(true)
@@ -920,8 +926,41 @@ impl Http {
         let (id, chunk) = (connection.streams[at].id, (Prefix::default(), data));
         out.flow.write((connection, outbound), id, chunk, last)?;
         connection.streams[at].app.out = Some(out);
-        self.h2_send_now();
+        self.h2_send_chunk(at);
         Ok(())
+    }
+
+    /// Flushes the scheduler with the new chunk of the stream at `at`. A chunk that waits starts the looks.
+    fn h2_send_chunk(&mut self, at: usize) {
+        self.h2_send_now();
+        let (connection, h2, _) = h2_of(&mut self.link);
+        if h2.look.is_none() && connection.streams[at].app.out.is_some_and(|out| out.flow.chunk) {
+            h2.look = h2.now.and_then(|now| after(now, self.output_timeout));
+        }
+    }
+
+    /// Ends each response whose chunk waited for the same credit at the look before, when the transport
+    /// accepted no byte of it since. While another chunk waits, the next look comes after the output timeout.
+    pub(super) fn h2_look(&mut self, now: Instant) {
+        let (connection, h2, _) = h2_of(&mut self.link);
+        h2.look = None;
+        for index in 0..connection.streams.len() {
+            let (connection, h2, _) = h2_of(&mut self.link);
+            let at = connection.streams.at(index);
+            let credit = connection.streams.starved(at);
+            let stream = &mut connection.streams[at];
+            let Some(out) = stream.app.out.filter(|out| out.flow.chunk && out.error.is_none()) else {
+                continue;
+            };
+            let starved = credit.map(|credit| (credit, out.accepted + out.partial));
+            if starved.is_some() && starved == stream.app.starved {
+                let id = stream.id;
+                self.h2_cancel(Stream(id.into()), STALLED);
+            } else {
+                stream.app.starved = starved;
+                h2.look = after(now, self.output_timeout);
+            }
+        }
     }
 
     /// Whether the frame slot, or else the slot that `more` gives, has room for one more small response.
@@ -1004,7 +1043,8 @@ impl Http {
         Ok(true)
     }
 
-    pub(super) fn h2_cancel(&mut self, stream: Stream) {
+    /// Resets `stream` with `CANCEL`, and ends its response with `error`.
+    pub(super) fn h2_cancel(&mut self, stream: Stream, error: Error) {
         let (connection, h2, _) = h2_of(&mut self.link);
         let Some(at) = find(&connection.streams, stream) else {
             return;
@@ -1019,9 +1059,9 @@ impl Http {
         }
         place.refuse(ErrorCode::CANCEL, Outcome::Cancelled);
         if let Some(out) = &mut place.app.out {
-            out.error = Some(Error::new(Kind::Cancelled, "the application cancelled the response"));
+            out.error = Some(error);
         }
-        h2.mark(at, &mut place.app);
+        h2.change(at, &mut place.app);
     }
 
     pub(super) fn h2_prioritize(&mut self, stream: Stream, priority: Priority) {

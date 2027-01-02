@@ -141,7 +141,8 @@ urgency 0, so they go before each response.
 A slow consumer at the peer: the peer gives no more credit to its stream, so the stream leaves the
 schedule. The other streams go on, also when the slow stream has the highest urgency, and the
 stream keeps only its chunk, a view of your region. The engine has no deadline for it. Bound its
-time with your own deadline, and then reset the stream.
+time with your own deadline, and then reset the stream. `server::Http` does this with its
+[output timeout](server.md#output-timeout).
 
 A slow consumer of yours: it holds the bytes that it received until it calls `release`. The peer
 can fill the window of a stream with no WINDOW_UPDATE, so a consumer that releases nothing holds

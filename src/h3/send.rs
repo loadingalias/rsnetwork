@@ -134,6 +134,10 @@ impl Output {
         self.starved = Some(units);
         Ok(false)
     }
+    /// The credit of the connection that no request uses.
+    fn request_reserve(&self) -> u64 {
+        self.flow_reserve.saturating_add(self.encoder_pending)
+    }
     pub(super) fn started(&self) -> bool {
         self.critical[DECODER].id.is_some()
     }
@@ -555,6 +559,17 @@ impl Connection {
         self.out.went.take()
     }
 
+    /// Whether a frame waits for QUIC.
+    pub(crate) fn waits(&self) -> bool {
+        !self.out.writes.is_empty()
+    }
+
+    /// The bytes of request `id` in packets, and the limit of the peer that its next byte waits for, or `None`
+    /// when it waits for no credit.
+    pub(crate) fn starved(&self, q: &quic::Connection, id: StreamId) -> Option<(u64, u64)> {
+        q.starved(id, self.out.request_reserve())
+    }
+
     /// Queues one DATA frame of any length. Its payload keeps its original backing until QUIC
     /// releases it. QUIC takes the frame in parts as its send limit has room.
     pub fn data(&mut self, id: StreamId, data: &Lease, end: bool) -> Result<(), Error> {
@@ -740,10 +755,7 @@ impl Connection {
         let (storage, flow) = match critical {
             Some(ENCODER) => (0, 0),
             Some(_) => (0, self.out.encoder_pending),
-            None => (
-                self.out.storage_reserve,
-                self.out.flow_reserve.saturating_add(self.out.encoder_pending),
-            ),
+            None => (self.out.storage_reserve, self.out.request_reserve()),
         };
         let Some(room) = q.send_room(w.id, storage, flow)? else {
             // QUIC has stopped this direction. Its STOP_SENDING event discards this write.

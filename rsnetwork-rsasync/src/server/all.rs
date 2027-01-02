@@ -17,7 +17,7 @@ use rsnetwork::bind::quic::{Forwards, Workers, http3};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::host::Pools;
 use rsnetwork::quic;
-use rsnetwork::server::{Advertisement, AltSvc, Http as Core};
+use rsnetwork::server::{Advertisement, AltSvc, Http as Core, OUTPUT_TIMEOUT};
 use rsnetwork::time::Deadline;
 
 use super::{Counts, Ending, Event, Signal, Tally, run};
@@ -42,6 +42,9 @@ pub struct Http3Listener<M> {
     pub options: UdpOptions,
     /// How long a client can use the HTTP/3 advertisement. The default is 24 hours.
     pub max_age: Duration,
+    /// The [output timeout](rsnetwork::server::Http3::output_timeout) of each HTTP/3 connection. The
+    /// default is [`OUTPUT_TIMEOUT`].
+    pub output_timeout: Option<Duration>,
     /// The interface whose datagrams the server takes past the network stack of Linux. The local
     /// worker `i` takes the receive queue `i`, so with fewer queues than workers, the first workers
     /// get each QUIC connection. The movable pool takes the queue 0. The server must have the address
@@ -74,6 +77,7 @@ impl<M: Fn(u64) -> Result<quic::Endpoint, Error>> Http3Listener<M> {
         Self {
             options: UdpOptions::default(),
             max_age: Duration::from_hours(24),
+            output_timeout: Some(OUTPUT_TIMEOUT),
             #[cfg(all(
                 feature = "xdp",
                 target_os = "linux",
@@ -237,7 +241,8 @@ impl local::Server {
         let shared = Shared::new(handle.workers());
         let prepare = {
             let (shared, handler) = (shared.clone(), handler.clone());
-            move |index, endpoint| {
+            move |index, endpoint: Endpoint<_>| {
+                endpoint.output_timeout(http3.output_timeout)?;
                 let tally = Tally::<rsasync::local::TcpStream>::new(accept.connections_max, None).ok_or(NO_ROOM)?;
                 let handler = handler.clone();
                 Ok(accept_quic(
@@ -327,6 +332,7 @@ impl movable::Server {
         let socket = Socket::bind(address, http3.options).await?;
         let socket = socket.on_queue(http3.interface(), 0, http3.pools.budget())?;
         let endpoint = Endpoint::http3_server(socket, (http3.make)(0)?, http3.settings, http3.pools)?;
+        endpoint.output_timeout(http3.output_timeout)?;
         let tally = Tally::<rsasync::movable::TcpStream>::new(connections_max, None).ok_or(NO_ROOM)?;
         let serve = {
             let handler = handler.clone();

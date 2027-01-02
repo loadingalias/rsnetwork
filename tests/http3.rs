@@ -18,6 +18,7 @@ type Net = quic_path::Memory;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::assert_matches;
+use std::sync::Arc;
 
 use quic_path::{Pair, Setup, budget, driven_at, give_at, ms, sent_at, squeeze};
 use rsnetwork::body::{Collect, Outcome, Part, Read};
@@ -40,6 +41,8 @@ use fixtures::{get, later, ok};
 const BODY_BYTES: u64 = 1 << 20;
 /// A response that one congestion window does not hold.
 const LARGE: usize = 256 << 10;
+/// A response that needs the credit of [`Duo::narrow`] 16 times.
+const LONG: usize = 1 << 20;
 /// A response that goes as a copy after its head.
 const SMALL: usize = 1000;
 /// The receive window of a stream, and the send limit of a connection, of [`Duo::narrow`].
@@ -210,6 +213,52 @@ impl Duo {
             }
         }
         panic!("the body did not end after 64 calls");
+    }
+
+    /// Takes a request for each of `sent`, and answers it with a whole response of `len` bytes. The heads go first,
+    /// because one body can take all the credit of the client. Gives each stream, and the owner of its bytes.
+    fn answer_all(&mut self, sent: &[Stream], len: usize) -> Vec<(Stream, Arc<[u8]>)> {
+        let streams: Vec<_> = sent.iter().map(|_| self.request(ms(0)).0).collect();
+        for &stream in &streams {
+            let head = ok(Some(len as u64));
+            assert!(self.server.respond(&mut self.sq, stream, &head, ms(0)).unwrap());
+        }
+        for &stream in sent {
+            self.response(stream, ms(0)).unwrap();
+        }
+        let bodies = streams.into_iter().map(|stream| {
+            let owner: Arc<[u8]> = vec![b'x'; len].into();
+            let body = Lease::from_owner(Arc::clone(&owner), len).unwrap();
+            self.server.write(&mut self.sq, stream, &body, ms(0)).unwrap();
+            self.server.finish(&mut self.sq, stream, ms(0)).unwrap();
+            (stream, owner)
+        });
+        bodies.collect()
+    }
+
+    /// The client reads a body of `len` bytes from each of `streams`: two times in each second, it takes what
+    /// arrived. Gives the milliseconds until the last end. At each of these times, `check` examines the server.
+    fn read_slowly(&mut self, streams: &[Stream], len: usize, check: impl Fn(&Http3, u64)) -> u64 {
+        let mut bodies: Vec<_> = streams
+            .iter()
+            .map(|&stream| (stream, WriteLoan::new(Vec::with_capacity(len))))
+            .collect();
+        for at in (0..64 * 500).step_by(500) {
+            bodies.retain_mut(|(stream, body)| {
+                match self.client.collect(&mut self.cq, *stream, ms(at), body).unwrap() {
+                    Collect::More => return true,
+                    Collect::Complete(None) => assert_eq!(body.filled().len(), len),
+                    end => panic!("{stream:?} ended with {end:?} after {} bytes", body.filled().len()),
+                }
+                false
+            });
+            if bodies.is_empty() {
+                return at;
+            }
+            self.transport(ms(at));
+            check(&self.server, at);
+        }
+        panic!("{} bodies did not end", bodies.len());
     }
 
     /// The parts of the body of `stream` at the server until its end.
@@ -1161,6 +1210,48 @@ fn responses_go_by_urgency_and_share_the_connection_only_when_incremental() {
         duo.flight(ms(0));
         assert_eq!(duo.heads(&streams, ms(0)), expected, "{fields:?}");
     }
+}
+
+/// A client that does not read one of its responses gives that stream no credit. The stream ends, and its body comes
+/// back. The connection goes on, and a slow client gets its whole response after eight times the output timeout.
+#[test]
+fn a_stream_with_no_credit_for_the_output_timeout_resets_and_the_others_go_on() {
+    let mut duo = Duo::narrow();
+    duo.server.output_timeout(Some(Duration::from_secs(1)));
+    let [unread, read] = [&b"/unread"[..], b"/read"].map(|target| duo.send(&get(target), later(), ms(0)));
+    let (stalled, body) = duo.answer_all(&[unread, read], LONG).swap_remove(0);
+    duo.read_slowly(&[read], LONG, |server, at| match (at, server.delivery(stalled)) {
+        (..1_000, delivery) => assert_matches!(delivery, Some(Delivery::Sending { .. })),
+        (2_000.., delivery) => {
+            assert_matches!(
+                delivery,
+                Some(Delivery::Partial { finished: true, error, .. }) if error.kind() == Kind::Deadline
+            );
+            assert_eq!(Arc::strong_count(&body), 1, "the server holds the body");
+        }
+        _ => {}
+    });
+    assert_matches!(
+        duo.collect(unread, ms(20_000)).1,
+        Collect::Interrupted(Outcome::Reset(Some(code))) if code == Code::RequestCancelled as u64
+    );
+}
+
+/// The wrong implementation that this test catches: a limit on the time in which a stream sends no byte. A response
+/// that waits for the others then ends, although the client takes each byte that it gets.
+#[test]
+fn a_stream_that_waits_for_its_turn_does_not_end_at_the_output_timeout() {
+    // Each response can use all the credit that the responses share.
+    let transport = quic::Limits {
+        data_bytes_max: WINDOW as u64,
+        ..quic::Limits::DEFAULT
+    };
+    let (mut duo, _) = Duo::unstarted(h3::Limits::default(), transport);
+    duo.server.output_timeout(Some(Duration::from_secs(1)));
+    duo.transport(ms(0));
+    let streams: Vec<_> = (0..8).map(|_| duo.send(&get(b"/"), later(), ms(0))).collect();
+    duo.answer_all(&streams, LARGE);
+    duo.read_slowly(&streams, LARGE, |_, _| {});
 }
 
 #[test]

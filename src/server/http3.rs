@@ -2,20 +2,21 @@
 //! one QUIC connection.
 
 use core::mem;
+use core::time::Duration;
 use std::collections::VecDeque;
 
 use rstypes::buffer::{Buffer as _, BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{BodyEnd, Closed, Delivery, Expect, Response};
+use super::{BodyEnd, CANCELLED, Closed, Delivery, Expect, OUTPUT_TIMEOUT, Response, STALLED};
 use crate::body::{Collect, Inflow, Outcome, Part, Read};
 use crate::drive::{Error, Kind, NO_PLACE, NOT_OPEN, grow, misuse, places, rest};
 use crate::h1;
 use crate::h2::message::{self, CHUNK_WAITS};
 use crate::h3::{self, Code, Event, Step, TURNS_MAX, each_end};
 use crate::hpack::FieldLine;
-use crate::link::earliest;
+use crate::link::{after, earliest};
 use crate::message::{RequestHead, Stream, Version};
 use crate::priority::Priority;
 use crate::quic::{self, StreamId};
@@ -25,7 +26,6 @@ use crate::watch::{Waits, Watch};
 
 const SHORT: Error = misuse("the body is shorter than the length of the response");
 const STOPPED: Error = Error::new(Kind::Partial, "the client stopped the response");
-const CANCELLED: Error = Error::new(Kind::Cancelled, "the application cancelled the response");
 
 /// Where the request of a stream is.
 #[derive(Debug)]
@@ -74,6 +74,8 @@ struct Exchange {
     complete: bool,
     /// A frame of the stream waits for QUIC.
     chunk: bool,
+    /// What [`h3::Connection::starved`] gave at the last look.
+    starved: Option<(u64, u64)>,
     /// The server ends the stream with this code at the next drive.
     cancel: Option<Code>,
     /// The handler closed the stream.
@@ -109,11 +111,22 @@ impl Exchange {
             acknowledged: 0,
             complete: false,
             chunk: false,
+            starved: None,
             cancel: None,
             closed: false,
             stopped: false,
             listed: Listed::default(),
         }
+    }
+
+    /// Ends the exchange with `error`. Its stream resets at the next drive.
+    fn cancel(&mut self, watch: &Watch, error: Error) {
+        // The reset goes before the end of the request body.
+        if self.cancel.is_none() {
+            watch.reset(self.stream());
+        }
+        self.cancel = Some(Code::RequestCancelled);
+        self.end(Outcome::Cancelled, error);
     }
 
     /// Ends the request body with `outcome`, and the response with `error` when the peer has not
@@ -166,6 +179,9 @@ pub struct Http3 {
     budget: Budget,
     body_bytes: u64,
     shutdown: Option<Deadline>,
+    output_timeout: Option<Duration>,
+    /// The time of the next [`look`](Self::look), while a frame waits for QUIC.
+    look: Option<Deadline>,
     /// The GOAWAY of a shutdown waits for the critical streams.
     goaway: bool,
     failure: Option<Error>,
@@ -199,6 +215,8 @@ impl Http3 {
             budget: budget.clone(),
             body_bytes,
             shutdown: None,
+            output_timeout: Some(OUTPUT_TIMEOUT),
+            look: None,
             goaway: false,
             failure: None,
             cleanup: None,
@@ -232,12 +250,20 @@ impl Http3 {
         Ok(())
     }
 
-    /// The time to drive the server with no event: of the shutdown, and of its rest.
+    /// The time to drive the server with no event: of the shutdown, of a response that waits for the client,
+    /// and of its rest.
     pub fn deadline(&self) -> Option<Deadline> {
         if self.ended {
             return None;
         }
-        earliest(self.shutdown.filter(|_| self.cleanup.is_none()), self.h3.deadline())
+        earliest(earliest(self.shutdown, self.look), self.h3.deadline())
+    }
+
+    /// Sets the most time in which the client gives no credit to a response that waits for it, as
+    /// [`Http::output_timeout`](super::Http::output_timeout) does. The stream of the response resets with
+    /// `H3_REQUEST_CANCELLED`, and the connection goes on.
+    pub fn output_timeout(&mut self, timeout: Option<Duration>) {
+        self.output_timeout = timeout;
     }
 
     /// Gives the next request head and its stream, or `None` when none arrived. Refuses as
@@ -482,16 +508,10 @@ impl Http3 {
             return;
         };
         let exchange = &mut self.exchanges[index];
-        if !matches!(exchange.stage, Stage::Given) || exchange.complete {
-            return;
+        if matches!(exchange.stage, Stage::Given) && !exchange.complete {
+            exchange.cancel(&self.watch, CANCELLED);
+            self.exchanges.touch(index);
         }
-        // The reset goes before the end of the request body.
-        if exchange.cancel.is_none() {
-            self.watch.reset(stream);
-        }
-        exchange.cancel = Some(Code::RequestCancelled);
-        exchange.end(Outcome::Cancelled, CANCELLED);
-        self.exchanges.touch(index);
     }
 
     /// A write of `stream` waits for the frame before.
@@ -618,11 +638,9 @@ impl Http3 {
     fn live(&self, stream: Stream) -> Result<usize, Error> {
         let index = self.given(stream)?;
         let exchange = &self.exchanges[index];
-        if exchange.cancel.is_some() {
-            return Err(CANCELLED);
-        }
         match exchange.out {
             Some(Out { error: Some(error), .. }) => Err(error),
+            _ if exchange.cancel.is_some() => Err(CANCELLED),
             None if exchange.stopped => Err(STOPPED),
             _ => Ok(index),
         }
@@ -711,6 +729,9 @@ impl Http3 {
                         self.exchanges.rest();
                         rest(&mut self.fresh);
                     }
+                    if self.look.is_none() && self.h3.waits() {
+                        self.look = after(now, self.output_timeout);
+                    }
                     if self.shutdown.is_some() && self.h3.drained() {
                         self.close_quic(q, now);
                     }
@@ -725,14 +746,16 @@ impl Http3 {
         Err(error)
     }
 
-    /// Applies the deadline of the shutdown at `now`.
+    /// Applies the deadlines of the shutdown and of the look at `now`.
     fn tick(&mut self, q: &mut quic::Connection, now: Instant) {
-        if self.ended
-            || self.cleanup.is_some()
-            || self
-                .shutdown
-                .is_none_or(|deadline| deadline.is_reached(now) != Ok(true))
-        {
+        let reached = |deadline: Deadline| deadline.is_reached(now) == Ok(true);
+        if self.ended {
+            return;
+        }
+        if self.look.take_if(|look| reached(*look)).is_some() {
+            self.look(q);
+        }
+        if !self.shutdown.is_some_and(reached) {
             return;
         }
         let error = Error::new(
@@ -745,6 +768,24 @@ impl Http3 {
             true
         });
         self.close_quic(q, now);
+    }
+
+    /// Ends each response whose frame waited for the same credit at the look before, when no byte of it went
+    /// since. While another frame waits, the next look comes after the output timeout.
+    fn look(&mut self, q: &quic::Connection) {
+        let Self {
+            h3, exchanges, watch, ..
+        } = self;
+        exchanges.update(|exchange| {
+            let waits = exchange.chunk && exchange.out.is_some_and(|out| out.error.is_none());
+            let starved = waits.then(|| h3.starved(q, exchange.id)).flatten();
+            let stalled = starved.is_some() && starved == exchange.starved;
+            exchange.starved = starved;
+            if stalled {
+                exchange.cancel(watch, STALLED);
+            }
+            stalled
+        });
     }
 
     /// Closes QUIC with `H3_NO_ERROR`. QUIC then takes no call, and gives this end no event of its

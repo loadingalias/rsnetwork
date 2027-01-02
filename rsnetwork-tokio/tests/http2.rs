@@ -13,8 +13,8 @@ mod peer;
 #[expect(dead_code, reason = "the HTTP/2 cases use only the HTTP/2 helpers and the proxy")]
 mod support;
 use peer::{
-    C31, STARVED, STREAMS, answer_a_batch, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve,
-    starve_a_handshake,
+    C31, STARVED, STREAMS, answer_a_batch, answer_a_slow_client, cancel_a_wait, end_a_stalled_response, frame,
+    hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake,
 };
 
 use core::alloc::Layout;
@@ -38,7 +38,7 @@ use rsnetwork::drive::{Error, Kind};
 use rsnetwork::h2;
 use rsnetwork::h2::frame::ErrorCode;
 use rsnetwork::priority::{Priority, Urgency};
-use rsnetwork::server::{Closed, Delivery};
+use rsnetwork::server::{Cleartext, Closed, Delivery};
 use rsnetwork::tls::RECORD_BYTES_MAX;
 use rsnetwork::value::{Authority, Field, Method, Status, Target};
 use rsnetwork_tokio::server::{Exchange, Http, Report, Server};
@@ -983,6 +983,30 @@ fn a_continuation_flood_ends_the_connection_with_compression_error() {
         assert_eq!(goaway, Some((0x7, 0, [0, 0, 0, 0, 0, 0, 0, 9].to_vec())));
         let report = within(server.close(Clock.deadline(PATIENCE))).await;
         assert_eq!((report.accepted, report.failed), (1, 1));
+    });
+}
+
+#[test]
+fn a_response_whose_client_reads_nothing_ends_at_the_output_timeout() {
+    on_each_runtime(|| async {
+        for cleartext in [Cleartext::Http1, Cleartext::Http2] {
+            let (listener, address) = support::listener().await;
+            let client = TcpStream::connect(address).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let bind = |core| Http::new(core, stream, support::pools(&support::budget())).unwrap();
+            within(end_a_stalled_response(cleartext, client, bind)).await;
+        }
+    });
+}
+
+#[test]
+fn a_slow_client_gets_its_whole_response_after_two_times_the_output_timeout() {
+    on_each_runtime(|| async {
+        let (listener, address) = support::listener().await;
+        let client = TcpStream::connect(address).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let bind = |core| Http::new(core, stream, support::pools(&support::budget())).unwrap();
+        within(answer_a_slow_client(client, bind)).await;
     });
 }
 

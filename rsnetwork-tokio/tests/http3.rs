@@ -4,6 +4,8 @@
 #![cfg(test)]
 #![feature(future_join)]
 
+#[path = "../../tests/binding/h3.rs"]
+mod peer;
 #[expect(dead_code, reason = "these cases use the TLS fixtures, the limits, and the runtimes")]
 mod support;
 
@@ -226,6 +228,15 @@ fn a_stalled_body_meets_its_deadline_and_another_request_of_the_connection_goes_
         drop((slow, quick, held, connection));
         let (client, server) = join!(client.close(0), server.close(0)).await;
         assert_eq!((client, server), (Ok(()), Ok(())));
+    });
+}
+
+#[test]
+fn a_response_whose_client_gives_no_credit_ends_at_the_output_timeout() {
+    on_each_runtime(|| async {
+        let server = endpoint();
+        let case = peer::end_a_stalled_response(&server, connect(server.local_addr()));
+        tokio::time::timeout(PATIENCE, case).await.unwrap();
     });
 }
 

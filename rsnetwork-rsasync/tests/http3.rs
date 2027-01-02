@@ -2,6 +2,8 @@
 #![cfg(test)]
 #![feature(future_join, tcp_linger)]
 
+#[path = "../../tests/binding/h3.rs"]
+mod peer;
 #[expect(dead_code, reason = "these cases use the runtimes, TLS fixtures and HTTP clients")]
 #[macro_use]
 mod support;
@@ -42,14 +44,13 @@ async fn connect<S: Udp>(address: SocketAddr) -> (Endpoint<S>, Http3Client<S>) {
     (endpoint, client)
 }
 
+async fn listening<S: Udp>() -> Endpoint<S> {
+    let listener = listeners(&support::server_with(&[b"h3"]))(0).unwrap();
+    Endpoint::http3_server(bound().await, listener, settings(), pools()).unwrap()
+}
+
 async fn pair<S: Udp>() -> (Endpoint<S>, Http3<S>, Endpoint<S>, Http3Client<S>) {
-    let server = Endpoint::<S>::http3_server(
-        bound().await,
-        listeners(&support::server_with(&[b"h3"]))(0).unwrap(),
-        settings(),
-        pools(),
-    )
-    .unwrap();
+    let server = listening::<S>().await;
     let ((endpoint, client), incoming) = join!(connect::<S>(server.local_addr()), server.accept_http3()).await;
     (server, incoming.unwrap(), endpoint, client)
 }
@@ -195,6 +196,14 @@ each_mode! {
     #[test]
     fn a_body_deadline_stops_one_stream_and_the_peer_acknowledges_the_other() {
         mode::run(|| within(deadline::<mode::Udp>()));
+    }
+
+    #[test]
+    fn a_response_whose_client_gives_no_credit_ends_at_the_output_timeout() {
+        mode::run(|| within(async {
+            let server = listening::<mode::Udp>().await;
+            peer::end_a_stalled_response(&server, connect(server.local_addr())).await;
+        }));
     }
 
     #[test]

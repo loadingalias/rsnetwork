@@ -16,6 +16,7 @@ use rsnetwork::body::{Outcome, Part, Read};
 use rsnetwork::buffer::{Backing, Buffer as _, Lease, WriteLoan};
 use rsnetwork::drive::{Blocked, Kind};
 use rsnetwork::host::{Io as _, Wait};
+use rsnetwork::message::Stream;
 use rsnetwork::server::{Cleartext, Closed, Delivery, Http, Limits, Response};
 use rsnetwork::time::Deadline;
 use rsnetwork::value::{Field, Status};
@@ -27,7 +28,7 @@ use {
     rsnetwork::drive::{Inbound, Outbound, Received},
     rsnetwork::h1::{self, Framing},
     rsnetwork::host::Connection,
-    rsnetwork::message::{RequestHead, Stream},
+    rsnetwork::message::RequestHead,
     rsnetwork::tls::{Closure, Tls},
     rsnetwork::value::{Authority, Method, Target},
 };
@@ -39,7 +40,7 @@ use fixtures::{
     BODY, CLIENT_LIMITS, ENDPOINT, HEAD, TURN, get,
     tls::{TLS, client_config, server_config},
 };
-use fixtures::{SERVER_LIMITS, at, budget, clock, give, ok, own_regions, take};
+use fixtures::{SERVER_LIMITS, at, budget, clock, end_of, give, ok, own_regions, take};
 
 /// The content of a full TLS record: 2^14 bytes (RFC 8446, section 5.1).
 const RECORD: usize = 1 << 14;
@@ -602,6 +603,74 @@ fn a_failed_drain_keeps_the_original_failure() {
     assert_matches!(closed.result, Err(error) if error.kind() == Kind::Malformed);
     assert_matches!(closed.cleanup, Some(error) if error.kind() == Kind::Deadline);
     assert!(!server.outstanding().is_empty(), "the 400 response did not go");
+}
+
+/// A response that no buffer of a transport holds whole: 16 MiB.
+const LARGE: usize = 1 << 24;
+
+/// A server over TCP and one over TLS, each with a whole response of [`LARGE`] bytes to send.
+fn large_responses() -> Vec<(Http, Stream)> {
+    let mut server = plain();
+    give(&mut server, b"GET / HTTP/1.1\r\nhost: a\r\n\r\n");
+    let (stream, _) = server.request(at(0)).unwrap().expect("a request");
+    let mut servers = vec![(server, stream)];
+    #[cfg(feature = "os-entropy")]
+    {
+        let mut server = tls(&[b"http/1.1"]);
+        let (stream, _) = handshake(&mut tls_client(&[b"http/1.1"]), &mut server);
+        servers.push((server, stream));
+    }
+    for (server, stream) in &mut servers {
+        assert!(server.respond(*stream, &ok(Some(LARGE as u64)), at(0)).unwrap());
+        server.write(*stream, &Lease::from(vec![b'x'; LARGE]), at(0)).unwrap();
+        server.finish(*stream, at(0)).unwrap();
+    }
+    servers
+}
+
+/// The transport takes at most `room` bytes of the output of `server`.
+fn take_part(server: &mut Http, mut room: usize) {
+    while room > 0
+        && let Some(output) = server.output(&mut own_regions())
+    {
+        let taken = room.min(output.region.initialized());
+        server.ack(output.id, taken).unwrap();
+        room -= taken;
+    }
+}
+
+/// A client that asks for a large body and then does not read holds its connection and the body. The end of the
+/// output timeout frees both.
+#[test]
+fn a_client_that_takes_no_byte_for_the_output_timeout_loses_its_connection() {
+    for (mut server, stream) in large_responses() {
+        take_part(&mut server, 100_000);
+        // The server sees at its next call that the transport took bytes: the time starts again.
+        assert!(server.request(at(1_000)).unwrap().is_none());
+        assert_eq!(end_of(&mut server, at(1_000)), at(61_000));
+        assert_matches!(server.release(), Some(Closed { result: Err(error), .. }) if error.kind() == Kind::Deadline);
+        assert_matches!(
+            server.delivery(stream),
+            Some(Delivery::Partial { finished: true, error, .. }) if error.kind() == Kind::Deadline
+        );
+    }
+}
+
+/// The wrong implementation that this test catches: a time that starts at the head of the response, which cuts
+/// each long download.
+#[test]
+fn a_client_that_takes_a_part_in_each_half_of_the_output_timeout_gets_the_whole_response() {
+    for (mut server, stream) in large_responses() {
+        for part in 1..=17 {
+            take_part(&mut server, 1 << 20);
+            assert!(server.request(at(30_000 * part)).unwrap().is_none());
+            assert!(server.release().is_none(), "the connection ended after part {part}");
+        }
+        assert_eq!(
+            server.delivery(stream),
+            Some(Delivery::Complete { accepted: LARGE as u64 })
+        );
+    }
 }
 
 #[test]

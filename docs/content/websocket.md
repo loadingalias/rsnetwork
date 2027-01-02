@@ -134,8 +134,9 @@ Each call takes `&socket`, so one task can wait in `next` while others send.
 
 - Call `next` until the socket ends, also when the application only sends. It answers each ping, and
   completes the closing handshake.
-- `send` waits while the peer takes no bytes. A server sends one `Message` to many sockets, or a
-  received message back, with no copy.
+- `send` waits while the peer takes no bytes. At a server, the [output timeout](server.md#output-timeout)
+  ends this wait, and the socket. A server sends one `Message` to many sockets, or a received message
+  back, with no copy.
 - `close` sends the Close frame, drops each message that still arrives, and waits for the Close
   frame of the peer. After it, a client waits at most 2 seconds for the end of the stream.
 - A socket that drops before its end cuts its stream.

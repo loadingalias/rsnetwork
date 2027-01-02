@@ -305,6 +305,8 @@ pub(crate) struct Streams<X> {
     pub(super) last_stream: u32,
     /// The DATA bytes that the endpoint can send on the connection.
     window: i64,
+    /// All the DATA bytes that the peer permitted on the connection until now.
+    given: i64,
     credit: Credit,
     /// The peer's `SETTINGS_INITIAL_WINDOW_SIZE`: the send window of each new stream.
     send_initial: i64,
@@ -353,6 +355,7 @@ impl<X: Default> Streams<X> {
             skips: false,
             last_stream: 0,
             window: i64::from(INITIAL_WINDOW),
+            given: i64::from(INITIAL_WINDOW),
             credit: Credit::new(i64::from(connection_window)),
             send_initial: i64::from(INITIAL_WINDOW),
             recv_initial: i64::from(INITIAL_WINDOW),
@@ -808,6 +811,7 @@ impl<X: Default> Streams<X> {
                 ));
             }
             self.window += increment;
+            self.given = self.given.saturating_add(increment);
             return Ok(None);
         }
         if self.idle(id) {
@@ -1102,6 +1106,17 @@ impl<X: Default> Streams<X> {
     /// a stream, and the connection window has credit.
     pub(super) fn ready(&self) -> bool {
         !self.schedule.is_empty() && self.window > 0
+    }
+
+    /// The credit that the chunk of the stream at `at` waits for: 0 for the window of the stream, or
+    /// all the credit of the connection until now. `None` when no chunk waits, or it has credit.
+    pub(crate) fn starved(&self, at: usize) -> Option<i64> {
+        let Stream { body, window, .. } = &self[at];
+        match body {
+            Body::Chunk { .. } if *window <= 0 => Some(0),
+            Body::Chunk { .. } if self.window <= 0 => Some(self.given),
+            _ => None,
+        }
     }
 
     /// The next DATA frame of the scheduler: the front stream of the schedule sends at most

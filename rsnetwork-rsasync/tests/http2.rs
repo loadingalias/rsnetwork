@@ -18,8 +18,8 @@ mod support;
 #[path = "../../tests/binding/h2.rs"]
 mod peer;
 use peer::{
-    C31, STARVED, STREAMS, answer_a_batch, cancel_a_wait, frame, hold_each_slot, preface, rapid_reset, raw, starve,
-    starve_a_handshake,
+    C31, STARVED, STREAMS, answer_a_batch, answer_a_slow_client, cancel_a_wait, end_a_stalled_response, frame,
+    hold_each_slot, preface, rapid_reset, raw, starve, starve_a_handshake,
 };
 
 use core::alloc::Layout;
@@ -39,7 +39,7 @@ use rsnetwork::client::{Operation, Request};
 use rsnetwork::drive::{Error, Kind};
 use rsnetwork::h2;
 use rsnetwork::host::Pools;
-use rsnetwork::server::{self, Closed, Delivery};
+use rsnetwork::server::{self, Cleartext, Closed, Delivery};
 use rsnetwork::tls::RECORD_BYTES_MAX;
 use rsnetwork::value::{Field, Method, Status, Target};
 use rsnetwork_rsasync::server::{Exchange, Http, Report};
@@ -232,7 +232,7 @@ each_mode! {
         let make = || {
             let limits = server::Limits {
                 h2: DUPLEX,
-                cleartext: server::Cleartext::Http2,
+                cleartext: Cleartext::Http2,
                 ..support::server_limits()
             };
             server::Http::plain(limits, Clock.domain(), &support::budget())
@@ -597,6 +597,30 @@ each_mode! {
             let stream = mode::accept(&mut listener).await;
             let bind = |core| Socket::new(core, stream, support::pools()).unwrap();
             within(hold_each_slot(client, bind)).await;
+        });
+    }
+
+    #[test]
+    fn a_response_whose_client_reads_nothing_ends_at_the_output_timeout() {
+        mode::run(|| async {
+            for cleartext in [Cleartext::Http1, Cleartext::Http2] {
+                let (mut listener, address) = mode::listener().await;
+                let client = TcpStream::connect(address).unwrap();
+                let stream = mode::accept(&mut listener).await;
+                let bind = |core| Http::new(core, stream, support::pools()).unwrap();
+                within(end_a_stalled_response(cleartext, client, bind)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_slow_client_gets_its_whole_response_after_two_times_the_output_timeout() {
+        mode::run(|| async {
+            let (mut listener, address) = mode::listener().await;
+            let client = TcpStream::connect(address).unwrap();
+            let stream = mode::accept(&mut listener).await;
+            let bind = |core| Http::new(core, stream, support::pools()).unwrap();
+            within(answer_a_slow_client(client, bind)).await;
         });
     }
 
@@ -1157,7 +1181,7 @@ each_mode! {
             // only the response of the second exchange can wake the loop.
             let limits = server::Limits {
                 head_timeout: None,
-                cleartext: server::Cleartext::Http2,
+                cleartext: Cleartext::Http2,
                 ..support::server_limits()
             };
             let core = server::Http::plain(limits, Clock.domain(), &support::budget()).unwrap();

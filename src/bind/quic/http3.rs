@@ -10,6 +10,7 @@ use core::fmt;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 #[cfg(feature = "http")]
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use rstypes::buffer::{BufferMut, Lease, WriteLoan};
 use rstypes::capacity::{Budget, Permit};
 use rstypes::time::{ClockDomain, Deadline, Instant};
 
-use super::{Connection, Driver, End, Endpoint, Socket, Wakers, charge};
+use super::{Connection, Driver, End, Endpoint, LAYER, Socket, Wakers, charge, locked};
 use crate::bind::Share;
 #[cfg(feature = "http")]
 use crate::bind::server::Incoming as StreamIncoming;
@@ -125,11 +126,12 @@ pub(super) struct Layer {
 impl Layer {
     pub(super) fn server(
         transport: &mut quic::Connection,
-        settings: Settings,
+        (settings, output_timeout): (Settings, Option<Duration>),
         clock: ClockDomain,
     ) -> Result<Box<Self>, Error> {
         let budget = transport.budget().clone();
-        let server = server::Http3::new(transport, settings.limits, settings.body_bytes, clock, &budget)?;
+        let mut server = server::Http3::new(transport, settings.limits, settings.body_bytes, clock, &budget)?;
+        server.output_timeout(output_timeout);
         Self::boxed(Core::Server(server), &budget)
     }
 
@@ -330,6 +332,17 @@ impl<S: Socket> Endpoint<S> {
         pools: Pools,
     ) -> Result<(Self, Driver<S>), Error> {
         Self::grouped(socket, listener, workers, pools, Some(settings))
+    }
+
+    /// Sets the [output timeout](server::Http3::output_timeout) of each HTTP/3 connection that starts after
+    /// this call. The default is [`server::OUTPUT_TIMEOUT`].
+    ///
+    /// Returns [`Kind::Misuse`] unless the endpoint is an HTTP/3 server.
+    pub fn output_timeout(&self, timeout: Option<Duration>) -> Result<(), Error> {
+        locked::<S, _>(&self.shared, |state, _| {
+            state.http.as_mut().ok_or(LAYER)?.1 = timeout;
+            Ok(())
+        })
     }
 
     /// Waits for the next HTTP/3 connection, as [`accept`](Self::accept) does. A listener with

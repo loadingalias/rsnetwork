@@ -70,7 +70,7 @@ use crate::drive::{
 use crate::h1::{self, BodyLimits, ServerEvent};
 use crate::h2::{self, Message, Role};
 use crate::host::{Connection, Engine, Io, Pools, Wait};
-use crate::link::{Link, earliest, queues};
+use crate::link::{Link, after, earliest, queues};
 use crate::message::{RequestHead, Stream};
 use crate::priority::Priority;
 #[cfg(feature = "tls")]
@@ -82,6 +82,17 @@ use http1::H1;
 use http2::{Exchange, H2};
 #[cfg(feature = "tls")]
 pub use http3::Http3;
+
+/// The default of [`Http::output_timeout`]: 60 seconds, as the `send_timeout` of nginx.
+pub const OUTPUT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The end of an output that the client does not take.
+const STALLED: Error = Error::new(
+    Kind::Deadline,
+    "the client took no byte of the output within the output timeout",
+);
+
+const CANCELLED: Error = Error::new(Kind::Cancelled, "the application cancelled the response");
 
 /// The `100 Continue` of a request that waits for it before it sends its body (RFC 9110, section
 /// 10.1.1).
@@ -441,6 +452,10 @@ pub struct Http {
     secure: bool,
     shutdown: Option<Deadline>,
     lingering: Option<Lingering>,
+    output_timeout: Option<Duration>,
+    /// What [`Link::taken`] gave when it last changed, and the time. With no output that waits, the
+    /// time is that of the last call.
+    taken: (Option<u64>, Option<Instant>),
     /// The transport gives no more bytes.
     input_ended: bool,
     /// The transport failed.
@@ -507,6 +522,8 @@ impl Http {
             secure,
             shutdown: None,
             lingering: None,
+            output_timeout: Some(OUTPUT_TIMEOUT),
+            taken: (None, None),
             input_ended: false,
             reset: false,
             advertised: None,
@@ -776,7 +793,7 @@ impl Http {
     pub fn cancel(&mut self, stream: Stream) {
         match self.link.engine_ref() {
             Protocol::H1(..) => self.h1_cancel(stream),
-            Protocol::H2(..) => self.h2_cancel(stream),
+            Protocol::H2(..) => self.h2_cancel(stream, CANCELLED),
             Protocol::Pending => {}
         }
     }
@@ -847,6 +864,17 @@ impl Http {
             // The selection after the handshake starts the shutdown of the version.
             Protocol::Pending => self.request(now).map(drop),
         }
+    }
+
+    /// Sets the most time in which the client takes no byte of an output that waits for it, or no limit
+    /// with `None`. The default is [`OUTPUT_TIMEOUT`].
+    ///
+    /// After this time, and at most after two times this time, the output ends with
+    /// [`Kind::Deadline`], and its memory comes back. When the transport takes no byte, the connection
+    /// ends. When the client of an HTTP/2 stream gives no credit, the stream resets with `CANCEL`, and
+    /// the connection goes on. A stream that waits for the output of other streams does not end.
+    pub fn output_timeout(&mut self, timeout: Option<Duration>) {
+        self.output_timeout = timeout;
     }
 
     /// Advertises the HTTP/3 endpoint of `advertisement` in the `alt-svc` field of each later response
@@ -1034,17 +1062,19 @@ impl Http {
         Ok(selected || wait == Wait::Now)
     }
 
-    /// Apply the deadlines of the TLS handshake, the shutdown and the linger.
+    /// Applies the deadlines of the TLS handshake, the shutdown, the linger, and the output.
     fn tick(&mut self, now: Instant) {
-        if self.closed || (self.secure && self.shutdown.is_none() && self.lingering.is_none()) {
+        if self.closed {
             return;
         }
+        let taken = self.link.taken();
+        // The handler of an HTTP/2 stream can give the time of the last drive, which is not the time now.
+        let last = matches!(self.link.engine_ref(), Protocol::H2(_, h2) if h2.now == Some(now));
+        if !last && (taken.is_none() || taken != self.taken.0) {
+            self.taken = (taken, Some(now));
+        }
         if !self.secure && self.handshake.is_none() {
-            self.handshake = self
-                .limits
-                .head_timeout
-                .and_then(|timeout| now.checked_add(timeout).ok())
-                .map(Deadline::at);
+            self.handshake = after(now, self.limits.head_timeout);
         }
         let reached =
             |deadline: Option<Deadline>| deadline.is_some_and(|deadline| deadline.is_reached(now) == Ok(true));
@@ -1060,18 +1090,37 @@ impl Http {
                 "the shutdown deadline came before the connection closed",
             );
             self.cleanup.get_or_insert(error);
-            match self.link.engine_ref() {
-                Protocol::H1(..) => self.h1_expire(error),
-                Protocol::H2(..) => self.h2_expire(error),
-                Protocol::Pending => {}
-            }
-            self.lingering = None;
-            self.closed = true;
+            self.expire(error);
         } else if reached(self.lingering.map(|lingering| lingering.deadline)) {
             self.lingering = None;
             self.closed = true;
+        } else if reached(self.output_deadline()) {
+            self.fail(STALLED);
+            self.expire(STALLED);
+        } else {
+            if matches!(self.link.engine_ref(), Protocol::H2(_, h2) if reached(h2.look)) {
+                self.h2_look(now);
+            }
+            return;
         }
         self.watch.server(&self.link, self.secure, self.closed);
+    }
+
+    /// Ends the connection at a deadline, and each exchange in flight with `error`.
+    fn expire(&mut self, error: Error) {
+        match self.link.engine_ref() {
+            Protocol::H1(..) => self.h1_expire(error),
+            Protocol::H2(..) => self.h2_expire(error),
+            Protocol::Pending => {}
+        }
+        self.lingering = None;
+        self.closed = true;
+    }
+
+    /// The deadline of the output that waits for the transport.
+    fn output_deadline(&self) -> Option<Deadline> {
+        self.link.taken()?;
+        after(self.taken.1?, self.output_timeout)
     }
 
     /// Starts the linger when the engine ended and the transport accepted each output, or ends
@@ -1083,8 +1132,7 @@ impl Http {
         if !self.link.outstanding().is_empty() {
             return;
         }
-        let deadline = now.checked_add(self.limits.linger.time).ok().map(Deadline::at);
-        match deadline {
+        match after(now, Some(self.limits.linger.time)) {
             Some(deadline) if !self.input_ended && !self.limits.linger.time.is_zero() => {
                 self.lingering = Some(Lingering { deadline, bytes: 0 });
             }
@@ -1158,10 +1206,10 @@ impl Http {
         }
     }
 
-    /// The deadline of the version: of an HTTP/2 connection with no stream.
+    /// The deadline of the version: of an HTTP/2 connection with no stream, or of a stream that waits.
     fn version_deadline(&self) -> Option<Deadline> {
         match self.link.engine_ref() {
-            Protocol::H2(_, h2) => h2.idle,
+            Protocol::H2(_, h2) => earliest(h2.idle, h2.look),
             Protocol::H1(..) | Protocol::Pending => None,
         }
     }
@@ -1196,7 +1244,10 @@ impl Io for Http {
         if now {
             return Wait::Now;
         }
-        let deadline = earliest(earliest(self.shutdown, self.handshake), self.version_deadline());
+        let deadline = earliest(
+            earliest(self.shutdown, self.handshake),
+            earliest(self.version_deadline(), self.output_deadline()),
+        );
         match self.link.wait() {
             // The linger starts at the next call, after the last output.
             Wait::Ended(_) if self.link.outstanding().is_empty() => Wait::Now,
@@ -1326,8 +1377,8 @@ impl Io for Http {
     }
 
     /// Gives the end of the connection when it can drop: after the protocol closed, the transport
-    /// accepted each output, and the linger ended. After a reset or at the deadline of a
-    /// shutdown, it does not wait for the output. Gives `None` before that.
+    /// accepted each output, and the linger ended. After a reset, or at the deadline of a
+    /// shutdown or of the output, it does not wait for the output. Gives `None` before that.
     fn release(&self) -> Option<Closed> {
         self.closed.then(|| Closed {
             result: self.result(),

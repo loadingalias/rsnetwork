@@ -5,6 +5,7 @@
 use core::alloc::Layout;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::task::{Context, Poll};
+use core::time::Duration;
 
 use rstypes::buffer::{Backing, Pool, PoolError};
 use rstypes::capacity::{Budget, Permit};
@@ -176,6 +177,14 @@ impl<E: Engine> Link<E> {
         each!(self, connection => connection.release())
     }
 
+    /// The bytes that the transport took until now, the records over TLS, or `None` when it has no more to take.
+    pub(crate) fn taken(&self) -> Option<u64> {
+        each!(self, connection => {
+            let queue = connection.queue();
+            (!queue.outstanding().is_empty()).then(|| queue.accepted().bytes)
+        })
+    }
+
     /// The bytes of the plaintext output that the transport accepted: exact over TCP, and in
     /// whole records over TLS.
     pub(crate) fn accepted(&self) -> Accepted {
@@ -302,6 +311,11 @@ impl Slots {
 /// The two queues of one connection, each for at most `limit` regions.
 pub(crate) fn queues(limit: NonZeroUsize, budget: &Budget) -> Result<(Inbound, Outbound), Error> {
     Ok((Inbound::new(limit, budget)?, Outbound::new(limit, budget)?))
+}
+
+/// The deadline that comes `time` after `now`. `None` has no time, or is past the last instant of the clock.
+pub(crate) fn after(now: Instant, time: Option<Duration>) -> Option<Deadline> {
+    now.checked_add(time?).ok().map(Deadline::at)
 }
 
 /// The earlier of two deadlines.

@@ -13,7 +13,7 @@ use rsnetwork::client::{self, Request};
 use rsnetwork::drive::{Ecn, Endpoint, Inbound, Outbound, Received, TurnLimits};
 use rsnetwork::h1::{self, BodyLimits};
 use rsnetwork::h2;
-use rsnetwork::host::Io;
+use rsnetwork::host::{Io, Wait};
 use rsnetwork::server::{self, Cleartext, Linger, Response};
 use rsnetwork::time::{ClockDomain, Deadline, Instant, Suspend};
 use rsnetwork::value::{Authority, Method, Status, Target};
@@ -165,6 +165,28 @@ pub(crate) fn take(connection: &mut impl Io) -> Vec<u8> {
         connection.ack(output.id, output.region.initialized()).unwrap();
     }
     bytes
+}
+
+/// From `now`, the transport of `server` takes no byte and gives none. The host submits each output, and calls the
+/// server when it says. Gives the time at which the connection ended.
+pub(crate) fn end_of(server: &mut server::Http, mut now: Instant) -> Instant {
+    for _ in 0..16 {
+        while server.output(&mut own_regions()).is_some() {}
+        match server.wait() {
+            Wait::Now => {}
+            Wait::Until {
+                deadline: Some(deadline),
+                ..
+            }
+            | Wait::Linger { deadline } => now = deadline.instant(),
+            wait => panic!("the host waits with no deadline: {wait:?}"),
+        }
+        assert!(server.request(now).unwrap().is_none());
+        if server.release().is_some() {
+            return now;
+        }
+    }
+    panic!("the connection goes on: {:?}", server.wait());
 }
 
 /// Gives each output of `from` to `to` as one received region, and gives the count of the bytes.
