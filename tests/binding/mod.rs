@@ -69,11 +69,15 @@ pub(crate) fn budget() -> Budget {
 }
 
 /// Whether a connection waits for `memory`, which has a free unit: a new wait for one unit ends at
-/// once, except behind another wait.
+/// once, except behind another wait. A thread of its own looks, because a task that used its poll
+/// budget gives `Pending` with no look.
 pub(crate) fn waits(memory: &Budget) -> bool {
-    pin!(memory.acquire(1))
-        .poll(&mut Context::from_waker(Waker::noop()))
-        .is_pending()
+    let look = || {
+        pin!(memory.acquire(1))
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    };
+    thread::scope(|scope| scope.spawn(look).join().unwrap())
 }
 
 /// Blocks until a connection waits for `memory`.
